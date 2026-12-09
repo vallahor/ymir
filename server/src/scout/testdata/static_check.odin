@@ -61,8 +61,8 @@ HELPER_ALSO :: [?][2]string {
 // The helpers checked: their entry refuses an unknown field with fields_core, with the fields and required ones of
 // its Entry.args (test_static_check_helper_fields_match_entries); read_lines as lua_precheck checked it. Not here: a lenient one (search, lessons, lesson: an
 // unknown field is ignored with a note), one with its own argument errors (outline, region, check, claim, wait_mail),
-// two forms (wait_workers, decision: helper_form_check), an open set (worker_start) or nested ones (steps).
-HELPER_CHECKED :: []string{"stacks", "git", "git_data", "where", "refs", "plan_create", "step_done", "worker_activity", "report", "brief_of", "db", "transcript", "tests", "headless", "gate", "tail", "wait_for", "procs", "read_lines", "start", "done", "review", "msg", "worker"}
+// two forms (wait_subagents, decision: helper_form_check), an open set (start_subagent) or nested ones (steps).
+HELPER_CHECKED :: []string{"stacks", "git", "git_data", "where", "refs", "plan_create", "step_done", "subagent_activity", "report", "brief_of", "db", "transcript", "tests", "headless", "gate", "tail", "wait_for", "procs", "read_lines", "start", "done", "review", "msg", "subagent"}
 
 // The helpers whose required field depends on another (db: schema=true needs no sql).
 @(private = "file")
@@ -82,7 +82,7 @@ HELPER_MEANT :: [?][3]string {
 	{"tests", "tests", "names"},
 }
 
-// The statuses report{} takes (agent_core worker_result.odin report_tool).
+// The statuses report{} takes (agent_core subagent_result.odin report_tool).
 @(private = "file")
 REPORT_STATUSES :: []string{"pass", "done", "ok", "passed", "success", "issues", "issue", "fail", "failed", "partial", "blocked"}
 
@@ -333,7 +333,7 @@ helper_check :: proc(s: ^Static, n: ^Node, e: ^cm_lib.Entry, fields: []Lit_Field
 	if e.name == "report" do report_values(s, at, fields)
 }
 
-// A helper with two forms (control.odin wait_workers_entry, decision_entry): the unknown fields of the form the literal
+// A helper with two forms (control.odin wait_subagents_entry, decision_entry): the unknown fields of the form the literal
 // keys pick, as its table_args refuses them (lua_precheck checked the unknown fields only). false: not such a helper.
 @(private = "file")
 helper_form_check :: proc(s: ^Static, n: ^Node, name: string, fields: []Lit_Field) -> bool {
@@ -344,8 +344,8 @@ helper_form_check :: proc(s: ^Static, n: ^Node, name: string, fields: []Lit_Fiel
 	valid: []string
 	alias := ""
 	switch name {
-	case "wait_workers":
-		// wait_workers(ids, seconds) takes a list: only the {ids=...} form has fields; ids=false is the list form
+	case "wait_subagents":
+		// wait_subagents(ids, seconds) takes a list: only the {ids=...} form has fields; ids=false is the list form
 		if !has(fields, "ids") do return true
 		for f in fields do if f.key == "ids" && nd(s.c, f.val).kind == .False do return true
 		// timeout is seconds' alias only without seconds
@@ -390,7 +390,7 @@ helper_fields :: proc(e: ^cm_lib.Entry, allocator := context.allocator) -> (vali
 	return v[:], r[:], true
 }
 
-// report{}'s status and checks as worker_result.odin report_tool takes them, on literal values only.
+// report{}'s status and checks as subagent_result.odin report_tool takes them, on literal values only.
 @(private = "file")
 report_values :: proc(s: ^Static, at: string, fields: []Lit_Field) {
 	c := s.c

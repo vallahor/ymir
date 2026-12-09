@@ -1311,7 +1311,7 @@ pub fn lock_path(arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
 }
 
 /// ymir's own state at `low`: `~/.ymir/settings*` and `~/.ymir/rules`, or a database in a
-/// `.ymir` folder that is not a worker's worktree. Null: none. `low` and `home` are lower case.
+/// `.ymir` folder that is not a subagent's worktree. Null: none. `low` and `home` are lower case.
 pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
     if (home.len > 0) {
         const dir = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, home, "/"), "/.ymir/" });
@@ -1331,7 +1331,7 @@ pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) E
     return try std.mem.concat(arena, u8, &.{ "ymir's own state (", name, ")" });
 }
 
-/// A `.ymir` folder or a path in one, but not in a worker's worktree under it. `path` is
+/// A `.ymir` folder or a path in one, but not in a subagent's worktree under it. `path` is
 /// lower case.
 fn state_folder(path: []const u8) bool {
     if (std.mem.endsWith(u8, path, "/.ymir")) return true;

@@ -19,7 +19,7 @@ pub const Effect = enum(u8) {
     write,
     /// Runs programs: waits for every earlier call.
     process,
-    /// Coordination (mail, plans, workers): waits for every earlier call.
+    /// Coordination (mail, plans, subagents): waits for every earlier call.
     agents,
 };
 
@@ -66,7 +66,7 @@ pub const CallId = enum(u32) { _ };
 /// by one gets RENAMED_REFUSAL, one line that names the tool to call.
 const OLD_NAMES: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "ymir_msg", "msg" },
-    .{ "ymir_worker", "worker" },
+    .{ "ymir_subagent", "subagent" },
     .{ "ymir_plan", "plan" },
     .{ "ymir_wait", "wait" },
     .{ "ymir_consult", "consult" },
@@ -427,7 +427,7 @@ test "harness catalog: the tool payload stays under its ceilings" {
 
 test "tool_renamed: every old ymir_* name has its new name; other names have none" {
     const pairs = [_][2][]const u8{
-        .{ "ymir_msg", "msg" },         .{ "ymir_worker", "worker" },
+        .{ "ymir_msg", "msg" },         .{ "ymir_subagent", "subagent" },
         .{ "ymir_plan", "plan" },       .{ "ymir_wait", "wait" },
         .{ "ymir_consult", "consult" }, .{ "ymir_claim", "claim" },
         .{ "ymir_decide", "decide" },   .{ "ymir_decisions", "decisions" },

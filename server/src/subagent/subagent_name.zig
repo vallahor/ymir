@@ -1,4 +1,4 @@
-//! Worker names in the standard form (docs/workers.md, "Worker names"). A start never refuses
+//! Subagent names in the standard form (docs/subagents.md, "Subagent names"). A start never refuses
 //! a name: it normalizes the given name, infers one from the task when the given name is missing
 //! or unusable, and falls back to `FALLBACK` when the task gives no words either.
 
@@ -6,10 +6,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// The bytes of a standard name at most: the GUI's display title limit
-/// (`DISPLAY_TITLE_BYTES_MAX` in ui/app/worker_activity.zig).
+/// (`DISPLAY_TITLE_BYTES_MAX` in ui/app/subagent_activity.zig).
 pub const NAME_BYTES_MAX = 96;
-/// The name of a worker whose name and task give no words.
-pub const FALLBACK = "Unnamed worker";
+/// The name of a subagent whose name and task give no words.
+pub const FALLBACK = "Unnamed subagent";
 /// The words of a name inferred from a task at most.
 const INFERRED_WORDS_MAX = 6;
 /// The bytes of a name inferred from a task at most.
@@ -23,7 +23,7 @@ pub const Source = enum { given, inferred, fallback };
 
 pub const Name = struct { text: []const u8, source: Source };
 
-/// The worker's name: `given` in the standard form, else a name inferred from `task`, else
+/// The subagent's name: `given` in the standard form, else a name inferred from `task`, else
 /// `FALLBACK`.
 pub fn resolve(arena: Allocator, given: []const u8, task: []const u8) Allocator.Error!Name {
     if (try standard(arena, given)) |text| return .{ .text = text, .source = .given };

@@ -92,7 +92,7 @@ pub const Runner = struct {
     /// ends when that connection ends, and a reopen gets no grant.
     lease: ?Ref = null,
     /// The `net_allow` hosts that the trust accepted, as the runner sent them: a JSON list, or
-    /// `null` for every host; empty: none. The session's workers get them.
+    /// `null` for every host; empty: none. The session's subagents get them.
     trust_hosts: []u8 = &.{},
     launch: ?Launch = null,
     has_process: bool = false,
@@ -208,7 +208,7 @@ const Launch = struct {
     fn run(context: *anyopaque) void {
         const job: *Launch = @ptrCast(@alignCast(context));
         const db = if (job.open_project)
-            host.workers.open_project_db(job.request.gpa, job.io, job.request.root, true)
+            host.subagents.open_project_db(job.request.gpa, job.io, job.request.root, true)
         else
             null;
         job.result = .{
@@ -334,7 +334,7 @@ pub fn submit_launches(h: *Host) void {
         std.debug.assert(entry.state == .launching);
         const job = &entry.launch.?;
         if (launch_allowed(h, job.after)) {
-            job.open_project = entry.project < h.workers.len and !h.workers[entry.project].open;
+            job.open_project = entry.project < h.subagents.len and !h.subagents[entry.project].open;
             h.pool.submit(.{
                 .run = Launch.run,
                 .context = job,
@@ -373,7 +373,7 @@ fn finish_launch(h: *Host, slot: u32) void {
             var unused = db;
             unused.close();
         } else {
-            _ = host.workers.attach(h, entry.project, .create, db);
+            _ = host.subagents.attach(h, entry.project, .create, db);
         }
     }
     const started = if (job.result.child) |child| started: {
@@ -735,7 +735,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     }
 }
 
-/// Keeps the `hosts` member of a runner's trust note for its workers: a JSON list or null.
+/// Keeps the `hosts` member of a runner's trust note for its subagents: a JSON list or null.
 fn keep_hosts(h: *Host, entry: *Runner, params: []const Member) void {
     h.gpa.free(entry.trust_hosts);
     entry.trust_hosts = &.{};
@@ -1030,16 +1030,16 @@ pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
     entry.title_pending = true;
 }
 
-/// Gives a change of a worker to runner `slot` of the worker's root session, as the note
+/// Gives a change of a subagent to runner `slot` of the subagent's root session, as the note
 /// `host/subagent.updated`: the runner stores the `subagent.updated` event, so it gets a seq and
 /// goes to the subscribers on the runner's path. False: the line did not go out.
-pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdatedData) bool {
+pub fn send_subagent_update(h: *Host, slot: u32, data: *const protocol.SubagentUpdatedData) bool {
     std.debug.assert(h.runners[slot].state == .live);
     const w = h.begin();
     (struct {
         fn build(
             out: *std.Io.Writer,
-            update: *const protocol.WorkerUpdatedData,
+            update: *const protocol.SubagentUpdatedData,
         ) codec.EncodeError!void {
             const method = @tagName(HostNote.@"host/subagent.updated");
             try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++

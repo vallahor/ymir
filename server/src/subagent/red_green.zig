@@ -1,4 +1,4 @@
-//! Evidence from the worker's recorded test runs, in report results and end notices.
+//! Evidence from the subagent's recorded test runs, in report results and end notices.
 const std = @import("std");
 const store = @import("../store/store.zig");
 const git_facts = @import("git_facts.zig");

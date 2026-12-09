@@ -12,7 +12,7 @@ const project = @import("../platform/project.zig");
 const files = @import("../settings/files.zig");
 const settings_table = @import("../settings/table.zig");
 const frame = @import("../wire/frame.zig");
-const worker_db = @import("../subagent/db.zig");
+const subagent_db = @import("../subagent/db.zig");
 const Run = @import("../subagent/run.zig").Run;
 
 const TestDir = struct {
@@ -846,30 +846,30 @@ test "session: settings go to the project's local file and the session's file, n
         .{
             .path = local,
             .layer = .project,
-            .key = "workers_budget",
+            .key = "subagents_budget",
             .value = "{}",
-            .text = "\"workers_budget\": this setting was removed and is not read",
+            .text = "\"subagents_budget\": this setting was removed and is not read",
         },
         .{
             .path = own,
             .layer = .session,
-            .key = "workers_budget",
+            .key = "subagents_budget",
             .value = "{}",
-            .text = "\"workers_budget\": this setting was removed and is not read",
+            .text = "\"subagents_budget\": this setting was removed and is not read",
         },
         .{
             .path = local,
             .layer = .project,
-            .key = "workers_budget",
+            .key = "subagents_budget",
             .value = null,
-            .text = "\"workers_budget\": this setting was removed and is not read",
+            .text = "\"subagents_budget\": this setting was removed and is not read",
         },
         .{
             .path = own,
             .layer = .session,
-            .key = "workers_budget",
+            .key = "subagents_budget",
             .value = null,
-            .text = "\"workers_budget\": this setting was removed and is not read",
+            .text = "\"subagents_budget\": this setting was removed and is not read",
         },
     };
     for (refused) |case| {
@@ -932,9 +932,9 @@ test "session: a missing file reads as a read failure and is not created" {
     try testing.expectEqual(session.Failure.read, result.failure);
 }
 
-// no reference test: the reference snapshot has no workers member; a session with many large
+// no reference test: the reference snapshot has no subagents member; a session with many large
 // runs (1,335 runs, 15.5 MB in real use) must still open.
-test "session: a snapshot keeps the newest workers that fit in one message" {
+test "session: a snapshot keeps the newest subagents that fit in one message" {
     const gpa = testing.allocator;
     var dir = try TestDir.init();
     defer dir.deinit();
@@ -954,8 +954,8 @@ test "session: a snapshot keeps the newest workers that fit in one message" {
         defer gpa.free(task);
         @memset(task, 'x');
         try db.exec("BEGIN");
-        // Running rows: the snapshot lists live workers only.
-        for (0..worker_db.ROWS_MAX + 1) |n| {
+        // Running rows: the snapshot lists live subagents only.
+        for (0..subagent_db.ROWS_MAX + 1) |n| {
             var id_buffer: [16]u8 = undefined;
             const run: Run = .{
                 .id = try std.mem.print(&id_buffer, "yw_{d:0>6}", .{n}),
@@ -964,7 +964,7 @@ test "session: a snapshot keeps the newest workers that fit in one message" {
                 .state = .running,
                 .created_ms = @intCast(n + 1),
             };
-            try worker_db.run_put(db, gpa, &run, "s_1", null);
+            try subagent_db.run_put(db, gpa, &run, "s_1", null);
         }
         try db.exec("COMMIT");
     }

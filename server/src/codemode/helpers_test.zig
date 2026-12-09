@@ -962,7 +962,7 @@ const Desk = struct {
     seen: []const u8 = "",
     wait_timeout: bool = false,
     native_wait: bool = false,
-    /// wait_workers ends for mail: its details hold a notice.
+    /// wait_subagents ends for mail: its details hold a notice.
     wait_notice: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
@@ -1007,8 +1007,8 @@ const Desk = struct {
         };
         if (helper == .subagent_status) {
             if (std.mem.find(u8, args_json, "\"activity\":true") != null) return .{
-                .text = "No running or sleeping workers.",
-                .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
+                .text = "No running or sleeping subagents.",
+                .details_json = "{\"subagents\":[],\"text\":\"No running or sleeping subagents.\"}",
             };
             if (std.mem.find(u8, args_json, "\"brief\":true") != null) return .{
                 .text = "subagent.status: no subagent w0",
@@ -3035,7 +3035,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
         );
     }
-    // subagent.code{} routes through coordination helper .subagent with kind="code" and role="worker".
+    // subagent.code{} routes through coordination helper .subagent with kind="code" and role="subagent".
     const named = try codemode.run(
         testing.allocator,
         arena,
@@ -3049,7 +3049,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     try testing.expectEqualStrings(
         "subagent " ++
             "{\"accept\":[\"ok\"],\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
-            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"worker\"}",
+            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"subagent\"}",
         desk.seen,
     );
     // workflow.run and workflow.resume route through coordination helper .workflow.
@@ -3105,7 +3105,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     );
 }
 
-test "codemode helpers: worker look checks its arguments and returns data or raises" {
+test "codemode helpers: subagent look checks its arguments and returns data or raises" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3115,8 +3115,8 @@ test "codemode helpers: worker look checks its arguments and returns data or rai
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
             .source = "local r = subagent.status{activity=true, minutes=1}; " ++
-                "assert(#r.workers == 0); return r",
-            .text = "No running or sleeping workers.",
+                "assert(#r.subagents == 0); return r",
+            .text = "No running or sleeping subagents.",
             .seen = "subagent_status {\"activity\":true,\"minutes\":1}",
         },
         .{
@@ -3272,17 +3272,17 @@ test "codemode helpers: S6 removed names refuse pre-run with no effect and name 
     };
     const cases = [_]RemovedCase{
         .{
-            .script = "tools.msg{action='send', to='w1', text='hi'}\nworker{id='w1'}",
-            .want = "worker{} is removed. Use subagent.status{}, " ++
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nsubagent{id='w1'}",
+            .want = "subagent{} is removed. Use subagent.status{}, " ++
                 "subagent.cancel{}, or subagent.handoff{}.",
         },
         .{
-            .script = "tools.msg{action='send', to='w1', text='hi'}\nworkers{}",
-            .want = "workers{} is removed. Use subagent.list{}.",
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nsubagents{}",
+            .want = "subagents{} is removed. Use subagent.list{}.",
         },
         .{
-            .script = "tools.msg{action='send', to='w1', text='hi'}\nworker_activity{}",
-            .want = "worker_activity{} is removed. Use subagent.status{activity=true} " ++
+            .script = "tools.msg{action='send', to='w1', text='hi'}\nsubagent_activity{}",
+            .want = "subagent_activity{} is removed. Use subagent.status{activity=true} " ++
                 "(or subagent.status{id=..., activity=true}).",
         },
         .{
@@ -3291,8 +3291,8 @@ test "codemode helpers: S6 removed names refuse pre-run with no effect and name 
         },
         .{
             .script = "tools.msg{action='send', to='w1', text='hi'}\n" ++
-                "wait_workers{ids={'w1'}, seconds=1}",
-            .want = "wait_workers{} is removed. Use subagent.wait{ids={...}}.",
+                "wait_subagents{ids={'w1'}, seconds=1}",
+            .want = "wait_subagents{} is removed. Use subagent.wait{ids={...}}.",
         },
         .{
             .script = "tools.msg{action='send', to='w1', text='hi'}\nwait_mail{seconds=1}",
@@ -3308,8 +3308,8 @@ test "codemode helpers: S6 removed names refuse pre-run with no effect and name 
         },
         .{
             .script = "tools.msg{action='send', to='w1', text='hi'}\n" ++
-                "tools.worker_look{action='activity'}",
-            .want = "worker_look{} is removed. Use " ++
+                "tools.subagent_look{action='activity'}",
+            .want = "subagent_look{} is removed. Use " ++
                 "subagent.status{id=..., activity=true|brief=true}.",
         },
     };
@@ -3382,7 +3382,7 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     }
 }
 
-test "codemode helpers: worker and db take the reference forms and refusal texts" {
+test "codemode helpers: subagent and db take the reference forms and refusal texts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3542,14 +3542,14 @@ test "codemode helpers: the caller selects the tools.wait binding" {
     const arena = memory.allocator();
     var inner: Fake = .{ .arena = arena, .tools = &.{} };
     var stop: std.atomic.Value(bool) = .init(false);
-    for ([_]bool{ false, true }) |worker| {
+    for ([_]bool{ false, true }) |subagent| {
         var coordination: Coordination = undefined;
         try coordination.open(gpa, testing.io, clock.clock(), .{
             .project_db = ":memory:",
             .planner_db = ":memory:",
             .caller = .{
-                .id = if (worker) "yw_test" else "sup:s1",
-                .role = if (worker) .worker else .main,
+                .id = if (subagent) "yw_test" else "sup:s1",
+                .role = if (subagent) .subagent else .main,
                 .session = "s1",
                 .cwd = "/p",
             },
@@ -3560,7 +3560,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
             .stop = &stop,
             .coordination = coordination.helpers(),
         };
-        const missing = "worker: no worker absent";
+        const missing = "subagent: no subagent absent";
         const script = "return select(2, pcall(tools.wait, " ++
             "{['for']=false, ids={'absent'}, seconds=0}))";
         const result = try codemode.run(gpa, arena, catalog, script, options);
@@ -3572,7 +3572,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
             try testing.expectEqualStrings(missing, helper.text);
         }
         try testing.expect(coordination.turn_wait() == null);
-        if (worker) {
+        if (subagent) {
             const valid = "return tools.mcp__ymir__wait{['for']='message', arg='sender'}";
             const turn = try codemode.run(gpa, arena, catalog, valid, options);
             const waiting = "Waiting: your turn ends here; you go on when it comes.";
@@ -3585,7 +3585,7 @@ test "codemode helpers: the caller selects the tools.wait binding" {
 }
 
 // reference: src/native_eval/native_eval_test.odin:909
-test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
+test "codemode helpers: tools.wait and tools.read_mail route ids to wait_subagents, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6958,7 +6958,7 @@ test "bash: denied dir gives the same policy refusal whether it exists or not" {
     try testing.expectEqualStrings(r_steps_exists.text, r_steps_bg_absent.text);
 }
 
-test "start contract: start and worker_start are removed from help" {
+test "start contract: start and start_subagent are removed from help" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6977,11 +6977,11 @@ test "start contract: start and worker_start are removed from help" {
         testing.allocator,
         arena,
         cat.catalog(),
-        "return select(2, pcall(signature, 'worker_start'))",
+        "return select(2, pcall(signature, 'start_subagent'))",
         .{ .stop = &stop },
     );
     try testing.expect(!s.failed);
-    try testing.expect(std.mem.find(u8, s.text, "unknown tool: worker_start") != null);
+    try testing.expect(std.mem.find(u8, s.text, "unknown tool: start_subagent") != null);
 }
 
 test "orch-flow: subagent inline=true returns stage contract and starts nothing" {

@@ -146,7 +146,7 @@ pub const Summary = struct {
 /// Maximum number of `usage_ledger` rows scanned by `session_tree_cost`.
 pub const SESSION_TREE_ROWS_MAX: u32 = 50_000;
 
-/// Effective USD cost breakdown for one root session and its subagent/worker subtree.
+/// Effective USD cost breakdown for one root session and its subagent/subagent subtree.
 pub const SessionTreeCost = struct {
     main_usd: f64 = 0,
     subagents_usd: f64 = 0,
@@ -167,7 +167,7 @@ const SESSION_TREE_COST_SQL =
 
 /// Computes effective USD cost (provider-reported when present, else estimated via `pricer`)
 /// split into main session rows (`run_id = ''` and `session_id = root_session_id`) versus
-/// subagent/worker/oracle rows (`run_id != ''` or `session_id != root_session_id`).
+/// subagent/subagent/oracle rows (`run_id != ''` or `session_id != root_session_id`).
 pub fn session_tree_cost(
     db: Db,
     pricer: prices.Pricer,

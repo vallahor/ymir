@@ -53,7 +53,7 @@ const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const Host = @import("../plugin/host.zig");
 const limit_module = @import("../subagent/limit.zig");
 const SESSION_PREFIX = @import("../subagent/actor.zig").SESSION_PREFIX;
-const worker_db = @import("../subagent/db.zig");
+const subagent_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const diff_meta = @import("../git/diff_meta.zig");
 const untracked = @import("../git/untracked.zig");
@@ -115,13 +115,13 @@ policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
 reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
-worker: bool = false,
-worker_model: []const u8 = "",
-/// The level the parent gave this worker run; null: none.
+subagent: bool = false,
+subagent_model: []const u8 = "",
+/// The level the parent gave this subagent run; null: none.
 run_thinking: ?layers.ThinkingParent = null,
 writer: session.Writer,
 project_db: store.Db,
-standalone_claimant: ?worker_db.StandaloneClaimant = null,
+standalone_claimant: ?subagent_db.StandaloneClaimant = null,
 session_id: []u8,
 session_db_path: [:0]u8,
 root: []u8,
@@ -200,10 +200,10 @@ approval_asked: std.ArrayList(u8) = .empty,
 approval_dialog: bool = false,
 /// The open request is the input of a deny's note: the tool call waits for the note.
 approval_note: bool = false,
-/// Serves the worker approvals this session holds; null: none.
+/// Serves the subagent approvals this session holds; null: none.
 approvals: ?approval_module.Server = null,
 approval_checked_ms: i64 = 0,
-/// The worker asks that only this top session's user answers, oldest first, each taken by
+/// The subagent asks that only this top session's user answers, oldest first, each taken by
 /// this runner, and the card that shows them.
 approval_queue: std.ArrayList(i64) = .empty,
 queue_card: QueueCard = .{},
@@ -228,7 +228,7 @@ rpc_count: u64 = 0,
 agent_waiting: bool = false,
 /// The tool calls that started and have not ended, in start order.
 open_tools: std.ArrayList(OpenTool) = .empty,
-/// How the last turn ended and the agent's last text in it (a worker's answer).
+/// How the last turn ended and the agent's last text in it (a subagent's answer).
 last_status: protocol.TurnStatus = .running,
 last_failure_kind: agent_module.FailureKind = .other,
 last_provider_end: ?@import("../providers/transport.zig").Ended = null,
@@ -268,7 +268,7 @@ mail_held: u32 = 0,
 continuation: Continuation = .{},
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
-/// The model calls of the last usage report, and the reports so far (a worker runner sends
+/// The model calls of the last usage report, and the reports so far (a subagent runner sends
 /// each one to the host).
 last_call: protocol.UsageCount = .{
     .input = 0,
@@ -280,7 +280,7 @@ last_call: protocol.UsageCount = .{
 last_call_estimate: ?f64 = null,
 call_reports: u32 = 0,
 /// The model calls that ended in an error: each retried attempt and each failed turn. The
-/// usage events leave them out; a worker's end notice counts them as turns.
+/// usage events leave them out; a subagent's end notice counts them as turns.
 failed_calls: u32 = 0,
 /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
 limit_held: bool = false,
@@ -305,7 +305,7 @@ oracle_source: []u8 = &.{},
 oracle_import: []u8 = &.{},
 /// planner.db for the backlog methods, opened at the first call; null: not yet.
 backlog_db: ?store.Db = null,
-/// True when opening an existing main session (`turns > 0` and not a worker): the first
+/// True when opening an existing main session (`turns > 0` and not a subagent): the first
 /// prompt of the restarted runner prepends the open user requests ledger block (native path).
 restart_ledger_pending: bool = false,
 
@@ -316,7 +316,7 @@ find_wake: agent_module.Wake = .none,
 grammar_store: ?*Store = null,
 /// The grammar census and installs, made at the first need; null: none yet.
 grammar_jobs: ?*GrammarJobs = null,
-/// Bounded background worker pool for heavy read-only RPCs (`vcs/diff`, `x-ymir/usage.summary`).
+/// Bounded background subagent pool for heavy read-only RPCs (`vcs/diff`, `x-ymir/usage.summary`).
 rpc_jobs: ?*RpcJobs = null,
 /// Wake callback for completed background RPC jobs; `.none` runs inline (unit tests without loop).
 rpc_wake: agent_module.Wake = .none,
@@ -386,9 +386,9 @@ const ORACLE_CALLS_MAX = 32;
 /// `sup:<session>`: the mail recipient of a session.
 const RECIPIENT_BYTES = SESSION_PREFIX.len + SESSION_ID_BYTES_MAX;
 /// The head of an oracle's turn: what it is and how it answers.
-pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation " ++
+pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its subagents from this conversation " ++
     "with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only " ++
-    "the user can decide. No edits or new workers. Main receives your answers.";
+    "the user can decide. No edits or new subagents. Main receives your answers.";
 /// The client of an item that the agent itself puts in the user role.
 const NOTICE_CLIENT = "ymir";
 const PROJECT_FILE_BYTES_MAX = 4096;
@@ -410,12 +410,12 @@ const SANDBOX_LEVEL_CHOICES = choices: {
     }
     break :choices text;
 };
-/// The author `via` of a prompt that an agent wrote (a worker's task).
+/// The author `via` of a prompt that an agent wrote (a subagent's task).
 pub const AGENT_VIA = protocol.Author.AGENT_VIA;
 /// The `x-ymir/status_key` of the header line of the two switches (mode and sandbox).
 const SWITCHES_STATUS_KEY = "switches";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
-/// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
+/// own command for its agent (as `/ymir-subagents {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
 const RUN_COMMAND = "/ymir-run";
 /// `/ymir-undo [force] [redo] [FILE...]` as a `turn/start` text is served as `files/undo`.
@@ -459,7 +459,7 @@ pub const START_KEY = "x-ymir/start";
 /// The notes the host sends to a runner: no id and no reply. A client cannot send one: the
 /// host forwards only the methods of the table.
 pub const HostNote = enum {
-    /// `{data: WorkerUpdatedData}`: a worker of this session changed. The runner stores the
+    /// `{data: SubagentUpdatedData}`: a subagent of this session changed. The runner stores the
     /// `subagent.updated` event, so it has a seq like the session's own events.
     @"host/subagent.updated",
 };
@@ -477,7 +477,7 @@ pub const START_SECRET_WORDS = [_][]const u8{
     "SESSION_ID",
 };
 /// x-ymir/start environment names that the host sets for a runner.
-const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
+const START_HOST_OWNED = [_][]const u8{"YMIR_SUBAGENTS_DIR"};
 
 fn start_env_secret(name: []const u8) bool {
     for (START_SECRET_WORDS) |word| {
@@ -506,7 +506,7 @@ fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
     return if (std.ascii.isWhitespace(rest[0])) rest else null;
 }
 
-/// An agent wrote the text: a worker's task, or a message of another session.
+/// An agent wrote the text: a subagent's task, or a message of another session.
 fn agent_author(author: protocol.Author) bool {
     return author.is_agent();
 }
@@ -550,14 +550,14 @@ pub const Options = struct {
     trust: agent_module.TrustSink = .none,
     /// Where reload_settings{} reads the skills and the MCP servers again; none: neither.
     reload: agent_module.ReloadSink = .none,
-    /// session.db in another place than the session folder (a worker run's); null: the
+    /// session.db in another place than the session folder (a subagent run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
-    /// Seeded answers in a worker log are the caller's spend.
-    worker: bool = false,
-    /// The worker's authoritative `provider/id` model from `project.db`; empty when none.
-    worker_model: []const u8 = "",
-    /// The level the parent gave this worker run; null: none.
+    /// Seeded answers in a subagent log are the caller's spend.
+    subagent: bool = false,
+    /// The subagent's authoritative `provider/id` model from `project.db`; empty when none.
+    subagent_model: []const u8 = "",
+    /// The level the parent gave this subagent run; null: none.
     run_thinking: ?layers.ThinkingParent = null,
     /// The authorized account reader for this runner; null: usage is unsupported.
     usage_reader: ?UsageCache.Reader = null,
@@ -578,7 +578,7 @@ pub const Options = struct {
     backend_sink: agent_module.BackendSink = .none,
     /// The user's home folder: commands/list lists its skills too. Empty: none.
     home: []const u8 = "",
-    /// The limit asked after each model call of the session; null: none (a worker run, whose
+    /// The limit asked after each model call of the session; null: none (a subagent run, whose
     /// usage the host's limit route decides on).
     limit: ?limit_module.Hook = null,
     /// The session's shells: x-ymir/start's `env` goes to the next ones, and the user's shell
@@ -600,7 +600,7 @@ pub const Options = struct {
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
-    /// Serves the worker approvals this session holds; null: none.
+    /// Serves the subagent approvals this session holds; null: none.
     approvals: ?approval_module.Server = null,
     /// The working-tree root when the tree is not trusted (settings/trust.zig): the shared
     /// settings file only narrows and commands/list lists no skills of the tree. Null: trusted.
@@ -884,8 +884,8 @@ pub fn open(
         .trust = options.trust,
         .reload = options.reload,
         .backend_sink = options.backend_sink,
-        .worker = options.worker,
-        .worker_model = options.worker_model,
+        .subagent = options.subagent,
+        .subagent_model = options.subagent_model,
         .run_thinking = options.run_thinking,
         .writer = writer,
         .project_db = project_db,
@@ -952,8 +952,8 @@ pub fn open(
     runner.home = try gpa.dupe(u8, options.home);
     errdefer gpa.free(runner.home);
     runner.backend = try runner.settle_backend(options.backend);
-    runner.mail_hold = !options.worker;
-    if (runner.backend == .ymir and !options.worker) {
+    runner.mail_hold = !options.subagent;
+    if (runner.backend == .ymir and !options.subagent) {
         runner.saved_usage = MessageLog.restore_usage(gpa, runner.writer.db) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => no_usage: {
@@ -971,7 +971,7 @@ pub fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
-    runner.restart_ledger_pending = !options.worker and runner.turns > 0;
+    runner.restart_ledger_pending = !options.subagent and runner.turns > 0;
     errdefer runner.queue.deinit(gpa);
     runner.queue.restore(gpa, runner.writer.db) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1005,7 +1005,7 @@ fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
     if (!valid_session_id(source)) return;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     // A failure leaves main's calls with main: the oracle has nothing to answer.
-    if (worker_db.oracle_set(
+    if (subagent_db.oracle_set(
         runner.project_db,
         recipient_of(&recipient_buffer, source),
         runner.session_id,
@@ -1170,7 +1170,7 @@ fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
         const stored = try claude_module.backend_of(
             layers.plain_string(text) orelse return error.Backend,
         );
-        if (runner.worker and runner.backend_sink.can_switch()) {
+        if (runner.subagent and runner.backend_sink.can_switch()) {
             if (given) |target| if (target != stored and target != .fake) {
                 runner.store_setting_row(
                     arena,
@@ -1332,7 +1332,7 @@ pub fn close(runner: *Runner) void {
     // A closing oracle gives main's calls back; it cannot end a later oracle.
     if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        if (worker_db.oracle_set(
+        if (subagent_db.oracle_set(
             runner.project_db,
             recipient_of(&recipient_buffer, runner.oracle_source),
             "",
@@ -1371,12 +1371,12 @@ pub fn close(runner: *Runner) void {
 }
 
 /// Release claims before the session lock goes. The next waiter takes them in the same
-/// transaction, just as it does when the scheduler ends a worker.
+/// transaction, just as it does when the scheduler ends a subagent.
 fn release_standalone_claims(runner: *const Runner) void {
     const claimant = runner.standalone_claimant orelse return;
     var memory: std.heap.ArenaAllocator = .init(runner.gpa);
     defer memory.deinit();
-    const notes = worker_db.claim_standalone_release(
+    const notes = subagent_db.claim_standalone_release(
         runner.project_db,
         memory.allocator(),
         claimant,
@@ -1394,7 +1394,7 @@ fn release_standalone_claims(runner: *const Runner) void {
     defer bell.close(runner.io);
     for (notes) |note| {
         var buffer: [16]u16 = undefined;
-        const ports = worker_db.bell_ports(runner.project_db, note.to, &buffer) catch continue;
+        const ports = subagent_db.bell_ports(runner.project_db, note.to, &buffer) catch continue;
         for (ports) |port| bell.ring(runner.io, port);
     }
 }
@@ -1427,15 +1427,15 @@ pub fn oracle_check(runner: *Runner) !void {
     const recipient = recipient_of(&recipient_buffer, runner.session_id);
     const db = runner.project_db;
     var ids: [ORACLE_CALLS_MAX]i64 = undefined;
-    const waiting = worker_db.calls_waiting(db, recipient, &ids) catch return;
+    const waiting = subagent_db.calls_waiting(db, recipient, &ids) catch return;
     var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-    const handler = (worker_db.oracle_handler(
+    const handler = (subagent_db.oracle_handler(
         db,
         &handler_buffer,
         recipient,
     ) catch return) orelse "";
     const routed: u32 = if (handler.len > 0)
-        worker_db.oracle_routed_open(db, recipient, handler) catch return
+        subagent_db.oracle_routed_open(db, recipient, handler) catch return
     else
         0;
     runner.oracle_open = handler.len > 0;
@@ -1482,7 +1482,7 @@ pub fn oracle_check(runner: *Runner) !void {
         },
         .end => {
             // The unanswered calls of the oracle are main's again.
-            if (handler.len > 0) _ = worker_db.oracle_set(db, recipient, "", handler) catch return;
+            if (handler.len > 0) _ = subagent_db.oracle_set(db, recipient, "", handler) catch return;
             runner.oracle_open = false;
             runner.drop_seed_file();
             _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
@@ -1564,7 +1564,7 @@ fn oracle_answer(runner: *Runner) !void {
     if (!valid_session_id(runner.oracle_source)) return;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
-    const mails = worker_db.oracle_take(
+    const mails = subagent_db.oracle_take(
         runner.project_db,
         runner.gpa,
         recipient,
@@ -1574,7 +1574,7 @@ fn oracle_answer(runner: *Runner) !void {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    defer worker_db.Mail.free_all(runner.gpa, mails);
+    defer subagent_db.Mail.free_all(runner.gpa, mails);
     if (mails.len == 0) return;
     var text: std.Io.Writer.Allocating = .init(runner.gpa);
     defer text.deinit();
@@ -1614,13 +1614,13 @@ pub fn mail_watch(runner: *Runner) !void {
     const recipient = recipient_of(&recipient_buffer, runner.session_id);
     // The handler row of an oracle that opened after the last oracle check.
     var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-    const handler = worker_db.oracle_handler(
+    const handler = subagent_db.oracle_handler(
         runner.project_db,
         &handler_buffer,
         recipient,
     ) catch return;
     if (handler != null and handler.?.len > 0) return;
-    const mails = worker_db.mail_take(
+    const mails = subagent_db.mail_take(
         runner.project_db,
         runner.gpa,
         recipient,
@@ -1629,7 +1629,7 @@ pub fn mail_watch(runner: *Runner) !void {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    defer worker_db.Mail.free_all(runner.gpa, mails);
+    defer subagent_db.Mail.free_all(runner.gpa, mails);
     if (mails.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -1658,12 +1658,12 @@ fn held_tell(runner: *Runner) !void {
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
         const recipient = recipient_of(&recipient_buffer, runner.session_id);
         const db = runner.project_db;
-        const heads = worker_db.mail_unread_heads(db, arena, recipient, HELD_NAMED_MAX) catch |err|
+        const heads = subagent_db.mail_unread_heads(db, arena, recipient, HELD_NAMED_MAX) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return,
             };
-        count = worker_db.mail_unread(db, recipient) catch |err| switch (err) {
+        count = subagent_db.mail_unread(db, recipient) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
@@ -1704,18 +1704,18 @@ fn held_tell(runner: *Runner) !void {
     );
 }
 
-/// Who a mail is from, read: "everyone" for `*`, "supervisor" for `supervisor` and the
+/// Who a mail is from, read: "everyone" for `*`, "orchestrator" for `orchestrator` and the
 /// `sup:<session>` ids.
 fn who_name(sender: []const u8) []const u8 {
     if (std.mem.eql(u8, sender, "*")) return "everyone";
-    if (std.mem.eql(u8, sender, "supervisor")) return "supervisor";
-    if (std.mem.startsWith(u8, sender, SESSION_PREFIX)) return "supervisor";
+    if (std.mem.eql(u8, sender, "orchestrator")) return "orchestrator";
+    if (std.mem.startsWith(u8, sender, SESSION_PREFIX)) return "orchestrator";
     return sender;
 }
 
-/// A held mail's kind: the tag of a `[tag] …` text (`[ymir_worker completed] …`), else call
+/// A held mail's kind: the tag of a `[tag] …` text (`[ymir_subagent completed] …`), else call
 /// or message.
-fn held_kind(mail: *const worker_db.Mail) []const u8 {
+fn held_kind(mail: *const subagent_db.Mail) []const u8 {
     if (std.mem.startsWith(u8, mail.text, "[")) {
         if (std.mem.findScalar(u8, mail.text, ']')) |end| {
             if (end > 1) return mail.text[1..end];
@@ -2094,7 +2094,7 @@ fn publish_stats_of(runner: *Runner, current: protocol.SessionStats) !void {
 /// run and `tree_cost.total` or `tree_cost.subagents` changed in `usage_ledger`.
 fn has_active_subagents(runner: *const Runner) bool {
     var statement = runner.project_db.prepare(
-        "SELECT 1 FROM run WHERE supervisor = ?1 " ++
+        "SELECT 1 FROM run WHERE session = ?1 " ++
             "AND state IN ('queued', 'running', 'sleeping') LIMIT 1",
     ) catch return false;
     defer statement.finalize();
@@ -2103,7 +2103,7 @@ fn has_active_subagents(runner: *const Runner) bool {
 }
 
 pub fn subagent_cost_poll(runner: *Runner) !void {
-    if (runner.worker or runner.oracle_source.len > 0) return;
+    if (runner.subagent or runner.oracle_source.len > 0) return;
     if (runner.ymir_db == null) return;
     const now = runner.clock.wall_ms();
     if (runner.subagent_cost_checked_ms != 0 and
@@ -2349,8 +2349,8 @@ const VerbTool = enum {
     msg,
     ymir_wait,
     wait,
-    ymir_worker,
-    worker,
+    ymir_subagent,
+    subagent,
     ymir_claim,
     claim,
     ymir_link,
@@ -2362,7 +2362,7 @@ const VerbTool = enum {
 };
 
 const MsgAction = enum { call, reply, read, sent };
-const WorkerVerbAction = enum {
+const SubagentVerbAction = enum {
     start,
     status,
     list,
@@ -2393,16 +2393,16 @@ pub fn tool_verb_of(arena: std.mem.Allocator, tool_name: []const u8, args_json: 
             .sent => "Checked sent messages",
         } else "Sent to",
         .ymir_wait, .wait => "Waited for",
-        .ymir_worker, .worker => if (std.meta.stringToEnum(WorkerVerbAction, action_text)) |action| switch (action) {
-            .start => "Started worker",
-            .status, .list => "Checked workers",
-            .wait => "Waited for worker",
+        .ymir_subagent, .subagent => if (std.meta.stringToEnum(SubagentVerbAction, action_text)) |action| switch (action) {
+            .start => "Started subagent",
+            .status, .list => "Checked subagents",
+            .wait => "Waited for subagent",
             .steer => "Steered",
             .give => "Handed over",
-            .cancel => "Cancelled worker",
-            .@"resume" => "Resumed worker",
+            .cancel => "Cancelled subagent",
+            .@"resume" => "Resumed subagent",
             .cleanup => "Approved cleanup of",
-        } else "Worker",
+        } else "Subagent",
         .ymir_claim, .claim => if (std.meta.stringToEnum(ClaimAction, action_text)) |action| switch (action) {
             .release => "Released",
         } else "Claimed",
@@ -2444,7 +2444,7 @@ fn publish_tool_item(
     };
     const shown = try highlight.present_tool(runner.highlighter, arena, tool_item);
     // The client has no Lua grammar: a script's display goes on both its started and completed
-    // items, so live runs, snapshots, replays and workers all have it while the call runs.
+    // items, so live runs, snapshots, replays and subagents all have it while the call runs.
     const display = try lua_display_wire.of_tool(arena, runner.highlighter, tool.name, tool.args);
     const now_ms = runner.clock.wall_ms();
     const ended_ms: i64 = if (event_type == .@"item.completed") now_ms else 0;
@@ -2844,7 +2844,7 @@ pub fn report_calls(runner: *Runner) !void {
         .run = run_id,
         .session = runner.session_id,
         .parent = "",
-        .worker = "",
+        .subagent = "",
         .model = of.model,
         .point = .call,
         .call = runner.last_call,
@@ -2871,7 +2871,7 @@ fn recheck_limit(runner: *Runner) !void {
         .run = run_id,
         .session = runner.session_id,
         .parent = "",
-        .worker = "",
+        .subagent = "",
         .model = of.model,
         .point = .hold,
         .call = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
@@ -3361,7 +3361,7 @@ fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
     unreachable;
 }
 
-/// The most worker asks the top session's queue holds; a row past it is given back, so a
+/// The most subagent asks the top session's queue holds; a row past it is given back, so a
 /// later pass takes it again.
 const APPROVAL_QUEUE_MAX = 4 * approval_module.TAKE_MAX;
 
@@ -3373,7 +3373,7 @@ const QueueCard = struct {
     rpc: u64 = 0,
     /// The rows its answer settles.
     ids: std.ArrayList(i64) = .empty,
-    /// The worker of the "Deny all from worker" option (empty: not offered).
+    /// The subagent of the "Deny all from subagent" option (empty: not offered).
     deny_from: std.ArrayList(u8) = .empty,
     /// The open dialog is the deny's note input.
     note: bool = false,
@@ -3390,7 +3390,7 @@ const QueueCard = struct {
     }
 };
 
-/// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
+/// Serves the subagent approvals this session holds, at most once per `ORACLE_CHECK_MS`:
 /// its policy answers them and an ask goes on up the chain. At the top the rows that only
 /// the user can answer join the queue, which each pass serves (`queue_pass`). A failed read
 /// changes nothing.
@@ -3404,7 +3404,7 @@ pub fn approval_watch(runner: *Runner) !void {
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A worker holds as its run id under its parent; a session as `sup:<id>`, at the top.
+    // A subagent holds as its run id under its parent; a session as `sup:<id>`, at the top.
     var parent_buffer: [approval_module.ID_BYTES_MAX]u8 = undefined;
     const parent = approval_module.parent_of(
         runner.project_db,
@@ -3426,13 +3426,13 @@ pub fn approval_watch(runner: *Runner) !void {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    // Only the top's user answers a row: a worker's serve passes every ask on.
+    // Only the top's user answers a row: a subagent's serve passes every ask on.
     if (parent != null) return;
     try runner.queue_pass(arena, now, holder, for_user);
 }
 
 /// One pass of the top session's queue: the rows `add` join it; then each row whose deadline
-/// passed ends as a timeout and each row of an ended worker as unattended, also while a card
+/// passed ends as a timeout and each row of an ended subagent as unattended, also while a card
 /// is open; then the open card's own end; then the next card.
 fn queue_pass(
     runner: *Runner,
@@ -3480,7 +3480,7 @@ fn queue_pass(
 }
 
 /// Whether queued row `id` leaves the queue: gone, answered, passed on, past its deadline (a
-/// timeout) or of a worker that ended (unattended).
+/// timeout) or of a subagent that ended (unattended).
 fn queue_row_ended(
     runner: *Runner,
     arena: std.mem.Allocator,
@@ -4041,7 +4041,7 @@ fn capture_user_said(
         .text = text,
         .state = .open,
         .source = runner.session_id,
-        .run = if (runner.worker) runner.session_id else "",
+        .run = if (runner.subagent) runner.session_id else "",
         .session = runner.session_id,
         .actor = .user,
     };
@@ -4311,7 +4311,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     if (message.kind == .notification) {
         const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
         return switch (note) {
-            .@"host/subagent.updated" => runner.worker_updated(arena, message),
+            .@"host/subagent.updated" => runner.subagent_updated(arena, message),
         };
     }
     if (message.kind != .request) return;
@@ -4389,10 +4389,10 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     };
 }
 
-/// The host's note of a worker change: the `subagent.updated` event is stored and goes out
+/// The host's note of a subagent change: the `subagent.updated` event is stored and goes out
 /// with its seq. A note that does not decode is dropped.
-fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const Note = struct { data: protocol.WorkerUpdatedData };
+fn subagent_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const Note = struct { data: protocol.SubagentUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
     _ = try runner.publish(.@"subagent.updated", null, null, null, note.data, null);
     if (runner.ymir_db != null) try runner.publish_stats();
@@ -4547,7 +4547,7 @@ fn tree_cost(
         0;
     const raw_local_unknown = of.unknown +| saved.cost.unknown;
 
-    if (!runner.worker and runner.oracle_source.len == 0) {
+    if (!runner.subagent and runner.oracle_source.len == 0) {
         if (runner.ymir_db) |db| {
             if (usage_summary.session_tree_cost(db, runner.pricer, runner.session_id)) |ledger| {
                 if (ledger.priced_calls > 0 or ledger.unknown_calls > 0) {
@@ -5675,8 +5675,8 @@ fn turn_start(
         if (std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), RELOAD_COMMAND)) {
             return runner.reload_command(arena, message);
         }
-        if (command_rest(input.text, "/ymir-workers")) |routes| {
-            if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
+        if (command_rest(input.text, "/ymir-subagents")) |routes| {
+            if (runner.coordinator) |coordinator| try coordinator.subagents_routes(arena, routes);
         }
         if (std.mem.eql(u8, input.text, CONTINUE_COMMAND)) {
             runner.mail_release();
@@ -5805,7 +5805,7 @@ fn publish_continuation(
     _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
 }
 
-/// Called at turn end and by the idle owner when a worker may have made progress.
+/// Called at turn end and by the idle owner when a subagent may have made progress.
 pub fn continuation_poll(runner: *Runner) !void {
     if (!runner.continuation.live() or runner.busy() or runner.user_command != null) return;
     if (runner.queue.len() != 0) return;
@@ -5860,7 +5860,7 @@ fn mode_command(
 
 /// `/ymir-sandbox on|off`: a session settings write of `sandbox`, idle or busy; no turn and
 /// no user item. The shells read it at their next command. Only the user turns the sandbox
-/// off: an agent's text (a worker's task, a session's message) is refused.
+/// off: an agent's text (a subagent's task, a session's message) is refused.
 fn sandbox_command(
     runner: *Runner,
     arena: std.mem.Allocator,
@@ -6137,14 +6137,14 @@ fn session_export(
         },
     };
     const exporter = @import("../session/export.zig");
-    const worker_dir = paths.project_file(arena, .native, runner.root, .state) catch |err|
+    const subagent_dir = paths.project_file(arena, .native, runner.root, .state) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return runner.reply_kind(id, .internal, "cannot locate export workers"),
+            else => return runner.reply_kind(id, .internal, "cannot locate export subagents"),
         };
-    const worker_dirs = [_][]const u8{ worker_dir, runner.state_root };
-    const count: usize = if (runner.state_root.len == 0) 1 else worker_dirs.len;
-    const exported = exporter.read(arena, runner.session_db_path, worker_dirs[0..count]) catch |err|
+    const subagent_dirs = [_][]const u8{ subagent_dir, runner.state_root };
+    const count: usize = if (runner.state_root.len == 0) 1 else subagent_dirs.len;
+    const exported = exporter.read(arena, runner.session_db_path, subagent_dirs[0..count]) catch |err|
         switch (err) {
             error.NoSession => return runner.reply_kind(id, .not_found, "no such session"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -6275,23 +6275,23 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
             return runner.reply_path(id, "path", "expected a relative path inside the project");
         },
     };
-    const folder = if (params.worker) |worker| blk: {
-        const tree = try runner.worker_worktree(arena, id, worker) orelse return;
+    const folder = if (params.subagent) |subagent| blk: {
+        const tree = try runner.subagent_worktree(arena, id, subagent) orelse return;
         break :blk tree.folder;
     } else runner.root;
     const abs = try std.fs.path.resolveAlloc(arena, &.{ folder, params.path });
     if (!try runner.policy.allows_read(arena, abs)) {
         return runner.reply_kind(id, .forbidden, "Cannot read this file");
     }
-    // Start at the pinned project handle even for a worker. No component of the recorded
+    // Start at the pinned project handle even for a subagent. No component of the recorded
     // worktree or the requested path can redirect the open through a symlink.
-    const worker_dir = if (params.worker != null) blk: {
+    const subagent_dir = if (params.subagent != null) blk: {
         const relative = try std.fs.path.relativeAlloc(arena, ".", null, runner.root, folder);
         break :blk confine.open_dir(io, root, relative) catch |err|
             return runner.fs_read_refused(id, err);
     } else null;
-    defer if (worker_dir) |dir| dir.close(io);
-    const file = confine.open_file(io, worker_dir orelse root, params.path) catch |err|
+    defer if (subagent_dir) |dir| dir.close(io);
+    const file = confine.open_file(io, subagent_dir orelse root, params.path) catch |err|
         return runner.fs_read_refused(id, err);
     defer file.close(io);
     const size = file.length(io) catch |err| switch (err) {
@@ -6889,8 +6889,8 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     var base_out: ?[]const u8 = null;
     var shared = false;
 
-    if (params.worker) |worker_id| {
-        const tree = try runner.worker_worktree(arena, message.id, worker_id) orelse return;
+    if (params.subagent) |subagent_id| {
+        const tree = try runner.subagent_worktree(arena, message.id, subagent_id) orelse return;
         target_dir = tree.folder;
         worktree_out = tree.worktree orelse runner.root;
         base_out = tree.base;
@@ -7335,7 +7335,7 @@ pub fn rpc_poll(runner: *Runner) (std.mem.Allocator.Error || codec.EncodeError)!
     jobs.start_pending(runner.rpc_wake);
 }
 
-/// Bounded background worker pool for heavy read-only runner RPCs (`vcs/diff` full patches and
+/// Bounded background subagent pool for heavy read-only runner RPCs (`vcs/diff` full patches and
 /// `x-ymir/usage.summary`). Runs up to `SLOTS_MAX` jobs concurrently on dedicated threads with
 /// a bounded FIFO overflow queue, wakes the runner event loop on completion, and joins cleanly
 /// on `destroy()`.
@@ -7947,25 +7947,25 @@ test "runner: vcs/diff timeout names the time limit" {
     try t.expect(std.mem.find(u8, out.written(), "output limit") == null);
 }
 
-const WorkerWorktree = struct {
+const SubagentWorktree = struct {
     folder: []const u8,
-    worktree: ?[]const u8, // Null for a worker that shares the session's working folder.
+    worktree: ?[]const u8, // Null for a subagent that shares the session's working folder.
     base: ?[]const u8,
 };
 
 /// Resolve only a run recorded in this runner's project. Null means we sent the refusal.
-fn worker_worktree(
+fn subagent_worktree(
     runner: *Runner,
     arena: std.mem.Allocator,
     id: codec.Raw,
-    worker: []const u8,
-) !?WorkerWorktree {
-    if (worker.len == 0) {
-        try runner.reply_path(id, "worker", "expected a worker run id");
+    subagent: []const u8,
+) !?SubagentWorktree {
+    if (subagent.len == 0) {
+        try runner.reply_path(id, "subagent", "expected a subagent run id");
         return null;
     }
-    const run = try lookup_worker_run(runner.project_db, arena, worker) orelse {
-        try runner.reply_kind(id, .not_found, "no such worker");
+    const run = try lookup_subagent_run(runner.project_db, arena, subagent) orelse {
+        try runner.reply_kind(id, .not_found, "no such subagent");
         return null;
     };
     const base = if (run.wt_base.len > 0) run.wt_base else null;
@@ -7979,7 +7979,7 @@ fn worker_worktree(
         try runner.reply_kind(
             id,
             .forbidden,
-            "Worker worktree is outside the project worktree folder.",
+            "Subagent worktree is outside the project worktree folder.",
         );
         return null;
     }
@@ -7992,7 +7992,7 @@ fn path_within(candidate: []const u8, folder: []const u8) bool {
     return candidate[folder.len] == std.fs.path.sep;
 }
 
-fn lookup_worker_run(db: store.Db, arena: std.mem.Allocator, run_id: []const u8) !?run_module.Run {
+fn lookup_subagent_run(db: store.Db, arena: std.mem.Allocator, run_id: []const u8) !?run_module.Run {
     var statement = db.prepare("SELECT data FROM run WHERE id = ?1 LIMIT 1") catch return null;
     defer statement.finalize();
     statement.bind_text(1, run_id) catch return null;
@@ -9346,9 +9346,9 @@ fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
     }
 }
 
-/// Updates the worker's authoritative model (`provider/id`) read from `project.db`.
-pub fn set_worker_model(runner: *Runner, model: []const u8) void {
-    runner.worker_model = model;
+/// Updates the subagent's authoritative model (`provider/id`) read from `project.db`.
+pub fn set_subagent_model(runner: *Runner, model: []const u8) void {
+    runner.subagent_model = model;
 }
 
 pub const SwitchBackendError = error{ OutOfMemory, WriteFailed } ||
@@ -9370,7 +9370,7 @@ pub fn switch_backend_to(
 
 /// The `model` setting in force as `provider/id`; empty when none is set.
 fn model_in_force(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
-    if (runner.worker and runner.worker_model.len > 0) return runner.worker_model;
+    if (runner.subagent and runner.subagent_model.len > 0) return runner.subagent_model;
     const value = try layers.merge(arena, &runner.settings.stack, "model");
     const text = value.value orelse return "";
     return layers.plain_string(text) orelse "";

@@ -5,7 +5,7 @@ usage: ymir-server --version
                                                               (socket DIR/server.sock; default DIR: STATE/run/host)
        ymir-server --run --session ID [--root DIR] [--model P/ID[:LEVEL]] [--thinking LEVEL]
                                                               (one session's runner on stdin/stdout; root: cwd)
-       ymir-server --run --worker --session RUN --cwd DIR [--model P/ID[:LEVEL]] [--resume FILE]
-                                                              (a worker's runner, started by the host's scheduler)
+       ymir-server --run --subagent --session RUN --cwd DIR [--model P/ID[:LEVEL]] [--resume FILE]
+                                                              (a subagent's runner, started by the host's scheduler)
        ymir-server --trust DIR [command...]                    (trusts for this process only)
        ymir-server --trust-save DIR [command...]               (saves trust in the trust store)

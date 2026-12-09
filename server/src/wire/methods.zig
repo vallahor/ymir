@@ -162,7 +162,7 @@ pub const table = [_]Method{
     // Multi-key / multi-subscription credential pool, failover rules and safety rails.
     entry("x-ymir/providers/pool", .admin, .client, experimental, .host),
     // GUI host operations: session trash/untrash, persisted open sessions, quit/cleanup summary,
-    // worker cleanup resolution and worktree creation.
+    // subagent cleanup resolution and worktree creation.
     entry("x-ymir/session/trash", .admin, .client, experimental, .host),
     entry("x-ymir/session/untrash", .admin, .client, experimental, .host),
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
@@ -170,7 +170,7 @@ pub const table = [_]Method{
     entry("x-ymir/host/shutdown", .admin, .client, experimental, .host),
     entry("x-ymir/host/closing", .view, .server, notification_experimental, .none),
     entry("x-ymir/subagents/cleanup", .admin, .client, experimental, .host),
-    // Settings > Workers: the runs at once of every project's scheduler (kv `limits`).
+    // Settings > Subagents: the runs at once of every project's scheduler (kv `limits`).
     entry("x-ymir/subagents/limits", .admin, .client, experimental, .host),
     entry("x-ymir/worktree/create", .admin, .client, experimental, .host),
 };

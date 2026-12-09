@@ -23,7 +23,7 @@ const INTRO = "This session has a security policy: these rules hold for every ro
     "calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is " ++
     "final for that call: the same action in another form is refused too. ";
 const INTRO_ASK = "An ask waits for the user's approval on a card. ";
-const INTRO_ASK_WORKER = "An ask waits for an approval: a worker cannot ask the user, so your " ++
+const INTRO_ASK_SUBAGENT = "An ask waits for an approval: a subagent cannot ask the user, so your " ++
     "parent decides (by its policy, or its user's card). ";
 const INTRO_LIMIT =
     "Limit: this is the policy when the session started; a change arrives as a notice.\n";
@@ -31,7 +31,7 @@ const INTRO_LIMIT =
 pub const GUIDE = "[ymir guide] If the task needs this action: the rule refuses it in every " ++
     "form (another tool, a script, a helper), so a retry fails too. Ask the user, or report the " ++
     "block and go on with the rest.";
-pub const GUIDE_WORKER = "[ymir guide] If the task needs this action: the rule refuses it in " ++
+pub const GUIDE_SUBAGENT = "[ymir guide] If the task needs this action: the rule refuses it in " ++
     "every form (another tool, a script, a helper), so a retry fails too. Your parent decides: " ++
     "report the block with done{} or send it to the parent with msg{}.";
 
@@ -44,10 +44,10 @@ pub fn enabled(env_value: ?[]const u8) bool {
 }
 
 /// The kinds a role's tools can meet: a reviewer or a consultant writes no file and starts
-/// or stops no worker.
+/// or stops no subagent.
 fn role_meets(role: layers.Role, kind: action.Kind) bool {
     return switch (role) {
-        .main, .worker => true,
+        .main, .subagent => true,
         .reviewer, .consultant => kind != .file_write and kind != .spawn and kind != .signal,
     };
 }
@@ -151,7 +151,7 @@ pub fn write(w: *std.Io.Writer, policy: *const Policy, on: bool) std.Io.Writer.E
     if (count == 0) return;
     try w.writeAll(OPEN);
     try w.writeAll(INTRO);
-    try w.writeAll(if (policy.role == .main) INTRO_ASK else INTRO_ASK_WORKER);
+    try w.writeAll(if (policy.role == .main) INTRO_ASK else INTRO_ASK_SUBAGENT);
     try w.writeAll(INTRO_LIMIT);
     var bytes: u32 = 0;
     var listed: u32 = 0;
@@ -205,7 +205,7 @@ pub const Guide = struct {
 
     /// The guide line for the first refusal by `rule`; null after that. Past the limit every
     /// refusal gets it again: a longer text, never a lost hint.
-    pub fn line(guide: *Guide, rule: []const u8, worker: bool, on: bool) ?[]const u8 {
+    pub fn line(guide: *Guide, rule: []const u8, subagent: bool, on: bool) ?[]const u8 {
         if (!on) return null;
         const hash = std.hash.Wyhash.hash(0, rule);
         for (guide.hashes[0..guide.count]) |seen| {
@@ -215,7 +215,7 @@ pub const Guide = struct {
             guide.hashes[guide.count] = hash;
             guide.count += 1;
         }
-        return if (worker) GUIDE_WORKER else GUIDE;
+        return if (subagent) GUIDE_SUBAGENT else GUIDE;
     }
 };
 
@@ -315,16 +315,16 @@ test "policy_section: the block bytes of each role; a repeated line is listed on
     defer testing.allocator.free(main_block);
     try testing.expectEqualStrings(head ++ "An ask waits for the user's approval on a card. " ++
         limit ++ all, main_block);
-    policy.role = .worker;
-    const worker_block = try section_of(&policy);
-    defer testing.allocator.free(worker_block);
-    const worker_head = head ++ "An ask waits for an approval: a worker cannot ask the user, " ++
+    policy.role = .subagent;
+    const subagent_block = try section_of(&policy);
+    defer testing.allocator.free(subagent_block);
+    const subagent_head = head ++ "An ask waits for an approval: a subagent cannot ask the user, " ++
         "so your parent decides (by its policy, or its user's card). ";
-    try testing.expectEqualStrings(worker_head ++ limit ++ all, worker_block);
+    try testing.expectEqualStrings(subagent_head ++ limit ++ all, subagent_block);
     policy.role = .reviewer;
     const reviewer_block = try section_of(&policy);
     defer testing.allocator.free(reviewer_block);
-    try testing.expectEqualStrings(worker_head ++ limit ++
+    try testing.expectEqualStrings(subagent_head ++ limit ++
         "deny exec git push *  (the parent merges)\nask exec npm publish *\n" ++
         "</security_policy>\n", reviewer_block);
 }
@@ -359,7 +359,7 @@ test "policy_guide_once: the first refusal by a rule gets the guide line" {
     var guide: Guide = .{};
     try testing.expectEqualStrings(GUIDE, guide.line("deny exec rm *", false, true).?);
     try testing.expect(guide.line("deny exec rm *", false, true) == null);
-    try testing.expectEqualStrings(GUIDE_WORKER, guide.line("deny exec curl *", true, true).?);
+    try testing.expectEqualStrings(GUIDE_SUBAGENT, guide.line("deny exec curl *", true, true).?);
     try testing.expect(guide.line("deny exec x *", false, false) == null);
 }
 

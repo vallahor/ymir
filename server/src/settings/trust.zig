@@ -20,7 +20,7 @@
 //! - a client of the host's local Unix socket at a level that permits the admin methods, with
 //!   the create key `x-ymir/invocation-trust-root` (what `ymir -p --trust DIR` sends): only the
 //!   session that it creates. The session ends with that connection, and a reopen is untrusted;
-//! - the host, for a worker: the parent session's trust (`YMIR_TRUST`) and its accepted hosts
+//! - the host, for a subagent: the parent session's trust (`YMIR_TRUST`) and its accepted hosts
 //!   (`YMIR_TRUST_HOSTS`, a JSON list, or null for every host).
 //!
 //! Limits:
@@ -387,7 +387,7 @@ pub fn reference_consent(
 }
 
 /// The one effective trust of the tree of `folder`, for the read before a session, the
-/// session's settings and a worker's: the store of `state_root` and the process roots; then,
+/// session's settings and a subagent's: the store of `state_root` and the process roots; then,
 /// for a private state (not `HOME/.ymir`), the explicit consent of the HOME store with its
 /// accepted hosts. A store that gave no answer stays a refusal: it is never read again as
 /// another store.
@@ -413,9 +413,9 @@ pub fn effective(
 pub const HOSTS_BYTES_MAX: u32 = 64 * 1024;
 
 /// `hosts` when its JSON text (`write_hosts`) is in the bounds of `decode_hosts`, else none.
-/// A list over a bound is refused whole, as a worker refuses its parent's list. A cut list
+/// A list over a bound is refused whole, as a subagent refuses its parent's list. A cut list
 /// would be a part that the user did not see as such. Each reader applies this before it keeps
-/// the list, so the session, its parent's note and its workers get the same list.
+/// the list, so the session, its parent's note and its subagents get the same list.
 fn bounded_hosts(hosts: []const []const u8) []const []const u8 {
     if (hosts.len > layers.SHARED_HOSTS_MAX) return &.{};
     var counter: std.Io.Writer.Discarding = .init(&.{});
@@ -424,7 +424,7 @@ fn bounded_hosts(hosts: []const []const u8) []const []const u8 {
 }
 
 /// The accepted `net_allow` hosts as JSON: a list, or null for every host. The host passes
-/// them on to the session's workers.
+/// them on to the session's subagents.
 pub fn write_hosts(out: *std.Io.Writer, hosts: ?[]const []const u8) std.Io.Writer.Error!void {
     const list = hosts orelse return out.writeAll("null");
     try out.writeByte('[');

@@ -62,7 +62,7 @@ pub const ItemKind = enum {
     mail,
     compaction,
     reference,
-    worker,
+    subagent,
     @"x-ymir/custom",
 };
 pub const EventType = enum {
@@ -132,12 +132,12 @@ pub const Author = struct {
     /// "local", "link:<id>", "session:<id>" or "agent".
     via: []const u8,
 
-    /// The author `via` of a prompt that an agent wrote (a worker's task).
+    /// The author `via` of a prompt that an agent wrote (a subagent's task).
     pub const AGENT_VIA = "agent";
     /// The author `via` prefix of a text that another session sent.
     pub const SESSION_VIA_PREFIX = "session:";
 
-    /// True when `via` identifies an agent-authored prompt (a worker task or another session).
+    /// True when `via` identifies an agent-authored prompt (a subagent task or another session).
     pub fn is_agent_via(via: []const u8) bool {
         return std.mem.eql(u8, via, AGENT_VIA) or
             std.mem.startsWith(u8, via, SESSION_VIA_PREFIX);
@@ -154,7 +154,7 @@ pub const ParentRef = struct {
 };
 
 pub const RunInfo = struct {
-    supervisor: []const u8,
+    orchestrator: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
     state: []const u8,
@@ -474,7 +474,7 @@ pub const ReferenceData = struct {
     summary: ?[]const u8 = null,
 };
 
-pub const WorkerData = struct {
+pub const SubagentData = struct {
     session: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
@@ -494,7 +494,7 @@ pub fn ItemData(comptime kind: ItemKind) type {
         .mail => MailData,
         .compaction => CompactionData,
         .reference => ReferenceData,
-        .worker => WorkerData,
+        .subagent => SubagentData,
         .@"x-ymir/custom" => XCustomData,
     };
 }
@@ -566,7 +566,7 @@ pub const MailEntry = struct {
     pub const omit_empty = .{ "hops", "refs" };
 };
 
-pub const WorkerPlanSummary = struct {
+pub const SubagentPlanSummary = struct {
     id: i64,
     title: []const u8 = "",
     state: []const u8 = "",
@@ -580,12 +580,12 @@ pub const WorkerPlanSummary = struct {
     };
 };
 
-/// Thinking/effort level of a worker run on the wire.
-pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
+/// Thinking/effort level of a subagent run on the wire.
+pub const SubagentEffort = enum { adaptive, off, low, medium, high, xhigh };
 
-/// The workflow progress of a workflow run on `WorkerInfo.workflow`: its name and last
+/// The workflow progress of a workflow run on `SubagentInfo.workflow`: its name and last
 /// `workflow_step` row.
-pub const WorkerWorkflow = struct {
+pub const SubagentWorkflow = struct {
     name: []const u8 = "",
     step: u32 = 0,
     verb: []const u8 = "",
@@ -594,13 +594,13 @@ pub const WorkerWorkflow = struct {
     pub const omit_empty = .{ "name", "step", "verb", "state", "reason" };
 };
 
-pub const WorkerInfo = struct {
+pub const SubagentInfo = struct {
     session: []const u8,
     state: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
     model: []const u8 = "",
-    effort: ?WorkerEffort = null,
+    effort: ?SubagentEffort = null,
     usage: ?Usage = null,
     name: []const u8 = "",
     task: []const u8 = "",
@@ -626,9 +626,9 @@ pub const WorkerInfo = struct {
     base: []const u8 = "",
     result: []const u8 = "",
     @"error": []const u8 = "",
-    plan_summary: ?WorkerPlanSummary = null,
+    plan_summary: ?SubagentPlanSummary = null,
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
-    workflow: ?WorkerWorkflow = null,
+    workflow: ?SubagentWorkflow = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
     pub const omit_empty = .{
@@ -758,7 +758,7 @@ pub const InboxUpdatedData = struct {
     pub const omit_empty = .{"items"};
 };
 
-pub const WorkerUpdatedData = WorkerInfo;
+pub const SubagentUpdatedData = SubagentInfo;
 
 pub const RetryStatus = struct {
     attempt: i64,
@@ -822,8 +822,8 @@ pub const UsageCount = struct {
     calls: i64,
 };
 
-/// One model call or one run end of a worker run, with the running totals of the run and of
-/// its worker tree (every run under the same session). Each limit plugin gets the same object;
+/// One model call or one run end of a subagent run, with the running totals of the run and of
+/// its subagent tree (every run under the same session). Each limit plugin gets the same object;
 /// no event sends it.
 pub const UsageData = struct {
     run: []const u8,
@@ -831,7 +831,7 @@ pub const UsageData = struct {
     /// The parent run id, or `sup:<session>`.
     parent: []const u8,
     /// The run's registered name; empty: none.
-    worker: []const u8,
+    subagent: []const u8,
     model: []const u8,
     point: UsagePoint,
     /// The call; at a run end, all zero.
@@ -908,7 +908,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"request.resolved" => RequestResolvedData,
         .@"settings.updated" => SettingsUpdatedData,
         .@"inbox.updated" => InboxUpdatedData,
-        .@"subagent.updated" => WorkerUpdatedData,
+        .@"subagent.updated" => SubagentUpdatedData,
         .@"presence.updated" => []const Presence,
         .@"status.updated" => StatusUpdatedData,
         .@"stats.updated" => StatsUpdatedData,
@@ -1133,7 +1133,7 @@ pub const Snapshot = struct {
     queue: []const QueueEntry = &.{},
     requests: []const Request = &.{},
     settings: []const SettingValue = &.{},
-    workers: []const WorkerInfo = &.{},
+    subagents: []const SubagentInfo = &.{},
     presence: []const Presence = &.{},
     history_cursor: ?[]const u8 = null,
     @"x-ymir/skills": []const SnapshotSkill = &.{},
@@ -1143,7 +1143,7 @@ pub const Snapshot = struct {
         "queue",
         "requests",
         "settings",
-        "workers",
+        "subagents",
         "presence",
         "x-ymir/skills",
     };
@@ -1297,7 +1297,7 @@ pub const BacklogItem = struct {
     done_ref: []const u8 = "",
     /// The session or run that added the item.
     source: []const u8 = "",
-    /// The worker run assigned to this item, if any.
+    /// The subagent run assigned to this item, if any.
     run: []const u8 = "",
     /// Optional priority rank (higher first).
     rank: i64 = 0,
@@ -1909,13 +1909,13 @@ pub const AttachParams = struct {
     pub const omit_empty = .{"summary"};
 };
 
-pub const WorkersListResult = struct {
-    workers: []const WorkerInfo = &.{},
-    pub const omit_empty = .{"workers"};
+pub const SubagentsListResult = struct {
+    subagents: []const SubagentInfo = &.{},
+    pub const omit_empty = .{"subagents"};
 };
 
-pub const WorkersStartParams = struct {
-    /// The supervisor's session.
+pub const SubagentsStartParams = struct {
+    /// The orchestrator's session.
     session: []const u8,
     task: []const u8,
     plan: ?i64 = null,
@@ -1923,9 +1923,9 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
-/// `subagents/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
-pub const WorkersSetModelParams = struct {
-    /// The worker's own session (its run id).
+/// `subagents/set_model`: the user's pick for a subagent; at least one of `model` and `thinking`.
+pub const SubagentsSetModelParams = struct {
+    /// The subagent's own session (its run id).
     session: []const u8,
     /// `provider/id`.
     model: ?[]const u8 = null,
@@ -1942,8 +1942,8 @@ pub const PlanStep = struct {
     step: i64,
     title: []const u8,
     state: []const u8,
-    /// The worker's session.
-    worker: ?[]const u8 = null,
+    /// The subagent's session.
+    subagent: ?[]const u8 = null,
 };
 
 pub const Plan = struct {
@@ -2313,8 +2313,8 @@ pub const LineRange = struct {
 
 pub const FsReadParams = struct {
     session: []const u8,
-    /// Optional worker run id: read relative to that worker's worktree.
-    worker: ?[]const u8 = null,
+    /// Optional subagent run id: read relative to that subagent's worktree.
+    subagent: ?[]const u8 = null,
     path: []const u8,
     range: ?ByteRange = null,
     line_range: ?LineRange = null,
@@ -2370,8 +2370,8 @@ pub const VcsDiffParams = struct {
     session: []const u8,
     path: ?[]const u8 = null,
     against: ?[]const u8 = null,
-    /// Optional worker run id: diff that worker's worktree against its base (or `against`).
-    worker: ?[]const u8 = null,
+    /// Optional subagent run id: diff that subagent's worktree against its base (or `against`).
+    subagent: ?[]const u8 = null,
     /// Return only per-file line counts without patch bodies or syntax highlights.
     stats_only: bool = false,
     pub const omit_empty = .{"stats_only"};
@@ -2471,13 +2471,13 @@ pub const XDirtyWorktree = struct {
 };
 
 pub const XHostSummaryResult = struct {
-    active_workers: []const WorkerInfo = &.{},
-    cleanup_workers: []const WorkerInfo = &.{},
+    active_subagents: []const SubagentInfo = &.{},
+    cleanup_subagents: []const SubagentInfo = &.{},
     dirty_worktrees: []const XDirtyWorktree = &.{},
     caches: []const XCacheSummary = &.{},
     reclaimable_bytes: i64 = 0,
     pub const omit_empty = .{
-        "active_workers", "cleanup_workers", "dirty_worktrees", "caches", "reclaimable_bytes",
+        "active_subagents", "cleanup_subagents", "dirty_worktrees", "caches", "reclaimable_bytes",
     };
 };
 
@@ -2493,36 +2493,36 @@ pub const XHostClosingParams = struct {
     close_clients: bool = false,
 };
 
-pub const XWorkerCleanupAction = enum { plan, keep, retry, discard };
+pub const XSubagentCleanupAction = enum { plan, keep, retry, discard };
 
-pub const XWorkerCleanupParams = struct {
-    action: XWorkerCleanupAction,
+pub const XSubagentCleanupParams = struct {
+    action: XSubagentCleanupAction,
     runs: []const []const u8 = &.{},
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     pub const omit_empty = .{"runs"};
 };
 
-/// The app's Settings > Workers: runs at once over every tree (`global`) and in one main
+/// The app's Settings > Subagents: runs at once over every tree (`global`) and in one main
 /// session's tree (`session`), each 1 to 64. `missing`: write them only to the projects that
 /// have none yet (the app's first write at its start).
-pub const XWorkerLimitsParams = struct {
+pub const XSubagentLimitsParams = struct {
     global: u32,
     session: u32,
     missing: bool = false,
 };
 
-pub const XWorkerCleanupPlanItem = struct {
+pub const XSubagentCleanupPlanItem = struct {
     run_id: []const u8,
     path: []const u8,
     branch: []const u8 = "",
     pub const omit_empty = .{"branch"};
 };
 
-pub const XWorkerCleanupResult = struct {
+pub const XSubagentCleanupResult = struct {
     ended: []const []const u8 = &.{},
     failed: []const u8 = "",
-    plan: []const XWorkerCleanupPlanItem = &.{},
+    plan: []const XSubagentCleanupPlanItem = &.{},
     pub const omit_empty = .{ "ended", "failed", "plan" };
 };
 
@@ -2610,13 +2610,13 @@ pub const method_types = [_]MethodTypes{
     types("session/revert", RevertParams, SeqResult),
     types("session/unrevert", MutateParams, SeqResult),
     types("context/attach", AttachParams, ItemResult),
-    types("subagents/list", SessionParams, WorkersListResult),
-    types("subagents/start", WorkersStartParams, SessionIdResult),
+    types("subagents/list", SessionParams, SubagentsListResult),
+    types("subagents/start", SubagentsStartParams, SessionIdResult),
     types("subagents/resume", SessionParams, Empty),
     types("subagents/pause", SessionParams, Empty),
     types("subagents/cancel", SessionParams, Empty),
     types("subagents/discard", SessionParams, Empty),
-    types("subagents/set_model", WorkersSetModelParams, Empty),
+    types("subagents/set_model", SubagentsSetModelParams, Empty),
     types("plan/read", PlanReadParams, PlanReadResult),
     types("inbox/list", SessionParams, InboxResult),
     types("inbox/release", InboxReleaseParams, SeqResult),
@@ -2677,8 +2677,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
     types("x-ymir/host/shutdown", XHostShutdownParams, XHostShutdownResult),
     types("x-ymir/host/closing", XHostClosingParams, null),
-    types("x-ymir/subagents/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
-    types("x-ymir/subagents/limits", XWorkerLimitsParams, Empty),
+    types("x-ymir/subagents/cleanup", XSubagentCleanupParams, XSubagentCleanupResult),
+    types("x-ymir/subagents/limits", XSubagentLimitsParams, Empty),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
 };
 
@@ -3006,35 +3006,35 @@ test "protocol: plugins add no event type: no event name holds plugin" {
     }
 }
 
-test "protocol: WorkerInfo has no net member and round-trips without net" {
+test "protocol: SubagentInfo has no net member and round-trips without net" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expect(!@hasField(WorkerInfo, "net"));
+    try testing.expect(!@hasField(SubagentInfo, "net"));
     const json = "{\"session\":\"yw_1\",\"state\":\"running\",\"task\":\"build\"}";
-    const decoded = try codec.decode(WorkerInfo, arena, json, null);
+    const decoded = try codec.decode(SubagentInfo, arena, json, null);
     try testing.expectEqualStrings("yw_1", decoded.session);
     try testing.expectEqualStrings("running", decoded.state);
     try testing.expectEqualStrings("build", decoded.task);
     try expect_json(json, decoded);
 }
 
-test "protocol: WorkerInfo round-trips with and without workflow" {
+test "protocol: SubagentInfo round-trips with and without workflow" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expect(@hasField(WorkerInfo, "workflow"));
+    try testing.expect(@hasField(SubagentInfo, "workflow"));
     const without = "{\"session\":\"yw_1\",\"state\":\"running\"}";
-    const decoded_without = try codec.decode(WorkerInfo, arena, without, null);
+    const decoded_without = try codec.decode(SubagentInfo, arena, without, null);
     try expect_json(without, decoded_without);
 
     const with_wf =
         "{\"session\":\"yw_wf\",\"state\":\"running\",\"agent\":\"workflow\"," ++
         "\"role\":\"workflow\",\"workflow\":{\"name\":\"deploy\",\"step\":4," ++
         "\"verb\":\"check\",\"state\":\"failed\",\"reason\":\"the check failed\"}}";
-    const decoded = try codec.decode(WorkerInfo, arena, with_wf, null);
+    const decoded = try codec.decode(SubagentInfo, arena, with_wf, null);
     try testing.expectEqualStrings("yw_wf", decoded.session);
     try expect_json(with_wf, decoded);
 }

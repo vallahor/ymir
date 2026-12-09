@@ -209,10 +209,10 @@ pub const Probe = struct {
     }
 };
 
-/// Maximum automatic failover rotations for a single worker run.
+/// Maximum automatic failover rotations for a single subagent run.
 pub const FAILOVER_ROTATIONS_MAX: u8 = 8;
 
-/// Optional resolver returning a workflow's high-level routing intent for a worker run.
+/// Optional resolver returning a workflow's high-level routing intent for a subagent run.
 /// Never touches raw API keys or slot IDs.
 pub const RoutingIntentResolver = struct {
     context: *anyopaque,
@@ -235,11 +235,11 @@ pub const RoutingIntentResolver = struct {
 pub const Failover = struct {
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    /// Optional default batch for workers without a workflow routing intent.
+    /// Optional default batch for subagents without a workflow routing intent.
     default_batch: []const u8 = "",
     /// Optional per-run workflow routing intent resolver (clamped by `policy.safety_cap`).
     routing_intent: ?RoutingIntentResolver = null,
-    /// Maximum automatic model/effort rotations for one worker run.
+    /// Maximum automatic model/effort rotations for one subagent run.
     max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
 };
 
@@ -298,7 +298,7 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 /// an approval.
 pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without a " ++
     "kind=review entry, so its report is not an approval. Resume the reviewer to record its " ++
-    "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
+    "verdict: tools.subagent{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
 
@@ -321,7 +321,7 @@ fn record_branch_end(scheduler: *Scheduler, index: u32) void {
     if (branch_name.len == 0) return;
     const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
     branch_ledger.record_run_end(scheduler.db, run.id, branch_name, tip, ahead, now) catch |err| {
-        std.log.warn("workers: branch ledger record for {s} failed: {t}", .{ run.id, err });
+        std.log.warn("subagents: branch ledger record for {s} failed: {t}", .{ run.id, err });
     };
 }
 
@@ -341,7 +341,7 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const existing = (branch_ledger.get(scheduler.db, arena, run.of) catch |err| {
-        std.log.warn("workers: branch row for {s} was not read: {t}", .{ run.of, err });
+        std.log.warn("subagents: branch row for {s} was not read: {t}", .{ run.of, err });
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
@@ -356,7 +356,7 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
         summary,
         now,
     ) catch |err| {
-        std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
+        std.log.warn("subagents: branch verdict for {s} by {s} failed: {t}", .{
             run.of, run.id, err,
         });
     };
@@ -364,7 +364,7 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
 
 fn review_summary(db: db_module.Db, arena: std.mem.Allocator, run: *const Run) []const u8 {
     const raw_opt = db_module.result_get(db, arena, run) catch |err| {
-        std.log.warn("workers: result of {s} was not read: {t}", .{ run.id, err });
+        std.log.warn("subagents: result of {s} was not read: {t}", .{ run.id, err });
         return run.result;
     };
     if (raw_opt) |raw| {
@@ -476,17 +476,17 @@ const CauseNext = union(enum) {
 const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
     .none = .none,
     .done = .none,
-    .quota = .{ .text = "wait for the quota reset, then worker resume" },
-    .login = .{ .text = "log in to the provider, then worker resume" },
+    .quota = .{ .text = "wait for the quota reset, then subagent resume" },
+    .login = .{ .text = "log in to the provider, then subagent resume" },
     .overload = .resume_id,
     .connection = .resume_id,
     .provider = .resume_id,
-    .step_limit = .{ .text = "resume it to continue (worker resume)" },
+    .step_limit = .{ .text = "resume it to continue (subagent resume)" },
     .crash = .{
         .text = "read its error; resume it once the cause is fixed, or do the task another way",
     },
     .host_restart = .resume_id,
-    .context_limit = .{ .text = "start a fresh worker from brief_of{id}" },
+    .context_limit = .{ .text = "start a fresh subagent from brief_of{id}" },
     .tool = .{
         .text = "read its error; resume it once the cause is fixed, or do the task another way",
     },
@@ -520,7 +520,7 @@ fn end_text_write(
     // The notice has always shown 0/1. The event keeps the actual process code if known.
     const code: i64 = if (event.status == .failed) 1 else event.exit;
     try w.print(
-        "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
+        "[ymir_subagent {s}] **{t}** (runId `{s}`, exit {d})",
         .{ head, run.role, event.run, code },
     );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
@@ -537,7 +537,7 @@ fn end_text_write(
         .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
         .transient => try w.print(
             "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
-                "stays down. Resume it (worker resume) once what kills it is fixed, or do its " ++
+                "stays down. Resume it (subagent resume) once what kills it is fixed, or do its " ++
                 "task another way.",
             .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) },
         ),
@@ -565,7 +565,7 @@ fn end_text_write(
                 .none => {},
                 .text => |next| try w.print("\nNext: {s}", .{next}),
                 .resume_id => try w.print(
-                    "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}",
+                    "\nNext: resume it: subagent{{action=\"resume\", id=\"{s}\"}}",
                     .{run.id},
                 ),
             }
@@ -641,7 +641,7 @@ pub fn nudge_text(
     last: []const u8,
 ) error{OutOfMemory}![]u8 {
     const name_space: []const u8 = if (run.name.len != 0) " " else "";
-    return gpa.print("[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
+    return gpa.print("[ymir_subagent no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
         "report_nudge\n" ++
         "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
         "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
@@ -739,7 +739,7 @@ pub fn deinit(scheduler: *Scheduler) void {
         else
             "its last change is";
         std.log.warn(
-            "workers: run {s} did not reach project.db before the close: {s} lost",
+            "subagents: run {s} did not reach project.db before the close: {s} lost",
             .{ entry.run.id, what },
         );
     }
@@ -783,7 +783,7 @@ pub fn resume_release(scheduler: *Scheduler, index: u32) void {
     const held = scheduler.resumes_held.swapRemove(position);
     defer scheduler.gpa.free(held.text);
     scheduler.send(.{ .@"resume" = .{ .run = index, .text = held.text } }) catch |err|
-        std.log.warn("workers: the held resume of run {d} did not go: {t}", .{ index, err });
+        std.log.warn("subagents: the held resume of run {d} did not go: {t}", .{ index, err });
 }
 
 /// The reasons of the last start that a limit refused.
@@ -952,7 +952,7 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
             f.@"error",
             now_ms,
         ) catch |err| blk: {
-            std.log.warn("workers: failover check for run {d} failed: {t}", .{ index, err });
+            std.log.warn("subagents: failover check for run {d} failed: {t}", .{ index, err });
             break :blk .none;
         };
         switch (outcome) {
@@ -969,7 +969,7 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
         }
     }
     scheduler.actor.receive(effective_msg, now_ms, &effects) catch |err| {
-        std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
+        std.log.warn("subagents: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
     scheduler.actor.count_active(now_ms);
     if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
@@ -981,7 +981,7 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
         scheduler.run_effect(effect, null) catch |err| {
             // A failed row write was logged once and marked unsaved by `persist`.
             if (effect == .persist) continue;
-            std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
+            std.log.warn("subagents: an effect of the end of run {d} failed: {t}", .{ index, err });
         };
     }
 }
@@ -1002,7 +1002,7 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
         answer,
     )) |_| true else |err| written: {
         if (!logged) std.log.warn(
-            "workers: the answer of run {s} did not reach project.db: {t}; it is written again " ++
+            "subagents: the answer of run {s} did not reach project.db: {t}; it is written again " ++
                 "on a later tick",
             .{ entry.run.id, err },
         );
@@ -1013,7 +1013,7 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
     entry.answer_unsaved = null;
     if (written) return;
     entry.answer_unsaved = gpa.dupe(u8, answer[0..answer_kept_len(answer)]) catch |err| {
-        std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
+        std.log.warn("subagents: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
         return;
     };
 }
@@ -1031,7 +1031,7 @@ fn turn_answer_put(scheduler: *Scheduler, index: u32, text: []const u8, nudged: 
     if (!nudged) return scheduler.answer_put(index, text);
     const gpa = scheduler.gpa;
     const read = scheduler.answer_read(gpa, index) catch |err| read: {
-        std.log.warn("workers: the answer of run {d} was not read: {t}", .{ index, err });
+        std.log.warn("subagents: the answer of run {d} was not read: {t}", .{ index, err });
         break :read null;
     };
     const before = read orelse return scheduler.answer_put(index, text);
@@ -1068,7 +1068,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     if (run.role != .reviewer and level > actor_module.NEST_MAX) {
         const text = std.mem.print(
             &scheduler.refused_buffer,
-            "workers nest at most {d} levels: {s} is at level {d}",
+            "subagents nest at most {d} levels: {s} is at level {d}",
             .{ actor_module.NEST_MAX, run.parent, level - 1 },
         ) catch scheduler.refused_buffer[0..0];
         scheduler.refused_len = @intCast(text.len);
@@ -1105,7 +1105,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
                 .@"error" = text,
             } }) catch |send_err|
                 std.log.warn(
-                    "workers: the start failure of run {d} was not sent: {t}",
+                    "subagents: the start failure of run {d} was not sent: {t}",
                     .{ index, send_err },
                 );
         }
@@ -1115,7 +1115,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     const added = scheduler.actor.get(index);
     const at = scheduler.clock.wall_ms();
     db_module.event_add(scheduler.db, at, added.id, .start, added.task) catch |err|
-        std.log.warn("workers: the start event of {s} was not written: {t}", .{ added.id, err });
+        std.log.warn("subagents: the start event of {s} was not written: {t}", .{ added.id, err });
     return index;
 }
 
@@ -1136,14 +1136,14 @@ pub fn refresh_limits(scheduler: *Scheduler) Error!void {
     try scheduler.run_effects(&effects, null);
 }
 
-/// Reads the user's limits (kv `limits`: Settings > Workers) and active tree limits (kv `trees`)
+/// Reads the user's limits (kv `limits`: Settings > Subagents) and active tree limits (kv `trees`)
 /// before the slots are filled, so a change holds at the next tick without a restart. A read
 /// that fails keeps the limits that held.
 fn limits_step(scheduler: *Scheduler) void {
     var buffer: [1024]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = limits_module.read(scheduler.db, fixed.allocator()) catch |err| {
-        std.log.warn("workers: the limits were not read: {t}", .{err});
+        std.log.warn("subagents: the limits were not read: {t}", .{err});
         return;
     };
     scheduler.actor.config.slots_max = value.global;
@@ -1156,7 +1156,7 @@ fn trees_step(scheduler: *Scheduler) void {
     var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer scratch.deinit();
     const existing = limits_module.trees_read(scheduler.db, scratch.allocator()) catch |err| {
-        std.log.warn("workers: the tree limits were not read: {t}", .{err});
+        std.log.warn("subagents: the tree limits were not read: {t}", .{err});
         return;
     };
     if (existing.len == 0) {
@@ -1200,7 +1200,7 @@ fn trees_step(scheduler: *Scheduler) void {
         live_buf[0..live_len],
         plan_ended,
     ) catch |err| {
-        std.log.warn("workers: the tree limits step failed: {t}", .{err});
+        std.log.warn("subagents: the tree limits step failed: {t}", .{err});
         next_arena.deinit();
         return;
     };
@@ -1211,18 +1211,18 @@ fn trees_step(scheduler: *Scheduler) void {
 
 fn open_planner_for_limits(arena: std.mem.Allocator, root: []const u8) ?Db {
     const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch |err| {
-        std.log.warn("workers: planner.db path failed for tree limits: {t}", .{err});
+        std.log.warn("subagents: planner.db path failed for tree limits: {t}", .{err});
         return null;
     };
     const path = arena.dupeSentinel(u8, file, 0) catch |err| {
-        std.log.warn("workers: planner.db path alloc failed for tree limits: {t}", .{err});
+        std.log.warn("subagents: planner.db path alloc failed for tree limits: {t}", .{err});
         return null;
     };
     var refusal: store.Refusal = .{};
     return store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
         error.CantOpen => null,
         else => {
-            std.log.warn("workers: planner.db did not open for tree limits: {t}", .{err});
+            std.log.warn("subagents: planner.db did not open for tree limits: {t}", .{err});
             return null;
         },
     };
@@ -1247,7 +1247,7 @@ pub fn ensure_persisted(scheduler: *Scheduler, index: u32, stage: []const u8) bo
     if (entry.dirty or entry.unsaved or entry.saved == null) {
         scheduler.persist(index) catch |err| {
             std.log.warn(
-                "workers: {s} save of {s} failed: {t}",
+                "subagents: {s} save of {s} failed: {t}",
                 .{ stage, entry.run.id, err },
             );
             return entry.saved != null and entry.run.attempts > 1;
@@ -1281,7 +1281,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         },
         .spawn => |index| {
             const entry = &scheduler.actor.entries.items[index];
-            // A worker runner reads its row from project.db at startup. Flush any deferred or
+            // A subagent runner reads its row from project.db at startup. Flush any deferred or
             // failed save first, and never spawn a run whose latest row is not committed.
             if (!scheduler.ensure_persisted(index, "pre-spawn")) {
                 entry.run.state = .queued;
@@ -1323,14 +1323,14 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
 }
 
 /// Asks the limit plugins about a start. A run its session starts is `run_start`; a run
-/// that another run starts is `worker_start`. A `stop` at a start is a `refuse`.
+/// that another run starts is `start_subagent`. A `stop` at a start is a `refuse`.
 fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
     const hook = scheduler.options.limit orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const by_session = std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX);
-    const kind: limit_module.RequestKind = if (by_session) .run_start else .worker_start;
+    const kind: limit_module.RequestKind = if (by_session) .run_start else .start_subagent;
     const session = if (by_session)
         run.parent[actor_module.SESSION_PREFIX.len..]
     else if (scheduler.actor.find(run.parent)) |parent|
@@ -1341,7 +1341,7 @@ fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
         .run = run.id,
         .session = session,
         .parent = run.parent,
-        .worker = run.name,
+        .subagent = run.name,
         .model = run.model,
         .task = run.task,
     }, null);
@@ -1376,7 +1376,7 @@ fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Erro
         .run = run.id,
         .session = scheduler.actor.session_of(index),
         .parent = run.parent,
-        .worker = run.name,
+        .subagent = run.name,
         .model = run.model,
         .point = switch (point) {
             .call => .call,
@@ -1478,7 +1478,7 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
         entry.answer_unsaved,
     ) catch |err| {
         if (!entry.unsaved) std.log.warn(
-            "workers: run {s} ({t}) did not reach project.db: {t}; it is written again on a " ++
+            "subagents: run {s} ({t}) did not reach project.db: {t}; it is written again on a " ++
                 "later tick",
             .{ entry.run.id, entry.run.state, err },
         );
@@ -1511,7 +1511,7 @@ fn status_refresh(scheduler: *Scheduler, index: u32) void {
             call,
             run.parent,
         ) catch |err| asks: {
-            std.log.warn("workers: the call {d} of {s} was not read: {t}", .{ call, run.id, err });
+            std.log.warn("subagents: the call {d} of {s} was not read: {t}", .{ call, run.id, err });
             break :asks false;
         };
     }
@@ -1528,7 +1528,7 @@ fn status_refresh(scheduler: *Scheduler, index: u32) void {
         error.WriteFailed => {},
     };
     db_module.event_add(scheduler.db, now, run.id, .status, w.buffered()) catch |err| {
-        std.log.warn("workers: the status event of {s} was not written: {t}", .{ run.id, err });
+        std.log.warn("subagents: the status event of {s} was not written: {t}", .{ run.id, err });
     };
 }
 
@@ -1547,7 +1547,7 @@ fn end_event(scheduler: *Scheduler, index: u32) void {
     };
     const text = if (run.state == .done) run.result else run.@"error";
     db_module.event_add(scheduler.db, scheduler.clock.wall_ms(), run.id, kind, text) catch |err|
-        std.log.warn("workers: the end event of {s} was not written: {t}", .{ run.id, err });
+        std.log.warn("subagents: the end event of {s} was not written: {t}", .{ run.id, err });
 }
 
 /// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
@@ -1569,19 +1569,19 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
     var db = store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
         error.CantOpen => return .{},
         else => {
-            std.log.warn("workers: planner.db did not open for {s}: {t}", .{ run.id, err });
+            std.log.warn("subagents: planner.db did not open for {s}: {t}", .{ run.id, err });
             return .{};
         },
     };
     defer db.close();
     var facts: PlanFacts = .{};
     facts.progress = progress.terminal_text(arena, db, run) catch |err| text: {
-        std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
+        std.log.warn("subagents: the plan progress of {s} was not read: {t}", .{ run.id, err });
         break :text "";
     };
     if (run.role == .reviewer or run.of.len > 0) {
         const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
-            std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
+            std.log.warn("subagents: the verdict of {s} was not read: {t}", .{ run.id, err });
             break :verdict null;
         };
         if (verdict) |given| {
@@ -1594,7 +1594,7 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
         }
         if (facts.verdict == null and run.of.len > 0) {
             const row = branch_ledger.get(scheduler.db, arena, run.of) catch |err| row: {
-                std.log.warn("workers: branch verdict for {s} was not read: {t}", .{ run.of, err });
+                std.log.warn("subagents: branch verdict for {s} was not read: {t}", .{ run.of, err });
                 break :row null;
             };
             if (row) |found| {
@@ -1618,12 +1618,12 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
 fn tell(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
-    // The parent is a run id or `sup:<session>`: the session's own workers report to it.
+    // The parent is a run id or `sup:<session>`: the session's own subagents report to it.
     // Past a parent that failed or died, the nearest live ancestor hears it.
     const recipient = scheduler.actor.report_to(index);
     // An answer that cannot be read does not stop the notice: it then has the result line.
     const stored = scheduler.answer_read(gpa, index) catch |err| stored: {
-        std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
+        std.log.warn("subagents: the answer of run {s} was not read: {t}", .{ run.id, err });
         break :stored null;
     };
     const answer = stored orelse try gpa.dupe(u8, "");
@@ -1696,7 +1696,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
         }
         try fail_points.check(.notice_before_told);
         told_mark(scheduler.db, run.id) catch |err| {
-            const warning = "workers: the told mark of run {s} did not reach project.db: {t}";
+            const warning = "subagents: the told mark of run {s} did not reach project.db: {t}";
             std.log.warn(warning, .{ run.id, err });
             if (mark_needed) return err;
         };
@@ -1721,8 +1721,8 @@ fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injecte
 fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
-    const notice = try gpa.print("[ymir focus] worker {s} drifts ({t}, past its threshold " ++
-        "twice): {s} Read its activity (worker activity id={s}), then steer it back to one " ++
+    const notice = try gpa.print("[ymir focus] subagent {s} drifts ({t}, past its threshold " ++
+        "twice): {s} Read its activity (subagent activity id={s}), then steer it back to one " ++
         "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
         "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
     defer gpa.free(notice);
@@ -1742,8 +1742,8 @@ fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
 fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
-    const notice = try gpa.print("[ymir] worker {s} has said nothing for {d} min while no " ++
-        "tool runs (stalled): check on it (worker status), steer or cancel it.", .{
+    const notice = try gpa.print("[ymir] subagent {s} has said nothing for {d} min while no " ++
+        "tool runs (stalled): check on it (subagent status), steer or cancel it.", .{
         run.id,
         @divExact(Actor.STALL_MS, std.time.ms_per_min),
     });
@@ -1809,7 +1809,7 @@ fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
         entry.child_history = if (has_child) .some else .none;
     }
     if (entry.child_history != .some) return;
-    const name = if (run.name.len > 0) run.name else "worker";
+    const name = if (run.name.len > 0) run.name else "subagent";
     const text = try scheduler.gpa.print(
         "{s} ({s}): idle {d} min, 0 running children",
         .{ name, run.id, minutes },
@@ -1852,7 +1852,7 @@ pub fn check_mail(scheduler: *Scheduler) Error!void {
             .message => 0,
             .children => if (run.wait_any_child) 0 else continue,
             .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
-            .none, .worker, .timer, .typed, .paused, .limit => continue,
+            .none, .subagent, .timer, .typed, .paused, .limit => continue,
         };
         const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
         const sender = (try db_module.mail_pending(
@@ -1873,7 +1873,7 @@ fn check_typed_waits(scheduler: *Scheduler) void {
         const run = scheduler.actor.get(index);
         if (run.state != .sleeping or run.wait_kind != .typed) continue;
         scheduler.check_typed_wait(index, now) catch |err| std.log.warn(
-            "workers: saved wait of run {d} was not checked: {t}",
+            "subagents: saved wait of run {d} was not checked: {t}",
             .{ index, err },
         );
     }
@@ -1923,7 +1923,7 @@ fn adopt_due(scheduler: *Scheduler) void {
     if (now < scheduler.adopt_at_ms) return;
     scheduler.adopt_at_ms = now + ADOPT_CHECK_MS;
     if (scheduler.adopt()) |_| {} else |err| std.log.warn(
-        "workers: the live rows were not adopted: {t}",
+        "subagents: the live rows were not adopted: {t}",
         .{err},
     );
 }
@@ -1955,7 +1955,7 @@ pub fn commands(
     return false;
 }
 
-/// A worker reads its committed picks before the next request. There is no process restart.
+/// A subagent reads its committed picks before the next request. There is no process restart.
 pub fn change_model(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
@@ -1963,11 +1963,11 @@ pub fn change_model(
     id: []const u8,
     change: ModelChange,
 ) Error![]const u8 {
-    // The user (a client's worker picker) may change any worker, as in the reference
-    // (src/worker_host/set_model.odin:114, user_set_model).
+    // The user (a client's subagent picker) may change any subagent, as in the reference
+    // (src/subagent_host/set_model.odin:114, user_set_model).
     const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (!person and !try scheduler.commands(arena, sender, id))
-        return "only the parent or a supervisor of the worker can change its model or effort";
+        return "only the parent or a orchestrator of the subagent can change its model or effort";
     if (try scheduler.slot_label_model_refusal(arena, change.model)) |why| return why;
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);
@@ -2008,7 +2008,7 @@ pub fn rename(
     assert(name.len > 0);
     const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (!person and !try scheduler.commands(arena, sender, id))
-        return "only the parent or a supervisor of the worker can rename it";
+        return "only the parent or a orchestrator of the subagent can rename it";
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);
         const next = try scheduler.gpa.dupe(u8, name);
@@ -2183,7 +2183,7 @@ pub fn check_cancel_guard(
             .refusal = try arena.print(
                 "{s} has {d} turns and {d} commits ahead of base; pass force=true and a " ++
                     "non-empty reason=\"...\" to cancel " ++
-                    "(worker{{action=\"cancel\", id=\"{s}\", force=true, reason=\"...\"}})",
+                    "(subagent{{action=\"cancel\", id=\"{s}\", force=true, reason=\"...\"}})",
                 .{ run.id, run.turns, work.commits, run.id },
             ),
         };
@@ -2294,7 +2294,7 @@ fn changed_run(
     if (change.model.len > 0) next.model = try gpa.dupe(u8, change.model);
     if (change.thinking) |level| {
         next.thinking = .from(level);
-        next.thinking_from = .worker_start;
+        next.thinking_from = .start_subagent;
     }
     return next;
 }
@@ -2323,7 +2323,7 @@ fn report_provider_failure(
 ) void {
     if (provider.len == 0) return;
     const slots = pool.list_slots(arena, provider) catch |err| {
-        std.log.warn("workers: list_slots for {s} failed: {t}", .{ provider, err });
+        std.log.warn("subagents: list_slots for {s} failed: {t}", .{ provider, err });
         return;
     };
     const limit_kind: credential_pool.LimitKind = switch (cause) {
@@ -2342,7 +2342,7 @@ fn report_provider_failure(
             continue;
         }
         pool.report_limit(slot.id, limit_kind, until_ms, now_ms, err_text) catch |err| {
-            std.log.warn("workers: report_limit for {s} failed: {t}", .{ slot.id, err });
+            std.log.warn("subagents: report_limit for {s} failed: {t}", .{ slot.id, err });
             continue;
         };
         reported += 1;
@@ -2351,7 +2351,7 @@ fn report_provider_failure(
         for (slots) |slot| {
             if (!slot.enabled) continue;
             pool.report_limit(slot.id, limit_kind, until_ms, now_ms, err_text) catch |err| {
-                std.log.warn("workers: report_limit for {s} failed: {t}", .{ slot.id, err });
+                std.log.warn("subagents: report_limit for {s} failed: {t}", .{ slot.id, err });
                 continue;
             };
         }
@@ -2548,7 +2548,7 @@ fn try_failover(
         scheduler.gpa,
         now_ms,
     ) catch |err| {
-        std.log.warn("workers: credential_pool.resolve_routing failed: {t}", .{err});
+        std.log.warn("subagents: credential_pool.resolve_routing failed: {t}", .{err});
         return .none;
     };
     defer routing.deinit(scheduler.gpa);
@@ -2556,7 +2556,7 @@ fn try_failover(
     switch (routing.selection) {
         .selected => |*route| {
             cfg.pool.release(route.slot.id) catch |err| {
-                std.log.warn("workers: pool release after route pick failed: {t}", .{err});
+                std.log.warn("subagents: pool release after route pick failed: {t}", .{err});
             };
             const new_model = if (route.model.len > 0)
                 try std.fmt.allocPrint(arena, "{s}/{s}", .{ route.provider, route.model })
@@ -2893,7 +2893,7 @@ fn dispatch_inline_background_stage(
     const solo_id = std.fmt.bufPrint(&solo_id_buf, "yw_{x:0>16}", .{hash}) catch unreachable;
 
     var solo_run: Run = .{
-        .role = .worker,
+        .role = .subagent,
         .worktree = wf.worktree,
     };
     errdefer solo_run.deinit(gpa);
@@ -3433,7 +3433,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .run = index,
             .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
         } }) catch |send_err| {
-            std.log.warn("workers: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
+            std.log.warn("subagents: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
         };
         return;
     };
@@ -3460,12 +3460,12 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 return;
             };
             scheduler.persist(index) catch |err| {
-                std.log.warn("workers: inline stage persist for {s} failed: {t}", .{ owner, err });
+                std.log.warn("subagents: inline stage persist for {s} failed: {t}", .{ owner, err });
             };
             if (exec_mode == .inline_background) {
                 scheduler.dispatch_inline_background_stage(index, owner, st) catch |err| {
                     std.log.warn(
-                        "workers: inline_background dispatch for {s} failed: {t}",
+                        "subagents: inline_background dispatch for {s} failed: {t}",
                         .{ owner, err },
                     );
                 };
@@ -3478,7 +3478,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             wf.inline_stage_verb = null;
             wf.set(gpa, "inline_stage_key", "") catch |err| {
                 std.log.warn(
-                    "workers: clear inline_stage_key for {s} failed: {t}",
+                    "subagents: clear inline_stage_key for {s} failed: {t}",
                     .{ owner, err },
                 );
             };
@@ -3494,7 +3494,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .stage => unreachable,
     };
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
-        std.log.warn("workers: workflow turn_ended for {s} failed: {t}", .{ owner, err });
+        std.log.warn("subagents: workflow turn_ended for {s} failed: {t}", .{ owner, err });
     };
 }
 
@@ -3515,7 +3515,7 @@ fn fail_inline_stage(
         .run = index,
         .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
     } }) catch |send_err| {
-        std.log.warn("workers: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
+        std.log.warn("subagents: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
     };
 }
 
@@ -3526,7 +3526,7 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
         if (run.role != .workflow or run.state != .sleeping) continue;
         const idx: u32 = @intCast(i);
         switch (run.wait_kind) {
-            .worker => {
+            .subagent => {
                 const live = if (scheduler.actor.find(run.wait_arg)) |other|
                     scheduler.actor.get(other).state.live()
                 else
@@ -3534,7 +3534,7 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
                 if (!live) {
                     const arg_copy = try scheduler.gpa.dupe(u8, run.wait_arg);
                     defer scheduler.gpa.free(arg_copy);
-                    try scheduler.actor.wake(idx, .{ .worker_ended = arg_copy }, effects);
+                    try scheduler.actor.wake(idx, .{ .subagent_ended = arg_copy }, effects);
                 }
             },
             .children => {
@@ -3709,10 +3709,10 @@ pub fn patch_workflow(
     try scheduler.actor.get(index).set(gpa, "workflow_code", new_code);
     scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err| {
         scheduler.actor.get(index).set(gpa, "workflow_code", old_code) catch |restore_err| {
-            std.log.warn("workers: restore workflow_code failed: {t}", .{restore_err});
+            std.log.warn("subagents: restore workflow_code failed: {t}", .{restore_err});
         };
         scheduler.persist(index) catch |persist_err| {
-            std.log.warn("workers: restore workflow_code persist failed: {t}", .{persist_err});
+            std.log.warn("subagents: restore workflow_code persist failed: {t}", .{persist_err});
         };
         return err;
     };
@@ -3754,7 +3754,7 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
         ) catch unreachable;
         db_module.event_add(scheduler.db, now, run.id, .adopted, text) catch |err| {
             std.log.warn(
-                "workers: the adopted event of run {s} was not written: {t}",
+                "subagents: the adopted event of run {s} was not written: {t}",
                 .{ run.id, err },
             );
         };
@@ -3845,7 +3845,7 @@ fn recovers_review(scheduler: *Scheduler, run: *const Run) Error!bool {
 
 const testing = std.testing;
 
-test "workers scheduler: the end notice: status, result and review come before the answer" {
+test "subagents scheduler: the end notice: status, result and review come before the answer" {
     const review = "{\"reasons\":[\"security: src/auth.zig\"],\"model\":\"p/m\"," ++
         "\"head\":\"0123456789abcdef\",\"verdict\":\"no findings\\nVerdict: approve\"}";
     var run: Run = .{
@@ -3860,15 +3860,15 @@ test "workers scheduler: the end notice: status, result and review come before t
         "subtree: cost unknown (excludes summaries and keepwarm)";
     const done = try end_text(testing.allocator, &run, .{}, "the answer", false, .{});
     defer testing.allocator.free(done);
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
         usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
         "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer", done);
     // A review run without its verdict: the line comes under the head line.
     const unjudged = try end_text(testing.allocator, &run, .{}, "the answer", true, .{});
     defer testing.allocator.free(unjudged);
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
         "\nNo verdict recorded: this review run ended without a kind=review entry, so its " ++
-        "report is not an approval. Resume the reviewer to record its verdict: tools.worker{" ++
+        "report is not an approval. Resume the reviewer to record its verdict: tools.subagent{" ++
         "action=\"resume\", id=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
         "yourself must come from your own review of the diff; it shows as recorded by you." ++
         usage_line, unjudged[0..std.mem.find(u8, unjudged, "\n\nResult").?]);
@@ -3880,7 +3880,7 @@ test "workers scheduler: the end notice: status, result and review come before t
     defer testing.allocator.free(blocked);
     const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
         "remove what blocks it and resume it, or reassign the work\n";
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
         usage_line ++ blocked_head ++ "Result: blocked · 01234567 · no key\n\n", blocked);
     // The branch moved after the review: the line says to review again.
     run.report = .pass;
@@ -3897,7 +3897,7 @@ test "workers scheduler: the end notice: status, result and review come before t
     try testing.expect(!try end_urgent(testing.allocator, &run));
 }
 
-test "workers scheduler: a kept answer is cut at the limit, at the start of a UTF-8 character" {
+test "subagents scheduler: a kept answer is cut at the limit, at the start of a UTF-8 character" {
     const answer = try testing.allocator.alloc(u8, ANSWER_KEPT_BYTES_MAX + 4);
     defer testing.allocator.free(answer);
     @memset(answer, 'a');
@@ -3911,7 +3911,7 @@ test "workers scheduler: a kept answer is cut at the limit, at the start of a UT
     try testing.expectEqual(ANSWER_KEPT_BYTES_MAX - 1, answer_kept_len(answer));
 }
 
-test "workers scheduler: a step limit end notice names step_limit and not provider" {
+test "subagents scheduler: a step limit end notice names step_limit and not provider" {
     const run: Run = .{
         .id = "yw_step",
         .state = .failed,
@@ -3933,12 +3933,12 @@ test "workers scheduler: a step limit end notice names step_limit and not provid
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
     try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)\n") != null,
+        std.mem.find(u8, notice, "Next: resume it to continue (subagent resume)\n") != null,
     );
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
 }
 
-test "workers scheduler: child end mail names cause and deterministic next step" {
+test "subagents scheduler: child end mail names cause and deterministic next step" {
     const Case = struct {
         cause: run_module.EndCause,
         state: run_module.State = .failed,
@@ -3946,17 +3946,17 @@ test "workers scheduler: child end mail names cause and deterministic next step"
     };
     const read_err =
         "read its error; resume it once the cause is fixed, or do the task another way";
-    const resume_c = "resume it: worker{action=\"resume\", id=\"yw_c\"}";
+    const resume_c = "resume it: subagent{action=\"resume\", id=\"yw_c\"}";
     const cases = [_]Case{
-        .{ .cause = .quota, .next = "wait for the quota reset, then worker resume" },
-        .{ .cause = .login, .next = "log in to the provider, then worker resume" },
+        .{ .cause = .quota, .next = "wait for the quota reset, then subagent resume" },
+        .{ .cause = .login, .next = "log in to the provider, then subagent resume" },
         .{ .cause = .overload, .next = resume_c },
         .{ .cause = .connection, .next = resume_c },
         .{ .cause = .provider, .next = resume_c },
-        .{ .cause = .step_limit, .next = "resume it to continue (worker resume)" },
+        .{ .cause = .step_limit, .next = "resume it to continue (subagent resume)" },
         .{ .cause = .crash, .state = .died, .next = read_err },
         .{ .cause = .host_restart, .state = .died, .next = resume_c },
-        .{ .cause = .context_limit, .next = "start a fresh worker from brief_of{id}" },
+        .{ .cause = .context_limit, .next = "start a fresh subagent from brief_of{id}" },
         .{ .cause = .tool, .next = read_err },
         .{ .cause = .other, .next = read_err },
         .{ .cause = .start, .next = read_err },

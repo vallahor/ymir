@@ -28,7 +28,7 @@ pub const Cause = enum {
     Queue_Edit,
     Pending_Ask,
     Provider_Error,
-    Worker_Wait,
+    Subagent_Wait,
     Blocked,
     Plan_Closed,
     Scope_Changed,
@@ -347,7 +347,7 @@ pub fn advance(
     }
     if (complete) return grant.finish(.Completed, .None);
     if (next.step == 0) {
-        if (next.waiting and !next.blocked) return grant.finish(.Waiting, .Worker_Wait);
+        if (next.waiting and !next.blocked) return grant.finish(.Waiting, .Subagent_Wait);
         return grant.finish(.Paused, .Blocked);
     }
     if (grant.remaining == 0) return grant.finish(.Exhausted, .Budget);

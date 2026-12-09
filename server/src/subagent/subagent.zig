@@ -39,7 +39,7 @@ pub const Verb = enum {
     /// One enum switch deriving the canonical `Role` from a start verb; null for management verbs.
     pub fn start_role(verb: Verb) ?SubagentRole {
         return switch (verb) {
-            .code, .fix, .investigate, .design, .docs => .worker,
+            .code, .fix, .investigate, .design, .docs => .subagent,
             .review, .eval, .summarize => .reviewer,
             .specialist => .specialist,
             .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
@@ -103,8 +103,8 @@ const COMMON_PROPS =
 pub const SINGLE_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"role\",\"task\"],\"properties\":{" ++
     "\"role\":{\"description\":\"subagent role\"," ++
-    "\"enum\":[\"worker\",\"reviewer\",\"specialist\"],\"type\":\"string\"}," ++
-    "\"kind\":{\"description\":\"worker only: task kind\"," ++
+    "\"enum\":[\"subagent\",\"reviewer\",\"specialist\"],\"type\":\"string\"}," ++
+    "\"kind\":{\"description\":\"subagent only: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
     "\"type\":\"string\"}," ++
     "\"of\":{\"description\":\"reviewer only (required): run id to review\"," ++
@@ -114,7 +114,7 @@ pub const SINGLE_SCHEMA =
 
 pub const SUBAGENT_TOOL: Tool = .{
     .name = "subagent",
-    .description = "Start a subagent run with an explicit role (worker, reviewer, or specialist).",
+    .description = "Start a subagent run with an explicit role (subagent, reviewer, or specialist).",
     .schema_json = SINGLE_SCHEMA,
     .effect = .agents,
     .fields = &SUBAGENT_FIELDS,
@@ -149,7 +149,7 @@ pub const Decoded = union(enum) {
 };
 
 pub const ROLE_ERROR = "subagent: role must be one of " ++ SubagentRole.NAMES;
-pub const KIND_WORKER_ONLY_ERROR = "subagent: kind is only valid for role worker";
+pub const KIND_SUBAGENT_ONLY_ERROR = "subagent: kind is only valid for role subagent";
 pub const KIND_FIXED_ERROR =
     "subagent: the verb sets the kind; call subagent.<kind>{} " ++
     "(code, fix, investigate, design, docs, integrate).";
@@ -274,7 +274,7 @@ pub fn decode_orchestrator_start(
     const role = run_module.Role.parse(given.string) catch return .not_orchestrator;
     switch (role) {
         .orchestrator => {},
-        .main, .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => {
+        .main, .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => {
             return .not_orchestrator;
         },
     }
@@ -401,13 +401,13 @@ pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_che
             .summarize => .summarize,
             else => .review,
         } else .review,
-        .worker => if (resolved_kind) |k| switch (k) {
+        .subagent => if (resolved_kind) |k| switch (k) {
             .code => .code,
             .fix => .fix,
             .investigate => .investigate,
             .design => .design,
             .docs => .docs,
-            // S9 will switch `.integrate` to `.integrate` once `resolve_role` admits worker `of=`.
+            // S9 will switch `.integrate` to `.integrate` once `resolve_role` admits subagent `of=`.
             .integrate => .code,
             .review, .eval, .summarize => .code,
         } else .code,
@@ -418,7 +418,7 @@ pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_che
 /// Returns null for non-subagent roles (e.g. orchestrator).
 pub fn resolve_start_verb(role: Role, task_kind: TaskKind) ?input_check.StartVerb {
     const sub_role: SubagentRole = switch (role) {
-        .worker => .worker,
+        .subagent => .subagent,
         .reviewer => .reviewer,
         .specialist => .specialist,
         .main, .orchestrator, .workflow, .consultant, .oracle => return null,
@@ -464,11 +464,11 @@ pub fn decode_start_with_options(
         break :blk r;
     };
 
-    // 2. Validate kind: worker kinds for worker role, reviewer kinds for reviewer role.
+    // 2. Validate kind: subagent kinds for subagent role, reviewer kinds for reviewer role.
     var resolved_kind: ?TaskKind = fixed_kind;
     if (obj.get("kind")) |given_kind| {
         if (given_kind != .null) {
-            if (sub_role == .specialist) return .{ .refused = KIND_WORKER_ONLY_ERROR };
+            if (sub_role == .specialist) return .{ .refused = KIND_SUBAGENT_ONLY_ERROR };
             if (fixed_kind != null) return .{ .refused = KIND_FIXED_ERROR };
             if (given_kind != .string) return .{ .refused = "subagent: kind must be a string" };
             const k = TaskKind.parse(given_kind.string) catch return .{ .refused = try arena.print(
@@ -478,7 +478,7 @@ pub fn decode_start_with_options(
             if (sub_role == .reviewer) {
                 switch (k) {
                     .review, .eval, .summarize => resolved_kind = k,
-                    else => return .{ .refused = KIND_WORKER_ONLY_ERROR },
+                    else => return .{ .refused = KIND_SUBAGENT_ONLY_ERROR },
                 }
             } else {
                 if (k == .review) return .{ .refused = KIND_REVIEW_ERROR };
@@ -648,11 +648,11 @@ fn unknown_specialist_refusal(arena: Allocator, name: []const u8) Allocator.Erro
 const testing = std.testing;
 
 test "subagent verbs derive role via one enum switch" {
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.code.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.fix.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.investigate.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.design.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.docs.start_role());
+    try testing.expectEqual(@as(?SubagentRole, .subagent), Verb.code.start_role());
+    try testing.expectEqual(@as(?SubagentRole, .subagent), Verb.fix.start_role());
+    try testing.expectEqual(@as(?SubagentRole, .subagent), Verb.investigate.start_role());
+    try testing.expectEqual(@as(?SubagentRole, .subagent), Verb.design.start_role());
+    try testing.expectEqual(@as(?SubagentRole, .subagent), Verb.docs.start_role());
     try testing.expectEqual(@as(?SubagentRole, .reviewer), Verb.review.start_role());
     try testing.expectEqual(@as(?SubagentRole, .specialist), Verb.specialist.start_role());
     try testing.expectEqual(@as(?SubagentRole, null), Verb.list.start_role());
@@ -674,7 +674,7 @@ test "subagent tool names match ^[a-zA-Z0-9_-]+$" {
     }
 }
 
-test "subagent shared decode enforces role, kind (worker-only), of (reviewer), and specialist" {
+test "subagent shared decode enforces role, kind (subagent-only), of (reviewer), and specialist" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -689,22 +689,22 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
         .refused => |msg| try testing.expectEqualStrings(ROLE_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // Worker with kind=fix -> ok
-    const worker_fix = "{\"role\":\"worker\",\"kind\":\"fix\",\"task\":\"hi\",\"accept\":[\"ok\"]}";
-    switch (try decode_start(arena, null, null, worker_fix)) {
+    // Subagent with kind=fix -> ok
+    const subagent_fix = "{\"role\":\"subagent\",\"kind\":\"fix\",\"task\":\"hi\",\"accept\":[\"ok\"]}";
+    switch (try decode_start(arena, null, null, subagent_fix)) {
         .ok => |dec| {
-            try testing.expectEqual(SubagentRole.worker, dec.role);
+            try testing.expectEqual(SubagentRole.subagent, dec.role);
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"fix\"") != null);
         },
         .refused, .inline_stage => return error.TestExpectedEqual,
     }
     // N8: fixed_kind verb (subagent.code{kind=...}) refuses explicit kind
-    switch (try decode_start(arena, .worker, .code, "{\"kind\":\"fix\",\"task\":\"hi\"}")) {
+    switch (try decode_start(arena, .subagent, .code, "{\"kind\":\"fix\",\"task\":\"hi\"}")) {
         .refused => |msg| try testing.expectEqualStrings(KIND_FIXED_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // Worker with kind=review -> refused
-    switch (try decode_start(arena, .worker, null, "{\"kind\":\"review\",\"task\":\"hi\"}")) {
+    // Subagent with kind=review -> refused
+    switch (try decode_start(arena, .subagent, null, "{\"kind\":\"review\",\"task\":\"hi\"}")) {
         .refused => |msg| try testing.expectEqualStrings(KIND_REVIEW_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
@@ -721,7 +721,7 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
     const rev_kind =
         "{\"role\":\"reviewer\",\"of\":\"yw_1\",\"kind\":\"code\",\"task\":\"check\"}";
     switch (try decode_start(arena, null, null, rev_kind)) {
-        .refused => |msg| try testing.expectEqualStrings(KIND_WORKER_ONLY_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(KIND_SUBAGENT_ONLY_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Reviewer with of= -> ok
@@ -745,7 +745,7 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
     // Specialist with kind= -> refused
     const spec_kind = "{\"name\":\"x\",\"kind\":\"code\",\"task\":\"audit\"}";
     switch (try decode_start(arena, .specialist, null, spec_kind)) {
-        .refused => |msg| try testing.expectEqualStrings(KIND_WORKER_ONLY_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(KIND_SUBAGENT_ONLY_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }
@@ -769,8 +769,8 @@ test "orch-verbs eval: verb eval, task kind eval, and decode_start" {
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // Worker with kind="eval" -> refused with exact text.
-    switch (try decode_start(arena, .worker, null, "{\"kind\":\"eval\",\"task\":\"x\"}")) {
+    // Subagent with kind="eval" -> refused with exact text.
+    switch (try decode_start(arena, .subagent, null, "{\"kind\":\"eval\",\"task\":\"x\"}")) {
         .refused => |msg| try testing.expectEqualStrings(KIND_EVAL_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
@@ -880,7 +880,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // non-boolean inline is refused with typed wrong_type.
-    switch (try decode_start(arena, .worker, .code, "{\"inline\":\"yes\"}")) {
+    switch (try decode_start(arena, .subagent, .code, "{\"inline\":\"yes\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: inline must be a boolean. " ++
                 "Form: subagent.code{task, accept, scout|scout_skip}.",
@@ -891,7 +891,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     // inline=false strips inline and proceeds to normal spawn.
     switch (try decode_start(
         arena,
-        .worker,
+        .subagent,
         .code,
         "{\"inline\":false,\"task\":\"do it\",\"accept\":[\"ok\"]}",
     )) {
@@ -921,8 +921,8 @@ test "orch-verbs summarize: verb summarize, task kind summarize, and decode help
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // Worker role with kind=summarize is refused.
-    switch (try decode_start(arena, .worker, null, "{\"kind\":\"summarize\",\"task\":\"x\"}")) {
+    // Subagent role with kind=summarize is refused.
+    switch (try decode_start(arena, .subagent, null, "{\"kind\":\"summarize\",\"task\":\"x\"}")) {
         .refused => |msg| try testing.expectEqualStrings(KIND_SUMMARIZE_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
@@ -971,12 +971,12 @@ test "orch-verbs summarize: rework inline=true refused for summarize" {
     }
 }
 
-test "subagent: decode_start rejects of= on worker and specialist roles" {
+test "subagent: decode_start rejects of= on subagent and specialist roles" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    switch (try decode_start(arena, .worker, .code, "{\"task\":\"x\",\"of\":\"w1\"}")) {
+    switch (try decode_start(arena, .subagent, .code, "{\"task\":\"x\",\"of\":\"w1\"}")) {
         .refused => |msg| try testing.expect(std.mem.find(u8, msg, "unknown field of") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
@@ -998,7 +998,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
 
     // 1. unknown_field (including role on codemode verb and arbitrary typos).
     const bogus_json = "{\"task\":\"t\",\"accept\":[\"c\"],\"bogus\":1}";
-    switch (try decode_start(arena, .worker, .code, bogus_json)) {
+    switch (try decode_start(arena, .subagent, .code, bogus_json)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: unknown field bogus. " ++
                 "Form: subagent.code{task, accept, scout|scout_skip}.",
@@ -1006,8 +1006,8 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    const role_json = "{\"task\":\"t\",\"accept\":[\"c\"],\"role\":\"worker\"}";
-    switch (try decode_start(arena, .worker, .code, role_json)) {
+    const role_json = "{\"task\":\"t\",\"accept\":[\"c\"],\"role\":\"subagent\"}";
+    switch (try decode_start(arena, .subagent, .code, role_json)) {
         .refused => |msg| try testing.expect(std.mem.find(u8, msg, "unknown field role") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
@@ -1031,7 +1031,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     }
 
     // 3. wrong_type (non-string task, non-object metadata, non-object/string policy).
-    switch (try decode_start(arena, .worker, .code, "{\"task\":42,\"accept\":[\"c\"]}")) {
+    switch (try decode_start(arena, .subagent, .code, "{\"task\":42,\"accept\":[\"c\"]}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: task must be a string. " ++
                 "Form: subagent.code{task, accept, scout|scout_skip}.",
@@ -1040,14 +1040,14 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     const bad_meta = "{\"task\":\"t\",\"accept\":[\"c\"],\"metadata\":1}";
-    switch (try decode_start(arena, .worker, .code, bad_meta)) {
+    switch (try decode_start(arena, .subagent, .code, bad_meta)) {
         .refused => |msg| try testing.expect(
             std.mem.find(u8, msg, "metadata must be an object") != null,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     const bad_policy = "{\"task\":\"t\",\"accept\":[\"c\"],\"policy\":true}";
-    switch (try decode_start(arena, .worker, .code, bad_policy)) {
+    switch (try decode_start(arena, .subagent, .code, bad_policy)) {
         .refused => |msg| try testing.expect(
             std.mem.find(u8, msg, "policy must be an object or a string") != null,
         ),
@@ -1056,7 +1056,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
 
     // 4. bad_enum (effort, lessons, audience, scope).
     const bad_effort = "{\"task\":\"t\",\"accept\":[\"c\"],\"effort\":\"max\"}";
-    switch (try decode_start(arena, .worker, .code, bad_effort)) {
+    switch (try decode_start(arena, .subagent, .code, bad_effort)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: effort=max is not valid; allowed: low, medium, high, xhigh. " ++
                 "Form: subagent.code{task, accept, scout|scout_skip}.",
@@ -1074,7 +1074,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
 
     // 5. empty_task (including Unicode whitespace NBSP / em space).
     const blank_uni = "{\"task\":\"\\u00a0\\u2000\",\"accept\":[\"c\"]}";
-    switch (try decode_start(arena, .worker, .code, blank_uni)) {
+    switch (try decode_start(arena, .subagent, .code, blank_uni)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
                 "Form: subagent.code{task, accept, scout|scout_skip}.",
@@ -1083,8 +1083,8 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
 
-    // 6. no_accept (worker verbs non-inline).
-    switch (try decode_start(arena, .worker, .docs, "{\"task\":\"write docs\"}")) {
+    // 6. no_accept (subagent verbs non-inline).
+    switch (try decode_start(arena, .subagent, .docs, "{\"task\":\"write docs\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.docs: accept is required: accept={\"<check that proves it>\"}. " ++
                 "Form: subagent.docs{task, accept, scout|scout_skip}.",
@@ -1096,7 +1096,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     // 7. no_scout (when require_scout = true).
     switch (try decode_start_with_options(
         arena,
-        .worker,
+        .subagent,
         .investigate,
         "{\"task\":\"find bug\"}",
         .{ .require_scout = true },
@@ -1125,7 +1125,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     const allowed = [_][]const u8{ "a/1", "b/2" };
     switch (try decode_start_with_options(
         arena,
-        .worker,
+        .subagent,
         .code,
         "{\"task\":\"t\",\"accept\":[\"c\"],\"model\":\"bad/x\"}",
         .{ .require_scout = false, .allowed_models = &allowed },
@@ -1143,7 +1143,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     // eval goal/accept/checks, and summarize scope/since/audience with optional task.
     switch (try decode_start(
         arena,
-        .worker,
+        .subagent,
         .code,
         "{\"task\":\"t\",\"accept\":[\"zig build check\"],\"group\":\"g1\"," ++
             "\"policy\":{\"rules\":[]},\"metadata\":{\"k\":\"v\"}}",
@@ -1171,7 +1171,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     }
 }
 
-test "S7 C8: native worker kind=integrate starts without of= and preserves kind" {
+test "S7 C8: native subagent kind=integrate starts without of= and preserves kind" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1180,10 +1180,10 @@ test "S7 C8: native worker kind=integrate starts without of= and preserves kind"
         arena,
         null,
         null,
-        "{\"role\":\"worker\",\"kind\":\"integrate\",\"task\":\"merge\",\"accept\":[\"zig build test\"]}",
+        "{\"role\":\"subagent\",\"kind\":\"integrate\",\"task\":\"merge\",\"accept\":[\"zig build test\"]}",
     )) {
         .ok => |dec| {
-            try testing.expectEqual(SubagentRole.worker, dec.role);
+            try testing.expectEqual(SubagentRole.subagent, dec.role);
             try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"kind\":\"integrate\"") != null);
         },
         .refused, .inline_stage => return error.TestExpectedEqual,
@@ -1193,7 +1193,7 @@ test "S7 C8: native worker kind=integrate starts without of= and preserves kind"
         arena,
         null,
         null,
-        "{\"role\":\"worker\",\"kind\":\"integrate\",\"task\":\"merge\"}",
+        "{\"role\":\"subagent\",\"kind\":\"integrate\",\"task\":\"merge\"}",
     )) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: accept is required: accept={\"<check that proves it>\"}. " ++

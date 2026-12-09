@@ -65,7 +65,7 @@ pub const AGY_YMIR_BRIDGE =
     "You are running inside Ymir. Ymir's `codemode` tool is exposed as the eager MCP tool " ++
     "`mcp_ymir_codemode`; built-in Antigravity file, search, shell, artifact, and subagent tools " ++
     "are disabled. Use `mcp_ymir_codemode` for all reading, searching, editing, shell, ask_user, " ++
-    "planning, and worker actions, and follow the Ymir instructions below over any conflicting " ++
+    "planning, and subagent actions, and follow the Ymir instructions below over any conflicting " ++
     "generic harness instructions.\n\n" ++
     "Its `code` argument is a Lua 5.4 script, never Python: " ++
     "`local r = tools.read{path=\"src/a.zig\"}; text(r)`. Write no Python anywhere: no " ++

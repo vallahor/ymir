@@ -434,7 +434,7 @@ test "policy gate: the inline-code policy reads the project languages in force, 
     try testing.expect(std.mem.startsWith(u8, no_language, inline_code.REFUSAL_HEAD));
 }
 
-test "policy gate: first rule refusal gets guide line, worker gets own, switch gets none" {
+test "policy gate: first rule refusal gets guide line, subagent gets own, switch gets none" {
     var clock: FakeClock = .{ .wall = 5 };
     const rules = "{\"rules\":[{\"deny\":\"file.write /p/docs/**\"}," ++
         "{\"deny\":\"file.write /p/out/**\"}]}";
@@ -483,14 +483,14 @@ test "policy gate: first rule refusal gets guide line, worker gets own, switch g
         user.user_gate().check(third).deny,
         "[ymir guide]",
     ) == null);
-    var worker: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(
+    var subagent: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(
         testing.allocator,
         &.{rules},
         .{ .workspace = "/p", .project = "/p" },
-    ), .worker, clock.clock());
-    defer worker.deinit();
-    try testing.expect(std.mem.endsWith(u8, worker.agent_gate().check(write).deny, "\n" ++
-        section.GUIDE_WORKER));
+    ), .subagent, clock.clock());
+    defer subagent.deinit();
+    try testing.expect(std.mem.endsWith(u8, subagent.agent_gate().check(write).deny, "\n" ++
+        section.GUIDE_SUBAGENT));
     var off: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(
         testing.allocator,
         &.{rules},
@@ -541,16 +541,16 @@ test "policy_guide_once: the reason stays on each refusal, the guide only on a r
     }).deny;
     try testing.expect(std.mem.find(u8, other, "file.write secret/**") != null);
     try testing.expect(std.mem.find(u8, other, "[ymir guide]") != null);
-    // A worker's unanswered ask is no final deny: no guide line.
-    var worker: PolicyGate = .init(
+    // A subagent's unanswered ask is no final deny: no guide line.
+    var subagent: PolicyGate = .init(
         testing.allocator,
         testing.io,
         try Policy.load(testing.allocator, &.{rules}, roots),
-        .worker,
+        .subagent,
         clock.clock(),
     );
-    defer worker.deinit();
-    const asked = worker.agent_gate().check(Call{
+    defer subagent.deinit();
+    const asked = subagent.agent_gate().check(Call{
         .id = "c4",
         .name = "bash",
         .args = "{\"command\":\"npm publish\"}",
@@ -806,7 +806,7 @@ fn same_routes(
     return direct;
 }
 
-test "policy_chain: a worker takes the caller's denies and asks; its own allows never widen" {
+test "policy_chain: a subagent takes the caller's denies and asks; its own allows never widen" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -817,56 +817,56 @@ test "policy_chain: a worker takes the caller's denies and asks; its own allows 
     defer parent.deinit();
     var diagnostics: layers.ChainDiagnostics = .{};
     const own = "{\"rules\":[{\"allow\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}";
-    const chain = try parent.worker_chain(arena, own, &diagnostics);
+    const chain = try parent.subagent_chain(arena, own, &diagnostics);
     // The parent's deny and ask, then the start's own deny; the start's allow is dropped.
     try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec git push *\",\"why\":" ++
         "\"the parent merges\"},{\"ask\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}", chain);
     // A start's own policy that does not parse is refused.
     const bad = "{\"rules\":[{\"allow\":\"Bash(x)\"}]}";
-    try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, bad, &diagnostics));
-    try testing.expectEqualStrings("worker start: unparsable rule: Bash(x)", diagnostics.why);
-    try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, "{nope", &diagnostics));
-    try testing.expectEqualStrings("worker start : not JSON", diagnostics.why);
-    // The worker: its session allows all three; the chain is its worker layer.
+    try testing.expectError(error.OwnPolicy, parent.subagent_chain(arena, bad, &diagnostics));
+    try testing.expectEqualStrings("subagent start: unparsable rule: Bash(x)", diagnostics.why);
+    try testing.expectError(error.OwnPolicy, parent.subagent_chain(arena, "{nope", &diagnostics));
+    try testing.expectEqualStrings("subagent start : not JSON", diagnostics.why);
+    // The subagent: its session allows all three; the chain is its subagent layer.
     const allows = "{\"rules\":[{\"allow\":\"exec git push *\"},{\"allow\":\"exec rm *\"}," ++
         "{\"allow\":\"exec curl *\"}]}";
-    var worker = try fixture_gate(&.{ null, null, null, allows, chain }, .worker, &clock);
-    defer worker.deinit();
-    // A parent's deny in the chain blocks the worker's allow.
-    const push = worker.policy.decide(.{ .kind = .exec, .target = "git push origin" });
+    var subagent = try fixture_gate(&.{ null, null, null, allows, chain }, .subagent, &clock);
+    defer subagent.deinit();
+    // A parent's deny in the chain blocks the subagent's allow.
+    const push = subagent.policy.decide(.{ .kind = .exec, .target = "git push origin" });
     try testing.expectEqual(action.Decision.deny, push.decision);
-    try testing.expectEqualStrings("worker", action.layer_name(push.layer));
+    try testing.expectEqualStrings("subagent", action.layer_name(push.layer));
     try expect_routes(
-        &worker,
+        &subagent,
         arena,
         "bash",
         "{\"command\":\"git push origin\"}",
-        "Blocked by the worker policy: the parent merges (rule \"deny exec git push *\").",
+        "Blocked by the subagent policy: the parent merges (rule \"deny exec git push *\").",
     );
-    // The start's own deny holds over the worker's allow.
-    const curl = worker.policy.decide(.{ .kind = .exec, .target = "curl x" });
+    // The start's own deny holds over the subagent's allow.
+    const curl = subagent.policy.decide(.{ .kind = .exec, .target = "curl x" });
     try testing.expectEqual(action.Decision.deny, curl.decision);
-    try testing.expectEqualStrings("worker", action.layer_name(curl.layer));
+    try testing.expectEqualStrings("subagent", action.layer_name(curl.layer));
     try expect_routes(
-        &worker,
+        &subagent,
         arena,
         "bash",
         "{\"command\":\"curl x\"}",
-        "Blocked by the worker policy rule \"deny exec curl *\".",
+        "Blocked by the subagent policy rule \"deny exec curl *\".",
     );
     // The start's allow does not widen the parent's ask.
-    const remove = worker.policy.decide(.{ .kind = .exec, .target = "rm x" });
+    const remove = subagent.policy.decide(.{ .kind = .exec, .target = "rm x" });
     try testing.expectEqual(action.Decision.ask, remove.decision);
-    try testing.expectEqualStrings("worker", action.layer_name(remove.layer));
+    try testing.expectEqualStrings("subagent", action.layer_name(remove.layer));
     try testing.expectEqualStrings("Blocked: no user to ask; the policy needs approval for " ++
-        "exec rm x (the worker policy rule \"ask exec rm *\").", try direct_text(
-        &worker,
+        "exec rm x (the subagent policy rule \"ask exec rm *\").", try direct_text(
+        &subagent,
         arena,
         "bash",
         "{\"command\":\"rm x\"}",
     ));
-    // A worker's child gets the chain again.
-    const again = try worker.worker_chain(arena, "", &diagnostics);
+    // A subagent's child gets the chain again.
+    const again = try subagent.subagent_chain(arena, "", &diagnostics);
     try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec curl *\"}") != null);
     try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec git push *\"") != null);
     try testing.expect(std.mem.find(u8, again, "\"allow\"") == null);
@@ -950,12 +950,12 @@ test "policy_refusal: words, paths, layers, modes, asks and MCP, direct and nest
         "{}",
         "Blocked by the project policy rule \"deny mcp srv/tool\".",
     );
-    // A worker with nobody to ask: a deny at once, with the rule and its layer.
-    var worker = try fixture_gate(&.{ null, null, pol }, .worker, &clock);
-    defer worker.deinit();
-    worker.policy.mode = .full;
+    // A subagent with nobody to ask: a deny at once, with the rule and its layer.
+    var subagent = try fixture_gate(&.{ null, null, pol }, .subagent, &clock);
+    defer subagent.deinit();
+    subagent.policy.mode = .full;
     try expect_routes(
-        &worker,
+        &subagent,
         arena,
         "bash",
         "{\"command\":\"npm publish\"}",
@@ -1092,7 +1092,7 @@ test "policy_chain_refusal: a chain names each denied and asked action once, bot
     );
 }
 
-test "policy_prerun: literal denies refuse the script; an ask does not, in a worker too" {
+test "policy_prerun: literal denies refuse the script; an ask does not, in a subagent too" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1108,7 +1108,7 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a wor
     const start: prerun_module.LiteralCall = .{
         .name = "subagent",
         .native = false,
-        .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus-4\",\"worktree\":false}",
+        .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/opus-4\",\"worktree\":false}",
         .line = 2,
     };
     const pack: prerun_module.LiteralCall = .{
@@ -1137,11 +1137,11 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a wor
     try testing.expect(std.mem.find(u8, seven, "its 7 refused calls:") != null);
     try testing.expect(std.mem.find(u8, seven, " and 2 more.") != null);
     try testing.expectEqual(1, std.mem.count(u8, seven, "exec npm publish *"));
-    // An ask waits for its answer when the call runs, in the main session and in a worker.
+    // An ask waits for its answer when the call runs, in the main session and in a subagent.
     try testing.expectEqualStrings("", try gate.prerun(arena, &.{pack}, "script-4"));
-    var worker = try fixture_gate(&.{ null, null, pol }, .worker, &clock);
-    defer worker.deinit();
-    try testing.expectEqualStrings("", try worker.prerun(arena, &.{pack}, "script-5"));
+    var subagent = try fixture_gate(&.{ null, null, pol }, .subagent, &clock);
+    defer subagent.deinit();
+    try testing.expectEqualStrings("", try subagent.prerun(arena, &.{pack}, "script-5"));
 }
 
 test "policy_prerun: a helper call is checked by the helper it is, whatever its action" {
@@ -1262,14 +1262,14 @@ test "policy gate: untrusted local settings narrows: deny applies, allow does no
     }) == .ask);
 }
 
-test "policy gate: a worker's ask is a deny" {
+test "policy gate: a subagent's ask is a deny" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(
         testing.allocator,
         &.{"{\"rules\":[{\"ask\":\"exec git push *\",\"why\":\"the parent merges\"}]}"},
         .{ .workspace = "/p" },
     );
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .subagent, clock.clock());
     defer gate.deinit();
     const result = gate.agent_gate().check(.{
         .id = "c1",
@@ -1285,7 +1285,7 @@ test "policy gate: a worker's ask is a deny" {
 }
 
 // reference: src/agent_core/policy_ask_test.odin:100 (its no-user and timeout cases).
-test "policy gate: a worker's ask goes up its chain; no user, or no answer in time, is a deny" {
+test "policy gate: a subagent's ask goes up its chain; no user, or no answer in time, is a deny" {
     const db_module = @import("../subagent/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
     var t = try db_module.TestDb.init();
@@ -1303,7 +1303,7 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         .{ .workspace = "/p" },
     );
     policy.ask_timeout_ms = 0;
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.run = "yw_b";
     gate.asker = .{ .db = t.db };
@@ -1357,10 +1357,10 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
     try testing.expect(!try statement.step());
 }
 
-// reference: src/agent_core/policy_ask_test.odin:100 (its tail, lines 143-152: the worker
+// reference: src/agent_core/policy_ask_test.odin:100 (its tail, lines 143-152: the subagent
 // "lonely" whose top session has no process; then `"unattended":"wait"` with a 0.1 s
 // `ask_timeout_s`).
-test "policy_worker_approval: no client is a deny at once; unattended wait times out" {
+test "policy_subagent_approval: no client is a deny at once; unattended wait times out" {
     const db_module = @import("../subagent/db.zig");
     const SystemClock = @import("../clock.zig").SystemClock;
     var clock: SystemClock = .init(testing.io);
@@ -1381,7 +1381,7 @@ test "policy_worker_approval: no client is a deny at once; unattended wait times
         &.{ null, null, project, null, chain },
         .{ .workspace = "/p" },
     );
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.run = "lonely";
     gate.asker = .{ .db = t.db };
@@ -1419,30 +1419,30 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var clock: FakeClock = .{ .wall = 5 };
-    const pol = "{\"rules\":[{\"deny\":\"spawn * model=*opus*\",\"why\":\"workers run on " ++
+    const pol = "{\"rules\":[{\"deny\":\"spawn * model=*opus*\",\"why\":\"subagents run on " ++
         "cheaper models here\"},{\"deny\":\"signal yw_keep\"},{\"deny\":\"msg *\"}," ++
         "{\"deny\":\"plan decide\"}]}";
     var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
     defer gate.deinit();
-    const opus = "Blocked by the project policy: workers run on cheaper models here " ++
+    const opus = "Blocked by the project policy: subagents run on cheaper models here " ++
         "(rule \"deny spawn * model=*opus*\").";
     const Case = struct { tool: []const u8, args: []const u8, text: []const u8 };
     const cases = [_]Case{
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
                 "\"worktree\":false}",
             .text = opus,
         },
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
                 "\"worktree\":false}",
             .text = "",
         },
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
             .text = opus,
         },
         .{ .tool = "consult", .args = "{\"question\":\"q\",\"model\":\"p/opus\"}", .text = opus },
@@ -1454,7 +1454,7 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
         .{ .tool = "subagent_cancel", .args = "{\"id\":\"yw_other\"}", .text = "" },
         .{
             .tool = "msg",
-            .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
+            .args = "{\"action\":\"send\",\"to\":\"orchestrator\",\"text\":\"x\"}",
             .text = "Blocked by the project policy rule \"deny msg *\".",
         },
         .{
@@ -1499,7 +1499,7 @@ const CallerRuns = struct {
         if (!std.mem.eql(u8, name, "yw_r")) return null;
         return .{
             .id = "yw_r",
-            .role = .worker,
+            .role = .subagent,
             .model = "p/sonnet",
             .worktree = true,
             .state = .done,
@@ -1526,13 +1526,13 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
         // A boolean worktree.
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/s\",\"worktree\":true}",
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"model\":\"p/s\",\"worktree\":true}",
             .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
         },
         // No model: the caller's.
         .{
             .tool = "subagent",
-            .args = "{\"role\":\"worker\",\"task\":\"x\",\"worktree\":false}",
+            .args = "{\"role\":\"subagent\",\"task\":\"x\",\"worktree\":false}",
             .text = blocked ++ "\"deny spawn * model=*opus*\".",
         },
         // A resume: the run's own model and worktree.
@@ -1592,7 +1592,7 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
     }
 }
 
-test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
+test "policy_approval_batch: a subagent's batch posts all its asks before it waits for any" {
     const db_module = @import("../subagent/db.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1600,7 +1600,7 @@ test "policy_approval_batch: a worker's batch posts all its asks before it waits
     var clock: FakeClock = .{ .wall = 5 };
     var t = try db_module.TestDb.init();
     defer t.deinit();
-    // The tree: the top session listens; mid is its worker; builder and sib are mid's.
+    // The tree: the top session listens; mid is its subagent; builder and sib are mid's.
     for ([_][2][]const u8{
         .{ "mid", "sup:top" },
         .{ "builder", "mid" },
@@ -1616,11 +1616,11 @@ test "policy_approval_batch: a worker's batch posts all its asks before it waits
     const project = "{\"rules\":[{\"allow\":\"exec make *\"},{\"ask\":\"exec npm publish *\"}," ++
         "{\"deny\":\"exec npm pack *\",\"why\":\"no tarballs\"}]}";
     const chain = "{\"rules\":[{\"ask\":\"exec make *\"},{\"ask\":\"exec npm *\"}]}";
-    var builder = try fixture_gate(&.{ null, null, project, null, chain }, .worker, &clock);
+    var builder = try fixture_gate(&.{ null, null, project, null, chain }, .subagent, &clock);
     defer builder.deinit();
     builder.run = "builder";
     builder.asker = .{ .db = t.db };
-    var mid = try fixture_gate(&.{ null, null, project }, .worker, &clock);
+    var mid = try fixture_gate(&.{ null, null, project }, .subagent, &clock);
     defer mid.deinit();
     mid.run = "mid";
     // Both gates return without a wait: each ask is posted.
@@ -1659,7 +1659,7 @@ fn stop_later(flag: *std.atomic.Value(bool)) void {
 
 // no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
 // (no hit; the stop path is policy_ask.odin:330 approval_wait).
-test "policy gate: a stop ends a worker's open ask at once, as a deny that closes the row" {
+test "policy gate: a stop ends a subagent's open ask at once, as a deny that closes the row" {
     const db_module = @import("../subagent/db.zig");
     var clock: FakeClock = .{ .wall = 5 };
     var t = try db_module.TestDb.init();
@@ -1677,7 +1677,7 @@ test "policy gate: a stop ends a worker's open ask at once, as a deny that close
         &.{"{\"rules\":[{\"ask\":\"exec git push *\"}]}"},
         .{ .workspace = "/p" },
     );
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.run = "yw_b";
     gate.asker = .{ .db = t.db };
@@ -1895,9 +1895,9 @@ test "policy gate: check_bound binds parent, writes through allowed leaf link, k
     try tmp.dir.symLink(io, "loop_a", "work/loop_b", .{});
 
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
-    policy.role = .worker;
+    policy.role = .subagent;
     var clock: FakeClock = .{};
-    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, clock.clock());
+    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, clock.clock());
     defer gate.deinit();
 
     // 1. Leaf symlink to a denied file is refused by role confinement (no handle returned).
@@ -1909,7 +1909,7 @@ test "policy gate: check_bound binds parent, writes through allowed leaf link, k
     defer denied_bound.deinit(io);
     try testing.expect(denied_bound.result == .deny);
     try testing.expect(denied_bound.write_target == null);
-    try testing.expect(std.mem.find(u8, denied_bound.result.deny, "role worker") != null);
+    try testing.expect(std.mem.find(u8, denied_bound.result.deny, "role subagent") != null);
 
     // 2. Leaf symlink to an allowed file binds to the real target's parent and writes through.
     var link_bound = gate.agent_gate().check_bound(arena, .{

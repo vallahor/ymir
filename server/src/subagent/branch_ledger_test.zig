@@ -137,7 +137,7 @@ test "branch ledger: merge sets merged through cleanup and skips bundle when mer
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Fresh temp git repo with main branch and a worker worktree 2 commits ahead.
+    // Fresh temp git repo with main branch and a subagent worktree 2 commits ahead.
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try git_run(io, gpa, root, &.{ "init", "-q", "-b", "main" });
     try git_run(io, gpa, root, &.{ "config", "user.email", "test@ymir.local" });
@@ -848,7 +848,7 @@ test "branch ledger: A5 force discard bundles before removing worktree or branch
     try branch_ledger.verify_bundle(io, memory, root, bundle_path);
 }
 
-test "branch ledger: KEEP-A2 supervisor reads every verdict in full after reviewer purge" {
+test "branch ledger: KEEP-A2 orchestrator reads every verdict in full after reviewer purge" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -946,7 +946,7 @@ test "branch ledger: KEEP-A2 supervisor reads every verdict in full after review
     try testing.expect(try db_module.run_get(db, arena, "yw_rev_a2_1") == null);
     try testing.expect(try db_module.run_get(db, arena, "yw_rev_a2_2") == null);
 
-    // Supervisor reads BOTH verdicts in full via query{from="reviews"}.
+    // Orchestrator reads BOTH verdicts in full via query{from="reviews"}.
     const parsed_args = try std.json.parseFromSliceLeaky(
         query.Args,
         arena,

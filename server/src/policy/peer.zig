@@ -21,7 +21,7 @@ pub const Caller = struct {
     /// Caller's project root; empty when unknown.
     root: []const u8 = "",
     /// Set true only when the call site already verified that the target belongs to the
-    /// caller's own tree (so a worker reading a sibling passes false and respects the lock).
+    /// caller's own tree (so a subagent reading a sibling passes false and respects the lock).
     same_tree: bool = false,
 };
 
@@ -400,11 +400,11 @@ test "peer: peer_access layer precedence, narrowing, corrupt files and own tree"
         try peer_access(io, arena, caller, target, .read),
     );
 
-    // Target's own supervisor is always allowed, even when locked.
+    // Target's own orchestrator is always allowed, even when locked.
     const self_caller: Caller = .{ .id = "sup:s_two", .session = "s_two", .root = root };
     try testing.expectEqual(Decision.allow, try peer_access(io, arena, self_caller, target, .read));
 
-    // Worker of s_two with same_tree=false respects s_two's lock.
+    // Subagent of s_two with same_tree=false respects s_two's lock.
     const sibling: Caller = .{ .id = "yw_a", .session = "s_two", .root = root, .same_tree = false };
     try testing.expectEqual(
         Decision{ .locked = .session },

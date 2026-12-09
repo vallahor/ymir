@@ -6,7 +6,7 @@
 //!   `disableBypassPermissionsMode` when any ask exists;
 //! - `can_use_tool`: each permission prompt of Claude goes through the policy check first; a
 //!   deny or an allow answers at once, an ask opens the user's card. The check runs on its own
-//!   thread with the turn's stop, so a worker's ask that waits up its chain does not hold the
+//!   thread with the turn's stop, so a subagent's ask that waits up its chain does not hold the
 //!   runner's thread, and an abort ends it at once as a deny;
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
@@ -1334,7 +1334,7 @@ pub const ClaudeAgent = struct {
             try std.json.Stringify.valueAlloc(arena, value, .{})
         else
             "{}";
-        // A bare shell sleep waits blind: the codemode waits end when a worker ends or mail
+        // A bare shell sleep waits blind: the codemode waits end when a subagent ends or mail
         // comes.
         if (std.meta.stringToEnum(ClaudeTool, tool_name) == .Bash) {
             const fields = object_of(request.get("input") orelse .null);
@@ -1409,7 +1409,7 @@ pub const ClaudeAgent = struct {
         return false;
     }
 
-    /// Stops the running check and waits for its thread: a worker's waiting ask ends as the
+    /// Stops the running check and waits for its thread: a subagent's waiting ask ends as the
     /// deny "the run was stopped". Claude gets a deny with the check's text.
     fn stop_check(claude: *ClaudeAgent) void {
         const check = claude.check orelse return;
@@ -1688,7 +1688,7 @@ fn tool_call_of(
         .Grep => .{ "grep", "path", string_of(fields.get("path")) orelse "." },
         .LS => .{ "ls", "path", string_of(fields.get("path")) orelse "." },
         .Task, .Agent => {
-            // Claude's subagents are not ymir's workers: no rule applies to them.
+            // Claude's subagents are not ymir's subagents: no rule applies to them.
             const args = try arena.print("{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(
                 string_of(fields.get("prompt")) orelse "",
                 .{},

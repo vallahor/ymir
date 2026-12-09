@@ -67,7 +67,7 @@ const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
 const platform_paths = @import("../platform/paths.zig");
 const sqlite = @import("../store/sqlite.zig");
-const worker_db = @import("../subagent/db.zig");
+const subagent_db = @import("../subagent/db.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -113,7 +113,7 @@ pub const TOOLS_SHOWN: u32 = 12;
 pub const WHAT_MAX: u32 = 60;
 /// The time of one run, unless the host sets another.
 pub const TIMEOUT_MS: u32 = 300_000;
-/// The most the untimed calls (waits for a person or a worker) and the calls' own times add to
+/// The most the untimed calls (waits for a person or a subagent) and the calls' own times add to
 /// one run's time in all.
 const UNTIMED_MAX_MS: i64 = 3_600_000;
 /// A bash call's own time (timeout=N, a job's wait=N) of COVER_MIN_MS or more moves the deadline
@@ -121,9 +121,9 @@ const UNTIMED_MAX_MS: i64 = 3_600_000;
 /// alive.
 const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
-/// The calls whose wait for a person or a worker adds to the run's time.
+/// The calls whose wait for a person or a subagent adds to the run's time.
 const UNTIMED = std.StaticStringMap(void).initComptime(
-    .{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"}, .{"wait"} },
+    .{ .{"ask_user"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
 );
 /// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
 /// the next script. Each wait gets at most what is left.
@@ -592,7 +592,7 @@ const Runner = struct {
     filed: []const u8 = "",
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
-    /// A wait for workers ended for mail: the script's later waits raise, so the mail is not
+    /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
     /// delayed by a wait loop.
     wait_interrupted: bool = false,
     /// The file changes the script can undo (mark, revert).
@@ -2306,20 +2306,20 @@ fn setup(ev: *Eval) LuaFailure!void {
     );
     helpers.bind_discovery(ev, discovery_link(runner.options));
     try entry_helpers(ev, table);
-    // Mail and run waits share the router. Only tools.wait can end a worker's turn.
+    // Mail and run waits share the router. Only tools.wait can end a subagent's turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
     const wait_values = try ev.arena.dupe(Value, &.{ mail_wait, NIL, subagent_wait });
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_values;
     var wait = wait_any;
     if (runner.options.coordination) |coordination| {
-        if (coordination.worker_wait) {
+        if (coordination.subagent_wait) {
             const turn_wait = value.raw_get_str(&ev.o, helper_tools, "wait");
             wait = try lib.builtin(ev, "wait", lua_wait_any);
-            const worker_values = try ev.arena.dupe(
+            const subagent_values = try ev.arena.dupe(
                 Value,
                 &.{ mail_wait, turn_wait, subagent_wait },
             );
-            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = worker_values;
+            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = subagent_values;
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
@@ -3382,12 +3382,12 @@ fn named_only(ev: *Eval, t: TableId) bool {
 /// The refusal of a field or action that a tool no longer takes; null: none. It comes before
 /// the field check, so a strict tool does not drop the field as unknown.
 fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]const u8 {
-    const Removable = enum { worker, consult };
+    const Removable = enum { subagent, consult };
     const RemovedAction = enum { budget };
     const tool = std.meta.stringToEnum(Removable, name) orelse return null;
     const o = &ev.o;
     switch (tool) {
-        .worker => {
+        .subagent => {
             if (value.raw_get_str(o, fields, "explore").kind != .nil)
                 return try ev.arena.print("{s}: explore has been removed; use scout", .{name});
             const action = value.raw_get_str(o, fields, "action");
@@ -3397,11 +3397,11 @@ fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]c
             const keys = [_][]const u8{ "budget", "release", "report", "max_cost", "max_minutes" };
             for (keys) |key| {
                 if (value.raw_get_str(o, fields, key).kind == .nil) continue;
-                return try ev.arena.print("{s}: {s} has been removed; worker budget controls " ++
+                return try ev.arena.print("{s}: {s} has been removed; subagent budget controls " ++
                     "are no longer supported", .{ name, key });
             }
-            if (tool == .worker and value.raw_get_str(o, fields, "task_context").kind != .nil)
-                return "worker: task_context publisher delegation has been removed";
+            if (tool == .subagent and value.raw_get_str(o, fields, "task_context").kind != .nil)
+                return "subagent: task_context publisher delegation has been removed";
         },
         .consult => for ([_][]const u8{ "max_cost", "max_minutes" }) |key| {
             if (value.raw_get_str(o, fields, key).kind == .nil) continue;
@@ -5487,7 +5487,7 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
 }
 
-/// Waits read mail or one worker at a time. Keep each tool result in the call summary.
+/// Waits read mail or one subagent at a time. Keep each tool result in the call summary.
 fn call_wait_tools(
     ev: *Eval,
     runner: *Runner,
@@ -5728,7 +5728,7 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
     );
 }
 
-pub const StandaloneClaimant = worker_db.StandaloneClaimant;
+pub const StandaloneClaimant = subagent_db.StandaloneClaimant;
 const ClaimRefusal = enum { scheduler_state_unknown };
 
 fn reserve_standalone_claims(
@@ -5736,10 +5736,10 @@ fn reserve_standalone_claims(
     options: *const Options,
     paths: []const []const u8,
     priority: i64,
-) worker_db.StandaloneClaimError!void {
+) subagent_db.StandaloneClaimError!void {
     const claimant = options.standalone_claims orelse unreachable;
     const io = options.io orelse return error.SchedulerStateUnknown;
-    // The scheduler builds relative claims from the real path of the worker's cwd.
+    // The scheduler builds relative claims from the real path of the subagent's cwd.
     const root = platform_paths.real_path(arena, io, options.root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.SchedulerStateUnknown,
@@ -5751,14 +5751,14 @@ fn reserve_standalone_claims(
         };
     const patterns = try arena.alloc([]const u8, paths.len);
     for (paths, patterns) |given, *pattern| {
-        pattern.* = try worker_db.claim_pattern(arena, root, given);
+        pattern.* = try subagent_db.claim_pattern(arena, root, given);
     }
     // Do not wait for a busy store. A failed check or write cannot grant the paths.
     var db = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write);
     defer db.close();
     var clock: @import("../clock.zig").SystemClock = .init(io);
     const now = clock.clock().wall_ms();
-    try worker_db.claim_standalone(db, arena, claimant, patterns, priority, now);
+    try subagent_db.claim_standalone(db, arena, claimant, patterns, priority, now);
 }
 
 fn claim_standalone(
@@ -5782,7 +5782,7 @@ fn claim_standalone(
     };
     if (args.action == .release) return .{ .text = "no tool named claim", .failed = true };
     if (args.paths.len == 0) return .{ .text = "claim: which paths?", .failed = true };
-    if (args.paths.len > worker_db.CLAIM_PATHS_MAX) return .{
+    if (args.paths.len > subagent_db.CLAIM_PATHS_MAX) return .{
         .text = "claim: too many paths",
         .failed = true,
     };
@@ -5816,7 +5816,7 @@ fn claim_without_scheduler(ev: *Eval, args_json: []const u8) LuaFailure {
     }) catch Args{};
     var text: std.ArrayList(u8) = .empty;
     if (args.paths.len == 0) try text.appendSlice(ev.arena, "claim: which paths?");
-    const no_scheduler = "the session host's worker scheduler did not answer";
+    const no_scheduler = "the session host's subagent scheduler did not answer";
     for (args.paths) |path| {
         if (text.items.len > 0) try text.append(ev.arena, '\n');
         try text.appendSlice(ev.arena, try ev.arena.print("{s}: {s}", .{ path, no_scheduler }));

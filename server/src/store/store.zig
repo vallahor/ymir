@@ -443,21 +443,19 @@ test "store: a new project file has the decision table, its index and every obje
     defer db.close();
     try testing.expectEqual(@as(u32, 6), try db.user_version());
 
+    var expected_names: std.ArrayList(u8) = .empty;
+    defer expected_names.deinit(testing.allocator);
+    for (schema.of(.project).objects, 0..) |obj, idx| {
+        if (idx > 0) try expected_names.append(testing.allocator, ' ');
+        try expected_names.appendSlice(testing.allocator, obj.name);
+    }
+    try expected_names.appendSlice(testing.allocator, " mail_sender");
     var names = try db.prepare("SELECT group_concat(name, ' ') " ++
         "FROM (SELECT name FROM sqlite_schema " ++
         "WHERE name NOT LIKE 'sqlite_%' ORDER BY rowid)");
     defer names.finalize();
     try testing.expect(try names.step());
-    try testing.expectEqualStrings(
-        "session session_active setting share share_session request reply " ++
-            "link claim plan plan_state step plan_link criterion entry " ++
-            "entry_step entry_source plan_delete " ++
-            "decision decision_key summary run_summary run run_parent run_supervisor " ++
-            "mail mail_to mail_reply " ++
-            "kv event bell bell_who search_doc search_doc_unit search_unit task_context_task " ++
-            "task_context_bundle task_context_record task_context_expiry mail_sender",
-        names.column_text(0),
-    );
+    try testing.expectEqualStrings(expected_names.items, names.column_text(0));
 
     // name|type|notnull|default|pk for each column, in column order.
     var columns = try db.prepare("SELECT group_concat(name || '|' || " ++
@@ -500,7 +498,7 @@ test "store: two threads write one connection without a crash" {
     defer db.close();
 
     const rounds = 200;
-    const Worker = struct {
+    const WriterThread = struct {
         fn run(conn: Db, author: []const u8, failed: *std.atomic.Value(bool)) void {
             write(conn, author) catch failed.store(true, .monotonic);
         }
@@ -529,8 +527,8 @@ test "store: two threads write one connection without a crash" {
         }
     };
     var failed: std.atomic.Value(bool) = .init(false);
-    const a = try std.Thread.spawn(.{}, Worker.run, .{ db, "a", &failed });
-    const b = try std.Thread.spawn(.{}, Worker.run, .{ db, "b", &failed });
+    const a = try std.Thread.spawn(.{}, WriterThread.run, .{ db, "a", &failed });
+    const b = try std.Thread.spawn(.{}, WriterThread.run, .{ db, "b", &failed });
     a.join();
     b.join();
     try testing.expect(!failed.load(.monotonic));
@@ -868,7 +866,7 @@ test "store: project.db run cost columns migrate old cost to cost_reported" {
             \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
             \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
             \\ metadata TEXT, session TEXT NOT NULL DEFAULT '',
-            \\ supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
+            \\ plan TEXT NOT NULL DEFAULT '',
             \\ step INTEGER NOT NULL DEFAULT 0);
             \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
             \\ sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL,

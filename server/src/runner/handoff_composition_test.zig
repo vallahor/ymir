@@ -1,4 +1,4 @@
-//! Runs the real worker turn against loopback providers and passes its wire end to the
+//! Runs the real subagent turn against loopback providers and passes its wire end to the
 //! scheduler. No host process, live state, or provider account is needed.
 
 const std = @import("std");
@@ -15,24 +15,24 @@ const catalog = @import("../harness/catalog.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const PolicyGate = @import("../policy/gate.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
-const worker_db = @import("../subagent/db.zig");
-const worker = @import("../subagent/run.zig");
+const subagent_db = @import("../subagent/db.zig");
+const subagent = @import("../subagent/run.zig");
 const wire = @import("../subagent/wire.zig");
 const codemode = @import("../codemode/codemode.zig");
 const codemode_catalog = @import("../codemode/catalog.zig");
 const Coordinator = @import("../subagent/tools.zig");
-const worker_requests = @import("../subagent/requests.zig");
+const subagent_requests = @import("../subagent/requests.zig");
 const store = @import("../store/store.zig");
 const codec = @import("../wire/codec.zig");
 
-const CHECKOUT_SOURCE = "src/narrow/worker.odin";
-const CHECKOUT_FACT = "Worker_Checkout_Fact";
+const CHECKOUT_SOURCE = "src/narrow/subagent.odin";
+const CHECKOUT_FACT = "Subagent_Checkout_Fact";
 const PARENT_FACT = "Parent_Only_Fact";
 const REVIEW_MARKER = "REVIEW_BODY_BRANCH_ORACLE";
 const PROCESS_TIMEOUT_SECONDS_MAX = 15;
 
-// reference: src/agent_core/worker_scout_test.odin:90-180,186-269
-test "worker_scout: first request uses the receiver checkout" {
+// reference: src/agent_core/subagent_scout_test.odin:90-180,186-269
+test "subagent_scout: first request uses the receiver checkout" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const executable = @import("test_options").runner_exe;
@@ -52,7 +52,7 @@ test "worker_scout: first request uses the receiver checkout" {
     const home = try std.fs.path.join(arena, &.{ root, "home" });
     const state = try std.fs.path.join(arena, &.{ root, "state" });
     const parent = try std.fs.path.join(arena, &.{ root, "parent" });
-    const checkout = try std.fs.path.join(arena, &.{ root, "worker" });
+    const checkout = try std.fs.path.join(arena, &.{ root, "subagent" });
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     try env.put("HOME", home);
@@ -61,7 +61,7 @@ test "worker_scout: first request uses the receiver checkout" {
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     try env.put("YMIR_STATE_DIR", state);
     try env.put("YMIR_TRUST_ROOTS", parent);
-    try env.put("YMIR_WORKERS_DIR", try arena.print("{s}/.ymir/local", .{parent}));
+    try env.put("YMIR_SUBAGENTS_DIR", try arena.print("{s}/.ymir/local", .{parent}));
     try tmp.dir.writeFile(io, .{
         .sub_path = "state/settings.json",
         .data = "{\"sandbox\":\"off\"}",
@@ -74,7 +74,7 @@ test "worker_scout: first request uses the receiver checkout" {
     });
     try checkout_git(arena, &env, parent, &.{ "add", CHECKOUT_SOURCE });
     try checkout_git(arena, &env, parent, &.{ "commit", "-qm", "fixture" });
-    try checkout_git(arena, &env, parent, &.{ "worktree", "add", "-q", "-b", "worker", checkout });
+    try checkout_git(arena, &env, parent, &.{ "worktree", "add", "-q", "-b", "subagent", checkout });
     try tmp.dir.writeFile(io, .{
         .sub_path = "parent/" ++ CHECKOUT_SOURCE,
         .data = "package fixture\n" ++ PARENT_FACT ++ " :: proc() {}\n",
@@ -116,9 +116,9 @@ test "worker_scout: first request uses the receiver checkout" {
         }
     };
     const NoRunners = struct {
-        fn spawn(_: *anyopaque, _: *const worker.Run) void {}
-        fn kill(_: *anyopaque, _: *const worker.Run) void {}
-        fn begin(_: *anyopaque, _: u32, _: *const worker.Run) void {}
+        fn spawn(_: *anyopaque, _: *const subagent.Run) void {}
+        fn kill(_: *anyopaque, _: *const subagent.Run) void {}
+        fn begin(_: *anyopaque, _: u32, _: *const subagent.Run) void {}
     };
     const DirectControl = struct {
         scheduler: *Scheduler,
@@ -129,15 +129,15 @@ test "worker_scout: first request uses the receiver checkout" {
         fn request(
             ctx: *anyopaque,
             req_arena: std.mem.Allocator,
-            req: worker_requests.Request,
-        ) Coordinator.RequestError!worker_requests.Reply {
+            req: subagent_requests.Request,
+        ) Coordinator.RequestError!subagent_requests.Reply {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            const call = try worker_requests.send(self.scheduler.db, req_arena, "test", req, 1);
-            _ = try worker_requests.serve(self.scheduler);
-            var reply = (try worker_db.reply_take(self.scheduler.db, req_arena, call)) orelse
+            const call = try subagent_requests.send(self.scheduler.db, req_arena, "test", req, 1);
+            _ = try subagent_requests.serve(self.scheduler);
+            var reply = (try subagent_db.reply_take(self.scheduler.db, req_arena, call)) orelse
                 return error.NoReply;
             defer reply.deinit(req_arena);
-            return worker_requests.parse_reply(req_arena, try req_arena.dupe(u8, reply.text));
+            return subagent_requests.parse_reply(req_arena, try req_arena.dupe(u8, reply.text));
         }
     };
     var fake_clock: FakeClock = .{ .wall = 1_000 };
@@ -171,38 +171,38 @@ test "worker_scout: first request uses the receiver checkout" {
     defer coord.deinit();
     var stop_flag: std.atomic.Value(bool) = .init(false);
 
-    // 1. Main agent starts supervisor with mode="tree" on src.
+    // 1. Main agent starts orchestrator with mode="tree" on src.
     const started = try codemode.run(
         gpa,
         arena,
         coord.catalog(),
-        \\local r=subagent.code{task="Supervise source inspection.",name="supervisor",
+        \\local r=subagent.code{task="Supervise source inspection.",name="orchestrator",
         \\  accept={"zig build check"},worktree=false,scout={{path="src",mode="tree"}}}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
         .{ .stop = &stop_flag },
     );
-    errdefer std.debug.print("supervisor start failed: {s}\n", .{started.text});
+    errdefer std.debug.print("orchestrator start failed: {s}\n", .{started.text});
     try testing.expect(!started.failed);
-    const supervisor_id = std.mem.trim(u8, started.text, " \r\n\t");
-    try testing.expect(supervisor_id.len > 0);
+    const orchestrator_id = std.mem.trim(u8, started.text, " \r\n\t");
+    try testing.expect(orchestrator_id.len > 0);
 
-    // Switch caller to the supervisor in the worker checkout.
-    coordinator.caller = .{ .id = supervisor_id, .session = supervisor_id, .cwd = checkout, .policy = "{}" };
+    // Switch caller to the orchestrator in the subagent checkout.
+    coordinator.caller = .{ .id = orchestrator_id, .session = orchestrator_id, .cwd = checkout, .policy = "{}" };
 
-    // 2. Supervisor starts narrow child with lessons and symbols query.
+    // 2. Orchestrator starts narrow child with lessons and symbols query.
     const child_start = try codemode.run(
         gpa,
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Inspect only the assigned source.",name="narrow child",
         \\  accept={"zig build check"},worktree=false,lessons="on",scout={{path="src/narrow",
-        \\  queries={{id="fact",op="symbols",symbol="Worker_Checkout_Fact"}},run={"fact"},
+        \\  queries={{id="fact",op="symbols",symbol="Subagent_Checkout_Fact"}},run={"fact"},
         \\  json=true}}}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt)
-        \\assert(not receipt:find("Worker_Checkout_Fact",1,true), receipt); text(id)
+        \\assert(not receipt:find("Subagent_Checkout_Fact",1,true), receipt); text(id)
     ,
         .{ .stop = &stop_flag },
     );
@@ -212,16 +212,16 @@ test "worker_scout: first request uses the receiver checkout" {
     try testing.expect(std.mem.find(u8, child_start.text, CHECKOUT_FACT) == null);
 
     // End the narrow child before reviewing it (of= requires a terminal target run).
-    var ended_child = (try worker_db.run_get(db, arena, child_id)) orelse
+    var ended_child = (try subagent_db.run_get(db, arena, child_id)) orelse
         return error.MissingChildRow;
     ended_child.state = .done;
-    try worker_db.run_put(db, arena, &ended_child, supervisor_id, null);
+    try subagent_db.run_put(db, arena, &ended_child, orchestrator_id, null);
 
-    // 3. Supervisor starts review child of the narrow child with body query and view="full".
+    // 3. Orchestrator starts review child of the narrow child with body query and view="full".
     const review_lua = try arena.print(
-        \\local r=subagent.review{{task="Review Worker_Checkout_Fact and its body.",
+        \\local r=subagent.review{{task="Review Subagent_Checkout_Fact and its body.",
         \\  name="review child",of="{s}",worktree=false,scout={{{{path="src/narrow",
-        \\  queries={{{{id="fact",op="body",symbol="Worker_Checkout_Fact"}}}},run={{"fact"}},
+        \\  queries={{{{id="fact",op="body",symbol="Subagent_Checkout_Fact"}}}},run={{"fact"}},
         \\  view="full"}}}}}}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt); text(id)
@@ -233,7 +233,7 @@ test "worker_scout: first request uses the receiver checkout" {
     try testing.expect(!review_start.failed);
     const review_id = std.mem.trim(u8, review_start.text, " \r\n\t");
 
-    // 4. Supervisor starts unscouted child with scout_skip; receipt must include the reason.
+    // 4. Orchestrator starts unscouted child with scout_skip; receipt must include the reason.
     const omitted_start = try codemode.run(
         gpa,
         arena,
@@ -253,31 +253,31 @@ test "worker_scout: first request uses the receiver checkout" {
     const plain_id = std.mem.trim(u8, omitted_start.text, " \r\n\t");
 
     // Verify persisted rows: roles/agents, parent/of links, lessons, scopes, and no leaked child facts.
-    const parent_row = (try worker_db.run_get(db, arena, supervisor_id)) orelse
-        return error.MissingSupervisorRow;
-    const child_row = (try worker_db.run_get(db, arena, child_id)) orelse
+    const parent_row = (try subagent_db.run_get(db, arena, orchestrator_id)) orelse
+        return error.MissingOrchestratorRow;
+    const child_row = (try subagent_db.run_get(db, arena, child_id)) orelse
         return error.MissingChildRow;
-    const review_row = (try worker_db.run_get(db, arena, review_id)) orelse
+    const review_row = (try subagent_db.run_get(db, arena, review_id)) orelse
         return error.MissingReviewRow;
-    const plain_row = (try worker_db.run_get(db, arena, plain_id)) orelse
+    const plain_row = (try subagent_db.run_get(db, arena, plain_id)) orelse
         return error.MissingPlainRow;
 
     try testing.expectEqualStrings("", parent_row.lessons);
     try expect_contains(parent_row.scout_seed, "\"path\":\"src\"");
 
-    try testing.expectEqualStrings(supervisor_id, child_row.parent);
-    try testing.expectEqual(worker.Role.worker, child_row.role);
+    try testing.expectEqualStrings(orchestrator_id, child_row.parent);
+    try testing.expectEqual(subagent.Role.subagent, child_row.role);
     try testing.expectEqualStrings("on", child_row.lessons);
     try expect_contains(child_row.scout_seed, "\"path\":\"src/narrow\"");
     try testing.expect(std.mem.find(u8, child_row.task, CHECKOUT_FACT) == null);
 
     try testing.expectEqualStrings(child_id, review_row.of);
-    try testing.expectEqual(worker.Role.reviewer, review_row.role);
+    try testing.expectEqual(subagent.Role.reviewer, review_row.role);
 
     try testing.expectEqualStrings("", plain_row.scout_seed);
 
     // Probe the first provider request for each of the 4 real persisted runs.
-    const started_rows = [_]worker.Run{ parent_row, child_row, review_row, plain_row };
+    const started_rows = [_]subagent.Run{ parent_row, child_row, review_row, plain_row };
     const replies: [started_rows.len]fake.Reply = @splat(.{ .script = .{ .text = "done" } });
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
@@ -291,19 +291,19 @@ test "worker_scout: first request uses the receiver checkout" {
         const session_db = try arena.print("{s}/{s}.db", .{ root, row.id });
         const child = try std.process.run(arena, io, .{
             .argv = &.{
-                runner,      "--run", "--worker", "--cwd",  checkout,
-                "--session", row.id,  "--model",  "fake/m", "--session-db",
+                runner,      "--run", "--subagent", "--cwd",  checkout,
+                "--session", row.id,  "--model",    "fake/m", "--session-db",
                 session_db,
             },
             .environ_map = &env,
             .cwd = .{ .path = checkout },
             .timeout = process_timeout(io),
         });
-        errdefer std.debug.print("worker {s}:\n{s}\n{s}\n", .{
+        errdefer std.debug.print("subagent {s}:\n{s}\n{s}\n", .{
             row.id, child.stdout, child.stderr,
         });
         try testing.expect(child.term.success());
-        const end = wire.find_end(arena, child.stdout) orelse return error.MissingWorkerEnd;
+        const end = wire.find_end(arena, child.stdout) orelse return error.MissingSubagentEnd;
         try testing.expectEqual(.completed, end.status);
         provider.mutex.lockUncancelable(io);
         defer provider.mutex.unlock(io);
@@ -342,7 +342,7 @@ fn checkout_git(
 fn expect_checkout_request(
     arena: std.mem.Allocator,
     body: []const u8,
-    row: *const worker.Run,
+    row: *const subagent.Run,
     checkout: []const u8,
 ) !void {
     const Request = struct { messages: []const struct { content: []const u8 = "" } };
@@ -356,7 +356,7 @@ fn expect_checkout_request(
     }
     const evidence = notice orelse return error.MissingStartNotice;
     errdefer std.debug.print("receiver first-request evidence:\n{s}\n", .{evidence});
-    for ([_][]const u8{ "branch: worker", "head: ", "dirty: 0 files", "</git_state>" }) |part| {
+    for ([_][]const u8{ "branch: subagent", "head: ", "dirty: 0 files", "</git_state>" }) |part| {
         try expect_contains(evidence, part);
     }
     try testing.expect(evidence.len <= 24 * 1024);
@@ -499,7 +499,7 @@ fn run_composition(comptime Process: type, route: Case.Route) !void {
     defer env.deinit();
     try configure_env(&env, &primary, &target, route);
 
-    var database = try worker_db.TestDb.init();
+    var database = try subagent_db.TestDb.init();
     defer database.deinit();
     var launches: Launches = .{};
     var scheduler = Scheduler.init(gpa, database.db, clock.clock(), .{
@@ -519,14 +519,14 @@ fn run_composition(comptime Process: type, route: Case.Route) !void {
     defer events.deinit();
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    try run_worker(Process, &clock, &env, &harness, &scheduler, index, .{
+    try run_subagent(Process, &clock, &env, &harness, &scheduler, index, .{
         .root = root,
         .home = home,
         .events = &events.writer,
         .output = &output.writer,
     });
 
-    const status = wire.find_end(arena, output.written()) orelse return error.MissingWorkerEnd;
+    const status = wire.find_end(arena, output.written()) orelse return error.MissingSubagentEnd;
     try testing.expectEqual(.completed, status.status);
     try testing.expectEqualStrings(Case.ANSWER, status.text);
     try testing.expectEqualStrings(Case.FINAL, try tmp.dir.readFileAlloc(
@@ -594,22 +594,22 @@ const Launches = struct {
     count: u32 = 0,
     prepared: u32 = 0,
 
-    fn spawn(context: *anyopaque, _: *const worker.Run) void {
+    fn spawn(context: *anyopaque, _: *const subagent.Run) void {
         const launches: *Launches = @ptrCast(@alignCast(context));
         launches.count += 1;
     }
 
-    fn kill(_: *anyopaque, _: *const worker.Run) void {}
+    fn kill(_: *anyopaque, _: *const subagent.Run) void {}
 
-    fn prepare(context: *anyopaque, _: u32, _: *const worker.Run) void {
+    fn prepare(context: *anyopaque, _: u32, _: *const subagent.Run) void {
         const launches: *Launches = @ptrCast(@alignCast(context));
         launches.prepared += 1;
     }
 };
 
-fn run_row() std.mem.Allocator.Error!worker.Run {
+fn run_row() std.mem.Allocator.Error!subagent.Run {
     const gpa = testing.allocator;
-    var row: worker.Run = .{ .worktree = false };
+    var row: subagent.Run = .{ .worktree = false };
     errdefer row.deinit(gpa);
     try row.set(gpa, "id", Case.ID);
     try row.set(gpa, "parent", Case.PARENT);
@@ -617,21 +617,21 @@ fn run_row() std.mem.Allocator.Error!worker.Run {
     return row;
 }
 
-const WorkerFiles = struct {
+const SubagentFiles = struct {
     root: []const u8,
     home: []const u8,
     events: *std.Io.Writer,
     output: *std.Io.Writer,
 };
 
-fn run_worker(
+fn run_subagent(
     comptime Process: type,
     clock: *FakeClock,
     env: *const std.process.Environ.Map,
     harness: *Harness,
     scheduler: *Scheduler,
     index: u32,
-    files: WorkerFiles,
+    files: SubagentFiles,
 ) !void {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -660,7 +660,7 @@ fn run_worker(
         .home = files.home,
     });
     policy.mode = .full;
-    var gate: Gate = .{ .policy = .init(gpa, io, policy, .worker, clock.clock()) };
+    var gate: Gate = .{ .policy = .init(gpa, io, policy, .subagent, clock.clock()) };
     defer gate.policy.deinit();
     models.gate = .{
         .context = &gate,
@@ -800,12 +800,12 @@ fn deliver_end(scheduler: *Scheduler, index: u32, output: []const u8, end: wire.
     try testing.expectEqualStrings(Case.ANSWER, row.result);
 
     const gpa = testing.allocator;
-    const mail = try worker_db.mail_take(scheduler.db, gpa, Case.PARENT, 2);
-    defer worker_db.Mail.free_all(gpa, mail);
+    const mail = try subagent_db.mail_take(scheduler.db, gpa, Case.PARENT, 2);
+    defer subagent_db.Mail.free_all(gpa, mail);
     try testing.expectEqual(1, mail.len);
     try testing.expectEqual(.child_end, mail[0].kind());
     try testing.expectEqualStrings("ymir", mail[0].sender);
-    try testing.expect(std.mem.startsWith(u8, mail[0].text, "[ymir_worker completed]"));
+    try testing.expect(std.mem.startsWith(u8, mail[0].text, "[ymir_subagent completed]"));
     try expect_contains(mail[0].text, "(runId `" ++ Case.ID ++ "`, exit 0)");
     try testing.expect(std.mem.endsWith(u8, mail[0].text, Case.ANSWER));
 }

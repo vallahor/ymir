@@ -70,8 +70,8 @@ pub const CoordCall = enum {
 /// A removed coordination call that C3 refuses before any effect.
 pub const RemovedCall = enum {
     start,
-    worker_start,
-    subagent_worker,
+    start_subagent,
+    subagent_subagent,
     subagent_reviewer,
     consult,
     /// `plan{title, steps}`: the plan creation; `plan{}` without them stays.
@@ -81,65 +81,65 @@ pub const RemovedCall = enum {
     step_done,
     review,
     report,
-    worker,
-    workers,
-    worker_activity,
+    subagent,
+    subagents,
+    subagent_activity,
     brief_of,
-    wait_workers,
+    wait_subagents,
     wait_mail,
     children,
     handoff,
-    worker_look,
+    subagent_look,
 
     /// Parse a bare global or `tools.<name>` removed call name.
     pub fn parse_global(name: []const u8) ?RemovedCall {
         const Global = enum {
             start,
-            worker_start,
+            start_subagent,
             consult,
             plan_create,
             close,
             step_done,
             review,
             report,
-            worker,
-            workers,
-            worker_activity,
+            subagent,
+            subagents,
+            subagent_activity,
             brief_of,
-            wait_workers,
+            wait_subagents,
             wait_mail,
             children,
             handoff,
-            worker_look,
+            subagent_look,
         };
         const matched = std.meta.stringToEnum(Global, name) orelse return null;
         return switch (matched) {
             .start => .start,
-            .worker_start => .worker_start,
+            .start_subagent => .start_subagent,
             .consult => .consult,
             .plan_create => .plan_create,
             .close => .close,
             .step_done => .step_done,
             .review => .review,
             .report => .report,
-            .worker => .worker,
-            .workers => .workers,
-            .worker_activity => .worker_activity,
+            .subagent => .subagent,
+            .subagents => .subagents,
+            .subagent_activity => .subagent_activity,
             .brief_of => .brief_of,
-            .wait_workers => .wait_workers,
+            .wait_subagents => .wait_subagents,
             .wait_mail => .wait_mail,
             .children => .children,
             .handoff => .handoff,
-            .worker_look => .worker_look,
+            .subagent_look => .subagent_look,
         };
     }
 
     /// Parse a removed `subagent.<field>` call name.
     pub fn parse_subagent_field(field: []const u8) ?RemovedCall {
-        const Field = enum { worker, reviewer };
+        const Field = enum { subagent, reviewer };
         const matched = std.meta.stringToEnum(Field, field) orelse return null;
         return switch (matched) {
-            .worker => .subagent_worker,
+            .subagent => .subagent_subagent,
             .reviewer => .subagent_reviewer,
         };
     }
@@ -149,8 +149,8 @@ pub const RemovedCall = enum {
         return switch (removed) {
             .start => "start{} is removed. One lane: subagent.code{task=...}. " ++
                 "Several steps: workflow.start{...}.",
-            .worker_start => "worker_start{} is removed. Use subagent.code{task=...}.",
-            .subagent_worker => "subagent.worker{} is removed. Use subagent.<kind>{} " ++
+            .start_subagent => "start_subagent{} is removed. Use subagent.code{task=...}.",
+            .subagent_subagent => "subagent.subagent{} is removed. Use subagent.<kind>{} " ++
                 "(code, fix, investigate, design, docs).",
             .subagent_reviewer => "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
             .consult => "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
@@ -161,17 +161,17 @@ pub const RemovedCall = enum {
             .review => "review{} is removed. A reviewer ends with " ++
                 "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
             .report => "report{} is removed. Use done{...}.",
-            .worker => "worker{} is removed. Use subagent.status{}, subagent.cancel{}, " ++
+            .subagent => "subagent{} is removed. Use subagent.status{}, subagent.cancel{}, " ++
                 "or subagent.handoff{}.",
-            .workers => "workers{} is removed. Use subagent.list{}.",
-            .worker_activity => "worker_activity{} is removed. Use " ++
+            .subagents => "subagents{} is removed. Use subagent.list{}.",
+            .subagent_activity => "subagent_activity{} is removed. Use " ++
                 "subagent.status{activity=true} (or subagent.status{id=..., activity=true}).",
             .brief_of => "brief_of{} is removed. Use subagent.status{id=..., brief=true}.",
-            .wait_workers => "wait_workers{} is removed. Use subagent.wait{ids={...}}.",
+            .wait_subagents => "wait_subagents{} is removed. Use subagent.wait{ids={...}}.",
             .wait_mail => "wait_mail{} is removed. Use wait{mail=true}.",
             .children => "children() is removed. Use subagent.list{}.",
             .handoff => "handoff{} is removed. Use subagent.handoff{id=...}.",
-            .worker_look => "worker_look{} is removed. Use " ++
+            .subagent_look => "subagent_look{} is removed. Use " ++
                 "subagent.status{id=..., activity=true|brief=true}.",
         };
     }
@@ -187,7 +187,7 @@ pub const RouteRefusal = enum {
     not_in_role,
     /// A removed coordination call (C3).
     removed,
-    /// A worker, a reviewer or a specialist starts nothing (C6).
+    /// A subagent, a reviewer or a specialist starts nothing (C6).
     subagent_starts_nothing,
     consultant_starts_nothing,
     oracle_starts_nothing,
@@ -253,7 +253,7 @@ fn orchestrator_direct_start(role: Role, call: CoordCall) bool {
 pub fn start_refusal(role: Role) ?RouteRefusal {
     return switch (role) {
         .main, .orchestrator, .workflow => null,
-        .worker, .reviewer, .specialist => .subagent_starts_nothing,
+        .subagent, .reviewer, .specialist => .subagent_starts_nothing,
         .consultant => .consultant_starts_nothing,
         .oracle => .oracle_starts_nothing,
     };
@@ -299,9 +299,9 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
     return switch (refusal) {
         .subagent_starts_nothing => "a subagent starts nothing. Ask your parent: " ++
             "msg{call=true, text=...}.",
-        .consultant_starts_nothing => "start refused: a consultant starts no workers",
-        .oracle_starts_nothing => "start refused: an oracle only answers the workers' calls; " ++
-            "the main session starts workers",
+        .consultant_starts_nothing => "start refused: a consultant starts no subagents",
+        .oracle_starts_nothing => "start refused: an oracle only answers the subagents' calls; " ++
+            "the main session starts subagents",
         .orchestrator_needs_workflow => "orchestrator: start subagents inside workflow.run{...}.",
         .removed => @as(RemovedCall, context.removed orelse .start).refusal_text(),
         .wrong_workflow_form => switch (context.role) {
@@ -310,7 +310,7 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
                 "workflow.run{..., inline=true} (you run each stage and end it with deliver{}).",
             .orchestrator => "workflow.start{} is the main session's form. Use " ++
                 "workflow.run{...} or workflow.run{..., inline=true}.",
-            .worker, .reviewer, .specialist, .consultant, .oracle, .workflow => try arena.print(
+            .subagent, .reviewer, .specialist, .consultant, .oracle, .workflow => try arena.print(
                 "{t}: not a {t} call. workflow.start{{...}} is for the main session; " ++
                     "workflow.run{{...}} is for an orchestrator.",
                 .{ context.call, context.role },
@@ -370,7 +370,7 @@ test "route: table rows per role" {
         .{ Role.main, &MAIN },
         .{ Role.orchestrator, &ORCHESTRATOR },
         .{ Role.workflow, &WORKFLOW },
-        .{ Role.worker, &STARTS },
+        .{ Role.subagent, &STARTS },
         .{ Role.reviewer, &STARTS },
         .{ Role.specialist, &STARTS },
         .{ Role.consultant, &STARTS },
@@ -391,7 +391,7 @@ test "route: table rows per role" {
     }
     try testing.expectEqual(@as(u32, ROLE_COUNT), seen);
 
-    for ([_]Role{ .worker, .reviewer, .specialist }) |role| {
+    for ([_]Role{ .subagent, .reviewer, .specialist }) |role| {
         try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), start_refusal(role));
         try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(role, .start));
     }
@@ -419,7 +419,7 @@ test "route: table rows per role" {
     try testing.expectEqual(@as(?RouteRefusal, null), check(.orchestrator, .workflow_inline));
     try testing.expectEqual(
         @as(?RouteRefusal, .subagent_starts_nothing),
-        check(.worker, .workflow_start),
+        check(.subagent, .workflow_start),
     );
 }
 
@@ -430,7 +430,7 @@ test "route: refusal texts" {
     const arena = memory.allocator();
     try testing.expectEqualStrings(
         "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
-        try text(arena, .subagent_starts_nothing, .{ .role = .worker, .call = .start }),
+        try text(arena, .subagent_starts_nothing, .{ .role = .subagent, .call = .start }),
     );
     try testing.expectEqualStrings(
         "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
@@ -440,7 +440,7 @@ test "route: refusal texts" {
     );
     try testing.expectEqualStrings(
         "subagent.handoff: only main sets the tree limit; ask your parent with msg{call=true}.",
-        try text(arena, .limit_main_only, .{ .role = .worker, .call = .subagent_manage }),
+        try text(arena, .limit_main_only, .{ .role = .subagent, .call = .subagent_manage }),
     );
     try testing.expectEqualStrings(
         "start{} is removed. One lane: subagent.code{task=...}. " ++
@@ -448,13 +448,13 @@ test "route: refusal texts" {
         try text(arena, .removed, .{ .removed = .start }),
     );
     try testing.expectEqualStrings(
-        "worker_start{} is removed. Use subagent.code{task=...}.",
-        try text(arena, .removed, .{ .removed = .worker_start }),
+        "start_subagent{} is removed. Use subagent.code{task=...}.",
+        try text(arena, .removed, .{ .removed = .start_subagent }),
     );
     try testing.expectEqualStrings(
-        "subagent.worker{} is removed. Use subagent.<kind>{} " ++
+        "subagent.subagent{} is removed. Use subagent.<kind>{} " ++
             "(code, fix, investigate, design, docs).",
-        try text(arena, .removed, .{ .removed = .subagent_worker }),
+        try text(arena, .removed, .{ .removed = .subagent_subagent }),
     );
     try testing.expectEqualStrings(
         "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
@@ -492,13 +492,13 @@ test "route: refusal texts" {
         },
         .{ RemovedCall.report, "report{} is removed. Use done{...}." },
         .{
-            RemovedCall.worker,
-            "worker{} is removed. Use subagent.status{}, subagent.cancel{}, or subagent.handoff{}.",
+            RemovedCall.subagent,
+            "subagent{} is removed. Use subagent.status{}, subagent.cancel{}, or subagent.handoff{}.",
         },
-        .{ RemovedCall.workers, "workers{} is removed. Use subagent.list{}." },
+        .{ RemovedCall.subagents, "subagents{} is removed. Use subagent.list{}." },
         .{
-            RemovedCall.worker_activity,
-            "worker_activity{} is removed. Use subagent.status{activity=true} " ++
+            RemovedCall.subagent_activity,
+            "subagent_activity{} is removed. Use subagent.status{activity=true} " ++
                 "(or subagent.status{id=..., activity=true}).",
         },
         .{
@@ -506,15 +506,15 @@ test "route: refusal texts" {
             "brief_of{} is removed. Use subagent.status{id=..., brief=true}.",
         },
         .{
-            RemovedCall.wait_workers,
-            "wait_workers{} is removed. Use subagent.wait{ids={...}}.",
+            RemovedCall.wait_subagents,
+            "wait_subagents{} is removed. Use subagent.wait{ids={...}}.",
         },
         .{ RemovedCall.wait_mail, "wait_mail{} is removed. Use wait{mail=true}." },
         .{ RemovedCall.children, "children() is removed. Use subagent.list{}." },
         .{ RemovedCall.handoff, "handoff{} is removed. Use subagent.handoff{id=...}." },
         .{
-            RemovedCall.worker_look,
-            "worker_look{} is removed. Use subagent.status{id=..., activity=true|brief=true}.",
+            RemovedCall.subagent_look,
+            "subagent_look{} is removed. Use subagent.status{id=..., activity=true|brief=true}.",
         },
     };
     inline for (removed_texts) |row| {
@@ -526,15 +526,15 @@ test "route: refusal texts" {
         "step_done",
         "review",
         "report",
-        "worker",
-        "workers",
-        "worker_activity",
+        "subagent",
+        "subagents",
+        "subagent_activity",
         "brief_of",
-        "wait_workers",
+        "wait_subagents",
         "wait_mail",
         "children",
         "handoff",
-        "worker_look",
+        "subagent_look",
     }) |name| {
         try testing.expect(RemovedCall.parse_global(name) != null);
     }

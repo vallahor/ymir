@@ -1,6 +1,6 @@
-//! The end of a worker run (docs/design/worker-lifetime.md): once its end notice reached its
+//! The end of a subagent run (docs/design/subagent-lifetime.md): once its end notice reached its
 //! parent, its rows leave project.db and the host removes its session files from its run
-//! folder; a worker's own files there stay.
+//! folder; a subagent's own files there stay.
 //! A run whose cleanup still waits loses only its events, requests and search unit.
 
 const std = @import("std");
@@ -173,7 +173,7 @@ const FTS_DELETE = "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search
 /// Workflow journal rows go with their owner run; the table exists only after a workflow ran.
 const WORKFLOW_STEP_DELETE = "DELETE FROM workflow_step WHERE run IN " ++ IDS;
 
-// The rules of docs/design/worker-lifetime.md, on run `r`. `?1`: the settled cutoff
+// The rules of docs/design/subagent-lifetime.md, on run `r`. `?1`: the settled cutoff
 // (now - GRACE_MS).
 
 /// Rule 1: ended, no automatic retry pending.
@@ -215,7 +215,7 @@ const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') = 'deleted' O
 /// loses an ancestor (`Actor.session_of`, `Actor.report_to`). The check needs no walk of the
 /// tree, at any depth.
 const NO_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id)";
-/// Rule 6: parent has ended (when parent is a worker run in `run`; sessions have no row there).
+/// Rule 6: parent has ended (when parent is a subagent run in `run`; sessions have no row there).
 /// Keeps ended children queryable while their parent orchestrator is still live.
 const PARENT_ENDED = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND NOT " ++
     "(p.state IN ('done', 'failed', 'cancelled', 'died') AND " ++
@@ -324,7 +324,7 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => blk: {
-                    std.log.warn("workers: retention prune failed: {t}", .{err});
+                    std.log.warn("subagents: retention prune failed: {t}", .{err});
                     break :blk retention.PruneOutcome{};
                 },
             };
@@ -432,7 +432,7 @@ fn held_by_none(
 /// ledger or kept by user).
 fn workflow_held(db: Db, id: []const u8) bool {
     return workflow_held_raw(db, id) catch |err| {
-        std.log.warn("workers: workflow held check for {s} failed: {t}", .{ id, err });
+        std.log.warn("subagents: workflow held check for {s} failed: {t}", .{ id, err });
         return true;
     };
 }
@@ -456,7 +456,7 @@ fn workflow_held_raw(db: Db, id: []const u8) Error!bool {
 /// SQL `PARENT_ENDED` checks persisted rows; this covers in-memory actor state.
 fn parent_live(db: Db, actor: *const Actor, id: []const u8) bool {
     return parent_live_raw(db, actor, id) catch |err| {
-        std.log.warn("workers: parent check for {s} failed: {t}", .{ id, err });
+        std.log.warn("subagents: parent check for {s} failed: {t}", .{ id, err });
         return true;
     };
 }
@@ -488,7 +488,7 @@ fn parent_live_raw(db: Db, actor: *const Actor, id: []const u8) Error!bool {
 /// Holds only `id` on a database error; treats an unknown lane state as terminal.
 fn review_lane_open(db: Db, actor: *const Actor, id: []const u8) bool {
     return review_lane_open_raw(db, actor, id) catch |err| {
-        std.log.warn("workers: review lane check for {s} failed: {t}", .{ id, err });
+        std.log.warn("subagents: review lane check for {s} failed: {t}", .{ id, err });
         return true;
     };
 }
@@ -532,7 +532,7 @@ fn review_lane_open_raw(
                 if (!state.terminal()) return true;
             } else {
                 std.log.warn(
-                    "workers: review {s} lane {s} has unknown state {s}; treating as terminal",
+                    "subagents: review {s} lane {s} has unknown state {s}; treating as terminal",
                     .{ id, target.of, raw_state },
                 );
             }
@@ -716,7 +716,7 @@ fn record_workflow_prune_events(db: Db, json: []const u8, now_ms: i64) Error!voi
         const run_txt = sel.column_text(0);
         if (run_txt.len > cur_run_buf.len) {
             std.log.warn(
-                "workers lifetime: skip workflow prune event for oversized run id ({d} B)",
+                "subagents lifetime: skip workflow prune event for oversized run id ({d} B)",
                 .{run_txt.len},
             );
             continue;
@@ -812,7 +812,7 @@ fn delete_one(db: Db, sql: [:0]const u8, json: []const u8) Error!void {
 }
 
 /// The files the server itself writes in a run folder. A purge removes only these; every
-/// other file (a worker's logs, reports, captures) stays, and so does its folder.
+/// other file (a subagent's logs, reports, captures) stays, and so does its folder.
 const SERVER_FILES = [_][]const u8{
     "session.db",
     "session.db-wal",
@@ -849,7 +849,7 @@ fn folders_cleared(
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
     for (listed) |id| {
         const open_branch = branch_ledger.has_open_branch(db, id) catch |err| blk: {
-            std.log.warn("workers: branch ledger check for {s} failed: {t}", .{ id, err });
+            std.log.warn("subagents: branch ledger check for {s} failed: {t}", .{ id, err });
             break :blk true;
         };
         if (open_branch) {
@@ -862,7 +862,7 @@ fn folders_cleared(
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => |rest| {
-                    std.log.warn("workers: the run folder of {s} was not cleared: {t}", .{
+                    std.log.warn("subagents: the run folder of {s} was not cleared: {t}", .{
                         id,
                         rest,
                     });
@@ -882,7 +882,7 @@ fn folders_cleared(
                         folder,
                         now_ms,
                     ) catch |err| {
-                        std.log.warn("workers: created_paths run_folder removal for {s}: {t}", .{
+                        std.log.warn("subagents: created_paths run_folder removal for {s}: {t}", .{
                             id,
                             err,
                         });
@@ -961,7 +961,7 @@ const ClearError = error{BadName} || paths.Error || Io.Dir.OpenError ||
 /// The answer of the maintenance.
 pub const Answer = struct { text: []const u8, details_json: []const u8 };
 
-/// The maintenance that a person runs (`worker{action="purge"}`): `Scope.legacy`, so the rows
+/// The maintenance that a person runs (`subagent{action="purge"}`): `Scope.legacy`, so the rows
 /// from before the told mark go too. `dry`: count only, change nothing. Texts go in `arena`.
 pub fn run_maintenance(
     db: Db,
@@ -994,7 +994,7 @@ pub fn run_maintenance(
     const head = if (dry)
         try arena.print("dry run, nothing removed: {d} {s} would go, {d} would keep {s}.\n" ++
             "rows: {s}.\nrun folders: {d} would go, {d} server files ({d} bytes) would go; " ++
-            "other files stay.\nworker{{action=\"purge\", dry=false}} removes them.", .{
+            "other files stay.\nsubagent{{action=\"purge\", dry=false}} removes them.", .{
             outcome.whole, runs,        outcome.partial, kept, listed,
             files.folders, files.files, files.bytes,
         })
@@ -1021,7 +1021,7 @@ pub fn run_maintenance(
     return .{ .text = text, .details_json = details_json };
 }
 
-/// A worker run id: `yw_` and letters, digits, `_` or `-`. No separator and no `..` can pass.
+/// A subagent run id: `yw_` and letters, digits, `_` or `-`. No separator and no `..` can pass.
 fn run_id_valid(id: []const u8) bool {
     if (id.len <= "yw_".len or id.len > RUN_ID_BYTES_MAX) return false;
     if (!std.mem.startsWith(u8, id, "yw_")) return false;
@@ -1111,8 +1111,8 @@ fn live(db: Db, arena: Allocator, actor: *Actor, dry: bool) !Outcome {
     return purge(db, arena, actor, .{ .scope = .live, .dry = dry, .now_ms = NOW });
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a run goes once its end notice was delivered" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a run goes once its end notice was delivered" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1138,8 +1138,8 @@ test "workers lifetime: a run goes once its end notice was delivered" {
     try testing.expectEqual(null, actor.find("yw_a"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a run whose end notice was not delivered stays" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a run whose end notice was not delivered stays" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1161,8 +1161,8 @@ test "workers lifetime: a run whose end notice was not delivered stays" {
     try testing.expectEqual(1, try rows_of(t.db, .run, "yw_f"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: an unmerged branch keeps the run until its cleanup ends" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: an unmerged branch keeps the run until its cleanup ends" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1195,8 +1195,8 @@ test "workers lifetime: an unmerged branch keeps the run until its cleanup ends"
     try testing.expectEqual(0, try rows_of(t.db, .mail, "yw_b"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a dry run counts the rows and changes nothing" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a dry run counts the rows and changes nothing" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1230,8 +1230,8 @@ test "workers lifetime: a dry run counts the rows and changes nothing" {
     }
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: rows from before the told mark go only through the maintenance" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: rows from before the told mark go only through the maintenance" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1251,8 +1251,8 @@ test "workers lifetime: rows from before the told mark go only through the maint
     try testing.expectEqual(0, try rows_of(t.db, .run, "yw_old"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a parent stays while a child can still report to it" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a parent stays while a child can still report to it" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1281,8 +1281,8 @@ fn legacy(db: Db, arena: Allocator, actor: *Actor) !Outcome {
     return purge(db, arena, actor, .{ .scope = .legacy, .dry = false, .now_ms = NOW });
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a run stays while an end notice waits unread at it" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a run stays while an end notice waits unread at it" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1317,8 +1317,8 @@ test "workers lifetime: a run stays while an end notice waits unread at it" {
     }
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: the maintenance keeps an old run whose untyped notice is unread" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: the maintenance keeps an old run whose untyped notice is unread" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1328,7 +1328,7 @@ test "workers lifetime: the maintenance keeps an old run whose untyped notice is
     try t.db.exec("INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES " ++
         "('yw_old', 'sup:s1', 'done', 1, 2, '{\"id\":\"yw_old\"}', 'the answer')");
     try t.db.exec("INSERT INTO mail (at, sender, recipient, text) VALUES (2, 'ymir', " ++
-        "'sup:s1', '[ymir_worker completed] **worker** (runId `yw_old`, exit 0)')");
+        "'sup:s1', '[ymir_subagent completed] **subagent** (runId `yw_old`, exit 0)')");
     const first = try legacy(t.db, arena_state.allocator(), &actor);
     try testing.expectEqual(0, first.whole);
     try testing.expectEqual(1, try rows_of(t.db, .run, "yw_old"));
@@ -1339,8 +1339,8 @@ test "workers lifetime: the maintenance keeps an old run whose untyped notice is
     try testing.expectEqual(0, try rows_of(t.db, .run, "yw_old"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a worktree that a person keeps holds its run row" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a worktree that a person keeps holds its run row" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1369,8 +1369,8 @@ test "workers lifetime: a worktree that a person keeps holds its run row" {
     try testing.expectEqual(0, try rows_of(t.db, .run, "yw_k"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a parent stays while a run under it stays" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a parent stays while a run under it stays" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1411,8 +1411,8 @@ test "workers lifetime: a parent stays while a run under it stays" {
     try testing.expect(actor.find(actor.report_to(actor.find("yw_c").?)) != null);
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a purge takes the runs its dry run counted; a parent follows later" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a purge takes the runs its dry run counted; a parent follows later" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1473,8 +1473,8 @@ fn live_folders(db: Db, arena: Allocator, actor: *Actor, folders: Folders) !Outc
     });
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a delivered run with a merged branch leaves no rows and no run folder" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a delivered run with a merged branch leaves no rows and no run folder" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1504,8 +1504,8 @@ test "workers lifetime: a delivered run with a merged branch leaves no rows and 
     try testing.expectEqual(3 * "db".len, outcome.folders.bytes);
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a purge removes only the server files of a run folder" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a purge removes only the server files of a run folder" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1522,7 +1522,7 @@ test "workers lifetime: a purge removes only the server files of a run folder" {
         try put_run(t.db, run);
         try put_notice(t.db, id, "sup:s1", ENDED_AT + 1);
     }
-    // yw_a: a worker's results beside the session data.
+    // yw_a: a subagent's results beside the session data.
     try tmp.dir.createDirPath(io, RUNS ++ "yw_a/sub");
     try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/session.db", .data = "db" });
     try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/red.log", .data = "red" });
@@ -1575,8 +1575,8 @@ test "workers lifetime: a purge removes only the server files of a run folder" {
     _ = try tmp.dir.statFile(io, "outside.txt", .{});
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: an unmerged or dirty run keeps its cleanup data and needs you" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: an unmerged or dirty run keeps its cleanup data and needs you" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1625,8 +1625,8 @@ test "workers lifetime: an unmerged or dirty run keeps its cleanup data and need
     }
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: an end notice not delivered keeps every row and the run folder" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: an end notice not delivered keeps every row and the run folder" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1654,8 +1654,8 @@ test "workers lifetime: an end notice not delivered keeps every row and the run 
     try testing.expect(try has_folder(io, tmp.dir, "yw_w"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: the maintenance dry run counts; the real run removes" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: the maintenance dry run counts; the real run removes" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1685,7 +1685,7 @@ test "workers lifetime: the maintenance dry run counts; the real run removes" {
     try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 1 would keep " ++
         "only their cleanup data (run row, mail, run folder).\n" ++ rows ++
         "\nrun folders: 1 would go, 3 server files (6 bytes) would go; other files stay." ++
-        "\nworker{action=\"purge\", dry=false} removes them.", dry.text);
+        "\nsubagent{action=\"purge\", dry=false} removes them.", dry.text);
     try testing.expect(std.mem.startsWith(u8, dry.details_json, "{\"dry\":true,\"whole\":1," ++
         "\"partial\":1,\"truncated\":false,\"tables\":[{\"table\":\"event\",\"rows\":2,"));
     for ([_][]const u8{ "yw_a", "yw_b" }) |id| {
@@ -1708,8 +1708,8 @@ test "workers lifetime: the maintenance dry run counts; the real run removes" {
     try testing.expect(try has_folder(io, tmp.dir, "yw_b"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a running worker is never removed" {
+// no reference test: subagent lifetime is new (user decision 2026-12-04, lesson 194)
+test "subagents lifetime: a running subagent is never removed" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1751,7 +1751,7 @@ test "workers lifetime: a running worker is never removed" {
     try testing.expect(actor.find("yw_s") != null);
 }
 
-test "workers lifetime: purge folds run costs into spend_daily and keeps rollup" {
+test "subagents lifetime: purge folds run costs into spend_daily and keeps rollup" {
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var actor = Actor.init(testing.allocator, .{});
@@ -1848,7 +1848,7 @@ test "workers lifetime: purge folds run costs into spend_daily and keeps rollup"
     try testing.expectEqual(@as(i64, 2), total_rows.column_int(0));
 }
 
-test "workers lifetime: B2 purge keeps branch.bundle when run has no branch row" {
+test "subagents lifetime: B2 purge keeps branch.bundle when run has no branch row" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1887,7 +1887,7 @@ test "workers lifetime: B2 purge keeps branch.bundle when run has no branch row"
     try testing.expectEqualStrings("bundle", kept);
 }
 
-test "workers lifetime: KEEP-A3 review run exempt until lane is ended and branch final" {
+test "subagents lifetime: KEEP-A3 review run exempt until lane is ended and branch final" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1972,7 +1972,7 @@ test "workers lifetime: KEEP-A3 review run exempt until lane is ended and branch
     try testing.expectEqual(@as(u32, 1), after_grace.whole);
 }
 
-test "workers lifetime: KEEP-A3 unknown lane state treated as terminal" {
+test "subagents lifetime: KEEP-A3 unknown lane state treated as terminal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2007,7 +2007,7 @@ test "workers lifetime: KEEP-A3 unknown lane state treated as terminal" {
     try testing.expectEqual(@as(u32, 1), purged.whole);
 }
 
-test "workers lifetime: KEEP-B7 ended child stays queryable until parent ends and retention" {
+test "subagents lifetime: KEEP-B7 ended child stays queryable until parent ends and retention" {
     const query = @import("query.zig");
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

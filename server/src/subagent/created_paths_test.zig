@@ -261,7 +261,7 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
     try prep.finish(&scheduler, prep_exec.tokens[0]);
     const wt = try paths.run_file(arena, .native, root, .worktree, "yw_c3");
 
-    // Create a commit on the worker branch so bundle is written on discard cleanup.
+    // Create a commit on the subagent branch so bundle is written on discard cleanup.
     const extra = try std.fs.path.join(arena, &.{ wt, "work.txt" });
     var ef = try Io.Dir.cwd().createFile(io, extra, .{});
     try ef.writeStreamingAll(io, "work\n");
@@ -283,7 +283,7 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
 
     // End and force-discard: moves evidence, writes bundle, removes tree and branch.
     clock.wall += 5_000;
-    // The worker reported: with `enforce_done`, a turn without a report is sent back.
+    // The subagent reported: with `enforce_done`, a turn without a report is sent back.
     scheduler.actor.get(idx).report = .pass;
     try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "done" } } });
     try branch_ledger.record_run_end(db, "yw_c3", "ymir/yw_c3", "abc123", 1, clock.wall);

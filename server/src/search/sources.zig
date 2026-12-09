@@ -1,6 +1,6 @@
-//! What the search index holds of the plans and the workers, brought level before a query:
+//! What the search index holds of the plans and the subagents, brought level before a query:
 //! the entries and decisions of this project's plans (planner.db), and the final reports of
-//! the project's worker runs (project.db). The lesson store keeps the lesson units level.
+//! the project's subagent runs (project.db). The lesson store keeps the lesson units level.
 //!
 //! Each sync reads only the rows after its mark: where the last scan stopped, kept as JSON
 //! in project.db's kv. A missing mark (or another planner.db) means a full scan.
@@ -302,7 +302,7 @@ pub fn sync_plans(
     return synced;
 }
 
-/// Indexes the final reports of the project's worker runs (the run rows of `index.db`) that
+/// Indexes the final reports of the project's subagent runs (the run rows of `index.db`) that
 /// ended after the mark; a run that ends again (a resume) is indexed again.
 pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

@@ -128,7 +128,7 @@ const Field = enum {
     name,
     state,
     parent,
-    supervisor,
+    orchestrator,
     created,
     ended,
     plan,
@@ -259,7 +259,7 @@ const entities = std.EnumArray(From, Entity).init(.{
                 .coded = .end_cause,
             },
             .{ .name = .parent, .kind = .text },
-            .{ .name = .supervisor, .kind = .text },
+            .{ .name = .orchestrator, .kind = .text, .column = "session" },
             .{ .name = .created, .kind = .integer },
             .{ .name = .ended, .kind = .integer },
             .{ .name = .plan, .kind = .integer, .cast_integer = true },
@@ -836,7 +836,7 @@ const WriteError = Allocator.Error || Writer.Error;
 const BuildError = WriteError || error{InvalidQuery};
 pub const ReadError = WriteError || sqlite.Error;
 const TREE = "SELECT id FROM tree";
-const RUN_SCOPE = "(id IN (" ++ TREE ++ ") OR supervisor IN (" ++ TREE ++ "))";
+const RUN_SCOPE = "(id IN (" ++ TREE ++ ") OR session IN (" ++ TREE ++ "))";
 const PLAN_SCOPE = "SELECT id FROM planner.plan AS p WHERE p.session IN (" ++ TREE ++ ") " ++
     "OR EXISTS (SELECT 1 FROM tree WHERE substr(tree.id,1,3)='yw_' AND " ++
     "substr(p.session,-(length(tree.id)+17))='/runs/'||tree.id||'/session.db') " ++
@@ -847,7 +847,7 @@ const PLAN_SCOPE = "SELECT id FROM planner.plan AS p WHERE p.session IN (" ++ TR
 
 fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]const u8 {
     return switch (from) {
-        .runs => try arena.print("({s}.id IN ({s}) OR {s}.supervisor IN ({s}))", .{
+        .runs => try arena.print("({s}.id IN ({s}) OR {s}.session IN ({s}))", .{
             alias, TREE, alias, TREE,
         }),
         .events, .checks, .created => try arena.print(
@@ -898,7 +898,7 @@ const OWNER_RUN = "substr(p.session,instr(p.session,'/runs/')+6," ++
     "length(p.session)-instr(p.session,'/runs/')-16)";
 const PLAN_RUNS = "SELECT x.plan,x.step,x.run,x.role,min(x.at) AS at," ++
     "(SELECT r.state FROM main.run r WHERE r.id=x.run) AS state FROM (" ++
-    "SELECT CAST(r.plan AS INTEGER) AS plan,r.step,r.id AS run,'worker' AS role,r.created AS at " ++
+    "SELECT CAST(r.plan AS INTEGER) AS plan,r.step,r.id AS run,'subagent' AS role,r.created AS at " ++
     "FROM main.run r WHERE CAST(r.plan AS INTEGER)>0 " ++
     "UNION ALL SELECT s.plan,s.n,s.who,'assignee',s.updated " ++
     "FROM planner.step s WHERE substr(s.who,1,3)='yw_' " ++
@@ -916,8 +916,8 @@ const SCOPED_PLAN_RUNS = "SELECT x.plan,x.step,x.run,x.role," ++
 const PLAN_SESSIONS = "SELECT y.plan,y.session,y.role,min(y.at) AS at FROM (" ++
     "SELECT p.id AS plan,p.session,'owner' AS role,p.created AS at FROM planner.plan p " ++
     "WHERE p.session<>'' AND substr(p.session,-11)<>'/session.db' " ++
-    "UNION ALL SELECT pr.plan,r.supervisor,'worked',pr.at FROM (" ++ PLAN_RUNS ++ ") pr " ++
-    "JOIN main.run r ON r.id=pr.run WHERE r.supervisor<>''" ++
+    "UNION ALL SELECT pr.plan,r.session,'worked',pr.at FROM (" ++ PLAN_RUNS ++ ") pr " ++
+    "JOIN main.run r ON r.id=pr.run WHERE r.session<>''" ++
     ") y GROUP BY y.plan,y.session,y.role";
 
 fn database_name(database: Database) []const u8 {
@@ -943,14 +943,12 @@ const Reference = struct {
             try arena.print(
                 "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
                     "THEN json_extract({s}, '$.agent') " ++
-                    "WHEN json_extract({s}, '$.role') = 'supervisor' THEN 'orchestrator' " ++
-                    "WHEN COALESCE(json_extract({s}, '$.role'), 'worker') " ++
-                    "IN ('unknown', 'worker') " ++
+                    "WHEN COALESCE(json_extract({s}, '$.role'), 'subagent') " ++
+                    "IN ('unknown', 'subagent') " ++
                     "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
-                    "CASE json_extract({s}, '$.agent') WHEN 'supervisor' THEN 'orchestrator' " ++
-                    "ELSE json_extract({s}, '$.agent') END " ++
-                    "ELSE COALESCE(json_extract({s}, '$.role'), 'worker') END",
-                .{ base, base, base, base, base, base, base, base },
+                    "json_extract({s}, '$.agent') " ++
+                    "ELSE COALESCE(json_extract({s}, '$.role'), 'subagent') END",
+                .{ base, base, base, base, base, base },
             )
         else if (column.not_null)
             try arena.print("({s} IS NOT NULL)", .{base})
@@ -1269,7 +1267,7 @@ fn caller_value(
     const word = std.meta.stringToEnum(enum { me, mine }, value.string) orelse return value;
     return switch (word) {
         .me => if (ref.column.kind != .text) value else .{ .string = if (builder.from == .mail or
-            worker_caller(builder.caller)) builder.caller.id else caller_session(builder.caller) },
+            subagent_caller(builder.caller)) builder.caller.id else caller_session(builder.caller) },
         .mine => switch (ref.column.name) {
             .plan => if (builder.caller.plan != 0)
                 .{ .integer = builder.caller.plan }
@@ -1350,7 +1348,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
             try out.writeAll(" AND t.plan = ?");
             try builder.bind(.{ .integer = caller.plan });
             const has_step = builder.from == .criteria or builder.from == .entries;
-            if (worker_caller(caller) and has_step and
+            if (subagent_caller(caller) and has_step and
                 builder.step != 0 and
                 !has_field(where, .n))
             {
@@ -1373,7 +1371,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
             });
         },
         .events => {
-            if (!worker_caller(caller) or has_field(where, .run)) return;
+            if (!subagent_caller(caller) or has_field(where, .run)) return;
             try out.writeAll(" AND t.run = ?");
             try builder.bind(.{ .string = caller.id });
             builder.scope_text = try arena.print("{s}; run {s} (yours)", .{
@@ -1445,13 +1443,13 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     } else if (builder.project_unlocked) {
         try sql.writer.writeAll(
             "WITH tree(id) AS (SELECT id FROM temp.ymir_unlocked UNION " ++
-                "SELECT id FROM main.run WHERE supervisor IN " ++
+                "SELECT id FROM main.run WHERE session IN " ++
                 "(SELECT id FROM temp.ymir_unlocked)) SELECT ",
         );
     } else {
         try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
             "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
-            "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) " ++
+            "SELECT id FROM main.run WHERE session IN root UNION SELECT ?1 UNION SELECT ?2) " ++
             "SELECT ");
         try builder.bind(.{ .string = builder.caller.id });
         try builder.bind(.{ .string = builder.caller.session });
@@ -1616,10 +1614,10 @@ pub fn bind(statement: sqlite.Statement, arguments: []const Value) sqlite.Error!
     }
 }
 
-/// The trusted caller's address (?1) names a main or an oracle's source, or a worker.
+/// The trusted caller's address (?1) names a main or an oracle's source, or a subagent.
 pub fn tree_root_sql(comptime database: []const u8) []const u8 {
     return "CASE WHEN substr(?1,1,4)='sup:' THEN substr(?1,5) ELSE " ++
-        "coalesce(nullif((SELECT supervisor FROM " ++ database ++
+        "coalesce(nullif((SELECT session FROM " ++ database ++
         ".run WHERE id=?1),''),?1) END";
 }
 
@@ -1631,7 +1629,7 @@ fn tree_id_actor(place: Place, actor: []const u8) sqlite.Error!bool {
     if (bare.len != 0 and std.mem.eql(u8, bare, place.caller.session)) return true;
     var statement = try place.project.prepare("WITH root(id) AS (SELECT " ++
         (comptime tree_root_sql("main")) ++ ") SELECT 1 WHERE ?2 IN root OR " ++
-        "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND supervisor IN root)");
+        "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND session IN root)");
     defer statement.finalize();
     try statement.bind_text(1, place.caller.id);
     try statement.bind_text(2, bare);
@@ -1642,8 +1640,8 @@ pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     return tree_id_actor(place, id);
 }
 
-/// Project rows have a common supervisor. A worker's conversation grant follows parent
-/// links instead: sharing the supervisor does not make two workers parent and child.
+/// Project rows have a common orchestrator. A subagent's conversation grant follows parent
+/// links instead: sharing the orchestrator does not make two subagents parent and child.
 pub fn conversation_id(place: Place, id: []const u8) sqlite.Error!bool {
     // An oracle acts for its source address; its role does not confer a wider tree.
     if (std.mem.startsWith(u8, place.caller.id, "sup:")) return tree_id(place, id);
@@ -1698,7 +1696,7 @@ fn session_of_actor(place: Place, arena: Allocator, actor: []const u8) ReadError
     const bare = if (std.mem.startsWith(u8, actor, "sup:")) actor["sup:".len..] else actor;
     if (std.mem.startsWith(u8, bare, "s_")) return arena.dupe(u8, bare);
     var statement = try place.project.prepare(
-        "SELECT supervisor FROM main.run WHERE id=?1 LIMIT 1",
+        "SELECT session FROM main.run WHERE id=?1 LIMIT 1",
     );
     defer statement.finalize();
     try statement.bind_text(1, bare);
@@ -1877,7 +1875,7 @@ fn read(
                 arena,
                 "main",
                 "SELECT id FROM temp.ymir_unlocked UNION " ++
-                    "SELECT id FROM main.run WHERE supervisor IN " ++
+                    "SELECT id FROM main.run WHERE session IN " ++
                     "(SELECT id FROM temp.ymir_unlocked)",
                 &.{},
             );
@@ -1888,7 +1886,7 @@ fn read(
                 "main",
                 "WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
                     ") SELECT id FROM root UNION SELECT 'sup:'||id FROM root " ++
-                    "UNION SELECT id FROM main.run WHERE supervisor IN root " ++
+                    "UNION SELECT id FROM main.run WHERE session IN root " ++
                     "UNION SELECT ?1 UNION SELECT ?2",
                 &.{ builder.caller.id, builder.caller.session },
             );
@@ -2231,7 +2229,7 @@ fn query_temp_strategies(
     const scan_sql: [:0]const u8 = if (builder.project_unlocked)
         "WITH tree(id) AS (" ++
             "SELECT id FROM temp.ymir_unlocked UNION " ++
-            "SELECT id FROM main.run WHERE supervisor IN " ++
+            "SELECT id FROM main.run WHERE session IN " ++
             "(SELECT id FROM temp.ymir_unlocked)" ++
             ") SELECT rs.kind, rs.strategy, rs.state, rs.result, rs.created_ms, " ++
             "rs.started_ms, rs.ended_ms, rs.input, rs.output, rs.cache_read, " ++
@@ -2244,7 +2242,7 @@ fn query_temp_strategies(
         "WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++ "), " ++
             "tree(id) AS (" ++
             "SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
-            "SELECT id FROM main.run WHERE supervisor IN root UNION " ++
+            "SELECT id FROM main.run WHERE session IN root UNION " ++
             "SELECT ?1 UNION SELECT ?2" ++
             ") SELECT rs.kind, rs.strategy, rs.state, rs.result, rs.created_ms, " ++
             "rs.started_ms, rs.ended_ms, rs.input, rs.output, rs.cache_read, " ++
@@ -2928,10 +2926,10 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     return result;
 }
 
-fn worker_caller(caller: Caller) bool {
+fn subagent_caller(caller: Caller) bool {
     return switch (caller.role) {
         .main, .oracle => false,
-        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => true,
+        .orchestrator, .subagent, .reviewer, .specialist, .consultant, .workflow => true,
     };
 }
 
@@ -2944,7 +2942,7 @@ fn caller_session(caller: Caller) []const u8 {
 
 fn caller_step(place: Place, builder: *Builder) sqlite.Error!void {
     const caller = place.caller;
-    if (worker_caller(caller)) {
+    if (subagent_caller(caller)) {
         var run_row = try place.project.prepare(
             "SELECT CAST(plan AS INTEGER), step FROM run WHERE id=? AND CAST(plan AS INTEGER)>0",
         );
@@ -2988,7 +2986,7 @@ fn caller_plan(planner_db: sqlite.Db, builder: *Builder, caller: Caller) sqlite.
             if (std.mem.eql(u8, selected.column_text(0), caller.session)) own = caller.plan;
         }
     }
-    if (own == 0 or own != builder.caller.plan or worker_caller(caller)) return;
+    if (own == 0 or own != builder.caller.plan or subagent_caller(caller)) return;
     var active = try planner_db.prepare("SELECT n, who IN ('', 'main') AS mine FROM step " ++
         "WHERE plan=? AND state=1 ORDER BY mine DESC, n LIMIT 2");
     defer active.finalize();
@@ -3325,11 +3323,11 @@ const Built = struct {
 };
 
 const MAIN_CALLER: Caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" };
-const WORKER_CALLER: Caller = .{
+const SUBAGENT_CALLER: Caller = .{
     .id = "yw_w",
     .session = "s_m",
     .cwd = "/p",
-    .role = .worker,
+    .role = .subagent,
     .plan = 7,
 };
 const PLAN_CALLER: Caller = .{ .id = "sup:s_m", .session = "s_m", .cwd = "/p", .plan = 7 };
@@ -3571,7 +3569,7 @@ const TestPlace = struct {
             0,
         ), .read_write_create);
         errdefer fixture.project.close();
-        try fixture.project.exec("CREATE TABLE run (id TEXT, plan, step, supervisor)");
+        try fixture.project.exec("CREATE TABLE run (id TEXT, plan, step, session)");
         fixture.planner = try sqlite.Db.open(try std.mem.printSentinel(
             &buffer,
             ".zig-cache/tmp/{s}/planner.db",
@@ -3604,7 +3602,7 @@ const BAD = [_][2][]const u8{
         "settings, session_settings, kv, lessons, plans, steps, criteria, entries" },
     .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
     .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
-        "fields: id, name, state, cause, parent, supervisor, created, ended, plan, step, task, " ++
+        "fields: id, name, state, cause, parent, orchestrator, created, ended, plan, step, task, " ++
         "model, " ++
         "agent, cost, cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
         "answer; relations: plan.<field of plans>, parent.<field of runs>" },
@@ -3739,11 +3737,11 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
     // A where cannot replace the scope.
     const other = try build_text(
         arena,
-        "{\"from\":\"runs\",\"where\":{\"supervisor\":\"s_other\"}}",
+        "{\"from\":\"runs\",\"where\":{\"orchestrator\":\"s_other\"}}",
         MAIN_CALLER,
         0,
     );
-    const kept = try arena.print(" WHERE {s} AND t.\"supervisor\" = ?", .{
+    const kept = try arena.print(" WHERE {s} AND t.\"session\" = ?", .{
         (try scope(.runs, "t", arena)).?,
     });
     try testing.expect(std.mem.find(u8, other.sql, kept) != null);
@@ -3762,25 +3760,25 @@ const Case = struct {
 const NO_PLAN_CALLER: Caller = .{ .id = "sup:s_m", .session = "s_m", .cwd = "/p" };
 
 const CASES = [_]Case{
-    .{ .request = "{\"from\":\"steps\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"entries\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
-    .{ .request = "{\"from\":\"criteria\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
+    .{ .request = "{\"from\":\"steps\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"entries\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
+    .{ .request = "{\"from\":\"criteria\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
     .{ .request = "{\"from\":\"entries\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"entries\",\"where\":{\"plan\":8}}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.\"plan\" = ?", .not = "t.n = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"entries\",\"where\":{\"n\":1}}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.\"n\" = ? AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"decisions\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"entries\",\"where\":{\"plan\":8}}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.\"plan\" = ?", .not = "t.n = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"entries\",\"where\":{\"n\":1}}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.\"n\" = ? AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"decisions\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
     .{ .request = "{\"from\":\"plan_runs\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "", .scope_text = "your session tree; plan 7 (yours)" },
     .{ .request = "{\"from\":\"plan_runs\",\"where\":{\"run\":\"yw_a\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"run\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
     .{ .request = "{\"from\":\"plan_sessions\",\"where\":{\"session\":\"s_m\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"session\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"mail\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "your session tree; to or from yw_w (yours)" },
+    .{ .request = "{\"from\":\"mail\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "your session tree; to or from yw_w (yours)" },
     .{ .request = "{\"from\":\"mail\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "to or from sup:s_m (yours)" },
     .{ .request = "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"sender\" = ?", .not = "t.recipient = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"events\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.run = ?", .not = "", .scope_text = "your session tree; run yw_w (yours)" },
+    .{ .request = "{\"from\":\"events\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.run = ?", .not = "", .scope_text = "your session tree; run yw_w (yours)" },
     .{ .request = "{\"from\":\"events\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.run = ?", .scope_text = "your session tree" },
     .{ .request = "{\"from\":\"runs\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.id = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"settings\"}", .caller = WORKER_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "project-wide" },
+    .{ .request = "{\"from\":\"settings\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "project-wide" },
     // Messages: `run` names the session scope; the test below reads it through `run`.
-    .{ .request = "{\"from\":\"messages\"}", .caller = WORKER_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "" },
+    .{ .request = "{\"from\":\"messages\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "" },
     .{ .request = "{\"from\":\"steps\"}", .caller = NO_PLAN_CALLER, .step = 0, .has = "", .not = "t.plan = ?", .scope_text = "your session tree" },
 };
 
@@ -3812,7 +3810,7 @@ test "query map: defaults, me/mine caller values, messages scope, and plan_runs"
     try fixture.init();
     defer fixture.deinit();
     const msg_result = try run(
-        fixture.place(WORKER_CALLER),
+        fixture.place(SUBAGENT_CALLER),
         arena,
         try parse_args(arena, "{\"from\":\"messages\"}"),
     );
@@ -3820,12 +3818,12 @@ test "query map: defaults, me/mine caller values, messages scope, and plan_runs"
     try testing.expect(std.mem.startsWith(u8, msg_result.text, "scope: your session\n"));
     const mail = try build_text(arena, "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", PLAN_CALLER, 2);
     try expect_args(&.{ .{ .text = "sup:s_m" }, .{ .int = 21 } }, mail.args);
-    const runs = try build_text(arena, "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}", WORKER_CALLER, 2);
+    const runs = try build_text(arena, "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}", SUBAGENT_CALLER, 2);
     try expect_args(&.{ .{ .text = "yw_w" }, .{ .int = 21 } }, runs.args);
     const mine = try build_text(
         arena,
         "{\"from\":\"steps\",\"where\":{\"plan\":\"mine\",\"n\":\"mine\"}}",
-        WORKER_CALLER,
+        SUBAGENT_CALLER,
         2,
     );
     try expect_args(&.{ .{ .int = 2 }, .{ .int = 7 }, .{ .int = 21 } }, mine.args);
@@ -3876,10 +3874,10 @@ test "query: runs exposes cost_reported and cost_estimate with null for unpriced
         \\ name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
         \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
         \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
-        \\ session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\ session TEXT NOT NULL DEFAULT '',
         \\ plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,
         \\ cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL);
-        \\INSERT INTO run (id, parent, state, created, data, supervisor,
+        \\INSERT INTO run (id, parent, state, created, data, session,
         \\ cost_reported, cost_estimate)
         \\ VALUES ('yw_sub', 'sup:s1', 'done', 1, '{"cost":0}', 's1', 0, 0.45),
         \\        ('yw_rep', 'sup:s1', 'done', 2, '{"cost":0.52}', 's1', 0.52, 0.45),
@@ -3929,9 +3927,9 @@ test "query: runs filters by cause and refuses an unknown cause name" {
         \\ name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
         \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
         \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
-        \\ session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\ session TEXT NOT NULL DEFAULT '',
         \\ plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0);
-        \\INSERT INTO run (id, parent, state, created, data, supervisor)
+        \\INSERT INTO run (id, parent, state, created, data, session)
         \\ VALUES ('yw_q', 'sup:s1', 'failed', 1, '{"cause":"quota"}', 's1'),
         \\        ('yw_d', 'sup:s1', 'done', 2, '{"cause":"done"}', 's1');
     );
@@ -3983,7 +3981,7 @@ test "query: safe field aliases and where list sugar" {
         \\  name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
         \\  created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
         \\  data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
-        \\  session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\  session TEXT NOT NULL DEFAULT '',
         \\  plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0);
         \\CREATE TABLE lesson (id INTEGER PRIMARY KEY, topic TEXT, title TEXT,
         \\  symptom TEXT, cause TEXT, fix TEXT, paths TEXT DEFAULT '',
@@ -3991,9 +3989,9 @@ test "query: safe field aliases and where list sugar" {
         \\CREATE TABLE commitment (id INTEGER PRIMARY KEY, text TEXT, kind TEXT,
         \\  source_tag TEXT, source_text TEXT DEFAULT '', source_id TEXT DEFAULT '',
         \\  state_tag TEXT, run TEXT DEFAULT '', created INTEGER, updated INTEGER);
-        \\INSERT INTO run(id, name, state, supervisor, created, data) VALUES
-        \\  ('yw_a', 'alpha', 'done', 's1', 100, '{"role":"worker","agent":"worker"}'),
-        \\  ('yw_b', 'beta', 'running', 's1', 200, '{"role":"worker","agent":"reviewer"}');
+        \\INSERT INTO run(id, name, state, session, created, data) VALUES
+        \\  ('yw_a', 'alpha', 'done', 's1', 100, '{"role":"subagent","agent":"subagent"}'),
+        \\  ('yw_b', 'beta', 'running', 's1', 200, '{"role":"subagent","agent":"reviewer"}');
         \\INSERT INTO lesson(id, topic, title, symptom, cause, fix, created, updated) VALUES
         \\  (1, 'lua', 't1', 's', 'c', 'f', 10, 20);
         \\INSERT INTO commitment(id, text, kind, source_tag, state_tag, created, updated) VALUES

@@ -63,8 +63,8 @@ const TOOL_NAMES = [_][]const u8{
     "grep",
     "plan",
     "msg",
-    "worker",
-    "worker_look",
+    "subagent",
+    "subagent_look",
     "claim",
     "check",
     "lsp",
@@ -77,12 +77,12 @@ const TOOL_NAMES = [_][]const u8{
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
-    const Name = enum { write, edit, claim, bash, check, plan, msg, worker };
+    const Name = enum { write, edit, claim, bash, check, plan, msg, subagent };
     const known = std.meta.stringToEnum(Name, name) orelse return .read;
     return switch (known) {
         .write, .edit, .claim => .write,
         .bash, .check => .process,
-        .plan, .msg, .worker => .agents,
+        .plan, .msg, .subagent => .agents,
     };
 }
 
@@ -868,7 +868,7 @@ fn page(
     return .{ .text = fields.content, .details_json = details };
 }
 
-/// The worker, plan and db tools as their owners answer: text, and the outcome as details.
+/// The subagent, plan and db tools as their owners answer: text, and the outcome as details.
 fn control(name: []const u8, args: []const u8) ?Result {
     const eql = std.mem.eql;
     if (eql(u8, name, "msg") and has(args, "\"action\":\"read\"") and has(
@@ -879,7 +879,7 @@ fn control(name: []const u8, args: []const u8) ?Result {
         .text = "mail #4 from w1: done",
         .details_json = "{\"outcome\":\"Found\",\"mail_id\":4}",
     };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"") and has(
+    if (eql(u8, name, "subagent") and has(args, "\"action\":\"wait\"") and has(
         args,
         "\"w2\"",
     )) return .{
@@ -887,24 +887,24 @@ fn control(name: []const u8, args: []const u8) ?Result {
         .details_json = "{\"state\":\"running\",\"phase\":\"running\",\"reason\":\"working\",\"n" ++
             "ext\":\"\",\"since\":5}",
     };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"")) return .{
+    if (eql(u8, name, "subagent") and has(args, "\"action\":\"wait\"")) return .{
         .text = "w1 · ended\n\nthe report\nline 2",
         .details_json = "{\"run\":\"yw_r1\",\"state\":\"ended\",\"phase\":\"done\",\"reason\":\"" ++
             "pass\",\"next\":\"review\",\"since\":9,\"verdict\":\"approve\",\"verdict_by\":\"rv\"}",
     };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"")) return .{
+    if (eql(u8, name, "subagent_look") and has(args, "\"action\":\"result\"")) return .{
         .text = "{\"result\":{\"status\":\"pass\",\"summary\":\"s\"}}",
     };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"") and has(
+    if (eql(u8, name, "subagent") and has(args, "\"action\":\"list\"") and has(
         args,
         "\"parent\"",
     )) return .{ .text = "no run", .details_json = "{\"runs\":[]}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"")) return .{
+    if (eql(u8, name, "subagent") and has(args, "\"action\":\"list\"")) return .{
         .text = "1 run",
         .details_json = "{\"runs\":[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\"" ++
             ":1,\"step\":2}]}",
     };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"start\"")) return .{
+    if (eql(u8, name, "subagent") and has(args, "\"action\":\"start\"")) return .{
         .text = "started yw_new",
         .details_json = "{\"run\":\"yw_new\"}",
     };

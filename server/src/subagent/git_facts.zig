@@ -1,4 +1,4 @@
-//! The git facts of a worker's checkout at done{}: its HEAD, its branch, the base (the branch
+//! The git facts of a subagent's checkout at done{}: its HEAD, its branch, the base (the branch
 //! of the repository's main checkout), the commits ahead of and behind the base, and the count
 //! of uncommitted files. They go with the result line and the run row. Each
 //! read is one git command with the timeout and the output limit of `risk_review.git`; a fact

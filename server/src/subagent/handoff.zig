@@ -209,7 +209,7 @@ pub const Result = struct {
 pub fn run(place: Place, arena: Allocator, args: Args) CollectError!Result {
     switch (place.caller.role) {
         .main, .oracle, .orchestrator, .workflow => {},
-        .worker, .reviewer, .specialist, .consultant => return .{
+        .subagent, .reviewer, .specialist, .consultant => return .{
             .text = REFUSED_ROLE,
             .failed = true,
         },
@@ -258,17 +258,17 @@ fn caller_owns_or_ancestor(
             else
                 caller.session;
             var stmt = try project.prepare(
-                \\WITH RECURSIVE chain(id, parent, supervisor, session, depth) AS (
-                \\  SELECT id, parent, supervisor, session, 0 FROM run WHERE id = ?1
+                \\WITH RECURSIVE chain(id, parent, session, depth) AS (
+                \\  SELECT id, parent, session, 0 FROM run WHERE id = ?1
                 \\  UNION ALL
-                \\  SELECT r.id, r.parent, r.supervisor, r.session, c.depth + 1
+                \\  SELECT r.id, r.parent, r.session, c.depth + 1
                 \\  FROM run r JOIN chain c ON r.id = c.parent
                 \\  WHERE c.depth < ?5
                 \\)
                 \\SELECT 1 FROM chain
-                \\WHERE (?2 <> '' AND (parent = ?2 OR supervisor = ?2))
-                \\   OR (?3 <> '' AND (parent = ?3 OR supervisor = ?3 OR session = ?3))
-                \\   OR (?4 <> '' AND (parent = ?4 OR supervisor = ?4 OR session = ?4))
+                \\WHERE (?2 <> '' AND (parent = ?2 OR session = ?2))
+                \\   OR (?3 <> '' AND (parent = ?3 OR session = ?3))
+                \\   OR (?4 <> '' AND (parent = ?4 OR session = ?4))
                 \\LIMIT 1
             );
             defer stmt.finalize();
@@ -301,7 +301,7 @@ fn caller_owns_or_ancestor(
             try stmt.bind_int(3, actor_module.DEPTH_MAX);
             return stmt.step();
         },
-        .worker, .reviewer, .specialist, .consultant => return false,
+        .subagent, .reviewer, .specialist, .consultant => return false,
     }
 }
 
@@ -1233,7 +1233,7 @@ fn write_messages(
 
 const testing = std.testing;
 
-test "workers handoff: renders full packet matching golden" {
+test "subagents handoff: renders full packet matching golden" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1277,7 +1277,7 @@ test "workers handoff: renders full packet matching golden" {
             .summary = "Renderer works; non-git collector test still pending.",
             .checks = &.{
                 .{ .cmd = "zig build check", .exit = 0 },
-                .{ .cmd = "zig build test_server -Dfilter=\"workers handoff\"", .exit = 1 },
+                .{ .cmd = "zig build test_server -Dfilter=\"subagents handoff\"", .exit = 1 },
             },
             .checks_more = 1,
             .issues = &.{"non-git collector test not yet run"},
@@ -1314,7 +1314,7 @@ test "workers handoff: renders full packet matching golden" {
         .uncommitted_more = 2,
         .last_checks = &.{
             .{ .cmd = "zig build check", .exit = 0 },
-            .{ .cmd = "zig build test_server -Dfilter=\"workers handoff\"", .exit = 1 },
+            .{ .cmd = "zig build test_server -Dfilter=\"subagents handoff\"", .exit = 1 },
         },
         .last_checks_more = 1,
         .open_questions = &.{"Should bench v4 trim transcript messages to 8?"},
@@ -1352,7 +1352,7 @@ test "workers handoff: renders full packet matching golden" {
     try testing.expectEqualStrings(@embedFile("testdata/handoff_full.txt"), actual);
 }
 
-test "workers handoff: renders minimal packet and omits empty sections" {
+test "subagents handoff: renders minimal packet and omits empty sections" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1363,7 +1363,7 @@ test "workers handoff: renders minimal packet and omits empty sections" {
     const minimal: Packet = .{
         .run_id = "yw_min_1",
         .task = "Fix typo in README",
-        .role = .worker,
+        .role = .subagent,
         .kind = .fix,
         .state = .running,
     };
@@ -1371,13 +1371,13 @@ test "workers handoff: renders minimal packet and omits empty sections" {
         "[handoff yw_min_1]\n" ++
             "Goal:\n" ++
             "  Fix typo in README\n" ++
-            "Role: worker (fix)\n" ++
+            "Role: subagent (fix)\n" ++
             "State: running",
         try render(arena, &minimal),
     );
 }
 
-test "workers handoff: renderer bounds slices at *_MAX with (N more)" {
+test "subagents handoff: renderer bounds slices at *_MAX with (N more)" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1430,7 +1430,7 @@ fn test_git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8)
     if (out == null) return error.GitFailed;
 }
 
-test "workers handoff: collector fills packet from db, planner, journal, mail, git and transcript" {
+test "subagents handoff: collector fills packet from db, planner, journal, mail, git and transcript" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1514,7 +1514,7 @@ test "workers handoff: collector fills packet from db, planner, journal, mail, g
         .wt_branch = "ymir/yw_child_1",
         .wt_base = "main",
         .task = "Child task",
-        .role = .worker,
+        .role = .subagent,
         .kind = .code,
         .state = .done,
         .created_ms = 1100,
@@ -1620,7 +1620,7 @@ test "workers handoff: collector fills packet from db, planner, journal, mail, g
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(proj_db, "yw_col_1"));
 }
 
-test "workers handoff: collector leaves git sections empty when directory has no git" {
+test "subagents handoff: collector leaves git sections empty when directory has no git" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1645,7 +1645,7 @@ test "workers handoff: collector leaves git sections empty when directory has no
         .parent = "sup:s_ng",
         .cwd = plain_dir,
         .task = "No git task\nbody brief line",
-        .role = .worker,
+        .role = .subagent,
         .kind = .docs,
         .state = .done,
         .created_ms = 1000,
@@ -1666,7 +1666,7 @@ test "workers handoff: collector leaves git sections empty when directory has no
             "Goal:\n" ++
             "  No git task\n" ++
             "  Brief: body brief line\n" ++
-            "Role: worker (docs)\n" ++
+            "Role: subagent (docs)\n" ++
             "State: done",
         rendered,
     );

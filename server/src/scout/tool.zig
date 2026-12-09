@@ -134,7 +134,7 @@ pub const Scout = struct {
         args_json: []const u8,
         structured: bool,
         ticket: ?*?Watches.Registration,
-        receiver: enum { agent, worker },
+        receiver: enum { agent, subagent },
     ) Allocator.Error!Result {
         scout.io.checkCancel() catch |err| switch (err) {
             error.Canceled => {
@@ -161,7 +161,7 @@ pub const Scout = struct {
             if (scout.watches) |watches| watches.stop(key);
             return .{ .text = switch (receiver) {
                 .agent => "Explore watch stopped.",
-                .worker => "scout watch stopped",
+                .subagent => "scout watch stopped",
             } };
         };
         if (query.get(request, "recall")) |field| {

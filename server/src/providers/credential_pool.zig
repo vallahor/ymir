@@ -1,7 +1,7 @@
 //! Multi-key and multi-subscription credential pooling backed by SQLite WAL.
 //!
 //! Coordinates API keys, OAuth subscriptions, and CLI profiles across the main session and
-//! parallel workers through the shared pool in `<state>/global.db`. Tracks active leases
+//! parallel subagents through the shared pool in `<state>/global.db`. Tracks active leases
 //! for load spread, short RPM/TPM cooldowns, 5-hour usage window exhaustion, and auth failures
 //! requiring re-login. Supports explicit per-slot, per-batch, and per-(model, effort) failover
 //! without unconfigured escalation, plus Settings safety caps over workflow routing intent.
@@ -54,7 +54,7 @@ pub const WINDOW_5H_THRESHOLD_MS: i64 = 15 * 60 * 1000;
 pub const DEFAULT_429_COOLDOWN_MS: i64 = 60_000;
 /// Default cooldown for hard quota exhaustion when no reset timestamp is reported.
 pub const DEFAULT_QUOTA_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
-/// SQLite busy timeout in milliseconds for concurrent main and worker access.
+/// SQLite busy timeout in milliseconds for concurrent main and subagent access.
 pub const BUSY_TIMEOUT_MS: u31 = 5_000;
 /// Maximum columns inspected when checking additive schema upgrades.
 const TABLE_INFO_COLUMNS_MAX: u32 = 64;
@@ -642,7 +642,7 @@ const SLOT_SELECT_COLS =
     "id, provider, kind, batch, label, secret_ref, priority, enabled, auth_failed, " ++
     "cooldown_until_ms, window_exhausted_until_ms, last_used_ms, active_leases, last_error";
 
-/// Shared SQLite-backed credential pool safe across concurrent `main` and worker processes.
+/// Shared SQLite-backed credential pool safe across concurrent `main` and subagent processes.
 pub const CredentialPool = struct {
     db: sqlite.Db,
     owns_db: bool,
@@ -2064,8 +2064,8 @@ test "credential_pool: concurrent WAL spread across 4 slots, pinned slot, and re
 
     var main_pool: CredentialPool = try .open(db_path);
     defer main_pool.deinit();
-    var worker_pool: CredentialPool = try .open(db_path);
-    defer worker_pool.deinit();
+    var subagent_pool: CredentialPool = try .open(db_path);
+    defer subagent_pool.deinit();
 
     const inputs = [_]SlotInput{
         .{
@@ -2099,14 +2099,14 @@ test "credential_pool: concurrent WAL spread across 4 slots, pinned slot, and re
     };
     for (inputs) |inp| try main_pool.upsert_slot(inp);
 
-    // Alternating main and worker connections spread across all 4 slots cleanly.
+    // Alternating main and subagent connections spread across all 4 slots cleanly.
     var s1 = try main_pool.acquire(gpa, "anthropic", null, 1_000);
     defer s1.deinit(gpa);
-    var s2 = try worker_pool.acquire(gpa, "anthropic", null, 1_001);
+    var s2 = try subagent_pool.acquire(gpa, "anthropic", null, 1_001);
     defer s2.deinit(gpa);
     var s3 = try main_pool.acquire(gpa, "anthropic", null, 1_002);
     defer s3.deinit(gpa);
-    var s4 = try worker_pool.acquire(gpa, "anthropic", null, 1_003);
+    var s4 = try subagent_pool.acquire(gpa, "anthropic", null, 1_003);
     defer s4.deinit(gpa);
 
     try testing.expectEqualStrings("anthropic:k1", s1.acquired.id);
@@ -2115,7 +2115,7 @@ test "credential_pool: concurrent WAL spread across 4 slots, pinned slot, and re
     try testing.expectEqualStrings("anthropic:k4", s4.acquired.id);
 
     // Pinned slot is preferred even when active_leases == 1.
-    var pinned = try worker_pool.acquire(gpa, "anthropic", "anthropic:k3", 1_010);
+    var pinned = try subagent_pool.acquire(gpa, "anthropic", "anthropic:k3", 1_010);
     defer pinned.deinit(gpa);
     try testing.expectEqualStrings("anthropic:k3", pinned.acquired.id);
     try testing.expectEqual(@as(i32, 2), pinned.acquired.active_leases);
@@ -2123,7 +2123,7 @@ test "credential_pool: concurrent WAL spread across 4 slots, pinned slot, and re
     // Release decrements and clamps at 0.
     try main_pool.release("anthropic:k1");
     try main_pool.release("anthropic:k1");
-    var after = (try worker_pool.get_slot(gpa, "anthropic:k1")).?;
+    var after = (try subagent_pool.get_slot(gpa, "anthropic:k1")).?;
     defer after.deinit(gpa);
     try testing.expectEqual(@as(i32, 0), after.active_leases);
 }
@@ -2161,7 +2161,7 @@ test "credential_pool: classify_rate_limit detects 5h window, short 429, quota, 
     );
 }
 
-test "credential_pool: 5h window rotation and cross-worker auth_required failover" {
+test "credential_pool: 5h window rotation and cross-subagent auth_required failover" {
     // no reference test: new multi-key and 5h-window rotation feature
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2172,24 +2172,24 @@ test "credential_pool: 5h window rotation and cross-worker auth_required failove
     const db_path = try pool_path(gpa, base);
     defer gpa.free(db_path);
 
-    var worker_a: CredentialPool = try .open(db_path);
-    defer worker_a.deinit();
-    var worker_b: CredentialPool = try .open(db_path);
-    defer worker_b.deinit();
+    var subagent_a: CredentialPool = try .open(db_path);
+    defer subagent_a.deinit();
+    var subagent_b: CredentialPool = try .open(db_path);
+    defer subagent_b.deinit();
 
-    try worker_a.upsert_slot(.{
+    try subagent_a.upsert_slot(.{
         .id = "antigravity:acc1",
         .provider = "antigravity",
         .kind = .oauth_sub,
         .secret_ref = "ag-tok-1",
     });
-    try worker_a.upsert_slot(.{
+    try subagent_a.upsert_slot(.{
         .id = "claude-sub:acc1",
         .provider = "claude-subscription",
         .kind = .oauth_sub,
         .secret_ref = "cl-tok-1",
     });
-    try worker_a.upsert_slot(.{
+    try subagent_a.upsert_slot(.{
         .id = "openai-chatgpt:acc1",
         .provider = "openai-chatgpt",
         .kind = .oauth_sub,
@@ -2197,8 +2197,8 @@ test "credential_pool: 5h window rotation and cross-worker auth_required failove
     });
 
     const now: i64 = 10_000_000;
-    // Worker A hits expired Google sign-in on antigravity -> marks auth_failed in SQLite.
-    try worker_a.report_limit(
+    // Subagent A hits expired Google sign-in on antigravity -> marks auth_failed in SQLite.
+    try subagent_a.report_limit(
         "antigravity:acc1",
         .auth_required,
         null,
@@ -2206,43 +2206,43 @@ test "credential_pool: 5h window rotation and cross-worker auth_required failove
         "Google sign-in expired",
     );
 
-    // Worker B immediately skips antigravity and lands on claude-subscription.
+    // Subagent B immediately skips antigravity and lands on claude-subscription.
     const chain = [_][]const u8{ "antigravity", "claude-subscription", "openai-chatgpt" };
-    var first = try worker_b.select_provider_chain(gpa, &chain, now);
+    var first = try subagent_b.select_provider_chain(gpa, &chain, now);
     defer first.deinit(gpa);
     try testing.expectEqualStrings("claude-sub:acc1", first.selected.slot.id);
     try testing.expectEqual(@as(u32, 1), first.selected.provider_index);
 
-    // Worker B hits 5-hour window on claude-subscription -> rotates to openai-chatgpt.
-    try worker_b.report_limit(
+    // Subagent B hits 5-hour window on claude-subscription -> rotates to openai-chatgpt.
+    try subagent_b.report_limit(
         "claude-sub:acc1",
         .window_5h,
         now + WINDOW_5H_MS,
         now,
         "5-hour usage limit reached",
     );
-    var second = try worker_a.select_provider_chain(gpa, &chain, now + 1_000);
+    var second = try subagent_a.select_provider_chain(gpa, &chain, now + 1_000);
     defer second.deinit(gpa);
     try testing.expectEqualStrings("openai-chatgpt:acc1", second.selected.slot.id);
     try testing.expectEqual(@as(u32, 2), second.selected.provider_index);
 
     // Exhausting openai-chatgpt with short RPM returns earliest next_available_ms + auth flag.
-    try worker_a.report_limit(
+    try subagent_a.report_limit(
         "openai-chatgpt:acc1",
         .short_rpm,
         now + 45_000,
         now + 1_000,
         "429 rpm",
     );
-    var none = try worker_b.select_provider_chain(gpa, &chain, now + 2_000);
+    var none = try subagent_b.select_provider_chain(gpa, &chain, now + 2_000);
     defer none.deinit(gpa);
     try testing.expect(none == .all_exhausted);
     try testing.expectEqual(now + 45_000, none.all_exhausted.next_available_ms);
     try testing.expect(none.all_exhausted.has_auth_failed);
 
     // User logs back into antigravity -> clear_provider_auth_failed restores it immediately.
-    try worker_a.clear_provider_auth_failed("antigravity");
-    var restored = try worker_b.select_provider_chain(gpa, &chain, now + 3_000);
+    try subagent_a.clear_provider_auth_failed("antigravity");
+    var restored = try subagent_b.select_provider_chain(gpa, &chain, now + 3_000);
     defer restored.deinit(gpa);
     try testing.expectEqualStrings("antigravity:acc1", restored.selected.slot.id);
 }

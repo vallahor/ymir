@@ -567,8 +567,8 @@ const GIT_FILE_MAX = 4096;
 pub const Trees = struct {
     write: []const []const u8,
     rules: []const Rule,
-    /// The folder of the workers' worktrees, writable for the project session; empty: none
-    /// (a worker session).
+    /// The folder of the subagents' worktrees, writable for the project session; empty: none
+    /// (a subagent session).
     others: []const u8 = "",
 };
 
@@ -606,7 +606,7 @@ fn level_trees(
     switch (writes) {
         .anywhere, .standard => return trees,
         .project => {
-            // The project only: the workers' worktrees stay read-only.
+            // The project only: the subagents' worktrees stay read-only.
             if (trees.others.len == 0) return trees;
             var write: std.ArrayList([]const u8) = .empty;
             for (trees.write) |tree| {
@@ -620,7 +620,7 @@ fn level_trees(
             return .{ .write = write.items, .rules = rules.items };
         },
         .scratch => {
-            // The scratch folder only: every other write rule (the project, the workers'
+            // The scratch folder only: every other write rule (the project, the subagents'
             // worktrees) goes; the read-only rules stay.
             var rules: std.ArrayList(Rule) = .empty;
             for (trees.rules) |rule| {
@@ -716,7 +716,7 @@ pub fn reviewer_trees(
 /// The trees of a session whose root is `cwd` (a project or one of its worktrees), with its
 /// scratch folder (empty: none). The git top of `cwd` and git's common dir are writable
 /// (commits from a worktree). ymir's state (`<main>/.ymir/local`) stays read-only, except the
-/// worktrees folder (the project's session: merges) or the session's own worktree (a worker),
+/// worktrees folder (the project's session: merges) or the session's own worktree (a subagent),
 /// and the scratch folder. A worktree's own `.ymir/local` stays read-only. In the common dir,
 /// git's hooks and config stay read-only. A missing hooks folder is made first: bwrap binds
 /// only existing paths. If it cannot be made, the whole common dir stays read-only.
@@ -1449,7 +1449,7 @@ test "sandbox profile: session trees make a missing git hooks folder and keep it
         .sub_path = "main/.ymir/local/worktrees/w1/.git",
         .data = try arena.print("gitdir: {s}/worktrees/w1\n", .{git}),
     });
-    // A project and a worker: the folder is made and its read-only rule names it.
+    // A project and a subagent: the folder is made and its read-only rule names it.
     for ([_][]const u8{ main, worktree }) |root| {
         try tmp.dir.deleteTree(io, "main/.git/hooks");
         const trees = try session_trees(arena, io, root, "", "");
@@ -1536,37 +1536,37 @@ test "sandbox profile: the session profile of each level writes only where the l
         .data = try arena.print("gitdir: {s}/worktrees/w1\n", .{git}),
     });
     const Want = struct { own: bool, other: bool };
-    const Row = struct { level: level.Level, project: Want, worker: Want };
+    const Row = struct { level: level.Level, project: Want, subagent: Want };
     const all: Want = .{ .own = true, .other = true };
-    // A worker never writes another worktree: `.ymir/local` stays read-only for it.
+    // A subagent never writes another worktree: `.ymir/local` stays read-only for it.
     const own: Want = .{ .own = true, .other = false };
     // Off: the session starts no OS sandbox, so this profile is never applied.
     const rows = [_]Row{
-        .{ .level = .off, .project = all, .worker = own },
-        .{ .level = .floor_state, .project = all, .worker = own },
-        .{ .level = .floor_secrets, .project = all, .worker = own },
-        .{ .level = .floor_startup, .project = all, .worker = own },
-        .{ .level = .open, .project = all, .worker = own },
+        .{ .level = .off, .project = all, .subagent = own },
+        .{ .level = .floor_state, .project = all, .subagent = own },
+        .{ .level = .floor_secrets, .project = all, .subagent = own },
+        .{ .level = .floor_startup, .project = all, .subagent = own },
+        .{ .level = .open, .project = all, .subagent = own },
         .{
             .level = .standard,
             .project = .{ .own = true, .other = true },
-            .worker = .{ .own = true, .other = false },
+            .subagent = .{ .own = true, .other = false },
         },
         .{
             .level = .guarded,
             .project = .{ .own = true, .other = false },
-            .worker = .{ .own = true, .other = false },
+            .subagent = .{ .own = true, .other = false },
         },
         .{
             .level = .locked,
             .project = .{ .own = false, .other = false },
-            .worker = .{ .own = false, .other = false },
+            .subagent = .{ .own = false, .other = false },
         },
     };
     comptime std.debug.assert(rows.len == std.meta.tags(level.Level).len);
     var probe: @import("bwrap.zig").SystemProbe = .{ .io = io };
     for (rows) |row| {
-        for ([_][]const u8{ main, w1 }, [_]Want{ row.project, row.worker }) |root, want| {
+        for ([_][]const u8{ main, w1 }, [_]Want{ row.project, row.subagent }) |root, want| {
             const trees = try session_trees(arena, io, root, scratch, "");
             var inputs = try level_inputs(arena, row.level, trees, scratch);
             inputs.temp = temp;
@@ -1723,7 +1723,7 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
     try testing.expect(contains(profile.guarded, real_root));
 }
 
-test "sandbox profile: worker runs/<id>/out is writable; parent and other runs read-only" {
+test "sandbox profile: subagent runs/<id>/out is writable; parent and other runs read-only" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

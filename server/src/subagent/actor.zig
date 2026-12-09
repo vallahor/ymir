@@ -1,4 +1,4 @@
-//! The worker scheduler as an actor: `receive` takes one `Msg`, changes the run table in
+//! The subagent scheduler as an actor: `receive` takes one `Msg`, changes the run table in
 //! memory and lists the `Effect`s that the scheduler must run. It does no I/O, reads no
 //! clock and calls nothing outside; the time comes in the message. The scheduler
 //! (`scheduler.zig`) runs the effects and feeds their outcomes back as messages.
@@ -55,8 +55,8 @@ comptime {
 }
 /// The deepest parent chain walked (session lookup, cancel of a tree).
 pub const DEPTH_MAX: u32 = 32;
-/// The worker levels under a session: a run at level `NEST_MAX` starts no workers. A start
-/// that a model repeats in each worker would else nest past the sidebar width.
+/// The subagent levels under a session: a run at level `NEST_MAX` starts no subagents. A start
+/// that a model repeats in each subagent would else nest past the sidebar width.
 pub const NEST_MAX: u32 = 4;
 /// The parent prefix of a run that a session started.
 pub const SESSION_PREFIX = "sup:";
@@ -95,7 +95,7 @@ pub const Wake = union(enum) {
     /// known (never for a reply wait).
     time_limit: struct { kind: run_module.WaitKind, arg: []const u8, state: ?State },
     /// The run the wait named, as it was given.
-    worker_ended: []const u8,
+    subagent_ended: []const u8,
     children_ended,
     /// A limit plugin answered `continue` on a run it held.
     limit_released,
@@ -114,8 +114,8 @@ pub const Wake = union(enum) {
             else
                 gpa.print(WAKE_PREFIX ++
                     "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
-            .worker_ended => |id| gpa.print(WAKE_PREFIX ++ "{s} ended", .{id}),
-            .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
+            .subagent_ended => |id| gpa.print(WAKE_PREFIX ++ "{s} ended", .{id}),
+            .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your subagents ended"),
             .limit_released => gpa.dupe(u8, WAKE_PREFIX ++
                 "the limit hold ended; go on with your task"),
         };
@@ -131,8 +131,8 @@ pub const Config = struct {
     slots_max: u32 = 8,
     /// Runs one session's tree runs at the same time.
     session_slots_max: u32 = 4,
-    /// Supervisors that hold a process at the same time, separate from worker slots.
-    supervisor_slots_max: u32 = 4,
+    /// Orchestrators that hold a process at the same time, separate from subagent slots.
+    orchestrator_slots_max: u32 = 4,
     /// Automatic restarts of a transient run in `restart_window_ms`.
     restart_max: u32 = 2,
     restart_window_ms: i64 = 10 * 60 * 1000,
@@ -550,7 +550,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 .done, .sleeping, .failed, .cancelled, .died => {
                     if (run.cleanup == .deleted) return;
                     // A finished run resumes only with something to do (reference:
-                    // src/worker_host/actor.odin:304).
+                    // src/subagent_host/actor.odin:304).
                     if (run.state == .done and r.text.len == 0) return;
                     // The resume starts from what the host knows of the end.
                     if (run.state.terminal()) {
@@ -578,7 +578,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         }
                     }
                     // No text: it goes on from where it was (reference:
-                    // src/worker_host/actor.odin:243, :330).
+                    // src/subagent_host/actor.odin:243, :330).
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;
                     try run.set(actor.gpa, "resume_text", text);
                     run.resume_task = r.text.len != 0;
@@ -615,7 +615,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     else |_|
                         false,
                 .children => run.wait_any_child,
-                .none, .worker, .timer, .typed, .paused, .limit => false,
+                .none, .subagent, .timer, .typed, .paused, .limit => false,
             };
             if (wakes) try actor.wake(
                 m.run,
@@ -824,7 +824,7 @@ fn long_interval(checks: u32) i64 {
 }
 
 /// One check of run `index`'s long running call, with no model: its tool tree's CPU grew,
-/// its output grew, or it names a wait (a running child is a worker wait). The first check
+/// its output grew, or it names a wait (a running child is a subagent wait). The first check
 /// is a baseline for the CPU. No progress for `LONG_QUIET_MS` tells the parent once.
 fn long_check(actor: *Actor, index: u32, cpu: ?u64, now_ms: i64, out: *Effects) Error!void {
     const entry = &actor.entries.items[index];
@@ -841,7 +841,7 @@ fn long_check(actor: *Actor, index: u32, cpu: ?u64, now_ms: i64, out: *Effects) 
     const output_grew = entry.tool_bytes > entry.long_bytes;
     entry.long_bytes = entry.tool_bytes;
     if (output_grew) entry.long_output_ms = now_ms;
-    if (run.long_wait == .none and actor.has_running_child(run.id)) run.long_wait = .worker;
+    if (run.long_wait == .none and actor.has_running_child(run.id)) run.long_wait = .subagent;
     const check: run_module.LongCheck = if (cpu_grew or output_grew)
         .progress
     else if (run.long_wait != .none)
@@ -885,7 +885,7 @@ pub fn long_notice_text(
 fn write_long_notice(w: *std.Io.Writer, entry: *const Entry, now_ms: i64) std.Io.Writer.Error!void {
     const minute = std.time.ms_per_min;
     const run = &entry.run;
-    try w.print("[ymir] worker {s} shows no progress in one long tool call ({s}", .{
+    try w.print("[ymir] subagent {s} shows no progress in one long tool call ({s}", .{
         run.id,
         run.tool_name,
     });
@@ -896,7 +896,7 @@ fn write_long_notice(w: *std.Io.Writer, entry: *const Entry, now_ms: i64) std.Io
     } else {
         try w.writeAll("CPU not measured");
     }
-    try w.print(", no output for {d} min, no wait reason: check on it (worker status), " ++
+    try w.print(", no output for {d} min, no wait reason: check on it (subagent status), " ++
         "steer or cancel it.", .{@divFloor(now_ms - entry.long_output_ms, minute)});
 }
 
@@ -956,7 +956,7 @@ fn requires_done(run: *const Run) bool {
         return false;
     }
     return switch (run.role) {
-        .worker, .reviewer, .specialist, .orchestrator => true,
+        .subagent, .reviewer, .specialist, .orchestrator => true,
         .main, .oracle, .consultant, .workflow => false,
     };
 }
@@ -1045,11 +1045,11 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             if (w.kind == .children and actor.live_children(index) == 0) {
                 try actor.wake(index, .children_ended, out);
             }
-            if (w.kind == .worker) {
+            if (w.kind == .subagent) {
                 if (actor.find(w.arg)) |other| {
                     const target = actor.get(other);
                     if (target.state.terminal() and target.told) {
-                        try actor.wake(index, .{ .worker_ended = w.arg }, out);
+                        try actor.wake(index, .{ .subagent_ended = w.arg }, out);
                     }
                 }
             }
@@ -1195,7 +1195,7 @@ fn note_set(
     try run.set(actor.gpa, "note_tail", cut.output);
 }
 
-/// Trim the Unicode whitespace around the worker's output, without changing its contents.
+/// Trim the Unicode whitespace around the subagent's output, without changing its contents.
 fn trim_tool_output(output: []const u8) []const u8 {
     const view = std.unicode.Utf8View.init(output) catch return output;
     var iterator = view.iterator();
@@ -1350,7 +1350,7 @@ fn end(
     run.wait_any_child = false;
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
-    // Each end writes its resume note head; a fresh worker's brief shows it before any resume.
+    // Each end writes its resume note head; a fresh subagent's brief shows it before any resume.
     const note = try resume_note.head(actor.gpa, state, cause, run.@"error");
     actor.gpa.free(run.note);
     run.note = note;
@@ -1446,7 +1446,7 @@ pub fn live_children(actor: *Actor, index: u32) u32 {
     return count;
 }
 
-/// The parent hears the end: a parent that waits for this worker, or for its children
+/// The parent hears the end: a parent that waits for this subagent, or for its children
 /// when none is live, wakes.
 fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     const run = actor.get(index);
@@ -1454,16 +1454,16 @@ fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     const waiting = actor.get(parent);
     if (waiting.state != .sleeping) return;
     const wakes = switch (waiting.wait_kind) {
-        .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
+        .subagent => std.mem.eql(u8, waiting.wait_arg, run.id),
         .children => waiting.wait_any_child or actor.live_children(parent) == 0,
         .none, .message, .reply, .timer, .typed, .paused, .limit => false,
     };
     if (wakes) try actor.wake(
         parent,
-        if (waiting.wait_kind == .worker)
-            .{ .worker_ended = waiting.wait_arg }
+        if (waiting.wait_kind == .subagent)
+            .{ .subagent_ended = waiting.wait_arg }
         else if (waiting.wait_any_child and actor.live_children(parent) > 0)
-            .{ .worker_ended = run.id }
+            .{ .subagent_ended = run.id }
         else
             .children_ended,
         out,
@@ -1483,7 +1483,7 @@ pub fn session_of(actor: *Actor, index: u32) []const u8 {
 }
 
 /// The level of a run that `parent` starts: 1 for a session's own run, 2 under it, ...
-/// An unknown worker parent counts as one level.
+/// An unknown subagent parent counts as one level.
 pub fn level_under(actor: *Actor, parent: []const u8) u32 {
     var level: u32 = 1;
     var current = parent;
@@ -1558,14 +1558,14 @@ fn needs_retained_check(run: *const Run) bool {
 /// Queued runs take free slots in creation order. A run that needs a worktree is
 /// prepared first, off the request path; it holds no slot while git works.
 fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
-    var running_workers: u32 = 0;
-    var running_supervisors: u32 = 0;
+    var running_subagents: u32 = 0;
+    var running_orchestrators: u32 = 0;
     for (actor.entries.items) |entry| {
         if (entry.run.state != .running) continue;
         if (entry.run.role == .orchestrator) {
-            running_supervisors += 1;
+            running_orchestrators += 1;
         } else {
-            running_workers += 1;
+            running_subagents += 1;
         }
     }
     for (actor.entries.items, 0..) |*entry, i| {
@@ -1583,13 +1583,13 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         const session = actor.session_of(index);
         // The limit that holds the run, and its value: the status text names both.
         const hold: struct { run_module.Held, u32 } = if (run.role == .orchestrator)
-            (if (running_supervisors >= actor.config.supervisor_slots_max)
-                .{ .supervisor, actor.config.supervisor_slots_max }
+            (if (running_orchestrators >= actor.config.orchestrator_slots_max)
+                .{ .orchestrator, actor.config.orchestrator_slots_max }
             else
                 .{ .none, 0 })
         else if (actor.tree_max(session)) |max|
             (if (actor.running_in(session) >= max) .{ .tree, max } else .{ .none, 0 })
-        else if (running_workers >= actor.config.slots_max)
+        else if (running_subagents >= actor.config.slots_max)
             .{ .global, actor.config.slots_max }
         else if (actor.running_in(session) >= actor.config.session_slots_max)
             .{ .session, actor.config.session_slots_max }
@@ -1633,9 +1633,9 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         entry.tick_ms = now_ms;
         run.attempts += 1;
         if (run.role == .orchestrator) {
-            running_supervisors += 1;
+            running_orchestrators += 1;
         } else {
-            running_workers += 1;
+            running_subagents += 1;
         }
         try out.add(.{ .persist = index });
         try out.add(.{ .spawn = index });
@@ -1696,7 +1696,7 @@ const Fixture = struct {
     }
 };
 
-test "workers actor: an end with a tree waits for its cleanup apart from its state; a resume clears the asks" {
+test "subagents actor: an end with a tree waits for its cleanup apart from its state; a resume clears the asks" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -1746,7 +1746,7 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
 }
 
-test "workers actor: a request is admitted, spawned, and its end told" {
+test "subagents actor: a request is admitted, spawned, and its end told" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -1762,7 +1762,7 @@ test "workers actor: a request is admitted, spawned, and its end told" {
     try testing.expect(f.actor.get(a).told);
 }
 
-test "workers actor: a tree limit replaces the global and session limits for its tree" {
+test "subagents actor: a tree limit replaces the global and session limits for its tree" {
     const trees = [_]TreeSlots{.{ .root = "s1", .max = 3 }};
     var f = Fixture.init(.{ .slots_max = 1, .session_slots_max = 1, .trees = &trees });
     defer f.deinit();
@@ -1784,7 +1784,7 @@ test "workers actor: a tree limit replaces the global and session limits for its
     try testing.expectEqual(run_module.Held.global, f.actor.get(second).held);
 }
 
-test "workers actor: a turn without report is sent back once" {
+test "subagents actor: a turn without report is sent back once" {
     var f = Fixture.init(.{ .enforce_done = false });
     defer f.deinit();
     // A task that does not ask for report{} ends with its turn.
@@ -1809,7 +1809,7 @@ test "workers actor: a turn without report is sent back once" {
     try testing.expectEqual(State.done, f.state(a));
 }
 
-test "workers actor: slots hold queued runs, global and per session" {
+test "subagents actor: slots hold queued runs, global and per session" {
     var f = Fixture.init(.{ .slots_max = 2, .session_slots_max = 1 });
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -1827,7 +1827,7 @@ test "workers actor: slots hold queued runs, global and per session" {
     try testing.expectEqual(State.queued, f.state(d));
 }
 
-test "workers actor: a worktree is prepared before the run takes a slot" {
+test "subagents actor: a worktree is prepared before the run takes a slot" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{ .worktree = true });
@@ -1847,7 +1847,7 @@ test "workers actor: a worktree is prepared before the run takes a slot" {
     try testing.expectEqual(EndCause.start, f.actor.get(b).cause);
 }
 
-test "workers actor: sleep has no process and each wait kind wakes" {
+test "subagents actor: sleep has no process and each wait kind wakes" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -1889,10 +1889,10 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try f.send(.tick);
     try testing.expectEqual(State.running, f.state(p));
     try testing.expectEqualStrings("[ymir wake] the time came", f.actor.get(p).resume_text);
-    // worker: wakes only when the end is told, not when it happens
+    // subagent: wakes only when the end is told, not when it happens
     try f.send(.{ .turn_ended = .{
         .run = p,
-        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
     } });
     f.actor.get(c).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" } } });
@@ -1904,7 +1904,7 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
     try testing.expectEqual(State.running, f.state(p));
     try testing.expectEqualStrings(
-        "[ymir wake] all your workers ended",
+        "[ymir wake] all your subagents ended",
         f.actor.get(p).resume_text,
     );
     // time limit: the wait's kind and argument, and the state of the run it names
@@ -1941,7 +1941,7 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expect(f.actor.get(p).resume_task);
 }
 
-test "workers actor: overload resumes twice and the third failure tells the parent" {
+test "subagents actor: overload resumes twice and the third failure tells the parent" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -1975,26 +1975,26 @@ test "workers actor: overload resumes twice and the third failure tells the pare
     try testing.expectEqualStrings("HTTP 429: usage limit", f.actor.get(b).@"error");
 }
 
-test "workers actor: a changed login file advances the retry but a stale file does not" {
+test "subagents actor: a changed login file advances the retry but a stale file does not" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const index = try f.admit("yw_login", "sup:s1", .{});
     try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .login } } } });
-    const worker = f.actor.get(index);
-    try testing.expectEqual(f.now_ms + 30_000, worker.retry_at);
+    const subagent = f.actor.get(index);
+    try testing.expectEqual(f.now_ms + 30_000, subagent.retry_at);
     f.actor.login_at_ms = f.now_ms - 1;
     f.now_ms += 1;
     try f.send(.tick);
-    try testing.expectEqual(.failed, worker.state);
+    try testing.expectEqual(.failed, subagent.state);
     f.actor.login_at_ms = f.now_ms;
     try f.send(.tick);
-    try testing.expectEqual(.running, worker.state);
-    try testing.expectEqual(1, worker.retries.counts[@backingInt(EndCause.login)]);
+    try testing.expectEqual(.running, subagent.state);
+    try testing.expectEqual(1, subagent.retries.counts[@backingInt(EndCause.login)]);
     try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
-    try testing.expectEqual(run_module.Retries{}, worker.retries);
+    try testing.expectEqual(run_module.Retries{}, subagent.retries);
 }
 
-test "workers actor: active time adds the ticks of every attempt, at most 10 s per tick" {
+test "subagents actor: active time adds the ticks of every attempt, at most 10 s per tick" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const index = try f.admit("yw_active", "sup:s1", .{});
@@ -2016,7 +2016,7 @@ test "workers actor: active time adds the ticks of every attempt, at most 10 s p
     try testing.expectEqual(16_000, run.active_ms);
 }
 
-test "workers actor: host loss spends its own retries and does not spend the crash window" {
+test "subagents actor: host loss spends its own retries and does not spend the crash window" {
     var f = Fixture.init(.{ .restart_max = 0 });
     defer f.deinit();
     const index = try f.admit("yw_host", "sup:s1", .{});
@@ -2032,7 +2032,7 @@ test "workers actor: host loss spends its own retries and does not spend the cra
     try testing.expect(f.has(.{ .end_notice = index }));
 }
 
-test "workers actor: a temporary run does not resume after a transient failure" {
+test "subagents actor: a temporary run does not resume after a transient failure" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const index = try f.admit("yw_temp", "sup:s1", .{ .restart = .temporary });
@@ -2044,7 +2044,7 @@ test "workers actor: a temporary run does not resume after a transient failure" 
     try testing.expect(!f.has(.{ .spawn = index }));
 }
 
-test "workers actor: a dead agent is resumed within its restart window" {
+test "subagents actor: a dead agent is resumed within its restart window" {
     var f = Fixture.init(.{ .restart_max = 2, .restart_window_ms = 1000 });
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -2059,7 +2059,7 @@ test "workers actor: a dead agent is resumed within its restart window" {
     try testing.expect(f.has(.{ .end_notice = b }));
 }
 
-test "workers actor: a death takes its cause from its exit text, else crash" {
+test "subagents actor: a death takes its cause from its exit text, else crash" {
     var f = Fixture.init(.{ .restart_max = 0 });
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -2081,7 +2081,7 @@ test "workers actor: a death takes its cause from its exit text, else crash" {
     try testing.expectEqual(EndCause.crash, f.actor.get(c).cause);
 }
 
-test "workers actor: tree links and group strategies" {
+test "subagents actor: tree links and group strategies" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -2125,9 +2125,9 @@ test "workers actor: tree links and group strategies" {
 }
 
 // no reference test: the reference cancels the children of any abnormal end
-// (src/worker_host/scheduler.odin:844 at a0301b53d). User decision 2026-12-03: a failed or
+// (src/subagent_host/scheduler.odin:844 at a0301b53d). User decision 2026-12-03: a failed or
 // dead parent keeps its children; only a cancel takes the subtree down.
-test "workers actor: a parent's failure or death leaves its children running; a cancel does not" {
+test "subagents actor: a parent's failure or death leaves its children running; a cancel does not" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -2158,9 +2158,9 @@ test "workers actor: a parent's failure or death leaves its children running; a 
     try testing.expectEqual(State.running, f.state(d));
 }
 
-// reference: src/worker_host/actor.odin:298 (a0301b53d): Msg_Resume starts any ended run
-// again; src/worker_host/resume_lifetime_test.odin:20 resumes a failed run.
-test "workers actor: a resume runs a failed run again, in its retry wait and after its end" {
+// reference: src/subagent_host/actor.odin:298 (a0301b53d): Msg_Resume starts any ended run
+// again; src/subagent_host/resume_lifetime_test.odin:20 resumes a failed run.
+test "subagents actor: a resume runs a failed run again, in its retry wait and after its end" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -2187,9 +2187,9 @@ test "workers actor: a resume runs a failed run again, in its retry wait and aft
     try testing.expectEqualStrings("go on again", f.actor.get(a).resume_text);
 }
 
-// reference: src/worker_host/actor.odin:304 (a done run resumes only with something to do),
+// reference: src/subagent_host/actor.odin:304 (a done run resumes only with something to do),
 // :243 and :330 (a resume with no text goes on with RESUME_TEXT and the note).
-test "workers actor: a resume with no text runs a failed run on; a done run stays done" {
+test "subagents actor: a resume with no text runs a failed run on; a done run stays done" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
@@ -2214,7 +2214,7 @@ test "workers actor: a resume with no text runs a failed run on; a done run stay
     try testing.expectEqual(State.done, f.state(d));
 }
 
-test "workers actor: the context of a run is its last single model call, not the sum" {
+test "subagents actor: the context of a run is its last single model call, not the sum" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const w = try f.admit("yw_w", "sup:s1", .{});
@@ -2234,7 +2234,7 @@ test "workers actor: the context of a run is its last single model call, not the
     try testing.expectEqual(@as(i64, 500_300), f.actor.get(w).input);
 }
 
-test "workers actor: usage adds to the run and its tree; a limit stops or holds a run" {
+test "subagents actor: usage adds to the run and its tree; a limit stops or holds a run" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -2291,8 +2291,8 @@ test "workers actor: usage adds to the run and its tree; a limit stops or holds 
     try testing.expectEqual(State.cancelled, f.state(c));
 }
 
-// reference: src/worker_host/actor_test.odin:262
-test "workers actor: a silent agent fails; one that went quiet is stalled and told once" {
+// reference: src/subagent_host/actor_test.odin:262
+test "subagents actor: a silent agent fails; one that went quiet is stalled and told once" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try f.admit("yw_silent", "sup:s1", .{});
@@ -2321,8 +2321,8 @@ test "workers actor: a silent agent fails; one that went quiet is stalled and to
     try testing.expectEqual(1, told);
 }
 
-// reference: src/worker_host/actor_test.odin:370
-test "workers actor: a long tool is not a stall; silence after its end is" {
+// reference: src/subagent_host/actor_test.odin:370
+test "subagents actor: a long tool is not a stall; silence after its end is" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try f.admit("yw_tool", "sup:s1", .{});
@@ -2344,8 +2344,8 @@ test "workers actor: a long tool is not a stall; silence after its end is" {
     try testing.expect(f.actor.get(w).stalled); // silence after the tool's end is a stall
 }
 
-// reference: src/worker_host/actor_test.odin:237
-test "workers actor: a quiet run is stalled; its next line clears it" {
+// reference: src/subagent_host/actor_test.odin:237
+test "subagents actor: a quiet run is stalled; its next line clears it" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try f.admit("yw_ctl", "sup:s1", .{});
@@ -2393,8 +2393,8 @@ fn long_checks_until(f: *Fixture, w: u32, until_ms: i64, cpu_step: u64) !u32 {
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a tool call past its limit is long running; another call ends it" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a tool call past its limit is long running; another call ends it" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try f.admit("yw_long", "sup:s1", .{});
@@ -2427,8 +2427,8 @@ test "workers actor: a tool call past its limit is long running; another call en
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a long call whose tool tree uses CPU shows progress; checks get denser" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a long call whose tool tree uses CPU shows progress; checks get denser" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_cpu");
@@ -2455,8 +2455,8 @@ test "workers actor: a long call whose tool tree uses CPU shows progress; checks
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a long call whose output grows shows progress" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a long call whose output grows shows progress" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_out");
@@ -2482,8 +2482,8 @@ test "workers actor: a long call whose output grows shows progress" {
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a long call that names a wait is waiting, never told" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a long call that names a wait is waiting, never told" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_wait");
@@ -2499,18 +2499,18 @@ test "workers actor: a long call that names a wait is waiting, never told" {
     try testing.expectEqual(run_module.LongCheck.waiting, f.actor.get(w).long_check);
     try testing.expectEqual(run_module.LongWait.slot, f.actor.get(w).long_wait);
     try testing.expectEqual(f.now_ms, f.actor.get(w).long_progress_ms);
-    // A run with a running child waits for a worker.
+    // A run with a running child waits for a subagent.
     const p = try long_run(&f, "yw_parent");
     const c = try f.admit("yw_child", "yw_parent", .{});
     try testing.expectEqual(State.running, f.state(c));
     try testing.expectEqual(0, try long_checks_until(&f, p, f.now_ms + 3 * LONG_QUIET_MS, 0));
     try testing.expectEqual(run_module.LongCheck.waiting, f.actor.get(p).long_check);
-    try testing.expectEqual(run_module.LongWait.worker, f.actor.get(p).long_wait);
+    try testing.expectEqual(run_module.LongWait.subagent, f.actor.get(p).long_wait);
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a live disk wait never fires the notice; its end re-arms it" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a live disk wait never fires the notice; its end re-arms it" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_disk");
@@ -2535,8 +2535,8 @@ test "workers actor: a live disk wait never fires the notice; its end re-arms it
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a long call with no progress is told once, with the evidence" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a long call with no progress is told once, with the evidence" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_hung");
@@ -2552,9 +2552,9 @@ test "workers actor: a long call with no progress is told once, with the evidenc
         try testing.expectEqual(start + LONG_QUIET_MS, f.now_ms);
         const text = try f.actor.long_notice_text(testing.allocator, w, f.now_ms);
         defer testing.allocator.free(text);
-        try testing.expectEqualStrings("[ymir] worker yw_hung shows no progress in one long " ++
+        try testing.expectEqualStrings("[ymir] subagent yw_hung shows no progress in one long " ++
             "tool call (bash: zig build test, 15 min): CPU 0 for 10 min, no output for 10 min, " ++
-            "no wait reason: check on it (worker status), steer or cancel it.", text);
+            "no wait reason: check on it (subagent status), steer or cancel it.", text);
     }
     try testing.expectEqual(1, notices);
     try testing.expectEqual(run_module.LongCheck.no_progress, f.actor.get(w).long_check);
@@ -2566,8 +2566,8 @@ test "workers actor: a long call with no progress is told once, with the evidenc
 }
 
 // no reference test: approved difference,
-// docs/lessons/decision/a-long-tool-call-puts-a-worker-in-a-long-running-state-that-t.md
-test "workers actor: a long call that keeps progress is never told" {
+// docs/lessons/decision/a-long-tool-call-puts-a-subagent-in-a-long-running-state-that-t.md
+test "subagents actor: a long call that keeps progress is never told" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
     const w = try long_run(&f, "yw_busy");
@@ -2577,7 +2577,7 @@ test "workers actor: a long call that keeps progress is never told" {
     try testing.expect(!f.actor.get(w).stalled);
 }
 
-test "workers actor: a paused or limit-stopped parent keeps 2 live children and their branches" {
+test "subagents actor: a paused or limit-stopped parent keeps 2 live children and their branches" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -2628,7 +2628,7 @@ test "workers actor: a paused or limit-stopped parent keeps 2 live children and 
     try testing.expectEqualStrings("sup:s1", f.actor.report_to(c1));
 }
 
-test "workers actor: an HTTP 400 signature error leaves the run resumable" {
+test "subagents actor: an HTTP 400 signature error leaves the run resumable" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const w = try f.admit("yw_sig", "sup:s1", .{});
@@ -2691,7 +2691,7 @@ test "workers actor: an HTTP 400 signature error leaves the run resumable" {
     try testing.expectEqual(Cleanup.none, f.actor.get(w).cleanup);
 }
 
-test "workers actor: an explicit cancel still cascades to children" {
+test "subagents actor: an explicit cancel still cascades to children" {
     var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
     defer f.deinit();
     const p = try f.admit("yw_p", "sup:s1", .{});
@@ -2714,12 +2714,12 @@ test "workers actor: an explicit cancel still cascades to children" {
     try testing.expectEqual(EndCause.cancelled, f.actor.get(g).cause);
 }
 
-test "workers actor: orchestrator continues once at step limit; a second in a row fails" {
+test "subagents actor: orchestrator continues once at step limit; a second in a row fails" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
-    // A regular worker fails at once on step_limit with no automatic resume.
+    // A regular subagent fails at once on step_limit with no automatic resume.
     const w = try f.admit("yw_w", "sup:s1", .{});
-    f.actor.get(w).role = .worker;
+    f.actor.get(w).role = .subagent;
     try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
         .cause = .step_limit,
         .@"error" = "the turn reached its step limit",
@@ -2729,7 +2729,7 @@ test "workers actor: orchestrator continues once at step limit; a second in a ro
     try testing.expect(f.has(.{ .end_notice = w }));
     try testing.expectEqual(@as(u32, 0), f.actor.get(w).restarts);
 
-    // An orchestrator (supervisor on this base) stays live and resumes automatically once.
+    // An orchestrator (orchestrator on this base) stays live and resumes automatically once.
     const o = try f.admit("yw_orch", "sup:s1", .{});
     f.actor.get(o).role = .orchestrator;
     try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .failed = .{
@@ -2772,7 +2772,7 @@ test "workers actor: orchestrator continues once at step limit; a second in a ro
     try testing.expect(f.has(.{ .end_notice = o }));
 }
 
-test "workers actor: parent ending turn without report while children live auto-sleeps" {
+test "subagents actor: parent ending turn without report while children live auto-sleeps" {
     var f = Fixture.init(.{ .nudge_report = true });
     defer f.deinit();
 
@@ -2782,7 +2782,7 @@ test "workers actor: parent ending turn without report while children live auto-
     f.actor.get(o).role = .orchestrator;
     const c1 = try f.admit("yw_c1", "yw_o", .{});
     const c2 = try f.admit("yw_c2", "yw_o", .{});
-    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "dispatched workers" } } });
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "dispatched subagents" } } });
     try testing.expectEqual(State.sleeping, f.state(o));
     try testing.expectEqual(WaitKind.children, f.actor.get(o).wait_kind);
     try testing.expect(!f.has(.{ .end_notice = o }));
@@ -2825,7 +2825,7 @@ test "workers actor: parent ending turn without report while children live auto-
     try testing.expect(f.has(.{ .end_notice = p_done }));
 
     // (e) A Lua workflow script emits `.done` only after returning (its waits use `.wait`),
-    // so it finishes `.done` even with live children; a worker/subagent parent auto-sleeps.
+    // so it finishes `.done` even with live children; a subagent/subagent parent auto-sleeps.
     const wf = try f.admit("yw_wf", "sup:s1", .{});
     f.actor.get(wf).role = .workflow;
     _ = try f.admit("yw_wfc", "yw_wf", .{});
@@ -2834,7 +2834,7 @@ test "workers actor: parent ending turn without report while children live auto-
     try testing.expect(f.has(.{ .end_notice = wf }));
 
     const sub = try f.admit("yw_sub", "sup:s1", .{});
-    f.actor.get(sub).role = .worker;
+    f.actor.get(sub).role = .subagent;
     const subc = try f.admit("yw_subc", "yw_sub", .{});
     try f.send(.{ .turn_ended = .{ .run = sub, .end = .{ .done = "delegated" } } });
     try testing.expectEqual(State.sleeping, f.state(sub));
@@ -2846,12 +2846,12 @@ test "workers actor: parent ending turn without report while children live auto-
     try testing.expectEqual(State.running, f.state(sub));
 }
 
-test "workers actor: C11 turn without done{} nudges once with deliver_hint then fails no_report" {
+test "subagents actor: C11 turn without done{} nudges once with deliver_hint then fails no_report" {
     var f = Fixture.init(.{ .enforce_done = true });
     defer f.deinit();
 
     const roles = [_]struct { id: []const u8, role: run_module.Role, kind: run_module.TaskKind }{
-        .{ .id = "yw_w", .role = .worker, .kind = .fix },
+        .{ .id = "yw_w", .role = .subagent, .kind = .fix },
         .{ .id = "yw_r", .role = .reviewer, .kind = .review },
         .{ .id = "yw_s", .role = .specialist, .kind = .design },
         .{ .id = "yw_o", .role = .orchestrator, .kind = .code },
@@ -2887,13 +2887,13 @@ test "workers actor: C11 turn without done{} nudges once with deliver_hint then 
     }
 }
 
-test "workers actor: C11 done{}, live children auto-sleep, workflow and consultant exempt" {
+test "subagents actor: C11 done{}, live children auto-sleep, workflow and consultant exempt" {
     var f = Fixture.init(.{ .enforce_done = true });
     defer f.deinit();
 
     // (a) Turn ending WITH done{} (report != .none) completes normally without nudge.
     const ok_w = try f.admit("yw_ok", "sup:s1", .{});
-    f.actor.get(ok_w).role = .worker;
+    f.actor.get(ok_w).role = .subagent;
     f.actor.get(ok_w).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = ok_w, .end = .{ .done = "done" } } });
     try testing.expectEqual(State.done, f.state(ok_w));

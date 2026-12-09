@@ -1,4 +1,4 @@
-//! Builds wire `WorkerInfo` views from persisted or live `Run` rows and optional `planner.db`
+//! Builds wire `SubagentInfo` views from persisted or live `Run` rows and optional `planner.db`
 //! state. Shared by `subagents/list`, `subagent.updated`, session snapshots, and
 //! `x-ymir/host/summary`.
 
@@ -21,9 +21,8 @@ pub const ReadError = store.OpenError || db_module.Error || error{ OutOfMemory, 
 pub const LIVE_RUNS_MAX: u32 = db_module.RUNS_ALL_MAX;
 
 /// The live runs of session ?1 (`schema.RUN_LIVE_WHERE`) in creation order, at most ?2 rows.
-/// The index `run_live` serves it with no sort where the host made it. `run_put` writes the
-/// session id in `supervisor`; a second value there makes SQLite pick `run_supervisor` and sort.
-pub const LIVE_SQL = "SELECT id, state, data FROM run WHERE supervisor = ?1" ++
+/// `run_put` writes the session id in `session`.
+pub const LIVE_SQL = "SELECT id, state, data FROM run WHERE session = ?1" ++
     " AND " ++ store.schema.RUN_LIVE_WHERE ++ " AND json_valid(data) ORDER BY created, id LIMIT ?2";
 
 comptime {
@@ -33,7 +32,7 @@ comptime {
     std.debug.assert(std.mem.find(u8, store.schema.RUN_LIVE_WHERE, term) != null);
 }
 
-fn effort_of(thinking: run_module.Thinking) ?protocol.WorkerEffort {
+fn effort_of(thinking: run_module.Thinking) ?protocol.SubagentEffort {
     return switch (thinking) {
         .adaptive => .adaptive,
         .off => .off,
@@ -55,14 +54,14 @@ pub fn usage_of(usage: run_module.Usage) protocol.Usage {
     };
 }
 
-/// Converts one `Run` into the wire `WorkerInfo` shape.
+/// Converts one `Run` into the wire `SubagentInfo` shape.
 pub fn from_run(
     arena: std.mem.Allocator,
     run: *const Run,
     depth: i64,
-    plan_summary: ?protocol.WorkerPlanSummary,
-    workflow: ?protocol.WorkerWorkflow,
-) protocol.WorkerInfo {
+    plan_summary: ?protocol.SubagentPlanSummary,
+    workflow: ?protocol.SubagentWorkflow,
+) protocol.SubagentInfo {
     const computed = status_module.status_of(run, .{});
     const phase = run.phase orelse computed.phase;
     const reason = if (run.phase != null) run.reason else computed.reason;
@@ -73,7 +72,7 @@ pub fn from_run(
     var held_reason: []const u8 = "";
     if (run.held != .none) {
         held_by = @tagName(run.held);
-        held_reason = if (run.wait_arg.len > 0) run.wait_arg else "workers-at-once limit";
+        held_reason = if (run.wait_arg.len > 0) run.wait_arg else "subagents-at-once limit";
     } else if (run.wait_kind == .limit) {
         held_by = "limit";
         held_reason = if (run.@"error".len > 0) run.@"error" else run.wait_arg;
@@ -225,12 +224,12 @@ pub fn load_workflow_steps(
     return steps.items;
 }
 
-/// Loads the wire `WorkerWorkflow` for one workflow run from `project.db`.
+/// Loads the wire `SubagentWorkflow` for one workflow run from `project.db`.
 pub fn load_workflow_for_run(
     arena: std.mem.Allocator,
     db: store.Db,
     run: *const Run,
-) ReadError!?protocol.WorkerWorkflow {
+) ReadError!?protocol.SubagentWorkflow {
     if (run.role != .workflow) return null;
     if (!try workflow_step_table_exists(db)) {
         return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
@@ -266,8 +265,8 @@ pub fn load_workflow_for_run(
     };
 }
 
-/// Builds `WorkerWorkflow` for `run` from the batch's `steps`; null for non-workflow runs.
-pub fn workflow_of(steps: []const WorkflowStep, run: *const Run) ?protocol.WorkerWorkflow {
+/// Builds `SubagentWorkflow` for `run` from the batch's `steps`; null for non-workflow runs.
+pub fn workflow_of(steps: []const WorkflowStep, run: *const Run) ?protocol.SubagentWorkflow {
     if (run.role != .workflow) return null;
     for (steps) |*step| {
         if (std.mem.eql(u8, step.run, run.id)) {
@@ -283,13 +282,13 @@ pub fn workflow_of(steps: []const WorkflowStep, run: *const Run) ?protocol.Worke
     return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
 }
 
-/// Loads one worker's plan summary from `planner_db` (best effort; null when unavailable).
+/// Loads one subagent's plan summary from `planner_db` (best effort; null when unavailable).
 pub fn load_plan_summary(
     arena: std.mem.Allocator,
     planner_db: ?store.Db,
     plan_id: i64,
     step_n: u32,
-) ?protocol.WorkerPlanSummary {
+) ?protocol.SubagentPlanSummary {
     if (plan_id <= 0) return null;
     const db = planner_db orelse return null;
     const record = (planner.load(db, arena, plan_id) catch return null) orelse return null;
@@ -314,7 +313,7 @@ pub fn load_plan_summary(
     };
 }
 
-/// Computes the nesting depth of `run` within `runs` (0 = direct child of a supervisor session).
+/// Computes the nesting depth of `run` within `runs` (0 = direct child of a orchestrator session).
 pub fn depth_in_slice(runs: []const Run, run: *const Run) i64 {
     var depth: i64 = 0;
     var parent = run.parent;
@@ -328,16 +327,16 @@ pub fn depth_in_slice(runs: []const Run, run: *const Run) i64 {
     return depth;
 }
 
-/// Reads the live workers of `session_id` (`LIVE_SQL`, every one of them), or the newest
+/// Reads the live subagents of `session_id` (`LIVE_SQL`, every one of them), or the newest
 /// `ROWS_MAX` runs of the project, ended ones too, when `session_id` is null, from
 /// `project_db_path`, enriching each entry with tree depth and optional plan summary. The result
 /// is in start order. A live run whose parent ended has the depth of its nearest live parent.
-pub fn read_workers_db(
+pub fn read_subagents_db(
     arena: std.mem.Allocator,
     project_db_path: [:0]const u8,
     planner_db_path: ?[:0]const u8,
     session_id: ?[]const u8,
-) ReadError![]const protocol.WorkerInfo {
+) ReadError![]const protocol.SubagentInfo {
     var refusal: store.Refusal = .{};
     var db = store.open(.project, project_db_path, .read_only, &refusal) catch |err| switch (err) {
         error.CantOpen => return &.{},
@@ -388,7 +387,7 @@ pub fn read_workers_db(
         }
     }
     const wf_steps = if (has_workflow) try load_workflow_steps(arena, db) else &.{};
-    const out = try arena.alloc(protocol.WorkerInfo, decoded.items.len);
+    const out = try arena.alloc(protocol.SubagentInfo, decoded.items.len);
     for (decoded.items, out) |*run, *slot| {
         const depth = depth_in_slice(decoded.items, run);
         const summary = load_plan_summary(arena, planner_db, run.plan, run.step);
@@ -399,8 +398,8 @@ pub fn read_workers_db(
 
 const testing = std.testing;
 
-// no reference test: git grep -n 'WorkerPlanSummary\|diff_ready' a0301b53d -- src (rich WorkerInfo wire builder is new in Zig server)
-test "workers info: from_run maps role, phase, reason, needs_you, paused, held, diff counts, depth and plan summary" {
+// no reference test: git grep -n 'SubagentPlanSummary\|diff_ready' a0301b53d -- src (rich SubagentInfo wire builder is new in Zig server)
+test "subagents info: from_run maps role, phase, reason, needs_you, paused, held, diff counts, depth and plan summary" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -440,7 +439,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
     const depth = depth_in_slice(&runs, &child_run);
     try testing.expectEqual(@as(i64, 1), depth);
 
-    const summary: protocol.WorkerPlanSummary = .{
+    const summary: protocol.SubagentPlanSummary = .{
         .id = 3,
         .title = "S8",
         .state = "active",
@@ -486,7 +485,7 @@ fn test_db_path(buffer: []u8, tmp: *const testing.TmpDir) ![:0]const u8 {
 }
 
 // no reference test: the live-only list is new (user request 2026-12-04).
-test "workers info: the session list has the 3 live runs among 1000 ended ones" {
+test "subagents info: the session list has the 3 live runs among 1000 ended ones" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -519,14 +518,14 @@ test "workers info: the session list has the 3 live runs among 1000 ended ones" 
     }
     try db.exec("COMMIT");
 
-    const workers = try read_workers_db(arena, path, null, "s_live");
-    try testing.expectEqual(3, workers.len);
-    for (live, workers) |run, worker| try testing.expectEqualStrings(run.id, worker.session);
-    try testing.expectEqual(1, workers[2].depth);
+    const subagents = try read_subagents_db(arena, path, null, "s_live");
+    try testing.expectEqual(3, subagents.len);
+    for (live, subagents) |run, subagent| try testing.expectEqualStrings(run.id, subagent.session);
+    try testing.expectEqual(1, subagents[2].depth);
 }
 
 // no reference test: the live-only list is new (user request 2026-12-04).
-test "workers info: the session list keeps a retry and a cleanup that needs you, not the rest" {
+test "subagents info: the session list keeps a retry and a cleanup that needs you, not the rest" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -570,14 +569,14 @@ test "workers info: the session list keeps a retry and a cleanup that needs you,
     };
     for (rows, 0..) |row, index| try put_test_run(db, row.session, row.run, index);
 
-    const workers = try read_workers_db(arena, path, null, "s_live");
-    try testing.expectEqual(2, workers.len);
-    try testing.expectEqualStrings("yw_retry", workers[0].session);
-    try testing.expectEqualStrings("yw_needs_you", workers[1].session);
-    try testing.expect(workers[1].needs_you);
+    const subagents = try read_subagents_db(arena, path, null, "s_live");
+    try testing.expectEqual(2, subagents.len);
+    try testing.expectEqualStrings("yw_retry", subagents[0].session);
+    try testing.expectEqualStrings("yw_needs_you", subagents[1].session);
+    try testing.expect(subagents[1].needs_you);
 }
 
-test "workers info: from_run carries effort on the wire" {
+test "subagents info: from_run carries effort on the wire" {
     const codec = @import("../wire/codec.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -590,13 +589,13 @@ test "workers info: from_run carries effort on the wire" {
         .thinking = .medium,
     };
     const info = from_run(arena, &with_effort, 0, null, null);
-    try testing.expectEqual(protocol.WorkerEffort.medium, info.effort);
+    try testing.expectEqual(protocol.SubagentEffort.medium, info.effort);
     var encoded_out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&encoded_out.writer, info);
     const encoded = encoded_out.written();
     try testing.expect(std.mem.find(u8, encoded, "\"effort\":\"medium\"") != null);
-    const decoded = try codec.decode(protocol.WorkerInfo, arena, encoded, null);
-    try testing.expectEqual(protocol.WorkerEffort.medium, decoded.effort);
+    const decoded = try codec.decode(protocol.SubagentInfo, arena, encoded, null);
+    try testing.expectEqual(protocol.SubagentEffort.medium, decoded.effort);
 
     const without_effort: Run = .{
         .id = "yw_unset",
@@ -605,13 +604,13 @@ test "workers info: from_run carries effort on the wire" {
         .thinking = .unset,
     };
     const unset_info = from_run(arena, &without_effort, 0, null, null);
-    try testing.expectEqual(@as(?protocol.WorkerEffort, null), unset_info.effort);
+    try testing.expectEqual(@as(?protocol.SubagentEffort, null), unset_info.effort);
     var unset_out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&unset_out.writer, unset_info);
     try testing.expect(std.mem.find(u8, unset_out.written(), "\"effort\"") == null);
 }
 
-test "workers info: workflow run carries name, step, verb and state of its last row" {
+test "subagents info: workflow run carries name, step, verb and state of its last row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -634,9 +633,9 @@ test "workers info: workflow run carries name, step, verb and state of its last 
     try journal.journal_end(db, s1, .{ .done = "{\"ok\":true}" }, 20);
     _ = try journal.journal_begin(db, "yw_wf1", .check, "{}", 30);
 
-    const workers = try read_workers_db(arena, path, null, "s_wf");
-    try testing.expectEqual(@as(usize, 1), workers.len);
-    const wf = workers[0].workflow orelse return error.MissingWorkflow;
+    const subagents = try read_subagents_db(arena, path, null, "s_wf");
+    try testing.expectEqual(@as(usize, 1), subagents.len);
+    const wf = subagents[0].workflow orelse return error.MissingWorkflow;
     try testing.expectEqualStrings("deploy", wf.name);
     try testing.expectEqual(@as(u32, 2), wf.step);
     try testing.expectEqualStrings("check", wf.verb);
@@ -644,7 +643,7 @@ test "workers info: workflow run carries name, step, verb and state of its last 
     try testing.expectEqualStrings("", wf.reason);
 }
 
-test "workers info: failed workflow step carries its reason" {
+test "subagents info: failed workflow step carries its reason" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -681,16 +680,16 @@ test "workers info: failed workflow step carries its reason" {
         .failed = .{ .cause = .host_restart, .result = "{}" },
     }, 30);
 
-    const workers = try read_workers_db(arena, path, null, "s_wf");
-    try testing.expectEqual(@as(usize, 2), workers.len);
-    const wf_err = workers[0].workflow orelse return error.MissingWorkflow;
+    const subagents = try read_subagents_db(arena, path, null, "s_wf");
+    try testing.expectEqual(@as(usize, 2), subagents.len);
+    const wf_err = subagents[0].workflow orelse return error.MissingWorkflow;
     try testing.expectEqualStrings("review", wf_err.name);
     try testing.expectEqual(@as(u32, 1), wf_err.step);
     try testing.expectEqualStrings("check", wf_err.verb);
     try testing.expectEqualStrings("failed", wf_err.state);
     try testing.expectEqualStrings("the check failed", wf_err.reason);
 
-    const wf_cause = workers[1].workflow orelse return error.MissingWorkflow;
+    const wf_cause = subagents[1].workflow orelse return error.MissingWorkflow;
     try testing.expectEqualStrings("gate", wf_cause.name);
     try testing.expectEqual(@as(u32, 1), wf_cause.step);
     try testing.expectEqualStrings("gate", wf_cause.verb);
@@ -698,7 +697,7 @@ test "workers info: failed workflow step carries its reason" {
     try testing.expectEqualStrings("host_restart", wf_cause.reason);
 }
 
-test "workers info: non-workflow run has no workflow field" {
+test "subagents info: non-workflow run has no workflow field" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -714,11 +713,11 @@ test "workers info: non-workflow run has no workflow field" {
         .id = "yw_plain",
         .parent = "sup:s_plain",
         .state = .running,
-        .role = .worker,
+        .role = .subagent,
     }, 1);
     _ = try journal.journal_begin(db, "yw_plain", .check, "{}", 10);
 
-    const workers = try read_workers_db(arena, path, null, "s_plain");
-    try testing.expectEqual(@as(usize, 1), workers.len);
-    try testing.expectEqual(@as(?protocol.WorkerWorkflow, null), workers[0].workflow);
+    const subagents = try read_subagents_db(arena, path, null, "s_plain");
+    try testing.expectEqual(@as(usize, 1), subagents.len);
+    try testing.expectEqual(@as(?protocol.SubagentWorkflow, null), subagents[0].workflow);
 }

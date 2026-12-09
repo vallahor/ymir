@@ -13,7 +13,7 @@ const paths = @import("../platform/paths.zig");
 const store = @import("../store/store.zig");
 const session_module = @import("../session/session.zig");
 const trust_module = @import("../settings/trust.zig");
-const worker_info = @import("../subagent/info.zig");
+const subagent_info = @import("../subagent/info.zig");
 const run_module = @import("../subagent/run.zig");
 
 const OPEN_SESSIONS_FILE = "open_sessions.json";
@@ -231,7 +231,7 @@ pub fn serve_open_sessions(
     }
 }
 
-/// `x-ymir/host/summary`: reports active workers, cleanup-waiting workers, dirty worktrees,
+/// `x-ymir/host/summary`: reports active subagents, cleanup-waiting subagents, dirty worktrees,
 /// and reclaimable trash/worktree bytes for one project or all registered projects.
 pub fn serve_host_summary(
     h: *Host,
@@ -253,8 +253,8 @@ pub fn serve_host_summary(
         }
     }
 
-    var active_workers: std.ArrayList(protocol.WorkerInfo) = .empty;
-    var cleanup_workers: std.ArrayList(protocol.WorkerInfo) = .empty;
+    var active_subagents: std.ArrayList(protocol.SubagentInfo) = .empty;
+    var cleanup_subagents: std.ArrayList(protocol.SubagentInfo) = .empty;
     var dirty_worktrees: std.ArrayList(protocol.XDirtyWorktree) = .empty;
     var caches: std.ArrayList(protocol.XCacheSummary) = .empty;
     var reclaimable: i64 = 0;
@@ -275,8 +275,8 @@ pub fn serve_host_summary(
             arena,
             proj.root,
             planner_path,
-            &active_workers,
-            &cleanup_workers,
+            &active_subagents,
+            &cleanup_subagents,
             &dirty_worktrees,
             &caches,
             &reclaimable,
@@ -284,8 +284,8 @@ pub fn serve_host_summary(
     }
 
     reply_json(protocol.XHostSummaryResult, h, ref, id, .{
-        .active_workers = active_workers.items,
-        .cleanup_workers = cleanup_workers.items,
+        .active_subagents = active_subagents.items,
+        .cleanup_subagents = cleanup_subagents.items,
         .dirty_worktrees = dirty_worktrees.items,
         .caches = caches.items,
         .reclaimable_bytes = reclaimable,
@@ -534,23 +534,23 @@ fn summarize_project(
     arena: std.mem.Allocator,
     root: []const u8,
     planner_path: ?[:0]const u8,
-    active_workers: *std.ArrayList(protocol.WorkerInfo),
-    cleanup_workers: *std.ArrayList(protocol.WorkerInfo),
+    active_subagents: *std.ArrayList(protocol.SubagentInfo),
+    cleanup_subagents: *std.ArrayList(protocol.SubagentInfo),
     dirty_worktrees: *std.ArrayList(protocol.XDirtyWorktree),
     caches: *std.ArrayList(protocol.XCacheSummary),
     reclaimable: *i64,
 ) !void {
     const file = try paths.project_file(arena, .native, root, .project_db);
     const path = try arena.dupeSentinel(u8, file, 0);
-    const workers = worker_info.read_workers_db(arena, path, planner_path, null) catch &.{};
+    const subagents = subagent_info.read_subagents_db(arena, path, planner_path, null) catch &.{};
 
-    for (workers) |w| {
+    for (subagents) |w| {
         const state = std.meta.stringToEnum(run_module.State, w.state) orelse continue;
         if (!state.terminal() and !w.paused) {
-            try active_workers.append(arena, w);
+            try active_subagents.append(arena, w);
         }
         if (w.needs_you) {
-            try cleanup_workers.append(arena, w);
+            try cleanup_subagents.append(arena, w);
         }
         const has_wt = w.worktree.len > 0 and !std.mem.eql(u8, w.worktree, root);
         if (has_wt and dir_exists(io, w.worktree)) {

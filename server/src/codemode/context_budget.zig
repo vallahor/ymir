@@ -148,7 +148,7 @@ pub fn classify_ops(ops: []const NestedOp) PayloadKind {
                 .test_run => saw_raw = true,
                 .lsp, .git_state, .skill, .checkpoint, .rewind => return .code,
             },
-            .helper, .worker, .other => return .code,
+            .helper, .subagent, .other => return .code,
         }
     }
     return if (saw_raw) .raw else .code;

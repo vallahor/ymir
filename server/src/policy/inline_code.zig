@@ -886,7 +886,7 @@ test "inline code: Ruby, Perl and Node scripts" {
 }
 
 test "inline code: a script that a here-doc of the same command writes and runs" {
-    // A worker wrote a Perl rename this way (2026-11-22). A written file that is only data, a
+    // A subagent wrote a Perl rename this way (2026-11-22). A written file that is only data, a
     // project script and a here-doc file that nothing runs are not refused.
     const scripts = [_][]const u8{
         "cat > \"$D/ren.pl\" <<'EOF'\nprint 1;\nEOF\n" ++

@@ -1,4 +1,4 @@
-//! What a worker's transcript and branch show of its progress: the counts of worker activity
+//! What a subagent's transcript and branch show of its progress: the counts of subagent activity
 //! (calls, edits, reads, tests in a window, the last edit, the call still open) and the
 //! `git diff --shortstat` lines. Pure reads of rows and text the caller loads.
 
@@ -238,7 +238,7 @@ pub const RowsLog = struct {
 
 const testing = std.testing;
 
-test "worker look: shortstat counts and the call names" {
+test "subagent look: shortstat counts and the call names" {
     const lines = shortstat(" 3 files changed, 10 insertions(+), 2 deletions(-)\n");
     try testing.expectEqual(@as(i64, 3), lines.files);
     try testing.expectEqual(@as(i64, 10), lines.add);

@@ -157,7 +157,7 @@ pub const Spec = struct {
     usage: []const u8,
     returns: []const u8,
     /// Named fields the helper also takes that its usage, its refusals and its contract do
-    /// not name: those texts keep the reference bytes (msg's `place`, docs/workers.md "Inbox").
+    /// not name: those texts keep the reference bytes (msg's `place`, docs/subagents.md "Inbox").
     hidden: []const []const u8 = &.{},
 };
 
@@ -595,9 +595,9 @@ pub const Coordination = struct {
     /// The native wait tools belong to the same caller as this helper set.
     native_wait: bool = false,
     wait_clock: ?@import("../clock.zig").Clock = null,
-    /// The caller is a worker run: its tools.wait is the catalog wait tool, which ends the
+    /// The caller is a subagent run: its tools.wait is the catalog wait tool, which ends the
     /// turn. The global wait{} stays the helper.
-    worker_wait: bool = false,
+    subagent_wait: bool = false,
     /// `stop` is the host's stop flag; the deadline is in milliseconds of the awake clock.
     call: *const fn (
         context: *anyopaque,
@@ -607,7 +607,7 @@ pub const Coordination = struct {
         stop: *const std.atomic.Value(bool),
         deadline_ms: ?i64,
     ) Allocator.Error!catalog_module.Result,
-    /// Record completed runner calls for a worker report.
+    /// Record completed runner calls for a subagent report.
     test_record: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -615,7 +615,7 @@ pub const Coordination = struct {
     ) Allocator.Error!void = null,
     /// The caller's current absolute claim patterns; null result means the read failed.
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
-    /// The worker run's merge base (wt_base); empty when unknown.
+    /// The subagent run's merge base (wt_base); empty when unknown.
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
     /// Open an inline stage for a main/oracle caller on subagent.<verb>{inline=true}.
     inline_stage_open: ?*const fn (
@@ -3051,7 +3051,7 @@ fn schema_type(arena: Allocator, schema: Schema, depth: u8, report: *Report) All
 }
 
 const VERB_TOOLS = std.StaticStringMap(void).initComptime(.{
-    .{"plan"}, .{"msg"}, .{"worker"}, .{"wait"},
+    .{"plan"}, .{"msg"}, .{"subagent"}, .{"wait"},
 });
 const SIGNATURE_ALIAS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "re.find", "re" },        .{ "re.match", "re" }, .{ "re.gmatch", "re" }, .{ "re.gsub", "re" },
@@ -3177,7 +3177,7 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     try report.appendSlice(arena, " (structured=true); errors raise.");
     // Only scout and the coordination tools add their description; a native tool's form is
     // the call alone.
-    const ToolInfo = enum { scout, worker, msg, plan, claim, read_link, decisions };
+    const ToolInfo = enum { scout, subagent, msg, plan, claim, read_link, decisions };
     if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
         const description = if (info == .scout and shipped_scout(tool))
             help.SCOUT_QUERY_GUIDE
@@ -5939,7 +5939,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
         value.as_str(&ev.o, base_v)
     else
         "";
-    const worker_base: []const u8 = if (c.context.coordination) |coord|
+    const subagent_base: []const u8 = if (c.context.coordination) |coord|
         if (coord.base) |read_base| try read_base(coord.context, arena) else ""
     else
         "";
@@ -5978,7 +5978,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
             c.context.checks,
             fmt_override,
             base_override,
-            worker_base,
+            subagent_base,
         );
         switch (resolved) {
             .command => |info| try plan.append(arena, .{
@@ -9543,7 +9543,7 @@ fn data_field(ev: *Eval, answer: Value, field: []const u8) Value {
 
 // reference: src/cm_lib/tools.odin:649
 /// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
-/// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
+/// index over its lessons, plan entries and subagent reports, as {items, text}. q= and text=
 /// are query, k= and n= limit; in= a string is a list of one.
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);

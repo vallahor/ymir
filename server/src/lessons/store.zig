@@ -1018,7 +1018,7 @@ const LESSON_MD =
     \\
     \\## Symptoms and cause
     \\
-    \\After a fold the worker forgets its task.
+    \\After a fold the subagent forgets its task.
     \\The fold summary drops the brief: `fold_brief` in src/a.zig is not called.
     \\
     \\## Fix

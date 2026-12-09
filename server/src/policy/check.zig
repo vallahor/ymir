@@ -95,9 +95,9 @@ pub const Runs = struct {
     }
 };
 
-/// Who makes the call. A worker cannot ask the user yet: its ask is a deny with the rule's
+/// Who makes the call. A subagent cannot ask the user yet: its ask is a deny with the rule's
 /// reason (until approvals go up the chain).
-pub const Session = enum { main, worker };
+pub const Session = enum { main, subagent };
 
 /// The real path of a path: symlinks resolved, so a link cannot lead out of a check. With
 /// `io`, the file system's real path (the gate's); else `real_path` (a test's own); else the
@@ -509,7 +509,7 @@ fn plan_word(document: *const Document, name: []const u8) ?PlanWord {
     return std.meta.stringToEnum(PlanWord, string_member(document, name) orelse return null);
 }
 
-/// A msg to each recipient as given: `to`, one or a list; none: the supervisor (msg's
+/// A msg to each recipient as given: `to`, one or a list; none: the orchestrator (msg's
 /// default).
 fn msg_recipients(
     arena: std.mem.Allocator,
@@ -531,7 +531,7 @@ fn msg_recipients(
         },
         .null, .false, .true, .integer, .float, .object => {},
     };
-    try out.append(arena, .{ .kind = .msg, .target = "supervisor" });
+    try out.append(arena, .{ .kind = .msg, .target = "orchestrator" });
 }
 
 const SubagentTool = enum { subagent };
@@ -542,13 +542,13 @@ fn spawn_role_of(
     object: Index,
 ) run_module.Role {
     if (std.meta.stringToEnum(SubagentTool, tool_name) != null) {
-        const raw = given(string_in(document, object, "role")) orelse return .worker;
+        const raw = given(string_in(document, object, "role")) orelse return .subagent;
         const sub = run_module.SubagentRole.parse(raw) catch {
             // agent.orchestrator{} is a subagent start with role orchestrator.
-            const role = run_module.Role.parse(raw) catch return .worker;
+            const role = run_module.Role.parse(raw) catch return .subagent;
             return switch (role) {
                 .orchestrator => .orchestrator,
-                .main, .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => .worker,
+                .main, .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => .subagent,
             };
         };
         return sub.to_role();
@@ -562,7 +562,7 @@ fn spawn_role_of(
         if (document.tag(meta) == .object) {
             if (given(string_in(document, meta, "role"))) |meta_role| {
                 if (run_module.Role.parse(meta_role) catch null) |parsed| {
-                    if (parsed != .worker) return parsed;
+                    if (parsed != .subagent) return parsed;
                 }
             }
         }
@@ -570,7 +570,7 @@ fn spawn_role_of(
     if (given(string_in(document, object, "agent"))) |agent_word| {
         if (run_module.Role.parse(agent_word) catch null) |parsed| return parsed;
     }
-    return .worker;
+    return .subagent;
 }
 
 /// The spawn of a start, from the object at `object` (the call, or a plan step): the decoded
@@ -593,13 +593,13 @@ fn start_spawn(
         .false => false,
         .null, .integer, .float, .string, .array, .object => try runs.worktree_default(arena),
     } else try runs.worktree_default(arena);
-    // The subagent tools are new: no rule named their starts "worker".
-    const was_worker = role != .worker and std.meta.stringToEnum(SubagentTool, tool_name) == null;
-    try append_spawn(arena, out, role, model, worktree, was_worker);
+    // The subagent tools are new: no rule named their starts "subagent".
+    const was_subagent = role != .subagent and std.meta.stringToEnum(SubagentTool, tool_name) == null;
+    try append_spawn(arena, out, role, model, worktree, was_subagent);
 }
 
 /// The spawn of a run's resume: the run's own role policy word, model and worktree; `model`,
-/// when set, in place of its own. No run: a worker on the caller's model (the resume then fails).
+/// when set, in place of its own. No run: a subagent on the caller's model (the resume then fails).
 fn run_spawn(
     arena: std.mem.Allocator,
     out: *std.ArrayList(Action),
@@ -609,15 +609,15 @@ fn run_spawn(
 ) Error!void {
     const run = found orelse {
         const caller_model = given(model) orelse try runs.caller_model(arena);
-        return out.append(arena, try spawn_action(arena, "worker", caller_model, false));
+        return out.append(arena, try spawn_action(arena, "subagent", caller_model, false));
     };
     const run_model = given(model) orelse given(run.model) orelse try runs.caller_model(arena);
     try append_spawn(arena, out, run.role, run_model, run.worktree, run.role == .orchestrator);
 }
 
-/// A role's spawn action, plus a `worker` action when `was_worker`: before the role split a
+/// A role's spawn action, plus a `subagent` action when `was_subagent`: before the role split a
 /// start without an explicit agent (also with of=, kind=review or a metadata role) and the
-/// resume of a supervisor run were "spawn worker ...", so an existing `deny spawn worker *`
+/// resume of a orchestrator run were "spawn subagent ...", so an existing `deny spawn subagent *`
 /// rule keeps refusing them. The strongest verdict wins.
 fn append_spawn(
     arena: std.mem.Allocator,
@@ -625,12 +625,12 @@ fn append_spawn(
     role: run_module.Role,
     model: []const u8,
     worktree: bool,
-    was_worker: bool,
+    was_subagent: bool,
 ) Error!void {
     const word = role.policy_spawn_word();
     try out.append(arena, try spawn_action(arena, word, model, worktree));
-    if (was_worker) {
-        try out.append(arena, try spawn_action(arena, "worker", model, worktree));
+    if (was_subagent) {
+        try out.append(arena, try spawn_action(arena, "subagent", model, worktree));
     }
 }
 
@@ -1058,7 +1058,7 @@ pub fn check_bound(
         };
     }
     var outcome = try decide_actions(arena, policy, call, session, grants, found.actions, .all);
-    const escalated_ask = session == .worker and
+    const escalated_ask = session == .subagent and
         outcome.decision == .deny and
         outcome.verdict.decision == .ask;
     if (outcome.decision == .deny and !escalated_ask) return outcome;
@@ -1150,9 +1150,9 @@ fn decide_actions(
         .allow => {},
         .ask => {
             var out: std.ArrayList(u8) = .empty;
-            if (session == .worker) {
+            if (session == .subagent) {
                 outcome.decision = .deny;
-                try out.appendSlice(arena, try worker_ask_text(arena, best_verdict, subject));
+                try out.appendSlice(arena, try subagent_ask_text(arena, best_verdict, subject));
             } else try out.appendSlice(arena, try ask_text(arena, best_verdict, subject));
             try append_asks(arena, &out, actions, verdicts, index);
             outcome.text = out.items;
@@ -1186,7 +1186,7 @@ const ROOTS_LOCK: Refusal = .{
 const ROOTS_FILE = ".ymir/roots.json";
 const RootsPaths = [5][]const u8;
 
-/// The lexical names of the roots files, including the project and the worker's worktree.
+/// The lexical names of the roots files, including the project and the subagent's worktree.
 /// An empty entry has no path. Keep the default home file locked even with an override.
 pub fn library_roots_paths(arena: std.mem.Allocator, policy: *const Policy) Error!RootsPaths {
     const roots = policy.roots;
@@ -2105,8 +2105,8 @@ pub fn ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Err
     });
 }
 
-/// A worker's ask with nobody to ask: a deny that names the asked action and the rule.
-fn worker_ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
+/// A subagent's ask with nobody to ask: a deny that names the asked action and the rule.
+fn subagent_ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
     return arena.print("Blocked: no user to ask; the policy needs approval for {s} {s} " ++
         "(the {s} policy rule \"{s}\").", .{
         action.kind_word(subject.kind),

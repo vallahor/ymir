@@ -8,7 +8,7 @@
 //! higher-ranked one waits behind it. When a hold goes (released, or its owner's run ended),
 //! the queue is granted again and each new holder gets an urgent note.
 //!
-//! The rules and the texts are those of the Odin server (src/worker_host/bus.odin), whose kv
+//! The rules and the texts are those of the Odin server (src/subagent_host/bus.odin), whose kv
 //! `bus` JSON this module reads and writes: a project keeps one claim store across both.
 //!
 //! Every text and list lives in `arena`.
@@ -406,7 +406,7 @@ fn class_has(class: []const u8, c: u8) bool {
 
 const testing = std.testing;
 
-test "workers bus: overlap of paths, folders and globs" {
+test "subagents bus: overlap of paths, folders and globs" {
     try testing.expect(overlap("src/a.zig", "src/a.zig"));
     try testing.expect(!overlap("src/a.zig", "src/ab.zig"));
     try testing.expect(overlap("src/", "src/x/a.zig"));
@@ -425,7 +425,7 @@ test "workers bus: overlap of paths, folders and globs" {
     try testing.expect(!overlap("src/*.zig", "docs/"));
 }
 
-test "workers bus: a busy claim waits; release grants it with an urgent note; the JSON round trips" {
+test "subagents bus: a busy claim waits; release grants it with an urgent note; the JSON round trips" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -475,7 +475,7 @@ test "workers bus: a busy claim waits; release grants it with an urgent note; th
     try testing.expectEqual(@as(u32, 0), try again.release("yw_a", "", 7));
 }
 
-test "workers bus: the holds and wants together stop at CLAIMS_MAX; a long pattern is refused" {
+test "subagents bus: the holds and wants together stop at CLAIMS_MAX; a long pattern is refused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -503,7 +503,7 @@ test "workers bus: the holds and wants together stop at CLAIMS_MAX; a long patte
     try testing.expectError(error.PatternTooLong, bus.claim("yw_b", long, 0, 6));
 }
 
-test "workers bus: a higher priority goes first; age catches up" {
+test "subagents bus: a higher priority goes first; age catches up" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var bus: Bus = try .decode(arena_state.allocator(), "");

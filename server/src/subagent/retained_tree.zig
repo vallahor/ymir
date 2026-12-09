@@ -58,7 +58,7 @@ pub const Refusal = enum {
 };
 
 /// Decode only the pinned refusal texts at the DB boundary. Other cleanup text is not
-/// part of the worker status contract.
+/// part of the subagent status contract.
 pub fn cleanup_refusal(why: []const u8) ?Refusal {
     const map = comptime blk: {
         const tags = std.meta.tags(Refusal);

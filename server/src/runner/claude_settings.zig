@@ -56,7 +56,7 @@ pub fn build(
         .project_shared,
         .project_local,
         .session,
-        .worker_chain,
+        .subagent_chain,
     }) |layer| {
         for (policy.layer_rules(layer)) |*rule| {
             const list_kind: ListKind = switch (rule.decision) {

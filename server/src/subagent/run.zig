@@ -1,4 +1,4 @@
-//! A worker run: its durable row, the closed sets it uses, and the one place where they turn
+//! A subagent run: its durable row, the closed sets it uses, and the one place where they turn
 //! into text and back. The scheduler is the only writer of a run.
 //!
 //! Every closed set here is an enum. Text enters through `Run.decode` (the `data` column of
@@ -231,7 +231,7 @@ pub fn cause_of_death(why: []const u8) EndCause {
     };
 }
 
-test "workers run: a transfer failure's cause comes from its words, else provider" {
+test "subagents run: a transfer failure's cause comes from its words, else provider" {
     const Case = struct { message: []const u8, cause: EndCause };
     const cases = [_]Case{
         .{ .message = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms: Could not " ++
@@ -261,7 +261,7 @@ test "workers run: a transfer failure's cause comes from its words, else provide
     }));
 }
 
-test "workers run: end causes from a text follow the match order; a death keeps crash" {
+test "subagents run: end causes from a text follow the match order; a death keeps crash" {
     try std.testing.expectEqual(
         EndCause.quota,
         cause_of_text("You have hit your USAGE LIMIT", .provider),
@@ -306,7 +306,7 @@ test "workers run: end causes from a text follow the match order; a death keeps 
     try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
 }
 
-test "workers run: a usage limit is the quota cause; other failures keep their class" {
+test "subagents run: a usage limit is the quota cause; other failures keep their class" {
     try std.testing.expectEqual(
         EndCause.quota,
         cause_of_failure(.{ .class = .quota, .message = "HTTP 429: usage limit reached" }),
@@ -335,7 +335,7 @@ pub const WaitKind = enum {
     none,
     message,
     reply,
-    worker,
+    subagent,
     children,
     timer,
     /// An inline wait interrupted by mail, saved across the handling turn.
@@ -376,7 +376,7 @@ pub const Usage = struct {
 
 /// What happens after a death.
 pub const Restart = enum {
-    /// Resumed, at most `Supervisor.restart_max` times in a window.
+    /// Resumed, at most `Orchestrator.restart_max` times in a window.
     transient,
     /// Never resumed: its parent hears that it died.
     temporary,
@@ -400,7 +400,7 @@ pub const Held = enum {
     global,
     session,
     tree,
-    supervisor,
+    orchestrator,
 
     pub const jsonParse = RowTagParser(Held, .none).parse;
 };
@@ -420,7 +420,7 @@ pub const Cleanup = enum {
     asked,
     /// Removed, or kept or discarded by a person.
     done,
-    /// The worker was deleted.
+    /// The subagent was deleted.
     deleted,
 
     const NAMES = std.StaticStringMap(Cleanup).initComptime(.{
@@ -498,7 +498,7 @@ pub fn retry_delay_ms(cause: EndCause, spent: u8) ?i64 {
 
 pub const HOST_GONE = "the host that ran it stopped";
 
-test "workers run: only five end causes resume, with two delays for each cause" {
+test "subagents run: only five end causes resume, with two delays for each cause" {
     for (std.enums.values(EndCause)) |cause| {
         const expected: [2]?i64 = switch (cause) {
             .login, .overload => .{ 30_000, 120_000 },
@@ -525,7 +525,7 @@ test "workers run: only five end causes resume, with two delays for each cause" 
     }
 }
 
-/// What a running worker does now.
+/// What a running subagent does now.
 pub const Activity = enum {
     unknown,
     requesting,
@@ -538,7 +538,7 @@ pub const Activity = enum {
     pub const jsonParse = RowTagParser(Activity, .unknown).parse;
 };
 
-/// The focus signal a running worker's agent reported (`agent/focus.zig`); none: on its task.
+/// The focus signal a running subagent's agent reported (`agent/focus.zig`); none: on its task.
 /// The last check of a long running tool call (`Run.long_running`).
 pub const LongCheck = enum { none, progress, waiting, no_progress };
 
@@ -548,7 +548,7 @@ pub const LongWait = enum {
     slot,
     disk,
     lock,
-    worker,
+    subagent,
 
     /// The reason as a command names it (`ymir-wait: <reason>`) and as the status shows it.
     pub fn reason(wait: LongWait) []const u8 {
@@ -557,7 +557,7 @@ pub const LongWait = enum {
             .slot => "build slot",
             .disk => "disk",
             .lock => "lock",
-            .worker => "worker",
+            .subagent => "subagent",
         };
     }
 };
@@ -577,7 +577,7 @@ pub const Role = enum {
     main,
     orchestrator,
     oracle,
-    worker,
+    subagent,
     reviewer,
     specialist,
     consultant,
@@ -588,37 +588,19 @@ pub const Role = enum {
         return std.meta.stringToEnum(Role, text) orelse error.UnknownRole;
     }
 
-    /// Edge decode: accepts canonical names plus the legacy `"supervisor"` alias.
-    pub fn parse_alias(text: []const u8) error{UnknownRole}!Role {
-        const Aliases = std.StaticStringMap(Role).initComptime(.{
-            .{ "main", .main },
-            .{ "orchestrator", .orchestrator },
-            .{ "supervisor", .orchestrator },
-            .{ "oracle", .oracle },
-            .{ "worker", .worker },
-            .{ "reviewer", .reviewer },
-            .{ "specialist", .specialist },
-            .{ "consultant", .consultant },
-            .{ "workflow", .workflow },
-        });
-        return Aliases.get(text) orelse error.UnknownRole;
-    }
-
     /// True for roles that are subagents spawned under a parent session.
     pub fn is_subagent(role: Role) bool {
         return switch (role) {
-            .worker, .reviewer, .specialist => true,
+            .subagent, .reviewer, .specialist => true,
             .main, .orchestrator, .oracle, .consultant, .workflow => false,
         };
     }
 
-    /// Policy word for `spawn <role> ...` rules. Orchestrator maps to `"supervisor"` so
-    /// existing `deny spawn supervisor *` rules keep refusing orchestrator starts and resumes.
+    /// Policy word for `spawn <role> ...` rules.
     pub fn policy_spawn_word(role: Role) []const u8 {
         return switch (role) {
-            .orchestrator => "supervisor",
-            .main => "worker",
-            .worker, .reviewer, .specialist, .consultant, .oracle, .workflow => @tagName(role),
+            .main => "subagent",
+            .orchestrator, .subagent, .reviewer, .specialist, .consultant, .oracle, .workflow => @tagName(role),
         };
     }
 
@@ -628,7 +610,7 @@ pub const Role = enum {
             .main => .main,
             .orchestrator => .orchestrator,
             .oracle => .oracle,
-            .worker, .specialist, .consultant, .workflow => .worker,
+            .subagent, .specialist, .consultant, .workflow => .subagent,
             .reviewer => .reviewer,
         };
     }
@@ -642,7 +624,7 @@ pub const Role = enum {
     pub fn policy_layer(role: Role) policy_layers.Role {
         return switch (role) {
             .main => .main,
-            .orchestrator, .worker, .specialist, .workflow => .worker,
+            .orchestrator, .subagent, .specialist, .workflow => .subagent,
             .reviewer => .reviewer,
             .oracle, .consultant => .consultant,
         };
@@ -652,7 +634,7 @@ pub const Role = enum {
     pub fn focus(role: Role) focus_module.Role {
         return switch (role) {
             .reviewer => .reviewer,
-            .worker, .orchestrator, .specialist => .worker,
+            .subagent, .orchestrator, .specialist => .subagent,
             .main, .oracle, .consultant, .workflow => .off,
         };
     }
@@ -661,21 +643,9 @@ pub const Role = enum {
         try writer.write(@tagName(role));
     }
 
-    /// Edge decode for stored DB rows: also maps legacy `"unknown"` -> `.worker`.
-    fn parse_db_word(word: []const u8) error{UnknownRole}!Role {
-        const DbRoles = std.StaticStringMap(Role).initComptime(.{
-            .{ "unknown", .worker },
-            .{ "main", .main },
-            .{ "orchestrator", .orchestrator },
-            .{ "supervisor", .orchestrator },
-            .{ "oracle", .oracle },
-            .{ "worker", .worker },
-            .{ "reviewer", .reviewer },
-            .{ "specialist", .specialist },
-            .{ "consultant", .consultant },
-            .{ "workflow", .workflow },
-        });
-        return DbRoles.get(word) orelse error.UnknownRole;
+    /// Edge decode for stored DB rows: unknown or retired role strings default to `.subagent`.
+    fn parse_db_word(word: []const u8) Role {
+        return std.meta.stringToEnum(Role, word) orelse .subagent;
     }
 
     pub fn jsonParse(
@@ -684,7 +654,7 @@ pub const Role = enum {
         options: std.json.ParseOptions,
     ) !Role {
         const word = try std.json.innerParse([]const u8, arena, source, options);
-        return parse_db_word(word) catch return error.InvalidEnumTag;
+        return parse_db_word(word);
     }
 };
 
@@ -727,11 +697,11 @@ pub const ExecMode = enum {
 
 /// Subagent roles that a subagent start call can express.
 pub const SubagentRole = enum {
-    worker,
+    subagent,
     reviewer,
     specialist,
 
-    pub const NAMES = "worker, reviewer, specialist";
+    pub const NAMES = "subagent, reviewer, specialist";
 
     pub fn parse(text: []const u8) error{UnknownRole}!SubagentRole {
         return std.meta.stringToEnum(SubagentRole, text) orelse error.UnknownRole;
@@ -739,7 +709,7 @@ pub const SubagentRole = enum {
 
     pub fn to_role(sub: SubagentRole) Role {
         return switch (sub) {
-            .worker => .worker,
+            .subagent => .subagent,
             .reviewer => .reviewer,
             .specialist => .specialist,
         };
@@ -830,8 +800,8 @@ pub const Security = enum {
 /// The row writes a blank string if the parent did not supply a value.
 pub const ThinkingSource = enum {
     unset,
-    worker_start,
-    workers,
+    start_subagent,
+    subagents,
 
     pub fn jsonStringify(value: ThinkingSource, writer: *std.json.Stringify) JsonWriteError!void {
         try writer.write(if (value == .unset) "" else @tagName(value));
@@ -934,7 +904,7 @@ pub const Run = struct {
     /// What the start asked for; picks the default strategy and grants nothing.
     kind: TaskKind = .code,
     /// The canonical role of this run.
-    role: Role = .worker,
+    role: Role = .subagent,
     /// The specialist profile name when `role == .specialist`; empty otherwise.
     specialist: []const u8 = "",
     specialty: Specialty = .unknown,
@@ -943,7 +913,7 @@ pub const Run = struct {
     thinking_from: ThinkingSource = .unset,
     /// Selected catalog names, separated by newlines. These do not load text.
     skills: []const u8 = "",
-    /// The worker-chain policy layer (JSON policy text); empty: none. A child gets its
+    /// The subagent-chain policy layer (JSON policy text); empty: none. A child gets its
     /// parent's chain and its own: the chain only narrows.
     policy: []const u8 = "",
     /// The security mode of its agent.
@@ -1025,7 +995,7 @@ pub const Run = struct {
     @"error": []const u8 = "",
     /// The text the next start sends instead of the task; empty: the task.
     resume_text: []const u8 = "",
-    /// `resume_text` holds the supervisor's text (a resume, a steer), not a scheduler notice.
+    /// `resume_text` holds the orchestrator's text (a resume, a steer), not a scheduler notice.
     resume_task: bool = false,
     /// The head of the resume note of the end that the next start resumes from
     /// (`resume_note.head`); the runner adds the facts it reads. Empty: no note.
@@ -1039,7 +1009,7 @@ pub const Run = struct {
     released: bool = false,
     restart: Restart = .transient,
     wait_kind: WaitKind = .none,
-    /// The sender, the call's mail id, the worker id, or the typed wait targets.
+    /// The sender, the call's mail id, the subagent id, or the typed wait targets.
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.
     wait_until: i64 = 0,
@@ -1049,7 +1019,7 @@ pub const Run = struct {
     retry_at: i64 = 0,
     window_at: i64 = 0,
     window_n: u32 = 0,
-    /// Workers of one task under one parent; empty: none.
+    /// Subagents of one task under one parent; empty: none.
     group: []const u8 = "",
     strategy: Strategy = .one_for_all,
     cleanup: Cleanup = .none,
@@ -1205,8 +1175,8 @@ pub const Run = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadRow,
         };
-        // Old rows stored `agent` alongside `role` ("unknown" or "worker").
-        // Promote `agent` into `role` when `role` was absent, "unknown", or "worker".
+        // Old rows stored `agent` alongside `role`.
+        // Promote `agent` into `role` when `role` was absent or defaulted to `.subagent`.
         const LegacyRole = struct {
             agent: ?[]const u8 = null,
             role: ?[]const u8 = null,
@@ -1221,16 +1191,16 @@ pub const Run = struct {
             else => return error.BadRow,
         };
         const role_unset = if (legacy.role) |raw_role|
-            (Role.parse_db_word(raw_role) catch return error.BadRow) == .worker
+            Role.parse_db_word(raw_role) == .subagent
         else
             true;
         if (legacy.agent) |agent_word| {
-            const from_agent = Role.parse_alias(agent_word) catch return error.BadRow;
+            const from_agent = Role.parse_db_word(agent_word);
             // The narrowest role wins: a legacy reviewer or consultant never widens to
-            // worker or orchestrator, even when metadata.role was stored alongside it.
+            // subagent or orchestrator, even when metadata.role was stored alongside it.
             if (from_agent == .reviewer or from_agent == .consultant) {
                 parsed.role = from_agent;
-            } else if (role_unset and from_agent != .worker) {
+            } else if (role_unset and from_agent != .subagent) {
                 parsed.role = from_agent;
             }
         } else if (role_unset and parsed.of.len > 0) {
@@ -1285,7 +1255,7 @@ pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
 /// The seed of the run ids that request ids name.
 const REQUEST_RUN_SEED: u64 = 0x6e65_7473_7275_6e31;
 
-/// The run id that request `id` of `owner` starts (docs/workers.md, decision 11): a repeat of the
+/// The run id that request `id` of `owner` starts (docs/subagents.md, decision 11): a repeat of the
 /// request names the same run, so a lookup of the run row finds the first start.
 pub fn request_run_id(buffer: *[19]u8, owner: []const u8, id: []const u8) []const u8 {
     var hasher: std.hash.Wyhash = .init(REQUEST_RUN_SEED);
@@ -1297,7 +1267,7 @@ pub fn request_run_id(buffer: *[19]u8, owner: []const u8, id: []const u8) []cons
 
 const testing = std.testing;
 
-test "workers run: the row round trips with enum names, an unknown name is refused" {
+test "subagents run: the row round trips with enum names, an unknown name is refused" {
     const gpa = testing.allocator;
     var run: Run = .{};
     try run.set(gpa, "id", "yw_1");
@@ -1352,7 +1322,7 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     try testing.expectEqual(Strategy.rest_for_one, try parse(Strategy, "rest_for_one"));
 }
 
-test "workers run: first line skips marks and blank lines, and cuts at a character" {
+test "subagents run: first line skips marks and blank lines, and cuts at a character" {
     try testing.expectEqualStrings("Result here", Run.first_line("\n\n## Result here\nmore"));
     var long: [400]u8 = undefined;
     for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
@@ -1387,7 +1357,7 @@ test "task kind: closed set parses at the edge and round-trips on Run" {
     try testing.expectError(error.BadRow, Run.decode(gpa, "{\"kind\":\"bogus\"}"));
 }
 
-test "workers run: EndCause.no_report and no_done_nudged round-trip in JSON" {
+test "subagents run: EndCause.no_report and no_done_nudged round-trip in JSON" {
     const gpa = testing.allocator;
     var run: Run = .{
         .state = .failed,
@@ -1411,44 +1381,43 @@ test "workers run: EndCause.no_report and no_done_nudged round-trip in JSON" {
     try testing.expect(!old.no_done_nudged);
 }
 
-test "workers run: Role views and legacy db row decode" {
+test "subagents run: Role views and legacy db row decode" {
     const gpa = testing.allocator;
 
-    // Canonical parse and alias edge decode.
-    try testing.expectEqual(Role.orchestrator, try Role.parse_alias("supervisor"));
-    try testing.expectEqual(Role.orchestrator, try Role.parse_alias("orchestrator"));
-    try testing.expectEqual(Role.reviewer, try Role.parse_alias("reviewer"));
-    try testing.expectEqual(Role.specialist, try Role.parse_alias("specialist"));
-    try testing.expectError(error.UnknownRole, Role.parse("supervisor"));
-    try testing.expectError(error.UnknownRole, Role.parse_alias("bogus"));
+    // Canonical parse.
+    try testing.expectEqual(Role.orchestrator, try Role.parse("orchestrator"));
+    try testing.expectEqual(Role.subagent, try Role.parse("subagent"));
+    try testing.expectEqual(Role.reviewer, try Role.parse("reviewer"));
+    try testing.expectEqual(Role.specialist, try Role.parse("specialist"));
+    try testing.expectError(error.UnknownRole, Role.parse("bogus"));
 
     // View switches.
     try testing.expectEqual(prompt.Role.orchestrator, Role.orchestrator.prompt_role());
     try testing.expectEqual(description.Form.orchestrator, Role.orchestrator.form());
-    try testing.expectEqual(policy_layers.Role.worker, Role.orchestrator.policy_layer());
+    try testing.expectEqual(policy_layers.Role.subagent, Role.orchestrator.policy_layer());
     try testing.expectEqual(policy_layers.Role.reviewer, Role.reviewer.policy_layer());
     try testing.expectEqual(policy_layers.Role.consultant, Role.consultant.policy_layer());
     try testing.expectEqual(focus_module.Role.reviewer, Role.reviewer.focus());
-    try testing.expectEqual(focus_module.Role.worker, Role.worker.focus());
+    try testing.expectEqual(focus_module.Role.subagent, Role.subagent.focus());
     try testing.expectEqual(focus_module.Role.off, Role.consultant.focus());
-    try testing.expect(Role.worker.is_subagent());
+    try testing.expect(Role.subagent.is_subagent());
     try testing.expect(Role.reviewer.is_subagent());
     try testing.expect(Role.specialist.is_subagent());
     try testing.expect(!Role.orchestrator.is_subagent());
 
-    // Legacy rows: agent=reviewer + role=unknown or role=worker -> reviewer.
+    // Legacy rows: agent=reviewer + role=unknown or role=subagent -> reviewer.
     var rev1 = try Run.decode(gpa, "{\"agent\":\"reviewer\",\"role\":\"unknown\"}");
     defer rev1.deinit(gpa);
     try testing.expectEqual(Role.reviewer, rev1.role);
 
-    var rev2 = try Run.decode(gpa, "{\"agent\":\"reviewer\",\"role\":\"worker\"}");
+    var rev2 = try Run.decode(gpa, "{\"agent\":\"reviewer\",\"role\":\"subagent\"}");
     defer rev2.deinit(gpa);
     try testing.expectEqual(Role.reviewer, rev2.role);
 
-    // Legacy row: metadata.role=supervisor -> orchestrator.
-    var sup = try Run.decode(gpa, "{\"agent\":\"worker\",\"role\":\"supervisor\"}");
-    defer sup.deinit(gpa);
-    try testing.expectEqual(Role.orchestrator, sup.role);
+    // Legacy row: role=orchestrator -> orchestrator.
+    var orch = try Run.decode(gpa, "{\"agent\":\"subagent\",\"role\":\"orchestrator\"}");
+    defer orch.deinit(gpa);
+    try testing.expectEqual(Role.orchestrator, orch.role);
 
     // Legacy row: agent=consultant -> consultant.
     var con = try Run.decode(gpa, "{\"agent\":\"consultant\",\"role\":\"unknown\"}");
@@ -1466,21 +1435,26 @@ test "workers run: Role views and legacy db row decode" {
     try testing.expectEqual(Role.specialist, back.role);
     try testing.expectEqualStrings("sec-audit", back.specialist);
 
-    // Unknown role or legacy agent is refused.
-    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"role\":\"bogus\"}"));
-    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"agent\":\"bogus\"}"));
+    // Unknown or retired DB role strings default cleanly to `.subagent`.
+    var unknown_role = try Run.decode(gpa, "{\"role\":\"bogus\"}");
+    defer unknown_role.deinit(gpa);
+    try testing.expectEqual(Role.subagent, unknown_role.role);
+
+    var unknown_agent = try Run.decode(gpa, "{\"agent\":\"bogus\"}");
+    defer unknown_agent.deinit(gpa);
+    try testing.expectEqual(Role.subagent, unknown_agent.role);
 }
 
 test "orch-role b1: legacy narrowest role wins" {
     const gpa = testing.allocator;
     var rev = try Run.decode(
         gpa,
-        "{\"agent\":\"reviewer\",\"role\":\"supervisor\",\"of\":\"yw_a\"}",
+        "{\"agent\":\"reviewer\",\"role\":\"orchestrator\",\"of\":\"yw_a\"}",
     );
     defer rev.deinit(gpa);
     try testing.expectEqual(Role.reviewer, rev.role);
 
-    var con = try Run.decode(gpa, "{\"agent\":\"consultant\",\"role\":\"supervisor\"}");
+    var con = try Run.decode(gpa, "{\"agent\":\"consultant\",\"role\":\"orchestrator\"}");
     defer con.deinit(gpa);
     try testing.expectEqual(Role.consultant, con.role);
 }

@@ -68,7 +68,7 @@ pub fn submit(
             .root = h.projects.items[project].root,
             .state = h.config.state_root,
             .clock = h.config.clock,
-            .env = h.config.worker_env,
+            .env = h.config.subagent_env,
         },
         .change = change,
     };

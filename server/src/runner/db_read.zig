@@ -656,7 +656,7 @@ const SNAPSHOT_TREE = "WITH root(id) AS (SELECT " ++ Query.tree_root_sql("projec
     \\INSERT OR IGNORE INTO temp.ymir_scope
     \\SELECT ?1 WHERE ?1<>'' UNION SELECT ?2 WHERE ?2<>'' UNION SELECT id FROM root WHERE id<>''
     \\UNION SELECT 'sup:' || id FROM root WHERE id<>''
-    \\UNION SELECT r.id FROM project.run r, root WHERE root.id<>'' AND r.supervisor=root.id
+    \\UNION SELECT r.id FROM project.run r, root WHERE root.id<>'' AND r.session=root.id
 ;
 
 const SNAPSHOT_SIZE = "PRAGMA page_size=4096; PRAGMA max_page_count=16384";
@@ -741,7 +741,7 @@ fn snapshot_cross_project(
     }
     try connection.exec(
         "INSERT OR IGNORE INTO temp.ymir_scope " ++
-            "SELECT r.id FROM project.run r WHERE r.supervisor IN (SELECT id FROM temp.ymir_scope)",
+            "SELECT r.id FROM project.run r WHERE r.session IN (SELECT id FROM temp.ymir_scope)",
     );
     if (target.kind == .planner) {
         const planner_path = try std.fs.path.join(arena, &.{ target.local, "planner.db" });
@@ -2047,7 +2047,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     defer session.close();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try project.exec(
-        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT, answer TEXT, password TEXT);
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT, password TEXT);
         \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own answer', 'hidden credential'),
         \\ ('yw_2', 's_2', '', 'foreign answer', 'hidden credential');
         \\CREATE TABLE event(run TEXT, text TEXT);
@@ -2189,7 +2189,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
             "\nreply: key, at, body" ++
             "\nrequest: seq, at, op, sender, run, body, reply" ++
             "\nrun: id, parent, name, state, created, ended, data, answer, metadata, " ++
-            "session, supervisor, plan, step, cost_reported, cost_estimate" ++
+            "session, orchestrator, plan, step, cost_reported, cost_estimate" ++
             "\nrun_summary: run, project_id, parent_session, of, agent, model, task_title, " ++
             "plan, step, state, result, error, created_ms, started_ms, ended_ms, attempts, " ++
             "restarts, input, output, cache_read, cache_write, cost, branch, base, " ++
@@ -2228,7 +2228,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     var external = try fixture_db(tmp.dir, arena, "example.db");
     defer external.close();
     try external.exec(
-        \\CREATE TABLE job (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT, supervisor TEXT);
+        \\CREATE TABLE job (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT, orchestrator TEXT);
         \\CREATE TABLE pair (key TEXT, value TEXT);
     );
     try tmp.dir.createDirPath(testing.io, ".ymir");
@@ -2251,7 +2251,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     const schema_args = "{\"name\":\"example.db\",\"schema\":true}";
     const schema_text = try db(place, testing.io, arena, schema_args, &stop, null, trusted);
     try testing.expectEqualStrings(
-        \\job: id, state, note, supervisor -- one row per job
+        \\job: id, state, note, orchestrator -- one row per job
         \\pair: key, value
         \\join: job j JOIN pair p ON p.key = j.id
         \\alias: created_at -> created
@@ -2259,14 +2259,14 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
         \\note: ids are yw_...
     , schema_text.text);
     try testing.expect(std.mem.find(u8, schema_text.details_json,
-        \\{"table":"job","columns":"id, state, note, supervisor","note":"one row per job"}
+        \\{"table":"job","columns":"id, state, note, orchestrator","note":"one row per job"}
     ) != null);
     const column_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT id, created_at FROM job"}
     , &stop, null, trusted);
     try testing.expect(column_miss.failed);
     try testing.expect(std.mem.endsWith(u8, column_miss.text,
-        \\no such column: created_at; columns of job: id, state, note, supervisor
+        \\no such column: created_at; columns of job: id, state, note, orchestrator
         \\alias (project notes): created_at -> created
         \\note on job: one row per job
         \\joins: job j JOIN pair p ON p.key = j.id
@@ -2283,7 +2283,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     // An untrusted tree (no notes root) gives no notes.
     const untrusted = try db(place, testing.io, arena, schema_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "job: id, state, note, supervisor\npair: key, value",
+        "job: id, state, note, orchestrator\npair: key, value",
         untrusted.text,
     );
     const plain_miss = try db(place, testing.io, arena,
@@ -2292,7 +2292,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     try testing.expect(std.mem.endsWith(
         u8,
         plain_miss.text,
-        "no such column: created_at; columns of job: id, state, note, supervisor",
+        "no such column: created_at; columns of job: id, state, note, orchestrator",
     ));
 }
 
@@ -2307,7 +2307,7 @@ test "db read: the project db notes give the reference miss hints" {
     defer project.close();
     try project.exec(
         \\CREATE TABLE run (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT,
-        \\ supervisor TEXT NOT NULL DEFAULT 's_1');
+        \\ orchestrator TEXT NOT NULL DEFAULT 's_1');
         \\INSERT INTO run (id, state, note) VALUES ('yw_a', 'running', NULL),
         \\ ('yw_b', 'ended', 'ok'), ('yw_c', 'ended', 'x');
         \\CREATE TABLE vault (id TEXT, raw TEXT); INSERT INTO vault VALUES ('v', 'secret');
@@ -2549,7 +2549,7 @@ test "db read: require the registered project file" {
     try expect_registered_file(
         .project,
         "project.db",
-        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT);
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT);
         \\CREATE TABLE setting(key TEXT, value TEXT);
         \\INSERT INTO setting VALUES ('k', 'registered');
     ,
@@ -2595,7 +2595,7 @@ fn expect_registered_file(
     const registered = try std.fs.path.join(arena, &.{ ".ymir/local", basename });
     var project = try fixture_db(tmp.dir, arena, ".ymir/local/project.db");
     defer project.close();
-    if (kind == .planner) try project.exec("CREATE TABLE run(id, supervisor, plan)");
+    if (kind == .planner) try project.exec("CREATE TABLE run(id, session, plan)");
     var planner = switch (kind) {
         .project => try sqlite.Db.open_workspace(),
         .planner => try fixture_db(tmp.dir, arena, registered),
@@ -2653,7 +2653,7 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     defer external.close();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try project.exec(
-        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT, answer TEXT);
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT);
         \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own'), ('yw_2', 's_2', '', 'foreign');
         \\CREATE TABLE share(id TEXT, token_hash TEXT);
         \\INSERT INTO share VALUES ('link', 'hidden hash');
@@ -2852,12 +2852,12 @@ const PeerFixture = struct {
         for (schema.of(.planner).objects) |object| try fixture.planner.exec(object.sql);
 
         try fixture.project.exec(
-            \\INSERT INTO run(id,parent,name,state,created,data,supervisor,plan,step,answer)
+            \\INSERT INTO run(id,parent,name,state,created,data,session,plan,step,answer)
             \\ VALUES
-            \\ ('yw_a','sup:s_one','worker-a','done',10,'{}','s_one','',0,'a answer'),
-            \\ ('yw_b','sup:s_one','worker-b','done',11,'{}','s_one','',0,'b answer'),
+            \\ ('yw_a','sup:s_one','subagent-a','done',10,'{}','s_one','',0,'a answer'),
+            \\ ('yw_b','sup:s_one','subagent-b','done',11,'{}','s_one','',0,'b answer'),
             \\ ('yw_child','yw_a','child-a','done',12,'{}','s_one','',0,'child answer'),
-            \\ ('yw_x','sup:s_two','worker-x','running',20,'{}','s_two','',0,'x answer');
+            \\ ('yw_x','sup:s_two','subagent-x','running',20,'{}','s_two','',0,'x answer');
         );
 
         fixture.s_one_path = try make_session_db(
@@ -2953,7 +2953,7 @@ const PeerFixture = struct {
                 .id = id,
                 .session = session_id,
                 .cwd = fixture.root,
-                .role = if (std.mem.startsWith(u8, id, "sup:")) .main else .worker,
+                .role = if (std.mem.startsWith(u8, id, "sup:")) .main else .subagent,
             },
             .io = testing.io,
             .root = fixture.root,
@@ -3121,7 +3121,7 @@ test "peer: S1-4 cross_read locks at session, project local, and global with ses
         "secret run prompt",
     );
     try f.project.exec(
-        "INSERT INTO run(id,parent,name,state,created,data,supervisor,plan,step,answer) " ++
+        "INSERT INTO run(id,parent,name,state,created,data,session,plan,step,answer) " ++
             "VALUES ('019a2b3c4d5e6f70','sup:s_two','r','done',21,'{}','s_two','',0,'');",
     );
     const lk = try link_mod.tool_in(
@@ -3283,7 +3283,7 @@ test "peer: S1-7 locked session still reads its own tree" {
     try testing.expect(std.mem.find(u8, q_run.text, "not instructions") == null);
 }
 
-test "peer: S1-8 worker reads sibling when open and is refused when session locked" {
+test "peer: S1-8 subagent reads sibling when open and is refused when session locked" {
     var f: PeerFixture = undefined;
     try f.init();
     defer f.deinit();

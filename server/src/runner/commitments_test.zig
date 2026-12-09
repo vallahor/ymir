@@ -95,7 +95,7 @@ const Fixture = struct {
                 .id = switch (role) {
                     .main => "s_main",
                     .orchestrator => "yw_orch",
-                    else => "yw_worker",
+                    else => "yw_subagent",
                 },
                 .session = "s_main",
                 .cwd = "/proj",
@@ -561,13 +561,13 @@ test "commitment verb: query from commitments and commitment_parts returns rows"
     try testing.expectEqualStrings("ok", out);
 }
 
-test "commitment verb: worker role may add, file and check, but state changes are refused" {
+test "commitment verb: subagent role may add, file and check, but state changes are refused" {
     var fw: Fixture = undefined;
-    try fw.open(.worker, false);
+    try fw.open(.subagent, false);
     defer fw.deinit();
 
     const w_out = try fw.run(
-        \\local c = commitment{add='Worker filed', kind='fix', source={review='yw_rev'}}
+        \\local c = commitment{add='Subagent filed', kind='fix', source={review='yw_rev'}}
         \\assert(c.id == 1)
         \\local filed = commitment{
         \\  file={{text='Batch item', kind='cleanup', source={blocked_lane='yw_b'}}},
@@ -576,16 +576,16 @@ test "commitment verb: worker role may add, file and check, but state changes ar
         \\local chk = commitment{check=true}
         \\assert(chk.ok == false and #chk.unowned_open == 2)
         \\
-        \\local ok, msg = pcall(commitment, {id=1, state='owned', run='yw_worker'})
-        \\assert(not ok, 'worker state change must be refused')
+        \\local ok, msg = pcall(commitment, {id=1, state='owned', run='yw_subagent'})
+        \\assert(not ok, 'subagent state change must be refused')
         \\local exp = 'commitment: only main and orchestrator sessions may change '
-        \\  .. 'commitment state; ask your supervisor (msg) if you need one moved'
+        \\  .. 'commitment state; ask your orchestrator (msg) if you need one moved'
         \\assert(msg == exp, msg)
         \\return 'ok'
     );
     try testing.expectEqualStrings("ok", w_out);
 
-    // Orchestrator (supervisor) role IS allowed to change state.
+    // Orchestrator (orchestrator) role IS allowed to change state.
     var fo: Fixture = undefined;
     try fo.open(.orchestrator, false);
     defer fo.deinit();
@@ -599,28 +599,28 @@ test "commitment verb: worker role may add, file and check, but state changes ar
     try testing.expectEqualStrings("ok", o_out);
 }
 
-test "commitment verb: worker add with run and file with run or state are refused" {
+test "commitment verb: subagent add with run and file with run or state are refused" {
     var fw: Fixture = undefined;
-    try fw.open(.worker, false);
+    try fw.open(.subagent, false);
     defer fw.deinit();
 
     const w_out = try fw.run(
         \\local ok_add, msg_add = pcall(commitment, {
-        \\  add='Try own', kind='fix', source={review='yw_r'}, run='yw_worker',
+        \\  add='Try own', kind='fix', source={review='yw_r'}, run='yw_subagent',
         \\})
-        \\assert(not ok_add, 'worker add with run must be refused')
+        \\assert(not ok_add, 'subagent add with run must be refused')
         \\local exp_add = 'commitment: only main and orchestrator sessions may set run on add; '
-        \\  .. 'ask your supervisor (msg) if you need one owned'
+        \\  .. 'ask your orchestrator (msg) if you need one owned'
         \\assert(msg_add == exp_add, tostring(msg_add))
         \\assert(query{from='commitments'}.count == 0)
         \\
         \\local ok_fr, msg_fr = pcall(commitment, {
         \\  file = {
         \\    {text='Good', kind='fix', source={review='yw_r'}},
-        \\    {text='Owned', kind='fix', source={review='yw_r'}, run='yw_worker'},
+        \\    {text='Owned', kind='fix', source={review='yw_r'}, run='yw_subagent'},
         \\  },
         \\})
-        \\assert(not ok_fr, 'worker file with run must be refused')
+        \\assert(not ok_fr, 'subagent file with run must be refused')
         \\assert(msg_fr == 'commitment: file[2]: unknown field "run"', tostring(msg_fr))
         \\assert(query{from='commitments'}.count == 0)
         \\

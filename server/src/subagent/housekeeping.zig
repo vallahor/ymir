@@ -1,8 +1,8 @@
-//! Select worker artifacts off the host loop. Recheck ownership before removing them.
+//! Select subagent artifacts off the host loop. Recheck ownership before removing them.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const worker_db = @import("db.zig");
+const subagent_db = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const created_paths = @import("created_paths.zig");
 const Run = @import("run.zig").Run;
@@ -328,10 +328,10 @@ const Runs = struct {
 };
 
 /// The most sessions whose bell answer a snapshot keeps: each run has one root session.
-const SESSIONS_MAX = worker_db.ROWS_MAX;
+const SESSIONS_MAX = subagent_db.ROWS_MAX;
 /// The most resolved paths a snapshot keeps: each run's two folders, the caller's, the
 /// project root and the host's.
-const PATHS_MAX = 2 * worker_db.ROWS_MAX + 3;
+const PATHS_MAX = 2 * subagent_db.ROWS_MAX + 3;
 
 /// What a selection or a delete check looks up for each row, read once per snapshot of
 /// the runs: the sessions that hold a live run, each session's bell answer and each
@@ -427,11 +427,11 @@ fn matches_age(args: Args, row: Row) bool {
     return @as(f64, @floatFromInt(row.age_min)) >= args.older_than;
 }
 
-pub const Error = worker_db.Error || codec.EncodeError;
+pub const Error = subagent_db.Error || codec.EncodeError;
 
 fn ended_session(
     arena: Allocator,
-    db: worker_db.Db,
+    db: subagent_db.Db,
     runs: Runs,
     snapshot: *Snapshot,
     session: []const u8,
@@ -440,7 +440,7 @@ fn ended_session(
     if (snapshot.sessions.get(session)) |ended| return ended;
     const roots = try snapshot.roots(arena, runs);
     const ended = if (roots.contains(session)) false else ended: {
-        // A registered supervisor bell holds the session. The host prunes it, not a read.
+        // A registered orchestrator bell holds the session. The host prunes it, not a read.
         var live = try db.prepare("SELECT 1 FROM bell WHERE who='sup:'||?1 LIMIT 1");
         defer live.finalize();
         try live.bind_text(1, session);
@@ -513,7 +513,7 @@ fn refusal(
         if (state.live()) return arena.print("it is {t}: only ended runs are deleted", .{state});
         if (eql(row.id, caller.id)) return "it is you";
         if (!row.leftover and !runs.commands(caller, row.id)) {
-            return "outside your tree: only its parent or the supervisor of its tree deletes it";
+            return "outside your tree: only its parent or the orchestrator of its tree deletes it";
         }
     } else if (caller.role != .main) return "an orphan has no run: only a main session deletes it";
     if (row.has_worktree) {
@@ -569,7 +569,7 @@ fn inside(
 }
 
 pub const Context = struct {
-    db: worker_db.Db,
+    db: subagent_db.Db,
     io: Io,
     caller: Caller,
     root: []const u8,
@@ -596,7 +596,7 @@ fn select(
     const caller = context.caller;
     if (args.leftovers and caller.role != .main) return .{ .refused = .{
         .text = try arena.print(
-            "worker {t}: leftovers is a main session's: a worker sees only its own session tree",
+            "subagent {t}: leftovers is a main session's: a subagent sees only its own session tree",
             .{action},
         ),
         .failed = true,
@@ -606,15 +606,15 @@ fn select(
         .failed = true,
     } };
     if (action == .delete and !args.narrowed()) return .{ .refused = .{
-        .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
+        .text = "subagent delete: delete needs ids or a filter (state, match, plan, step, " ++
             "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
         .failed = true,
     } };
-    const runs = try Runs.index(arena, try worker_db.run_load_all(context.db, arena));
+    const runs = try Runs.index(arena, try subagent_db.run_load_all(context.db, arena));
     // `run_load_all` stops one past `RUNS_ALL_MAX`. A partial check cannot classify orphans or
     // approve a preview.
-    if (runs.items.len > worker_db.RUNS_ALL_MAX) return .{ .refused = .{
-        .text = "worker: the worker list is too large to inspect",
+    if (runs.items.len > subagent_db.RUNS_ALL_MAX) return .{ .refused = .{
+        .text = "subagent: the subagent list is too large to inspect",
         .failed = true,
     } };
     const root = if (context.root.len != 0) context.root else caller.cwd;
@@ -686,7 +686,7 @@ fn select(
 }
 
 pub const BUSY = "another delete is at work; retry in a moment";
-pub const DB_FAILED = "the delete could not look at the runs (the workers' database does not open)";
+pub const DB_FAILED = "the delete could not look at the runs (the subagents' database does not open)";
 pub const ENCODE_FAILED = "the delete's answer could not be written";
 const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
 
@@ -703,7 +703,7 @@ pub const Job = struct {
 
     pub fn collect(context: *anyopaque) void {
         const job: *Job = @ptrCast(@alignCast(context));
-        job.read() catch |err| std.log.warn("workers: delete selection failed: {t}", .{err});
+        job.read() catch |err| std.log.warn("subagents: delete selection failed: {t}", .{err});
     }
 
     fn read(job: *Job) !void {
@@ -712,16 +712,16 @@ pub const Job = struct {
         var diagnostics: store.Refusal = .{};
         var db = try store.open(.project, try arena.dupeSentinel(u8, path, 0), .read_only, &diagnostics);
         defer db.close();
-        const runs = try Runs.index(arena, try worker_db.run_load_all(db, arena));
-        if (runs.items.len > worker_db.RUNS_ALL_MAX) {
+        const runs = try Runs.index(arena, try subagent_db.run_load_all(db, arena));
+        if (runs.items.len > subagent_db.RUNS_ALL_MAX) {
             job.selection = .{ .refused = .{
-                .text = "worker: the worker list is too large to inspect",
+                .text = "subagent: the subagent list is too large to inspect",
                 .failed = true,
             } };
             return;
         }
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse {
-            job.selection = .{ .refused = .{ .text = "worker delete: no such caller", .failed = true } };
+            job.selection = .{ .refused = .{ .text = "subagent delete: no such caller", .failed = true } };
             return;
         };
         var snapshot: Snapshot = .{};
@@ -736,7 +736,7 @@ pub const Job = struct {
 
     pub fn finish(job: *Job, scheduler: *Scheduler, cleaner: *const Cleaner) Result {
         return job.apply(scheduler, cleaner) catch |err| {
-            std.log.warn("workers: delete answer failed: {t}", .{err});
+            std.log.warn("subagents: delete answer failed: {t}", .{err});
             return .{ .text = ENCODE_FAILED, .failed = true };
         };
     }
@@ -749,12 +749,12 @@ pub const Job = struct {
         const arena = job.memory.allocator();
         const now = scheduler.clock.wall_ms();
         const args = job.request.args;
-        const runs = try Runs.index(arena, try worker_db.run_load_all(scheduler.db, arena));
-        if (runs.items.len > worker_db.RUNS_ALL_MAX) return .{ .text = DB_FAILED, .failed = true };
+        const runs = try Runs.index(arena, try subagent_db.run_load_all(scheduler.db, arena));
+        if (runs.items.len > subagent_db.RUNS_ALL_MAX) return .{ .text = DB_FAILED, .failed = true };
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse
-            return .{ .text = "worker delete: no such caller", .failed = true };
+            return .{ .text = "subagent delete: no such caller", .failed = true };
         if (args.leftovers and caller.role != .main) return .{
-            .text = "worker delete: leftovers is a main session's: a worker sees only its own session tree",
+            .text = "subagent delete: leftovers is a main session's: a subagent sees only its own session tree",
             .failed = true,
         };
         const check: Context = .{
@@ -984,7 +984,7 @@ fn remove_row(
             row.worktree,
             now,
         ) catch |err| {
-            std.log.warn("workers: created_paths worktree removal for {s} failed: {t}", .{
+            std.log.warn("subagents: created_paths worktree removal for {s} failed: {t}", .{
                 row.id,
                 err,
             });
@@ -1021,20 +1021,20 @@ fn remove_row(
         }
         if (p.outcome == .written) {
             _ = branch_ledger.set_bundle(scheduler.db, row.id, p.path) catch |err| {
-                std.log.warn("workers: housekeeping bundle update for {s} failed: {t}", .{
+                std.log.warn("subagents: housekeeping bundle update for {s} failed: {t}", .{
                     row.id,
                     err,
                 });
             };
             created_paths.record(scheduler.db, row.id, .bundle, p.path, now) catch |err| {
-                std.log.warn("workers: created_paths bundle for {s} failed: {t}", .{
+                std.log.warn("subagents: created_paths bundle for {s} failed: {t}", .{
                     row.id,
                     err,
                 });
             };
         }
         _ = created_paths.mark_removed(scheduler.db, row.id, .branch, row.branch, now) catch |err| {
-            std.log.warn("workers: created_paths branch removal for {s} failed: {t}", .{
+            std.log.warn("subagents: created_paths branch removal for {s} failed: {t}", .{
                 row.id,
                 err,
             });
@@ -1074,13 +1074,13 @@ fn mark(
     if (scheduler.actor.find(row.id)) |index| {
         const run = scheduler.actor.get(index);
         try mark_run(scheduler.gpa, run, why, branch_gone);
-        scheduler.persist(index) catch |err| std.log.warn("workers: delete row save failed: {t}", .{err});
+        scheduler.persist(index) catch |err| std.log.warn("subagents: delete row save failed: {t}", .{err});
     } else if (runs.by_id.get(row.id)) |number| {
         var run = runs.items[number];
         try mark_run(arena, &run, why, branch_gone);
-        try worker_db.run_put(scheduler.db, arena, &run, runs.root(row.id) orelse "", null);
+        try subagent_db.run_put(scheduler.db, arena, &run, runs.root(row.id) orelse "", null);
     }
-    try worker_db.event_add(scheduler.db, now, row.id, .cleanup, why);
+    try subagent_db.event_add(scheduler.db, now, row.id, .cleanup, why);
 }
 
 fn mark_run(gpa: Allocator, run: *Run, why: []const u8, branch_gone: bool) Allocator.Error!void {
@@ -1189,7 +1189,7 @@ fn output(arena: Allocator, action: Action, args: Args, rows: []const Row, appli
         } else try text.writer.print("dry run: {d} would go.\n", .{count});
     }
     if (rows.len == 0) {
-        const empty = if (action == .delete) "Nothing to delete." else "No workers match.";
+        const empty = if (action == .delete) "Nothing to delete." else "No subagents match.";
         try text.writer.writeAll(empty);
     }
     for (rows, 0..) |row, number| {
@@ -1251,8 +1251,8 @@ fn write_row(writer: *Io.Writer, row: Row) Io.Writer.Error!void {
 
 const testing = std.testing;
 
-test "workers housekeeping: the leftover rows of one ended session read its bell once" {
-    var t = try worker_db.TestDb.init();
+test "subagents housekeeping: the leftover rows of one ended session read its bell once" {
+    var t = try subagent_db.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1263,7 +1263,7 @@ test "workers housekeeping: the leftover rows of one ended session read its bell
         var run: Run = .{ .state = if (number < ended_count) .done else .running };
         try run.set(arena, "id", try arena.print("yw_{d}", .{number}));
         try run.set(arena, "parent", if (number < ended_count) "sup:s1" else "sup:s2");
-        try worker_db.run_put(t.db, arena, &run, "", null);
+        try subagent_db.run_put(t.db, arena, &run, "", null);
     }
     var snapshot: Snapshot = .{};
     const selection = try select(arena, .{
@@ -1281,10 +1281,10 @@ test "workers housekeeping: the leftover rows of one ended session read its bell
     try testing.expectEqual(false, snapshot.sessions.get("s2"));
 }
 
-// no reference test: src/worker_host/housekeep.odin:287 at a0301b53d runs git status in the
+// no reference test: src/subagent_host/housekeep.odin:287 at a0301b53d runs git status in the
 // tree without a `.git` check, and git grep -n "housekeep_dirty" a0301b53d -- src finds no
 // test. Lesson 159: the check is better behavior (as in cleanup_artifacts.tree_work).
-test "workers housekeeping: a folder without .git is unknown; git does not read the parent" {
+test "subagents housekeeping: a folder without .git is unknown; git does not read the parent" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1300,36 +1300,36 @@ test "workers housekeeping: a folder without .git is unknown; git does not read 
     try testing.expectEqual(Dirty.clean, try dirty_of(arena, io, root));
 }
 
-// no reference test: Odin runs_all in src/worker_data/db.odin has no ROWS_MAX cap;
-// searched src/worker_host/housekeep_test.odin for 1024/cap/limit/large and found none.
-test "workers housekeeping: live inspect works past the run_load row cap" {
-    var t = try worker_db.TestDb.init();
+// no reference test: Odin runs_all in src/subagent_data/db.odin has no ROWS_MAX cap;
+// searched src/subagent_host/housekeep_test.odin for 1024/cap/limit/large and found none.
+test "subagents housekeeping: live inspect works past the run_load row cap" {
+    var t = try subagent_db.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ended_count = worker_db.ROWS_MAX + 5;
+    const ended_count = subagent_db.ROWS_MAX + 5;
     for (0..ended_count) |number| {
         var run: Run = .{ .state = .done, .created_ms = @intCast(number + 1) };
         try run.set(arena, "id", try arena.print("yw_{d:0>4}", .{number}));
         try run.set(arena, "parent", "sup:s0");
-        try worker_db.run_put(t.db, arena, &run, "s0", null);
+        try subagent_db.run_put(t.db, arena, &run, "s0", null);
     }
     // Live runs created after the cap: direct child, grandchild of an ended run, and another tree.
     var live_direct: Run = .{ .state = .running, .created_ms = ended_count + 10 };
     try live_direct.set(arena, "id", "yw_live_1");
     try live_direct.set(arena, "parent", "sup:s0");
-    try worker_db.run_put(t.db, arena, &live_direct, "s0", null);
+    try subagent_db.run_put(t.db, arena, &live_direct, "s0", null);
 
     var live_child: Run = .{ .state = .queued, .created_ms = ended_count + 11 };
     try live_child.set(arena, "id", "yw_live_2");
     try live_child.set(arena, "parent", "yw_0000");
-    try worker_db.run_put(t.db, arena, &live_child, "s0", null);
+    try subagent_db.run_put(t.db, arena, &live_child, "s0", null);
 
     var other_live: Run = .{ .state = .running, .created_ms = ended_count + 12 };
     try other_live.set(arena, "id", "yw_other");
     try other_live.set(arena, "parent", "sup:s1");
-    try worker_db.run_put(t.db, arena, &other_live, "s1", null);
+    try subagent_db.run_put(t.db, arena, &other_live, "s1", null);
 
     const result = try inspect(arena, .{
         .db = t.db,
@@ -1344,20 +1344,20 @@ test "workers housekeeping: live inspect works past the run_load row cap" {
     try testing.expect(std.mem.find(u8, result.text, "yw_other") == null);
 }
 
-// no reference test: Odin runs_all in src/worker_data/db.odin has no ROWS_MAX cap;
-// searched src/worker_host/housekeep_test.odin for 1024/cap/limit/large and found none.
-test "workers housekeeping: leftovers and delete preview work past the run_load row cap" {
-    var t = try worker_db.TestDb.init();
+// no reference test: Odin runs_all in src/subagent_data/db.odin has no ROWS_MAX cap;
+// searched src/subagent_host/housekeep_test.odin for 1024/cap/limit/large and found none.
+test "subagents housekeeping: leftovers and delete preview work past the run_load row cap" {
+    var t = try subagent_db.TestDb.init();
     defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ended_count = worker_db.ROWS_MAX + 2;
+    const ended_count = subagent_db.ROWS_MAX + 2;
     for (0..ended_count) |number| {
         var run: Run = .{ .state = .done, .created_ms = @intCast(number + 1) };
         try run.set(arena, "id", try arena.print("yw_{d:0>4}", .{number}));
         try run.set(arena, "parent", if (number == ended_count - 1) "sup:s1" else "sup:s0");
-        try worker_db.run_put(t.db, arena, &run, "", null);
+        try subagent_db.run_put(t.db, arena, &run, "", null);
     }
     var snapshot: Snapshot = .{};
     const leftovers = try select(arena, .{
@@ -1387,7 +1387,7 @@ test "workers housekeeping: leftovers and delete preview work past the run_load 
     }
 }
 
-test "workers housekeeping: N5 bundle failure returns bundle refusal text and keeps worktree" {
+test "subagents housekeeping: N5 bundle failure returns bundle refusal text and keeps worktree" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

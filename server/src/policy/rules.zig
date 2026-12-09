@@ -272,7 +272,7 @@ pub fn exec_match(pattern: []const u8, target: []const u8) bool {
 }
 
 /// Each pattern word matches one target word in order; target words after the last pattern
-/// word are free, so `spawn * model=*opus*` covers `worker model=x/opus-4 worktree=yes`.
+/// word are free, so `spawn * model=*opus*` covers `subagent model=x/opus-4 worktree=yes`.
 pub fn words_match(pattern: []const u8, target: []const u8) bool {
     var pattern_words = std.mem.tokenizeScalar(u8, pattern, ' ');
     var target_words = std.mem.tokenizeScalar(u8, target, ' ');
@@ -426,8 +426,8 @@ test "policy_match_exec: words in order, a final star, alternatives" {
 }
 
 test "words match: one word each, the rest is free" {
-    try testing.expect(words_match("* model=*opus*", "worker model=x/claude-opus-4 worktree=yes"));
-    try testing.expect(!words_match("consultant *", "worker model=a"));
+    try testing.expect(words_match("* model=*opus*", "subagent model=x/claude-opus-4 worktree=yes"));
+    try testing.expect(!words_match("consultant *", "subagent model=a"));
     try testing.expect(words_match("push.*", "push.force"));
     try testing.expect(!words_match("a b", "a"));
 }

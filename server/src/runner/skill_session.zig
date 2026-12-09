@@ -59,7 +59,7 @@ pub const TOOL: catalog.Tool = .{
     .description = "Select or load a skill only to reflect an actual explicit user request or " ++
         "inherited client selection, never just because it seems useful. skill{select=\"name\"} " ++
         "records task authorization without loading text; load uses that authorized skill when " ++
-        "needed (or fulfills an explicit prompt request). Plan/worker metadata never grants " ++
+        "needed (or fulfills an explicit prompt request). Plan/subagent metadata never grants " ++
         "authorization. drop unloads text without revoking task selection; deselect revokes " ++
         "selection only when the user asks. Codemode only.",
     .schema_json = "{\"type\":\"object\",\"properties\":{\"load\":{\"type\":\"string\"}," ++
@@ -385,12 +385,12 @@ pub fn name_problem(
         if (session.names.items[@backingInt(index)].selected) return null;
     }
     return try arena.print(
-        "skill {s} is not selected by the user; plan and worker metadata cannot select it",
+        "skill {s} is not selected by the user; plan and subagent metadata cannot select it",
         .{entry.info.name},
     );
 }
 
-/// A new worker inherits authorization, not text. A resumed worker keeps its history.
+/// A new subagent inherits authorization, not text. A resumed subagent keeps its history.
 pub fn inherit(session: *SkillSession, arena: Allocator, names: []const u8) ChangeError!void {
     session.mutex.lockUncancelable(session.io);
     defer session.mutex.unlock(session.io);

@@ -1,5 +1,5 @@
 //! Layer 7 integration tests for the agent backend driver, routing, discovery gating,
-//! settings validation, Ymir policy ask flow over MCP, worker steer delivery, rate-limit
+//! settings validation, Ymir policy ask flow over MCP, subagent steer delivery, rate-limit
 //! stop without retry, subscription cost accounting, and `antigravity usage` CLI helpers.
 
 const std = @import("std");
@@ -1104,8 +1104,8 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
     try testing.expect(saw_ops);
 }
 
-// no reference test: grep for "worker steer" backend test in a0301b53d found none
-test "backend_integration: worker pushed mail delivers as steer on claude-code and antigravity" {
+// no reference test: grep for "subagent steer" backend test in a0301b53d found none
+test "backend_integration: subagent pushed mail delivers as steer on claude-code and antigravity" {
     const gpa = testing.allocator;
     const io = testing.io;
     var clock_state: SystemClock = .{ .io = io };
@@ -1159,7 +1159,7 @@ test "backend_integration: worker pushed mail delivers as steer on claude-code a
         );
         const before_lines = fake_child.written.items.len;
 
-        // Push worker mail and let driver.next() poll worker steers.
+        // Push subagent mail and let driver.next() poll subagent steers.
         feed.pending = "[ymir steer from parent]\nprioritize tests first";
         _ = driver.agent().next();
 
@@ -1191,7 +1191,7 @@ test "backend_integration: worker pushed mail delivers as steer on claude-code a
         );
         try driver.agent().prompt(.{ .text = "start work" });
 
-        // Push worker mail while ACP turn is in flight: MUST queue (not send mid-turn).
+        // Push subagent mail while ACP turn is in flight: MUST queue (not send mid-turn).
         const lines_before = fake_child.written.items.len;
         feed.pending = "[ymir steer from parent]\ncheck edge case";
         _ = driver.agent().next();
@@ -2391,7 +2391,7 @@ test "backend_integration: acp mid-stream steer cancels and reprompts while queu
 }
 
 // no reference test: antigravity handshake lock serialization is new in Ymir Zig server
-test "backend_integration: antigravity handshake lock serializes concurrent workers" {
+test "backend_integration: antigravity handshake lock serializes concurrent subagents" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2411,7 +2411,7 @@ test "backend_integration: antigravity handshake lock serializes concurrent work
     var released = false;
     defer if (!released) lock1.release(io);
 
-    // While worker 1 holds the handshake lock, a concurrent acquirer times out cleanly.
+    // While subagent 1 holds the handshake lock, a concurrent acquirer times out cleanly.
     var arena2: std.heap.ArenaAllocator = .init(gpa);
     defer arena2.deinit();
     try testing.expectError(
@@ -2419,7 +2419,7 @@ test "backend_integration: antigravity handshake lock serializes concurrent work
         BackendDriver.acquire_agy_handshake_lock(io, arena2.allocator(), home, 30),
     );
 
-    // Once worker 1 finishes initialize and releases, worker 2 acquires immediately.
+    // Once subagent 1 finishes initialize and releases, subagent 2 acquires immediately.
     lock1.release(io);
     released = true;
     var lock2 = try BackendDriver.acquire_agy_handshake_lock(

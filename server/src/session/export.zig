@@ -1,6 +1,6 @@
 //! A session's conversation as Markdown: the user's and the assistant's texts, each tool call
-//! folded into a `<details>` block with its result, and the session's workers. It reads the
-//! `agent_message` rows of a session.db (a session's or a worker run's) and the `run` rows of
+//! folded into a `<details>` block with its result, and the session's subagents. It reads the
+//! `agent_message` rows of a session.db (a session's or a subagent run's) and the `run` rows of
 //! each project.db it gets. Thinking and ymir's hidden messages (an injected skill) are left out.
 
 const std = @import("std");
@@ -16,17 +16,17 @@ pub const RESULT_BYTES_MAX: u32 = 4000;
 pub const ARGS_SHOWN: u32 = 80;
 /// The most rows one export reads.
 pub const MESSAGES_MAX: u32 = 1_000_000;
-/// The most workers one export lists.
-pub const WORKERS_MAX: u32 = 10_000;
-/// The deepest worker of a worker that an export lists.
-pub const WORKER_DEPTH_MAX: u32 = 64;
+/// The most subagents one export lists.
+pub const SUBAGENTS_MAX: u32 = 10_000;
+/// The deepest subagent of a subagent that an export lists.
+pub const SUBAGENT_DEPTH_MAX: u32 = 64;
 
-pub const Worker = struct {
+pub const Subagent = struct {
     id: []const u8,
     name: []const u8,
     agent: []const u8,
     state: []const u8,
-    /// 0: a worker of the session; 1: a worker of that worker, and so on.
+    /// 0: a subagent of the session; 1: a subagent of that subagent, and so on.
     depth: u32,
 };
 
@@ -35,18 +35,18 @@ pub const Export = struct {
     title: []const u8,
     /// The `agent_message` rows: one message in pi's message JSON each.
     messages: []const []const u8,
-    workers: []const Worker,
+    subagents: []const Subagent,
 };
 
 pub const ReadError = error{NoSession} || sqlite.Error || Allocator.Error;
 
-/// The session whose conversation is the session.db at `db_path`, with its workers from the
-/// project.db of each folder of `workers_dirs`, in `arena`. `error.NoSession`: the file does
+/// The session whose conversation is the session.db at `db_path`, with its subagents from the
+/// project.db of each folder of `subagents_dirs`, in `arena`. `error.NoSession`: the file does
 /// not open or has no `agent_message` table.
 pub fn read(
     arena: Allocator,
     db_path: []const u8,
-    workers_dirs: []const []const u8,
+    subagents_dirs: []const []const u8,
 ) ReadError!Export {
     var db = (try open_read_only(arena, .session, db_path)) orelse return error.NoSession;
     defer db.close();
@@ -69,7 +69,7 @@ pub fn read(
         .id = id,
         .title = title,
         .messages = messages.items,
-        .workers = try workers_of(arena, id, db_path, workers_dirs),
+        .subagents = try subagents_of(arena, id, db_path, subagents_dirs),
     };
 }
 
@@ -89,13 +89,13 @@ fn has_table(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
 
 /// The runs started by the session (its id or its session.db path), each followed by its own
 /// runs, depth first.
-fn workers_of(
+fn subagents_of(
     arena: Allocator,
     id: []const u8,
     db_path: []const u8,
     dirs: []const []const u8,
-) ReadError![]const Worker {
-    var out: std.ArrayList(Worker) = .empty;
+) ReadError![]const Subagent {
+    var out: std.ArrayList(Subagent) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try seen.put(arena, id, {});
     for (dirs) |dir| {
@@ -107,27 +107,27 @@ fn workers_of(
             "coalesce(json_extract(data, '$.agent'), ''), state FROM run " ++
             "WHERE parent IN (?, ?) ORDER BY created, id");
         defer children.finalize();
-        // Depth first without recursion: the workers still to list, the next one on top.
-        var stack: std.ArrayList(Worker) = .empty;
+        // Depth first without recursion: the subagents still to list, the next one on top.
+        var stack: std.ArrayList(Subagent) = .empty;
         try push_children(arena, children, id, db_path, 0, &seen, &stack);
-        while (stack.pop()) |worker| {
-            assert(worker.depth < WORKER_DEPTH_MAX);
-            if (out.items.len >= WORKERS_MAX) break;
-            try out.append(arena, worker);
-            if (worker.depth + 1 < WORKER_DEPTH_MAX) {
+        while (stack.pop()) |subagent| {
+            assert(subagent.depth < SUBAGENT_DEPTH_MAX);
+            if (out.items.len >= SUBAGENTS_MAX) break;
+            try out.append(arena, subagent);
+            if (subagent.depth + 1 < SUBAGENT_DEPTH_MAX) {
                 try push_children(
                     arena,
                     children,
-                    worker.id,
-                    worker.id,
-                    worker.depth + 1,
+                    subagent.id,
+                    subagent.id,
+                    subagent.depth + 1,
                     &seen,
                     &stack,
                 );
             }
         }
     }
-    assert(out.items.len <= WORKERS_MAX);
+    assert(out.items.len <= SUBAGENTS_MAX);
     return out.items;
 }
 
@@ -139,28 +139,28 @@ fn push_children(
     parent_path: []const u8,
     depth: u32,
     seen: *std.StringHashMapUnmanaged(void),
-    stack: *std.ArrayList(Worker),
+    stack: *std.ArrayList(Subagent),
 ) ReadError!void {
-    assert(depth < WORKER_DEPTH_MAX);
+    assert(depth < SUBAGENT_DEPTH_MAX);
     children.reset();
     try children.bind_text(1, parent);
     try children.bind_text(2, parent_path);
     const start = stack.items.len;
     var count: u32 = 0;
-    while (count < WORKERS_MAX and try children.step()) : (count += 1) {
+    while (count < SUBAGENTS_MAX and try children.step()) : (count += 1) {
         if (seen.contains(children.column_text(0))) continue;
-        const worker: Worker = .{
+        const subagent: Subagent = .{
             .id = try arena.dupe(u8, children.column_text(0)),
             .name = try arena.dupe(u8, children.column_text(1)),
             .agent = try arena.dupe(u8, children.column_text(2)),
             .state = try arena.dupe(u8, children.column_text(3)),
             .depth = depth,
         };
-        try seen.put(arena, worker.id, {});
-        try stack.append(arena, worker);
+        try seen.put(arena, subagent.id, {});
+        try stack.append(arena, subagent);
     }
     assert(stack.items.len - start <= count);
-    std.mem.reverse(Worker, stack.items[start..]);
+    std.mem.reverse(Subagent, stack.items[start..]);
 }
 
 // Reading the message JSON
@@ -348,12 +348,12 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
             try write_tool_call(w, arena, message.tool_name, "", message);
         }
     }
-    if (e.workers.len > 0) {
-        try w.writeAll("## Workers\n\n");
-        for (e.workers) |worker| {
-            try w.splatByteAll(' ', 2 * @as(usize, worker.depth));
-            try w.print("- `{s}`", .{worker.id});
-            for ([_][]const u8{ worker.name, worker.agent, worker.state }) |part| {
+    if (e.subagents.len > 0) {
+        try w.writeAll("## Subagents\n\n");
+        for (e.subagents) |subagent| {
+            try w.splatByteAll(' ', 2 * @as(usize, subagent.depth));
+            try w.print("- `{s}`", .{subagent.id});
+            for ([_][]const u8{ subagent.name, subagent.agent, subagent.state }) |part| {
                 if (part.len > 0) try w.print(" · {s}", .{part});
             }
             try w.writeByte('\n');
@@ -468,8 +468,8 @@ const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
 
 /// A session.db with a meta row and `agent_message` rows (pi's message JSON), and a project.db
-/// with workers of the session, of a worker and of another session.
-fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8) !void {
+/// with subagents of the session, of a subagent and of another session.
+fn write_fixture(arena: Allocator, db_path: []const u8, subagents_dir: []const u8) !void {
     var refusal: store.Refusal = .{};
     var db = try store.open(
         .session,
@@ -503,7 +503,7 @@ fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8)
         try insert.bind_text(1, row);
         _ = try insert.step();
     }
-    const project_path = try std.fs.path.join(arena, &.{ workers_dir, "project.db" });
+    const project_path = try std.fs.path.join(arena, &.{ subagents_dir, "project.db" });
     var project = try store.open(
         .project,
         try arena.dupeSentinel(u8, project_path, 0),
@@ -512,7 +512,7 @@ fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8)
     );
     defer project.close();
     try project.exec("INSERT INTO run (id, parent, name, state, created, data) VALUES " ++
-        "('yw_a', 's_one', 'builder', 'done', 1, '{\"agent\":\"worker\"}'), " ++
+        "('yw_a', 's_one', 'builder', 'done', 1, '{\"agent\":\"subagent\"}'), " ++
         "('yw_b', 'yw_a', 'reviewer', 'failed', 2, '{}'), " ++
         "('yw_x', 's_other', 'other', 'done', 3, '{}')");
 }
@@ -535,7 +535,7 @@ fn expect_not(md: []const u8, part: []const u8) !void {
     return error.TestUnexpectedContains;
 }
 
-test "session export: a fixture session becomes Markdown with its texts, folded calls and workers" {
+test "session export: a fixture session becomes Markdown with its texts, folded calls and subagents" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -547,9 +547,9 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
         root,
         ".ymir/local/sessions/s_one/session.db",
     });
-    const workers = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
-    try write_fixture(arena, db_path, workers);
-    const e = try read(arena, db_path, &.{workers});
+    const subagents = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try write_fixture(arena, db_path, subagents);
+    const e = try read(arena, db_path, &.{subagents});
     try testing.expectEqualStrings("s_one", e.id);
     try testing.expectEqual(@as(usize, 6), e.messages.len);
     const md = try markdown(arena, e);
@@ -564,7 +564,7 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
         "<details><summary>Tool: bash {\"command\":\"echo ```\"} · error</summary>\n\n" ++
         "````json\n{\"command\":\"echo ```\"}\n````\n\n```\nexit 1\n```\n\n</details>\n\n" ++
         "## Assistant · anthropic/claude\n\nFixed.\n\n" ++
-        "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n\n";
+        "## Subagents\n\n- `yw_a` · builder · subagent · done\n  - `yw_b` · reviewer · failed\n\n";
     try testing.expectEqualStrings(expected, md);
     try expect_has(md, "# Fix the <parser>\n");
     // The user's and the assistant's texts.
@@ -581,10 +581,10 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
     // Thinking and ymir's hidden messages are left out.
     try expect_not(md, "SECRET THOUGHT");
     try expect_not(md, "HIDDEN SKILL TEXT");
-    // The session's workers, then theirs; another session's are not.
+    // The session's subagents, then theirs; another session's are not.
     try expect_has(
         md,
-        "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n",
+        "## Subagents\n\n- `yw_a` · builder · subagent · done\n  - `yw_b` · reviewer · failed\n",
     );
     try expect_not(md, "yw_x");
     const please = std.mem.find(u8, md, "Please fix").?;

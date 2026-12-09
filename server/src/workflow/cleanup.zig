@@ -8,7 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const sqlite = @import("../store/sqlite.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const run_summary = @import("../subagent/run_summary.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
@@ -132,7 +132,7 @@ fn load_target_run(
     if (scheduler.actor.find(run_id)) |idx| {
         return scheduler.actor.get(idx);
     }
-    const loaded = workers_db.run_get(scheduler.db, gpa, run_id) catch |err| {
+    const loaded = subagents_db.run_get(scheduler.db, gpa, run_id) catch |err| {
         return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
     };
     if (loaded) |r| {
@@ -171,7 +171,7 @@ fn update_cleaned_run(
         };
         return;
     }
-    var loaded = (workers_db.run_get(scheduler.db, gpa, run_id) catch return) orelse return;
+    var loaded = (subagents_db.run_get(scheduler.db, gpa, run_id) catch return) orelse return;
     defer loaded.deinit(gpa);
     if (worktree_removed) {
         loaded.set(gpa, "wt_path", "") catch |err| {
@@ -593,7 +593,7 @@ pub const MergedLaneCleanupResult = struct {
     reason: []const u8 = "",
 };
 
-pub const MergedLaneCleanupError = Allocator.Error || workers_db.Error ||
+pub const MergedLaneCleanupError = Allocator.Error || subagents_db.Error ||
     run_summary.ArchiveError || run_summary.DeleteError;
 
 /// S7 post-merge lane cleanup:
@@ -607,7 +607,7 @@ pub fn cleanup_merged_lane(
     arena: Allocator,
     opts: MergedLaneCleanupOptions,
 ) MergedLaneCleanupError!MergedLaneCleanupResult {
-    var target = (try workers_db.run_get(opts.db, arena, opts.run_id)) orelse {
+    var target = (try subagents_db.run_get(opts.db, arena, opts.run_id)) orelse {
         return .{ .outcome = .refused, .reason = REFUSE_NOT_CHILD };
     };
     defer target.deinit(arena);
@@ -706,7 +706,7 @@ pub fn cleanup_merged_lane(
         stats,
     );
     {
-        var sup_stmt = try opts.db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1");
+        var sup_stmt = try opts.db.prepare("SELECT session FROM run WHERE id = ?1 LIMIT 1");
         defer sup_stmt.finalize();
         try sup_stmt.bind_text(1, opts.run_id);
         if (try sup_stmt.step()) {

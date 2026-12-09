@@ -596,7 +596,7 @@ test "input_check: unknown_field names keys outside the verb's set" {
     const tail = ",\"accept\":[\"c\"],\"scout_skip\":\"k\"}";
     try fixture.expect_refusal(
         .code,
-        "{\"task\":\"t\",\"role\":\"worker\"" ++ tail,
+        "{\"task\":\"t\",\"role\":\"subagent\"" ++ tail,
         .unknown_field,
         "role",
     );
@@ -760,7 +760,7 @@ test "input_check: inline_unsupported refuses inline only where no stage contrac
     try fixture.expect_ok(.summarize, "{\"of\":\"y\",\"inline\":true}");
 }
 
-test "input_check: no_accept refuses a worker verb without checks" {
+test "input_check: no_accept refuses a subagent verb without checks" {
     var fixture: Fixture = .init();
     defer fixture.deinit();
     try fixture.expect_refusal(

@@ -39,10 +39,10 @@ pub fn project_index(h: *host.Host, members: []const host.Member, known: ?u32) ?
     return index;
 }
 
-/// Worker schedulers use the project-wide setting, not any session's overrides.
+/// Subagent schedulers use the project-wide setting, not any session's overrides.
 pub fn idle_alarm_min(h: *host.Host, root: []const u8) u32 {
     return read_idle_alarm(h, root) catch |err| {
-        std.log.warn("workers: cannot read idle_alarm_min: {t}", .{err});
+        std.log.warn("subagents: cannot read idle_alarm_min: {t}", .{err});
         return table.IDLE_ALARM_DEFAULT_MIN;
     };
 }
@@ -64,7 +64,7 @@ fn read_idle_alarm(h: *host.Host, root: []const u8) !u32 {
 /// Retention age in days for automatic pruning of stored data.
 pub fn retention_days(h: *host.Host, root: []const u8) u32 {
     return read_retention_days(h, root) catch |err| {
-        std.log.warn("workers: cannot read retention_days: {t}", .{err});
+        std.log.warn("subagents: cannot read retention_days: {t}", .{err});
         return table.RETENTION_DEFAULT_DAYS;
     };
 }
@@ -134,7 +134,7 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
         const value = try setting_value(arena, &merged);
         if (merged.value == null and value.chain.len == 0) {
             if (key == .model) {
-                if (env_model(h.config.worker_env)) |model| {
+                if (env_model(h.config.subagent_env)) |model| {
                     const encoded = try std.json.Stringify.valueAlloc(arena, model, .{});
                     settings[count] = .{
                         .key = "model",
@@ -278,9 +278,9 @@ fn setting_text(arena: std.mem.Allocator, key: WriteKey, text: []const u8) !?[]c
     return compact;
 }
 
-pub fn env_model(worker_env: []const []const u8) ?[]const u8 {
+pub fn env_model(subagent_env: []const []const u8) ?[]const u8 {
     const prefix = "YMIR_MODEL=";
-    for (worker_env) |entry| {
+    for (subagent_env) |entry| {
         if (!std.mem.startsWith(u8, entry, prefix)) continue;
         const value = std.mem.trim(u8, entry[prefix.len..], " \t\r\n");
         if (value.len > 0) return value;
@@ -290,7 +290,7 @@ pub fn env_model(worker_env: []const []const u8) ?[]const u8 {
 
 // no reference test: git grep -n 'YMIR_MODEL' a0301b53d -- 'src/*_test.odin' finds no draft
 // settings/read test for env model fallback.
-test "project settings: env_model reads YMIR_MODEL from worker_env" {
+test "project settings: env_model reads YMIR_MODEL from subagent_env" {
     const testing = std.testing;
     try testing.expectEqual(@as(?[]const u8, null), env_model(&.{}));
     try testing.expectEqual(@as(?[]const u8, null), env_model(&.{"YMIR_MODEL=   "}));

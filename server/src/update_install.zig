@@ -296,11 +296,11 @@ fn apply(
     return .{ .installed = .{ .tag = tag, .changes = changes.items } };
 }
 
-const WorkError = Io.Dir.DeleteTreeError || Io.Dir.CreateDirError || Io.Dir.OpenError;
+const WorkDirError = Io.Dir.DeleteTreeError || Io.Dir.CreateDirError || Io.Dir.OpenError;
 
 /// Makes WORK_FOLDER in `bin` fresh: a folder left by an earlier run goes first, and the new one
 /// has the mode 0700 where files have modes. An existing entry at the create is an error.
-fn make_work(io: Io, bin: Io.Dir) WorkError!Io.Dir {
+fn make_work(io: Io, bin: Io.Dir) WorkDirError!Io.Dir {
     try bin.deleteTree(io, WORK_FOLDER);
     const permissions: Io.Dir.Permissions = if (comptime Io.File.Permissions.has_executable_bit)
         .fromMode(0o700)

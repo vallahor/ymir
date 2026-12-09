@@ -39,7 +39,7 @@ const SNAPSHOT_SETTING_KEYS = [_][]const u8{
     "search",
     "theme",
     "backend",
-    "worker_bar_bottom",
+    "subagent_bar_bottom",
 };
 
 pub const SnapshotExtras = struct {
@@ -280,7 +280,7 @@ const ResolvedModel = struct {
 fn resolve_model(
     arena: std.mem.Allocator,
     stack: *const layers.Stack,
-    worker_env: []const []const u8,
+    subagent_env: []const []const u8,
     last: LastAnswer,
     backend: claude_module.Backend,
 ) !ResolvedModel {
@@ -288,7 +288,7 @@ fn resolve_model(
     const from_settings = if (merged.value) |text| layers.plain_string(text) else null;
     const chosen: []const u8 = blk: {
         if (from_settings) |text| if (text.len > 0) break :blk text;
-        if (project_settings.env_model(worker_env)) |text| break :blk text;
+        if (project_settings.env_model(subagent_env)) |text| break :blk text;
         if (last.model.len > 0) break :blk last.model;
         break :blk "";
     };
@@ -542,7 +542,7 @@ pub fn read_snapshot_extras(
     const resolved = try resolve_model(
         arena,
         &loaded.stack,
-        h.config.worker_env,
+        h.config.subagent_env,
         last_answer,
         backend,
     );
@@ -623,7 +623,7 @@ fn read_session(
     const resolved = try resolve_model(
         arena,
         &loaded.stack,
-        h.config.worker_env,
+        h.config.subagent_env,
         last_answer,
         backend,
     );

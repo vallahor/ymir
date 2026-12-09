@@ -6,7 +6,7 @@
 //!   expected text assumed that the 2 deltas of the fake reply arrive as one delta output. The
 //!   agent gives each delta that is ready as it reads it, so a split across delta outputs is
 //!   valid. `pull` now writes a run of delta outputs as one line.
-//! - "host workers: a start request row gets its reply row through the host's bell"
+//! - "host subagents: a start request row gets its reply row through the host's bell"
 //!   (host/host_test.zig): `reply_take` read the reply and marked it read with the read still
 //!   open. When the host wrote between the two, the upgrade to a write failed at once with
 //!   SQLITE_BUSY. The read now ends before the update, and the test waits up to 30 s, not 2 s.
@@ -690,9 +690,9 @@ test "ledger native refusals: direct and computed Lua calls agree" {
 
 // reference: src/agent_core/codemode_output_test.odin:110
 const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
-    "worker start (worker_start in codemode), which creates and tracks a managed worktree and " ++
+    "subagent start (start_subagent in codemode), which creates and tracks a managed worktree and " ++
     "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
-    "cleanup work, plus artifact copying. Use the assigned worker tree. Explicit " ++
+    "cleanup work, plus artifact copying. Use the assigned subagent tree. Explicit " ++
     "user-requested Git operations remain allowed; this is advisory only.";
 
 // reference: src/agent_core/codemode_output_test.odin:110
@@ -828,7 +828,7 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
         try guide_answer(arena, "", &.{.{
             .id = "ask",
             .name = "codemode",
-            .args_json = "{\"language\":\"lua\",\"code\":\"assert(tools.worker==nil); " ++
+            .args_json = "{\"language\":\"lua\",\"code\":\"assert(tools.subagent==nil); " ++
                 "assert(not pcall(subagent.code,{})); " ++
                 "tools.write{path='approved.txt',content='once'}\"}",
         }}),
@@ -1271,10 +1271,10 @@ const SteerTool = struct {
     }
 };
 
-test "running worker steer reaches the next provider request" {
+test "running subagent steer reaches the next provider request" {
     const Coordination = @import("../runner/coordination.zig");
     const NoteSources = @import("../runner/note_sources.zig");
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1289,7 +1289,7 @@ test "running worker steer reaches the next provider request" {
         .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
     });
     defer sender.deinit();
-    try worker_db.run_put(sender.db, gpa, &.{
+    try subagent_db.run_put(sender.db, gpa, &.{
         .id = "yw_steer",
         .parent = "sup:s_1",
         .state = .running,
@@ -1298,9 +1298,9 @@ test "running worker steer reaches the next provider request" {
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, io, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
+        .subagents = .init(gpa, io, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
         .focus = .{
-            .state = .init(gpa, .worker, clock.clock().wall_ms()),
+            .state = .init(gpa, .subagent, clock.clock().wall_ms()),
             .clock = clock.clock(),
             .io = io,
             .cwd = "/p",
@@ -1329,10 +1329,10 @@ test "running worker steer reaches the next provider request" {
     try testing.expect(std.mem.find(u8, h.server.bodies.items[0], steer) == null);
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], steer) != null);
     try testing.expectEqualStrings("Switch to src/next.zig", sources.focus.?.state.anchor);
-    try testing.expectEqual(0, try worker_db.mail_unread(sender.db, "yw_steer"));
+    try testing.expectEqual(0, try subagent_db.mail_unread(sender.db, "yw_steer"));
 }
 
-/// Mails the agent while its call runs: a worker's end notice and a call; for a worker
+/// Mails the agent while its call runs: a subagent's end notice and a call; for a subagent
 /// (`parent` set) also a send from its parent.
 const NoticeTool = struct {
     db: @import("../store/sqlite.zig").Db,
@@ -1346,13 +1346,13 @@ const NoticeTool = struct {
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const self: *NoticeTool = @ptrCast(@alignCast(context));
-        const worker_db = @import("../subagent/db.zig");
-        for ([_]worker_db.Mail{
+        const subagent_db = @import("../subagent/db.zig");
+        for ([_]subagent_db.Mail{
             .{
                 .event_kind = .notice,
                 .sender = "ymir",
                 .recipient = self.me,
-                .text = "[ymir_worker completed] wa",
+                .text = "[ymir_subagent completed] wa",
             },
             .{
                 .event_kind = .call,
@@ -1370,7 +1370,7 @@ const NoticeTool = struct {
             },
         }) |mail| {
             if (mail.sender.len == 0) continue;
-            _ = worker_db.mail_send(self.db, mail, 10_000) catch
+            _ = subagent_db.mail_send(self.db, mail, 10_000) catch
                 return .{ .text = "could not mail", .is_error = true };
         }
         return .{ .text = "waited" };
@@ -1380,7 +1380,7 @@ const NoticeTool = struct {
 test "busy session mail joins the next provider request; its calls stay unread" {
     const NoteSources = @import("../runner/note_sources.zig");
     const store = @import("../store/store.zig");
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1396,7 +1396,7 @@ test "busy session mail joins the next provider request; its calls stay unread" 
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, io, clock.clock(), db, planner_db, "sup:s_1"),
+        .subagents = .init(gpa, io, clock.clock(), db, planner_db, "sup:s_1"),
     };
     defer sources.deinit();
     var h: Harness = undefined;
@@ -1411,24 +1411,24 @@ test "busy session mail joins the next provider request; its calls stay unread" 
     } };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "Wait for the worker" });
+    try h.native.agent().prompt(.{ .text = "Wait for the subagent" });
     try pull(&h.native, &out, null);
     try h.finish();
     // The reference sends the result and the notice in one request: no request of its own.
     try testing.expectEqual(2, h.server.bodies.items.len);
-    const notice = "[ymir_worker completed] wa";
+    const notice = "[ymir_subagent completed] wa";
     try testing.expect(std.mem.find(u8, h.server.bodies.items[0], notice) == null);
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], notice) != null);
     // The host's own notice has no mail head.
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], "from ymir") == null);
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], "which db?") == null);
-    try testing.expectEqual(1, try worker_db.mail_unread(db, "sup:s_1"));
+    try testing.expectEqual(1, try subagent_db.mail_unread(db, "sup:s_1"));
 }
 
-test "busy worker mail joins the next provider request: its parent's first; calls stay unread" {
+test "busy subagent mail joins the next provider request: its parent's first; calls stay unread" {
     const NoteSources = @import("../runner/note_sources.zig");
     const store = @import("../store/store.zig");
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1441,7 +1441,7 @@ test "busy worker mail joins the next provider request: its parent's first; call
     defer db.close();
     var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
     defer planner_db.close();
-    try worker_db.run_put(db, gpa, &.{
+    try subagent_db.run_put(db, gpa, &.{
         .id = "yw_w",
         .parent = "sup:s_1",
         .state = .running,
@@ -1450,7 +1450,7 @@ test "busy worker mail joins the next provider request: its parent's first; call
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, io, clock.clock(), db, planner_db, "yw_w"),
+        .subagents = .init(gpa, io, clock.clock(), db, planner_db, "yw_w"),
     };
     defer sources.deinit();
     var h: Harness = undefined;
@@ -1472,15 +1472,15 @@ test "busy worker mail joins the next provider request: its parent's first; call
     const body = h.server.bodies.items[1];
     const parent_at = std.mem.find(u8, body, "from sup:s_1:\\nalso read b") orelse
         return error.TestUnexpectedResult;
-    const notice_at = std.mem.find(u8, body, "[ymir_worker completed] wa") orelse
+    const notice_at = std.mem.find(u8, body, "[ymir_subagent completed] wa") orelse
         return error.TestUnexpectedResult;
     try testing.expect(parent_at < notice_at);
     try testing.expect(std.mem.find(u8, h.server.bodies.items[0], "also read b") == null);
     try testing.expect(std.mem.find(u8, body, "which db?") == null);
-    try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_w"));
+    try testing.expectEqual(1, try subagent_db.mail_unread(db, "yw_w"));
 }
 
-/// A tool whose run mails the parent `sup:s_1` the host's end notices of its worker.
+/// A tool whose run mails the parent `sup:s_1` the host's end notices of its subagent.
 const EndNoticeTool = struct {
     db: @import("../subagent/db.zig").Db,
 
@@ -1490,10 +1490,10 @@ const EndNoticeTool = struct {
         _: tools_module.Call,
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
-        const worker_db = @import("../subagent/db.zig");
+        const subagent_db = @import("../subagent/db.zig");
         const self: *EndNoticeTool = @ptrCast(@alignCast(context));
         for ([_][]const u8{ NO_REPORT_NOTICE, COMPLETED_NOTICE }) |text| {
-            _ = worker_db.mail_send(
+            _ = subagent_db.mail_send(
                 self.db,
                 .{ .event_kind = .notice, .sender = "ymir", .recipient = "sup:s_1", .text = text },
                 10_000,
@@ -1503,22 +1503,22 @@ const EndNoticeTool = struct {
     }
 };
 
-// The two end notices of a fake-provider capture of a worker that ended without report{}
+// The two end notices of a fake-provider capture of a subagent that ended without report{}
 // (a0301b53d), its run id replaced.
-const NO_REPORT_NOTICE = "[ymir_worker no_report] **worker** (runId `yw_1`) report file\n\n" ++
+const NO_REPORT_NOTICE = "[ymir_subagent no_report] **subagent** (runId `yw_1`) report file\n\n" ++
     "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it once to " ++
     "call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\n" ++
     "Last text:\nDone.";
-const COMPLETED_NOTICE = "[ymir_worker completed] **worker** (runId `yw_1`, exit 0) report " ++
+const COMPLETED_NOTICE = "[ymir_subagent completed] **subagent** (runId `yw_1`, exit 0) report " ++
     "file · attempt 2\nUsage: 2 turns, 22 tokens, 0 s active; answer cost own: cost unknown; " ++
     "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
     "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
     "accept the answer\n\nDone.\n\nDone.";
 
-test "agent mail: a worker's end notices reach the busy parent's next request as one message" {
+test "agent mail: a subagent's end notices reach the busy parent's next request as one message" {
     const Coordination = @import("../runner/coordination.zig");
     const NoteSources = @import("../runner/note_sources.zig");
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
         .{ .script = .{ .text = "done" } },
@@ -1536,7 +1536,7 @@ test "agent mail: a worker's end notices reach the busy parent's next request as
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, io, clock.clock(), parent.db, parent.planner_db, "sup:s_1"),
+        .subagents = .init(gpa, io, clock.clock(), parent.db, parent.planner_db, "sup:s_1"),
     };
     defer sources.deinit();
     var h: Harness = undefined;
@@ -1566,7 +1566,7 @@ test "agent mail: a worker's end notices reach the busy parent's next request as
         NO_REPORT_NOTICE ++ "\n\n" ++ COMPLETED_NOTICE,
         try last_user_text(arena, h.server.bodies.items[1]),
     );
-    try testing.expectEqual(0, try worker_db.mail_unread(parent.db, "sup:s_1"));
+    try testing.expectEqual(0, try subagent_db.mail_unread(parent.db, "sup:s_1"));
 }
 
 const TWO_CALLS =
@@ -1908,7 +1908,7 @@ test "agent payload: quoted skill names round trip without joining conversation"
     try testing.expectEqualStrings(&text, body.messages[2].content);
 }
 
-test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
+test "agent core: a subagent's wait ends the turn after its batch; a user message takes it back" {
     const Hook = struct {
         native: *Native,
         steer: bool,
@@ -2218,7 +2218,7 @@ test "agent core: the notes after a batch come in their order, the last result's
         \\hint: nav line
         \\lesson 1 (2026-11-20): a lesson · lessons{id=1}
         \\hint: project line
-        \\hint: 2 of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.
+        \\hint: 2 of your subagents run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.
         \\[ymir status] w1: sleeping
         \\[ymir focus] focus line
         \\[ymir guide] 
@@ -2232,7 +2232,7 @@ test "agent core: the notes after a batch come in their order, the last result's
     try h.finish();
 }
 
-/// Note sources with two live workers whose sleep wait ends at once on mail after 3 s.
+/// Note sources with two live subagents whose sleep wait ends at once on mail after 3 s.
 const MailSleepSources = struct {
     fn sources() notes.Sources {
         return .{ .context = @ptrCast(@constCast(&VTABLE)), .vtable = &VTABLE };
@@ -2259,7 +2259,7 @@ const MailSleepSources = struct {
 
 // no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
 // (only the sleep hint, no early wake)
-test "agent core: mail wake: a sleep-only bash while workers run ends early on mail" {
+test "agent core: mail wake: a sleep-only bash while subagents run ends early on mail" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool_name = "bash", .tool_args = "{\"command\":\"sleep 30\"}" } },
         .{ .script = .{ .text = "done" } },
@@ -2273,7 +2273,7 @@ test "agent core: mail wake: a sleep-only bash while workers run ends early on m
     h.native.notes = MailSleepSources.sources();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "wait for the workers" });
+    try h.native.agent().prompt(.{ .text = "wait for the subagents" });
     try pull(&h.native, &out, null);
     // The bash tool did not run: the sleep ended on the mail.
     try testing.expectEqual(@as(usize, 0), t.runs.items.len);
@@ -2282,14 +2282,14 @@ test "agent core: mail wake: a sleep-only bash while workers run ends early on m
     const text = messages[2].blocks[0].tool_result.parts[0].text;
     const want = "sleep: ended after 3 s: mail came. Next time use the codemode helpers " ++
         "subagent.wait{ids={...}, seconds=N} or wait{mail=true, seconds=N} instead of a " ++
-        "shell sleep: they end when a worker ends or mail comes.";
+        "shell sleep: they end when a subagent ends or mail comes.";
     try testing.expectEqualStrings(want, text[0..@min(text.len, want.len)]);
     try h.finish();
 }
 
 // no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
 // (only the sleep hint, no early wake)
-test "agent core: mail wake: a background sleep while workers run starts its job" {
+test "agent core: mail wake: a background sleep while subagents run starts its job" {
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool_name = "bash",
@@ -3037,7 +3037,7 @@ test "agent core: a stop during an approval refuses the call with the mode text 
     try h.finish();
 }
 
-test "agent core: a worker's batch posts every ask before it waits for any; the calls run after" {
+test "agent core: a subagent's batch posts every ask before it waits for any; the calls run after" {
     const Gate = struct {
         log: std.ArrayList(u8) = .empty,
         runs: *const std.ArrayList(u8),
@@ -3117,7 +3117,7 @@ test "agent core: a direct special tool meets the gate; a refused one never runs
         }
     };
     const names = [_][]const u8{
-        "test_run", "skill", "git_state", "worker", "msg", "read_link", "plan", "consult",
+        "test_run", "skill", "git_state", "subagent", "msg", "read_link", "plan", "consult",
     };
     var record: std.ArrayList(u8) = .empty;
     defer record.deinit(testing.allocator);
@@ -4211,11 +4211,11 @@ fn handoff_main(h: *Harness) void {
     h.native.set_thinking(.medium);
 }
 
-fn handoff_worker(h: *const Harness) Descriptor {
-    var worker = h.descriptor;
-    worker.id = "worker-provider";
-    worker.quirks.glm = false;
-    return worker;
+fn handoff_subagent(h: *const Harness) Descriptor {
+    var subagent = h.descriptor;
+    subagent.id = "subagent-provider";
+    subagent.quirks.glm = false;
+    return subagent;
 }
 
 fn expect_body(body: []const u8, part: []const u8) !void {
@@ -4232,10 +4232,10 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     try h.start_recovery(&replies, &tools);
     defer h.close();
     handoff_main(&h);
-    const worker = handoff_worker(&h);
+    const subagent = handoff_subagent(&h);
     h.native.config.fallback = .{
-        .descriptor = &worker,
-        .credential = .{ .secret = "worker-key" },
+        .descriptor = &subagent,
+        .credential = .{ .secret = "subagent-key" },
         .model = "backup",
         .thinking = .high,
     };
@@ -4243,7 +4243,7 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "Keep the goal and result." });
     try pull(&h.native, &out, null);
-    try expect_body(out.written(), "m to worker-provider/backup (transient recovery exhausted)");
+    try expect_body(out.written(), "m to subagent-provider/backup (transient recovery exhausted)");
     try testing.expectEqual(@as(u32, 1), h.native.run_stats.fallbacks);
     try expect_body(out.written(), "end finished the task\ndone\n");
     const bodies = try h.finish_recovery();
@@ -4260,7 +4260,7 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     for (routes[0..next]) |route| {
         try testing.expectEqualStrings("Bearer test-key", route.authorization);
     }
-    try testing.expectEqualStrings("Bearer worker-key", routes[next].authorization);
+    try testing.expectEqualStrings("Bearer subagent-key", routes[next].authorization);
     for (routes) |route| try testing.expectEqualStrings("s_test", route.session);
     try testing.expectEqualStrings("edit ", tools.runs.items);
     try testing.expectEqual(1, tools.ends);
@@ -4728,20 +4728,20 @@ test "agent handoff: a refused managed login can use fallback only once" {
     try h.start_recovery(&replies, &tools);
     defer h.close();
     handoff_main(&h);
-    const worker = handoff_worker(&h);
+    const subagent = handoff_subagent(&h);
     h.descriptor.auth = .subscription;
     h.native.config.login = login.login();
     h.native.config.fallback = .{
-        .descriptor = &worker,
+        .descriptor = &subagent,
         .model = "backup",
-        .credential = .{ .secret = "worker-key" },
+        .credential = .{ .secret = "subagent-key" },
     };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "Keep this session." });
     try pull(&h.native, &out, null);
-    try expect_body(out.written(), "worker-provider/backup (login recovery exhausted)");
+    try expect_body(out.written(), "subagent-provider/backup (login recovery exhausted)");
     try expect_body(out.written(), "end finished the task\ndone\n");
     h.native.set_model(&h.descriptor, .{ .secret = "test-key" }, "m");
     out.clearRetainingCapacity();
@@ -4756,7 +4756,7 @@ test "agent handoff: a refused managed login can use fallback only once" {
     try expect_body(bodies[attempt_count], "\"model\":\"backup\"");
     const routes = h.server.routes.items;
     try testing.expectEqualStrings("Bearer renewed-primary", routes[1].authorization);
-    try testing.expectEqualStrings("Bearer worker-key", routes[attempt_count].authorization);
+    try testing.expectEqualStrings("Bearer subagent-key", routes[attempt_count].authorization);
     for (routes) |route| try testing.expectEqualStrings("s_test", route.session);
 }
 
@@ -4789,11 +4789,11 @@ test "agent handoff: unset fallback and ineligible failures keep the primary rou
         var h: Harness = undefined;
         try h.start_recovery(replies[0 .. attempt_count + 1], &tools);
         defer h.close();
-        const worker = handoff_worker(&h);
+        const subagent = handoff_subagent(&h);
         if (case.set) h.native.config.fallback = .{
-            .descriptor = &worker,
+            .descriptor = &subagent,
             .model = "backup",
-            .credential = .{ .secret = "worker-key" },
+            .credential = .{ .secret = "subagent-key" },
         };
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
@@ -4825,11 +4825,11 @@ test "agent handoff: prewalk stays on Main for reads and switches after the firs
         try h.start_recovery(&replies, &tools);
         defer h.close();
         handoff_main(&h);
-        const worker = handoff_worker(&h);
+        const subagent = handoff_subagent(&h);
         if (enabled) h.native.config.prewalk = .{
-            .descriptor = &worker,
-            .model = "worker",
-            .credential = .{ .secret = "worker-key" },
+            .descriptor = &subagent,
+            .model = "subagent",
+            .credential = .{ .secret = "subagent-key" },
             .thinking = .low,
         };
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -4853,12 +4853,12 @@ test "agent handoff: prewalk stays on Main for reads and switches after the firs
             try expect_body(out.written(), "planning done; the first edit batch finished");
         }
         for (bodies[2..], h.server.routes.items[2..]) |body, route| {
-            try expect_body(body, if (enabled) "\"model\":\"worker\"" else "\"model\":\"m\"");
+            try expect_body(body, if (enabled) "\"model\":\"subagent\"" else "\"model\":\"m\"");
             const low = "\"reasoning_effort\":\"low\"";
             const thinking = "\"thinking\":{\"type\":\"enabled\"";
             const effort = if (enabled) low else thinking;
             try expect_body(body, effort);
-            const credential = if (enabled) "Bearer worker-key" else "Bearer test-key";
+            const credential = if (enabled) "Bearer subagent-key" else "Bearer test-key";
             try testing.expectEqualStrings(credential, route.authorization);
             try testing.expectEqualStrings("s_test", route.session);
             try expect_body(body, "Plan then edit twice.");
@@ -4877,7 +4877,7 @@ const REWIND_REPLIES = [_]fake.Reply{
     .{ .script = .{ .text = "done" } },
 };
 
-test "worker model change: the next request uses the pick and keeps the same turn" {
+test "subagent model change: the next request uses the pick and keeps the same turn" {
     const replies = [_]fake.Reply{ .{ .recorded = TWO_CALLS }, .{ .script = .{ .text = "ok" } } };
     var h: Harness = undefined;
     try h.start(&replies, false);
@@ -4977,7 +4977,7 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
 
 test "tool_renamed: a direct call by an old name runs nothing and names the new tool" {
     const names = .{
-        .{ "ymir_msg", "msg" },         .{ "ymir_worker", "worker" },
+        .{ "ymir_msg", "msg" },         .{ "ymir_subagent", "subagent" },
         .{ "ymir_plan", "plan" },       .{ "ymir_wait", "wait" },
         .{ "ymir_consult", "consult" }, .{ "ymir_claim", "claim" },
         .{ "ymir_decide", "decide" },   .{ "ymir_decisions", "decisions" },
@@ -6296,7 +6296,7 @@ fn start_undo(
     return Undo.init(
         testing.allocator,
         testing.io,
-        .{ .worker = false, .oracle = false, .cwd = root, .home = null, .snapshots = null },
+        .{ .subagent = false, .oracle = false, .cwd = root, .home = null, .snapshots = null },
         file_system.probe(),
         "s_test",
         env,
@@ -6372,7 +6372,7 @@ test "agent core: rewind with files puts back the files the exploration changed 
     defer h.close();
     var plan = try open_rewind_plan("yw_test", &.{});
     defer plan.db.close();
-    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .worker = .{
+    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .subagent = .{
         .id = "yw_test",
         .plan = plan.id,
         .step = 1,
@@ -8362,7 +8362,7 @@ test "agent core: a fold reads the latest live focus anchor" {
         .project_hints = .{ .io = testing.io, .root = "/p" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/p"),
         .focus = .{
-            .state = .init(testing.allocator, .worker, 0),
+            .state = .init(testing.allocator, .subagent, 0),
             .clock = clock.clock(),
             .io = testing.io,
             .cwd = "/p",
@@ -9178,8 +9178,8 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
 }
 
 // reference: src/agent_core/mail_state_test.odin:109
-test "runner restart delivers a saved worker completion once to the parent provider" {
-    const worker_db = @import("../subagent/db.zig");
+test "runner restart delivers a saved subagent completion once to the parent provider" {
+    const subagent_db = @import("../subagent/db.zig");
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -9203,17 +9203,17 @@ test "runner restart delivers a saved worker completion once to the parent provi
         .lock_wait_ms = 0,
     };
     const parent = "sup:s_test";
-    const notice = "[ymir_worker completed] **worker** (runId `yw_saved`, exit 0)";
+    const notice = "[ymir_subagent completed] **subagent** (runId `yw_saved`, exit 0)";
     {
         var runner = try Runner.open(gpa, io, &out.writer, options);
         defer runner.close();
-        _ = try worker_db.mail_send(runner.project_db, .{
+        _ = try subagent_db.mail_send(runner.project_db, .{
             .event_kind = .notice,
-            .sender = worker_db.SENDER_YMIR,
+            .sender = subagent_db.SENDER_YMIR,
             .recipient = parent,
             .text = notice,
         }, h.clock.clock().wall_ms());
-        try testing.expectEqual(1, try worker_db.mail_unread(runner.project_db, parent));
+        try testing.expectEqual(1, try subagent_db.mail_unread(runner.project_db, parent));
     }
     options.agent = h.native.agent();
     var runner = try Runner.open(gpa, io, &out.writer, options);
@@ -9227,7 +9227,7 @@ test "runner restart delivers a saved worker completion once to the parent provi
         if (!try step_runner(&runner, &h.wake)) break;
     }
     try testing.expect(!runner.busy());
-    try testing.expectEqual(0, try worker_db.mail_unread(runner.project_db, parent));
+    try testing.expectEqual(0, try subagent_db.mail_unread(runner.project_db, parent));
     h.clock.advance_ns(std.time.ns_per_s);
     try runner.mail_watch();
     try testing.expect(!runner.busy());
@@ -11094,7 +11094,7 @@ const PoolTestRotator = struct {
     }
 };
 
-test "agent credential rotation: required model credits end a Claude worker without retry" {
+test "agent credential rotation: required model credits end a Claude subagent without retry" {
     const reason = "Usage credits are required for this model.";
     var pool: credential_pool.CredentialPool = try .open_memory();
     defer pool.deinit();
@@ -11444,10 +11444,10 @@ test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 
     var sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = root },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
-        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9"),
     };
     defer sources.deinit();
-    sources.workers.?.backlog_project = "proj_s9";
+    sources.subagents.?.backlog_project = "proj_s9";
 
     const keeper_json =
         "[{\"id\":1,\"kind\":\"request\",\"span\":\"Please add CSV export.\"}," ++
@@ -11551,10 +11551,10 @@ test "keeper S9 A1: before_fold and N-row threshold triage keep original said ro
     var sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = root },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
-        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_thresh"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_thresh"),
     };
     defer sources.deinit();
-    sources.workers.?.backlog_project = "proj_thresh";
+    sources.subagents.?.backlog_project = "proj_thresh";
 
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = reply_buf.items } },
@@ -11650,10 +11650,10 @@ test "keeper S9 cost: skipped rows do not repeat threshold call until a new said
     var sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = root },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
-        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9_cost"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9_cost"),
     };
     defer sources.deinit();
-    sources.workers.?.backlog_project = "proj_s9_cost";
+    sources.subagents.?.backlog_project = "proj_s9_cost";
 
     const new_msg = "New row 6: handle this completely.";
     const row6_reply = try arena.print(
@@ -11791,10 +11791,10 @@ test "keeper S9 A3: keeper failures leave rows untriaged and fold continues" {
         var sources: NoteSources = .{
             .project_hints = .{ .io = testing.io, .root = root },
             .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
-            .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_fail"),
+            .subagents = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_fail"),
         };
         defer sources.deinit();
-        sources.workers.?.backlog_project = c.name;
+        sources.subagents.?.backlog_project = c.name;
 
         const single_replies = [_]fake.Reply{
             .{ .script = .{ .text = "first" } },
@@ -11894,10 +11894,10 @@ test "keeper S9 A4: keeper extracts exact verbatim substrings and never drops or
     var sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = root },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
-        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_a4"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_a4"),
     };
     defer sources.deinit();
-    sources.workers.?.backlog_project = "proj_a4";
+    sources.subagents.?.backlog_project = "proj_a4";
 
     const keeper_json =
         "[{\"id\":1,\"kind\":\"request\",\"span\":\"Hey, please add JSON export\"}," ++
@@ -12344,7 +12344,7 @@ test "agent core: resumed sessions emit distinct usage_ledger rows and preserve 
         try h.finish();
     }
 
-    // Case 2: crash-restarted worker (same session_id and same non-empty usage_run_id).
+    // Case 2: crash-restarted subagent (same session_id and same non-empty usage_run_id).
     for (0..2) |_| {
         var h: Harness = undefined;
         try h.start(&replies, false);
@@ -12353,11 +12353,11 @@ test "agent core: resumed sessions emit distinct usage_ledger rows and preserve 
             .db = db,
             .project_id = "proj_resume",
             .project_path = "/work/proj_resume",
-            .session_id = "s_worker_1",
+            .session_id = "s_subagent_1",
             .root_session_id = &long_session_a,
             .run_id = "yw_resume_1",
         };
-        h.native.config.session = "s_worker_1";
+        h.native.config.session = "s_subagent_1";
         h.native.config.usage_run_id = "yw_resume_1";
         h.native.config.usage_recorder = recorder.recorder();
 
@@ -12426,12 +12426,12 @@ test "agent core: resumed sessions emit distinct usage_ledger rows and preserve 
     });
     try testing.expectEqual(@as(u64, 2), main_only.totals.records);
 
-    const worker_only = try usage_summary.summarize(db, arena, .none, .{
-        .scope = .{ .session = .{ .session_id = "s_worker_1", .include_subagents = false } },
+    const subagent_only = try usage_summary.summarize(db, arena, .none, .{
+        .scope = .{ .session = .{ .session_id = "s_subagent_1", .include_subagents = false } },
         .window = .all,
         .now_ms = now_ms,
     });
-    try testing.expectEqual(@as(u64, 2), worker_only.totals.records);
+    try testing.expectEqual(@as(u64, 2), subagent_only.totals.records);
 
     const subtree = try usage_summary.summarize(db, arena, .none, .{
         .scope = .{ .session = .{ .session_id = &long_session_a, .include_subagents = true } },

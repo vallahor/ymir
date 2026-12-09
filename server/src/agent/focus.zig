@@ -1,4 +1,4 @@
-//! Focus: the drift signals of a worker or a reviewer, read from its tool calls. Each batch
+//! Focus: the drift signals of a subagent or a reviewer, read from its tool calls. Each batch
 //! counts rounds without progress (an edit, a check, a test, a commit), reads outside the files
 //! its task names, rereads of the same range and uses outside the project. A signal that
 //! passes its limit gives one "[ymir focus]" line on the batch's last result, at most one line
@@ -52,7 +52,7 @@ drifting: bool = false,
 pub const ANCHOR_MAX: usize = 300;
 /// Rounds between two notes; also the second level of idle above its first.
 pub const NOTE_GAP: u32 = 10;
-/// The idle limit of a worker before its first edit, check, test or commit call.
+/// The idle limit of a subagent before its first edit, check, test or commit call.
 pub const FIRST_CHECK: u32 = 12;
 /// Read ranges kept (rereads).
 pub const READS_MAX: u32 = 4096;
@@ -97,7 +97,7 @@ const SCRATCH_PREFIXES = [_][]const u8{ "/tmp/ymir", "/var/folders/", "/private/
 /// Home folders: a path in one that is not in the project is outside.
 const HOME_PREFIXES = [_][]const u8{ "/Users/", "/home/" };
 
-pub const Role = enum { off, worker, reviewer };
+pub const Role = enum { off, subagent, reviewer };
 pub const Signal = enum { idle, off_brief, reread, external };
 
 /// The calls a round reads; another name counts as nothing, unless it is a web call.
@@ -122,7 +122,7 @@ const CallKind = enum {
 fn limit(role: Role, signal: Signal) u32 {
     return switch (role) {
         .off => 0,
-        .worker => switch (signal) {
+        .subagent => switch (signal) {
             .idle => 30,
             .off_brief => 24,
             .reread => 4,
@@ -236,7 +236,7 @@ fn next_action(role: Role, signal: Signal) []const u8 {
         .reviewer => "Use the evidence already collected to produce a bounded finding or name " ++
             "the specific missing fact for one targeted lookup. Read-only work stays " ++
             "read-only.",
-        .worker, .off => "Choose one small deliverable and its check now. Use the evidence " ++
+        .subagent, .off => "Choose one small deliverable and its check now. Use the evidence " ++
             "already collected to implement/test it, or name the specific missing fact for " ++
             "one targeted lookup. For read-only work, produce a bounded finding or concrete " ++
             "blocker. Do not edit just to reset this heuristic.",
@@ -531,7 +531,7 @@ fn step(
     var out: std.ArrayList(Cross) = .empty;
     for (std.enums.values(Signal)) |signal| {
         var first = limit(focus.role, signal);
-        if (signal == .idle and focus.role == .worker and !focus.progress_seen) first = FIRST_CHECK;
+        if (signal == .idle and focus.role == .subagent and !focus.progress_seen) first = FIRST_CHECK;
         if (first == 0) continue;
         const second = if (signal == .idle) first + NOTE_GAP else 2 * first;
         const n = focus.count.get(signal);
@@ -779,7 +779,7 @@ const Fixture = struct {
 };
 
 test "focus: each crossed level gives the host a signal with the task; back on task clears it" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const read_b: notes.Call = test_call(
         "read",
@@ -814,7 +814,7 @@ test "focus: each crossed level gives the host a signal with the task; back on t
 }
 
 test "focus: reads outside the task's files give one note with the task at the limit; its files do not count" {
-    var t = try Fixture.init(.worker, "Fix the parser in src/parse/lexer.zig.\nMore text.");
+    var t = try Fixture.init(.subagent, "Fix the parser in src/parse/lexer.zig.\nMore text.");
     defer t.deinit();
     // The task's file, its folder, the agent guide: on the task.
     for ([_][]const u8{
@@ -836,7 +836,7 @@ test "focus: reads outside the task's files give one note with the task at the l
 }
 
 test "focus: an edit, a check, a build or a commit resets the reads outside the task" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const resets = [_]notes.Call{
         test_call("edit", "{\"path\":\"src/a.zig\"}"),
@@ -859,7 +859,7 @@ test "focus: an edit, a check, a build or a commit resets the reads outside the 
 }
 
 test "focus: a second note waits NOTE_GAP rounds and does not name the task again" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const read_b: notes.Call = test_call(
         "read",
@@ -887,7 +887,7 @@ test "focus: a second note waits NOTE_GAP rounds and does not name the task agai
 }
 
 test "focus: an edit of a file starts its reads again" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const read_a: notes.Call = test_call(
         "read",
@@ -902,7 +902,7 @@ test "focus: an edit of a file starts its reads again" {
 }
 
 test "focus: a fold forgets the reads: the first read after it is not a reread" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const read_a: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1}");
     _ = try t.round(&.{read_a}, 0);
@@ -914,7 +914,7 @@ test "focus: a fold forgets the reads: the first read after it is not a reread" 
 }
 
 test "focus: progress forgets the reads and resets the rereads and their level" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const read_b: notes.Call = test_call(
         "read",
@@ -941,7 +941,7 @@ test "focus: a command that changes files is progress: its reads start again" {
         "{\"command\":\"zig fmt src/a.zig\"}",
     };
     for (commands) |command| {
-        var t = try Fixture.init(.worker, "Fix src/a.zig.");
+        var t = try Fixture.init(.subagent, "Fix src/a.zig.");
         defer t.deinit();
         const read_a: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1}");
         _ = try t.round(&.{read_a}, 0);
@@ -953,7 +953,7 @@ test "focus: a command that changes files is progress: its reads start again" {
 }
 
 test "focus: a script sent again after a failed script repeats its reads; they are not rereads" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const nested_read: []const notes.Nested =
         &.{.{ .name = "read", .args_json = "{\"path\":\"src/a.zig\",\"offset\":1}" }};
@@ -980,7 +980,7 @@ test "focus: a script sent again after a failed script repeats its reads; they a
 }
 
 test "focus: uses outside the project count; the agent's own /tmp folder and a task that asks for them do not" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     // Its own scratch folder, the worktree's repository, the system's temporary files.
     _ = try t.round(&.{test_call("bash", "{\"command\":\"mkdir -p /tmp/mine && ls\"}")}, 0);
@@ -996,7 +996,7 @@ test "focus: uses outside the project count; the agent's own /tmp folder and a t
             "task: Fix src/a.zig.",
         try t.round(&.{test_call("bash", "{\"command\":\"curl https://example.com\"}")}, 0),
     );
-    var asks = try Fixture.init(.worker, "Compare with the upstream repository.");
+    var asks = try Fixture.init(.subagent, "Compare with the upstream repository.");
     defer asks.deinit();
     _ = try asks.round(
         &.{ test_call("web_fetch", "{}"), test_call("read", "{\"path\":\"/tmp/clone/x\"}") },
@@ -1005,8 +1005,8 @@ test "focus: uses outside the project count; the agent's own /tmp folder and a t
     try testing.expectEqual(0, asks.focus.count.get(.external));
 }
 
-test "focus: idle needs rounds and active time; a worker before its first check has the lower limit" {
-    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+test "focus: idle needs rounds and active time; a subagent before its first check has the lower limit" {
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const look: notes.Call = test_call("grep", "{\"path\":\"src/a.zig\"}");
     // Many quick rounds are not idle.
@@ -1016,7 +1016,7 @@ test "focus: idle needs rounds and active time; a worker before its first check 
         "tool rounds and 5 min active without a detected edit, check, test or commit call; " ++
         "task: Fix src/a.zig.. Choose one"));
     try testing.expectEqual(GAP_MS_MAX + FIRST_CHECK * 1000, t.focus.idle_ms);
-    // After progress, a worker has the role's limit.
+    // After progress, a subagent has the role's limit.
     _ = try t.round(&.{test_call("check", "{}")}, 0);
     for (0..FIRST_CHECK + 1) |_| _ = try t.round(&.{look}, MIN);
     try testing.expectEqual(0, t.focus.level.get(.idle));

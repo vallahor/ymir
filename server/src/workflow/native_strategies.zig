@@ -421,7 +421,7 @@ pub fn run_review_panel(r: *Runner) Allocator.Error!StepResult {
     } } };
 }
 
-/// Executes the `finding` strategy: one read-only worker on `think`, plus an optional
+/// Executes the `finding` strategy: one read-only subagent on `think`, plus an optional
 /// deterministic verifier command whose exit code and tail attach without another model turn.
 pub fn run_finding(r: *Runner) Allocator.Error!StepResult {
     const routes = resolve_role_routes(r.opts, .think);
@@ -442,7 +442,7 @@ pub fn run_finding(r: *Runner) Allocator.Error!StepResult {
         .failed => |msg| return .{ .failed = msg },
     };
 
-    if (try blocked_from_worker(r.gpa, work, .worker_failed)) |blocked| {
+    if (try blocked_from_subagent(r.gpa, work, .subagent_failed)) |blocked| {
         return .{ .done = blocked };
     }
 
@@ -473,8 +473,8 @@ pub fn run_finding(r: *Runner) Allocator.Error!StepResult {
     return .{ .done = .{ .passed = summary } };
 }
 
-/// Executes the `finding_fan` strategy: up to 4 read-only `exec` sub-question workers with
-/// `rest_for_one` failure cancellation, followed by one `think` synthesis worker after all
+/// Executes the `finding_fan` strategy: up to 4 read-only `exec` sub-question subagents with
+/// `rest_for_one` failure cancellation, followed by one `think` synthesis subagent after all
 /// sub-question answers are collected.
 pub fn run_finding_fan(r: *Runner) Allocator.Error!StepResult {
     const questions = r.opts.sub_questions;
@@ -534,7 +534,7 @@ pub fn run_finding_fan(r: *Runner) Allocator.Error!StepResult {
         switch (slot) {
             .live => {},
             .finished => |eval| {
-                if (fan_worker_failure_detail(eval)) |detail| {
+                if (fan_subagent_failure_detail(eval)) |detail| {
                     const targets = try collect_fan_cancel_targets(
                         r.arena,
                         .rest_for_one,
@@ -555,7 +555,7 @@ pub fn run_finding_fan(r: *Runner) Allocator.Error!StepResult {
         }
     }
 
-    // Do NOT start synthesis while any sub-question worker is still live.
+    // Do NOT start synthesis while any sub-question subagent is still live.
     for (slots[0..questions.len]) |slot| {
         if (slot == .live) {
             return .{ .wait = .{
@@ -566,7 +566,7 @@ pub fn run_finding_fan(r: *Runner) Allocator.Error!StepResult {
         }
     }
 
-    // All sub-questions finished cleanly: collect answers and start one `think` synthesis worker.
+    // All sub-questions finished cleanly: collect answers and start one `think` synthesis subagent.
     var answers: [native.MAX_FINDING_FAN_MEMBERS][]const u8 = undefined;
     for (slots[0..questions.len], 0..) |slot, idx| {
         const eval = slot.finished;
@@ -595,7 +595,7 @@ pub fn run_finding_fan(r: *Runner) Allocator.Error!StepResult {
         .failed => |msg| return .{ .failed = msg },
     };
 
-    if (try blocked_from_worker(r.gpa, synth_work, .synthesis_failed)) |blocked| {
+    if (try blocked_from_subagent(r.gpa, synth_work, .synthesis_failed)) |blocked| {
         return .{ .done = blocked };
     }
     const summary = first_non_empty(synth_work.result, synth_work.answer, "synthesis complete");
@@ -643,7 +643,7 @@ fn blocked_result(
     } } };
 }
 
-fn blocked_from_worker(
+fn blocked_from_subagent(
     gpa: Allocator,
     work: WorkEval,
     fail_cause: BlockCause,
@@ -671,7 +671,7 @@ fn blocked_from_worker(
             const cause: BlockCause = if (fail_cause == .synthesis_failed)
                 .synthesis_failed
             else
-                .worker_issues;
+                .subagent_issues;
             break :blk .{ .blocked = .{
                 .cause = cause,
                 .detail = try gpa.dupe(u8, detail),
@@ -713,7 +713,7 @@ fn panel_member_failure_detail(
     return null;
 }
 
-fn fan_worker_failure_detail(eval: WorkEval) ?[]const u8 {
+fn fan_subagent_failure_detail(eval: WorkEval) ?[]const u8 {
     if (eval.refused.len > 0) return eval.refused;
     switch (eval.state) {
         .done => {},
@@ -1005,7 +1005,7 @@ fn run_readonly_child_step(
 
     if (status.state.live()) {
         return .{ .wait = .{
-            .kind = .worker,
+            .kind = .subagent,
             .arg = try r.gpa.dupe(u8, child_id),
             .until_ms = 0,
         } };

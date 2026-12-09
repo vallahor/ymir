@@ -4,7 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const run_module = @import("../subagent/run.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
@@ -58,13 +58,13 @@ const FakePreparer = struct {
 };
 
 const Rig = struct {
-    t: workers_db.TestDb,
+    t: subagents_db.TestDb,
     fake_clock: clock_module.FakeClock = .{ .wall = 10_000 },
     runners: FakeRunners = .{},
     preparer: FakePreparer = .{},
 
     fn init() !Rig {
-        return .{ .t = try workers_db.TestDb.init() };
+        return .{ .t = try subagents_db.TestDb.init() };
     }
 
     fn deinit(rig: *Rig) void {
@@ -344,7 +344,7 @@ test "workflow replay: idempotent child start finds existing child after lost ro
 test "workflow lifecycle: waiting workflow holds no process and sibling takes slot" {
     var rig = try Rig.init();
     defer rig.deinit();
-    // Only 1 worker slot total!
+    // Only 1 subagent slot total!
     var s = rig.scheduler(1);
     defer s.deinit();
     const gpa = testing.allocator;
@@ -361,7 +361,7 @@ test "workflow lifecycle: waiting workflow holds no process and sibling takes sl
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
     try testing.expectEqual(run_module.WaitKind.timer, s.actor.get(wf_idx).wait_kind);
 
-    // Sibling worker takes the single slot immediately.
+    // Sibling subagent takes the single slot immediately.
     var sib: Run = .{};
     try sib.set(gpa, "id", "yw_000000000000003b");
     try sib.set(gpa, "parent", "session:s1");
@@ -424,7 +424,7 @@ test "workflow replay: divergence wakes owner with decide call and cancel fails"
 
     var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
     defer call.deinit(gpa);
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .reply,
         .sender = "session:s1",
         .recipient = owner,
@@ -494,12 +494,12 @@ test "workflow lifecycle: host auto-resume wakes workflow at recover after offli
     defer gpa.free(child_id_owned);
 
     // Simulate child ending in db while host was down.
-    var child = (try workers_db.run_get(rig.t.db, gpa, child_id_owned)).?;
+    var child = (try subagents_db.run_get(rig.t.db, gpa, child_id_owned)).?;
     defer child.deinit(gpa);
     child.state = .done;
     child.told = true;
     try child.set(gpa, "result", "finished offline");
-    try workers_db.run_put(rig.t.db, gpa, &child, "s1", "finished offline");
+    try subagents_db.run_put(rig.t.db, gpa, &child, "s1", "finished offline");
 
     // New scheduler recovers from db: sleeping workflow must auto-resume and finish!
     var s2 = rig.scheduler(4);
@@ -534,7 +534,7 @@ test "workflow lifecycle: resume by name reruns failed workflow from its journal
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 
     // Deliver mail so the resumed replay succeeds, and resume by name.
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .message,
         .sender = "session:s1",
         .recipient = "yw_0000000000000008",
@@ -615,7 +615,7 @@ test "workflow lifecycle: purge keeps children of a live workflow run" {
         .now_ms = 10_000 + lifetime.GRACE_MS + 10_000,
     });
     try testing.expectEqual(@as(u32, 0), out.whole);
-    const still_there = try workers_db.run_get(rig.t.db, gpa, child_id);
+    const still_there = try subagents_db.run_get(rig.t.db, gpa, child_id);
     try testing.expect(still_there != null);
     if (still_there) |c| {
         var mut = c;
@@ -643,7 +643,7 @@ test "workflow lifecycle: requests.serve resolves resume by name and returns run
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
 
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .message,
         .sender = "session:s1",
         .recipient = owner,
@@ -657,10 +657,10 @@ test "workflow lifecycle: requests.serve resolves resume by name and returns run
         .{ .kind = .@"resume", .id = "by-name-req", .text = "resume" },
         10_300,
     );
-    const key = try workers_db.control_key(gpa, seq);
+    const key = try subagents_db.control_key(gpa, seq);
     defer gpa.free(key);
     _ = try requests.serve(&s);
-    const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+    const reply_raw = (try subagents_db.reply_row_take(rig.t.db, gpa, key)).?;
     defer gpa.free(reply_raw);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -762,11 +762,11 @@ test "workflow policy: native workflow tool enforces may_start role gate" {
     defer arena.deinit();
 
     inline for (.{
-        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{ run_module.Role.consultant, "start refused: a consultant starts no subagents" },
         .{
             run_module.Role.oracle,
-            "start refused: an oracle only answers the workers' calls; " ++
-                "the main session starts workers",
+            "start refused: an oracle only answers the subagents' calls; " ++
+                "the main session starts subagents",
         },
     }) |case| {
         var coord: Coordinator = .{
@@ -825,10 +825,10 @@ test "workflow policy: resume rejects another session's workflow by name and id"
             .{ .kind = .@"resume", .id = ref, .text = "hijack" },
             10_500,
         );
-        const key = try workers_db.control_key(gpa, seq);
+        const key = try subagents_db.control_key(gpa, seq);
         defer gpa.free(key);
         _ = try requests.serve(&s);
-        const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+        const reply_raw = (try subagents_db.reply_row_take(rig.t.db, gpa, key)).?;
         defer gpa.free(reply_raw);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -846,8 +846,8 @@ test "workflow policy: wait accepts only the workflow's own children" {
     defer s.deinit();
     const gpa = testing.allocator;
 
-    // Start a foreign worker owned by another session.
-    var foreign: Run = .{ .role = .worker, .kind = .code };
+    // Start a foreign subagent owned by another session.
+    var foreign: Run = .{ .role = .subagent, .kind = .code };
     try foreign.set(gpa, "id", "yw_00000000000000f1");
     try foreign.set(gpa, "parent", "sup:other");
     try foreign.set(gpa, "task", "foreign task");
@@ -889,7 +889,7 @@ test "workflow sandbox: globals exclude store, string.dump, and coroutine" {
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("closed", s.actor.get(wf_idx).result);
 }
-fn count_calls_from(db: workers_db.Db, sender: []const u8) !i64 {
+fn count_calls_from(db: subagents_db.Db, sender: []const u8) !i64 {
     var stmt = try db.prepare("SELECT COUNT(*) FROM mail WHERE sender = ?1 AND call = 1");
     defer stmt.finalize();
     try stmt.bind_text(1, sender);
@@ -898,10 +898,10 @@ fn count_calls_from(db: workers_db.Db, sender: []const u8) !i64 {
 }
 
 fn latest_call_from(
-    db: workers_db.Db,
+    db: subagents_db.Db,
     gpa: std.mem.Allocator,
     sender: []const u8,
-) !?workers_db.Mail {
+) !?subagents_db.Mail {
     var stmt = try db.prepare(
         "SELECT id FROM mail WHERE sender = ?1 AND call = 1 ORDER BY id DESC LIMIT 1",
     );
@@ -909,12 +909,12 @@ fn latest_call_from(
     try stmt.bind_text(1, sender);
     if (!try stmt.step()) return null;
     const id = stmt.column_int(0);
-    return try workers_db.mail_get(db, gpa, id);
+    return try subagents_db.mail_get(db, gpa, id);
 }
 
 fn send_patch_request(
     s: *Scheduler,
-    db: workers_db.Db,
+    db: subagents_db.Db,
     arena: std.mem.Allocator,
     sender: []const u8,
     ref: []const u8,
@@ -929,10 +929,10 @@ fn send_patch_request(
         .{ .kind = .workflow_patch, .id = ref, .text = code },
         now_ms,
     );
-    const key = try workers_db.control_key(gpa, seq);
+    const key = try subagents_db.control_key(gpa, seq);
     defer gpa.free(key);
     _ = try requests.serve(s);
-    const reply_raw = (try workers_db.reply_row_take(db, arena, key)).?;
+    const reply_raw = (try subagents_db.reply_row_take(db, arena, key)).?;
     return try requests.parse_reply(arena, reply_raw);
 }
 
@@ -957,7 +957,7 @@ test "workflow decide: sends one call and suspends with no slot" {
     try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
     // Workflow holds no runner process or slot; a sibling can take the 1 slot.
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
-    var sibling: Run = .{ .role = .worker, .kind = .code };
+    var sibling: Run = .{ .role = .subagent, .kind = .code };
     try sibling.set(gpa, "id", "yw_0000000000000031s");
     try sibling.set(gpa, "parent", "sup:s1");
     try sibling.set(gpa, "task", "sibling");
@@ -998,7 +998,7 @@ test "workflow decide: reply wakes workflow and returns answer" {
     var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
     defer call.deinit(gpa);
 
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .reply,
         .sender = "sup:s1",
         .recipient = owner,
@@ -1042,7 +1042,7 @@ test "workflow decide: replay returns journaled answer without second mail" {
 
     var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
     defer call.deinit(gpa);
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .reply,
         .sender = "sup:s1",
         .recipient = owner,
@@ -1119,7 +1119,7 @@ test "workflow decide: cancel answer to divergence ends run failed" {
     var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
     defer call.deinit(gpa);
 
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .reply,
         .sender = "sup:s1",
         .recipient = owner,
@@ -1381,7 +1381,7 @@ test "workflow patch: leaves workflow_code unchanged when resume is refused" {
 
     // Neither memory nor persisted DB should retain the new code.
     try testing.expectEqualStrings(old_code, s.actor.get(wf_idx).workflow_code);
-    const db_row = (try workers_db.run_get(rig.t.db, arena.allocator(), owner)).?;
+    const db_row = (try subagents_db.run_get(rig.t.db, arena.allocator(), owner)).?;
     try testing.expectEqualStrings(old_code, db_row.workflow_code);
 }
 
@@ -1634,7 +1634,7 @@ test "workflow wait: restart lookup reads persisted child and branch ledger from
     try child.set(gpa, "task", "persisted work");
     try child.set(gpa, "result", "recovered ok");
     try child.set(gpa, "wt_tip", "aaaa1111");
-    try workers_db.run_put(rig.t.db, gpa, &child, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "session:s1", null);
 
     // Leave wt_branch empty on child so ledger_row.branch is used, and ledger tip overrides wt_tip.
     try branch_ledger.record_run_end(
@@ -1778,7 +1778,7 @@ test "workflow wait: wait without ids after restart returns persisted children" 
     try child1.set(gpa, "task", "persisted one");
     try child1.set(gpa, "result", "ok one");
     try child1.set(gpa, "wt_tip", "1111aaaa");
-    try workers_db.run_put(rig.t.db, gpa, &child1, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child1, "session:s1", null);
 
     try branch_ledger.record_run_end(
         rig.t.db,
@@ -1809,7 +1809,7 @@ test "workflow wait: wait without ids after restart returns persisted children" 
     try child2.set(gpa, "result", "issues two");
     try child2.set(gpa, "wt_branch", "ymir/wf4a-two");
     try child2.set(gpa, "wt_tip", "3333cccc");
-    try workers_db.run_put(rig.t.db, gpa, &child2, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child2, "session:s1", null);
 
     const wf = try make_workflow(
         wf_id,
@@ -1866,7 +1866,7 @@ test "workflow wait: list_children deduplicates child in actor and SQLite" {
     try stale.set(gpa, "task", "live child");
     try stale.set(gpa, "result", "stale-db");
     try stale.set(gpa, "wt_branch", "ymir/stale-branch");
-    try workers_db.run_put(rig.t.db, gpa, &stale, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &stale, "session:s1", null);
 
     const wf = try make_workflow(
         wf_id,
@@ -1904,7 +1904,7 @@ test "workflow wait: list_children excludes persisted children of another parent
     try own_child.set(gpa, "parent", wf_id);
     try own_child.set(gpa, "task", "own work");
     try own_child.set(gpa, "result", "own ok");
-    try workers_db.run_put(rig.t.db, gpa, &own_child, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &own_child, "session:s1", null);
 
     var other_child: Run = .{ .state = .done, .report = .pass };
     defer other_child.deinit(gpa);
@@ -1912,7 +1912,7 @@ test "workflow wait: list_children excludes persisted children of another parent
     try other_child.set(gpa, "parent", "yw_0000000000009999");
     try other_child.set(gpa, "task", "other work");
     try other_child.set(gpa, "result", "other ok");
-    try workers_db.run_put(rig.t.db, gpa, &other_child, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &other_child, "session:s1", null);
 
     const wf = try make_workflow(
         wf_id,
@@ -1949,7 +1949,7 @@ test "workflow wait: start_child after restart reuses persisted ended child" {
     try persisted.set(gpa, "parent", owner);
     try persisted.set(gpa, "task", "slice A");
     try persisted.set(gpa, "result", "original ended result");
-    try workers_db.run_put(rig.t.db, gpa, &persisted, "session:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &persisted, "session:s1", null);
 
     const wf = try make_workflow(
         owner,
@@ -1965,7 +1965,7 @@ test "workflow wait: start_child after restart reuses persisted ended child" {
     try testing.expect(s.actor.find(expected_child) == null);
 
     // Persisted ended row in SQLite stays intact.
-    var stored = (try workers_db.run_get(rig.t.db, gpa, expected_child)).?;
+    var stored = (try subagents_db.run_get(rig.t.db, gpa, expected_child)).?;
     defer stored.deinit(gpa);
     try testing.expectEqual(run_module.State.done, stored.state);
     try testing.expectEqual(run_module.Report.pass, stored.report);
@@ -1994,7 +1994,7 @@ test "workflow wait: start_child refuses when persisted run belongs to another p
     try foreign.set(gpa, "parent", foreign_parent);
     try foreign.set(gpa, "task", "foreign work");
     try foreign.set(gpa, "result", "foreign result");
-    try workers_db.run_put(rig.t.db, gpa, &foreign, "session:s2", null);
+    try subagents_db.run_put(rig.t.db, gpa, &foreign, "session:s2", null);
 
     const wf = try make_workflow(
         owner,
@@ -2014,7 +2014,7 @@ test "workflow wait: start_child refuses when persisted run belongs to another p
     try testing.expect(s.actor.find(colliding_id) == null);
 
     // Foreign row in SQLite must not be overwritten.
-    var stored = (try workers_db.run_get(rig.t.db, gpa, colliding_id)).?;
+    var stored = (try subagents_db.run_get(rig.t.db, gpa, colliding_id)).?;
     defer stored.deinit(gpa);
     try testing.expectEqualStrings(foreign_parent, stored.parent);
     try testing.expectEqual(run_module.State.done, stored.state);
@@ -2032,7 +2032,7 @@ test "workflow handoff: returns deterministic packet for child run with zero LLM
     const child_id = "yw_0000000000000411";
 
     var child: Run = .{
-        .role = .worker,
+        .role = .subagent,
         .state = .done,
         .report = .pass,
     };
@@ -2041,7 +2041,7 @@ test "workflow handoff: returns deterministic packet for child run with zero LLM
     try child.set(gpa, "parent", owner);
     try child.set(gpa, "task", "implement feature X");
     try child.set(gpa, "result", "feature X done");
-    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
 
     const wf = try make_workflow(
         owner,
@@ -2079,21 +2079,21 @@ test "workflow handoff: allows self and descendants and refuses foreign runs" {
     try child.set(gpa, "id", child_id);
     try child.set(gpa, "parent", owner);
     try child.set(gpa, "task", "child orchestrator");
-    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
 
-    var grandchild: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    var grandchild: Run = .{ .role = .subagent, .state = .done, .report = .pass };
     defer grandchild.deinit(gpa);
     try grandchild.set(gpa, "id", grandchild_id);
     try grandchild.set(gpa, "parent", child_id);
     try grandchild.set(gpa, "task", "grandchild leaf task");
-    try workers_db.run_put(rig.t.db, gpa, &grandchild, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &grandchild, "sup:s1", null);
 
-    var foreign: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    var foreign: Run = .{ .role = .subagent, .state = .done, .report = .pass };
     defer foreign.deinit(gpa);
     try foreign.set(gpa, "id", foreign_id);
     try foreign.set(gpa, "parent", "yw_0000000000009999");
     try foreign.set(gpa, "task", "foreign secret task");
-    try workers_db.run_put(rig.t.db, gpa, &foreign, "sup:s2", null);
+    try subagents_db.run_put(rig.t.db, gpa, &foreign, "sup:s2", null);
 
     const wf = try make_workflow(
         owner,
@@ -2172,13 +2172,13 @@ test "workflow handoff: journal step replays cached packet on resume" {
     const owner = "yw_0000000000000417";
     const child_id = "yw_0000000000000418";
 
-    var child: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    var child: Run = .{ .role = .subagent, .state = .done, .report = .pass };
     defer child.deinit(gpa);
     try child.set(gpa, "id", child_id);
     try child.set(gpa, "parent", owner);
     try child.set(gpa, "task", "initial task v1");
     try child.set(gpa, "result", "initial result v1");
-    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
 
     const wf = try make_workflow(
         owner,
@@ -2207,11 +2207,11 @@ test "workflow handoff: journal step replays cached packet on resume" {
     // Mutate underlying child run in SQLite before resuming.
     try child.set(gpa, "task", "mutated task v2");
     try child.set(gpa, "result", "mutated result v2");
-    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
 
     var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
     defer call.deinit(gpa);
-    _ = try workers_db.mail_send(rig.t.db, .{
+    _ = try subagents_db.mail_send(rig.t.db, .{
         .event_kind = .reply,
         .sender = "sup:s1",
         .recipient = owner,
@@ -2237,12 +2237,12 @@ test "workflow handoff: patch_workflow dry-replays journaled handoff and runs ne
     const owner = "yw_0000000000000419";
     const child_id = "yw_0000000000000420";
 
-    var child: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    var child: Run = .{ .role = .subagent, .state = .done, .report = .pass };
     defer child.deinit(gpa);
     try child.set(gpa, "id", child_id);
     try child.set(gpa, "parent", owner);
     try child.set(gpa, "task", "patched child task");
-    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+    try subagents_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
 
     // Pre-seed journal step 1 as a completed handoff step.
     const s1 = try journal.journal_begin(
@@ -2998,7 +2998,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
 
     // Seed orchestrator -> wf1 -> {yw_code1 (worktree), yw_code2 (worktree=false)} in s1,
     // plus a foreign run in s2 and an outside-project run in s1.
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_orch0000000001",
         .parent = "sup:s1",
         .role = .orchestrator,
@@ -3007,7 +3007,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .wt_path = wt_orch,
         .task = "orch",
     }, "s1", null);
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_wf100000000001",
         .parent = "yw_orch0000000001",
         .role = .workflow,
@@ -3015,20 +3015,20 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .cwd = wt_orch,
         .task = "workflow",
     }, "s1", null);
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_code1000000001",
         .parent = "yw_wf100000000001",
-        .role = .worker,
+        .role = .subagent,
         .state = .done,
         .name = "code1",
         .cwd = wt_orch,
         .wt_path = wt_code1,
         .task = "implement 1",
     }, "s1", null);
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_code2000000002",
         .parent = "yw_wf100000000001",
-        .role = .worker,
+        .role = .subagent,
         .state = .done,
         .name = "code2",
         .cwd = proj,
@@ -3036,19 +3036,19 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .worktree = false,
         .task = "implement 2",
     }, "s1", null);
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_foreign0000001",
         .parent = "sup:s2",
-        .role = .worker,
+        .role = .subagent,
         .name = "foreign",
         .cwd = proj,
         .wt_path = wt_code1,
         .task = "foreign",
     }, "s2", null);
-    try workers_db.run_put(rig.t.db, arena, &.{
+    try subagents_db.run_put(rig.t.db, arena, &.{
         .id = "yw_outside0000001",
         .parent = "yw_wf100000000001",
-        .role = .worker,
+        .role = .subagent,
         .state = .done,
         .name = "outside",
         .cwd = outside,

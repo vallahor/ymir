@@ -602,14 +602,14 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/subagent/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
 `server/src/subagent/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
 `server/src/subagent/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
-`server/src/subagent/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
+`server/src/subagent/risk_review.zig` "risk review: a cancel of a held subagent stops its reviewer and sends the notice at once",
 `server/src/subagent/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/subagent/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/subagent/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own",
+`server/src/subagent/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the subagent's own",
 `server/src/subagent/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
 `server/src/subagent/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
-`server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
-`server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
+`server/src/runner/coordination.zig` "risk review: wait{} on a held subagent ends only at the release and gives the verdict" and
+`server/src/runner/coordination.zig` "risk review: wait{} on a done subagent says its review runs; a finished review follows its answer".
 
 ### Process hardening
 
@@ -730,7 +730,7 @@ accepts it. The sandbox reads the list when the session starts.
 
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
 (`server/src/subagent/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
-host pool (`server/src/host/workers.zig:Project`). The decisions are in a pure actor (`server/src/subagent/actor.zig:Actor`):
+host pool (`server/src/host/subagents.zig:Project`). The decisions are in a pure actor (`server/src/subagent/actor.zig:Actor`):
 it takes one message (`admit`, `start_failed`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
 returns effects (`persist`, `prepare`, `spawn`, `kill`, `end_notice`). The scheduler only runs the effects, so the
 actor tests need no process, no store and no clock.
@@ -757,7 +757,7 @@ parent gets the end notice. A queued or sleeping one goes on. Each adoption writ
 A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local/runs/ID/session.db`,
 started in the run's folder (its worktree, if it has one). Its first prompt is the task. A woken run's prompt says
 why it woke (`[ymir wake] ...`: a message, an answer, a timer, a worker or the children ended), then its unread mail,
-at most 32 rows (`server/src/runner/process.zig:worker_prompt`).
+at most 32 rows (`server/src/runner/process.zig:subagent_prompt`).
 
 | Cause | What the host does |
 |---|---|

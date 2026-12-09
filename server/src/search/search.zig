@@ -1,5 +1,5 @@
 //! The project search index: one ranked search over what a model hunts for: lessons (chunked
-//! by heading), plan entries and decisions, and worker final reports.
+//! by heading), plan entries and decisions, and subagent final reports.
 //!
 //! The rows live in project.db (`search_doc`, `search_unit`, and the FTS5 table `search_fts`).
 //! The sources of truth stay where they are; each unit (a lesson file, an entry, a run) is
@@ -930,7 +930,7 @@ test "search: lessons are found by words, identifiers, titles, diacritics and pr
         index,
         "docs/lessons/folds.md",
         "folds",
-        "# Fold brief\nA worker keeps its task across a fold.\n\n# Other\nNothing about it here.\n",
+        "# Fold brief\nA subagent keeps its task across a fold.\n\n# Other\nNothing about it here.\n",
     );
     try put_lesson(
         index,
@@ -978,8 +978,8 @@ test "search: lessons are found by words, identifiers, titles, diacritics and pr
     try testing.expectEqual(0, (try search(a, index, "  ,; ", &.{})).len);
     try testing.expectEqual(0, (try query(a, index, .{ .text = "fold", .limit = 0 })).len);
     // The snippet is one line with the words marked.
-    const snippet = (try search(a, index, "worker", &.{}))[0].snippet;
-    try testing.expect(std.mem.find(u8, snippet, "[worker]") != null);
+    const snippet = (try search(a, index, "subagent", &.{}))[0].snippet;
+    try testing.expect(std.mem.find(u8, snippet, "[subagent]") != null);
     try testing.expect(std.mem.findScalar(u8, snippet, '\n') == null);
 }
 
@@ -994,7 +994,7 @@ test "search: a unit put again replaces its chunks; a dropped unit leaves the in
         index,
         "docs/lessons/folds.md",
         "folds",
-        "# Fold brief\nA worker keeps its task.\n",
+        "# Fold brief\nA subagent keeps its task.\n",
     );
     try put_lesson(index, "docs/lessons/pt.md", "pt", "# Configuração\nacentuação\n");
     try put_lesson(
@@ -1004,7 +1004,7 @@ test "search: a unit put again replaces its chunks; a dropped unit leaves the in
         "# Fold summary\nA quokka now lives here.\n",
     );
     try testing.expect(has_hit(try search(a, index, "quokka", &.{}), "docs/lessons/folds.md", 1));
-    try testing.expectEqual(0, (try search(a, index, "worker keeps", &.{})).len);
+    try testing.expectEqual(0, (try search(a, index, "subagent keeps", &.{})).len);
     try unit_drop(index, .lessons, "docs/lessons/pt.md");
     try testing.expectEqual(0, (try search(a, index, "acentuação", &.{})).len);
     const have = try units(a, index, .lessons);

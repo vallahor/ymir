@@ -104,7 +104,7 @@ pub const RunFile = enum {
     session,
     /// `.ymir/local/sessions/<id>/settings.json`: the session settings layer.
     session_settings,
-    /// `.ymir/local/runs/<id>`: a worker run's durable results.
+    /// `.ymir/local/runs/<id>`: a subagent run's durable results.
     run,
     /// `.ymir/local/tmp/<id>`: a run's scratch (stays on disk until cleanup consumes
     /// `created_path`).

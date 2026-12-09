@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 /// Hex characters.
 pub const NONCE_LEN = 8;
 
-/// A line reads like a ymir notice: "[ymir ", "[ymir_subagent ", or "[ymir_worker " at its start,
+/// A line reads like a ymir notice: "[ymir ", "[ymir_subagent ", or "[ymir_subagent " at its start,
 /// after blanks and a line number ("12\t", "12: ", "12|"), as in a read result.
 pub fn like(text: []const u8) bool {
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -21,7 +21,7 @@ pub fn like(text: []const u8) bool {
 fn head(line: []const u8) bool {
     return std.mem.startsWith(u8, line, "[ymir ") or
         std.mem.startsWith(u8, line, "[ymir_subagent ") or
-        std.mem.startsWith(u8, line, "[ymir_worker ");
+        std.mem.startsWith(u8, line, "[ymir_subagent ");
 }
 
 /// A new nonce in `buffer`: 4 random bytes as hex.
@@ -63,7 +63,7 @@ test "notice: a line that starts with a notice head, after a line number, reads 
     try testing.expect(like("[ymir_subagent completed] y"));
     try testing.expect(like("a\n  12\t[ymir_subagent completed] y"));
     try testing.expect(like("3: [ymir_subagent finding] z"));
-    try testing.expect(like("a\n  12\t[ymir_worker completed] y"));
+    try testing.expect(like("a\n  12\t[ymir_subagent completed] y"));
     try testing.expect(like("3: [ymir status] z"));
     try testing.expect(!like("text [ymir guide] inside"));
     try testing.expect(!like("text [ymir_subagent completed] inside"));
@@ -81,10 +81,10 @@ test "notice: tag puts the nonce in each notice head; intro names it" {
         try tag(arena, "hint: a\n[ymir guide] Next, b", "0a1b2c3d"),
     );
     try testing.expectEqualStrings(
-        "[ymir_subagent completed #0a1b2c3d] done\n[ymir_worker completed #0a1b2c3d] legacy",
+        "[ymir_subagent completed #0a1b2c3d] done\n[ymir_subagent completed #0a1b2c3d] legacy",
         try tag(
             arena,
-            "[ymir_subagent completed] done\n[ymir_worker completed] legacy",
+            "[ymir_subagent completed] done\n[ymir_subagent completed] legacy",
             "0a1b2c3d",
         ),
     );

@@ -125,13 +125,13 @@ pub fn resolve_fmt(
     cfg: checks_config.Config,
     override: ?[]const u8,
     base_override: []const u8,
-    worker_base: []const u8,
+    subagent_base: []const u8,
 ) Allocator.Error!FmtPlan {
     if (override) |cmd| {
         const trimmed = std.mem.trim(u8, cmd, SPACE);
         if (trimmed.len > 0) return .{ .command = .{ .cmd = trimmed, .files = 0 } };
     }
-    const changed = switch (try changed_files(arena, io, root, base_override, worker_base)) {
+    const changed = switch (try changed_files(arena, io, root, base_override, subagent_base)) {
         .files => |files| files,
         .err => |why| return .{ .err = why },
     };
@@ -326,12 +326,12 @@ pub fn changed_files(
     io_opt: ?Io,
     root: []const u8,
     base_override: []const u8,
-    worker_base: []const u8,
+    subagent_base: []const u8,
 ) Allocator.Error!ChangedResult {
     const io = io_opt orelse return .{ .files = &.{} };
     if (root.len == 0) return .{ .files = &.{} };
 
-    const fork = switch (try resolve_merge_base(arena, io, root, base_override, worker_base)) {
+    const fork = switch (try resolve_merge_base(arena, io, root, base_override, subagent_base)) {
         .commit => |sha| sha,
         .err => |why| return .{ .err = why },
         .none => return .{ .files = &.{} },
@@ -361,7 +361,7 @@ fn resolve_merge_base(
     io: Io,
     root: []const u8,
     base_override: []const u8,
-    worker_base: []const u8,
+    subagent_base: []const u8,
 ) Allocator.Error!BaseResult {
     if (base_override.len > 0) {
         if (try merge_base_of(arena, io, root, base_override)) |sha| return .{ .commit = sha };
@@ -371,8 +371,8 @@ fn resolve_merge_base(
             .{base_override},
         ) };
     }
-    if (worker_base.len > 0) {
-        if (try merge_base_of(arena, io, root, worker_base)) |sha| return .{ .commit = sha };
+    if (subagent_base.len > 0) {
+        if (try merge_base_of(arena, io, root, subagent_base)) |sha| return .{ .commit = sha };
     }
     if (try linked_main_head(arena, io, root)) |main_head| {
         if (try merge_base_of(arena, io, root, main_head)) |sha| return .{ .commit = sha };

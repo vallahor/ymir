@@ -107,7 +107,7 @@ pub fn next(run: *const Run, facts: Facts, buffer: *[WHY_MAX]u8) Next {
 }
 
 /// The hold of a tree with work in it. The prefix is empty while the parent decides.
-/// reference: src/worker_host/cleanup.odin:498 (the text) at a0301b53d.
+/// reference: src/subagent_host/cleanup.odin:498 (the text) at a0301b53d.
 fn held_text(
     buffer: *[WHY_MAX]u8,
     comptime prefix: []const u8,
@@ -657,7 +657,7 @@ pub const Cleaner = struct {
             };
             if (disk_free) |free| {
                 cleaner.watch_disk(scheduler, free) catch |err| std.log.warn(
-                    "workers: the disk notice was not sent: {t}",
+                    "subagents: the disk notice was not sent: {t}",
                     .{err},
                 );
             }
@@ -837,7 +837,7 @@ pub const Cleaner = struct {
                 run.id,
                 scheduler.clock.wall_ms(),
             ) catch |err| {
-                std.log.warn("workers: branch ledger merged update for {s} failed: {t}", .{
+                std.log.warn("subagents: branch ledger merged update for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
@@ -848,7 +848,7 @@ pub const Cleaner = struct {
             var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
             if (std.mem.print(&dst_buf, "{s}/.ymir/local/runs/{s}", .{ job.root, run.id })) |p| {
                 created_paths.record(scheduler.db, run.id, .run_folder, p, now) catch |err| {
-                    std.log.warn("workers: created_paths run_folder for {s} failed: {t}", .{
+                    std.log.warn("subagents: created_paths run_folder for {s} failed: {t}", .{
                         run.id,
                         err,
                     });
@@ -862,7 +862,7 @@ pub const Cleaner = struct {
                 run.id,
             })) |p| {
                 created_paths.record(scheduler.db, run.id, .run_out, p, now) catch |err| {
-                    std.log.warn("workers: created_paths run_out for {s} failed: {t}", .{
+                    std.log.warn("subagents: created_paths run_out for {s} failed: {t}", .{
                         run.id,
                         err,
                     });
@@ -879,7 +879,7 @@ pub const Cleaner = struct {
                     p,
                     now,
                 ) catch |err| {
-                    std.log.warn("workers: created_paths evidence removal for {s} failed: {t}", .{
+                    std.log.warn("subagents: created_paths evidence removal for {s} failed: {t}", .{
                         run.id,
                         err,
                     });
@@ -888,13 +888,13 @@ pub const Cleaner = struct {
         }
         if (job.bundle_path.len != 0) {
             _ = branch_ledger.set_bundle(scheduler.db, run.id, job.bundle_path) catch |err| {
-                std.log.warn("workers: branch ledger bundle update for {s} failed: {t}", .{
+                std.log.warn("subagents: branch ledger bundle update for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
             };
             created_paths.record(scheduler.db, run.id, .bundle, job.bundle_path, now) catch |err| {
-                std.log.warn("workers: created_paths bundle for {s} failed: {t}", .{
+                std.log.warn("subagents: created_paths bundle for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
@@ -908,7 +908,7 @@ pub const Cleaner = struct {
                 job.path,
                 now,
             ) catch |err| {
-                std.log.warn("workers: created_paths worktree removal for {s} failed: {t}", .{
+                std.log.warn("subagents: created_paths worktree removal for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
@@ -922,7 +922,7 @@ pub const Cleaner = struct {
                 job.branch,
                 now,
             ) catch |err| {
-                std.log.warn("workers: created_paths branch removal for {s} failed: {t}", .{
+                std.log.warn("subagents: created_paths branch removal for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
@@ -1503,7 +1503,7 @@ fn refused_text(run: *const Run, sender: []const u8, how: How) []const u8 {
     return "";
 }
 
-test "workers cleanup: the parent approves while the asks last; keep and retry are a person's" {
+test "subagents cleanup: the parent approves while the asks last; keep and retry are a person's" {
     var run: Run = .{
         .id = "yw_c",
         .parent = "yw_p",
@@ -1565,7 +1565,7 @@ const NoRunners = struct {
     fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
 };
 
-test "workers cleanup: a tree that is not merged stays until the parent approves; then it goes and the branch stays" {
+test "subagents cleanup: a tree that is not merged stays until the parent approves; then it goes and the branch stays" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1625,7 +1625,7 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     const mails = try db_module.mail_take(t.db, gpa, "sup:s1", 8);
     defer db_module.Mail.free_all(gpa, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker completed]"));
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_subagent completed]"));
     _ = try Io.Dir.cwd().statFile(io, tree, .{});
     // No second sweep before CHECK_MS.
     cleaner.sweep(&s, 11);
@@ -1681,7 +1681,7 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     try testing.expectEqual(@as(usize, 3), inline_executor.count);
 }
 
-test "workers cleanup: a resume during the check waits for it; a second one is refused" {
+test "subagents cleanup: a resume during the check waits for it; a second one is refused" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1748,7 +1748,7 @@ test "workers cleanup: a resume during the check waits for it; a second one is r
     try testing.expectEqual(@as(usize, 0), s.resumes_held.items.len);
 }
 
-test "workers cleanup: a person's cleanup_resolve request row keeps or discards; a reply row answers" {
+test "subagents cleanup: a person's cleanup_resolve request row keeps or discards; a reply row answers" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1865,7 +1865,7 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
         .{ "k1", "ok" },
         .{ "p1", "only a person keeps or retries a cleanup" },
         .{ "b1", "unknown \"erase\": keep, discard or retry" },
-        .{ "n1", "no worker \"yw_none\"" },
+        .{ "n1", "no subagent \"yw_none\"" },
         .{ "d1", "ok" },
     };
     for (answers) |answer| {
@@ -1896,8 +1896,8 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     )) == .failed);
 }
 
-// reference: src/worker_host/cleanup.odin:498 (the hold text; "needs you: " once a person decides)
-test "workers cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
+// reference: src/subagent_host/cleanup.odin:498 (the hold text; "needs you: " once a person decides)
+test "subagents cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
     const clean_merged: Facts = .{ .merged = true, .dirty = false };
     const clean_open: Facts = .{ .merged = false, .dirty = false };
     const dirty: Facts = .{ .merged = true, .dirty = true, .held = "a.txt" };
@@ -1932,7 +1932,7 @@ test "workers cleanup: the next step waits for the end and the merge; the parent
     try testing.expectEqual(Cleanup.waiting, next(&run, clean_merged, &buffer).cleanup);
 }
 
-test "workers cleanup: the state is JSON text in the run data; none is the empty text" {
+test "subagents cleanup: the state is JSON text in the run data; none is the empty text" {
     var run: Run = .{
         .id = "yw_1",
         .cleanup = .waiting,
@@ -1963,8 +1963,8 @@ test "workers cleanup: the state is JSON text in the run data; none is the empty
     ));
 }
 
-// reference: src/worker_host/cleanup.odin:498 (the hold text of a dirty tree)
-test "workers cleanup: a merged clean tree is removed and verified; a dirty one is not forced" {
+// reference: src/subagent_host/cleanup.odin:498 (the hold text of a dirty tree)
+test "subagents cleanup: a merged clean tree is removed and verified; a dirty one is not forced" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2039,8 +2039,8 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     _ = try Io.Dir.cwd().statFile(io, dirty_path, .{});
 }
 
-/// One merged worker tree with files put in it and in the main checkout (reference fixture:
-/// a repository, a worktree on the branch `worker`, an empty commit merged with --ff-only).
+/// One merged subagent tree with files put in it and in the main checkout (reference fixture:
+/// a repository, a worktree on the branch `subagent`, an empty commit merged with --ff-only).
 const DataCase = struct {
     name: []const u8,
     /// Tree-relative path, then its bytes ("<elf>" and the like: `test_object`).
@@ -2088,7 +2088,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     try testing.expect((try git(io, memory, repo, &(who ++
         [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
     try testing.expect((try git(io, memory, repo, &.{
-        "worktree", "add", "-q", "-b", "worker", tree, "HEAD",
+        "worktree", "add", "-q", "-b", "subagent", tree, "HEAD",
     })) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = case.exclude });
     var tree_dir = try Io.Dir.cwd().openDir(io, tree, .{});
@@ -2099,7 +2099,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     try testing.expect((try git(io, memory, tree, &.{ "add", "-A" })) == .succeeded);
     try testing.expect((try git(io, memory, tree, &(who ++
         [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
-    try testing.expect((try git(io, memory, repo, &.{ "merge", "--ff-only", "-q", "worker" })) ==
+    try testing.expect((try git(io, memory, repo, &.{ "merge", "--ff-only", "-q", "subagent" })) ==
         .succeeded);
     try data_put(io, tree_dir, case.files);
     try data_put(io, repo_dir, case.main);
@@ -2107,7 +2107,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         try testing.expect((try git(io, memory, tree, &.{ "add", "-A" })) == .succeeded);
 
     var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
-    const facts = try facts_of(io, memory, repo, tree, "worker", "", &held_buffer, true);
+    const facts = try facts_of(io, memory, repo, tree, "subagent", "", &held_buffer, true);
     const run: Run = .{
         .state = .done,
         .wt_path = tree,
@@ -2120,10 +2120,10 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     if (case.held.len == 0) {
         try testing.expectEqual(Cleanup.approved, step.cleanup);
         var bundle_w: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
-        const bundle_w_path = branch_ledger.bundle_path_for(&bundle_w, repo, "yw_worker").?;
+        const bundle_w_path = branch_ledger.bundle_path_for(&bundle_w, repo, "yw_subagent").?;
         try testing.expectEqual(
             Outcome{ .removed = true },
-            try remove(io, memory, repo, tree, "worker", bundle_w_path, .{}, false),
+            try remove(io, memory, repo, tree, "subagent", bundle_w_path, .{}, false),
         );
         try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
     } else {
@@ -2135,8 +2135,8 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     }
 }
 
-// reference: src/worker_host/cleanup_data_test.odin:85
-test "workers cleanup: build outputs and copies go with a merged tree; other data holds it" {
+// reference: src/subagent_host/cleanup_data_test.odin:85
+test "subagents cleanup: build outputs and copies go with a merged tree; other data holds it" {
     const io = testing.io;
     const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
     defer testing.allocator.free(memory);
@@ -2220,8 +2220,8 @@ test "workers cleanup: build outputs and copies go with a merged tree; other dat
     for (cases) |case| try data_case(io, memory, case);
 }
 
-// reference: src/worker_host/cleanup_lifecycle_test.odin:107
-test "workers cleanup: a staged change holds a merged tree" {
+// reference: src/subagent_host/cleanup_lifecycle_test.odin:107
+test "subagents cleanup: a staged change holds a merged tree" {
     const io = testing.io;
     const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
     defer testing.allocator.free(memory);
@@ -2233,8 +2233,8 @@ test "workers cleanup: a staged change holds a merged tree" {
     });
 }
 
-// reference: src/worker_host/cleanup.odin:498
-test "workers cleanup: an unknown ignored file holds a merged tree with the reference text" {
+// reference: src/subagent_host/cleanup.odin:498
+test "subagents cleanup: an unknown ignored file holds a merged tree with the reference text" {
     const run: Run = .{
         .state = .done,
         .wt_path = "/r/tree",
@@ -2294,7 +2294,7 @@ fn test_folders_gone(io: Io, tree: []const u8) !void {
 
 // no reference test: user decision docs/resource-strategy.md 4.2 (lesson
 // resource-strategy-approved-disk-guard-and-build-slots-wait-f); the reference has no trim.
-test "workers cleanup: an unmerged ended tree loses its build folders; a live one keeps them" {
+test "subagents cleanup: an unmerged ended tree loses its build folders; a live one keeps them" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2345,7 +2345,7 @@ test "workers cleanup: an unmerged ended tree loses its build folders; a live on
 }
 
 // no reference test: user decision docs/resource-strategy.md 4.2; the reference has no trim.
-test "workers cleanup: at the host start a tree that waits for a person loses its build folders" {
+test "subagents cleanup: at the host start a tree that waits for a person loses its build folders" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2389,7 +2389,7 @@ test "workers cleanup: at the host start a tree that waits for a person loses it
 
 // no reference test: user decision docs/resource-strategy.md 4.2; the reference has no trim.
 // The host gui ops test keeps such a run while the host start trims it.
-test "workers cleanup: a person decides while a trim holds the tree; a resume still waits" {
+test "subagents cleanup: a person decides while a trim holds the tree; a resume still waits" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2428,7 +2428,7 @@ test "workers cleanup: a person decides while a trim holds the tree; a resume st
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
 // a host test sets a fixed reading, so the real disk never sends it a notice.
-test "workers cleanup: a sweep reads the disk the cleaner names; a fixed low reading tells" {
+test "subagents cleanup: a sweep reads the disk the cleaner names; a fixed low reading tells" {
     const gpa = testing.allocator;
     const io = testing.io;
     const GIB = build_gate.GIB;
@@ -2466,7 +2466,7 @@ test "workers cleanup: a sweep reads the disk the cleaner names; a fixed low rea
 // no reference test: git grep -n -E "statvfs|disk_free" a0301b53d -- src has no test; the
 // reference samples the disk on a schedule and keeps the value (src/gui/app_disk.odin:173-175).
 // A kick starts a sweep sooner; the disk sample keeps its own time.
-test "workers cleanup: a kick does not read the disk again before the next sample time" {
+test "subagents cleanup: a kick does not read the disk again before the next sample time" {
     const gpa = testing.allocator;
     const io = testing.io;
     const GIB = build_gate.GIB;
@@ -2500,8 +2500,8 @@ test "workers cleanup: a kick does not read the disk again before the next sampl
 // Lesson 159: the cache keyed by the index, HEAD and merge state is better behavior, and it
 // stays. Review note N1: only a clean status serves, so deleted files free the tree at once.
 // no reference test: git grep -n -E "status --ignored" a0301b53d -- src finds
-// src/worker_host/cleanup_artifacts.odin:51, read again at each check.
-test "workers cleanup: a clean status serves while index, HEAD and merge stay; a dirty one not" {
+// src/subagent_host/cleanup_artifacts.odin:51, read again at each check.
+test "subagents cleanup: a clean status serves while index, HEAD and merge stay; a dirty one not" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2554,9 +2554,9 @@ test "workers cleanup: a clean status serves while index, HEAD and merge stay; a
     try testing.expect(std.mem.find(u8, s.actor.get(index).cleanup_why, held) != null);
 }
 
-// reference: src/worker_host/retained_tree.odin:47 (the recheck after the save) at a0301b53d.
+// reference: src/subagent_host/retained_tree.odin:47 (the recheck after the save) at a0301b53d.
 // The file holds the tree; the refusal does not name it.
-test "workers cleanup: files that come before the removal hold the tree" {
+test "subagents cleanup: files that come before the removal hold the tree" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2615,7 +2615,7 @@ fn test_disk_mails(
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none);
 // resource-strategy.md section 3: one mail to the session root per level change.
-test "workers cleanup: a disk notice goes once per fall to the session root of the live runs" {
+test "subagents cleanup: a disk notice goes once per fall to the session root of the live runs" {
     const gpa = testing.allocator;
     const io = testing.io;
     const GIB = build_gate.GIB;
@@ -2670,7 +2670,7 @@ const ZIG_EXCLUDE = ".zig-cache/\nzig-out/\nzig-pkg/\n";
 
 // no reference test: user decision docs/resource-strategy.md 4.1-4.2
 // (lesson resource-strategy-approved-disk-guard-and-build-slots-wait-f)
-test "workers cleanup: the regenerable folders of a merged tree go with a marker at the root" {
+test "subagents cleanup: the regenerable folders of a merged tree go with a marker at the root" {
     const io = testing.io;
     const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
     defer testing.allocator.free(memory);
@@ -2699,7 +2699,7 @@ test "workers cleanup: the regenerable folders of a merged tree go with a marker
     for (cases) |case| try data_case(io, memory, case);
 }
 
-test "workers cleanup: moving run evidence preserves runs/<id>/out/red.log after worktree removal" {
+test "subagents cleanup: moving run evidence preserves runs/<id>/out/red.log after worktree removal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2752,7 +2752,7 @@ test "workers cleanup: moving run evidence preserves runs/<id>/out/red.log after
     try testing.expectEqualStrings("red-before-fix\n", moved);
 }
 
-test "workers cleanup: evidence move failure keeps the worktree and reports it" {
+test "subagents cleanup: evidence move failure keeps the worktree and reports it" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2811,7 +2811,7 @@ test "workers cleanup: evidence move failure keeps the worktree and reports it" 
     try testing.expectEqualStrings("must-not-be-lost\n", kept);
 }
 
-test "workers cleanup: evidence move lands under out/ and never populates top-level host files" {
+test "subagents cleanup: evidence move lands under out/ and never populates top-level host files" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2890,7 +2890,7 @@ test "workers cleanup: evidence move lands under out/ and never populates top-le
     try testing.expectEqualStrings("red-before-fix\n", moved);
 }
 
-test "workers cleanup: C25 check_route_delete refuses variants with precedence" {
+test "subagents cleanup: C25 check_route_delete refuses variants with precedence" {
     // Each variant individually.
     try testing.expectEqual(
         @as(?CleanupRefusal, .run_live),
@@ -2970,7 +2970,7 @@ test "workers cleanup: C25 check_route_delete refuses variants with precedence" 
     );
 }
 
-test "workers cleanup: C25 check_route_delete allows merged, saved, or approved" {
+test "subagents cleanup: C25 check_route_delete allows merged, saved, or approved" {
     // Clean and merged.
     try testing.expectEqual(
         @as(?CleanupRefusal, null),
@@ -3019,7 +3019,7 @@ test "workers cleanup: C25 check_route_delete allows merged, saved, or approved"
     );
 }
 
-test "workers cleanup: C25 cleanup_refusal_text formats every variant" {
+test "subagents cleanup: C25 cleanup_refusal_text formats every variant" {
     const t_unmerged = try cleanup_refusal_text(
         testing.allocator,
         .not_merged_not_saved,
@@ -3072,7 +3072,7 @@ test "workers cleanup: C25 cleanup_refusal_text formats every variant" {
     );
 }
 
-test "workers cleanup: C25 has_verified_bundle_for_run verifies path, bundle, and tip" {
+test "subagents cleanup: C25 has_verified_bundle_for_run verifies path, bundle, and tip" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3084,7 +3084,7 @@ test "workers cleanup: C25 has_verified_bundle_for_run verifies path, bundle, an
     const memory = try testing.allocator.alloc(u8, 64 * 1024);
     defer testing.allocator.free(memory);
 
-    // Initialize a real git repo with a worker branch one commit ahead of base.
+    // Initialize a real git repo with a subagent branch one commit ahead of base.
     try testing.expect((try git(io, memory, root, &.{ "init", "-q" })) == .succeeded);
     try testing.expect((try git(io, memory, root, &.{
         "-c",        "user.email=t@t", "-c",            "user.name=t",
@@ -3101,7 +3101,7 @@ test "workers cleanup: C25 has_verified_bundle_for_run verifies path, bundle, an
     try testing.expect((try git(io, memory, root, &.{ "add", "work.txt" })) == .succeeded);
     try testing.expect((try git(io, memory, root, &.{
         "-c",     "user.email=t@t", "-c", "user.name=t",
-        "commit", "-q",             "-m", "worker commit",
+        "commit", "-q",             "-m", "subagent commit",
     })) == .succeeded);
     try testing.expect((try git(io, memory, root, &.{ "checkout", "-q", "-" })) == .succeeded);
 

@@ -1,4 +1,4 @@
-//! The limit route. The scheduler sends each `run_start` and `worker_start` request and each
+//! The limit route. The scheduler sends each `run_start` and `start_subagent` request and each
 //! usage event to every enabled `limit` plugin as the operation `limit.<id>`; a plugin answers
 //! `{"decision":"continue"|"hold"|"stop"|"refuse","reason":TEXT}`. The core has no budget of
 //! its own: with no limit plugin, nothing stops for usage.
@@ -20,7 +20,7 @@ const protocol = @import("../wire/protocol.zig");
 /// The decisions in strictness order: a higher value wins.
 pub const Decision = enum(u8) { @"continue", hold, stop, refuse };
 
-pub const RequestKind = enum { run_start, worker_start, usage };
+pub const RequestKind = enum { run_start, start_subagent, usage };
 
 /// The `kind` of the rows in project.db's `event` table; the audit rows are `limit`.
 pub const EventKind = @import("db.zig").EventKind;
@@ -69,7 +69,7 @@ pub const Start = struct {
     run: []const u8,
     session: []const u8,
     parent: []const u8,
-    worker: []const u8,
+    subagent: []const u8,
     model: []const u8,
     task: []const u8,
 };
@@ -315,7 +315,7 @@ fn cut(text: []const u8) []const u8 {
 
 const testing = std.testing;
 
-test "workers limit: an answer enters through one enum lookup; anything else continues with the reason" {
+test "subagents limit: an answer enters through one enum lookup; anything else continues with the reason" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

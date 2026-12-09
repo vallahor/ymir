@@ -1,4 +1,4 @@
-//! The host side of the workers: one scheduler per project, run on the host's loop thread.
+//! The host side of the subagents: one scheduler per project, run on the host's loop thread.
 //! The host's bell (a UDP socket on 127.0.0.1) is a loop source: a ring makes the host read
 //! the request rows and the mail of every open project at once. A slice timer reads them
 //! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks,
@@ -41,7 +41,7 @@ const limits_module = @import("../subagent/limits.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
-const worker_info = @import("../subagent/info.zig");
+const subagent_info = @import("../subagent/info.zig");
 const prices = @import("../spend/prices.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
 const Run = run_module.Run;
@@ -49,18 +49,18 @@ const Run = run_module.Run;
 /// Bell ports one ring reaches at most.
 const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
-/// Worker runner processes at once over all projects: each project's run slots.
+/// Subagent runner processes at once over all projects: each project's run slots.
 pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (Actor.Config{}).slots_max;
-/// The longest stdout line of a worker runner that is kept: its end line has the agent's last text.
+/// The longest stdout line of a subagent runner that is kept: its end line has the agent's last text.
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
-/// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
+/// The stdout of a subagent runner kept at once: its usage lines are taken as they come, its end
 /// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
 const STDOUT_MAX: u32 = STDOUT_LINE_MAX + wire.TOOL_SNAPSHOT_BYTES_MAX + Child.STDOUT_BURST_MAX;
 comptime {
     std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
 const STDERR_MAX: u32 = 4 * 1024;
-/// A killed worker runner gets this long to stop before the kill.
+/// A killed subagent runner gets this long to stop before the kill.
 const STOP_GRACE_NS: u64 = 2 * std.time.ns_per_s;
 /// Passes of `start_pending` per call; the rest waits for the next slice.
 const START_PASSES = 4;
@@ -69,10 +69,10 @@ const RUN_ID_MAX = host.SESSION_ID_MAX;
 const ERROR_MAX = run_module.RESULT_MAX;
 /// The text a run gets when a person resumes it with `subagents/resume`.
 pub const RESUME_TEXT = "A person resumed you: go on with your task.";
-/// Supervisor root session id inherited by worker runners for `usage_ledger` subtree rollup.
+/// Orchestrator root session id inherited by subagent runners for `usage_ledger` subtree rollup.
 pub const ROOT_SESSION_ENV = "YMIR_ROOT_SESSION";
 
-/// One worker runner process. `pending`: the scheduler asked for it; it starts after the
+/// One subagent runner process. `pending`: the scheduler asked for it; it starts after the
 /// scheduler's message (a start inside the message would read a row not yet written).
 pub const Proc = struct {
     state: enum { free, pending, running, ended } = .free,
@@ -92,7 +92,7 @@ pub const Proc = struct {
     }
 };
 
-/// Why a worker runner did not start before a process existed.
+/// Why a subagent runner did not start before a process existed.
 const StartFailure = enum {
     no_binary,
     no_options,
@@ -100,13 +100,13 @@ const StartFailure = enum {
     /// The run's error text.
     fn text(failure: StartFailure) []const u8 {
         return switch (failure) {
-            .no_binary => "this host has no worker runner binary",
-            .no_options => "the worker runner's folder or arguments could not be made",
+            .no_binary => "this host has no subagent runner binary",
+            .no_options => "the subagent runner's folder or arguments could not be made",
         };
     }
 };
 
-/// The workers of one project. It must not move while open: the scheduler's seams point at it.
+/// The subagents of one project. It must not move while open: the scheduler's seams point at it.
 pub const Project = struct {
     open: bool = false,
     h: *Host = undefined,
@@ -121,10 +121,10 @@ pub const Project = struct {
     /// The wall time of the last warning that non-prunable bundles exceed the total limit.
     bundle_limit_warn_at_ms: i64 = 0,
     heads: risk_review.HeadReads = undefined,
-    /// The pinned worker runner binary of this host's build; empty: the unpinned path.
+    /// The pinned subagent runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
-    /// Captured at open, consumed at first worker start, or closed at project shutdown.
+    /// Captured at open, consumed at first subagent start, or closed at project shutdown.
     source: ?pin_module.Source = null,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
@@ -135,12 +135,12 @@ pub const Project = struct {
     ymir_db: ?db_module.Db = null,
     db_pricer: prices.DbPricer = undefined,
 
-    /// The binary a worker runner of this project starts from.
+    /// The binary a subagent runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
         return if (project.exe_len > 0)
             project.exe[0..project.exe_len]
         else
-            project.h.config.worker_exe;
+            project.h.config.subagent_exe;
     }
 };
 
@@ -155,22 +155,22 @@ pub fn init_table(table: []Project) void {
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
     h.bell = bell_module.open(h.io) catch |err| no_bell: {
-        std.log.warn("workers: the host bell did not open: {t}", .{err});
+        std.log.warn("subagents: the host bell did not open: {t}", .{err});
         break :no_bell null;
     };
     if (h.bell) |*bell| {
         h.bell_watch.start(bell, h.loop, host.token(.bell, 0, 0, 0)) catch |err| {
-            std.log.warn("workers: the host bell is not watched: {t}", .{err});
+            std.log.warn("subagents: the host bell is not watched: {t}", .{err});
         };
     }
     arm_slice(h);
 }
 
 /// Closes every open project and the bell. Call it after the pool has no preparation left.
-/// A running worker runner is killed. Its row stays for the next scheduler.
+/// A running subagent runner is killed. Its row stays for the next scheduler.
 pub fn stop(h: *Host) void {
-    for (h.worker_procs) |*proc| proc_free(h, proc);
-    for (h.workers) |*project| close(h, project);
+    for (h.subagent_procs) |*proc| proc_free(h, proc);
+    for (h.subagents) |*project| close(h, project);
     if (h.bell) |*bell| {
         h.bell_watch.stop(bell, h.loop);
         bell.close(h.io);
@@ -183,8 +183,8 @@ pub const Open = enum { recover, existing, create };
 /// Opens the scheduler of project `index`. Only `.create` makes a missing project.db.
 /// False: the project has no scheduler now.
 pub fn open(h: *Host, index: u32, mode: Open) bool {
-    if (index >= h.workers.len or index >= h.projects.items.len) return false;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len or index >= h.projects.items.len) return false;
+    const project = &h.subagents[index];
     if (project.open) return true;
     const root = h.projects.items[index].root;
     const db = open_project_db(h.gpa, h.io, root, mode == .create) orelse return false;
@@ -193,7 +193,7 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
 
 /// Takes the open DB, then wires the scheduler's callbacks on the loop thread.
 pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
-    const project = &h.workers[index];
+    const project = &h.subagents[index];
     if (project.open) {
         var unused = db;
         unused.close();
@@ -206,9 +206,9 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .of_pool(h.pool),
         root,
         h.config.state_root,
-        host.token(.worker_prep, index, 0, 0),
+        host.token(.subagent_prep, index, 0, 0),
     ) catch |err| {
-        std.log.warn("workers: the preparer did not start: {t}", .{err});
+        std.log.warn("subagents: the preparer did not start: {t}", .{err});
         var unused = db;
         unused.close();
         return false;
@@ -218,9 +218,9 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         h.io,
         .of_pool(h.pool),
         root,
-        host.token(.worker_clean, index, 0, 0),
+        host.token(.subagent_clean, index, 0, 0),
     ) catch |err| {
-        std.log.warn("workers: the cleaner did not start: {t}", .{err});
+        std.log.warn("subagents: the cleaner did not start: {t}", .{err});
         prep.deinit();
         var unused = db;
         unused.close();
@@ -228,7 +228,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     };
     // The sweeps watch the free disk of the project's volume, or the host's fixed reading.
     cleaner.disk = if (h.config.disk_free_bytes) |free| .{ .fixed = free } else .{ .folder = root };
-    const head_token = host.token(.worker_head, index, 0, 0);
+    const head_token = host.token(.subagent_head, index, 0, 0);
     const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), head_token);
     project.* = .{
         .open = true,
@@ -239,16 +239,16 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .cleaner = cleaner,
         .heads = heads,
     };
-    const exe = h.config.worker_exe;
-    // A YMIR_WORKER_AGENT command replaces the binary: there is nothing to pin.
-    const pinned = exe.len != 0 and agent_command(h.config.worker_env) == null;
+    const exe = h.config.subagent_exe;
+    // A YMIR_SUBAGENT_AGENT command replaces the binary: there is nothing to pin.
+    const pinned = exe.len != 0 and agent_command(h.config.subagent_env) == null;
     if (pinned) project.source = pin_module.Source.open(h.io, exe) catch failed: {
         pin_failed(exe);
         break :failed null;
     };
     open_plugins(h, project, root);
     open_pricer(h, project);
-    if (h.worker_limits) |sent| limits_put(db, sent.limits, !sent.forced);
+    if (h.subagent_limits) |sent| limits_put(db, sent.limits, !sent.forced);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .config = .{ .idle_alarm_min = @import("project_settings.zig").idle_alarm_min(h, root) },
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -271,13 +271,13 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         requests.SCHEDULER_BELL,
         own_pid(),
     ) catch |err| {
-        std.log.warn("workers: the host bell row was not written: {t}", .{err});
+        std.log.warn("subagents: the host bell row was not written: {t}", .{err});
     };
     reap_standalone_claims(project);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
     if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
-        "workers: the live runs were not recovered: {t}",
+        "subagents: the live runs were not recovered: {t}",
         .{err},
     );
     serve(project);
@@ -289,14 +289,14 @@ fn record_open_roots(h: *Host) void {
     if (h.config.records_dir.len == 0) return;
     var roots: [host.PROJECTS_MAX][]const u8 = undefined;
     var count: usize = 0;
-    const projects = @min(h.projects.items.len, h.workers.len);
+    const projects = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..projects], 0..) |entry, index| {
-        if (!h.workers[index].open) continue;
+        if (!h.subagents[index].open) continue;
         roots[count] = entry.root;
         count += 1;
     }
-    host.records.write_worker_roots(h.io, h.config.records_dir, roots[0..count]) catch |err| {
-        std.log.warn("workers: the worker roots record was not written: {t}", .{err});
+    host.records.write_subagent_roots(h.io, h.config.records_dir, roots[0..count]) catch |err| {
+        std.log.warn("subagents: the subagent roots record was not written: {t}", .{err});
     };
 }
 
@@ -311,7 +311,7 @@ pub fn open_project_db(
     create: bool,
 ) ?db_module.Db {
     return open_db(gpa, io, root, create) catch |err| {
-        std.log.warn("workers: project.db did not open: {t}", .{err});
+        std.log.warn("subagents: project.db did not open: {t}", .{err});
         return null;
     };
 }
@@ -352,27 +352,27 @@ fn open_db(
     defer gpa.free(path_z);
     var refusal: store.Refusal = undefined;
     const db = try store.open(.project, path_z, .read_write, &refusal);
-    // The index only speeds the worker list: a file where it cannot be made still opens.
+    // The index only speeds the subagent list: a file where it cannot be made still opens.
     store.ensure(db, store.schema.in_place.run_live, &refusal) catch |err| {
-        std.log.warn("workers: the live run index was not made: {t}", .{err});
+        std.log.warn("subagents: the live run index was not made: {t}", .{err});
     };
     return db;
 }
 
-/// Pins the worker runner binary in `<root>/.ymir/local/bin/<build id>/`, so a worker that
+/// Pins the subagent runner binary in `<root>/.ymir/local/bin/<build id>/`, so a subagent that
 /// starts after a rebuild still runs this host's build. A failure writes one stderr line and
 /// leaves the unpinned path. With no other live host on project.db, the older pins are removed.
 fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
     project.exe_len = 0;
-    const exe = h.config.worker_exe;
+    const exe = h.config.subagent_exe;
     if (exe.len == 0) return;
-    const workers_dir = paths.project_file(
+    const subagents_dir = paths.project_file(
         h.gpa,
         .native,
         root,
         .state,
     ) catch return pin_failed(exe);
-    defer h.gpa.free(workers_dir);
+    defer h.gpa.free(subagents_dir);
     const source = project.source.?;
     const stat = source.image.stat;
     var id_buffer: [128]u8 = undefined;
@@ -381,7 +381,7 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
         source,
         h.io,
         &project.exe,
-        workers_dir,
+        subagents_dir,
         exe,
         id,
         @intCast(@max(0, own_pid())),
@@ -396,7 +396,7 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
         own_pid(),
         liveness,
     ) catch return;
-    if (alone) _ = pin_module.prune(h.io, workers_dir, id);
+    if (alone) _ = pin_module.prune(h.io, subagents_dir, id);
 }
 
 /// A pid of 0 or less is not known (a host row on Windows): it counts as alive, so its
@@ -413,7 +413,7 @@ fn pin_failed(exe: []const u8) void {
     var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
     // stderr is the report: a failed write has nowhere else to go.
     stderr.interface.print(
-        "ymir-server: the worker runner {s} was not pinned; workers start from it\n",
+        "ymir-server: the subagent runner {s} was not pinned; subagents start from it\n",
         .{exe},
     ) catch |err| switch (err) {
         error.WriteFailed => return,
@@ -426,7 +426,7 @@ fn pin_failed(exe: []const u8) void {
 fn close(h: *Host, project: *Project) void {
     if (!project.open) return;
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch |err| {
-        std.log.warn("workers: the host bell row was not removed: {t}", .{err});
+        std.log.warn("subagents: the host bell row was not removed: {t}", .{err});
     };
     if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
@@ -453,11 +453,11 @@ fn serve(project: *Project) void {
         .folders = folders_of(project),
         .peer = host_peer.handle_request,
     }) catch |err| none: {
-        std.log.warn("workers: the requests were not served: {t}", .{err});
+        std.log.warn("subagents: the requests were not served: {t}", .{err});
         break :none 0;
     };
     project.scheduler.check_mail() catch |err| std.log.warn(
-        "workers: the mail check failed: {t}",
+        "subagents: the mail check failed: {t}",
         .{err},
     );
     risk_review.step(&project.scheduler, &project.heads);
@@ -496,7 +496,7 @@ fn begin_delete(
     h.pool.submit(.{
         .run = housekeeping.Job.collect,
         .context = &project.delete_job.?,
-        .token = host.token(.worker_delete, project.index, 0, 0),
+        .token = host.token(.subagent_delete, project.index, 0, 0),
     }) catch |err| switch (err) {
         error.QueueFull, error.Stopping => {
             project.delete_job.?.memory.deinit();
@@ -509,8 +509,8 @@ fn begin_delete(
 
 /// A completed selection still owns the delete slot while the loop checks and applies it.
 pub fn delete_ready(h: *Host, index: u32) void {
-    if (index >= h.workers.len) return;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len) return;
+    const project = &h.subagents[index];
     if (!project.open) return;
     const job = if (project.delete_job) |*job| job else return;
     defer {
@@ -529,11 +529,11 @@ pub fn delete_ready(h: *Host, index: u32) void {
         } };
     };
     requests.answer(&project.scheduler, arena, job.sender, job.call, reply) catch |err| {
-        std.log.warn("workers: the delete reply was not written: {t}", .{err});
+        std.log.warn("subagents: the delete reply was not written: {t}", .{err});
         requests.answer(&project.scheduler, arena, job.sender, job.call, .{
             .ok = false,
             .@"error" = housekeeping.ENCODE_FAILED,
-        }) catch |fallback| std.log.warn("workers: the delete refusal was not written: {t}", .{fallback});
+        }) catch |fallback| std.log.warn("subagents: the delete refusal was not written: {t}", .{fallback});
     };
 }
 
@@ -541,7 +541,7 @@ pub fn delete_ready(h: *Host, index: u32) void {
 pub fn on_bell(h: *Host) void {
     const bell = if (h.bell) |*b| b else return;
     h.bell_watch.drain(bell);
-    for (h.workers) |*project| {
+    for (h.subagents) |*project| {
         if (project.open) serve(project);
     }
     start_pending(h);
@@ -550,12 +550,12 @@ pub fn on_bell(h: *Host) void {
 /// The slice: timers and wait timeouts end, waiting preparations start, and the rows are
 /// read again in case a ring was lost.
 pub fn on_slice(h: *Host) void {
-    for (h.workers) |*project| {
+    for (h.subagents) |*project| {
         if (!project.open) continue;
         reap_standalone_claims(project);
         login_watch(h, &project.scheduler);
         project.scheduler.send(.tick) catch |err| std.log.warn(
-            "workers: the tick failed: {t}",
+            "subagents: the tick failed: {t}",
             .{err},
         );
         project.prep.retry(&project.scheduler);
@@ -589,7 +589,7 @@ fn purge_ended(project: *Project) void {
         .folders = folders_of(project),
         .retention_days = @import("project_settings.zig").retention_days(project.h, root),
     }) catch |err| {
-        std.log.warn("workers: the ended runs were not removed: {t}", .{err});
+        std.log.warn("subagents: the ended runs were not removed: {t}", .{err});
         return;
     };
     if (outcome.bundles_over_limit and
@@ -597,12 +597,12 @@ fn purge_ended(project: *Project) void {
     {
         project.bundle_limit_warn_at_ms = now;
         std.log.warn(
-            "workers: stored non-prunable branch bundles ({d} bytes) exceed limit ({d} bytes)",
+            "subagents: stored non-prunable branch bundles ({d} bytes) exceed limit ({d} bytes)",
             .{ outcome.bundles_remaining_bytes, branch_ledger.BUNDLE_TOTAL_BYTES_MAX },
         );
     }
     if (outcome.whole + outcome.partial > 0) std.log.info(
-        "workers: {d} ended runs removed, {d} kept their cleanup data",
+        "subagents: {d} ended runs removed, {d} kept their cleanup data",
         .{ outcome.whole, outcome.partial },
     );
 }
@@ -616,13 +616,13 @@ fn reap_standalone_claims(project: *Project) void {
         project.h.io,
         project.scheduler.clock.wall_ms(),
     ) catch |err| {
-        std.log.warn("workers: the dead runner's claims were not released: {t}", .{err});
+        std.log.warn("subagents: the dead runner's claims were not released: {t}", .{err});
         return;
     };
     for (notes) |note| ring(project, note.to);
 }
 
-/// A file login can change while a worker waits to retry. A keychain login has no file.
+/// A file login can change while a subagent waits to retry. A keychain login has no file.
 fn login_watch(h: *Host, scheduler: *Scheduler) void {
     for (scheduler.actor.entries.items) |entry| {
         if (entry.run.cause == .login and entry.run.retry_at != 0) break;
@@ -631,7 +631,7 @@ fn login_watch(h: *Host, scheduler: *Scheduler) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const prefix = "CLAUDE_CONFIG_DIR=";
-    const folder = for (h.config.worker_env) |entry| {
+    const folder = for (h.config.subagent_env) |entry| {
         if (std.mem.startsWith(u8, entry, prefix) and entry.len > prefix.len) {
             break entry[prefix.len..];
         }
@@ -643,18 +643,18 @@ fn login_watch(h: *Host, scheduler: *Scheduler) void {
 
 fn arm_slice(h: *Host) void {
     if (h.stopping) return;
-    if (h.loop.timer_after(SLICE_NS, host.token(.workers_slice, 0, 0, 0))) |_| {} else |err| {
-        std.log.warn("workers: the slice timer was not armed: {t}", .{err});
+    if (h.loop.timer_after(SLICE_NS, host.token(.subagents_slice, 0, 0, 0))) |_| {} else |err| {
+        std.log.warn("subagents: the slice timer was not armed: {t}", .{err});
     }
 }
 
 /// A preparation job of project `index` came back from the pool.
 pub fn prepared(h: *Host, index: u32, token: host.Token) void {
-    if (index >= h.workers.len) return;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len) return;
+    const project = &h.subagents[index];
     if (!project.open or !project.prep.owns(token)) return;
     project.prep.finish(&project.scheduler, token) catch |err| std.log.warn(
-        "workers: a prepared tree was not taken: {t}",
+        "subagents: a prepared tree was not taken: {t}",
         .{err},
     );
     start_pending(h);
@@ -662,20 +662,20 @@ pub fn prepared(h: *Host, index: u32, token: host.Token) void {
 
 /// A cleanup check of project `index` came back from the pool.
 pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
-    if (index >= h.workers.len) return;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len) return;
+    const project = &h.subagents[index];
     if (!project.open or !project.cleaner.owns(token)) return;
     // A lost result is checked again at a later sweep.
     project.cleaner.finish(&project.scheduler, token) catch |err| std.log.warn(
-        "workers: a cleanup check was not taken: {t}",
+        "subagents: a cleanup check was not taken: {t}",
         .{err},
     );
 }
 
 /// A head read of project `index` came back from the pool: its held review moves on now.
 pub fn head_read(h: *Host, index: u32, token: host.Token) void {
-    if (index >= h.workers.len) return;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len) return;
+    const project = &h.subagents[index];
     if (!project.open or !project.heads.owns(token)) return;
     // A read that the stop cancelled moves no review.
     if (!project.heads.finish(token)) return;
@@ -685,7 +685,7 @@ pub fn head_read(h: *Host, index: u32, token: host.Token) void {
 
 /// Answers whether a preparation, cleanup or head read job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
-    for (h.workers) |*project| {
+    for (h.subagents) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
         if (project.cleaner.busy()) return true;
@@ -706,10 +706,10 @@ pub fn project_of_session(h: *Host, session: []const u8) ?u32 {
     return null;
 }
 
-pub const StartError = error{NoWorkers} || std.mem.Allocator.Error || Scheduler.Error;
+pub const StartError = error{NoSubagents} || std.mem.Allocator.Error || Scheduler.Error;
 
 /// Admits a run that session `session` starts with `task` (and `model`; empty: the default)
-/// in project `index`. The run id goes in `buffer`. `NoWorkers`: the project has no workers.
+/// in project `index`. The run id goes in `buffer`. `NoSubagents`: the project has no subagents.
 pub fn start_run(
     h: *Host,
     index: u32,
@@ -720,8 +720,8 @@ pub fn start_run(
     step: u32,
     buffer: *[19]u8,
 ) StartError![]const u8 {
-    if (!open(h, index, .create)) return error.NoWorkers;
-    const project = &h.workers[index];
+    if (!open(h, index, .create)) return error.NoSubagents;
+    const project = &h.subagents[index];
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
     const run_id = std.mem.print(
@@ -785,7 +785,7 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
 /// runner owns its log: a ready runner gets the change as a host note and stores the event, so
 /// it has a seq and a client that subscribes again with after_seq gets it. With no ready runner
 /// (none runs, or it starts) the event goes out live with no seq; a later subscribe reads the
-/// change in its snapshot's `workers`.
+/// change in its snapshot's `subagents`.
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
@@ -796,15 +796,15 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     const depth = depth_in_actor(&project.scheduler.actor, run);
     const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
     const workflow = if (run.role == .workflow)
-        worker_info.load_workflow_for_run(arena, project.db, run) catch null
+        subagent_info.load_workflow_for_run(arena, project.db, run) catch null
     else
         null;
-    const data: protocol.WorkerUpdatedData =
-        worker_info.from_run(arena, run, depth, plan_summary, workflow);
+    const data: protocol.SubagentUpdatedData =
+        subagent_info.from_run(arena, run, depth, plan_summary, workflow);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
-        if (host.runners.send_worker_update(h, slot, &data)) return;
+        if (host.runners.send_subagent_update(h, slot, &data)) return;
         const why = "its runner did not take it";
-        std.log.warn("workers: the change of {s} goes out with no seq: " ++ why, .{run.id});
+        std.log.warn("subagents: the change of {s} goes out with no seq: " ++ why, .{run.id});
     };
     const w = h.begin();
     (struct {
@@ -812,7 +812,7 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
             host_ptr: *Host,
             out: *std.Io.Writer,
             root: []const u8,
-            update: *const protocol.WorkerUpdatedData,
+            update: *const protocol.SubagentUpdatedData,
         ) codec.EncodeError!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, root);
@@ -844,31 +844,31 @@ fn load_project_plan_summary(
     arena: std.mem.Allocator,
     plan_id: i64,
     step_n: u32,
-) ?protocol.WorkerPlanSummary {
+) ?protocol.SubagentPlanSummary {
     if (plan_id <= 0 or h.config.state_root.len == 0) return null;
     const file = paths.join(arena, .native, &.{ h.config.state_root, "planner.db" }) catch return null;
     const path = arena.dupeSentinel(u8, file, 0) catch return null;
     var refusal: store.Refusal = .{};
     var db = store.open(.planner, path, .read_only, &refusal) catch return null;
     defer db.close();
-    return worker_info.load_plan_summary(arena, db, plan_id, step_n);
+    return subagent_info.load_plan_summary(arena, db, plan_id, step_n);
 }
 
-/// What a person does to one worker over the wire.
+/// What a person does to one subagent over the wire.
 pub const Action = enum { cancel, pause, @"resume", discard };
 
-/// The run of a worker session: its project and its index in that project's scheduler.
+/// The run of a subagent session: its project and its index in that project's scheduler.
 const Found = struct { project: u32, index: u32 };
 
 /// The run whose id is `id`. A project that is not open opens when it has the run's folder.
 fn find_run(h: *Host, id: []const u8) ?Found {
-    const count = @min(h.projects.items.len, h.workers.len);
+    const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
         if (!open_for_run(h, index, entry.root, id)) continue;
-        const scheduler = &h.workers[index].scheduler;
+        const scheduler = &h.subagents[index].scheduler;
         const run = scheduler.find_or_adopt(id) catch |err| {
-            std.log.warn("workers: run {s} was not looked up: {t}", .{ id, err });
+            std.log.warn("subagents: run {s} was not looked up: {t}", .{ id, err });
             continue;
         };
         if (run) |run_index| return .{ .project = index, .index = run_index };
@@ -878,13 +878,13 @@ fn find_run(h: *Host, id: []const u8) ?Found {
 
 /// The run whose id is `id` for a resume: also an ended run that no entry holds.
 fn find_run_for_resume(h: *Host, id: []const u8) ?Found {
-    const count = @min(h.projects.items.len, h.workers.len);
+    const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
         if (!open_for_run(h, index, entry.root, id)) continue;
-        const scheduler = &h.workers[index].scheduler;
+        const scheduler = &h.subagents[index].scheduler;
         const run = scheduler.find_for_resume(id) catch |err| {
-            std.log.warn("workers: run {s} was not looked up: {t}", .{ id, err });
+            std.log.warn("subagents: run {s} was not looked up: {t}", .{ id, err });
             continue;
         };
         if (run) |run_index| return .{ .project = index, .index = run_index };
@@ -903,9 +903,9 @@ const LIST_CUT_PASSES_MAX = 64;
 pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) void {
     const arena = h.arena.allocator();
     var list = if (project_of_session(h, session)) |index|
-        read_workers(h, arena, index, session) catch |err| {
-            std.log.warn("workers: the worker list was not read: {t}", .{err});
-            return host.reply_error(h, ref, id, .internal, "the worker list was not read");
+        read_subagents(h, arena, index, session) catch |err| {
+            std.log.warn("subagents: the subagent list was not read: {t}", .{err});
+            return host.reply_error(h, ref, id, .internal, "the subagent list was not read");
         }
     else
         &.{};
@@ -913,27 +913,27 @@ pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) 
     const room = frame.MESSAGE_BYTES_MAX - REPLY_ENVELOPE_BYTES_MAX - id.len;
     for (0..LIST_CUT_PASSES_MAX) |_| {
         out.clearRetainingCapacity();
-        codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list }) catch
+        codec.encode(&out.writer, protocol.SubagentsListResult{ .subagents = list }) catch
             return host.reply_error(h, ref, id, .internal, "out of memory");
         if (out.written().len <= room) break;
         if (list.len > 0) {
             const cut = @max(1, list.len / 4);
-            std.log.info("workers: the list is over the message limit; {d} runs cut", .{cut});
+            std.log.info("subagents: the list is over the message limit; {d} runs cut", .{cut});
             list = list[cut..];
         }
-    } else return host.reply_error(h, ref, id, .internal, "the worker list is too large");
+    } else return host.reply_error(h, ref, id, .internal, "the subagent list is too large");
     host.reply_raw(h, ref, id, .result, out.written());
 }
 
-const ReadWorkersError = paths.Error || worker_info.ReadError;
+const ReadSubagentsError = paths.Error || subagent_info.ReadError;
 
 /// A list needs only the persisted summary, not a run that the scheduler can restart.
-fn read_workers(
+fn read_subagents(
     h: *Host,
     arena: std.mem.Allocator,
     index: u32,
     session: []const u8,
-) ReadWorkersError![]const protocol.WorkerInfo {
+) ReadSubagentsError![]const protocol.SubagentInfo {
     const root = h.projects.items[index].root;
     const file = try paths.project_file(arena, .native, root, .project_db);
     const path = try arena.dupeSentinel(u8, file, 0);
@@ -941,39 +941,39 @@ fn read_workers(
         const pf = try paths.join(arena, .native, &.{ h.config.state_root, "planner.db" });
         break :blk try arena.dupeSentinel(u8, pf, 0);
     } else null;
-    return worker_info.read_workers_db(arena, path, planner_path, session);
+    return subagent_info.read_subagents_db(arena, path, planner_path, session);
 }
 
 /// Finds a run across projects, opening any project that has a `project.db` so cleanup works
 /// even when the run's scratch folder was removed before restart.
 fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
     if (find_run(h, id)) |found| return found;
-    const count = @min(h.projects.items.len, h.workers.len);
+    const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
-        if (!h.workers[index].open) {
+        if (!h.subagents[index].open) {
             const db_file = paths.project_file(h.gpa, .native, entry.root, .project_db) catch continue;
             defer h.gpa.free(db_file);
             std.Io.Dir.cwd().access(h.io, db_file, .{}) catch continue;
             if (!open(h, index, .existing)) continue;
         }
-        const run = h.workers[index].scheduler.find_or_adopt(id) catch continue;
+        const run = h.subagents[index].scheduler.find_or_adopt(id) catch continue;
         if (run) |run_index| return .{ .project = index, .index = run_index };
     }
     return null;
 }
 
-/// The workers-at-once limits of the app's Settings > Workers, as a client sent them last.
+/// The subagents-at-once limits of the app's Settings > Subagents, as a client sent them last.
 /// `forced`: a change of the Settings, written over a project's limits; else only where a
 /// project has none.
 pub const SentLimits = struct { limits: limits_module.Limits, forced: bool };
 
-/// `x-ymir/subagents/limits`: the app's Settings > Workers go to kv `limits` of every open
+/// `x-ymir/subagents/limits`: the app's Settings > Subagents go to kv `limits` of every open
 /// project, where each scheduler reads them at its next step; a project that opens later gets
 /// them when it opens. A first write (`missing`) does not undo a change already sent.
 pub fn serve_limits(h: *Host, ref: host.Ref, id: []const u8, raw_params: []const u8) void {
     const arena = h.arena.allocator();
-    const params = codec.decode(protocol.XWorkerLimitsParams, arena, raw_params, null) catch {
+    const params = codec.decode(protocol.XSubagentLimitsParams, arena, raw_params, null) catch {
         return host.reply_error(h, ref, id, .invalid_params, "expected global and session");
     };
     const value: limits_module.Limits = .{
@@ -981,13 +981,13 @@ pub fn serve_limits(h: *Host, ref: host.Ref, id: []const u8, raw_params: []const
         .session = limits_module.clamp(params.session),
     };
     if (!params.missing) {
-        h.worker_limits = .{ .limits = value, .forced = true };
-    } else if (h.worker_limits == null) {
-        h.worker_limits = .{ .limits = value, .forced = false };
+        h.subagent_limits = .{ .limits = value, .forced = true };
+    } else if (h.subagent_limits == null) {
+        h.subagent_limits = .{ .limits = value, .forced = false };
     }
-    const sent = h.worker_limits.?;
-    const projects = @min(h.projects.items.len, h.workers.len);
-    for (h.workers[0..projects]) |*project| {
+    const sent = h.subagent_limits.?;
+    const projects = @min(h.projects.items.len, h.subagents.len);
+    for (h.subagents[0..projects]) |*project| {
         if (!project.open) continue;
         limits_put(project.db, sent.limits, params.missing);
     }
@@ -999,11 +999,11 @@ fn limits_put(db: db_module.Db, value: limits_module.Limits, only_if_missing: bo
         limits_module.write_missing(db, value)
     else
         limits_module.write(db, value);
-    written catch |err| std.log.warn("workers: the limits were not written: {t}", .{err});
+    written catch |err| std.log.warn("subagents: the limits were not written: {t}", .{err});
 }
 
 /// `x-ymir/subagents/cleanup`: preview (`plan`) or apply (`keep`, `retry`, `discard`) person-level
-/// cleanup decisions for one or more worker runs.
+/// cleanup decisions for one or more subagent runs.
 pub fn serve_cleanup(
     h: *Host,
     ref: host.Ref,
@@ -1011,24 +1011,24 @@ pub fn serve_cleanup(
     raw_params: []const u8,
 ) void {
     const arena = h.arena.allocator();
-    const params = codec.decode(protocol.XWorkerCleanupParams, arena, raw_params, null) catch {
+    const params = codec.decode(protocol.XSubagentCleanupParams, arena, raw_params, null) catch {
         return host.reply_error(h, ref, id, .invalid_params, "expected action and runs");
     };
     if (params.runs.len == 0) {
         return host.reply_error(h, ref, id, .invalid_params, "runs: expected at least one run id");
     }
     var ended: std.ArrayList([]const u8) = .empty;
-    var plan_items: std.ArrayList(protocol.XWorkerCleanupPlanItem) = .empty;
+    var plan_items: std.ArrayList(protocol.XSubagentCleanupPlanItem) = .empty;
     var failed: []const u8 = "";
 
     for (params.runs) |run_id| {
         const found = find_run_for_cleanup(h, run_id) orelse {
             if (failed.len == 0) {
-                failed = std.fmt.allocPrint(arena, "{s}: no such worker", .{run_id}) catch "no such worker";
+                failed = std.fmt.allocPrint(arena, "{s}: no such subagent", .{run_id}) catch "no such subagent";
             }
             continue;
         };
-        const project = &h.workers[found.project];
+        const project = &h.subagents[found.project];
         const run = project.scheduler.actor.get(found.index);
         switch (params.action) {
             .plan => {
@@ -1069,7 +1069,7 @@ pub fn serve_cleanup(
     }
     start_pending(h);
     var out: std.Io.Writer.Allocating = .init(arena);
-    codec.encode(&out.writer, protocol.XWorkerCleanupResult{
+    codec.encode(&out.writer, protocol.XSubagentCleanupResult{
         .ended = ended.items,
         .failed = failed,
         .plan = plan_items.items,
@@ -1079,7 +1079,7 @@ pub fn serve_cleanup(
 
 /// True when project `index` is open, or opens because it has the folder of run `id`.
 fn open_for_run(h: *Host, index: u32, root: []const u8, id: []const u8) bool {
-    if (h.workers[index].open) return true;
+    if (h.subagents[index].open) return true;
     const folder = paths.run_file(h.gpa, .native, root, .run, id) catch return false;
     defer h.gpa.free(folder);
     std.Io.Dir.cwd().access(h.io, folder, .{}) catch return false;
@@ -1095,10 +1095,10 @@ fn run_known(scheduler: *Scheduler, id: []const u8) Scheduler.Error!bool {
     return try row.step();
 }
 
-/// subagents/set_model {session, model?, thinking?}: the user changes a worker's model, its
-/// thinking value or both, as the reference's worker picker does (user_set_model and
-/// user_set_thinking, src/worker_host/set_model.odin:114). The texts and the order of the
-/// checks are the reference's: the model, the thinking value, then the worker. A live worker
+/// subagents/set_model {session, model?, thinking?}: the user changes a subagent's model, its
+/// thinking value or both, as the reference's subagent picker does (user_set_model and
+/// user_set_thinking, src/subagent_host/set_model.odin:114). The texts and the order of the
+/// checks are the reference's: the model, the thinking value, then the subagent. A live subagent
 /// reads the pick before its next model request; an ended one keeps it for its next resume.
 pub fn serve_set_model(
     h: *Host,
@@ -1109,7 +1109,7 @@ pub fn serve_set_model(
 ) void {
     const model_text = host.string_member(h, params, "model");
     const thinking_text = host.string_member(h, params, "thinking");
-    // reference: src/worker_host/set_model.odin:50, :115 (missing model with no thinking falls
+    // reference: src/subagent_host/set_model.odin:50, :115 (missing model with no thinking falls
     // through the model_parse("") check and refuses with `bad model "": use provider/id`).
     const effective_model: ?[]const u8 = if (model_text == null and thinking_text == null)
         ""
@@ -1140,34 +1140,34 @@ pub fn serve_set_model(
             return host.reply_error(h, ref, id, .invalid_params, why);
         };
     }
-    const count = @min(h.projects.items.len, h.workers.len);
+    const count = @min(h.projects.items.len, h.subagents.len);
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
         if (!open_for_run(h, index, entry.root, session)) continue;
-        const scheduler = &h.workers[index].scheduler;
+        const scheduler = &h.subagents[index].scheduler;
         const known = run_known(scheduler, session) catch |err| {
-            std.log.warn("workers: run {s} was not looked up: {t}", .{ session, err });
+            std.log.warn("subagents: run {s} was not looked up: {t}", .{ session, err });
             continue;
         };
         if (!known) continue;
         const arena = h.arena.allocator();
         const person = cleanup_module.PERSON;
         const why = scheduler.change_model(arena, person, session, change) catch |err| {
-            std.log.warn("workers: the model of run {s} did not change: {t}", .{ session, err });
-            return host.reply_error(h, ref, id, .internal, "the worker did not change");
+            std.log.warn("subagents: the model of run {s} did not change: {t}", .{ session, err });
+            return host.reply_error(h, ref, id, .internal, "the subagent did not change");
         };
         if (why.len > 0) return host.reply_error(h, ref, id, .conflict, why);
         return host.reply_raw(h, ref, id, .result, "{}");
     }
     const why = std.mem.print(
         &text_buffer,
-        "no worker \"{f}\"",
+        "no subagent \"{f}\"",
         .{std.zig.fmtString(session[0..@min(session.len, requests.MODEL_BYTES_MAX)])},
-    ) catch "no worker";
+    ) catch "no subagent";
     host.reply_error(h, ref, id, .not_found, why);
 }
 
-/// subagents/cancel, pause, resume or discard {session}: `session` is the worker's own session
+/// subagents/cancel, pause, resume or discard {session}: `session` is the subagent's own session
 /// (its run id). A cancel or a pause of an ended run changes nothing and succeeds.
 pub fn serve_action(
     h: *Host,
@@ -1182,22 +1182,22 @@ pub fn serve_action(
         find_run(h, session);
     const found = lookup orelse {
         if (action != .@"resume")
-            return host.reply_error(h, ref, id, .not_found, "no such worker");
-        // reference: src/worker_host/scheduler.odin:487
+            return host.reply_error(h, ref, id, .not_found, "no such subagent");
+        // reference: src/subagent_host/scheduler.odin:487
         var text_buffer: [RUN_ID_MAX + 16]u8 = undefined;
         const why = std.mem.print(
             &text_buffer,
-            "no worker \"{f}\"",
+            "no subagent \"{f}\"",
             .{std.zig.fmtString(session[0..@min(session.len, RUN_ID_MAX)])},
-        ) catch "no worker";
+        ) catch "no subagent";
         return host.reply_error(h, ref, id, .not_found, why);
     };
-    const project = &h.workers[found.project];
+    const project = &h.subagents[found.project];
     const why = act(project, h.arena.allocator(), found.index, action) catch |err| switch (err) {
         error.CleanupBusy => return host.reply_error(h, ref, id, .conflict, Scheduler.CLEANUP_BUSY),
         else => {
-            std.log.warn("workers: {t} of run {s} failed: {t}", .{ action, session, err });
-            return host.reply_error(h, ref, id, .internal, "the worker did not change");
+            std.log.warn("subagents: {t} of run {s} failed: {t}", .{ action, session, err });
+            return host.reply_error(h, ref, id, .internal, "the subagent did not change");
         },
     };
     start_pending(h);
@@ -1217,7 +1217,7 @@ fn act(
     switch (action) {
         .cancel => try cancel_run(scheduler, arena, index),
         .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
-        // A person resumes any run (reference: src/worker_host/scheduler.odin:488, :528): an
+        // A person resumes any run (reference: src/subagent_host/scheduler.odin:488, :528): an
         // ended one goes on with no text, which the actor makes its retry text; a live one
         // that is not paused or held does not change.
         .@"resume" => switch (run.state) {
@@ -1267,7 +1267,7 @@ fn ring(context: *anyopaque, who: []const u8) void {
 /// The CPU time of the processes under `run`'s live runner: its tool calls' trees.
 fn tool_cpu(context: *anyopaque, run: *const Run) ?u64 {
     const project: *Project = @ptrCast(@alignCast(context));
-    for (project.h.worker_procs) |*proc| {
+    for (project.h.subagent_procs) |*proc| {
         if (proc.state != .running or proc.project != project.index or
             !std.mem.eql(u8, proc.id(), run.id)) continue;
         return proc_tree.descendants_cpu(project.h.io, @intCast(proc.child.os.pid));
@@ -1279,14 +1279,14 @@ fn spawn(context: *anyopaque, run: *const Run) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
     if (run.id.len > RUN_ID_MAX) return fail_now(project, run, "the run id is too long");
-    for (h.worker_procs) |*proc| {
+    for (h.subagent_procs) |*proc| {
         if (proc.state != .free) continue;
         proc.* = .{ .state = .pending, .gen = host.next_gen(proc.gen), .project = project.index };
         @memcpy(proc.run_id[0..run.id.len], run.id);
         proc.run_id_len = @intCast(run.id.len);
         return;
     }
-    fail_now(project, run, "the host has no free worker process slot");
+    fail_now(project, run, "the host has no free subagent process slot");
 }
 
 /// A spawn that cannot even wait for its start ends at once (inside the scheduler's message).
@@ -1300,7 +1300,7 @@ fn fail_now(project: *Project, run: *const Run, text: []const u8) void {
 
 fn kill(context: *anyopaque, run: *const Run) void {
     const project: *Project = @ptrCast(@alignCast(context));
-    for (project.h.worker_procs) |*proc| {
+    for (project.h.subagent_procs) |*proc| {
         if (proc.state == .free or proc.project != project.index or
             !std.mem.eql(u8, proc.id(), run.id)) continue;
         switch (proc.state) {
@@ -1325,12 +1325,12 @@ fn proc_free(h: *Host, proc: *Proc) void {
     proc.start_failure = null;
 }
 
-/// Starts the asked worker runners, then ends the ones whose start failed.
+/// Starts the asked subagent runners, then ends the ones whose start failed.
 fn start_pending(h: *Host) void {
     var pass: u32 = 0;
     while (pass < START_PASSES) : (pass += 1) {
         var any = false;
-        for (h.worker_procs, 0..) |*proc, slot| {
+        for (h.subagent_procs, 0..) |*proc, slot| {
             switch (proc.state) {
                 .pending => {
                     proc_start(h, proc, @intCast(slot));
@@ -1348,7 +1348,7 @@ fn start_pending(h: *Host) void {
 }
 
 fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
-    const project = &h.workers[proc.project];
+    const project = &h.subagents[proc.project];
     if (!project.open) {
         proc.state = .free;
         return;
@@ -1371,7 +1371,7 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         source.close(h.io);
         project.source = null;
     }
-    const agent = agent_command(h.config.worker_env);
+    const agent = agent_command(h.config.subagent_env);
     if (agent == null and project.runner_exe().len == 0) {
         proc.start_failure = .no_binary;
         proc.state = .ended;
@@ -1380,12 +1380,12 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();
     const options = start_options(arena_state.allocator(), h, project, run) catch |err| {
-        std.log.debug("workers: the start options of run {s} failed: {t}", .{ run.id, err });
+        std.log.debug("subagents: the start options of run {s} failed: {t}", .{ run.id, err });
         proc.start_failure = .no_options;
         proc.state = .ended;
         return;
     };
-    proc.child.start(h.gpa, h.loop, options, host.token(.worker_child, slot, proc.gen, 0));
+    proc.child.start(h.gpa, h.loop, options, host.token(.subagent_child, slot, proc.gen, 0));
     proc.state = if (proc.child.end != null) .ended else .running;
     if (proc.state == .running and h.config.records_dir.len != 0) {
         proc.record = host.records.groups.session(
@@ -1396,7 +1396,7 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
     }
 }
 
-/// Resolves the supervisor root session id at the head of `run`'s parent chain.
+/// Resolves the orchestrator root session id at the head of `run`'s parent chain.
 fn root_session_of(project: *Project, run: *const Run) ?[]const u8 {
     var parent = run.parent;
     for (0..Actor.DEPTH_MAX) |_| {
@@ -1407,7 +1407,7 @@ fn root_session_of(project: *Project, run: *const Run) ?[]const u8 {
     return null;
 }
 
-/// A worker inherits workspace trust only from the live session at the head of its chain.
+/// A subagent inherits workspace trust only from the live session at the head of its chain.
 /// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
 fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
     const session = root_session_of(project, run) orelse return null;
@@ -1417,13 +1417,13 @@ fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
     return runner.trust_hosts;
 }
 
-/// The environment entry whose command replaces `<exe> --run --worker` (tests): its value split
+/// The environment entry whose command replaces `<exe> --run --subagent` (tests): its value split
 /// on spaces.
-const AGENT_ENV = "YMIR_WORKER_AGENT";
-/// The most words of a YMIR_WORKER_AGENT command.
+const AGENT_ENV = "YMIR_SUBAGENT_AGENT";
+/// The most words of a YMIR_SUBAGENT_AGENT command.
 const AGENT_WORDS_MAX = 64;
 
-/// The YMIR_WORKER_AGENT command of the host's environment; null: none or empty.
+/// The YMIR_SUBAGENT_AGENT command of the host's environment; null: none or empty.
 fn agent_command(env: []const []const u8) ?[]const u8 {
     for (env) |entry| {
         const value = std.mem.cutPrefix(u8, entry, AGENT_ENV ++ "=") orelse continue;
@@ -1432,8 +1432,8 @@ fn agent_command(env: []const []const u8) ?[]const u8 {
     return null;
 }
 
-/// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
-/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment, and
+/// `<exe> --run --subagent --session RUN --cwd DIR --session-db FILE [--model M]`, with
+/// `YMIR_SUBAGENT` and `YMIR_SUBAGENTS_DIR` added to the host's subagent environment, and
 /// `YMIR_STATE_DIR` when the host's `--state` named the state root.
 fn start_options(
     arena: std.mem.Allocator,
@@ -1457,7 +1457,7 @@ fn start_options(
             run_folder,
             project.scheduler.clock.wall_ms(),
         ) catch |err| {
-            std.log.warn("workers: created_paths run_folder for {s} failed: {t}", .{
+            std.log.warn("subagents: created_paths run_folder for {s} failed: {t}", .{
                 run.id,
                 err,
             });
@@ -1467,13 +1467,13 @@ fn start_options(
     const cwd = if (run.worktree and
         run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
     var argv: std.ArrayList([]const u8) = .empty;
-    if (agent_command(h.config.worker_env)) |command| {
+    if (agent_command(h.config.subagent_env)) |command| {
         var words = std.mem.splitScalar(u8, command, ' ');
         while (words.next()) |word| {
             if (argv.items.len >= AGENT_WORDS_MAX) return error.AgentTooLong;
             try argv.append(arena, word);
         }
-    } else try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--worker" });
+    } else try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--subagent" });
     try argv.appendSlice(arena, &.{
         "--session",
         run.id,
@@ -1485,11 +1485,11 @@ fn start_options(
     if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
     var env: std.ArrayList([]const u8) = .empty;
     const state_dir = h.config.state_dir;
-    for (h.config.worker_env) |entry| {
-        if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
+    for (h.config.subagent_env) |entry| {
+        if (std.mem.startsWith(u8, entry, "YMIR_SUBAGENT=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST_HOSTS=") or
-            std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=") or
+            std.mem.startsWith(u8, entry, "YMIR_SUBAGENTS_DIR=") or
             std.mem.startsWith(u8, entry, ROOT_SESSION_ENV ++ "=")) continue;
         if (state_dir.len > 0 and std.mem.startsWith(u8, entry, paths.STATE_ENV ++ "=")) continue;
         try env.append(arena, entry);
@@ -1501,12 +1501,12 @@ fn start_options(
     if (state_dir.len > 0) {
         try env.append(arena, try arena.print("{s}={s}", .{ paths.STATE_ENV, state_dir }));
     }
-    try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
+    try env.append(arena, try arena.print("YMIR_SUBAGENT={s}", .{run.id}));
     if (root_session_of(project, run)) |root_session| {
         try env.append(arena, try arena.print("{s}={s}", .{ ROOT_SESSION_ENV, root_session }));
     }
     const state = try paths.project_file(arena, .native, root, .state);
-    try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));
+    try env.append(arena, try arena.print("YMIR_SUBAGENTS_DIR={s}", .{state}));
     return .{
         .argv = argv.items,
         .env = env.items,
@@ -1519,8 +1519,8 @@ fn start_options(
 }
 
 pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
-    if (slot >= h.worker_procs.len) return;
-    const proc = &h.worker_procs[slot];
+    if (slot >= h.subagent_procs.len) return;
+    const proc = &h.subagent_procs[slot];
     if (proc.state != .running or proc.gen != gen or !proc.child.owns(ev.token)) return;
     const seen_bytes = proc.child.stdout.data.items.len;
     proc.child.handle(ev);
@@ -1533,7 +1533,7 @@ pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
 /// The runner ended: its end line (or its failure) goes to the scheduler, and the slot is free.
 fn finish(h: *Host, proc: *Proc) void {
     defer proc_free(h, proc);
-    const project = &h.workers[proc.project];
+    const project = &h.subagents[proc.project];
     if (!project.open) return;
     // A run that ended may leave a tree: the next sweep checks at once.
     project.cleaner.kick();
@@ -1553,7 +1553,7 @@ fn finish(h: *Host, proc: *Proc) void {
     if (end == .failed_start) {
         project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
             .cause = .start,
-            .@"error" = "the worker runner did not start",
+            .@"error" = "the subagent runner did not start",
         } } } });
         return;
     }
@@ -1577,7 +1577,7 @@ fn finish(h: *Host, proc: *Proc) void {
                 .call = line.usage,
             } }) catch |err| {
                 std.log.warn(
-                    "workers: the last usage of run {d} was not taken: {t}",
+                    "subagents: the last usage of run {d} was not taken: {t}",
                     .{ index, err },
                 );
             };
@@ -1637,7 +1637,7 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
 /// drift line as the run's focus signal: a limit
 /// then acts after that call. The other lines stay for `finish`.
 fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
-    const project = &h.workers[proc.project];
+    const project = &h.subagents[proc.project];
     if (!project.open) return;
     const index = project.scheduler.actor.find(proc.id()) orelse return;
     const child = &proc.child;
@@ -1651,7 +1651,7 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 .call = usage,
             } }) catch |err| {
                 std.log.warn(
-                    "workers: a usage line of run {d} was not taken: {t}",
+                    "subagents: a usage line of run {d} was not taken: {t}",
                     .{ sink.run, err },
                 );
             };
@@ -1667,7 +1667,7 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 .wait = tool.wait,
             } };
             sink.project.scheduler.send(msg) catch |err| {
-                std.log.warn("workers: activity of run {d} was not taken: {t}", .{ sink.run, err });
+                std.log.warn("subagents: activity of run {d} was not taken: {t}", .{ sink.run, err });
             };
         }
         pub fn drift(sink: @This(), line: wire.Drift) void {
@@ -1678,7 +1678,7 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 .text = line.text,
             } }) catch |err| {
                 std.log.warn(
-                    "workers: a drift line of run {d} was not taken: {t}",
+                    "subagents: a drift line of run {d} was not taken: {t}",
                     .{ sink.run, err },
                 );
             };
@@ -1722,7 +1722,7 @@ fn clip(text: []const u8) []const u8 {
 
 const testing = std.testing;
 
-test "workers table: every slot opens and closes again, and an index past the table does not" {
+test "subagents table: every slot opens and closes again, and an index past the table does not" {
     const gpa = testing.allocator;
     const io = testing.io;
     var clock: @import("../clock.zig").FakeClock = .{};
@@ -1753,7 +1753,7 @@ test "workers table: every slot opens and closes again, and an index past the ta
             .build = "",
             .clock = clock.clock(),
         },
-        .workers = table,
+        .subagents = table,
         .out = .init(gpa),
         .arena = .init(gpa),
     };
@@ -1778,7 +1778,7 @@ test "workers table: every slot opens and closes again, and an index past the ta
         try testing.expect(!table[index].open);
         try testing.expect(open(&h, @intCast(index), .existing));
     }
-    // A project past the table has no workers.
+    // A project past the table has no subagents.
     try testing.expect(!open(&h, host.PROJECTS_MAX, .create));
 }
 
@@ -1827,7 +1827,7 @@ const DeleteReceiver = struct {
                 .build = "",
                 .clock = fixture.clock.clock(),
             },
-            .workers = &fixture.project,
+            .subagents = &fixture.project,
             .out = .init(gpa),
             .arena = .init(gpa),
         };
@@ -1920,7 +1920,7 @@ const DeleteReceiver = struct {
     ) !Answer {
         var call = try io.concurrent(tool_call, .{ fixture, arena, input });
         errdefer if (call.cancel(io)) |_| {} else |err| {
-            std.log.warn("worker delete fixture: call did not finish: {t}", .{err});
+            std.log.warn("subagent delete fixture: call did not finish: {t}", .{err});
         };
         try fixture.event(BELL_TOKEN);
         on_bell(&fixture.h);
@@ -2002,7 +2002,7 @@ const HeldCleanup = struct {
     }
 };
 
-test "worker delete receiver: live delete and cleanup reservations, both caller and project folders" {
+test "subagent delete receiver: live delete and cleanup reservations, both caller and project folders" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -2073,7 +2073,7 @@ test "worker delete receiver: live delete and cleanup reservations, both caller 
     try std.Io.Dir.cwd().access(io, tree, .{});
 }
 
-test "worker delete receiver: database failure, reply failure and a committed delete" {
+test "subagent delete receiver: database failure, reply failure and a committed delete" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -2137,7 +2137,7 @@ test "worker delete receiver: database failure, reply failure and a committed de
     try testing.expectEqual(null, try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }));
 }
 
-test "worker delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
+test "subagent delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -2184,7 +2184,7 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.status_call(
         arena,
         "{id='yw_branch'}",
-    ), "yw_branch · worker · done · done: answered · " ++
+    ), "yw_branch · subagent · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
@@ -2221,7 +2221,7 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.status_call(
         arena,
         "{id='yw_missing'}",
-    ), "yw_missing · worker · done · done: answered · " ++
+    ), "yw_missing · subagent · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++

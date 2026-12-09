@@ -603,14 +603,14 @@ pub const NestedCheck = struct {
     resolved_path: []const u8 = "",
 };
 
-/// A call's answer in a batch: the gate's answer, or a worker's ask that is posted and that
+/// A call's answer in a batch: the gate's answer, or a subagent's ask that is posted and that
 /// `Gate.settle` waits for.
 pub const Posted = union(enum) {
     result: GateResult,
     pending: *anyopaque,
 };
 
-/// A batch call's bound answer: either immediate `BoundResult` or a posted worker ask.
+/// A batch call's bound answer: either immediate `BoundResult` or a posted subagent ask.
 pub const BoundPosted = union(enum) {
     result: BoundResult,
     pending: *anyopaque,
@@ -626,7 +626,7 @@ pub const Gate = struct {
         arena: std.mem.Allocator,
         call: ToolCall,
     ) BoundResult = null,
-    /// The check of a batch's call: a worker's ask is posted and not waited for, so a batch
+    /// The check of a batch's call: a subagent's ask is posted and not waited for, so a batch
     /// posts all its asks before it waits for any. Null: `check`, which waits for each ask.
     post_fn: ?*const fn (
         context: ?*anyopaque,

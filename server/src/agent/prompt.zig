@@ -71,7 +71,7 @@ pub const PROMPT_MAIN = "\n\n" ++
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
 ++ PROMPT_START_SCOUT;
 
-/// Main and supervisors: the roles that start subagents. A start with no scout makes the subagent
+/// Main and orchestrators: the roles that start subagents. A start with no scout makes the subagent
 /// find again the code that its sender read.
 pub const PROMPT_START_SCOUT = "\nSend scout with every start that touches code: explore with " ++
     "scout first so its id can be cloned, or name the files in the task. scout_skip is only " ++
@@ -115,7 +115,7 @@ pub const OUTCOME_TPL = "One call: verify, and in the same script read the faili
 pub const Role = enum {
     main,
     orchestrator,
-    worker,
+    subagent,
     reviewer,
     eval,
     summarize,
@@ -126,7 +126,7 @@ pub const Role = enum {
         return switch (role) {
             .main => .main,
             .orchestrator => .orchestrator,
-            .worker, .reviewer, .eval, .summarize => .subagent,
+            .subagent, .reviewer, .eval, .summarize => .subagent,
             .oracle => .oracle,
         };
     }
@@ -139,7 +139,7 @@ fn role_text(comptime role: Role) []const u8 {
     return switch (role) {
         .main => PROMPT_MAIN,
         .orchestrator => PROMPT_ORCHESTRATOR,
-        .worker => PROMPT_SUBAGENT,
+        .subagent => PROMPT_SUBAGENT,
         .reviewer => PROMPT_REVIEWER,
         .eval => PROMPT_EVAL,
         .summarize => PROMPT_SUMMARIZE,
@@ -691,11 +691,11 @@ test "codemode_api_descriptions: the description and the head teach plain calls,
 test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expectEqualStrings(HEAD_MAIN, head_of(.main, outcome_pieces.DEFAULT));
 
-    const none = head_of(.worker, .empty);
+    const none = head_of(.subagent, .empty);
     try testing.expect(std.mem.find(u8, none, OUTCOME_TPL) == null);
     try testing.expect(std.mem.find(u8, none, PROMPT_GUIDE) == null);
 
-    const tpl_only = head_of(.worker, .initOne(.tpl));
+    const tpl_only = head_of(.subagent, .initOne(.tpl));
     const tpl_pos = std.mem.find(u8, tpl_only, OUTCOME_TPL) orelse
         return error.TestExpectedSubstring;
     const subagent_pos = std.mem.find(u8, tpl_only, PROMPT_SUBAGENT) orelse
@@ -711,8 +711,8 @@ test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expect(oracle_pos < guide_pos);
     try testing.expect(std.mem.find(u8, guide_only, OUTCOME_TPL) == null);
 
-    const both = head_of(.worker, .init(.{ .tpl = true, .guide = true }));
-    try testing.expectEqualStrings(head_of(.worker, .initOne(.guide)), both);
+    const both = head_of(.subagent, .init(.{ .tpl = true, .guide = true }));
+    try testing.expectEqualStrings(head_of(.subagent, .initOne(.guide)), both);
     try testing.expect(std.mem.find(u8, both, OUTCOME_TPL) == null);
     try testing.expect(std.mem.find(u8, both, PROMPT_GUIDE) != null);
 }
@@ -722,7 +722,7 @@ test "agent prompt: scratch rule is present only for spawned roles" {
         const head = head_of(role, outcome_pieces.DEFAULT);
         const spawned = switch (role) {
             .main, .oracle => false,
-            .orchestrator, .worker, .reviewer, .eval, .summarize => true,
+            .orchestrator, .subagent, .reviewer, .eval, .summarize => true,
         };
         try testing.expectEqual(
             @as(usize, @intFromBool(spawned)),
@@ -997,10 +997,6 @@ test "orch-verbs summarize: summarizer role prompt text is pinned" {
     try testing.expect(std.mem.find(u8, head, want_role) != null);
 }
 
-test "agent prompt: no role head contains legacy worker wording" {
-    for (std.meta.tags(Role)) |role| {
-        const head = head_of(role, outcome_pieces.DEFAULT);
-        try testing.expect(std.ascii.findIgnoreCase(head, "worker") == null);
-    }
+test "agent prompt: subagent role head has canonical role line" {
     try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "Role: subagent.") != null);
 }

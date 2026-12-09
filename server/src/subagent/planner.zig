@@ -137,7 +137,7 @@ pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, refused: Refusal };
 }
 
-/// True for an open plan with work started: an entry, a step a worker has, or a step changed
+/// True for an open plan with work started: an entry, a step a subagent has, or a step changed
 /// since create. `plan` names the row of the plan table.
 const WORK_SQL =
     \\(EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id)
@@ -574,7 +574,7 @@ pub const Changed = struct {
 };
 
 /// Changes one step: its state, brief, owner and criterion checks. The acceptance gate:
-/// done needs every criterion checked and passed; a step's own worker may not check it.
+/// done needs every criterion checked and passed; a step's own subagent may not check it.
 /// Active and done need the step's needs ended. When a step ends and nothing is active,
 /// the first todo step that can start becomes active; when every step ended, the plan is
 /// deleted.
@@ -780,7 +780,7 @@ fn linked(plan: Plan, a: u32, b: u32) bool {
 }
 
 /// The outline with the line of step `only` and of each step linked to it; `only` 0 gives every
-/// step. A step's worker reads its own part: the rest of the list stays behind plan show.
+/// step. A step's subagent reads its own part: the rest of the list stays behind plan show.
 pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Writer.Error!void {
     var done: u32 = 0;
     for (plan.steps) |step| done += @intFromBool(ended(step.state));
@@ -826,7 +826,7 @@ pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Write
     }
 }
 
-/// The step's summary, criteria with their state, and notes: what its worker and a reviewer of
+/// The step's summary, criteria with their state, and notes: what its subagent and a reviewer of
 /// it get in their task.
 pub fn write_step_delivery(out: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
     try out.print(
@@ -1017,7 +1017,7 @@ pub fn review_verdict(db: Db, author: []const u8) Error!Verdict {
     return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
 }
 
-/// A verdict on a run with no plan step stays as long as a worker run.
+/// A verdict on a run with no plan step stays as long as a subagent run.
 const RUN_VERDICT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 
 /// The verdict of review run `author` when what it reviews is on no plan step: it belongs to
@@ -1153,7 +1153,7 @@ const TestPlanner = struct {
     }
 };
 
-test "workers planner: create activates the first step; a plan without work is replaced" {
+test "subagents planner: create activates the first step; a plan without work is replaced" {
     var t = try TestPlanner.init();
     defer t.deinit();
     const first = (try create(t.db, "/p", "s1", "First", "", &.{.{ .title = "a" }}, 10)).ok;
@@ -1193,7 +1193,7 @@ test "workers planner: create activates the first step; a plan without work is r
     )).refused);
 }
 
-test "workers planner: create puts a design step before its work step and maps the links" {
+test "subagents planner: create puts a design step before its work step and maps the links" {
     var t = try TestPlanner.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1224,7 +1224,7 @@ test "workers planner: create puts a design step before its work step and maps t
     try testing.expectEqual(Refusal.too_many_steps, too_many.refused);
 }
 
-test "workers planner: acceptance gate, checker rule, next step, and the plan ends" {
+test "subagents planner: acceptance gate, checker rule, next step, and the plan ends" {
     var t = try TestPlanner.init();
     defer t.deinit();
     const gpa = testing.allocator;
@@ -1240,7 +1240,7 @@ test "workers planner: acceptance gate, checker rule, next step, and the plan en
         Refusal.unchecked,
         (try set_step(t.db, gpa, id, 1, .{ .state = .done }, 11)).refused,
     );
-    // The step's own worker may not check it.
+    // The step's own subagent may not check it.
     try testing.expectEqual(Refusal.checker_not_allowed, (try set_step(
         t.db,
         gpa,
@@ -1291,7 +1291,7 @@ test "workers planner: acceptance gate, checker rule, next step, and the plan en
     try testing.expect(again > id);
 }
 
-test "workers planner: reviews carry a verdict; decisions are one line with evidence" {
+test "subagents planner: reviews carry a verdict; decisions are one line with evidence" {
     var t = try TestPlanner.init();
     defer t.deinit();
     const id = (try create(t.db, "/p", "s1", "Plan", "", &.{.{ .title = "a" }}, 10)).ok;
@@ -1338,7 +1338,7 @@ test "workers planner: reviews carry a verdict; decisions are one line with evid
     )).refused);
 }
 
-test "workers planner: step kind persists and a step without kind keeps today's outline" {
+test "subagents planner: step kind persists and a step without kind keeps today's outline" {
     var t = try TestPlanner.init();
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -1,5 +1,5 @@
-//! The risk review of a worker's result. At done{}, with the setting `review_risky` on, the
-//! worker classifies the diff of its checkout since the fork point (`classify`, `reasons`). A
+//! The risk review of a subagent's result. At done{}, with the setting `review_risky` on, the
+//! subagent classifies the diff of its checkout since the fork point (`classify`, `reasons`). A
 //! risky diff puts a pending review on its run. The scheduler's notice hook (`hook`) then holds
 //! the run's end notice; the host's `step` starts a read-only reviewer on the review model and
 //! releases the notice with the verdict, or with "review failed: <why>" when the reviewer fails
@@ -32,7 +32,7 @@ pub const TIMEOUT_MINUTES_DEFAULT: u32 = 15;
 pub const VERDICT_MAX = 6000;
 /// Bytes of `git diff --stat` kept: the last ones, where the summary line is.
 pub const STAT_MAX = 4000;
-/// Bytes of the worker's report line and summary given to the reviewer.
+/// Bytes of the subagent's report line and summary given to the reviewer.
 pub const REPORT_MAX = 2000;
 /// Lines read of each git list.
 const DIFF_LINES_MAX = 10_000;
@@ -62,7 +62,7 @@ pub const DiffFile = struct {
 /// The review settings of the layers (`review_risky`, `review_model`, `review_timeout`).
 pub const Settings = struct {
     on: bool = false,
-    /// Empty: unset; the worker picks the reviewer's model (`reviewer_model`).
+    /// Empty: unset; the subagent picks the reviewer's model (`reviewer_model`).
     model: []const u8 = "",
     timeout_ms: i64 = @as(i64, TIMEOUT_MINUTES_DEFAULT) * 60_000,
 };
@@ -81,7 +81,7 @@ pub const Review = struct {
     /// The checkout's HEAD after the review, when it moved past `head`; empty: it did not.
     moved: []const u8 = "",
     timeout_ms: i64 = 0,
-    /// The worker's report line and summary.
+    /// The subagent's report line and summary.
     report: []const u8 = "",
     /// The reviewer run; empty before its start.
     run: []const u8 = "",
@@ -338,14 +338,14 @@ pub fn classify(
     };
 }
 
-/// The reviewer's model when `review_model` is unset: the model of the Workers' reviewer
-/// route (`route`) when it is set and is not a Claude model, else the worker's own model
-/// (`worker`; empty: the host's default).
-pub fn reviewer_model(route: []const u8, worker: []const u8) []const u8 {
+/// The reviewer's model when `review_model` is unset: the model of the Subagents' reviewer
+/// route (`route`) when it is set and is not a Claude model, else the subagent's own model
+/// (`subagent`; empty: the host's default).
+pub fn reviewer_model(route: []const u8, subagent: []const u8) []const u8 {
     const model = std.mem.trim(u8, route, " \t\r\n");
-    if (model.len == 0) return worker;
-    if (std.ascii.findIgnoreCase(model, "claude") != null) return worker;
-    if (std.ascii.startsWithIgnoreCase(model, "anthropic")) return worker;
+    if (model.len == 0) return subagent;
+    if (std.ascii.findIgnoreCase(model, "claude") != null) return subagent;
+    if (std.ascii.startsWithIgnoreCase(model, "anthropic")) return subagent;
     return model;
 }
 
@@ -562,21 +562,21 @@ fn cut_len(text: []const u8, max: usize) usize {
     return len;
 }
 
-/// The reviewer's task: the reasons, the diff stat, the worker's report and how to answer.
-pub fn brief(arena: Allocator, worker: []const u8, review: *const Review) error{OutOfMemory}![]u8 {
+/// The reviewer's task: the reasons, the diff stat, the subagent's report and how to answer.
+pub fn brief(arena: Allocator, subagent: []const u8, review: *const Review) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    brief_write(&out.writer, worker, review) catch return error.OutOfMemory;
+    brief_write(&out.writer, subagent, review) catch return error.OutOfMemory;
     return out.written();
 }
 
 fn brief_write(
     w: *std.Io.Writer,
-    worker: []const u8,
+    subagent: []const u8,
     review: *const Review,
 ) std.Io.Writer.Error!void {
-    try w.print("Risk review of worker {s}'s change: an independent, read-only review before " ++
+    try w.print("Risk review of subagent {s}'s change: an independent, read-only review before " ++
         "its parent sees the result. Do not edit or write files, do not commit and do not start " ++
-        "workers.\n\n", .{worker});
+        "subagents.\n\n", .{subagent});
     try w.writeAll("Why this diff is risky:\n");
     for (review.reasons) |reason| try w.print("- {s}\n", .{reason});
     try w.print(
@@ -584,7 +584,7 @@ fn brief_write(
         .{ review.fork, std.mem.trim(u8, review.stat, " \t\r\n") },
     );
     const report = std.mem.trim(u8, review.report, " \t\r\n");
-    if (report.len != 0) try w.print("\nThe worker's report: {s}\n", .{report});
+    if (report.len != 0) try w.print("\nThe subagent's report: {s}\n", .{report});
     try w.writeAll("\nRead the diff (git diff ");
     try w.writeAll(review.fork);
     if (review.head.len != 0) try w.print(" {s}", .{review.head});
@@ -593,7 +593,7 @@ fn brief_write(
         "(high, medium or low) · what is wrong and why`, the most severe first; say \"no " ++
         "findings\" when there are none. End with one line: `Verdict: approve` or " ++
         "`Verdict: changes`. Your final answer is the review: it is attached to the " ++
-        "worker's result.");
+        "subagent's result.");
 }
 
 /// The line of a review: "Risk review (reasons) by model:\nverdict".
@@ -700,7 +700,7 @@ pub fn notice_of(arena: Allocator, run: *const Run) error{OutOfMemory}!Notice {
 
 fn review_verdict(answer: []const u8) ?db_module.ReviewVerdict {
     // The reviewer gives its verdict on the last line of the attached review, not in the
-    // worker's answer or in any of the notice's other prose.
+    // subagent's answer or in any of the notice's other prose.
     const text = std.mem.trimEnd(u8, answer, " \t\r\n");
     const start = if (std.mem.findScalarLast(u8, text, '\n')) |end| end + 1 else 0;
     const line = std.mem.trimStart(u8, text[start..], " \t");
@@ -770,7 +770,7 @@ pub fn step(scheduler: *Scheduler, reads: *HeadReads) void {
         const index = scheduler.held.items[i];
         step_one(scheduler, arena_state.allocator(), reads, index) catch |err| {
             std.log.warn(
-                "workers: the risk review of run {s} did not move on: {t}",
+                "subagents: the risk review of run {s} did not move on: {t}",
                 .{ scheduler.actor.get(index).id, err },
             );
         };
@@ -877,7 +877,7 @@ fn start_reviewer(
         .specialty = .review,
         .model = review.model,
         .thinking = .high,
-        .thinking_from = .workers,
+        .thinking_from = .subagents,
         .policy = run.policy,
         .security = .read_only,
         .restart = .temporary,
@@ -1112,7 +1112,7 @@ test "risk review: the brief names the reviewed range fork..head, or the fork al
     const text = try brief(arena, "w1", &review);
     try testing.expect(std.mem.find(u8, text, "git diff abc123 def456:") != null);
     try testing.expect(std.mem.find(u8, text, "- security: src/locks.zig\n") != null);
-    try testing.expect(std.mem.find(u8, text, "The worker's report: pass: 2 checks") != null);
+    try testing.expect(std.mem.find(u8, text, "The subagent's report: pass: 2 checks") != null);
     try testing.expect(std.mem.find(u8, text, "Do not edit or write files") != null);
     review.head = "";
     try testing.expect(std.mem.find(
@@ -1214,7 +1214,7 @@ fn test_scheduler(t: *db_module.TestDb, clock: clock_module.Clock, context: *u8)
     });
 }
 
-/// Writes the report request of a worker's done{} with a risky review and serves it.
+/// Writes the report request of a subagent's done{} with a risky review and serves it.
 fn report_risky(s: *Scheduler, arena: Allocator, id: []const u8) !void {
     const review: Review = .{
         .reasons = &.{"security: src/policy.zig"},
@@ -1329,7 +1329,7 @@ test "risk review: a slow head read holds only its review; the step does not wai
         };
         _ = try requests.send(s.db, testing.allocator, id, report, 2);
         _ = try requests.serve(&s);
-        try s.send(.{ .turn_ended = .{ .run = index.*, .end = .{ .done = "worker answer" } } });
+        try s.send(.{ .turn_ended = .{ .run = index.*, .end = .{ .done = "subagent answer" } } });
     }
     // The reviewers start at once on the reported head: no head read before them.
     step(&s, &reads);
@@ -1379,7 +1379,7 @@ test "risk review: a slow head read holds only its review; the step does not wai
     try testing.expect(!reads.busy());
 }
 
-// reference: src/worker_host/risk_review_test.odin:53
+// reference: src/subagent_host/risk_review_test.odin:53
 test "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it" {
     try expect_end_verdict(
         "  no findings\nVerdict: approve\n",
@@ -1388,7 +1388,7 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     );
 }
 
-// reference: src/worker_host/risk_review_test.odin:82
+// reference: src/subagent_host/risk_review_test.odin:82
 test "risk review: the host holds the end notice and stores a changes verdict" {
     const reply = "src/locks.odin:12 · high · the lock is never released\nVerdict: changes";
     try expect_end_verdict(reply, reply, .changes);
@@ -1414,11 +1414,11 @@ fn expect_end_verdict(
     const c = try s.start(try test_run("yw_c", "yw_p"));
     try s.send(.{ .turn_ended = .{
         .run = p,
-        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
     } });
     try report_risky(&s, arena, "yw_c");
     try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(c).risk_review_state);
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
     // Held: the parent hears nothing yet.
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
@@ -1432,8 +1432,8 @@ fn expect_end_verdict(
     try testing.expectEqual(run_module.Restart.temporary, reviewer.restart);
     try testing.expectEqualStrings("other-model", reviewer.model);
     try testing.expect(std.mem.find(u8, reviewer.task, "git diff f0 h1") != null);
-    // The anchor of src/worker_host/risk_review.odin:109. No reference test:
-    // git grep -n anchor a0301b53d -- 'src/worker_host/*_test.odin' finds none.
+    // The anchor of src/subagent_host/risk_review.odin:109. No reference test:
+    // git grep -n anchor a0301b53d -- 'src/subagent_host/*_test.odin' finds none.
     const anchor = "Risk review of yw_c: security: src/policy.zig";
     try testing.expectEqualStrings(anchor, reviewer.anchor);
     // A step before the reviewer's end keeps the hold.
@@ -1454,7 +1454,7 @@ fn expect_end_verdict(
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(1, mails.len);
     const tail = try arena.print(
-        "\n\nRisk review (security: src/policy.zig) by other-model:\n{s}\n\nworker answer",
+        "\n\nRisk review (security: src/policy.zig) by other-model:\n{s}\n\nsubagent answer",
         .{expected_review},
     );
     const text = mails[0].text;
@@ -1514,7 +1514,7 @@ test "risk review: a reviewer that dies or times out gives review failed, and th
     }
 }
 
-test "risk review: a cancel of a held worker stops its reviewer and sends the notice at once" {
+test "risk review: a cancel of a held subagent stops its reviewer and sends the notice at once" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1530,10 +1530,10 @@ test "risk review: a cancel of a held worker stops its reviewer and sends the no
     const c = try s.start(try test_run("yw_c", "yw_p"));
     try s.send(.{ .turn_ended = .{
         .run = p,
-        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
     } });
     try report_risky(&s, arena, "yw_c");
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
     step(&s, &reads);
     const r = try reviewer_of(&s, arena, c);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
@@ -1548,7 +1548,7 @@ test "risk review: a cancel of a held worker stops its reviewer and sends the no
     defer db_module.Mail.free_all(testing.allocator, mails);
     var notices: u32 = 0;
     for (mails) |mail| {
-        if (std.mem.find(u8, mail.text, "worker answer") == null) continue;
+        if (std.mem.find(u8, mail.text, "subagent answer") == null) continue;
         notices += 1;
         try testing.expect(std.mem.find(u8, mail.text, "review failed: cancelled") != null);
     }
@@ -1577,10 +1577,10 @@ test "risk review: a held notice survives a host restart; the review goes on and
         const c = try s.start(try test_run("yw_c", "yw_p"));
         try s.send(.{ .turn_ended = .{
             .run = p,
-            .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+            .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
         } });
         try report_risky(&s, arena, "yw_c");
-        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
         step(&s, &reads);
         try testing.expectEqual(run_module.RiskReview.running, s.actor.get(c).risk_review_state);
         try testing.expectEqual(1, s.held.items.len);
@@ -1633,11 +1633,11 @@ test "risk review: a crash between the held notice and its told mark sends the n
         const p = try s.start(try test_run("yw_p", "sup:s1"));
         const c = try s.start(try test_run("yw_c", "yw_p"));
         try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{
-            .kind = .worker,
+            .kind = .subagent,
             .arg = "yw_c",
         } } } });
         try report_risky(&s, arena, "yw_c");
-        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
         step(&s, &reads);
         const r = try reviewer_of(&s, arena, c);
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
@@ -1696,11 +1696,11 @@ test "risk review: a told mark that does not write keeps the notice held; a cras
         const p = try s.start(try test_run("yw_p", "sup:s1"));
         const c = try s.start(try test_run("yw_c", "yw_p"));
         try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{
-            .kind = .worker,
+            .kind = .subagent,
             .arg = "yw_c",
         } } } });
         try report_risky(&s, arena, "yw_c");
-        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
         step(&s, &reads);
         const r = try reviewer_of(&s, arena, c);
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
@@ -1757,11 +1757,11 @@ test "risk review: a told mark that does not write once goes with the notice at 
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const c = try s.start(try test_run("yw_c", "yw_p"));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{
-        .kind = .worker,
+        .kind = .subagent,
         .arg = "yw_c",
     } } } });
     try report_risky(&s, arena, "yw_c");
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
     step(&s, &reads);
     const r = try reviewer_of(&s, arena, c);
     try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
@@ -1779,16 +1779,16 @@ test "risk review: a told mark that does not write once goes with the notice at 
     try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
 }
 
-test "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own" {
+test "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the subagent's own" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("openai/gpt-5", reviewer_model(" openai/gpt-5\n", "a/x"));
-    // A Claude model in the route: the worker's own.
+    // A Claude model in the route: the subagent's own.
     try testing.expectEqualStrings("a/x", reviewer_model("claude-subscription/opus", "a/x"));
     try testing.expectEqualStrings("a/x", reviewer_model("x/Claude-Opus", "a/x"));
     try testing.expectEqualStrings("a/x", reviewer_model("Anthropic/m", "a/x"));
-    // No route: the worker's own; no model known: the host's default.
+    // No route: the subagent's own; no model known: the host's default.
     try testing.expectEqualStrings("a/x", reviewer_model("", "a/x"));
     try testing.expectEqualStrings("", reviewer_model("", ""));
     // The line names the model, and nothing when the host's default runs the review.
@@ -1841,7 +1841,7 @@ test "risk review: a head that moves during the review: the notice says review a
     const c = try s.start(draft);
     try s.send(.{ .turn_ended = .{
         .run = p,
-        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
     } });
     _ = try requests.send(
         s.db,
@@ -1851,7 +1851,7 @@ test "risk review: a head that moves during the review: the notice says review a
         2,
     );
     _ = try requests.serve(&s);
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "subagent answer" } } });
 
     // The reviewer reads fork..head, and a commit lands while it runs.
     settle(&s, &reads, &hold);
@@ -1877,7 +1877,7 @@ test "risk review: a head that moves during the review: the notice says review a
     const tail = try arena.print(
         "\n\nRisk review (security: src/policy.zig) by other:\nVerdict: approve\n" ++
             "Risk review covers {s}; the branch moved to {s} after it: review again before " ++
-            "merging\n\nworker answer",
+            "merging\n\nsubagent answer",
         .{ found.head[0..8], moved[0..8] },
     );
     const text = mails[0].text;

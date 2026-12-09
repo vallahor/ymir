@@ -954,20 +954,20 @@ fn is_explicit_target(queries: []const Query, path: []const u8) bool {
 
 /// Minimum needed files in a tier before parallel disk reads start.
 const LOAD_PARALLEL_MIN: usize = 8;
-/// Maximum concurrent workers reading files in a tier.
-const LOAD_WORKERS_MAX: usize = 8;
+/// Maximum concurrent pool_threads reading files in a tier.
+const LOAD_THREADS_MAX: usize = 8;
 /// Maximum files prefetched in one bounded parallel batch.
 const LOAD_BATCH_MAX: usize = 64;
-/// Retained scratch capacity per load worker between batches.
+/// Retained scratch capacity per load slot between batches.
 const LOAD_SCRATCH_RETAIN_MAX: usize = 256 * 1024;
 
 /// Minimum unparsed candidate files before parallel parse-ahead starts.
 const PARSE_PARALLEL_MIN: usize = 4;
-/// Maximum concurrent workers parsing files in one batch.
-const PARSE_WORKERS_MAX: usize = 8;
+/// Maximum concurrent pool_threads parsing files in one batch.
+const PARSE_THREADS_MAX: usize = 8;
 /// Maximum files parsed in one bounded parallel batch.
 const PARSE_BATCH_MAX: usize = 32;
-/// Retained scratch capacity per parse worker between batches.
+/// Retained scratch capacity per parse slot between batches.
 const PARSE_SCRATCH_RETAIN_MAX: usize = 256 * 1024;
 
 fn commit_read(
@@ -1043,24 +1043,24 @@ const LoadShared = struct {
     oom: std.atomic.Value(bool) = .init(false),
 };
 
-const LoadWorker = struct {
+const LoadThread = struct {
     shared: *LoadShared = undefined,
     arena: std.heap.ArenaAllocator,
     is_main: bool = false,
 
-    fn run(worker: *LoadWorker) void {
-        const shared = worker.shared;
+    fn run(slot: *LoadThread) void {
+        const shared = slot.shared;
         var disk = shared.disk;
         const tree = disk.tree();
         while (!shared.oom.load(.acquire) and !shared.stopped.load(.acquire)) {
-            if (worker.is_main and shared.scan.stopped()) {
+            if (slot.is_main and shared.scan.stopped()) {
                 shared.stopped.store(true, .release);
                 return;
             }
             const index = shared.next_index.fetchAdd(1, .monotonic);
             if (index >= shared.tasks.len) break;
             const task = shared.tasks[index];
-            const read = tree.read(worker.arena.allocator(), task.path, task.bytes_max) catch {
+            const read = tree.read(slot.arena.allocator(), task.path, task.bytes_max) catch {
                 shared.oom.store(true, .release);
                 return;
             };
@@ -1076,8 +1076,8 @@ fn load_tier_parallel(
     pending: []const usize,
 ) Allocator.Error!void {
     const cpu_count: usize = std.Thread.getCpuCount() catch 4;
-    const max_workers: usize = @min(@min(cpu_count, LOAD_WORKERS_MAX), pending.len / 2);
-    if (max_workers <= 1) {
+    const max_threads: usize = @min(@min(cpu_count, LOAD_THREADS_MAX), pending.len / 2);
+    if (max_threads <= 1) {
         for (pending) |item_index| {
             const item = &items[item_index];
             if (try load(scan, &item.source, item.explicit) == .generated) item.omitted = true;
@@ -1085,11 +1085,11 @@ fn load_tier_parallel(
         return;
     }
 
-    var workers: [LOAD_WORKERS_MAX]LoadWorker = undefined;
-    for (0..max_workers) |w| {
-        workers[w] = .{ .arena = .init(std.heap.smp_allocator) };
+    var pool_threads: [LOAD_THREADS_MAX]LoadThread = undefined;
+    for (0..max_threads) |w| {
+        pool_threads[w] = .{ .arena = .init(std.heap.smp_allocator) };
     }
-    defer for (0..max_workers) |w| workers[w].arena.deinit();
+    defer for (0..max_threads) |w| pool_threads[w].arena.deinit();
 
     var offset: usize = 0;
     while (offset < pending.len) {
@@ -1104,8 +1104,8 @@ fn load_tier_parallel(
         const batch = pending[offset..end];
         offset = end;
 
-        const worker_count = @min(max_workers, batch.len / 2);
-        if (batch.len < LOAD_PARALLEL_MIN or worker_count <= 1) {
+        const thread_count = @min(max_threads, batch.len / 2);
+        if (batch.len < LOAD_PARALLEL_MIN or thread_count <= 1) {
             for (batch) |item_index| {
                 const item = &items[item_index];
                 if (try load(scan, &item.source, item.explicit) == .generated) item.omitted = true;
@@ -1129,21 +1129,21 @@ fn load_tier_parallel(
             .tasks = tasks[0..batch.len],
             .slots = slots[0..batch.len],
         };
-        for (0..worker_count) |w| {
-            workers[w].shared = &shared;
-            workers[w].is_main = (w == 0);
+        for (0..thread_count) |w| {
+            pool_threads[w].shared = &shared;
+            pool_threads[w].is_main = (w == 0);
         }
 
-        var threads: [LOAD_WORKERS_MAX]?std.Thread = @splat(null);
-        for (1..worker_count) |w| {
-            threads[w] = std.Thread.spawn(.{}, LoadWorker.run, .{&workers[w]}) catch null;
+        var threads: [LOAD_THREADS_MAX]?std.Thread = @splat(null);
+        for (1..thread_count) |w| {
+            threads[w] = std.Thread.spawn(.{}, LoadThread.run, .{&pool_threads[w]}) catch null;
         }
-        defer for (1..worker_count) |w| {
+        defer for (1..thread_count) |w| {
             if (threads[w]) |thread| thread.join();
         };
 
-        LoadWorker.run(&workers[0]);
-        for (1..worker_count) |w| {
+        LoadThread.run(&pool_threads[0]);
+        for (1..thread_count) |w| {
             if (threads[w]) |thread| {
                 thread.join();
                 threads[w] = null;
@@ -1165,8 +1165,8 @@ fn load_tier_parallel(
             if (loaded == .generated) item.omitted = true;
         }
 
-        for (0..worker_count) |w| {
-            _ = workers[w].arena.reset(.{ .retain_with_limit = LOAD_SCRATCH_RETAIN_MAX });
+        for (0..thread_count) |w| {
+            _ = pool_threads[w].arena.reset(.{ .retain_with_limit = LOAD_SCRATCH_RETAIN_MAX });
         }
     }
 }
@@ -1251,7 +1251,7 @@ fn collect(
     return sources.items;
 }
 
-/// Clones definitions from a worker scratch arena into `arena` using one contiguous string buffer.
+/// Clones definitions from a slot scratch arena into `arena` using one contiguous string buffer.
 fn clone_defs(arena: Allocator, defs: []const Def) Allocator.Error![]const Def {
     if (defs.len == 0) return &.{};
     comptime assert(@typeInfo(Def).@"struct".field_names.len == 9);
@@ -1306,23 +1306,23 @@ const ParseShared = struct {
     oom: std.atomic.Value(bool) = .init(false),
 };
 
-const ParseWorker = struct {
+const ParseThread = struct {
     shared: *ParseShared = undefined,
     arena: std.heap.ArenaAllocator,
     is_main: bool = false,
 
-    fn run(worker: *ParseWorker) void {
-        const shared = worker.shared;
+    fn run(slot: *ParseThread) void {
+        const shared = slot.shared;
         const finder = shared.scan.finder;
         while (!shared.oom.load(.acquire) and !shared.stopped.load(.acquire)) {
-            if (worker.is_main and shared.scan.stopped()) {
+            if (slot.is_main and shared.scan.stopped()) {
                 shared.stopped.store(true, .release);
                 return;
             }
             const slot_index = shared.next_index.fetchAdd(1, .monotonic);
             if (slot_index >= shared.batch.len) break;
             const source = &shared.sources[shared.batch[slot_index]];
-            const defs = finder.defs(worker.arena.allocator(), source.path, source.data) catch {
+            const defs = finder.defs(slot.arena.allocator(), source.path, source.data) catch {
                 shared.oom.store(true, .release);
                 return;
             };
@@ -1332,7 +1332,7 @@ const ParseWorker = struct {
 };
 
 /// Parses up to `parses_max - scan.parses` unique unparsed measured candidates in deterministic
-/// order, using bounded parallel workers when enough files remain to parse.
+/// order, using bounded parallel pool_threads when enough files remain to parse.
 fn parse_sources_batch(
     scan: *Scan,
     sources: []Source,
@@ -1361,19 +1361,19 @@ fn parse_sources_batch(
     if (work.items.len == 0) return;
 
     const cpu_count: usize = std.Thread.getCpuCount() catch 4;
-    const max_workers: usize = @min(@min(cpu_count, PARSE_WORKERS_MAX), work.items.len / 2);
-    if (work.items.len < PARSE_PARALLEL_MIN or max_workers <= 1) {
+    const max_threads: usize = @min(@min(cpu_count, PARSE_THREADS_MAX), work.items.len / 2);
+    if (work.items.len < PARSE_PARALLEL_MIN or max_threads <= 1) {
         for (work.items) |index| {
             try parse_source(scan, &sources[index]);
         }
         return;
     }
 
-    var workers: [PARSE_WORKERS_MAX]ParseWorker = undefined;
-    for (0..max_workers) |w| {
-        workers[w] = .{ .arena = .init(std.heap.smp_allocator) };
+    var pool_threads: [PARSE_THREADS_MAX]ParseThread = undefined;
+    for (0..max_threads) |w| {
+        pool_threads[w] = .{ .arena = .init(std.heap.smp_allocator) };
     }
-    defer for (0..max_workers) |w| workers[w].arena.deinit();
+    defer for (0..max_threads) |w| pool_threads[w].arena.deinit();
 
     var offset: usize = 0;
     while (offset < work.items.len) {
@@ -1382,8 +1382,8 @@ fn parse_sources_batch(
         const batch = work.items[offset..end];
         offset = end;
 
-        const worker_count = @min(max_workers, batch.len / 2);
-        if (batch.len < PARSE_PARALLEL_MIN or worker_count <= 1) {
+        const thread_count = @min(max_threads, batch.len / 2);
+        if (batch.len < PARSE_PARALLEL_MIN or thread_count <= 1) {
             for (batch) |index| {
                 try parse_source(scan, &sources[index]);
             }
@@ -1397,21 +1397,21 @@ fn parse_sources_batch(
             .batch = batch,
             .slots = slots[0..batch.len],
         };
-        for (0..worker_count) |w| {
-            workers[w].shared = &shared;
-            workers[w].is_main = (w == 0);
+        for (0..thread_count) |w| {
+            pool_threads[w].shared = &shared;
+            pool_threads[w].is_main = (w == 0);
         }
 
-        var threads: [PARSE_WORKERS_MAX]?std.Thread = @splat(null);
-        for (1..worker_count) |w| {
-            threads[w] = std.Thread.spawn(.{}, ParseWorker.run, .{&workers[w]}) catch null;
+        var threads: [PARSE_THREADS_MAX]?std.Thread = @splat(null);
+        for (1..thread_count) |w| {
+            threads[w] = std.Thread.spawn(.{}, ParseThread.run, .{&pool_threads[w]}) catch null;
         }
-        defer for (1..worker_count) |w| {
+        defer for (1..thread_count) |w| {
             if (threads[w]) |thread| thread.join();
         };
 
-        ParseWorker.run(&workers[0]);
-        for (1..worker_count) |w| {
+        ParseThread.run(&pool_threads[0]);
+        for (1..thread_count) |w| {
             if (threads[w]) |thread| {
                 thread.join();
                 threads[w] = null;
@@ -1437,8 +1437,8 @@ fn parse_sources_batch(
             source.defs = if (slot.defs) |defs| try clone_defs(scan.arena, defs) else null;
         }
 
-        for (0..worker_count) |w| {
-            _ = workers[w].arena.reset(.{ .retain_with_limit = PARSE_SCRATCH_RETAIN_MAX });
+        for (0..thread_count) |w| {
+            _ = pool_threads[w].arena.reset(.{ .retain_with_limit = PARSE_SCRATCH_RETAIN_MAX });
         }
     }
 }

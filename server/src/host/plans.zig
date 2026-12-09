@@ -71,7 +71,7 @@ fn read(
                 .step = source.n,
                 .title = source.title,
                 .state = @tagName(source.state),
-                .worker = if (std.mem.startsWith(u8, source.who, "yw_")) source.who else null,
+                .subagent = if (std.mem.startsWith(u8, source.who, "yw_")) source.who else null,
             };
         }
         try rows.append(arena, .{

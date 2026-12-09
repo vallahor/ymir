@@ -1,4 +1,4 @@
-//! Coordination tests that run a worker's helper calls against a scheduler host.
+//! Coordination tests that run a subagent's helper calls against a scheduler host.
 
 const std = @import("std");
 const testing = std.testing;
@@ -74,7 +74,7 @@ test "workflow step closes on a pass result" {
     for (ids, 1..) |id, n| {
         var run: run_module.Run = .{
             .kind = .code,
-            .role = .worker,
+            .role = .subagent,
             .plan = plan_id,
             .step = @intCast(n),
         };
@@ -117,7 +117,7 @@ test "workflow step closes on a pass result" {
                 .id = case.id,
                 .session = "s_1",
                 .cwd = tree,
-                .role = .worker,
+                .role = .subagent,
                 .plan = case.plan,
             },
             .reply_timeout_ms = 10_000,
@@ -145,7 +145,7 @@ test "workflow step closes on a pass result" {
             .id = "yw_step2",
             .session = "s_1",
             .cwd = tree,
-            .role = .worker,
+            .role = .subagent,
             .plan = plan_id,
         },
         .reply_timeout_ms = 10_000,

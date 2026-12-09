@@ -18,7 +18,7 @@ const protocol = @import("../wire/protocol.zig");
 const frame = @import("../wire/frame.zig");
 const paths = @import("../platform/paths.zig");
 pub const lock = @import("lock.zig");
-const worker_info = @import("../subagent/info.zig");
+const subagent_info = @import("../subagent/info.zig");
 const highlight = @import("../syntax/highlight.zig");
 
 pub const Db = sqlite.Db;
@@ -53,7 +53,7 @@ pub fn db_path(gpa: std.mem.Allocator, root: []const u8, session: []const u8) pa
     return gpa.dupeSentinel(u8, joined, 0);
 }
 
-/// A worker run's session.db: `<root>/.ymir/local/runs/<run>/session.db`, the file the host
+/// A subagent run's session.db: `<root>/.ymir/local/runs/<run>/session.db`, the file the host
 /// gives the run's runner.
 pub fn run_db_path(gpa: std.mem.Allocator, root: []const u8, run: []const u8) paths.Error![:0]u8 {
     const folder = try paths.run_file(gpa, paths.Os.native, root, .run, run);
@@ -369,9 +369,9 @@ pub const SubscribeRead = struct {
     runner_ready: bool = false,
     /// The bytes of the request id, so that the reply stays within one message.
     reply_id_bytes: u32 = 0,
-    /// Optional project.db path for reading snapshot `workers`.
+    /// Optional project.db path for reading snapshot `subagents`.
     project_db_path: ?[:0]const u8 = null,
-    /// Optional planner.db path for enriching snapshot `workers` with `plan_summary`.
+    /// Optional planner.db path for enriching snapshot `subagents` with `plan_summary`.
     planner_db_path: ?[:0]const u8 = null,
     /// Optional highlighter for stored snapshot items without `x-ymir/highlight`.
     highlighter: ?*highlight.Highlighter = null,
@@ -679,17 +679,17 @@ fn snapshot(
     if (queue.len > 0) try w.print(",\"queue\":{s}", .{queue});
     if (request.project_db_path) |proj_db| {
         if (!request.stopped()) {
-            const workers = worker_info.read_workers_db(
+            const subagents = subagent_info.read_subagents_db(
                 arena,
                 proj_db,
                 request.planner_db_path,
                 request.session,
             ) catch &.{};
-            if (workers.len > 0) {
+            if (subagents.len > 0) {
                 const used = out.written().len + request.reply_id_bytes +
-                    SNAPSHOT_REPLY_BYTES + WORKERS_TAIL_BYTES;
+                    SNAPSHOT_REPLY_BYTES + SUBAGENTS_TAIL_BYTES;
                 const room = @as(usize, frame.MESSAGE_BYTES_MAX) -| used;
-                if (!try write_workers(arena, w, workers, room)) return .read;
+                if (!try write_subagents(arena, w, subagents, room)) return .read;
             }
         }
     }
@@ -698,8 +698,8 @@ fn snapshot(
     return .none;
 }
 
-/// The bytes after the workers member: `,"history_cursor":"<seq>"` and the closing brace.
-const WORKERS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
+/// The bytes after the subagents member: `,"history_cursor":"<seq>"` and the closing brace.
+const SUBAGENTS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
 
 /// One `session/items` page.
 pub const ItemsPage = struct {
@@ -777,42 +777,42 @@ pub fn read_items(
     return .{ .items = items.items, .next = next };
 }
 
-/// Writes `,"workers":[...]` with the newest of `workers` (start order) whose member fits in
+/// Writes `,"subagents":[...]` with the newest of `subagents` (start order) whose member fits in
 /// `room` bytes; the oldest are cut, as `subagents/list` cuts a list over the message limit.
 /// Nothing when none fits.
-/// False: a worker did not encode.
-fn write_workers(
+/// False: a subagent did not encode.
+fn write_subagents(
     arena: std.mem.Allocator,
     w: *std.Io.Writer,
-    workers: []const protocol.WorkerInfo,
+    subagents: []const protocol.SubagentInfo,
     room: usize,
 ) !bool {
     var all: std.Io.Writer.Allocating = .init(arena);
-    const ends = try arena.alloc(usize, workers.len);
-    for (workers, ends) |worker, *end| {
-        codec.encode(&all.writer, worker) catch |err| switch (err) {
+    const ends = try arena.alloc(usize, subagents.len);
+    for (subagents, ends) |subagent, *end| {
+        codec.encode(&all.writer, subagent) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             else => return false,
         };
         end.* = all.written().len;
     }
     const bytes = all.written();
-    const frame_bytes = ",\"workers\":[]".len;
-    // `first`: the oldest kept worker. Each step adds one older worker and its comma.
-    var first = workers.len;
+    const frame_bytes = ",\"subagents\":[]".len;
+    // `first`: the oldest kept subagent. Each step adds one older subagent and its comma.
+    var first = subagents.len;
     while (first > 0) {
         const start = if (first == 1) 0 else ends[first - 2];
-        const commas = workers.len - first;
+        const commas = subagents.len - first;
         if (bytes.len - start + commas + frame_bytes > room) break;
         first -= 1;
     }
-    if (first == workers.len) return true;
+    if (first == subagents.len) return true;
     if (first > 0) std.log.info(
-        "session: the snapshot workers are over the message limit; {d} oldest runs cut",
+        "session: the snapshot subagents are over the message limit; {d} oldest runs cut",
         .{first},
     );
-    try w.writeAll(",\"workers\":[");
-    for (first..workers.len) |index| {
+    try w.writeAll(",\"subagents\":[");
+    for (first..subagents.len) |index| {
         if (index > first) try w.writeByte(',');
         const start = if (index == 0) 0 else ends[index - 1];
         try w.writeAll(bytes[start..ends[index]]);

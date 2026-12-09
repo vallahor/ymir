@@ -28,7 +28,7 @@ pub fn answer_text(given: Answer) []const u8 {
 
 pub const Row = struct {
     at_ms: i64,
-    /// The worker id; empty for the main agent.
+    /// The subagent id; empty for the main agent.
     run: []const u8 = "",
     call_id: []const u8,
     tool: []const u8,
@@ -36,7 +36,7 @@ pub const Row = struct {
     action: []const u8,
     decision: Decision,
     rule: []const u8 = "",
-    /// floor, global, project, project_local, session, worker, role, mode, inline_code, sandbox.
+    /// floor, global, project, project_local, session, subagent, role, mode, inline_code, sandbox.
     layer: []const u8 = "",
     answer: Answer = .none,
     answered_by: []const u8 = "",

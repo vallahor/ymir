@@ -1,8 +1,8 @@
-//! Worker approvals (ask v2): a worker's ask goes up its chain as one row of project.db's
+//! Subagent approvals (ask v2): a subagent's ask goes up its chain as one row of project.db's
 //! `approval` table. Only this file writes the table, and no model tool calls it, so a model's
 //! text (a msg send or reply) is never an approval.
 //!
-//! - `origin`: the asking worker; its own code posts the row.
+//! - `origin`: the asking subagent; its own code posts the row.
 //! - `holder`: who may answer the row now: the origin's parent at first; a forward moves it up
 //!   the chain, to the top session (`sup:<session>`) at last.
 //! - `nonce`: the asker's secret. The asker accepts only an answer on its own row with it.
@@ -313,7 +313,7 @@ fn hand_to_model(
     try statement.bind_text(3, holder);
     _ = try statement.step();
     if (db.changes() != 1) return;
-    const text = try arena.print(ITEM_PREFIX ++ "#{d}: worker {s} asks to run {s}: {s}\n{s}\n" ++
+    const text = try arena.print(ITEM_PREFIX ++ "#{d}: subagent {s} asks to run {s}: {s}\n{s}\n" ++
         "Why: {s}\nChain: {s}\nYour policy allows it; answer with approval{{id={d}, answer=\"all" ++
         "ow\" or \"deny\", note=\"...\"}}.", .{
         row.id,
@@ -559,7 +559,7 @@ pub fn ended(db: Db, id: []const u8) Error!bool {
     return state.terminal();
 }
 
-/// Nobody can answer `holder` now: a worker that ended, or (with `unattended: deny`) a top
+/// Nobody can answer `holder` now: a subagent that ended, or (with `unattended: deny`) a top
 /// session with no live process. The note of the deny; null: the holder may still answer.
 fn unanswerable(
     db: Db,
@@ -980,11 +980,11 @@ const CARD_ANSWERS = [_]CardOption{
     .{ .label = "Deny", .choice = .deny },
 };
 
-/// The most options of a card: the answers, "One by one" and "Deny all from worker".
+/// The most options of a card: the answers, "One by one" and "Deny all from subagent".
 pub const CARD_OPTIONS_MAX = CARD_ANSWERS.len + 2;
 
 /// The options of a card of `count` asks: each answer (for a group: " (all N)"), "One by one"
-/// for a group, and "Deny all from worker W" when `deny_from` (W) has more asks queued.
+/// for a group, and "Deny all from subagent W" when `deny_from` (W) has more asks queued.
 pub fn card_options(
     arena: std.mem.Allocator,
     count: usize,
@@ -1003,7 +1003,7 @@ pub fn card_options(
     }
     if (count > 1) options.appendAssumeCapacity(.{ .label = "One by one", .choice = .one_by_one });
     if (deny_from.len > 0) options.appendAssumeCapacity(.{
-        .label = try arena.print("Deny all from worker {s}", .{deny_from}),
+        .label = try arena.print("Deny all from subagent {s}", .{deny_from}),
         .choice = .deny_from,
     });
     return options.items;
@@ -1031,13 +1031,13 @@ fn text_less(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
 }
 
-/// A row's line on a group card: the worker, what the call does and its chain.
+/// A row's line on a group card: the subagent, what the call does and its chain.
 pub fn group_line(
     arena: std.mem.Allocator,
     origin: []const u8,
     body: Body,
 ) error{OutOfMemory}![]const u8 {
-    return arena.print("\n- worker {s}: {s} (Chain: {s})", .{
+    return arena.print("\n- subagent {s}: {s} (Chain: {s})", .{
         origin,
         body.what,
         try std.mem.join(arena, CHAIN_SEPARATOR, body.chain),
@@ -1047,7 +1047,7 @@ pub fn group_line(
 /// Between two runs of a chain on a card.
 const CHAIN_SEPARATOR = " \u{2192} ";
 
-/// The top card's text: the worker, the exact actions an allow grants, what the call does,
+/// The top card's text: the subagent, the exact actions an allow grants, what the call does,
 /// the top's own rule (not the asker's words) and the chain.
 pub fn card_text(
     arena: std.mem.Allocator,
@@ -1067,7 +1067,7 @@ pub fn card_text(
         )
     else
         "No rule of this session's policy covers it.";
-    return arena.print("Allow for worker {s} ({s}): {s}?\n\n{s}\n\n{s}\nChain: {s}", .{
+    return arena.print("Allow for subagent {s} ({s}): {s}?\n\n{s}\n\n{s}\nChain: {s}", .{
         origin,
         body.tool,
         try std.mem.join(arena, ", ", body.actions),
@@ -1182,7 +1182,7 @@ fn choice_of(ans: Answer) vault.ApprovalChoice {
 /// Security invariants:
 /// - ONLY `reply_in.by == "user"` with `.allow_once` / `.allow_session` / `.allow_project`
 ///   produces an approved verdict and `.allow` decision.
-/// - `parent_model`, `hand_to_model`, worker run ids, `BY_POLICY`, `.timeout`,
+/// - `parent_model`, `hand_to_model`, subagent run ids, `BY_POLICY`, `.timeout`,
 ///   `.unattended`, and `.deny` ALWAYS fail closed regardless of policy mode.
 /// - Writes one redacted `policy_event` audit row via `audit.write_credential_egress` when
 ///   `audit_db` is present, with zero plaintext or encoded secret bytes.
@@ -1263,8 +1263,8 @@ const Tree = struct {
     t: db_module.TestDb,
     arena_state: std.heap.ArenaAllocator,
 
-    /// The top session `sup:s1` (listening when `listening`), `mid` (its worker) and
-    /// `builder` (mid's worker).
+    /// The top session `sup:s1` (listening when `listening`), `mid` (its subagent) and
+    /// `builder` (mid's subagent).
     fn init(top_listens: bool) !Tree {
         var t = try db_module.TestDb.init();
         errdefer t.deinit();
@@ -1431,13 +1431,13 @@ test "approval: the parent's code answers by its policy; an ask goes up the chai
     try testing.expectEqual(null, try reply(db, tree.arena(), up, "builder", "n3", .deny));
     const row = (try get(db, tree.arena(), up)).?;
     try testing.expectEqualStrings("sup:s1", row.holder);
-    // the top's user answers it: the card names the worker, the exact action, the top's rule and
+    // the top's user answers it: the card names the subagent, the exact action, the top's rule and
     // the chain
     const top: Holder = .{ .id = "sup:s1", .policy = &top_policy };
     const cards = try serve(db, tree.arena(), 40, top);
     try testing.expectEqual(1, cards.len);
     const text = try card_text(tree.arena(), cards[0].row.origin, cards[0].body, cards[0].rule);
-    try testing.expect(std.mem.find(u8, text, "worker builder (bash): exec npm publish?") != null);
+    try testing.expect(std.mem.find(u8, text, "subagent builder (bash): exec npm publish?") != null);
     try testing.expect(std.mem.find(
         u8,
         text,
@@ -1519,7 +1519,7 @@ test "approval: an escalated allow goes to the user or to the holder's model; a 
     const items = try db_module.mail_take(db, tree.arena(), "mid", 8);
     try testing.expectEqual(1, items.len);
     try testing.expect(std.mem.startsWith(u8, items[0].text, ITEM_PREFIX ++
-        "#2: worker builder asks"));
+        "#2: subagent builder asks"));
     try testing.expect(std.mem.find(u8, items[0].text, "Why: releases need a look") != null);
     try testing.expectEqual(0, (try take(db, tree.arena(), "mid")).len);
     try testing.expect(!try answer_held(db, 31, model, "builder", .allow, ""));
@@ -1580,7 +1580,7 @@ test "approval: unattended is a deny by default; wait posts the row" {
     try db_module.run_put(
         db,
         testing.allocator,
-        &.{ .id = "top_worker", .parent = "sup:s1", .state = .running },
+        &.{ .id = "top_subagent", .parent = "sup:s1", .state = .running },
         "s1",
         null,
     );
@@ -1592,7 +1592,7 @@ test "approval: unattended is a deny by default; wait posts the row" {
         null,
     );
     const body: Body = .{ .actions = &.{"exec make all"} };
-    const none = try begin(db, tree.arena(), 10, "top_worker", "n1", body, .deny);
+    const none = try begin(db, tree.arena(), 10, "top_subagent", "n1", body, .deny);
     try testing.expectEqual(Answer.unattended, none.answered.answer);
     try testing.expectEqualStrings(BY_POLICY, none.answered.by);
     try testing.expectEqualStrings("no user to ask", none.answered.note);
@@ -1600,12 +1600,12 @@ test "approval: unattended is a deny by default; wait posts the row" {
         "no parent to ask",
         (try begin(db, tree.arena(), 10, "orphan", "n1", body, .deny)).answered.note,
     );
-    const id = (try begin(db, tree.arena(), 10, "top_worker", "n2", body, .wait)).posted;
-    try testing.expectEqual(null, try reply(db, tree.arena(), id, "top_worker", "n2", .wait));
+    const id = (try begin(db, tree.arena(), 10, "top_subagent", "n2", body, .wait)).posted;
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "top_subagent", "n2", .wait));
     // the top's process went away while the row waits: unattended at its next look
     try testing.expectEqual(
         Answer.unattended,
-        (try reply(db, tree.arena(), id, "top_worker", "n2", .deny)).?.answer,
+        (try reply(db, tree.arena(), id, "top_subagent", "n2", .deny)).?.answer,
     );
 }
 
@@ -1617,7 +1617,7 @@ test "approval: a holder forwards to a top with no user only when its own policy
     defer tree.deinit();
     const db = tree.t.db;
     const body: Body = .{ .call = "c1", .tool = "bash", .actions = &.{"exec npm publish"} };
-    // The worker waits for a top with no user; the holder's policy does not: a deny at once.
+    // The subagent waits for a top with no user; the holder's policy does not: a deny at once.
     var holder_policy = try layers.Policy.load(
         testing.allocator,
         &.{PARENT_POLICY},
@@ -1769,8 +1769,8 @@ test "V2B: wire credential card, human-only approval, and redacted audit" {
         .port = 443,
         .placement = .query,
         .handle_id = "ymir_cred_0123456789abcdef0123456789abcdef",
-        .caller_chain = &.{ "main", "worker_1" },
-        .run_id = "worker_1",
+        .caller_chain = &.{ "main", "subagent_1" },
+        .run_id = "subagent_1",
         .call_id = "call_42",
         .reason = "MCP tool requires query placement",
         .decision = .deny_placement_not_allowed,
@@ -1884,7 +1884,7 @@ test "V2B: wire credential card, human-only approval, and redacted audit" {
     const denied_cases = [_]Reply{
         .{ .answer = .allow_once, .by = "parent_model", .note = secret },
         .{ .answer = .allow_once, .by = "auto_full", .note = secret },
-        .{ .answer = .allow_once, .by = "worker_parent", .note = secret },
+        .{ .answer = .allow_once, .by = "subagent_parent", .note = secret },
         .{ .answer = .unattended, .by = BY_POLICY, .note = "no user" },
         .{ .answer = .timeout, .by = BY_POLICY, .note = "timed out" },
         .{ .answer = .deny, .by = BY_USER, .note = "rejected by user" },

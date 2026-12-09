@@ -1,4 +1,4 @@
-//! How a worker is, for its parent, the user and the app: a phase (the top state) and a
+//! How a subagent is, for its parent, the user and the app: a phase (the top state) and a
 //! reason in that phase. The host computes it from the run row and the facts only it has
 //! (a planned retry, a call to the parent, the start's git work). Pure: no store, no clock.
 
@@ -17,7 +17,7 @@ pub const Reason = enum {
     // queued: no process yet
     /// Its first start.
     new,
-    /// A workers-at-once limit holds it.
+    /// A subagents-at-once limit holds it.
     slot,
     /// Its start's git work runs.
     preparing,
@@ -43,7 +43,7 @@ pub const Reason = enum {
     // idle: no process; it waits for something
     waiting_message,
     waiting_reply,
-    waiting_worker,
+    waiting_subagent,
     waiting_children,
     waiting_timer,
     /// The app quit with "stop and save": only a resume wakes it.
@@ -87,7 +87,7 @@ pub const Facts = struct {
     asks_parent: bool = false,
 };
 
-/// A run that should end with report{}: a plan step's worker, or a task that asks for it.
+/// A run that should end with report{}: a plan step's subagent, or a task that asks for it.
 /// A consultant answers its caller instead.
 pub fn report_expected(run: *const Run) bool {
     if (run.role == .consultant or run.role == .workflow) return false;
@@ -126,7 +126,7 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
                 .phase = .blocked,
                 .reason = .needs_answer,
             } else .{ .phase = .idle, .reason = .waiting_reply },
-            .worker, .typed => .{ .phase = .idle, .reason = .waiting_worker },
+            .subagent, .typed => .{ .phase = .idle, .reason = .waiting_subagent },
             .children => .{ .phase = .idle, .reason = .waiting_children },
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
             // A limit hold waits for a resume or the limit's release: no reason of its own.
@@ -233,27 +233,27 @@ pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!
 /// What the parent can do now; empty: nothing, the run goes on by itself.
 pub fn next(reason: Reason) []const u8 {
     return switch (reason) {
-        .slot => "it starts when a slot frees; worker limit raises the tree's limit, or cancel it",
+        .slot => "it starts when a slot frees; subagent limit raises the tree's limit, or cancel it",
         .retry_wait => "the host resumes it after a backoff; cancel it to stop",
         .report_nudge => "it was asked once to call report{}; its end comes next",
         .waiting_lock => "it waits for a claim another run holds; the holder's end or release " ++
             "frees it",
         .retrying_provider => "its runner retries the provider; steer or cancel it if this lasts",
-        .stalled => "steer it (worker steer) or cancel it",
+        .stalled => "steer it (subagent steer) or cancel it",
         .long_running => "its tool call runs long; the host checks its progress and tells " ++
             "you when it stops; steer or cancel it if it should not take this long",
-        .drifting => "read its activity; steer it back to its task (worker steer) or cancel it",
+        .drifting => "read its activity; steer it back to its task (subagent steer) or cancel it",
         .waiting_message => "a message wakes it (msg send)",
-        .paused => "resume it (worker resume)",
+        .paused => "resume it (subagent resume)",
         .no_report => "read its answer; resume it with text that asks for report{}, or accept " ++
             "the answer",
         .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
         .needs_answer => "answer its call (msg reply)",
         .reported_blocked => "read its summary; remove what blocks it and resume it, or " ++
             "reassign the work",
-        .provider => "fix the provider (login, quota, network), then worker resume",
-        .context_limit => "start a fresh worker from brief_of{id}",
-        .step_limit => "resume it to continue (worker resume)",
+        .provider => "fix the provider (login, quota, network), then subagent resume",
+        .context_limit => "start a fresh subagent from brief_of{id}",
+        .step_limit => "resume it to continue (subagent resume)",
         .limit => "read the historical error; resume it if the task still applies",
         .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the " ++
             "cause is fixed, or do the task another way",
@@ -262,7 +262,7 @@ pub fn next(reason: Reason) []const u8 {
         .@"resume",
         .working,
         .waiting_reply,
-        .waiting_worker,
+        .waiting_subagent,
         .waiting_children,
         .waiting_timer,
         .pass,
@@ -296,7 +296,7 @@ pub fn failed_reason(run: *const Run) Reason {
 
 const testing = std.testing;
 
-test "workers status: a reader takes the saved status when it fits the run's state" {
+test "subagents status: a reader takes the saved status when it fits the run's state" {
     const saved: Run = .{
         .state = .failed,
         .phase = .queued,
@@ -314,7 +314,7 @@ test "workers status: a reader takes the saved status when it fits the run's sta
     try testing.expectEqual(@as(i64, 5), read(&old, .{}).since);
 }
 
-test "workers status: the status table" {
+test "subagents status: the status table" {
     const Row = struct { run: Run, facts: Facts = .{}, phase: Phase, reason: Reason };
     const rows = [_]Row{
         .{ .run = .{}, .phase = .queued, .reason = .new },
@@ -368,8 +368,8 @@ test "workers status: the status table" {
         }, .facts = .{ .asks_parent = true }, .phase = .blocked, .reason = .needs_answer },
         .{ .run = .{
             .state = .sleeping,
-            .wait_kind = .worker,
-        }, .phase = .idle, .reason = .waiting_worker },
+            .wait_kind = .subagent,
+        }, .phase = .idle, .reason = .waiting_subagent },
         .{ .run = .{
             .state = .sleeping,
             .wait_kind = .children,
@@ -465,9 +465,9 @@ test "workers status: the status table" {
     }
 }
 
-test "workers status: the status text names the detail; next says what the parent can do" {
+test "subagents status: the status text names the detail; next says what the parent can do" {
     try expect_text(.{ .held = .tree, .held_max = 3 }, .{}, "queued: slot (tree limit 3)", "it " ++
-        "starts when a slot frees; worker limit raises the tree's limit, or cancel it");
+        "starts when a slot frees; subagent limit raises the tree's limit, or cancel it");
     const retried: Run = .{ .state = .running, .activity = .retry, .retry_n = 2, .retry_of = 4 };
     const retrying = "its runner retries the provider; steer or cancel it if this lasts";
     try expect_text(retried, .{}, "running: retrying_provider (attempt 2 of 4)", retrying);
@@ -480,7 +480,7 @@ test "workers status: the status text names the detail; next says what the paren
     try expect_text(.{ .state = .running, .nudged = true }, .{}, "running: report_nudge", "it " ++
         "was asked once to call report{}; its end comes next");
     try expect_text(.{ .state = .running, .drift = .idle }, .{}, "running: drifting (idle)", "" ++
-        "read its activity; steer it back to its task (worker steer) or cancel it");
+        "read its activity; steer it back to its task (subagent steer) or cancel it");
     const no_report = "read its answer; resume it with text that asks for report{}, or " ++
         "accept the answer";
     try expect_text(
@@ -494,12 +494,12 @@ test "workers status: the status text names the detail; next says what the paren
         "read its summary; remove what blocks it and resume it, or reassign the work");
     try expect_text(.{ .state = .done, .report = .pass }, .{}, "done: pass", "");
     try expect_text(.{ .state = .failed, .cause = .quota }, .{}, "failed: provider (quota)", "" ++
-        "fix the provider (login, quota, network), then worker resume");
+        "fix the provider (login, quota, network), then subagent resume");
     try expect_text(
         .{ .state = .failed, .cause = .context_limit },
         .{},
         "failed: context_limit",
-        "start a fresh worker from brief_of{id}",
+        "start a fresh subagent from brief_of{id}",
     );
     try expect_text(.{ .state = .cancelled }, .{}, "failed: cancelled", "");
     try expect_text(.{ .state = .cancelled, .cause = .limit }, .{}, "failed: limit", "read the " ++
@@ -510,7 +510,7 @@ test "workers status: the status text names the detail; next says what the paren
         .{ .state = .sleeping, .wait_kind = .paused },
         .{},
         "idle: paused",
-        "resume it (worker resume)",
+        "resume it (subagent resume)",
     );
     try expect_text(
         .{ .state = .sleeping, .wait_kind = .message },
@@ -526,7 +526,7 @@ test "workers status: the status text names the detail; next says what the paren
     );
 }
 
-test "workers status: a step limit end is not a provider failure" {
+test "subagents status: a step limit end is not a provider failure" {
     const wire = @import("wire.zig");
     const end: wire.End = .{
         .status = .failed,
@@ -539,7 +539,7 @@ test "workers status: a step limit end is not a provider failure" {
         .{ .state = .failed, .cause = cause },
         .{},
         "failed: step_limit",
-        "resume it to continue (worker resume)",
+        "resume it to continue (subagent resume)",
     );
     // Typed end_cause wins regardless of failure text; untyped text does not match step_limit.
     const typed_other_text: wire.End = .{

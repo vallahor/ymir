@@ -1985,7 +1985,7 @@ test "harness reference: warm shell" {
 test "harness procs: command_tail shows the model command without status_export" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const worker_wire = @import("../subagent/wire.zig");
+    const subagent_wire = @import("../subagent/wire.zig");
     const Run = @import("../subagent/run.zig").Run;
     const Status = @import("../subagent/status.zig");
     const StatusPush = @import("../subagent/status_push.zig");
@@ -2001,7 +2001,7 @@ test "harness procs: command_tail shows the model command without status_export"
         .env = fixture.env,
         .spill_dir = fixture.spill,
         .bash = BASH,
-        .worker_output = true,
+        .subagent_output = true,
     });
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
@@ -2018,14 +2018,14 @@ test "harness procs: command_tail shows the model command without status_export"
         .timeout_ns = WAIT_NS,
         .streams = .split,
     });
-    var tail_buf: [worker_wire.TOOL_TAIL_BYTES_MAX]u8 = undefined;
-    var cmd_buf: [4 * worker_wire.TOOL_CALL_BYTES_MAX]u8 = undefined;
+    var tail_buf: [subagent_wire.TOOL_TAIL_BYTES_MAX]u8 = undefined;
+    var cmd_buf: [4 * subagent_wire.TOOL_CALL_BYTES_MAX]u8 = undefined;
     var seen_call: []const u8 = "";
     const polls_max: u32 = 1000;
     for (0..polls_max) |_| {
         if (fixture.procs.command_tail(&tail_buf, &cmd_buf)) |live| {
             if (std.mem.find(u8, live.output, "ready") != null) {
-                seen_call = try arena.dupe(u8, worker_wire.short_call(live.command));
+                seen_call = try arena.dupe(u8, subagent_wire.short_call(live.command));
                 break;
             }
         }
@@ -2079,7 +2079,7 @@ test "harness procs: command_tail shows the model command without status_export"
     for (0..polls_max) |_| {
         if (fixture.procs.command_tail(&tail_buf, &cmd_buf)) |live| {
             if (std.mem.find(u8, live.output, "second") != null) {
-                second_call = try arena.dupe(u8, worker_wire.short_call(live.command));
+                second_call = try arena.dupe(u8, subagent_wire.short_call(live.command));
                 break;
             }
         }

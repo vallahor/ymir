@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
@@ -271,7 +271,7 @@ test "native workflow: parse, main branch check, and Outcome JSON round-trip" {
 }
 
 test "native workflow: plain happy path suspends while running and passes on done" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000001001";
@@ -283,7 +283,7 @@ test "native workflow: plain happy path suspends while running and passes on don
         .workflow = .plain,
         .task = "implement native plain",
         .kind = .code,
-        .name = "worker-a",
+        .name = "subagent-a",
         .model = "fast-model",
         .worktree = true,
         .now_ms = 10_000,
@@ -294,7 +294,7 @@ test "native workflow: plain happy path suspends while running and passes on don
     defer r1.deinit(gpa);
     const waited_id = switch (r1) {
         .wait => |w| blk: {
-            try testing.expectEqual(run_module.WaitKind.worker, w.kind);
+            try testing.expectEqual(run_module.WaitKind.subagent, w.kind);
             try testing.expect(w.arg.len > 0);
             break :blk w.arg;
         },
@@ -349,11 +349,11 @@ test "native workflow: plain happy path suspends while running and passes on don
 }
 
 test "native workflow: plain child failure, non-pass report, and start refusal" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
-    // 1. Child failed -> blocked(worker_failed)
+    // 1. Child failed -> blocked(subagent_failed)
     {
         var host: MockHost = .{};
         const opts: native.Options = .{
@@ -374,7 +374,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| {
-                    try testing.expectEqual(native.BlockCause.worker_failed, b.cause);
+                    try testing.expectEqual(native.BlockCause.subagent_failed, b.cause);
                     try testing.expectEqualStrings("process crashed", b.detail);
                 },
                 .passed, .reviewed => return error.TestUnexpectedResult,
@@ -384,7 +384,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
         try testing.expectEqual(@as(u32, 1), host.start_calls);
     }
 
-    // 2. Child done with status=issues -> blocked(worker_issues)
+    // 2. Child done with status=issues -> blocked(subagent_issues)
     {
         var host: MockHost = .{};
         host.complete_child(.done, .issues, "missing test", "", "feat/issues", "");
@@ -400,7 +400,7 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
         switch (res) {
             .done => |o| switch (o) {
                 .blocked => |b| {
-                    try testing.expectEqual(native.BlockCause.worker_issues, b.cause);
+                    try testing.expectEqual(native.BlockCause.subagent_issues, b.cause);
                     try testing.expectEqualStrings("missing test", b.detail);
                 },
                 .passed, .reviewed => return error.TestUnexpectedResult,
@@ -447,8 +447,8 @@ test "native workflow: plain child failure, non-pass report, and start refusal" 
     }
 }
 
-test "native workflow: solo happy path passes after worker pass, clean branch, and check ok" {
-    var tdb = try workers_db.TestDb.init();
+test "native workflow: solo happy path passes after subagent pass, clean branch, and check ok" {
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000002001";
@@ -505,7 +505,7 @@ test "native workflow: solo happy path passes after worker pass, clean branch, a
 }
 
 test "native workflow: solo check fail returns blocked check_failed" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000002002";
@@ -560,7 +560,7 @@ test "native workflow: solo check fail returns blocked check_failed" {
 }
 
 test "native workflow: solo missing check config returns blocked no_checks" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -630,7 +630,7 @@ test "native workflow: solo missing check config returns blocked no_checks" {
 }
 
 test "native workflow: solo dirty tree returns blocked dirty_tree without running check" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -667,7 +667,7 @@ test "native workflow: solo dirty tree returns blocked dirty_tree without runnin
 }
 
 test "native workflow: solo main branch returns blocked main_branch without running check" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -709,8 +709,8 @@ test "native workflow: solo main branch returns blocked main_branch without runn
     }
 }
 
-test "native workflow: solo worker failed or non-pass skips inspect_tree and run_check" {
-    var tdb = try workers_db.TestDb.init();
+test "native workflow: solo subagent failed or non-pass skips inspect_tree and run_check" {
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -725,31 +725,31 @@ test "native workflow: solo worker failed or non-pass skips inspect_tree and run
             .owner = "yw_0000000000002020",
             .state = .failed,
             .report = .none,
-            .expected = .worker_failed,
+            .expected = .subagent_failed,
         },
         .{
             .owner = "yw_0000000000002021",
             .state = .died,
             .report = .none,
-            .expected = .worker_failed,
+            .expected = .subagent_failed,
         },
         .{
             .owner = "yw_0000000000002022",
             .state = .done,
             .report = .issues,
-            .expected = .worker_issues,
+            .expected = .subagent_issues,
         },
         .{
             .owner = "yw_0000000000002023",
             .state = .done,
             .report = .blocked,
-            .expected = .worker_issues,
+            .expected = .subagent_issues,
         },
         .{
             .owner = "yw_0000000000002024",
             .state = .done,
             .report = .none,
-            .expected = .worker_issues,
+            .expected = .subagent_issues,
         },
     };
 
@@ -762,7 +762,7 @@ test "native workflow: solo worker failed or non-pass skips inspect_tree and run
             .db = tdb.db,
             .owner = c.owner,
             .workflow = .solo,
-            .task = "worker negative path",
+            .task = "subagent negative path",
             .now_ms = 20_000,
             .callbacks = host.callbacks(),
         };
@@ -771,7 +771,7 @@ test "native workflow: solo worker failed or non-pass skips inspect_tree and run
         defer r1.deinit(gpa);
         try testing.expect(r1 == .wait);
 
-        host.complete_child(c.state, c.report, "worker note", "worker err", "feat/skip", "");
+        host.complete_child(c.state, c.report, "subagent note", "subagent err", "feat/skip", "");
         var r2 = try native.step(gpa, opts);
         defer r2.deinit(gpa);
         switch (r2) {
@@ -788,7 +788,7 @@ test "native workflow: solo worker failed or non-pass skips inspect_tree and run
 }
 
 test "native workflow: solo crash recovery at every journal checkpoint converges identically" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1373,7 +1373,7 @@ test "native workflow: triggers_route_fallback enforces closed EndCause rules" {
 }
 
 test "native workflow: quota commits WIP once and starts new run on route 2" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1404,7 +1404,7 @@ test "native workflow: quota commits WIP once and starts new run on route 2" {
     defer r1.deinit(gpa);
     const child1_id = switch (r1) {
         .wait => |w| blk: {
-            try testing.expectEqual(run_module.WaitKind.worker, w.kind);
+            try testing.expectEqual(run_module.WaitKind.subagent, w.kind);
             break :blk try gpa.dupe(u8, w.arg);
         },
         else => return error.TestUnexpectedResult,
@@ -1432,7 +1432,7 @@ test "native workflow: quota commits WIP once and starts new run on route 2" {
     defer r2.deinit(gpa);
     const child2_id = switch (r2) {
         .wait => |w| blk: {
-            try testing.expectEqual(run_module.WaitKind.worker, w.kind);
+            try testing.expectEqual(run_module.WaitKind.subagent, w.kind);
             break :blk try gpa.dupe(u8, w.arg);
         },
         else => return error.TestUnexpectedResult,
@@ -1486,7 +1486,7 @@ test "native workflow: quota commits WIP once and starts new run on route 2" {
 }
 
 test "native workflow: login and content_flagged provider trigger WIP commit and route 2 fallback" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1577,7 +1577,7 @@ test "native workflow: login and content_flagged provider trigger WIP commit and
 }
 
 test "native workflow: connection and non-flagged provider do not commit WIP or change routes" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1629,7 +1629,7 @@ test "native workflow: connection and non-flagged provider do not commit WIP or 
         switch (r2) {
             .done => |o| switch (o) {
                 .blocked => |b| {
-                    try testing.expectEqual(native.BlockCause.worker_failed, b.cause);
+                    try testing.expectEqual(native.BlockCause.subagent_failed, b.cause);
                     try testing.expectEqualStrings(c.err_text, b.detail);
                 },
                 .passed, .reviewed => return error.TestUnexpectedResult,
@@ -1643,7 +1643,7 @@ test "native workflow: connection and non-flagged provider do not commit WIP or 
 }
 
 test "native workflow: wip commit failure blocks with wip_commit_failed without starting route 2" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1738,7 +1738,7 @@ test "native workflow: wip commit failure blocks with wip_commit_failed without 
 }
 
 test "native workflow: spent routes wait on reset timer up to 3 waits then block quota_exhausted" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -1769,7 +1769,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                     .callbacks = host.callbacks(),
                 });
                 defer s0.deinit(gpa);
-                try testing.expect(s0 == .wait and s0.wait.kind == .worker);
+                try testing.expect(s0 == .wait and s0.wait.kind == .subagent);
             }
             const c0 = try gpa.dupe(u8, host.latest_child_id());
             defer gpa.free(c0);
@@ -1795,7 +1795,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                 .callbacks = host.callbacks(),
             });
             defer s1.deinit(gpa);
-            try testing.expect(s1 == .wait and s1.wait.kind == .worker);
+            try testing.expect(s1 == .wait and s1.wait.kind == .subagent);
             const c1 = try gpa.dupe(u8, host.latest_child_id());
             defer gpa.free(c1);
             try testing.expectEqualStrings(
@@ -1862,7 +1862,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                     .callbacks = host.callbacks(),
                 });
                 defer woke.deinit(gpa);
-                try testing.expect(woke == .wait and woke.wait.kind == .worker);
+                try testing.expect(woke == .wait and woke.wait.kind == .subagent);
                 try testing.expectEqualStrings(
                     "feat/quota-loop",
                     host.starts[host.start_count - 1].base_branch(),
@@ -1911,7 +1911,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
             .callbacks = host.callbacks(),
         });
         defer step0.deinit(gpa);
-        try testing.expect(step0 == .wait and step0.wait.kind == .worker);
+        try testing.expect(step0 == .wait and step0.wait.kind == .subagent);
         try testing.expectEqualStrings("custom/model-only", host.starts[0].model());
         try testing.expectEqual(@as(?strategy.Effort, .medium), host.starts[0].effort);
 
@@ -1956,7 +1956,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
                     .callbacks = host.callbacks(),
                 });
                 defer wake.deinit(gpa);
-                try testing.expect(wake == .wait and wake.wait.kind == .worker);
+                try testing.expect(wake == .wait and wake.wait.kind == .subagent);
             } else {
                 switch (res) {
                     .done => |o| switch (o) {
@@ -1975,7 +1975,7 @@ test "native workflow: spent routes wait on reset timer up to 3 waits then block
 }
 
 test "native workflow: fallback crash recovery never double-commits or resumes" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 

@@ -101,8 +101,8 @@ pub const mcp = @import("mcp/root.zig");
 pub const plugin = @import("plugin/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
-pub const workers = @import("subagent/workers.zig");
-/// Durable workflows: journaled Lua orchestration above codemode on the workers actor.
+pub const subagents = @import("subagent/subagents.zig");
+/// Durable workflows: journaled Lua orchestration above codemode on the subagents actor.
 pub const workflow = @import("workflow/root.zig");
 /// Agent backends: external product clients driven with codemode as the only tool.
 pub const backend = @import("backend/root.zig");
@@ -345,7 +345,7 @@ test {
     _ = file_lock;
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");
-    _ = workers;
+    _ = subagents;
     _ = backend;
     @import("std").testing.refAllDecls(runner.runner);
     _ = runner.runner;

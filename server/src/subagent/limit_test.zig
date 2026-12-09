@@ -264,7 +264,7 @@ fn call(input: i64) run_module.Usage {
     return .{ .input = input, .output = 1, .calls = 1 };
 }
 
-test "workers limit route: one usage ask per call and per end, with run and tree totals" {
+test "subagents limit route: one usage ask per call and per end, with run and tree totals" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler();
@@ -295,8 +295,8 @@ test "workers limit route: one usage ask per call and per end, with run and tree
 }
 
 // no reference test: git grep -n -E 'depth >|DEPTH|nest' a0301b53d -- src/agent
-//   (no worker nesting limit; audit 1202 M8 found a 9-level chain)
-test "workers limit route: a worker at the fourth level cannot start a fifth" {
+//   (no subagent nesting limit; audit 1202 M8 found a 9-level chain)
+test "subagents limit route: a subagent at the fourth level cannot start a fifth" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler();
@@ -308,7 +308,7 @@ test "workers limit route: a worker at the fourth level cannot start a fifth" {
     try testing.expectError(error.LimitRefused, s.start(try new_run("yw_4", "yw_3", "work")));
     try testing.expectEqual(@as(?u32, null), s.actor.find("yw_4"));
     try testing.expectEqualStrings(
-        "workers nest at most 4 levels: yw_3 is at level 4",
+        "subagents nest at most 4 levels: yw_3 is at level 4",
         s.refused(),
     );
     // A sibling at a lower level still starts.
@@ -319,7 +319,7 @@ test "workers limit route: a worker at the fourth level cannot start a fifth" {
     _ = try s.start(reviewer);
 }
 
-test "workers limit route: with no limit plugin nothing stops for usage" {
+test "subagents limit route: with no limit plugin nothing stops for usage" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler();
@@ -329,7 +329,7 @@ test "workers limit route: with no limit plugin nothing stops for usage" {
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
-test "workers limit route: a start at any quota percentage starts without a confirm" {
+test "subagents limit route: a start at any quota percentage starts without a confirm" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -339,7 +339,7 @@ test "workers limit route: a start at any quota percentage starts without a conf
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
-test "workers limit route: a refuse keeps the worker from starting" {
+test "subagents limit route: a refuse keeps the subagent from starting" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -352,7 +352,7 @@ test "workers limit route: a refuse keeps the worker from starting" {
     _ = p;
 }
 
-test "workers limit route: each decision writes one audit row and shows its reason" {
+test "subagents limit route: each decision writes one audit row and shows its reason" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -369,7 +369,7 @@ test "workers limit route: each decision writes one audit row and shows its reas
     );
 }
 
-test "workers limit route: a stop ends the run cancelled with cause limit and the reason in error" {
+test "subagents limit route: a stop ends the run cancelled with cause limit and the reason in error" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -384,7 +384,7 @@ test "workers limit route: a stop ends the run cancelled with cause limit and th
     try testing.expectEqual(@as(u32, 1), rig.killed);
 }
 
-test "workers limit route: a hold keeps no process until the user resumes" {
+test "subagents limit route: a hold keeps no process until the user resumes" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -401,7 +401,7 @@ test "workers limit route: a hold keeps no process until the user resumes" {
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
-test "workers limit route: a hold at a start keeps the run queued; only a stop at a start is a refuse" {
+test "subagents limit route: a hold at a start keeps the run queued; only a stop at a start is a refuse" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -430,7 +430,7 @@ test "workers limit route: a hold at a start keeps the run queued; only a stop a
     try testing.expectEqualStrings("", s.actor.get(h).@"error");
 }
 
-test "workers limit route: a held run is asked again after its period; a continue releases it" {
+test "subagents limit route: a held run is asked again after its period; a continue releases it" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("once", ONCE_SOURCE);
@@ -457,7 +457,7 @@ test "workers limit route: a held run is asked again after its period; a continu
     try testing.expectEqual(@as(usize, 3), try rig.audit_count("yw_w"));
 }
 
-test "workers limit route: a re-check that still holds keeps the run asleep" {
+test "subagents limit route: a re-check that still holds keeps the run asleep" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -474,7 +474,7 @@ test "workers limit route: a re-check that still holds keeps the run asleep" {
     try testing.expectEqualStrings("cap/tokens hold: over 50 tokens", s.actor.get(w).@"error");
 }
 
-test "workers limit route: a failed limit call continues with an error line" {
+test "subagents limit route: a failed limit call continues with an error line" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -493,7 +493,7 @@ test "workers limit route: a failed limit call continues with an error line" {
     try testing.expect(std.mem.find(u8, rows[rows.len - 1], "\"failed\":true") != null);
 }
 
-test "workers limit route: when two plugins answer, the strictest wins" {
+test "subagents limit route: when two plugins answer, the strictest wins" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -529,7 +529,7 @@ fn since(start: std.Io.Timestamp) u64 {
     return @intCast(start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds);
 }
 
-test "workers limit route: the parts of one limit round trip (Debug timing)" {
+test "subagents limit route: the parts of one limit round trip (Debug timing)" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -555,7 +555,7 @@ test "workers limit route: the parts of one limit round trip (Debug timing)" {
         .run = "yw_w",
         .session = "s1",
         .parent = "sup:s1",
-        .worker = "",
+        .subagent = "",
         .model = "m",
         .point = .call,
         .call = count,
@@ -623,7 +623,7 @@ test "workers limit route: the parts of one limit round trip (Debug timing)" {
     });
 }
 
-test "workers limit route: the persisted limit round trip (Debug timing)" {
+test "subagents limit route: the persisted limit round trip (Debug timing)" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);

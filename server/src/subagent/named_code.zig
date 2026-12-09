@@ -1,4 +1,4 @@
-//! Named source for the first worker request. Only coordinates cross the start boundary.
+//! Named source for the first subagent request. Only coordinates cross the start boundary.
 const std = @import("std");
 const explore = @import("../harness/explore.zig");
 const scout = @import("start_scout.zig");
@@ -205,11 +205,11 @@ pub fn notice(
     }
     if (p.bytes.items.len == 0) {
         if (p.denied) return "[named code omitted: read not admitted]";
-        if (p.base.len != 0) return "[named code unavailable at worker base]";
+        if (p.base.len != 0) return "[named code unavailable at subagent base]";
         return "";
     }
     if (!std.mem.eql(u8, p.base, try head(arena, ctx.scout.io, cwd))) {
-        return "[named code omitted: worker base changed during start]";
+        return "[named code omitted: subagent base changed during start]";
     }
     if (p.cut) try p.bytes.appendSlice(arena, CUT);
     try p.bytes.appendSlice(arena, TAIL);

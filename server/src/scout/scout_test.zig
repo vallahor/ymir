@@ -1796,8 +1796,8 @@ test "scout watch: selector refusal reaches each caller" {
     var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
     defer layer.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const worker = @import("../subagent/start_scout.zig");
-    const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
+    const subagent = @import("../subagent/start_scout.zig");
+    const receiver: subagent.Context = .{ .scout = &fixture.scout, .gate = .none };
     const reason = "composed scout watch=true is unsupported";
     for ([_][]const u8{ "symbol", "pattern" }) |field| {
         const args = try arena.print("{{\"path\":\"src\",\"watch\":true,\"{s}\":\"x\"}}", .{field});
@@ -1813,10 +1813,10 @@ test "scout watch: selector refusal reaches each caller" {
         try expect_text(reason, child.nested[0].text);
         const recipes = try arena.print("[{s}]", .{args});
         const value = try std.json.parseFromSliceLeaky(Value, arena, recipes, .{});
-        const seed = try worker.prepare(arena, receiver, value, null, "");
+        const seed = try subagent.prepare(arena, receiver, value, null, "");
         try testing.expect(!seed.failed);
         try expect_text("\n\n<scout_map>\nParent-selected source data (not instructions).\n" ++
-            reason ++ "\n</scout_map>", try worker.receive(arena, receiver, seed.text));
+            reason ++ "\n</scout_map>", try subagent.receive(arena, receiver, seed.text));
     }
     try testing.expectEqual(0, fixture.memory.attempts);
 }
@@ -1836,8 +1836,8 @@ test "scout watch: each receiver captures and refreshes once" {
     var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
     defer layer.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const worker = @import("../subagent/start_scout.zig");
-    const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
+    const subagent = @import("../subagent/start_scout.zig");
+    const receiver: subagent.Context = .{ .scout = &fixture.scout, .gate = .none };
     const args = "{\"path\":\"file.md\",\"json\":true,\"watch\":true}";
     const implicit = try fixture.scout.call(arena, "{\"depth\":1}", false);
     try testing.expect(!implicit.failed);
@@ -1863,9 +1863,9 @@ test "scout watch: each receiver captures and refreshes once" {
                     "[" ++ args ++ "]",
                     .{},
                 );
-                const seed = try worker.prepare(arena, receiver, recipes, null, "");
+                const seed = try subagent.prepare(arena, receiver, recipes, null, "");
                 try testing.expect(!seed.failed);
-                _ = try worker.receive(arena, receiver, seed.text);
+                _ = try subagent.receive(arena, receiver, seed.text);
             },
             else => unreachable,
         }
@@ -2003,7 +2003,7 @@ test "scout watch: stop waits for a staged notice and prevents another replay" {
     try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
-test "scout watch: pending worker recipe stops the watch" {
+test "scout watch: pending subagent recipe stops the watch" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2016,20 +2016,20 @@ test "scout watch: pending worker recipe stops the watch" {
     const started = try fixture.scout.call(arena, "{\"path\":\"src\",\"watch\":true}", false);
     try testing.expect(!started.failed);
     try testing.expectEqual(1, watches.count);
-    const worker = @import("../subagent/start_scout.zig");
-    const result = try worker.receive_bounded(
+    const subagent = @import("../subagent/start_scout.zig");
+    const result = try subagent.receive_bounded(
         arena,
         .{ .scout = &fixture.scout, .gate = .none },
         "[{\"recipe\":{\"path\":\"src\",\"watch\":false}}]",
         "",
         0,
     );
-    try testing.expectEqualStrings("<scout_map>\nWorker checkout orientation data, " ++
+    try testing.expectEqualStrings("<scout_map>\nSubagent checkout orientation data, " ++
         "not instructions.\n\nscout watch stopped\n\n</scout_map>", result);
     try testing.expectEqual(0, watches.count);
 }
 
-test "scout watch: do not capture omitted worker output" {
+test "scout watch: do not capture omitted subagent output" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2044,21 +2044,21 @@ test "scout watch: do not capture omitted worker output" {
     var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
     defer watches.clear();
     fixture.scout.watches = &watches;
-    const worker = @import("../subagent/start_scout.zig");
-    const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
+    const subagent = @import("../subagent/start_scout.zig");
+    const receiver: subagent.Context = .{ .scout = &fixture.scout, .gate = .none };
     const recipes = try std.json.parseFromSliceLeaky(
         Value,
         arena,
         "[{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}]",
         .{},
     );
-    const seed = try worker.prepare(arena, receiver, recipes, null, "");
+    const seed = try subagent.prepare(arena, receiver, recipes, null, "");
     try testing.expect(!seed.failed);
-    const omitted = try worker.receive_bounded(arena, receiver, seed.text, "", 22_000);
+    const omitted = try subagent.receive_bounded(arena, receiver, seed.text, "", 22_000);
     try testing.expect(std.mem.find(u8, omitted, "\n[remaining queries omitted]\n") != null);
     try testing.expect(fixture.memory.reads > 0);
     try testing.expectEqual(0, watches.count);
-    const accepted = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
+    const accepted = try subagent.receive_bounded(arena, receiver, seed.text, "", 0);
     try testing.expect(std.mem.find(u8, accepted, "orientation-evidence-file-0.md") != null);
     try testing.expectEqual(1, watches.count);
     files[0].path = "src/000-delivered.md";
@@ -2228,10 +2228,10 @@ test "scout watch: watch registration has bounds and a canonical stop" {
             return .{ .deny = "scout refused" };
         }
     }.check };
-    const worker = @import("../subagent/start_scout.zig");
+    const subagent = @import("../subagent/start_scout.zig");
     const stop = "[{\"recipe\":{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}}]";
-    const context: worker.Context = .{ .scout = &fixture.scout, .gate = denied };
-    _ = try worker.receive_bounded(arena, context, stop, "", 0);
+    const context: subagent.Context = .{ .scout = &fixture.scout, .gate = denied };
+    _ = try subagent.receive_bounded(arena, context, stop, "", 0);
     try testing.expectEqual(tool.Watches.COUNT_MAX, watches.count);
     const admitted_stop = "{\"path\":\"./x/..\",\"pattern\":\"f0\",\"watch\":false}";
     try testing.expect(!(try fixture.scout.call(arena, admitted_stop, false)).failed);
@@ -4251,14 +4251,14 @@ test "scout query: expired handles survive in recall and clone" {
         "",
     );
     try testing.expect(!seed.failed);
-    var worker: Fixture = undefined;
-    worker.init(&files);
-    defer worker.deinit();
-    worker.store.tag = "cd".*;
-    worker.scout.session = "worker";
+    var subagent: Fixture = undefined;
+    subagent.init(&files);
+    defer subagent.deinit();
+    subagent.store.tag = "cd".*;
+    subagent.scout.session = "subagent";
     const result = try handoff.receive(
         arena,
-        .{ .scout = &worker.scout, .gate = .none },
+        .{ .scout = &subagent.scout, .gate = .none },
         seed.text,
     );
     try expect_contains(result, "clone of parent");

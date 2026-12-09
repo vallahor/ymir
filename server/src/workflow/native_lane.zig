@@ -100,7 +100,7 @@ const LaneWorkInput = struct {
 };
 
 const ReworkReason = enum {
-    worker_issues,
+    subagent_issues,
     check_failed,
     missing_red_green,
     review_changes_requested,
@@ -249,7 +249,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
     const rework_max = r.opts.rework_max;
 
     while (rework_used <= rework_max) {
-        // 1. Accept worker terminal state and report status.
+        // 1. Accept subagent terminal state and report status.
         if (current_work.refused.len > 0) {
             return blocked_result(r.gpa, .refused, current_work.refused);
         }
@@ -261,7 +261,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
                     current_work.result,
                     @tagName(current_work.state),
                 );
-                return blocked_result(r.gpa, .worker_failed, detail);
+                return blocked_result(r.gpa, .subagent_failed, detail);
             },
         }
 
@@ -271,7 +271,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
                 const detail = first_non_empty(
                     current_work.result,
                     current_work.@"error",
-                    "worker reported issues",
+                    "subagent reported issues",
                 );
                 if (can_rework(r, rework_used, rework_max)) {
                     rework_used += 1;
@@ -285,7 +285,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
                         work_routes,
                         current_work.child_id,
                         rework_used,
-                        .worker_issues,
+                        .subagent_issues,
                         msg,
                     )) {
                         .done => |w| w,
@@ -298,7 +298,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
                 const cause: BlockCause = if (rework_used > 0)
                     .rework_exhausted
                 else
-                    .worker_issues;
+                    .subagent_issues;
                 return blocked_result(r.gpa, cause, detail);
             },
             .blocked, .none => {
@@ -307,7 +307,7 @@ pub fn run_with_policy(r: *Runner, policy: LanePolicy) Allocator.Error!StepResul
                     current_work.@"error",
                     @tagName(current_work.report),
                 );
-                return blocked_result(r.gpa, .worker_issues, detail);
+                return blocked_result(r.gpa, .subagent_issues, detail);
             },
         }
 
@@ -571,7 +571,7 @@ fn build_review_task(
     const tip = if (work.head.len > 0) work.head else "HEAD";
     return std.fmt.allocPrint(
         arena,
-        "Review branch {s} at tip {s} (risk: {s}). Worker summary: {s}",
+        "Review branch {s} at tip {s} (risk: {s}). Subagent summary: {s}",
         .{
             if (branch.len > 0) branch else work.branch,
             tip,
@@ -797,7 +797,7 @@ fn run_child_step(
             }
         }
         return .{ .wait = .{
-            .kind = .worker,
+            .kind = .subagent,
             .arg = try r.gpa.dupe(u8, child_id),
             .until_ms = 0,
         } };
@@ -1209,7 +1209,7 @@ fn run_rework_step(
             .failed => |msg| return .{ .failed = msg },
         }
         return .{ .wait = .{
-            .kind = .worker,
+            .kind = .subagent,
             .arg = try r.gpa.dupe(u8, active_child),
             .until_ms = 0,
         } };
@@ -1233,7 +1233,7 @@ fn maybe_send_steers(
             }
         },
         .level_2 => {
-            // Level 2 parent notice is sent at most once for the worker run.
+            // Level 2 parent notice is sent at most once for the subagent run.
             switch (try ensure_steer_sent(r, 0, child_id, .drift_level_2, status)) {
                 .ok => {},
                 .failed => |msg| return .{ .failed = msg },
@@ -1360,10 +1360,10 @@ fn format_steer_message(
 ) Allocator.Error!native.SteerMessage {
     return switch (kind) {
         .drift_level_1 => .{
-            .recipient = .worker,
+            .recipient = .subagent,
             .kind = .drift_level_1,
             .target_run = child_id,
-            .worker_run = child_id,
+            .subagent_run = child_id,
             .text = if (status.drift_text.len > 0)
                 try std.fmt.allocPrint(
                     r.arena,
@@ -1383,25 +1383,25 @@ fn format_steer_message(
             .recipient = .parent,
             .kind = .drift_level_2,
             .target_run = if (r.opts.parent.len > 0) r.opts.parent else r.opts.owner,
-            .worker_run = child_id,
+            .subagent_run = child_id,
             .text = if (status.drift_text.len > 0)
                 try std.fmt.allocPrint(
                     r.arena,
-                    "[ymir focus] worker {s} drifts ({s}, level 2): {s}",
+                    "[ymir focus] subagent {s} drifts ({s}, level 2): {s}",
                     .{ child_id, @tagName(status.drift), status.drift_text },
                 )
             else
                 try std.fmt.allocPrint(
                     r.arena,
-                    "[ymir focus] worker {s} drifts ({s}, level 2).",
+                    "[ymir focus] subagent {s} drifts ({s}, level 2).",
                     .{ child_id, @tagName(status.drift) },
                 ),
         },
         .turn_budget => .{
-            .recipient = .worker,
+            .recipient = .subagent,
             .kind = .turn_budget,
             .target_run = child_id,
-            .worker_run = child_id,
+            .subagent_run = child_id,
             .text = try std.fmt.allocPrint(
                 r.arena,
                 "Turn budget warning: {d} of {d} turns used. " ++

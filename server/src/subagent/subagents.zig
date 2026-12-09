@@ -1,4 +1,4 @@
-//! Workers: runs, the scheduler actor, mail and calls, claims, and plans with acceptance.
+//! Subagents: runs, the scheduler actor, mail and calls, claims, and plans with acceptance.
 
 pub const run = @import("run.zig");
 pub const subagent = @import("subagent.zig");

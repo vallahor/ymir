@@ -385,7 +385,7 @@ fn title_line(text: []const u8) []const u8 {
 
 // ---- the host side ---------------------------------------------------------------------
 // The host's loop thread writes and reads the rows on the project's open project.db, the
-// workers' connection. A failed write leaves the row as it was and logs: the list then shows
+// subagents' connection. A failed write leaves the row as it was and logs: the list then shows
 // older facts, nothing breaks.
 
 const host = @import("host.zig");
@@ -403,10 +403,10 @@ comptime {
     assert(ID_BYTES_MAX == host.SESSION_ID_MAX);
 }
 
-/// The project.db of project `index` while its workers are open; null: missing or closed.
+/// The project.db of project `index` while its subagents are open; null: missing or closed.
 pub fn project_db(h: *Host, index: u32) ?Db {
-    if (index >= h.workers.len) return null;
-    const project = &h.workers[index];
+    if (index >= h.subagents.len) return null;
+    const project = &h.subagents[index];
     if (!project.open) return null;
     return project.db;
 }

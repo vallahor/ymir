@@ -90,23 +90,23 @@ test "guide hint reference wait" {
     }));
 }
 
-test "guide hint reference workers" {
+test "guide hint reference subagents" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const status: Call = .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"yw_1\"}" };
-    const prefix = "If you check several workers: subagent.status{activity=true} " ++
+    const status: Call = .{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"yw_1\"}" };
+    const prefix = "If you check several subagents: subagent.status{activity=true} " ++
         "gives one line " ++
-        "per running worker of yours, in one call. It only reads.";
+        "per running subagent of yours, in one call. It only reads.";
     const single = try hint_batch(&guide, &arena, HINT_CONTEXT, &.{status});
     try expect_no_hint_prefix(prefix, single);
     try expect_no_hint_prefix(prefix, try hint_batch(&guide, &arena, HINT_CONTEXT, &.{
         status, status,
     }));
     try expect_no_hint_prefix(prefix, try hint_batch(&guide, &arena, HINT_CONTEXT, &.{
-        .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_1\"}" },
-        .{ .name = "worker", .args = "{\"action\":\"start\",\"id\":\"yw_2\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"start\",\"id\":\"yw_1\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"start\",\"id\":\"yw_2\"}" },
     }));
     const want = prefix ++ "\ntext(subagent.status{activity=true})";
     try testing.expectEqualStrings(want, try hint_batch(
@@ -114,7 +114,7 @@ test "guide hint reference workers" {
         &arena,
         HINT_CONTEXT,
         &.{
-            status, .{ .name = "worker", .args = "{\"action\":\"activity\",\"id\":\"yw_2\"}" },
+            status, .{ .name = "subagent", .args = "{\"action\":\"activity\",\"id\":\"yw_2\"}" },
         },
     ));
 }
@@ -488,24 +488,24 @@ test "guide: a plan create result gives the plan id to the delegation hint" {
     );
 }
 
-test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
+test "guide: Subagents fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .io = testing.io };
-    const one = [_]Call{.{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }};
+    const one = [_]Call{.{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }};
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &one));
     const two = [_]Call{
         one[0],
-        .{ .name = "worker", .args = "{\"action\":\"activity\",\"id\":\"w2\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"activity\",\"id\":\"w2\"}" },
     };
     const text = try run_batch(&guide, &arena, context, &two);
-    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several workers"));
+    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several subagents"));
     try testing.expect(std.mem.endsWith(u8, text, "text(subagent.status{activity=true})"));
     try testing.expect((try run_batch(&guide, &arena, context, &two)).len > 0);
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
-    try testing.expectEqual(@as(u8, GUIDE_HINT_MAX), guide.fired.get(.workers));
+    try testing.expectEqual(@as(u8, GUIDE_HINT_MAX), guide.fired.get(.subagents));
 }
 
 test "guide: Wait names wait_for with a job for a background command, a file otherwise" {
@@ -691,12 +691,12 @@ test "guide hint reference clone" {
         .args = "{\"path\":\"src\"}",
         .text = "Evidence s1-ab (scope: src; files as of now). Rows are verbatim.",
     };
-    const skip: Call = .{ .name = "worker", .args = "{\"action\":\"start\"," ++
+    const skip: Call = .{ .name = "subagent", .args = "{\"action\":\"start\"," ++
         "\"task\":\"Fix src/a.odin\",\"scout_skip\":\"known target\"}" };
     _ = try hint_batch(&a, &arena, HINT_CONTEXT, &.{scout});
-    const expected = "This start passes no code evidence, so the worker begins from the brief " ++
-        "only. s1-ab (src) is already in this session: a clone hands it to the next worker " ++
-        "without a rerun. Limit: a clone is the stored result; the worker sees which files " ++
+    const expected = "This start passes no code evidence, so the subagent begins from the brief " ++
+        "only. s1-ab (src) is already in this session: a clone hands it to the next subagent " ++
+        "without a rerun. Limit: a clone is the stored result; the subagent sees which files " ++
         "changed since.\nsubagent.code{task=[=[<goal, scope, check, report>]=], " ++
         "scout={{clone=\"s1-ab\"}}}";
     try testing.expectEqualStrings(expected, try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}));
@@ -714,7 +714,7 @@ test "guide hint reference clone" {
     var d: Guide = .init(testing.allocator);
     defer d.deinit();
     _ = try hint_batch(&d, &arena, HINT_CONTEXT, &.{scout});
-    const start: Call = .{ .name = "worker", .args = "{\"action\":\"start\"," ++
+    const start: Call = .{ .name = "subagent", .args = "{\"action\":\"start\"," ++
         "\"task\":\"Fix src/a.odin\",\"scout\":[{\"clone\":\"s1-ab\"}]}" };
     const known = try hint_batch(&d, &arena, HINT_CONTEXT, &.{start});
     try testing.expect(!has(known, "clone=\"s1-ab\"}}}"));
@@ -730,7 +730,7 @@ test "guide hint reference delegate" {
     var context = HINT_CONTEXT;
     context.plan = 912;
     const prefix = "If you delegate steps of this plan: " ++
-        "one script starts the workers of the steps " ++
+        "one script starts the subagents of the steps " ++
         "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
         "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
@@ -757,20 +757,20 @@ test "guide hint reference delegate" {
         .args = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[\"a\"]}",
     }});
     try expect_hint_fragment("plan=7, step=1, scout={{clone=\"s1-ab\"}}})", cloned);
-    const no = [_]struct { plan: i64, worker: bool, calls: []const Call }{
+    const no = [_]struct { plan: i64, subagent: bool, calls: []const Call }{
         .{
             .plan = 912,
-            .worker = false,
+            .subagent = false,
             .calls = &.{ create, .{
-                .name = "worker",
+                .name = "subagent",
                 .args = "{\"action\":\"start\",\"task\":\"t\",\"plan\":912,\"step\":1}",
             } },
         },
-        .{ .plan = 912, .worker = true, .calls = &.{create} },
-        .{ .plan = 0, .worker = false, .calls = &.{create} },
+        .{ .plan = 912, .subagent = true, .calls = &.{create} },
+        .{ .plan = 0, .subagent = false, .calls = &.{create} },
         .{
             .plan = 912,
-            .worker = false,
+            .subagent = false,
             .calls = &.{.{
                 .name = "plan",
                 .args = "{\"action\":\"create\",\"title\":\"x\"," ++
@@ -782,11 +782,11 @@ test "guide hint reference delegate" {
         var b: Guide = .init(testing.allocator);
         defer b.deinit();
         context.plan = case.plan;
-        context.worker = case.worker;
+        context.subagent = case.subagent;
         try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, context, case.calls));
     }
 }
-test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
+test "guide: Delegate starts the ready steps of a new plan; never in a subagent" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -795,13 +795,13 @@ test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
         "e\":\"a\"},{\"title\":\"b\",\"needs\":[1]},{\"title\":\"c\"}]}" }};
     try testing.expectEqualStrings(
         "",
-        try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7, .worker = true }, &create),
+        try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7, .subagent = true }, &create),
     );
     const text = try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &create);
     try testing.expect(std.mem.find(u8, text, "plan=7, step=1,") != null);
     try testing.expect(std.mem.find(u8, text, "step=2,") == null);
     try testing.expect(std.mem.find(u8, text, "plan=7, step=3,") != null);
-    const started = [_]Call{ create[0], .{ .name = "worker", .args = "{\"action\":\"start\"}" } };
+    const started = [_]Call{ create[0], .{ .name = "subagent", .args = "{\"action\":\"start\"}" } };
     try testing.expectEqualStrings(
         "",
         try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &started),
@@ -842,13 +842,13 @@ test "guide: a failed phase or an explored batch gets no hint" {
     defer arena.deinit();
     const context: Context = .{ .io = testing.io };
     const two = [_]Call{
-        .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" },
-        .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w2\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"w1\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"w2\"}" },
     };
     try testing.expectEqualStrings("", try guide.hints(arena.allocator(), context, &two, true));
     guide.failed = true;
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
-    try testing.expectEqual(@as(u8, 0), guide.fired.get(.workers));
+    try testing.expectEqual(@as(u8, 0), guide.fired.get(.subagents));
 }
 
 test "guide: a refused call is neither a verification nor a mutation" {
@@ -957,12 +957,12 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
     defer arena.deinit();
     const context: Context = .{ .io = testing.io };
     const status = [_]Call{
-        .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" },
-        .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w2\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"w1\"}" },
+        .{ .name = "subagent", .args = "{\"action\":\"status\",\"id\":\"w2\"}" },
     };
     const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &status }};
     const text = try guide.turn(arena.allocator(), context, &script, false);
-    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several workers"));
+    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several subagents"));
     const refused = [_]Call{.{
         .name = "edit",
         .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
@@ -2161,7 +2161,7 @@ test "guide: route_loose fires for 2+ start verbs or 2nd start while a child run
     try testing.expectEqualStrings("", third);
 }
 
-test "guide: route_loose stays silent when one start verb, workflow, review of ended, or worker" {
+test "guide: route_loose stays silent when one start verb, workflow, review of ended, or subagent" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -2188,7 +2188,7 @@ test "guide: route_loose stays silent when one start verb, workflow, review of e
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
         .cwd = "/w",
-        .route = .{ .role = .worker },
+        .route = .{ .role = .subagent },
     }, &two, false));
 
     const live = [_][]const u8{"w1"};
@@ -2298,7 +2298,7 @@ test "guide: route_result fires for refused result or empty pass_schema" {
         .io = testing.io,
         .cwd = "/w",
         .route = .{
-            .role = .worker,
+            .role = .subagent,
             .result_issue = .{
                 .verb = .code,
                 .call = .done,
@@ -2348,7 +2348,7 @@ test "guide: route_result stays silent when validated or issues/blocked with sum
         .io = testing.io,
         .cwd = "/w",
         .route = .{
-            .role = .worker,
+            .role = .subagent,
             .result_issue = .{
                 .verb = .code,
                 .missing_fields = "files",
@@ -2362,7 +2362,7 @@ test "guide: route_result stays silent when validated or issues/blocked with sum
         .io = testing.io,
         .cwd = "/w",
         .route = .{
-            .role = .worker,
+            .role = .subagent,
             .result_issue = .{
                 .verb = .code,
                 .missing_fields = "files",
@@ -2467,16 +2467,16 @@ test "guide: route_refused fires for RouteRefusal and InputRefusal" {
         .io = testing.io,
         .cwd = "/w",
         .route = .{
-            .role = .worker,
+            .role = .subagent,
             .refusal = .{
                 .kind = .route,
-                .reason = "worker cannot start subagents",
+                .reason = "subagent cannot start subagents",
                 .allowed_call = "done{status=\"blocked\", summary=\"...\"}",
             },
         },
     }, &refused_call, false);
     try testing.expectEqualStrings(
-        PREFIX ++ "Refused (worker cannot start subagents). The allowed call: " ++
+        PREFIX ++ "Refused (subagent cannot start subagents). The allowed call: " ++
             "done{status=\"blocked\", summary=\"...\"}",
         out1,
     );
@@ -2595,7 +2595,7 @@ test "guide: route_status stays silent when one status call after 30 s or mail a
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
         .cwd = "/w",
-        .route = .{ .role = .worker, .seconds_since_start = 5, .mail_since_start = false },
+        .route = .{ .role = .subagent, .seconds_since_start = 5, .mail_since_start = false },
     }, &one_status, false));
 }
 

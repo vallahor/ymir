@@ -102,7 +102,7 @@ pub fn capture(
     try w.accept(&.{.{ .key = id, .args = args, .json = json, .body = text }});
 }
 
-/// A worker packet can deliver up to four recipes. Install them together.
+/// A subagent packet can deliver up to four recipes. Install them together.
 pub fn accept(w: *Watches, registrations: []const Registration) Allocator.Error!void {
     w.mutex.lockUncancelable(w.io);
     defer w.mutex.unlock(w.io);

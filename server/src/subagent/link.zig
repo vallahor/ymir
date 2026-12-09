@@ -1,6 +1,6 @@
 //! The read_link tool: what a session link (`ymir://session/<id>?v=<hash>#<entry>`) names,
 //! read on demand: the prompt and the answer after it, and whether the session or the prompt is
-//! gone or changed since the link was made. The runner reads only a worker's session: the
+//! gone or changed since the link was made. The runner reads only a subagent's session: the
 //! session.db of a run folder whose name starts with the link's id.
 
 const std = @import("std");
@@ -212,7 +212,7 @@ pub fn tool_in(
     return run_tool(arena, if (place) |p| p.io else null, place, runs, args_json);
 }
 
-/// The read_link call. A worker's session.db keeps no folder, so a read never needs the
+/// The read_link call. A subagent's session.db keeps no folder, so a read never needs the
 /// user's yes for a session of another project.
 pub fn tool(
     arena: Allocator,
@@ -432,11 +432,11 @@ test "read_link: the tool texts; a link that does not parse; no session" {
     const not_json = try tool(arena, testing.io, runs, "{link");
     try testing.expect(not_json.failed);
     try testing.expectEqualStrings("read_link: the arguments are not JSON", not_json.text);
-    const worker = try call(arena, runs, "ymir://session/yw_019a2b3c4d5e6f70");
-    try testing.expect(worker.failed);
+    const subagent = try call(arena, runs, "ymir://session/yw_019a2b3c4d5e6f70");
+    try testing.expect(subagent.failed);
     try testing.expectEqualStrings(
         "read_link: \"ymir://session/yw_019a2b3c4d5e6f70\" is not a session link",
-        worker.text,
+        subagent.text,
     );
     const quoted = try call(arena, runs, "a \"b\"\\\x01\n");
     try testing.expectEqualStrings(

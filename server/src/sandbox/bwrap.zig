@@ -512,7 +512,7 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     try testing.expect(!relay_ready(list.probe(), &gone, "/srv/ymir-server"));
 }
 
-test "sandbox bwrap: worker run grant binds only runs/<id>/out with no /dev/null placeholders" {
+test "sandbox bwrap: subagent run grant binds only runs/<id>/out with no /dev/null placeholders" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

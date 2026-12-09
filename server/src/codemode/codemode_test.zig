@@ -5762,7 +5762,7 @@ test "remove: a denied rm is a denied remove with the bash text" {
             null, null, null, "{\"mode\":\"auto\"}",
         }, .{ .workspace = dirs.repo, .project = dirs.repo });
         policy.role = .reviewer;
-        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
         defer gate.deinit();
         gate.guide_on = false;
         var harness: FileHarness = undefined;
@@ -5782,14 +5782,14 @@ test "remove: a denied rm is a denied remove with the bash text" {
         try testing.expect(std.mem.find(u8, strip_trace(r_rev.text), "Blocked") != null);
     }
 
-    // 2. Worker role: removing caches in another worktree is refused by the role rule.
+    // 2. Subagent role: removing caches in another worktree is refused by the role rule.
     {
         var clock = SystemClock.init(io);
         var policy = try TestPolicy.load(gpa, &.{
             null, null, null, "{\"mode\":\"auto\"}",
         }, .{ .workspace = dirs.repo, .project = dirs.repo });
-        policy.role = .worker;
-        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        policy.role = .subagent;
+        var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
         defer gate.deinit();
         gate.guide_on = false;
         var harness: FileHarness = undefined;
@@ -5805,12 +5805,12 @@ test "remove: a denied rm is a denied remove with the bash text" {
                 "assert(not ok)\nreturn tostring(err)",
             .{std.json.fmt(dirs.wt, .{})},
         );
-        const r_worker = try run_session_cm(arena, tools, &stop, wt_code);
-        try testing.expect(!r_worker.is_error);
+        const r_subagent = try run_session_cm(arena, tools, &stop, wt_code);
+        try testing.expect(!r_subagent.is_error);
         try testing.expect(std.mem.find(
             u8,
-            r_worker.text,
-            "a worker writes only in its worktree, its temp folder and " ++
+            r_subagent.text,
+            "a subagent writes only in its worktree, its temp folder and " ++
                 "its own runs/<id>/out folder",
         ) != null);
         try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
@@ -5896,7 +5896,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
             null, null, null, "{\"mode\":\"auto\"}",
         }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = scratch });
         policy.role = .reviewer;
-        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
         defer gate.deinit();
         gate.guide_on = false;
         var harness: FileHarness = undefined;
@@ -5970,7 +5970,7 @@ test "reviewer policy: read-only and declared checks pass, writes denied" {
             null, null, null, "{\"mode\":\"auto\"}",
         }, .{ .workspace = root, .project = root, .scratch = scratch });
         policy.role = .consultant;
-        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
         defer gate.deinit();
         gate.guide_on = false;
         var harness: FileHarness = undefined;
@@ -6021,7 +6021,7 @@ test "reviewer policy B1: declared check requires exact argv" {
         null, null, null, "{\"mode\":\"auto\"}",
     }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = scratch });
     policy.role = .reviewer;
-    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.guide_on = false;
     var harness: FileHarness = undefined;
@@ -6111,7 +6111,7 @@ test "reviewer policy B3: writes allowed in scratch only, denied in system tmp" 
         null, null, null, "{\"mode\":\"auto\"}",
     }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = sys_tmp });
     policy.role = .reviewer;
-    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.guide_on = false;
     var harness: FileHarness = undefined;
@@ -6178,7 +6178,7 @@ test "reviewer policy N1: allowlist ignores lane worktree checks.json" {
         null, null, null, "{\"mode\":\"auto\"}",
     }, .{ .workspace = lane_wt, .project = project, .scratch = scratch, .tmp = scratch });
     policy.role = .reviewer;
-    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(gpa, io, policy, .subagent, clock.clock());
     defer gate.deinit();
     gate.guide_on = false;
     var harness: FileHarness = undefined;
@@ -6256,26 +6256,26 @@ test "prerun: start{} refuses with removed and names subagent.code, no effect" {
     }
 }
 
-test "prerun: worker_start{} refuses with removed and names subagent.code, no effect" {
+test "prerun: start_subagent{} refuses with removed and names subagent.code, no effect" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\nworker_start{task='x'}", r.opts());
+    try r.go("tools.write{path='a', content='b'}\nstart_subagent{task='x'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "worker_start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "start_subagent{} is removed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
 }
 
-test "prerun: subagent.worker{} refuses with removed and names subagent.<kind>, no effect" {
+test "prerun: subagent.subagent{} refuses with removed and names subagent.<kind>, no effect" {
     var r: Run = .init();
     defer r.deinit();
     try r.go(
-        "tools.write{path='a', content='b'}\nsubagent.worker{kind='code', task='x'}",
+        "tools.write{path='a', content='b'}\nsubagent.subagent{kind='code', task='x'}",
         r.opts(),
     );
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.worker{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.subagent{} is removed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.<kind>{}") != null);
 }
 
@@ -6299,13 +6299,13 @@ test "prerun: tools.start{} refuses with removed and names subagent.code, no eff
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
 }
 
-test "prerun: tools.worker_start{} refuses with removed and names subagent.code, no effect" {
+test "prerun: tools.start_subagent{} refuses with removed and names subagent.code, no effect" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\ntools.worker_start{task='x'}", r.opts());
+    try r.go("tools.write{path='a', content='b'}\ntools.start_subagent{task='x'}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "worker_start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "start_subagent{} is removed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
 }
 
@@ -6327,7 +6327,7 @@ test "prerun: denied subagent.code refuses before earlier tools.write executes" 
     defer r.deinit();
     var clock = SystemClock.init(io);
     var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
-        null, null, null, "{\"rules\":[{\"deny\":\"spawn worker *\"}]}",
+        null, null, null, "{\"rules\":[{\"deny\":\"spawn subagent *\"}]}",
     }, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
     defer gate.deinit();
     gate.guide_on = false;
@@ -6339,7 +6339,7 @@ test "prerun: denied subagent.code refuses before earlier tools.write executes" 
     );
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn worker *") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn subagent *") != null);
 }
 
 test "prerun: denied agent.summarize refuses before earlier tools.write executes" {

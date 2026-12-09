@@ -66,8 +66,8 @@ pub fn snap_writes(calls: []const tools.Call) bool {
 
 /// What decides whether an agent takes snapshots.
 pub const Agent = struct {
-    /// A worker works in its own worktree.
-    worker: bool,
+    /// A subagent works in its own worktree.
+    subagent: bool,
     oracle: bool,
     /// The working folder.
     cwd: []const u8,
@@ -77,10 +77,10 @@ pub const Agent = struct {
     snapshots: ?[]const u8,
 };
 
-/// Snapshots for this agent: not a worker and not an oracle, a working folder that is not empty,
+/// Snapshots for this agent: not a subagent and not an oracle, a working folder that is not empty,
 /// `/` or `$HOME`, and `YMIR_SNAPSHOTS` is not `0`.
 pub fn snap_wanted(agent: Agent) bool {
-    if (agent.worker or agent.oracle) return false;
+    if (agent.subagent or agent.oracle) return false;
     if (agent.cwd.len == 0 or std.mem.eql(u8, agent.cwd, "/")) return false;
     if (agent.home) |home| {
         if (std.mem.eql(u8, agent.cwd, home)) return false;
@@ -973,7 +973,7 @@ test "file undo: snap_writes is false for reads, other tools and an empty batch"
 }
 
 const MAIN: Agent = .{
-    .worker = false,
+    .subagent = false,
     .oracle = false,
     .cwd = "/code/repo",
     .home = "/home/u",
@@ -989,9 +989,9 @@ test "file undo: snap_wanted for the main session in a project folder" {
     try testing.expect(snap_wanted(agent));
 }
 
-test "file undo: snap_wanted is false for a worker and an oracle" {
+test "file undo: snap_wanted is false for a subagent and an oracle" {
     var agent = MAIN;
-    agent.worker = true;
+    agent.subagent = true;
     try testing.expect(!snap_wanted(agent));
     agent = MAIN;
     agent.oracle = true;
@@ -1087,7 +1087,7 @@ const UndoFixture = struct {
 
     fn agent(fixture: *const UndoFixture) Agent {
         return .{
-            .worker = false,
+            .subagent = false,
             .oracle = false,
             .cwd = fixture.root,
             .home = null,
@@ -1289,19 +1289,19 @@ test "file undo: a failed first probe leaves maintenance due" {
     try testing.expectEqual(0, undo.taken);
 }
 
-test "file undo: a worker, an oracle and YMIR_SNAPSHOTS=0 take no snapshot" {
+test "file undo: a subagent, an oracle and YMIR_SNAPSHOTS=0 take no snapshot" {
     var f: UndoFixture = undefined;
     try f.init();
     defer f.deinit();
     try f.put("a.txt", "one\n");
-    var worker = f.agent();
-    worker.worker = true;
+    var subagent = f.agent();
+    subagent.subagent = true;
     var oracle = f.agent();
     oracle.oracle = true;
     var off = f.agent();
     off.snapshots = "0";
     const edits = comptime calls_of(&.{"edit"});
-    for ([_]Agent{ worker, oracle, off }) |agent| {
+    for ([_]Agent{ subagent, oracle, off }) |agent| {
         var undo = try f.undo(agent);
         defer undo.deinit();
         try testing.expect(undo.store == null);

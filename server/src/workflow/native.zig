@@ -29,7 +29,7 @@ pub const DEFAULT_QUOTA_BACKOFF_MS: i64 = 60_000;
 /// Default maximum same-run rework cycles allowed in `lane`.
 pub const DEFAULT_REWORK_MAX: u32 = 1;
 
-/// Default worker turn budget for `lane` before sending a wrap-up steer.
+/// Default subagent turn budget for `lane` before sending a wrap-up steer.
 pub const DEFAULT_TURN_BUDGET: u32 = 25;
 
 /// Percentage of `turn_budget` at which `lane` sends one wrap-up steer mail.
@@ -38,7 +38,7 @@ pub const TURN_BUDGET_WARN_PERCENT: u32 = 80;
 /// Maximum concurrent read-only reviewers in a `review_panel` fan-out.
 pub const MAX_REVIEW_PANEL_MEMBERS: usize = 3;
 
-/// Maximum concurrent read-only sub-question workers in a `finding_fan` fan-out.
+/// Maximum concurrent read-only sub-question subagents in a `finding_fan` fan-out.
 pub const MAX_FINDING_FAN_MEMBERS: usize = 4;
 
 /// Closed supervision policy governing member failure handling in fan-out strategies.
@@ -105,8 +105,8 @@ pub const NativeWorkflow = enum {
 
 /// Closed set of typed causes why a native workflow ended in `blocked`.
 pub const BlockCause = enum {
-    worker_failed,
-    worker_issues,
+    subagent_failed,
+    subagent_issues,
     dirty_tree,
     main_branch,
     check_failed,
@@ -162,7 +162,7 @@ pub fn lane_outcome(outcome: Outcome) LaneOutcome {
     };
 }
 
-/// Closed drift escalation level observed on a live coding worker.
+/// Closed drift escalation level observed on a live coding subagent.
 pub const DriftLevel = enum(u8) {
     none = 0,
     level_1 = 1,
@@ -184,7 +184,7 @@ pub fn should_warn_turn_budget(turn_count: u32, turn_budget: u32) bool {
 
 /// Recipient category for a journaled steer or focus notice.
 pub const SteerRecipient = enum {
-    worker,
+    subagent,
     parent,
 };
 
@@ -200,12 +200,12 @@ pub const SteerMessage = struct {
     recipient: SteerRecipient,
     kind: SteerKind,
     target_run: []const u8,
-    worker_run: []const u8 = "",
+    subagent_run: []const u8 = "",
     text: []const u8,
 };
 
 /// Typed same-run rework request passed to `NativeCallbacks.resume_child`.
-/// Rework always resumes the existing worker run; it never performs a cross-provider resume.
+/// Rework always resumes the existing subagent run; it never performs a cross-provider resume.
 pub const ResumeSpec = struct {
     id: []const u8,
     message: []const u8,
@@ -1176,7 +1176,7 @@ pub const Runner = struct {
                 else
                     @tagName(work.state);
                 return .{ .blocked = .{
-                    .cause = .worker_failed,
+                    .cause = .subagent_failed,
                     .detail = try r.gpa.dupe(u8, detail),
                 } };
             },
@@ -1191,7 +1191,7 @@ pub const Runner = struct {
                 else
                     @tagName(work.report);
                 break :blk .{ .blocked = .{
-                    .cause = .worker_issues,
+                    .cause = .subagent_issues,
                     .detail = try r.gpa.dupe(u8, detail),
                 } };
             },
@@ -1339,7 +1339,7 @@ pub const Runner = struct {
 
         if (status.state.live()) {
             return .{ .wait = .{
-                .kind = .worker,
+                .kind = .subagent,
                 .arg = try r.gpa.dupe(u8, child_id),
                 .until_ms = 0,
             } };

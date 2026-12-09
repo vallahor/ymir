@@ -1,6 +1,6 @@
 //! The note sources of a runner's agent: the project hints of the launch folder, the lesson
-//! hint of the project's lessons, the status of its workers (with coordination) and the focus
-//! note of a worker or a reviewer. The navigation slot gives none.
+//! hint of the project's lessons, the status of its subagents (with coordination) and the focus
+//! note of a subagent or a reviewer. The navigation slot gives none.
 //! Must not move after `sources`: the agent points at it.
 
 const NoteSources = @This();
@@ -12,23 +12,23 @@ const project_notes = @import("../harness/project_notes.zig");
 const Hints = @import("../lessons/hints.zig");
 const Push = @import("../subagent/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
-const worker_db = @import("../subagent/db.zig");
+const subagent_db = @import("../subagent/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
 const SESSION_PREFIX = @import("../subagent/actor.zig").SESSION_PREFIX;
-const worker_wire = @import("../subagent/wire.zig");
+const subagent_wire = @import("../subagent/wire.zig");
 const backlog = @import("../subagent/backlog.zig");
 const FoldController = @import("../backend/fold.zig");
 const notice = @import("../agent/notice.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
-/// Null: no coordination, so no workers.
-workers: ?Workers = null,
+/// Null: no coordination, so no subagents.
+subagents: ?Subagents = null,
 /// Null: a session or a consultant, which gets no focus note.
 focus: ?Focus = null,
 
-/// The focus state of a worker or a reviewer, and the run's folder its paths are relative to.
+/// The focus state of a subagent or a reviewer, and the run's folder its paths are relative to.
 pub const Focus = struct {
     state: FocusState,
     clock: Clock,
@@ -55,7 +55,7 @@ pub const DriftLines = struct {
         defer lines.mutex.unlock(io);
         for (drifts) |drift| {
             var w: std.Io.Writer = .fixed(lines.bytes[lines.len..]);
-            worker_wire.write_drift(&w, .{
+            subagent_wire.write_drift(&w, .{
                 .signal = if (drift.signal) |signal| switch (signal) {
                     .idle => .idle,
                     .off_brief => .off_brief,
@@ -89,8 +89,8 @@ pub const DriftLines = struct {
     }
 };
 
-/// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
-pub const Workers = struct {
+/// The subagents' rows of an agent with coordination: project.db, planner.db and its push state.
+pub const Subagents = struct {
     gpa: Allocator,
     io: std.Io,
     clock: Clock,
@@ -110,7 +110,7 @@ pub const Workers = struct {
         db: sqlite.Db,
         planner_db: sqlite.Db,
         me: []const u8,
-    ) Workers {
+    ) Subagents {
         return .{
             .gpa = gpa,
             .io = io,
@@ -122,7 +122,7 @@ pub const Workers = struct {
     }
 };
 
-/// The wait of the run's bell: it returns at a ring (mail, a worker's end) or after
+/// The wait of the run's bell: it returns at a ring (mail, a subagent's end) or after
 /// `timeout_ms`, the same wake as the codemode waits.
 pub const Wake = struct {
     context: *anyopaque,
@@ -154,7 +154,7 @@ const VTABLE: notes.Sources.VTable = .{
 
 pub fn deinit(note_sources: *NoteSources) void {
     note_sources.lesson_hints.deinit();
-    if (note_sources.workers) |*workers| workers.push.deinit();
+    if (note_sources.subagents) |*subagents| subagents.push.deinit();
     if (note_sources.focus) |*focus| focus.state.deinit();
 }
 
@@ -185,50 +185,50 @@ fn project(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Er
     return source.vtable.project(source.context, arena, call);
 }
 
-/// A failed read counts no workers: the sleep hint is advice, not a fact the turn needs.
+/// A failed read counts no subagents: the sleep hint is advice, not a fact the turn needs.
 fn live_children(context: *anyopaque) u32 {
-    const workers = if (from(context).workers) |*workers| workers else return 0;
-    var arena: std.heap.ArenaAllocator = .init(workers.gpa);
+    const subagents = if (from(context).subagents) |*subagents| subagents else return 0;
+    var arena: std.heap.ArenaAllocator = .init(subagents.gpa);
     defer arena.deinit();
-    return Push.live_children(arena.allocator(), workers.db, workers.push.me) catch |err| {
-        std.log.warn("notes: the workers were not counted: {t}", .{err});
+    return Push.live_children(arena.allocator(), subagents.db, subagents.push.me) catch |err| {
+        std.log.warn("notes: the subagents were not counted: {t}", .{err});
         return 0;
     };
 }
 
-/// A sleep of the agent while its workers run: it ends at `ms`, at mail for the agent, at the
-/// end of one of its workers, or at `stop`. Without coordination: unavailable.
+/// A sleep of the agent while its subagents run: it ends at `ms`, at mail for the agent, at the
+/// end of one of its subagents, or at `stop`. Without coordination: unavailable.
 fn sleep_wait(context: *anyopaque, ms: u32, stop: *const std.atomic.Value(bool)) notes.SleepEnd {
     const owner = from(context);
-    if (owner.workers == null) return .{ .why = .unavailable };
-    const workers = &owner.workers.?;
-    const start = workers.clock.wall_ms();
+    if (owner.subagents == null) return .{ .why = .unavailable };
+    const subagents = &owner.subagents.?;
+    const start = subagents.clock.wall_ms();
     const deadline = start +| ms;
     const live_before = live_children(context);
     for (0..SLEEP_WAKES_MAX) |_| {
-        const now = workers.clock.wall_ms();
+        const now = subagents.clock.wall_ms();
         const waited = now - start;
         if (stop.load(.acquire)) return .{ .why = .stopped, .waited_ms = waited };
-        if (mail_waits(workers)) return .{ .why = .mail, .waited_ms = waited };
+        if (mail_waits(subagents)) return .{ .why = .mail, .waited_ms = waited };
         if (live_children(context) < live_before)
-            return .{ .why = .worker_ended, .waited_ms = waited };
+            return .{ .why = .subagent_ended, .waited_ms = waited };
         if (now >= deadline) return .{ .why = .elapsed, .waited_ms = waited };
         const slice = @min(deadline - now, SLEEP_SLICE_MS);
-        if (workers.wake) |wake| {
+        if (subagents.wake) |wake| {
             wake.wait_fn(wake.context, slice);
         } else {
-            workers.io.sleep(.fromMilliseconds(slice), .awake) catch |err| switch (err) {
+            subagents.io.sleep(.fromMilliseconds(slice), .awake) catch |err| switch (err) {
                 error.Canceled => return .{ .why = .stopped, .waited_ms = waited },
             };
         }
     }
-    return .{ .why = .elapsed, .waited_ms = workers.clock.wall_ms() - start };
+    return .{ .why = .elapsed, .waited_ms = subagents.clock.wall_ms() - start };
 }
 
 /// An unread message waits for the agent. A failed read is no mail: the sleep goes on.
-fn mail_waits(workers: *Workers) bool {
+fn mail_waits(subagents: *Subagents) bool {
     var buffer: [SENDER_BYTES_MAX]u8 = undefined;
-    const sender = worker_db.mail_pending(workers.db, &buffer, workers.push.me, "", 0) catch |err|
+    const sender = subagent_db.mail_pending(subagents.db, &buffer, subagents.push.me, "", 0) catch |err|
         switch (err) {
             // The row is there; only its sender is too long to copy.
             error.BadRow => return true,
@@ -244,12 +244,12 @@ const STEERS_MAX = 64;
 
 fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
     const owner = from(context);
-    const workers = if (owner.workers) |*workers| workers else return &.{};
-    const mail = worker_db.steer_take(workers.db, arena, workers.push.me, STEERS_MAX) catch |err|
+    const subagents = if (owner.subagents) |*subagents| subagents else return &.{};
+    const mail = subagent_db.steer_take(subagents.db, arena, subagents.push.me, STEERS_MAX) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |other| {
-                std.log.warn("the supervisor steer was not read: {t}", .{other});
+                std.log.warn("the orchestrator steer was not read: {t}", .{other});
                 return &.{};
             },
         };
@@ -271,12 +271,12 @@ pub const MAIL_MAX = 64;
 const HANDLER_BYTES_MAX = 128;
 
 /// The agent's unread mail, not its calls, as notices: a mail that comes while the turn is
-/// busy joins its next request, not a new turn. A worker gets its parent's mail first, then
+/// busy joins its next request, not a new turn. A subagent gets its parent's mail first, then
 /// the rest, as in the reference (two notices); a session gets one.
 fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
-    const workers = if (from(context).workers) |*workers| workers else return &.{};
-    const me = workers.push.me;
-    return mail_notices(arena, workers, me) catch |err| switch (err) {
+    const subagents = if (from(context).subagents) |*subagents| subagents else return &.{};
+    const me = subagents.push.me;
+    return mail_notices(arena, subagents, me) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |other| {
             std.log.warn("the agent's mail was not read: {t}", .{other});
@@ -288,16 +288,16 @@ fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []co
 /// Each group of mail is one delivery (`mail_delivery`): the parent's, then the rest.
 fn mail_notices(
     arena: Allocator,
-    workers: *const Workers,
+    subagents: *const Subagents,
     me: []const u8,
-) (worker_db.Error || Allocator.Error)![]const []const u8 {
-    const db = workers.db;
-    const io = workers.io;
-    const order: worker_db.MailOrder = if (workers.wait_order)
-        try worker_db.mail_order_get(db, arena)
+) (subagent_db.Error || Allocator.Error)![]const []const u8 {
+    const db = subagents.db;
+    const io = subagents.io;
+    const order: subagent_db.MailOrder = if (subagents.wait_order)
+        try subagent_db.mail_order_get(db, arena)
     else
         .{};
-    const mail = try worker_db.notice_take_ordered(db, arena, me, MAIL_MAX, order);
+    const mail = try subagent_db.notice_take_ordered(db, arena, me, MAIL_MAX, order);
     if (mail.len == 0) return &.{};
     if (order.targets_json.len > 0) {
         const texts = try arena.alloc([]const u8, 1);
@@ -307,9 +307,9 @@ fn mail_notices(
     const parent = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
         ""
     else
-        try worker_db.run_parent(db, arena, me) orelse "";
-    var from_parent: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
-    var rest: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
+        try subagent_db.run_parent(db, arena, me) orelse "";
+    var from_parent: std.ArrayList(subagent_db.Mail) = try .initCapacity(arena, mail.len);
+    var rest: std.ArrayList(subagent_db.Mail) = try .initCapacity(arena, mail.len);
     for (mail) |message| {
         const parent_mail = parent.len > 0 and std.mem.eql(u8, message.sender, parent);
         if (parent_mail) {
@@ -319,7 +319,7 @@ fn mail_notices(
         }
     }
     var texts: std.ArrayList([]const u8) = try .initCapacity(arena, 2);
-    for ([_][]const worker_db.Mail{ from_parent.items, rest.items }) |group| {
+    for ([_][]const subagent_db.Mail{ from_parent.items, rest.items }) |group| {
         if (group.len > 0) texts.appendAssumeCapacity(try mail_delivery(arena, io, group));
     }
     return texts.items;
@@ -331,7 +331,7 @@ fn mail_notices(
 pub fn mail_delivery(
     arena: Allocator,
     io: std.Io,
-    mails: []const worker_db.Mail,
+    mails: []const subagent_db.Mail,
 ) Allocator.Error![]const u8 {
     if (mails.len == 0) return "";
     var quoted = false;
@@ -362,8 +362,8 @@ pub fn mail_delivery(
     return text.written();
 }
 
-fn own_mail(mail: *const worker_db.Mail) bool {
-    return std.mem.eql(u8, mail.sender, worker_db.SENDER_YMIR);
+fn own_mail(mail: *const subagent_db.Mail) bool {
+    return std.mem.eql(u8, mail.sender, subagent_db.SENDER_YMIR);
 }
 
 /// The text after the first line; "" when there is one line.
@@ -378,9 +378,9 @@ fn fold_anchor(context: *anyopaque) []const u8 {
 }
 
 fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
-    const workers = if (from(context).workers) |*workers| workers else return "";
-    if (workers.backlog_project.len == 0) return "";
-    return backlog.block_lines(workers.planner_db, arena, workers.backlog_project) catch |err|
+    const subagents = if (from(context).subagents) |*subagents| subagents else return "";
+    if (subagents.backlog_project.len == 0) return "";
+    return backlog.block_lines(subagents.planner_db, arena, subagents.backlog_project) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
@@ -388,9 +388,9 @@ fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8
 }
 
 fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
-    const workers = if (from(context).workers) |*workers| workers else return null;
-    if (workers.backlog_project.len == 0) return null;
-    return .{ .db = workers.planner_db, .project = workers.backlog_project };
+    const subagents = if (from(context).subagents) |*subagents| subagents else return null;
+    if (subagents.backlog_project.len == 0) return null;
+    return .{ .db = subagents.planner_db, .project = subagents.backlog_project };
 }
 
 fn folded(context: *anyopaque) void {
@@ -425,16 +425,16 @@ fn focus_note(
 
 /// A failed read pushes no line; the next push compares with the last one that worked.
 fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
-    const workers = if (from(context).workers) |*workers| workers else return "";
-    return workers.push.lines(
+    const subagents = if (from(context).subagents) |*subagents| subagents else return "";
+    return subagents.push.lines(
         arena,
-        workers.db,
-        workers.planner_db,
-        workers.clock.wall_ms(),
+        subagents.db,
+        subagents.planner_db,
+        subagents.clock.wall_ms(),
     ) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         else => |other| {
-            std.log.warn("notes: the worker status was not read: {t}", .{other});
+            std.log.warn("notes: the subagent status was not read: {t}", .{other});
             return "";
         },
     };
@@ -442,10 +442,10 @@ fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
 
 const testing = std.testing;
 const store = @import("../store/store.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 
-test "note sources: with workers the sleep hint counts the live children and the status lines come" {
+test "note sources: with subagents the sleep hint counts the live children and the status lines come" {
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
     defer db.close();
@@ -455,7 +455,7 @@ test "note sources: with workers the sleep hint counts the live children and the
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
-        .workers = .init(
+        .subagents = .init(
             testing.allocator,
             testing.io,
             clock.clock(),
@@ -469,7 +469,7 @@ test "note sources: with workers the sleep hint counts the live children and the
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try workers_db.run_put(
+    try subagents_db.run_put(
         db,
         testing.allocator,
         &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
@@ -481,7 +481,7 @@ test "note sources: with workers the sleep hint counts the live children and the
         "",
         try agent_sources.vtable.status(agent_sources.context, arena),
     );
-    try workers_db.run_put(
+    try subagents_db.run_put(
         db,
         testing.allocator,
         &.{ .id = "yw_1", .parent = "sup:s_1", .state = .sleeping },
@@ -524,12 +524,12 @@ test "note sources: mail wake: a sleep wait ends early on mail and else at its t
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
-        .workers = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "sup:s_1"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "sup:s_1"),
     };
     defer note_sources.deinit();
-    note_sources.workers.?.wake = fake_wake.wake();
+    note_sources.subagents.?.wake = fake_wake.wake();
     const agent_sources = note_sources.sources();
-    try workers_db.run_put(
+    try subagents_db.run_put(
         db,
         testing.allocator,
         &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
@@ -543,7 +543,7 @@ test "note sources: mail wake: a sleep wait ends early on mail and else at its t
     try testing.expectEqual(2_000, elapsed.waited_ms);
     try testing.expectEqual(4, fake_wake.waits);
     // Mail for the agent: the wait ends at once.
-    _ = try workers_db.mail_send(db, .{
+    _ = try subagents_db.mail_send(db, .{
         .event_kind = .message,
         .sender = "yw_1",
         .recipient = "sup:s_1",
@@ -558,7 +558,7 @@ test "note sources: mail wake: a sleep wait ends early on mail and else at its t
     try testing.expectEqual(notes.SleepEnd.Why.stopped, stopped.why);
 }
 
-test "note sources: a worker's focus state gives the focus note of a batch; without one none" {
+test "note sources: a subagent's focus state gives the focus note of a batch; without one none" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -577,7 +577,7 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, cwd),
         .focus = .{ .state = .init(
             testing.allocator,
-            .worker,
+            .subagent,
             clock.wall,
         ), .clock = clock.clock(), .io = testing.io, .cwd = cwd },
     };
@@ -616,7 +616,7 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
     try testing.expectEqual(sent, out.written().len);
 }
 
-test "note sources: without coordination no worker counts and no status line" {
+test "note sources: without coordination no subagent counts and no status line" {
     var clock: FakeClock = .{ .wall = 10_000 };
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },

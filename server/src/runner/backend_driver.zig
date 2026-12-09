@@ -1,5 +1,5 @@
 //! Layer 7 runtime driver connecting the `server/src/backend/` library (L0–L6) to Ymir's
-//! runner `Agent` seam, model catalog, codemode policy gate, worker steers, and session API.
+//! runner `Agent` seam, model catalog, codemode policy gate, subagent steers, and session API.
 //!
 //! Design invariants:
 //! - Model routing: `claude-code/<m>` always routes to `.backend(.@"claude-code")` (lesson 165),
@@ -68,7 +68,7 @@ pub const CODEX_PROVIDER = products.CODEX_ID;
 pub const CODEX_WINDOW: i64 = products.CODEX.window_default;
 /// The codemode results whose details wait for their tool end at one time.
 const CODEMODE_DETAILS_MAX: u32 = 64;
-/// Bounded timeout (ms) for serializing Antigravity spawn + ACP initialize across workers.
+/// Bounded timeout (ms) for serializing Antigravity spawn + ACP initialize across subagents.
 pub const AGY_HANDSHAKE_LOCK_TIMEOUT_MS: u32 = 15_000;
 
 /// Maximum bytes included in a cross-backend conversation handoff summary.
@@ -354,7 +354,7 @@ pub const Config = struct {
     catalogs_dir: []const u8 = "",
     thinking_level: []const u8 = "",
     start_refusal: ?[]const u8 = null,
-    /// Worker mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
+    /// Subagent mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
     notes: ?notes_module.Sources = null,
     /// Bounded wait (ms) for an in-browser ACP sign-in before failing the turn.
     auth_wait_ms: u64 = AcpAdapter.AUTH_WAIT_MS,
@@ -1030,9 +1030,9 @@ pub fn check_auth_wait_timeout(self: *BackendDriver) Allocator.Error!void {
     if (should_wake) self.notify_wake();
 }
 
-/// Polls worker `notes` for pushed steers, mail, and child status and delivers them to the
+/// Polls subagent `notes` for pushed steers, mail, and child status and delivers them to the
 /// backend session (spec 3.8 #3).
-pub fn poll_worker_steers(self: *BackendDriver) Allocator.Error!u32 {
+pub fn poll_subagent_steers(self: *BackendDriver) Allocator.Error!u32 {
     const sources = blk: {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1242,8 +1242,8 @@ fn vt_abort(context: *anyopaque) bool {
 
 fn vt_next(context: *anyopaque) ?Output {
     const self = from(context);
-    // Deliver any pushed worker mail as steers before returning the next step.
-    _ = self.poll_worker_steers() catch |err| {
+    // Deliver any pushed subagent mail as steers before returning the next step.
+    _ = self.poll_subagent_steers() catch |err| {
         std.log.warn("backend_driver: poll steers failed: {t}", .{err});
     };
 

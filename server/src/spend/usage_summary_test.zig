@@ -610,7 +610,7 @@ test "spend usage_ledger: DbUsageRecorder parent and subagent subtree rollup and
         .tokens = .{ .input = 500 },
         .dedupe_key = "sess-root::1:bad:conversation",
     });
-    // Two child workers on different providers sharing root_session_id = "sess-root".
+    // Two child subagents on different providers sharing root_session_id = "sess-root".
     a_sink.record(.{
         .ts_ms = BASE_TS + HOUR_MS,
         .provider = "openai",
@@ -736,13 +736,13 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .root_session_id = "sess-mix",
         .run_id = "",
     };
-    var worker_a: ledger.DbUsageRecorder = .{
+    var subagent_a: ledger.DbUsageRecorder = .{
         .db = db,
         .session_id = "yw-a",
         .root_session_id = "sess-mix",
         .run_id = "yw-a",
     };
-    var worker_b: ledger.DbUsageRecorder = .{
+    var subagent_b: ledger.DbUsageRecorder = .{
         .db = db,
         .session_id = "yw-b",
         .root_session_id = "sess-mix",
@@ -769,8 +769,8 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .tokens = .{ .input = 50_000, .output = 10_000 },
         .dedupe_key = "mix:main:1",
     });
-    // Worker A reported: 0.30.
-    worker_a.recorder().record(.{
+    // Subagent A reported: 0.30.
+    subagent_a.recorder().record(.{
         .ts_ms = BASE_TS + 11,
         .provider = "anthropic",
         .model = "model-alpha",
@@ -778,8 +778,8 @@ test "spend usage_summary: session_tree_cost handles empty, reported, estimated,
         .reported_cost_usd = 0.30,
         .dedupe_key = "mix:wa:1",
     });
-    // Worker B estimated (openai model-beta): (200_000*2 + 25_000*8) / 1e6 = 0.60.
-    worker_b.recorder().record(.{
+    // Subagent B estimated (openai model-beta): (200_000*2 + 25_000*8) / 1e6 = 0.60.
+    subagent_b.recorder().record(.{
         .ts_ms = BASE_TS + 12,
         .provider = "openai",
         .model = "model-beta",

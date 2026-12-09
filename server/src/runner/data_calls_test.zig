@@ -143,15 +143,15 @@ test "quote refusal: msg names the recipient it cannot reach with escapes" {
             .source = "return select(2, pcall(tools.msg, {action='send', to=" ++ LUA_VALUE ++
                 ", text='x'}))",
             .text = "msg: nobody to send as \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" " ++
-                "(\"supervisor\", parent(), a live worker's id or name, \"*\" or an array of " ++
+                "(\"orchestrator\", parent(), a live subagent's id or name, \"*\" or an array of " ++
                 "these)",
         },
         .{
             .source = "return select(2, pcall(tools.msg, {action='send', to={" ++ LUA_VALUE ++
                 "}, text='x'}))",
             .text = "a\"b\\c\x01\x7f\u{e9}\u{1f600}\u{fffd}: msg: nobody to send as " ++
-                "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (\"supervisor\", parent(), " ++
-                "a live worker's id or name, \"*\" or an array of these)",
+                "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" (\"orchestrator\", parent(), " ++
+                "a live subagent's id or name, \"*\" or an array of these)",
         },
     });
 }
@@ -161,12 +161,12 @@ test "quote refusal: subagent.handoff and subagent.cancel quote the id" {
         .{
             .source = "return select(2, pcall(subagent.handoff, {restart=true, id=" ++
                 LUA_VALUE ++ ", text='x'}))",
-            .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
+            .text = "no subagent \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
         },
         .{
             .source = "return select(2, pcall(subagent.handoff, {give='yw_to', id=" ++
                 LUA_VALUE ++ "}))",
-            .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
+            .text = "no subagent \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
         },
     });
 }
@@ -175,7 +175,7 @@ test "subagent.cleanup: refuses empty selector and dry run lists nothing for unk
     try expect_calls(&.{
         .{
             .source = "return select(2, pcall(subagent.cleanup, {}))",
-            .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
+            .text = "subagent delete: delete needs ids or a filter (state, match, plan, step, " ++
                 "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
         },
         .{
@@ -558,10 +558,10 @@ test "user request: added before a fold appears verbatim in the fold summary" {
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "" },
         .lesson_hints = .init(gpa, testing.io, clock.clock(), null, ""),
-        .workers = .init(gpa, testing.io, clock.clock(), coord.db, coord.planner_db, "s_fold"),
+        .subagents = .init(gpa, testing.io, clock.clock(), coord.db, coord.planner_db, "s_fold"),
     };
     defer note_sources.deinit();
-    note_sources.workers.?.backlog_project = "proj_fold";
+    note_sources.subagents.?.backlog_project = "proj_fold";
 
     const sources = note_sources.sources();
     const ledger = try sources.vtable.fold_ledger(sources.context, arena);
@@ -731,9 +731,9 @@ fn lane_write(cwd: []const u8, rel: []const u8, body: []const u8) !void {
     try file.writeStreamingAll(testing.io, body);
 }
 
-test "worker lane: reports tip, merged_base, tests, golden diff, checks, and base-moved next" {
+test "subagent lane: reports tip, merged_base, tests, golden diff, checks, and base-moved next" {
     const gpa = testing.allocator;
-    const worker_db = @import("../subagent/db.zig");
+    const subagent_db = @import("../subagent/db.zig");
     const run_module = @import("../subagent/run.zig");
 
     var clock: clock_module.FakeClock = .{ .wall = 50_000 };
@@ -816,8 +816,8 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         .created_ms = 1000,
         .ended_ms = 40_000,
     };
-    try worker_db.run_put(coordination.db, gpa, &child, "s_lane", "done");
-    try worker_db.result_put(
+    try subagent_db.run_put(coordination.db, gpa, &child, "s_lane", "done");
+    try subagent_db.result_put(
         coordination.db,
         "yw_child",
         40_000,
@@ -835,7 +835,7 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         .cause = .done,
         .created_ms = 1000,
     };
-    try worker_db.run_put(coordination.db, gpa, &stranger, "other_session", "");
+    try subagent_db.run_put(coordination.db, gpa, &stranger, "other_session", "");
 
     const lane_report = @import("../subagent/lane_report.zig");
 
@@ -1189,11 +1189,10 @@ test "strategies: query from strategies excludes locked sessions on project read
 
     // Unlocked session rows: one with live run row, one cleaned up (run_summary only).
     try proj_db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_open_live', 'sup:s_open', 'open', 'done', 1, 2, '{}', 's_open', 's_open');
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, supervisor)
-        \\ VALUES ('yw_lock_live', 'sup:s_locked', 'lock', 'done', 1, 2, '{}',
-        \\  's_locked', 's_locked');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_open_live', 'sup:s_open', 'open', 'done', 1, 2, '{}', 's_open');
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
+        \\ VALUES ('yw_lock_live', 'sup:s_locked', 'lock', 'done', 1, 2, '{}', 's_locked');
     );
     try run_summary.record(proj_db, .{
         .run = "yw_open_live",

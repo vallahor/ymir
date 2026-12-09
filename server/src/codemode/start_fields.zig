@@ -3,7 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const FIELDS = [_][]const u8{
-    "task",       "kind", "agent", "step",   "plan",     "of",      "scout",
+    "task",       "kind", "step",  "plan",   "of",       "scout",
     "scout_skip", "name", "model", "effort", "worktree", "lessons",
 };
 pub const TEXT = text: {
@@ -43,7 +43,6 @@ pub fn unknown(
             lessons,
             policy,
             group,
-            agent,
             goal,
             accept,
             checks,
@@ -56,7 +55,6 @@ pub fn unknown(
             .group => if (form != .coordination) continue,
             .task,
             .kind,
-            .agent,
             .step,
             .of,
             .scout,

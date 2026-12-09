@@ -9,7 +9,7 @@ const red_green = @import("../subagent/red_green.zig");
 const risk_review = @import("../subagent/risk_review.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
-const workers_db = @import("../subagent/db.zig");
+const subagents_db = @import("../subagent/db.zig");
 const journal = @import("journal.zig");
 const native = @import("native.zig");
 const runtime = @import("runtime.zig");
@@ -366,7 +366,7 @@ const TEST_ROUTE_TABLE: strategy.RouteTable = .{
 };
 
 fn integrate_opts(
-    tdb: *workers_db.TestDb,
+    tdb: *subagents_db.TestDb,
     owner: []const u8,
     host: *IntegrateHost,
     delegated: bool,
@@ -386,7 +386,7 @@ fn integrate_opts(
 }
 
 fn lane_merge_opts(
-    tdb: *workers_db.TestDb,
+    tdb: *subagents_db.TestDb,
     owner: []const u8,
     host: *IntegrateHost,
     delegated: bool,
@@ -454,7 +454,7 @@ test "native workflow: integrate and lane_merge are native workflows without new
 }
 
 test "native workflow: integrate merges two tips and fast-forwards on exact approval" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();
@@ -518,7 +518,7 @@ test "native workflow: integrate refuses fail-closed when main moved or approval
 
     // Main moved before the update: the compare-and-swap is refused and main keeps its value.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         const opts = integrate_opts(&tdb, "yw_0000000000008002", &host, true);
@@ -548,7 +548,7 @@ test "native workflow: integrate refuses fail-closed when main moved or approval
 
     // Main approved another SHA (a prefix of the candidate): no update.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         const opts = integrate_opts(&tdb, "yw_0000000000008003", &host, true);
@@ -567,7 +567,7 @@ test "native workflow: integrate refuses fail-closed when main moved or approval
 
     // Main rejected the candidate: no update.
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         const opts = integrate_opts(&tdb, "yw_0000000000008004", &host, true);
@@ -585,7 +585,7 @@ test "native workflow: integrate refuses fail-closed when main moved or approval
 }
 
 test "native workflow: integrate without delegation stops at ready after fast checks" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();
@@ -605,7 +605,7 @@ test "native workflow: integrate without delegation stops at ready after fast ch
 }
 
 test "native workflow: integrate red gate writes no tag and starts one fix lane on route urgent" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();
@@ -620,7 +620,7 @@ test "native workflow: integrate red gate writes no tag and starts one fix lane 
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
     try testing.expect(r2 == .wait);
-    try testing.expectEqual(run_module.WaitKind.worker, r2.wait.kind);
+    try testing.expectEqual(run_module.WaitKind.subagent, r2.wait.kind);
     try testing.expectEqualStrings(CANDIDATE, host.main.get());
     try testing.expectEqual(@as(u32, 1), host.gate_calls);
     try testing.expectEqual(@as(u32, 0), host.tag_calls);
@@ -680,7 +680,7 @@ test "native workflow: integrate red gate writes no tag and starts one fix lane 
 }
 
 test "native workflow: lane_merge without delegation stops at ready and never touches main" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();
@@ -714,7 +714,7 @@ test "native workflow: lane_merge without delegation stops at ready and never to
 }
 
 test "native workflow: lane_merge delegated publish recovers at every integration commit" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     const owner = "yw_0000000000008008";
@@ -725,8 +725,8 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
     var r1 = try native.step(gpa, opts);
     defer r1.deinit(gpa);
     try testing.expect(r1 == .wait);
-    const worker_id = try gpa.dupe(u8, r1.wait.arg);
-    defer gpa.free(worker_id);
+    const subagent_id = try gpa.dupe(u8, r1.wait.arg);
+    defer gpa.free(subagent_id);
     try tdb.db.exec("UPDATE workflow_step SET child = '' WHERE n = 1");
     var r1_rec = try native.step(gpa, opts);
     defer r1_rec.deinit(gpa);
@@ -734,7 +734,7 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
     try testing.expectEqual(@as(u32, 1), host.start_calls);
 
     // 2. Lane ready at lane777 -> merge -> fast checks -> approval request.
-    try host.set_child_status(worker_id, .{
+    try host.set_child_status(subagent_id, .{
         .id = "",
         .state = .done,
         .status = .pass,
@@ -832,7 +832,7 @@ fn run_to_approval(gpa: std.mem.Allocator, opts: native.Options) !void {
 }
 
 test "native workflow: integrate blocks on empty tips, an empty tip head, or missing callbacks" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
 
@@ -896,7 +896,7 @@ test "native workflow: integrate blocks on empty tips, an empty tip head, or mis
 }
 
 test "native workflow: integrate refuses an empty approved SHA after a transient lookup error" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();
@@ -923,7 +923,7 @@ test "native workflow: integrate refuses an empty approved SHA after a transient
 test "native workflow: integrate recovers between write_green_tag and its journal commit" {
     const gpa = testing.allocator;
     {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         const opts = integrate_opts(&tdb, "yw_0000000000008017", &host, true);
@@ -955,7 +955,7 @@ test "native workflow: integrate recovers between write_green_tag and its journa
     }
     {
         // A tag that exists before the first write is refused.
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         host.tag.set("green/cand111");
@@ -985,7 +985,7 @@ test "native workflow: integrate replays failed or corrupt journal records fail 
             "result = '{\"status\":\"ok\",\"candidate\":\"\",\"base\":\"main000\"}' WHERE n = 1",
     };
     for (cases) |sql| {
-        var tdb = try workers_db.TestDb.init();
+        var tdb = try subagents_db.TestDb.init();
         defer tdb.deinit();
         var host: IntegrateHost = .init();
         const opts = integrate_opts(&tdb, "yw_0000000000008019", &host, true);
@@ -1002,7 +1002,7 @@ test "native workflow: integrate replays failed or corrupt journal records fail 
 }
 
 test "native workflow: integrate fix lane falls back to subagent routes without urgent routes" {
-    var tdb = try workers_db.TestDb.init();
+    var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
     var host: IntegrateHost = .init();

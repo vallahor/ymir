@@ -72,11 +72,11 @@ pub const USES_HEAD =
     "Definitions those bodies use (one level, read now; a long body shows its first lines):\n";
 pub const HANDOFF_END = "</start_evidence>";
 
-/// The block's form: after the first search of a request, or in a worker's start notice.
+/// The block's form: after the first search of a request, or in a subagent's start notice.
 pub const Intro = enum { next, handoff };
 
 /// The explore pieces: `first`, the block after a request's first grep or scout; `handoff`, the
-/// block in a worker's start notice (with it off, the brief's first search gets the block).
+/// block in a subagent's start notice (with it off, the brief's first search gets the block).
 pub const Piece = enum { first, handoff };
 pub const Pieces = std.EnumSet(Piece);
 
@@ -623,7 +623,7 @@ pub fn first_block(
     );
 }
 
-/// The handoff block of a worker's brief: its definitions, read from the whole checkout.
+/// The handoff block of a subagent's brief: its definitions, read from the whole checkout.
 pub fn handoff_block(
     arena: Allocator,
     context: *const files.Context,
@@ -653,7 +653,7 @@ pub fn handoff_targets(
     );
 }
 
-/// The `<start_evidence>` section of a worker's start notice around `body` (handoff_block, or
+/// The `<start_evidence>` section of a subagent's start notice around `body` (handoff_block, or
 /// "" when the brief's block was shown); `mapped`: the notice holds a <scout_map>. "" when there
 /// is nothing to say.
 pub fn start_section(arena: Allocator, body: []const u8, mapped: bool) Allocator.Error![]const u8 {
