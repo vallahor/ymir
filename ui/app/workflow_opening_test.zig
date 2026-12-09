@@ -421,3 +421,227 @@ test "workflow opening: stays pinned outside timeline pagination and works in ce
     try T.expect(cell_ctx.find_tag("workflow_opening") != null);
     try T.expect(try drawn_in(cell_ctx, "workflow_opening_header", "pinned-wf"));
 }
+
+test "workflow opening: overflowing cell metrics and short terminals do not panic" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    app.wall_ms = 200_000;
+
+    try app.update_subagent(.{
+        .session = "wf_tall",
+        .state = "running",
+        .role = "workflow",
+        .task = "step1()\nstep2()\nstep3()\nstep4()\nstep5()\nstep6()\nstep7()\nstep8()",
+        .workflow = .{ .name = "tall-workflow", .state = "running" },
+    });
+    const member_ids = [_][]const u8{
+        "m_01", "m_02", "m_03", "m_04", "m_05", "m_06",
+        "m_07", "m_08", "m_09", "m_10", "m_11", "m_12",
+    };
+    for (member_ids, 0..) |id, i| {
+        try app.update_subagent(.{
+            .session = id,
+            .state = if (i % 2 == 0) "done" else "running",
+            .role = "subagent",
+            .name = id,
+            .phase = if (i < 6) "Build" else "Verify",
+            .parent_id = "wf_tall",
+            .task = "Execute workflow phase task",
+        });
+    }
+    app.open_subagent(0);
+    try load_subagent_messages(&app, "wf_tall", "Opening", "Timeline output row.", false);
+
+    // Tall workflow in standard 80x24 cell terminal: natural height overflows timeline_lines on
+    // frame 1b before settling; must not panic and must clamp opening height.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(80, 24));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const open_id = ctx.find_tag("workflow_opening") orelse return error.TagNotFound;
+        const open_box = ctx.box_of(open_id) orelse return error.TagNotFound;
+        try T.expect(open_box.height > 0);
+        try T.expect(open_box.height <= 24);
+        try T.expect(ctx.find_tag("timeline") != null);
+    }
+
+    // Short terminal (80x8, where 0 < center.timeline_lines < 4): clamped and bounded.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(80, 8));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const open_id = ctx.find_tag("workflow_opening") orelse return error.TagNotFound;
+        const open_box = ctx.box_of(open_id) orelse return error.TagNotFound;
+        try T.expect(open_box.height > 0);
+        try T.expect(open_box.height <= 8);
+    }
+
+    // Extremely short terminal (80x6, where center.timeline_lines may be 0): no panic or overflow.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(80, 6));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        if (ctx.find_tag("workflow_opening")) |open_id| {
+            const open_box = ctx.box_of(open_id) orelse return error.TagNotFound;
+            try T.expect(open_box.height <= 6);
+        }
+    }
+
+    // Short pixel viewport (height < 350): timeline keeps usable height.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 240 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const tl_id = ctx.find_tag("timeline") orelse return error.TagNotFound;
+        const tl_box = ctx.box_of(tl_id) orelse return error.TagNotFound;
+        try T.expect(tl_box.height > 0);
+    }
+}
+
+fn expect_clipped_text_in_card(
+    ctx: *ymui.Context,
+    needle: []const u8,
+    viewport_width: f32,
+) !void {
+    const card_id = ctx.find_tag("workflow_opening_card") orelse return error.TagNotFound;
+    const card_box = ctx.box_of(card_id) orelse return error.TagNotFound;
+    const script_id = ctx.find_tag("workflow_script_preview") orelse return error.TagNotFound;
+    const script_box = ctx.box_of(script_id) orelse return error.TagNotFound;
+
+    try T.expect(card_box.width <= viewport_width + 0.5);
+    try T.expect(script_box.x >= card_box.x - 0.5);
+    try T.expect(script_box.x + script_box.width <= card_box.x + card_box.width + 0.5);
+
+    var stack: [32]ymui.metrics.Rect = undefined;
+    var depth: usize = 0;
+    var found = false;
+    for (ctx.commands.items) |c| {
+        switch (c.kind) {
+            .scissor_start => {
+                if (depth < stack.len) {
+                    stack[depth] = c.box;
+                    depth += 1;
+                }
+            },
+            .scissor_end => {
+                if (depth > 0) depth -= 1;
+            },
+            .text => |txt| {
+                if (!std.mem.eql(u8, needle, ctx.event_text(txt.text))) continue;
+                found = true;
+                try T.expect(depth > 0);
+                var clip_right = viewport_width;
+                for (stack[0..depth]) |r| {
+                    clip_right = @min(clip_right, r.x + r.width);
+                }
+                try T.expect(clip_right <= card_box.x + card_box.width + 0.5);
+                try T.expect(clip_right <= script_box.x + script_box.width + 0.5);
+            },
+            else => {},
+        }
+    }
+    try T.expect(found);
+}
+
+test "workflow opening: long single-line script clips within card in narrow pixel and cell" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+
+    const long_line =
+        "run_pipeline_step_with_a_very_long_unbroken_identifier_argument_0123456789" ++
+        "_abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ_end_marker()";
+    try app.update_subagent(.{
+        .session = "wf_wide",
+        .state = "running",
+        .role = "workflow",
+        .task = long_line,
+        .workflow = .{ .name = "narrow-clip", .state = "running" },
+    });
+    app.open_subagent(0);
+
+    // Narrow pixel viewport.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 600 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try expect_clipped_text_in_card(ctx, long_line, 360);
+    }
+
+    // Narrow cell viewport.
+    {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(40, 24));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try expect_clipped_text_in_card(ctx, long_line, 40);
+    }
+}
+
+test "workflow opening: sanitize_single_line clips multi-byte UTF-8 without splitting codepoints" {
+    var buf: [workflow_opening.DETAIL_BYTES_MAX]u8 = undefined;
+
+    // 119 ASCII bytes + 2-byte UTF-8 ("é", 0xC3 0xA9) = 121 bytes -> must clip to 119.
+    var input_2: [121]u8 = undefined;
+    @memset(input_2[0..119], 'a');
+    input_2[119] = 0xC3;
+    input_2[120] = 0xA9;
+    const out_2 = workflow_opening.sanitize_single_line(&input_2, &buf);
+    try T.expectEqual(@as(usize, 119), out_2.len);
+    try T.expect(std.unicode.utf8ValidateSlice(out_2));
+
+    // 118 ASCII bytes + 4-byte UTF-8 ("🚀", F0 9F 9A 80) = 122 bytes -> must clip to 118.
+    var input_4: [122]u8 = undefined;
+    @memset(input_4[0..118], 'b');
+    @memcpy(input_4[118..122], "🚀");
+    const out_4 = workflow_opening.sanitize_single_line(&input_4, &buf);
+    try T.expectEqual(@as(usize, 118), out_4.len);
+    try T.expect(std.unicode.utf8ValidateSlice(out_4));
+
+    // 116 ASCII bytes + 4-byte UTF-8 = 120 bytes -> fits whole.
+    var input_exact: [120]u8 = undefined;
+    @memset(input_exact[0..116], 'c');
+    @memcpy(input_exact[116..120], "🚀");
+    const out_exact = workflow_opening.sanitize_single_line(&input_exact, &buf);
+    try T.expectEqual(@as(usize, 120), out_exact.len);
+    try T.expect(std.unicode.utf8ValidateSlice(out_exact));
+}
+
+test "workflow opening: extract_script prefers fallback task when timeline is paginated" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+
+    // Paginated timeline (has_older = true): fallback_task wins over later-page user message.
+    try load_subagent_messages(&app, "wf_page", "Later page user prompt", "Output", true);
+    try T.expectEqualStrings(
+        "initial_workflow_script()",
+        workflow_opening.extract_script(&app.subagent_timeline, "initial_workflow_script()"),
+    );
+
+    // Non-paginated timeline (has_older = false): opening user message wins.
+    try load_subagent_messages(&app, "wf_page", "Opening user script()", "Output", false);
+    try T.expectEqualStrings(
+        "Opening user script()",
+        workflow_opening.extract_script(&app.subagent_timeline, "initial_workflow_script()"),
+    );
+}
