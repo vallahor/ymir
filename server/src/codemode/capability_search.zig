@@ -216,6 +216,92 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .tags = &.{ "shell", "command", "build", "exec", "run" },
         .args = &.{ "command", "timeout", "background", "job", "wait" },
     },
+    .{
+        .name = "pr",
+        .kind = .builtin,
+        .summary = "Read, search, review, and manage GitHub pull requests " ++
+            "(get, list, search, create, edit, close, reopen, merge, diff, files, " ++
+            "checks, comments, comment, review_comments, reply, edit_comment, review).",
+        .signature = "pr{number|pr|query|state?} | " ++
+            "pr.<verb>{number?, title?, head?, base?, body?, method?, comment_id?, event?, repo?}",
+        .example = "local p = pr{number=88}; pr.reply{number=88, comment_id=501, body=\"Fixed\"}",
+        .tags = &.{
+            "github", "pull_request", "pull",  "forge", "review",   "merge",
+            "diff",   "checks",       "reply", "files", "comments", "create",
+            "close",  "reopen",
+        },
+        .args = &.{
+            "number", "pr",   "query", "state",  "title",    "head",
+            "base",   "body", "draft", "method", "ref",      "comment_id",
+            "event",  "repo", "limit", "page",   "comments",
+        },
+    },
+    .{
+        .name = "issue",
+        .kind = .builtin,
+        .summary = "Read, search, and manage GitHub issues " ++
+            "(get, list, search, create, edit, close, reopen, comments, comment, edit_comment).",
+        .signature = "issue{number|issue|query|state?} | " ++
+            "issue.<verb>{number?, title?, body?, labels?, assignees?, " ++
+            "state_reason?, comment_id?, repo?}",
+        .example = "local i = issue{number=42}; issue.create{title=\"Bug\", labels={\"bug\"}}",
+        .tags = &.{
+            "github", "bug",  "ticket", "forge",  "comments", "labels",
+            "create", "edit", "close",  "reopen",
+        },
+        .args = &.{
+            "number", "issue",     "query",        "state",      "labels", "title",
+            "body",   "assignees", "state_reason", "comment_id", "limit",  "page",
+            "repo",
+        },
+    },
+    .{
+        .name = "subagent.fix",
+        .kind = .builtin,
+        .summary = "Spawn subagent.fix or subagent.code lanes with " ++
+            "automatic GitHub issue/PR hydration.",
+        .signature = "subagent.fix{issue|pr, prompt?, repo?} | " ++
+            "subagent.code{fix, prompt?, repo?}",
+        .example = "subagent.fix{issue=\"#42\"}; subagent.fix{pr=\"#88\"}; " ++
+            "subagent.code{fix=\"#123\"}",
+        .tags = &.{
+            "subagent",  "fix",     "code",     "github", "issue", "pr",
+            "hydration", "hydrate", "delegate", "lane",
+        },
+        .args = &.{ "issue", "pr", "fix", "prompt", "repo", "brief" },
+    },
+    .{
+        .name = "glossary",
+        .kind = .builtin,
+        .summary = "Ymir core terms: script (Lua turn), qid (virtual result handle), " ++
+            "lane (subagent worktree), check{} (fast compile/lint) vs run{} (shell exec), " ++
+            "help() (fuzzy finder), recipe (saved Lua macro), continue{run=\"rN\"} " ++
+            "(resume kept wait), claim{} (file lock).",
+        .signature = "help(\"glossary\")",
+        .example = "text(help(\"glossary\")) -- script, qid, lane, check{}, run{}, help(), " ++
+            "recipe, continue{run=\"r1\"}, claim{}",
+        .tags = &.{
+            "terms", "concepts", "definitions", "script", "qid",      "lane",
+            "check", "run",      "help",        "recipe", "continue", "claim",
+        },
+        .args = &.{},
+    },
+    .{
+        .name = "rules",
+        .kind = .builtin,
+        .summary = "Ymir routing & guardrails: When reading/searching -> " ++
+            "use read{}/grep{}/query{} (not run{}); read before edit & keep minimal diff; " ++
+            "verify with check{} then tests{} before done{}; " ++
+            "privacy/safety -> no secrets, real handles, or home paths.",
+        .signature = "help(\"rules\")",
+        .example = "text(help(\"rules\")) -- When X -> use Y: read->read{}, search->grep{}, " ++
+            "git->git{}, PR->pr{}, verify->check{}",
+        .tags = &.{
+            "guardrails", "routing", "policy", "workflow",    "safety",
+            "privacy",    "minimal", "verify", "conventions",
+        },
+        .args = &.{},
+    },
 };
 
 const TokenList = struct {
@@ -685,6 +771,8 @@ fn append_clipped(
 /// Formats one capability entry into compact text guaranteed `<= MAX_ENTRY_CHARS` (500 bytes),
 /// with a copy-paste Lua snippet free of any `tools.` prefix.
 pub fn format_entry(gpa: Allocator, entry: CapabilityEntry) Allocator.Error![]u8 {
+    const clean_sum = try canonicalize_snippet(gpa, entry.summary);
+    defer gpa.free(clean_sum);
     const clean_ex = try canonicalize_snippet(gpa, entry.example);
     defer gpa.free(clean_ex);
     const clean_sig = try canonicalize_snippet(gpa, entry.signature);
@@ -703,9 +791,9 @@ pub fn format_entry(gpa: Allocator, entry: CapabilityEntry) Allocator.Error![]u8
     const ex_prefix = "\n  ex:  ";
     const fixed_overhead = header.len + sig_prefix.len + ex_prefix.len;
 
-    if (fixed_overhead + entry.summary.len + clean_sig.len + clean_ex.len <= MAX_ENTRY_CHARS) {
+    if (fixed_overhead + clean_sum.len + clean_sig.len + clean_ex.len <= MAX_ENTRY_CHARS) {
         try out.appendSlice(gpa, header);
-        try out.appendSlice(gpa, entry.summary);
+        try out.appendSlice(gpa, clean_sum);
         try out.appendSlice(gpa, sig_prefix);
         try out.appendSlice(gpa, clean_sig);
         try out.appendSlice(gpa, ex_prefix);
@@ -721,13 +809,13 @@ pub fn format_entry(gpa: Allocator, entry: CapabilityEntry) Allocator.Error![]u8
         return try out.toOwnedSlice(gpa);
     }
     const budget = MAX_ENTRY_CHARS - fixed_overhead;
-    const sum_budget = @min(entry.summary.len, budget / 3);
+    const sum_budget = @min(clean_sum.len, budget / 3);
     const rem_after_sum = budget - sum_budget;
     const sig_budget = @min(clean_sig.len, rem_after_sum / 2);
     const ex_budget = rem_after_sum - sig_budget;
 
     try out.appendSlice(gpa, header);
-    try append_clipped(gpa, &out, entry.summary, sum_budget);
+    try append_clipped(gpa, &out, clean_sum, sum_budget);
     try out.appendSlice(gpa, sig_prefix);
     try append_clipped(gpa, &out, clean_sig, sig_budget);
     try out.appendSlice(gpa, ex_prefix);
@@ -914,13 +1002,12 @@ test "capability_search: multi-word intent matches staged diff, replace regex, g
         try testing.expectEqualStrings("edit", cat[res.matches[0].index].name);
     }
 
-    // "github pr" -> MCP or recipe entry
+    // "github pr" -> built-in pr ranks first alongside MCP/recipe entries
     {
         var res = try search_capabilities(gpa, &cat, "github pr", .{});
         defer res.deinit(gpa);
         try testing.expect(res.matches.len >= 2);
-        const top_kind = cat[res.matches[0].index].kind;
-        try testing.expect(top_kind == .mcp or top_kind == .recipe);
+        try testing.expectEqualStrings("pr", cat[res.matches[0].index].name);
     }
 }
 
@@ -1016,4 +1103,94 @@ test "capability_search: strips tools. prefix and enforces 500-char entry cap an
         error.QueryTooLong,
         search_capabilities(gpa, &cat, &oversized_query, .{}),
     );
+}
+
+test "capability_search: built-in pr, issue, subagent.fix, glossary, rules" {
+    const gpa = testing.allocator;
+
+    // Every built-in entry fits unclipped inside MAX_ENTRY_CHARS with zero `tools.` prefixes.
+    for (BUILTIN_CAPABILITIES) |entry| {
+        const rendered = try format_entry(gpa, entry);
+        defer gpa.free(rendered);
+        try testing.expect(rendered.len <= MAX_ENTRY_CHARS);
+        try testing.expect(std.mem.indexOf(u8, rendered, "tools.") == null);
+    }
+
+    // Category index has zero `tools.` prefixes.
+    {
+        const idx = try format_help(gpa, &BUILTIN_CAPABILITIES, "", .{});
+        defer gpa.free(idx);
+        try testing.expect(std.mem.indexOf(u8, idx, "tools.") == null);
+    }
+
+    // pr entry lists all 17 verbs.
+    {
+        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "pr", .{ .limit = 1 });
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "pr [builtin]") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
+        for ([_][]const u8{
+            "get",          "list",     "search",  "create",          "edit",
+            "close",        "reopen",   "merge",   "diff",            "files",
+            "checks",       "comments", "comment", "review_comments", "reply",
+            "edit_comment", "review",
+        }) |verb| {
+            try testing.expect(std.mem.indexOf(u8, out, verb) != null);
+        }
+    }
+
+    // issue entry lists all 10 verbs.
+    {
+        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "issue", .{ .limit = 1 });
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "issue [builtin]") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
+        for ([_][]const u8{
+            "get",   "list",   "search",   "create",  "edit",
+            "close", "reopen", "comments", "comment", "edit_comment",
+        }) |verb| {
+            try testing.expect(std.mem.indexOf(u8, out, verb) != null);
+        }
+    }
+
+    // subagent.fix / subagent.code GitHub hydration entry matches both names.
+    for ([_][]const u8{ "subagent.fix", "subagent.code" }) |q| {
+        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, q, .{ .limit = 1 });
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{issue=\"#42\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{pr=\"#88\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "subagent.code{fix=\"#123\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
+    }
+
+    // glossary entry includes core Ymir terms.
+    {
+        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "glossary", .{ .limit = 1 });
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "glossary [builtin]") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
+        for ([_][]const u8{
+            "script",               "qid",     "lane", "check{}", "run{}", "help()", "recipe",
+            "continue{run=\"rN\"}", "claim{}",
+        }) |term| {
+            try testing.expect(std.mem.indexOf(u8, out, term) != null);
+        }
+    }
+
+    // rules entry includes routing & common-sense guardrails.
+    {
+        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "rules", .{ .limit = 1 });
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "rules [builtin]") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
+        for ([_][]const u8{
+            "When X -> use Y",
+            "read before edit",
+            "minimal diff",
+            "verify",
+            "privacy/safety",
+        }) |rule| {
+            try testing.expect(std.mem.indexOf(u8, out, rule) != null);
+        }
+    }
 }

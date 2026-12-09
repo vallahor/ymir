@@ -8,6 +8,7 @@ const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const Trace = @import("trace.zig");
 const Revert = @import("revert.zig");
+const forge_github = @import("../subagent/forge_github.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -7471,4 +7472,255 @@ test "codemode stage2a: backward compatibility for tools.* and legacy helpers" {
     try testing.expect(!res.failed);
     try testing.expect(std.mem.indexOf(u8, res.text, "const a = 9;") != null);
     try testing.expect(std.mem.indexOf(u8, res.text, "const b = 8;") != null);
+}
+
+const ForgeMockRoute = struct {
+    method: forge_github.HttpMethod,
+    url_suffix: []const u8,
+    response: forge_github.HttpResponse,
+};
+
+const ForgeMockFetcher = struct {
+    routes: []const ForgeMockRoute,
+    calls: u32 = 0,
+
+    fn fetcher(self: *ForgeMockFetcher) forge_github.HttpFetcher {
+        return .{ .context = self, .send_fn = send };
+    }
+
+    fn send(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        request: forge_github.HttpRequest,
+        _: ?*const forge_github.Token,
+    ) std.mem.Allocator.Error!forge_github.HttpResponse {
+        const self: *ForgeMockFetcher = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        for (self.routes) |route| {
+            if (route.method == request.method and
+                std.mem.endsWith(u8, request.url, route.url_suffix))
+            {
+                return route.response;
+            }
+        }
+        return .{ .status = 404, .body = "{\"message\":\"Not Found\"}" };
+    }
+};
+
+const FORGE_TEST_PR_88_JSON =
+    "{\"number\":88,\"title\":\"Fix scroll jitter\",\"state\":\"open\",\"draft\":false," ++
+    "\"body\":\"Clamp scroll offset\",\"user\":{\"login\":\"alice\"}," ++
+    "\"head\":{\"ref\":\"fix/scroll\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}," ++
+    "\"base\":{\"ref\":\"main\"},\"labels\":[{\"name\":\"bug\"}]," ++
+    "\"html_url\":\"https://github.com/acme/widget/pull/88\"}";
+
+const FORGE_TEST_REPLY_JSON =
+    "{\"id\":502,\"in_reply_to_id\":501,\"user\":{\"login\":\"bob\"}," ++
+    "\"path\":\"src/main.zig\",\"line\":10,\"body\":\"fixed\"}";
+
+const FORGE_TEST_ISSUE_42_JSON =
+    "{\"number\":42,\"title\":\"bug\",\"state\":\"open\"," ++
+    "\"body\":\"Details\",\"user\":{\"login\":\"alice\"}," ++
+    "\"labels\":[{\"name\":\"bug\"}]," ++
+    "\"html_url\":\"https://github.com/acme/widget/issues/42\"}";
+
+test "codemode forge: pr{}, pr.reply{}, issue.create{}, and help() run end to end offline" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fake: Fake = .{ .gpa = gpa };
+    defer fake.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var mock: ForgeMockFetcher = .{
+        .routes = &.{
+            .{
+                .method = .GET,
+                .url_suffix = "/repos/acme/widget/pulls/88",
+                .response = .{ .status = 200, .body = FORGE_TEST_PR_88_JSON },
+            },
+            .{
+                .method = .POST,
+                .url_suffix = "/repos/acme/widget/pulls/88/comments/501/replies",
+                .response = .{ .status = 201, .body = FORGE_TEST_REPLY_JSON },
+            },
+            .{
+                .method = .POST,
+                .url_suffix = "/repos/acme/widget/issues",
+                .response = .{ .status = 201, .body = FORGE_TEST_ISSUE_42_JSON },
+            },
+        },
+    };
+
+    const script =
+        \\local p = pr{number=88}
+        \\assert(p.number == 88 and p.title == "Fix scroll jitter")
+        \\local rep = pr.reply{number=88, comment_id=501, body="fixed"}
+        \\assert(rep.id == 502 and rep.body == "fixed")
+        \\local iss = issue.create{title="bug"}
+        \\assert(iss.number == 42 and iss.title == "bug")
+        \\local h_pr = help("pr")
+        \\assert(h_pr:find("pr [builtin]", 1, true) and not h_pr:find("tools.", 1, true))
+        \\local h_issue = help("issue")
+        \\assert(h_issue:find("issue [builtin]", 1, true) and not h_issue:find("tools.", 1, true))
+        \\local h_glossary = help("glossary")
+        \\assert(h_glossary:find("glossary [builtin]", 1, true) and h_glossary:find("qid", 1, true))
+        \\assert(not h_glossary:find("tools.", 1, true))
+        \\local h_rules = help("rules")
+        \\assert(h_rules:find("rules [builtin]", 1, true))
+        \\assert(h_rules:find("When X -> use Y", 1, true))
+        \\assert(not h_rules:find("tools.", 1, true))
+        \\return p.title .. "|" .. rep.body .. "|" .. tostring(iss.number)
+    ;
+
+    const res = try codemode.run(gpa, arena, fake.catalog(), script, .{
+        .stop = &stop,
+        .forge_env = .{
+            .fetcher = mock.fetcher(),
+            .repo_override = .{ .owner = "acme", .name = "widget" },
+            .token_override = "test-token",
+        },
+    });
+    errdefer std.debug.print("forge e2e err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("Fix scroll jitter|fixed|42", res.text);
+    try testing.expectEqual(@as(u32, 3), mock.calls);
+}
+
+test "codemode forge: denied write policy blocks mutations without fetcher" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fake: Fake = .{ .gpa = gpa };
+    defer fake.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const DenyGate = struct {
+        arena: std.mem.Allocator,
+        checks: u32 = 0,
+        last_tool: []const u8 = "",
+        last_args: []const u8 = "",
+
+        fn check(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.checks += 1;
+            self.last_tool = try self.arena.dupe(u8, name);
+            self.last_args = try self.arena.dupe(u8, args_json);
+            return .{ .refused = "denied by read-only policy" };
+        }
+    };
+
+    // 1. Session Gate denying writes blocks pr.merge and issue.close without touching fetcher,
+    // while read-only pr{number=88} still succeeds.
+    {
+        var mock: ForgeMockFetcher = .{
+            .routes = &.{
+                .{
+                    .method = .GET,
+                    .url_suffix = "/repos/acme/widget/pulls/88",
+                    .response = .{ .status = 200, .body = FORGE_TEST_PR_88_JSON },
+                },
+            },
+        };
+        var gate_ctx: DenyGate = .{ .arena = arena };
+        const opts: codemode.Options = .{
+            .stop = &stop,
+            .gate = .{ .context = &gate_ctx, .check = DenyGate.check },
+            .forge_env = .{
+                .fetcher = mock.fetcher(),
+                .repo_override = .{ .owner = "acme", .name = "widget" },
+                .token_override = "test-token",
+            },
+        };
+
+        const merge_res = try codemode.run(
+            gpa,
+            arena,
+            fake.catalog(),
+            "pr.merge{number=88, method=\"squash\"}",
+            opts,
+        );
+        try testing.expect(merge_res.failed);
+        try testing.expect(
+            std.mem.indexOf(u8, merge_res.text, "not permitted by policy") != null,
+        );
+        try testing.expectEqual(@as(u32, 0), mock.calls);
+        try testing.expectEqual(@as(u32, 1), gate_ctx.checks);
+        try testing.expectEqualStrings("bash", gate_ctx.last_tool);
+        try testing.expect(std.mem.indexOf(u8, gate_ctx.last_args, "gh pr merge") != null);
+
+        const close_res = try codemode.run(
+            gpa,
+            arena,
+            fake.catalog(),
+            "issue.close{number=42}",
+            opts,
+        );
+        try testing.expect(close_res.failed);
+        try testing.expect(
+            std.mem.indexOf(u8, close_res.text, "not permitted by policy") != null,
+        );
+        try testing.expectEqual(@as(u32, 0), mock.calls);
+        try testing.expectEqual(@as(u32, 2), gate_ctx.checks);
+        try testing.expect(std.mem.indexOf(u8, gate_ctx.last_args, "gh issue close") != null);
+
+        // Read-only query still works without triggering write gate.
+        const get_res = try codemode.run(
+            gpa,
+            arena,
+            fake.catalog(),
+            "local p = pr{number=88}; return p.title",
+            opts,
+        );
+        try testing.expect(!get_res.failed);
+        try testing.expectEqualStrings("Fix scroll jitter", get_res.text);
+        try testing.expectEqual(@as(u32, 1), mock.calls);
+        try testing.expectEqual(@as(u32, 2), gate_ctx.checks);
+    }
+
+    // 2. Explicit forge_env.allow_write = false also rejects writes without touching fetcher.
+    {
+        var mock: ForgeMockFetcher = .{ .routes = &.{} };
+        const opts: codemode.Options = .{
+            .stop = &stop,
+            .forge_env = .{
+                .fetcher = mock.fetcher(),
+                .repo_override = .{ .owner = "acme", .name = "widget" },
+                .token_override = "test-token",
+                .allow_write = false,
+            },
+        };
+        const res = try codemode.run(
+            gpa,
+            arena,
+            fake.catalog(),
+            "issue.close{number=42}",
+            opts,
+        );
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.indexOf(u8, res.text, "not permitted by policy") != null);
+        try testing.expectEqual(@as(u32, 0), mock.calls);
+    }
+}
+
+test "codemode prefetch: may_have_prefetch_reads recognizes bare read globals" {
+    try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("grep{pattern=\"foo\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("query{from=\"files\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("git{hunks=true}"));
+    try testing.expect(codemode.may_have_prefetch_reads("lsp{action=\"hover\"}"));
+    try testing.expect(codemode.may_have_prefetch_reads("pr{number=88}"));
+    try testing.expect(codemode.may_have_prefetch_reads("issue{number=42}"));
+    try testing.expect(codemode.may_have_prefetch_reads("tools.read{path=\"src/a.zig\"}"));
+    try testing.expect(!codemode.may_have_prefetch_reads("local x = 1 + 2; return x"));
 }

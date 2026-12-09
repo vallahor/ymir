@@ -42,6 +42,8 @@ const unified_grep = @import("unified_grep.zig");
 const unified_read = @import("unified_read.zig");
 const run_dispatch = @import("run_dispatch.zig");
 const capability_search = @import("capability_search.zig");
+const forge_helpers = @import("forge_helpers.zig");
+const forge_github = @import("../subagent/forge_github.zig");
 const recipes = @import("recipes.zig");
 const http_egress = @import("http_egress.zig");
 const wait_loop = @import("wait_loop.zig");
@@ -123,6 +125,17 @@ pub const HttpTransport = struct {
 };
 
 /// Vault-backed egress configuration for codemode `http{}`.
+/// Optional GitHub forge overrides for bare `pr{}` / `issue{}`; production resolves repo
+/// from git origin and token from environment.
+pub const ForgeOptions = struct {
+    fetcher: ?forge_github.HttpFetcher = null,
+    repo_override: ?forge_github.RepoRef = null,
+    token_override: ?[]const u8 = null,
+    /// Optional explicit write override (`false` denies mutating forge actions immediately;
+    /// `null` delegates to the session's policy gate).
+    allow_write: ?bool = null,
+};
+
 pub const HttpEgressOptions = struct {
     vault_store: ?*vault.VaultStore = null,
     handle_table: ?*const vault.HandleTable = null,
@@ -379,6 +392,8 @@ pub const Options = struct {
     virtual_handles: ?*query_session.VirtualHandleStore = null,
     /// Optional vault-backed HTTP egress configuration for bare `http{}`.
     http_egress: ?HttpEgressOptions = null,
+    /// Optional GitHub forge overrides for bare `pr{}` / `issue{}` (`ForgeOptions`).
+    forge_env: ?ForgeOptions = null,
     /// Optional auto-rewait policy for waiting codemode blocks (`wait_loop.zig`).
     wait_policy: ?wait_loop.WaitPolicy = null,
     /// Optional keepwarm state probe for visible wait progress lines and threshold notices.
@@ -1016,12 +1031,21 @@ fn failed_inline_shell_hint(
     return "";
 }
 
-fn may_have_prefetch_reads(source: []const u8) bool {
+pub fn may_have_prefetch_reads(source: []const u8) bool {
     return std.mem.find(u8, source, "tools.") != null or
         std.mem.find(u8, source, "read_all") != null or
         std.mem.find(u8, source, "read_json") != null or
         std.mem.find(u8, source, "outline") != null or
-        std.mem.find(u8, source, "around") != null;
+        std.mem.find(u8, source, "around") != null or
+        std.mem.find(u8, source, "read{") != null or
+        std.mem.find(u8, source, "grep{") != null or
+        std.mem.find(u8, source, "find{") != null or
+        std.mem.find(u8, source, "ls{") != null or
+        std.mem.find(u8, source, "query{") != null or
+        std.mem.find(u8, source, "git{") != null or
+        std.mem.find(u8, source, "lsp{") != null or
+        std.mem.find(u8, source, "pr{") != null or
+        std.mem.find(u8, source, "issue{") != null;
 }
 
 /// Prelaunches independent read-only calls (`read`, `grep`, `find`, `ls`) before the first
@@ -1522,6 +1546,7 @@ fn resume_run(
         options.stop,
     );
     helpers.bind_discovery(&k.ev, discovery_link(options));
+    rebind_forge_host(&k.ev, &runner);
     const resumed = engine.resume_tree(
         &k.ev,
         host,
@@ -2309,6 +2334,89 @@ pub fn git_op_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_op", args_json);
 }
 
+fn forge_action_command(forge_action: forge_github.ForgeAction) ?[]const u8 {
+    return switch (forge_action) {
+        .get_issue,
+        .list_issues,
+        .search_issues,
+        .list_issue_comments,
+        .get_pr,
+        .list_prs,
+        .search_prs,
+        .pr_diff,
+        .pr_files,
+        .pr_checks,
+        .pr_comments,
+        .pr_review_comments,
+        => null,
+        .create_issue => "gh issue create",
+        .edit_issue => "gh issue edit",
+        .close_issue => "gh issue close",
+        .reopen_issue => "gh issue reopen",
+        .comment_issue => "gh issue comment",
+        .edit_issue_comment => "gh issue edit-comment",
+        .create_pr => "gh pr create",
+        .edit_pr => "gh pr edit",
+        .close_pr => "gh pr close",
+        .reopen_pr => "gh pr reopen",
+        .merge_pr => "gh pr merge",
+        .comment_pr => "gh pr comment",
+        .reply_pr_review_comment => "gh pr reply",
+        .edit_pr_review_comment => "gh pr edit-comment",
+        .review_pr => "gh pr review",
+    };
+}
+
+fn allow_forge_write(ctx: *anyopaque, forge_action: forge_github.ForgeAction) bool {
+    const ev: *Eval = @ptrCast(@alignCast(ctx));
+    const runner = runner_of(ev);
+    if (runner.options.forge_env) |env| {
+        if (env.allow_write) |allowed| {
+            if (!allowed) return false;
+        }
+    }
+    if (runner.options.gate == null) return true;
+    const cmd = forge_action_command(forge_action) orelse return true;
+    const args_json = std.json.Stringify.valueAlloc(
+        ev.arena,
+        .{ .command = cmd },
+        .{},
+    ) catch return false;
+    const refused = gate_check(ev, "bash", args_json) catch return false;
+    return refused == null;
+}
+
+fn make_forge_host(ev: *Eval, runner: *Runner) forge_helpers.ForgeHost {
+    const env = runner.options.forge_env orelse ForgeOptions{};
+    return .{
+        .allocator = ev.arena,
+        .io = runner.options.io,
+        .cwd = runner.options.root,
+        .fetcher = env.fetcher,
+        .repo_override = env.repo_override,
+        .token_override = env.token_override,
+        .allow_write = allow_forge_write,
+        .ctx = ev,
+    };
+}
+
+fn rebind_forge_host(ev: *Eval, runner: *Runner) void {
+    const names = [_][]const u8{ "pr", "issue" };
+    for (names) |name| {
+        const tbl = value.raw_get_str(&ev.o, ev.globals, name);
+        if (tbl.kind != .table) continue;
+        const mt = ev.o.tables.items(.mt)[@backingInt(tbl.u.t)];
+        if (mt == .none) continue;
+        const call_val = value.raw_get_str(&ev.o, mt, "__call");
+        if (call_val.kind != .function) continue;
+        const native_idx = ev.o.native_index(@backingInt(call_val.u.func));
+        const raw = ev.o.natives.items(.state)[native_idx] orelse continue;
+        const host: *forge_helpers.ForgeHost = @ptrCast(@alignCast(raw));
+        host.* = make_forge_host(ev, runner);
+        return;
+    }
+}
+
 /// Enforces effect ordering before a mutating git.<verb> executes: drains pending parallel read
 /// handles, refuses after an earlier read error, checks stop/calls_max, and marks state_changed.
 /// Returns the index into `runner.calls` for `finish_git_effect`.
@@ -2521,6 +2629,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "http", lua_http);
     try lib.set_fn(ev, ev.globals, "help", lua_help);
     try setup_recipe(ev);
+    const forge_host = try ev.arena.create(forge_helpers.ForgeHost);
+    forge_host.* = make_forge_host(ev, runner);
+    try forge_helpers.mount_forge_globals(ev, forge_host, ev.globals);
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
     try lib.set_fn(ev, ev.globals, "read_json", lua_read_json);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
@@ -10018,6 +10129,7 @@ test {
     _ = @import("unified_read.zig");
     _ = @import("run_dispatch.zig");
     _ = @import("capability_search.zig");
+    _ = forge_helpers;
     _ = @import("recipes.zig");
     _ = @import("http_egress.zig");
     _ = @import("wait_loop.zig");
