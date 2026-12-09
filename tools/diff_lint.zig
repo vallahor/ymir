@@ -369,7 +369,7 @@ test "diff lint: an inferred error set is a hit on a public function only" {
 }
 
 test "diff lint: eql with a string literal is a hit and eql of two values is not" {
-    try expect_hits("    if (std.mem.eql(u8, kind, \"worker\")) return;", &.{.text_compare});
+    try expect_hits("    if (std.mem.eql(u8, kind, \"subagent\")) return;", &.{.text_compare});
     try expect_hits("    if (std.mem.eql(u8, left, right)) return;", &.{});
     try expect_hits("    if (std.mem.eql(u8, a, b)) log(\"same\");", &.{});
 }
@@ -394,7 +394,7 @@ const DIFF_SAMPLE =
     \\+    close() catch {};
     \\@@ -30 +32 @@
     \\-    old();
-    \\+    if (std.mem.eql(u8, kind, "worker")) return;
+    \\+    if (std.mem.eql(u8, kind, "subagent")) return;
     \\diff --git a/docs/a.md b/docs/a.md
     \\--- a/docs/a.md
     \\+++ b/docs/a.md
@@ -415,7 +415,7 @@ test "diff lint: a diff reports added Zig lines with their new line numbers" {
     try scan_diff(&report, &out.writer, DIFF_SAMPLE, null);
     try std.testing.expectEqualStrings(
         \\tools/a.zig:13: catch_empty (fail): close() catch {};
-        \\tools/a.zig:32: text_compare (review): if (std.mem.eql(u8, kind, "worker")) return;
+        \\tools/a.zig:32: text_compare (review): if (std.mem.eql(u8, kind, "subagent")) return;
         \\
     , out.written());
     try std.testing.expectEqual(3, report.lines);
@@ -541,8 +541,8 @@ test "diff lint: texts section lists changed refusal literals with golden status
         .sub_path = tools_path,
         .data =
         \\const std = @import("std");
-        \\pub const MSG_A = "worker requires a valid task";
-        \\pub const MSG_B = "worker cannot cancel finished run";
+        \\pub const MSG_A = "subagent requires a valid task";
+        \\pub const MSG_B = "subagent cannot cancel finished run";
         \\pub const MSG_C = "internal debug trace message";
         \\pub const SHORT = "hi";
         \\pub const FMT = "{s}: {d}\n";
@@ -557,9 +557,9 @@ test "diff lint: texts section lists changed refusal literals with golden status
         .sub_path = test_path,
         .data =
         \\const std = @import("std");
-        \\test "workers: refusals match golden" {
-        \\    const a = "worker requires a valid task";
-        \\    const b = "worker cannot cancel finished run";
+        \\test "subagents: refusals match golden" {
+        \\    const a = "subagent requires a valid task";
+        \\    const b = "subagent cannot cancel finished run";
         \\    try std.testing.expect(a.len > 0 and b.len > 0);
         \\}
         \\
@@ -575,8 +575,8 @@ test "diff lint: texts section lists changed refusal literals with golden status
         .data =
         \\const std = @import("std");
         \\const other = @import("../other/mod.zig");
-        \\pub const MSG_A = "worker requires a nonempty task";
-        \\pub const MSG_B = "worker cannot cancel an ended run";
+        \\pub const MSG_A = "subagent requires a nonempty task";
+        \\pub const MSG_B = "subagent cannot cancel an ended run";
         \\pub const MSG_C = "internal debug log message";
         \\pub const SHORT = "bye";
         \\pub const FMT = "{d} -> {s}\n";
@@ -591,9 +591,9 @@ test "diff lint: texts section lists changed refusal literals with golden status
         .sub_path = test_path,
         .data =
         \\const std = @import("std");
-        \\test "workers: refusals match golden" {
-        \\    const a = "worker requires a nonempty task";
-        \\    const b = "worker cannot cancel finished run";
+        \\test "subagents: refusals match golden" {
+        \\    const a = "subagent requires a nonempty task";
+        \\    const b = "subagent cannot cancel finished run";
         \\    try std.testing.expect(a.len > 0 and b.len > 0);
         \\}
         \\
@@ -741,7 +741,7 @@ test "diff lint: -U0 skips test block and test-only const literals" {
         .sub_path = file_path,
         .data =
         \\pub fn status_line() []const u8 {
-        \\    return "worker status line unchanged";
+        \\    return "subagent status line unchanged";
         \\}
         \\
         \\test "runner proc: brace in string, char, and comment" {
@@ -755,7 +755,7 @@ test "diff lint: -U0 skips test block and test-only const literals" {
         \\}
         \\
         \\const TEST_ONLY_NEXT =
-        \\    "Next: fix the provider (login, quota, network), then worker resume\n\n";
+        \\    "Next: fix the provider (login, quota, network), then subagent resume\n\n";
         \\
         \\test "runner proc: uses test-only const" {
         \\    const got = TEST_ONLY_NEXT;
@@ -771,7 +771,7 @@ test "diff lint: -U0 skips test block and test-only const literals" {
         .sub_path = file_path,
         .data =
         \\pub fn status_line() []const u8 {
-        \\    return "worker status line unchanged";
+        \\    return "subagent status line unchanged";
         \\}
         \\
         \\test "runner proc: brace in string, char, and comment" {
@@ -785,7 +785,7 @@ test "diff lint: -U0 skips test block and test-only const literals" {
         \\}
         \\
         \\const TEST_ONLY_NEXT =
-        \\    "Next: resume it: worker{action=\"resume\", id=\"yw_provider\"}\n\n";
+        \\    "Next: resume it: subagent{action=\"resume\", id=\"yw_provider\"}\n\n";
         \\
         \\test "runner proc: uses test-only const" {
         \\    const got = TEST_ONLY_NEXT;
@@ -831,7 +831,7 @@ test "diff lint: golden inside test block of same file marks added literal updat
         .sub_path = file_path,
         .data =
         \\pub fn next_hint() []const u8 {
-        \\    return "default worker resume hint";
+        \\    return "default subagent resume hint";
         \\}
         \\
         ,
@@ -843,12 +843,12 @@ test "diff lint: golden inside test block of same file marks added literal updat
         .sub_path = file_path,
         .data =
         \\pub fn next_hint(quota: bool) []const u8 {
-        \\    if (quota) return "wait for the quota reset, then worker resume";
+        \\    if (quota) return "wait for the quota reset, then subagent resume";
         \\    return "untested new scheduler fallback text";
         \\}
         \\
-        \\test "workers scheduler: child end mail names deterministic next step" {
-        \\    const want = "wait for the quota reset, then worker resume";
+        \\test "subagents scheduler: child end mail names deterministic next step" {
+        \\    const want = "wait for the quota reset, then subagent resume";
         \\    _ = want;
         \\}
         \\
@@ -871,7 +871,7 @@ test "diff lint: golden inside test block of same file marks added literal updat
     var saw_untested = false;
     for (report.items) |item| {
         const raw = item.raw_new orelse continue;
-        if (std.mem.eql(u8, raw, "wait for the quota reset, then worker resume")) {
+        if (std.mem.eql(u8, raw, "wait for the quota reset, then subagent resume")) {
             try std.testing.expectEqual(Status.golden_updated, item.status);
             saw_quota = true;
         } else if (std.mem.eql(u8, raw, "untested new scheduler fallback text")) {
@@ -915,14 +915,14 @@ test "diff lint: format literal golden matches fixed parts in order on one line"
         .sub_path = file_path,
         .data =
         \\pub const CAUSE_FMT = " · cause {t}";
-        \\pub const RESUME_FMT = "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}";
-        \\pub const ORDER_OK = "worker {s} stopped after {d} retries";
-        \\pub const ORDER_BAD = "worker {s} halted before {d} timeouts";
+        \\pub const RESUME_FMT = "\nNext: resume it: subagent{{action=\"resume\", id=\"{s}\"}}";
+        \\pub const ORDER_OK = "subagent {s} stopped after {d} retries";
+        \\pub const ORDER_BAD = "subagent {s} halted before {d} timeouts";
         \\
         \\test "runner coord: format goldens" {
         \\    const a = " · cause overload";
-        \\    const b = "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n";
-        \\    const c = "worker yw_1 stopped after 3 retries";
+        \\    const b = "Next: resume it: subagent{action=\"resume\", id=\"yw_r\"}\n\n";
+        \\    const c = "subagent yw_1 stopped after 3 retries";
         \\    const d = " timeouts halted before ";
         \\    _ = .{ a, b, c, d };
         \\}

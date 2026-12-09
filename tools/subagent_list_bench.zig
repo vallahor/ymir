@@ -1,17 +1,17 @@
-//! The worker list bench: times the read behind `subagents/list` and the session snapshot's
-//! workers on a project.db with RUNS runs of one session, LIVE of them live (the oldest ones,
+//! The subagent list bench: times the read behind `subagents/list` and the session snapshot's
+//! subagents on a project.db with RUNS runs of one session, LIVE of them live (the oldest ones,
 //! which a creation-order cut drops first) and the rest ended, some with a cleanup that waits.
 //!
-//!   zig build bench_worker_list -Doptimize=ReleaseFast -- [RUNS] [LIVE] [REPS]
+//!   zig build bench_subagent_list -Doptimize=ReleaseFast -- [RUNS] [LIVE] [REPS]
 //!
-//! The file goes to .zig-cache/tmp/worker_list_bench/project.db and is made again each run.
+//! The file goes to .zig-cache/tmp/subagent_list_bench/project.db and is made again each run.
 //! A timing needs ReleaseFast on a quiet machine; a Debug run only shows that the bench works.
 const std = @import("std");
 const server = @import("ymir_server");
 
 const store = server.store;
-const workers = server.workers;
-const Run = workers.run.Run;
+const subagents = server.subagents;
+const Run = subagents.run.Run;
 
 const RUNS_DEFAULT: u32 = 1600;
 const LIVE_DEFAULT: u32 = 8;
@@ -19,7 +19,7 @@ const REPS_DEFAULT: u32 = 5;
 const RUNS_MAX: u32 = 100_000;
 const REPS_MAX: u32 = 1000;
 const SESSION = "s_bench";
-const FOLDER = ".zig-cache/tmp/worker_list_bench";
+const FOLDER = ".zig-cache/tmp/subagent_list_bench";
 const PATH = FOLDER ++ "/project.db";
 /// One ended run in this many keeps a cleanup that waits, as in a long-lived project.
 const WAITING_EVERY: u32 = 6;
@@ -58,9 +58,9 @@ pub fn main(init: std.process.Init) !u8 {
     try store.ensure(db, store.schema.in_place.run_live, &refusal);
     try fill(db, gpa, arena, runs, live);
     try out.print("plan of the session list:\n", .{});
-    var plan = try db.prepare("EXPLAIN QUERY PLAN " ++ workers.info.LIVE_SQL);
+    var plan = try db.prepare("EXPLAIN QUERY PLAN " ++ subagents.info.LIVE_SQL);
     try plan.bind_text(1, SESSION);
-    try plan.bind_int(2, workers.info.LIVE_RUNS_MAX + 1);
+    try plan.bind_int(2, subagents.info.LIVE_RUNS_MAX + 1);
     for (0..PLAN_ROWS_MAX) |_| {
         if (!try plan.step()) break;
         try out.print("  {s}\n", .{plan.column_text(3)});
@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (times_ns) |*time_ns| {
         _ = memory.reset(.retain_capacity);
         const start = std.Io.Timestamp.now(io, .awake);
-        const list = try workers.info.read_workers_db(memory.allocator(), PATH, null, SESSION);
+        const list = try subagents.info.read_subagents_db(memory.allocator(), PATH, null, SESSION);
         time_ns.* = @intCast(start.untilNow(io, .awake).nanoseconds);
         listed = list.len;
     }
@@ -120,9 +120,9 @@ fn fill(
             .started_ms = created,
             .ended_ms = if (is_live) 0 else created + 500,
             .cleanup = if (is_live) .none else if (waiting) .waiting else .done,
-            .cleanup_why = if (waiting) workers.run.CleanupWhy.PHYSICAL else "",
+            .cleanup_why = if (waiting) subagents.run.CleanupWhy.PHYSICAL else "",
         };
-        try workers.db.run_put(db, gpa, &run, SESSION, if (is_live) null else "done");
+        try subagents.db.run_put(db, gpa, &run, SESSION, if (is_live) null else "done");
     }
     try db.exec("COMMIT");
 }

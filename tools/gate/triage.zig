@@ -2888,11 +2888,11 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
     const root = try common.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     const repo = try common.join(arena, &.{ root, "repo" });
     const gate_dir = try common.join(arena, &.{ root, "gate-eeee5555" });
-    const workers_dir = try common.join(arena, &.{ repo, "server", "src", "subagent" });
+    const subagents_dir = try common.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try common.join(arena, &.{ repo, "server", "src", "runner" });
 
     const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, subagents_dir);
     try cwd.createDirPath(io, runner_dir);
     try cwd.createDirPath(io, gate_dir);
 
@@ -2902,11 +2902,11 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
         "git", "config", "user.email", "test@example.com",
     });
 
-    const schema_path = try common.join(arena, &.{ workers_dir, "tools.zig" });
+    const schema_path = try common.join(arena, &.{ subagents_dir, "tools.zig" });
     const test_path = try common.join(arena, &.{ runner_dir, "process.zig" });
     try cwd.writeFile(io, .{
         .sub_path = schema_path,
-        .data = "pub const WORKER_SCHEMA =\n" ++
+        .data = "pub const SUBAGENT_SCHEMA =\n" ++
             "    \"{\\\"properties\\\":{\\\"action\\\":{},\\\"agent\\\":{}," ++
             "\\\"discard\\\":{}}}\";\n",
     });
@@ -2929,13 +2929,13 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
     _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "-b", "refs/lanes/det1" });
     try cwd.writeFile(io, .{
         .sub_path = schema_path,
-        .data = "pub const WORKER_SCHEMA =\n" ++
+        .data = "pub const SUBAGENT_SCHEMA =\n" ++
             "    \"{\\\"properties\\\":{\\\"action\\\":{},\\\"agent\\\":{}," ++
             "\\\"base\\\":{\\\"type\\\":\\\"string\\\"},\\\"discard\\\":{}}}\";\n",
     });
     _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/subagent/tools.zig" });
     _ = try run_git_checked(arena, io, repo, &.{
-        "git", "commit", "-m", "Add base field to worker schema",
+        "git", "commit", "-m", "Add base field to subagent schema",
     });
     const schema_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
 
@@ -2969,7 +2969,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
     });
     try cwd.writeFile(io, .{
         .sub_path = try common.join(arena, &.{ gate_dir, "test.log" }),
-        .data = "error: 'runner process: worker fields' failed:\n" ++
+        .data = "error: 'runner process: subagent fields' failed:\n" ++
             "       ======================================\n" ++
             "       First difference occurs on line 1:\n" ++
             "       expected:\n" ++
@@ -2978,7 +2978,7 @@ test "triage: expectEqualStrings diff blames schema literal commit merge first" 
             "       found:\n" ++
             "       fields: action, agent, base, discard\n" ++
             "                              ^ ('\\x62')\n" ++
-            "       server/src/runner/process.zig:2:5: 0x100 in test.worker_fields (test)\n",
+            "       server/src/runner/process.zig:2:5: 0x100 in test.subagent_fields (test)\n",
     });
 
     try triage_dir(arena, io, .{

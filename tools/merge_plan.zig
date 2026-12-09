@@ -899,10 +899,10 @@ test "merge plan: step filters include DET-3 schema field-list and text-literal 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
+    const subagents_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "subagent" });
     const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
     const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, subagents_dir);
     try cwd.createDirPath(io, runner_dir);
 
     try run_git_test(std.testing.allocator, io, repo, &.{ "git", "init", "-b", "main" });
@@ -914,12 +914,12 @@ test "merge plan: step filters include DET-3 schema field-list and text-literal 
         &.{ "git", "config", "user.email", "t@e.com" },
     );
 
-    const tools_path = try std.fs.path.join(arena, &.{ workers_dir, "tools.zig" });
+    const tools_path = try std.fs.path.join(arena, &.{ subagents_dir, "tools.zig" });
     const runner_path = try std.fs.path.join(arena, &.{ runner_dir, "process.zig" });
     try cwd.writeFile(io, .{
         .sub_path = tools_path,
         .data =
-        \\const WORKER_SCHEMA =
+        \\const SUBAGENT_SCHEMA =
         \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
         \\    "\"agent\":{\"type\":\"string\"}," ++
         \\    "\"discard\":{\"type\":\"boolean\"}," ++
@@ -932,7 +932,7 @@ test "merge plan: step filters include DET-3 schema field-list and text-literal 
         .sub_path = runner_path,
         .data =
         \\const std = @import("std");
-        \\test "runner process: native worker reports field errors" {
+        \\test "runner process: native subagent reports field errors" {
         \\    const fields = "fields: action, agent, discard, task";
         \\    try std.testing.expect(fields.len > 0);
         \\}
@@ -955,7 +955,7 @@ test "merge plan: step filters include DET-3 schema field-list and text-literal 
     try cwd.writeFile(io, .{
         .sub_path = tools_path,
         .data =
-        \\const WORKER_SCHEMA =
+        \\const SUBAGENT_SCHEMA =
         \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
         \\    "\"agent\":{\"type\":\"string\"}," ++
         \\    "\"base\":{\"type\":\"string\"}," ++

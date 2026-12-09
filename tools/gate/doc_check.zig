@@ -67,10 +67,10 @@ pub const DOCS = [_]Doc{
     .{
         .path = "docs/how-ymir-works.md",
         .headings = &.{
-            "1. Architecture",             "2. Sessions and events",
-            "3. The turn loop",            "4. Codemode and search",
-            "5. Payload and prompt cache", "6. Policy",
-            "7. Workers and the planner",  "8. Storage",
+            "1. Architecture",              "2. Sessions and events",
+            "3. The turn loop",             "4. Codemode and search",
+            "5. Payload and prompt cache",  "6. Policy",
+            "7. Subagents and the planner", "8. Storage",
         },
     },
     .{
@@ -186,8 +186,12 @@ pub const DOCS = [_]Doc{
         },
     },
     .{
-        .path = "docs/workers.md",
-        .headings = &.{ "Actors", "Start, msg, wait and plan", "Recovery and policy of workers" },
+        .path = "docs/subagents.md",
+        .headings = &.{
+            "Actors",
+            "Start, msg, wait and plan",
+            "Recovery and policy of subagents",
+        },
     },
     .{
         .path = "docs/backlog.md",
