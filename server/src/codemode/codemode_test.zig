@@ -2628,7 +2628,7 @@ fn observed_calls(mode: Stream.Mode, code: []const u8) ![]u8 {
 
 test "codemode stream on: each call's item has the output and details of a run with stream off" {
     const code = "tools.read{path='a'}\\ntools.grep{pattern='x'}\\n" ++
-        "tools.edit{path='b.txt', oldText='x', newText='y'}\\n";
+        "tools.edit{path='b.txt', old='x', new='y'}\\n";
     const off = try observed_calls(.off, code);
     defer testing.allocator.free(off);
     const on = try observed_calls(.on, code);
@@ -2636,8 +2636,8 @@ test "codemode stream on: each call's item has the output and details of a run w
     try testing.expectEqualStrings(
         "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
             "start 2 grep {\"pattern\":\"x\"}\nend 2 grep {\"pattern\":\"x\"} []\n" ++
-            "start 3 edit {\"newText\":\"y\",\"oldText\":\"x\",\"path\":\"b.txt\"}\n" ++
-            "end 3 edit {\"newText\":\"y\",\"oldText\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
+            "start 3 edit {\"new\":\"y\",\"old\":\"x\",\"path\":\"b.txt\"}\n" ++
+            "end 3 edit {\"new\":\"y\",\"old\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
         off,
     );
     try testing.expectEqualStrings(off, on);
@@ -3165,7 +3165,7 @@ test "codemode: a mismatched delimiter names the opener" {
             .hint = "the '(' opened at line 2 is still open at '}' (expected ')')",
         },
         .{
-            .source = "tools.edit(\n{newText=[=[test \"sandbox denies the runner's SSH " ++
+            .source = "tools.edit(\n{new=[=[test \"sandbox denies the runner's SSH " ++
                 "agent socket\" {]=],);",
             .headline = ":2: unexpected symbol near ')'",
             .hint = "the '{' opened at line 2 is still open at ')' (expected '}')",
@@ -3187,11 +3187,11 @@ test "codemode: a mismatched delimiter names the opener" {
 test "codemode: long literal hint gives the closer after a streamed effect" {
     // The reference has whole-run cases at src/native_eval/cm_lua_test.odin:352-365.
     // no reference test: git grep -n -F 'the streamed run stopped' a0301b53d -- '*test*'
-    // lua-causes.md:116 (census-zig.tsv:93): newText=[=[test
+    // lua-causes.md:116 (census-zig.tsv:93): new=[=[test
     // lua-causes.md:127 (census-zig.tsv:1324): df -m "$HOME"] =]
     const cases = [_]struct { suffix: []const u8, hint: []const u8 }{
         .{
-            .suffix = "tools.edit{newText=[=[test",
+            .suffix = "tools.edit{new=[=[test",
             .hint = "line 2 opens a [=[ long string that no ]=] closes, so the code ends " ++
                 "inside it: end its text with ]=] (if the text holds ]=], use one more = " ++
                 "on both sides).",
@@ -3983,8 +3983,8 @@ const Disk = struct {
         const Args = struct {
             path: []const u8 = "",
             content: []const u8 = "",
-            oldText: []const u8 = "",
-            newText: []const u8 = "",
+            old: []const u8 = "",
+            new: []const u8 = "",
             command: []const u8 = "",
         };
         const parsed = try std.json.parseFromSlice(
@@ -3999,11 +3999,11 @@ const Disk = struct {
             try disk.put(args.path, args.content);
         } else if (std.mem.eql(u8, name, "edit")) {
             const old = disk.files.get(args.path) orelse return "edit: no file";
-            const at = std.mem.find(u8, old, args.oldText) orelse return "edit: no match";
+            const at = std.mem.find(u8, old, args.old) orelse return "edit: no match";
             const new = try std.mem.concat(
                 disk.gpa,
                 u8,
-                &.{ old[0..at], args.newText, old[at + args.oldText.len ..] },
+                &.{ old[0..at], args.new, old[at + args.old.len ..] },
             );
             defer disk.gpa.free(new);
             try disk.put(args.path, new);
@@ -4168,7 +4168,7 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const source =
-        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.edit{path="a.txt", old="one", new="two"}
         \\tools.bash({command="fail"}, {structured=true})
         \\tools.write{path="b.txt", content="new"}
         \\return tostring(mark)
@@ -4261,7 +4261,7 @@ test "codemode revert: e:revert() restores the file one edit changed; a second c
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\local e = tools.edit({path="a.txt", oldText="one", newText="two"}, {structured=true})
+        \\local e = tools.edit({path="a.txt", old="one", new="two"}, {structured=true})
         \\local first = e:revert()
         \\return first.text .. " | " .. e:revert().text
     , true);
@@ -4276,10 +4276,10 @@ test "codemode revert: revert(m) undoes each change since the mark, the last fir
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.edit{path="a.txt", old="one", new="two"}
         \\local m = mark{}
-        \\tools.edit{path="a.txt", oldText="two", newText="three"}
-        \\tools.edit{path="a.txt", oldText="three", newText="four"}
+        \\tools.edit{path="a.txt", old="two", new="three"}
+        \\tools.edit{path="a.txt", old="three", new="four"}
         \\tools.write{path="b.txt", content="new"}
         \\return revert(m).text
     , true);
@@ -4296,7 +4296,7 @@ test "codemode revert: a file changed since the script's change is a conflict an
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
         \\local m = mark{}
-        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.edit{path="a.txt", old="one", new="two"}
         \\tools.bash{command="put a.txt other"}
         \\local r = revert(m)
         \\return tostring(r.ok) .. " " .. r.text
@@ -4386,9 +4386,9 @@ test "codemode revert: a reverted edit is no edit in place in the failure summar
     try disk.put("a.txt", "one\n");
     try disk.put("b.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\tools.edit{path="b.txt", oldText="one", newText="two"}
+        \\tools.edit{path="b.txt", old="one", new="two"}
         \\local m = mark{}
-        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.edit{path="a.txt", old="one", new="two"}
         \\revert(m)
         \\error("stop")
     , true);
@@ -6412,7 +6412,7 @@ test "codemode trim: context_window scales inline budgets and separates raw bash
     try testing.expect(parsed.object.get("returned_items").?.integer > 0);
 }
 
-test "codemode edit aliases: file, old_text, and new_text work when canonical is absent" {
+test "codemode edit aliases: file works when path is absent" {
     const strict_tools = [_]Tool{
         .{
             .name = "read",
@@ -6426,7 +6426,7 @@ test "codemode edit aliases: file, old_text, and new_text work when canonical is
             .name = "edit",
             .description = "",
             .schema_json = "{\"properties\":{\"path\":{\"type\":\"string\"}," ++
-                "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}," ++
+                "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}," ++
                 "\"edits\":{\"type\":\"array\"}},\"required\":[\"path\"]}",
             .effect = .write,
             .strict = true,
@@ -6436,45 +6436,32 @@ test "codemode edit aliases: file, old_text, and new_text work when canonical is
     defer r.deinit();
     r.fake.tools = &strict_tools;
 
-    // Safe aliases succeed when canonical fields are absent.
+    // Safe file alias succeeds when path is absent.
     const ok_res = try codemode.run(
         testing.allocator,
         r.arena.allocator(),
         r.fake.catalog(),
         "text(tools.read{file=\"a.zig\"})\n" ++
-            "text(tools.edit{file=\"a.zig\", old_text=\"a\", new_text=\"b\"})\n" ++
-            "text(tools.edit{path=\"a.zig\", edits={{old_text=\"c\", new_text=\"d\"}}})",
+            "text(tools.edit{file=\"a.zig\", old=\"a\", new=\"b\"})",
         .{ .stop = &r.stop },
     );
     try testing.expect(!ok_res.failed);
     try testing.expect(std.mem.find(u8, ok_res.text, "read {\"path\":\"a.zig\"}") != null);
     try testing.expect(
-        std.mem.find(u8, ok_res.text, "\"oldText\":\"a\"") != null and
-            std.mem.find(u8, ok_res.text, "\"newText\":\"b\"") != null,
-    );
-    try testing.expect(
-        std.mem.find(u8, ok_res.text, "\"oldText\":\"c\"") != null and
-            std.mem.find(u8, ok_res.text, "\"newText\":\"d\"") != null,
+        std.mem.find(u8, ok_res.text, "\"old\":\"a\"") != null and
+            std.mem.find(u8, ok_res.text, "\"new\":\"b\"") != null,
     );
 
-    // Passing both alias and canonical is rejected for file/path, old_text/oldText, and edits.
-    const conflict_cases = [_][]const u8{
+    // Passing both file and path is rejected.
+    const bad = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
         "tools.read{file=\"a.zig\", path=\"b.zig\"}",
-        "tools.edit{path=\"a.zig\", old_text=\"a\", oldText=\"b\", newText=\"c\"}",
-        "tools.edit{path=\"a.zig\", oldText=\"a\", new_text=\"b\", newText=\"c\"}",
-        "tools.edit{path=\"a.zig\", edits={{old_text=\"a\", oldText=\"b\", newText=\"c\"}}}",
-    };
-    for (conflict_cases) |script| {
-        const bad = try codemode.run(
-            testing.allocator,
-            r.arena.allocator(),
-            r.fake.catalog(),
-            script,
-            .{ .stop = &r.stop },
-        );
-        try testing.expect(bad.failed);
-        try testing.expect(std.mem.find(u8, bad.text, "it is given too") != null);
-    }
+        .{ .stop = &r.stop },
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "it is given too") != null);
 }
 
 test "codemode slip and inline refusal: runtime len() hint and blocked python Lua snippet" {
@@ -7459,7 +7446,7 @@ test "codemode stage2a: backward compatibility for tools.* and legacy helpers" {
         \\  steps={{find="const b = 2;", with="const b = 8;"}},
         \\}
         \\assert(ef.written == true and tostring(ef):find("legacy.zig", 1, true))
-        \\local te = tools.edit{path="legacy.zig", oldText="a", newText="a"}
+        \\local te = tools.edit{path="legacy.zig", old="a", new="a"}
         \\assert(te ~= nil)
         \\return read_all("legacy.zig")
     ;
@@ -7859,7 +7846,6 @@ test "codemode human MCP namespace, schema help, and unified edit/grep/run signa
         \\assert(esig:find("old:string, new:string", 1, true))
         \\assert(esig:find("glob|paths|qid", 1, true))
         \\assert(esig:find("expect?:integer", 1, true))
-        \\assert(not esig:find("oldText", 1, true) and not esig:find("newText", 1, true))
         \\local econ = contract("edit")
         \\assert(#econ.args.variants == 4)
         \\local gsig = signature("grep")

@@ -586,7 +586,7 @@ test "reference: outcome pass follows actual workspace changes" {
             project.session.codemode.outcome = pass;
             const first = try outcome_pass_text(&project, check);
             try testing.expect(std.mem.find(u8, first, outcome_pieces.PASS_LINE) == null);
-            const edit = "tools.edit{path=\"a.txt\",oldText=\"one\",newText=\"ONE\"}; " ++ check;
+            const edit = "tools.edit{path=\"a.txt\",old=\"one\",new=\"ONE\"}; " ++ check;
             const edited = try outcome_pass_text(&project, edit);
             try testing.expect(std.mem.endsWith(u8, edited, check_line));
         }
@@ -594,7 +594,7 @@ test "reference: outcome pass follows actual workspace changes" {
             try project.start_with(.{ .outcome = .empty, .session = "pass-off" }, null, null);
             defer project.session.deinit();
             project.session.codemode.outcome = .empty;
-            const edit = "tools.edit{path=\"a.txt\",oldText=\"ONE\",newText=\"one\"}; ";
+            const edit = "tools.edit{path=\"a.txt\",old=\"ONE\",new=\"one\"}; ";
             const bash = "tools.bash{command=\"echo three >> a.txt\"}; " ++ check;
             const quiet = try outcome_pass_text(&project, edit ++ bash);
             try testing.expect(std.mem.find(u8, quiet, "Passed after") == null);
@@ -1324,7 +1324,7 @@ fn reference_finite_corpus(index: ?usize) !void {
         .{
             .code = "local s=tools.read{path='input.txt'}; " ++
                 "if string.find(s,'alpha',1,true) then " ++
-                "tools.edit{path='input.txt',oldText='alpha',newText='ALPHA'} end; return 'ok'",
+                "tools.edit{path='input.txt',old='alpha',new='ALPHA'} end; return 'ok'",
             .edited = true,
         },
         .{ .code = "local ok=pcall(function() tools.read{path='absent.txt'} end); " ++
@@ -1519,12 +1519,12 @@ test "codemode reference: native tool fields" {
         "\t\tlocal w = {path='b.txt', content='beta'}; w.mode = 'x'\n" ++
         "\t\tassert(string.find(tools.write(w), '(ignored unknown field mode; f" ++
         "ields: content, path)', 1, true))\n" ++
-        "\t\tlocal ok, err = pcall(tools.edit, {oldText='alpha', newText='gamma" ++
+        "\t\tlocal ok, err = pcall(tools.edit, {old='alpha', new='gamma" ++
         "'})\n" ++
         "\t\tassert(not ok and string.find(err, 'edit: path is required; fields" ++
-        ": edits, newText, oldText, path', 1, true), err)\n" ++
+        ": edits, new, old, path', 1, true), err)\n" ++
         "\t\tassert(string.find(tools.read{path='a.txt'}, 'alpha', 1, true))\n" ++
-        "\t\tlocal typo = {pth='a.txt', oldText='alpha', newText='delta'}\n" ++
+        "\t\tlocal typo = {pth='a.txt', old='alpha', new='delta'}\n" ++
         "\t\tassert(string.find(tools.edit(typo), '(took pth as path)', 1, true))\n" ++
         "\t\tlocal s = {path='.'}; s[f] = 1\n" ++
         "\t\tok, err = pcall(tools.scout, s)\n" ++
@@ -1619,7 +1619,7 @@ test "codemode reference: real OLS definition after edit" {
         "lumn=31}\n" ++
         "assert(outcome().outcome=='Found',before)\n" ++
         "assert(string.find(before,'return 11',1,true),before)\n" ++
-        "tools.edit{path='input.odin',oldText='return 11',newText='return 22'}\n" ++
+        "tools.edit{path='input.odin',old='return 11',new='return 22'}\n" ++
         "local after=tools.lsp{action='definition',path='input.odin',line=4,col" ++
         "umn=31}\n" ++
         "assert(outcome().outcome=='Found',after)\n" ++
@@ -3000,9 +3000,9 @@ test "ledger tools: default revert without a revert bit" {
     defer project.session.deinit();
     try testing.expect(!outcome_pieces.DEFAULT.contains(.revert));
     try testing.expect(outcome_pieces.revert_on(outcome_pieces.DEFAULT));
-    const code = "local e = tools.edit({path='a.txt', oldText='one', newText='two'}, " ++
+    const code = "local e = tools.edit({path='a.txt', old='one', new='two'}, " ++
         "{structured=true}); e:revert(); local m = mark{}; " ++
-        "tools.edit{path='a.txt', oldText='one', newText='three'}; revert(m)";
+        "tools.edit{path='a.txt', old='one', new='three'}; revert(m)";
     const result = try project.run("c1", code, false);
     errdefer std.debug.print("Revert result: {s}\n", .{result.text});
     try testing.expectEqualStrings("one\n", try project.read("a.txt"));
@@ -3344,8 +3344,8 @@ test "ledger tools: edit moves an LSP definition in the same script" {
         \\local before=tools.lsp{action='definition',path='input.fixture',line=1,column=1}
         \\assert(outcome().outcome=='Found' and outcome().count==1)
         \\assert(string.find(before,'Foo old',1,true))
-        \\tools.edit{path='input.fixture',oldText=[=[Foo old
-        \\]=],newText=[=[padding
+        \\tools.edit{path='input.fixture',old=[=[Foo old
+        \\]=],new=[=[padding
         \\Foo new
         \\]=]}
         \\local after=tools.lsp{action='definition',path='input.fixture',line=2,column=1}
@@ -3596,12 +3596,12 @@ test "session catalog: the edit tool is unchanged when the outcome pieces are of
     } else return error.NoEditTool;
     const native_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
         "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
-        "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}," ++
-        "\"required\":[\"oldText\",\"newText\"]}},\"oldText\":{\"type\":\"string\"}," ++
-        "\"newText\":{\"type\":\"string\"}},\"required\":[\"path\"]}";
+        "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}}," ++
+        "\"required\":[\"old\",\"new\"]}},\"old\":{\"type\":\"string\"}," ++
+        "\"new\":{\"type\":\"string\"}},\"required\":[\"path\"]}";
     try testing.expectEqualStrings(native_schema, edit.schema);
     try testing.expectEqualStrings(
-        "Edit exact text; each oldText must match once. Batch edits[].",
+        "Edit exact text; each old must match once. Batch edits[].",
         edit.description,
     );
     try testing.expect(!harness.context.outcome.contains(.near));
@@ -5054,7 +5054,7 @@ const WireDetails = struct {
     native_scratch_capacity: usize,
 };
 
-const WIRE_CODE = "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}; error(\"later failure\")";
+const WIRE_CODE = "tools.edit{path=\"a\",old=\"a\",new=\"b\"}; error(\"later failure\")";
 
 fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     const gpa = testing.allocator;
@@ -5120,7 +5120,7 @@ test "harness codemode wire: executed text" {
             "a blank line between groups\n" ++
             "-- a group: the statements whose calls started between two waits for a result " ++
             "(approximate start times)\n" ++
-            "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}\n;\nerror(\"later failure\")\n",
+            "tools.edit{path=\"a\",old=\"a\",new=\"b\"}\n;\nerror(\"later failure\")\n",
         details.executed,
     );
 }
@@ -5144,7 +5144,7 @@ test "harness codemode wire: native scratch capacity" {
     const arena = memory.allocator();
     const baseline = try wire_details(arena, "error(\"later failure\")");
     const small = try wire_details(arena, WIRE_CODE);
-    const args = "{\"path\":\"a\",\"oldText\":\"a\",\"newText\":\"b\"}";
+    const args = "{\"path\":\"a\",\"old\":\"a\",\"new\":\"b\"}";
     try testing.expect(small.native_scratch_capacity >= args.len);
     const bytes = 4096;
     const code = try arena.print("json.encode(string.rep(\"x\", {d})); error(\"later failure\")", .{
@@ -5599,7 +5599,7 @@ const SpecProject = struct {
     const TESTS = "local r = tests{packages={\"p\"}}; return string.format(" ++
         "\"ok=%s exit=%s failed=%s passed=%s\", tostring(r.ok), tostring(r.exit_code), " ++
         "tostring(r.failed), tostring(r.passed))";
-    const EDIT = "tools.edit{path=\"a.txt\", oldText=\"x 1\", newText=\"x 2\"}; return \"edited\"";
+    const EDIT = "tools.edit{path=\"a.txt\", old=\"x 1\", new=\"x 2\"}; return \"edited\"";
     /// The waits for runs.log notifications.
     const WAITS_MAX = 64;
 
@@ -5861,7 +5861,7 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
         "assert(not r.ok and r.cached == 0 and r.exit_code ~= 0, r.text) end");
     try testing.expectEqual(4, try project.runs());
 
-    _ = try project.run("tools.edit{path='a.txt', oldText='bad', newText='good'}");
+    _ = try project.run("tools.edit{path='a.txt', old='bad', new='good'}");
     project.session.codemode.spec.join(io);
     try testing.expect(project.session.codemode.spec.running());
     try testing.expect(try project.wait_runs(5));
@@ -6275,7 +6275,7 @@ test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
     try testing.expect(!project.session.codemode.spec.running());
     // A tests{} in the ask mode is no prediction for a later mode either.
     project.mode = .full;
-    _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
+    _ = try project.run("tools.edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(!project.session.codemode.spec.running());
@@ -6328,7 +6328,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     try testing.expectEqualStrings(spill, std.fs.path.dirname(log) orelse "");
     const stat = try std.Io.Dir.cwd().statFile(testing.io, log, .{});
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
-    _ = try project.run("tools.edit{path=\"a.txt\", oldText=\"x 2\", newText=\"x 3\"}; " ++
+    _ = try project.run("tools.edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(project.session.codemode.spec.running());
@@ -6442,8 +6442,8 @@ test "spec tests: a tests{} and a bash call on another thread race the start 20 
     const rounds: u32 = 20;
     for (0..rounds) |round| {
         const target: u32 = @intCast(round + 1);
-        const code = try arena.print("tools.edit{{path=\"a.txt\", oldText=\"x {d}\", " ++
-            "newText=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
+        const code = try arena.print("tools.edit{{path=\"a.txt\", old=\"x {d}\", " ++
+            "new=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
         racer.wait_ready(target);
         racer.round_gate.store(target, .release);
         _ = project.run(code) catch |err| {
@@ -6814,7 +6814,7 @@ test "pw3 n1: native write and edit refuse when gate allowed without a handle" {
         .id = "c2",
         .name = "codemode",
         .args_json = "{\"code\":\"tools.edit{path='existing.txt'," ++
-            "oldText='before',newText='after'}\"}",
+            "old='before',new='after'}\"}",
     }, &stop);
     try testing.expect(e_res.is_error);
     try testing.expect(std.mem.find(u8, e_res.text, "cannot bind") != null);

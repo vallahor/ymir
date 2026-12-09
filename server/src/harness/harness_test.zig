@@ -1950,7 +1950,7 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         "\"patch\":\"@@ -0,0 +1,2 @@\\n+a\\n+b\\n\"}";
     try testing.expectEqualStrings(wrote_details, wrote.details);
     const edited = tools.run(arena, .{ .id = "5", .name = "edit", .args_json =
-        \\{"path":"p.txt","oldText":"b","newText":"B"}
+        \\{"path":"p.txt","old":"b","new":"B"}
     }, &fixture.no_stop);
     try testing.expect(!edited.is_error);
     const edited_details = "{\"path\":\"p.txt\",\"edits\":1,\"line\":2," ++
@@ -2908,16 +2908,16 @@ test "harness: a path inside the root shows relative, a path outside stays absol
         .{
             .tool = .edit,
             .args = try arena.print(
-                "{{\"path\":\"{s}\",\"oldText\":\"zzz\",\"newText\":\"y\"}}",
+                "{{\"path\":\"{s}\",\"old\":\"zzz\",\"new\":\"y\"}}",
                 .{inside},
             ),
-            .want = "edit 1: oldText not found in src/a.odin ",
+            .want = "edit 1: old not found in src/a.odin ",
             .in_tree = true,
         },
         .{
             .tool = .edit,
             .args = try arena.print(
-                "{{\"path\":\"{s}\",\"oldText\":\"alpha\",\"newText\":\"alpha2\"}}",
+                "{{\"path\":\"{s}\",\"old\":\"alpha\",\"new\":\"alpha2\"}}",
                 .{inside},
             ),
             .want = "Edited src/a.odin (1 change)",
@@ -2941,7 +2941,7 @@ test "harness: a path inside the root shows relative, a path outside stays absol
         .{
             .tool = .edit,
             .args = try arena.print(
-                "{{\"path\":\"{s}\",\"oldText\":\"beta\",\"newText\":\"beta2\"}}",
+                "{{\"path\":\"{s}\",\"old\":\"beta\",\"new\":\"beta2\"}}",
                 .{outside},
             ),
             .want = try arena.print("Edited {s} (1 change)", .{outside}),
@@ -3289,7 +3289,7 @@ test "harness: path guesses do not replace a piece path or name a refused candid
     }.check };
     inline for (.{ catalog.Kind.read, .grep, .find, .edit }) |kind| {
         const result = fixture.harness.run(arena, kind,
-            \\{"path":"only.txt","pattern":"unique","oldText":"a","newText":"b"}
+            \\{"path":"only.txt","pattern":"unique","old":"a","new":"b"}
         , false, &fixture.no_stop, .direct);
         try testing.expect(result.failed);
         try testing.expect(std.mem.find(u8, result.text, "src/only.txt") == null);
@@ -3363,7 +3363,7 @@ test "reference path_guess_test" {
     const Case = struct { tool: catalog.Kind, args: []const u8, text: []const u8, failed: bool };
     for ([_]Case{
         .{ .tool = .read, .args = "{\"path\":\"main.odin\"}", .text = "resolved from main.odin", .failed = false },
-        .{ .tool = .edit, .args = "{\"path\":\"main.odin\",\"oldText\":\"x\",\"newText\":\"y\"}", .text = "path=\"src/app/main.odin\"", .failed = true },
+        .{ .tool = .edit, .args = "{\"path\":\"main.odin\",\"old\":\"x\",\"new\":\"y\"}", .text = "path=\"src/app/main.odin\"", .failed = true },
         .{ .tool = .read, .args = "{\"path\":\"util.odin\"}", .text = "src/lib/a/util.odin, src/lib/b/util.odin", .failed = true },
         .{ .tool = .read, .args = "{\"path\":\"src/wrong/main.odin\",\"outline\":true}", .text = "src/app/main.odin", .failed = true },
         .{ .tool = .read, .args = "{\"path\":\"src/app/main.odin\",\"offset\":50}", .text = "offset 50 clamped", .failed = false },
@@ -3436,7 +3436,7 @@ test "harness: a moved path lists its candidates, reads its one match and edit n
         },
         .{
             .tool = .edit,
-            .args = "{\"path\":\"only.odin\",\"oldText\":\"three\",\"newText\":\"four\"}",
+            .args = "{\"path\":\"only.odin\",\"old\":\"three\",\"new\":\"four\"}",
             .text = "cannot read only.odin: no such file; did you mean " ++
                 "path=\"src/three/only.odin\"? Resend the edit with that path.",
             .failed = true,

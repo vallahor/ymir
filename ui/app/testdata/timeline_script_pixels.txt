@@ -72,10 +72,10 @@ text 274,206 72x16 role=mono color=text ", #paths "
 text 346,206 16x16 role=mono color=text "do" code=keyword_control
 text 218,225.5 48x16 role=mono color=text "tools."
 text 266,225.5 32x16 role=mono color=text "edit" code=function
-text 298,225.5 224x16 role=mono color=text "{path = paths[i], oldText = "
-text 522,225.5 24x16 role=mono color=text "\"x\"" code=string
-text 546,225.5 96x16 role=mono color=text ", newText = "
-text 642,225.5 24x16 role=mono color=text "[[y" code=string
+text 298,225.5 192x16 role=mono color=text "{path = paths[i], old = "
+text 490,225.5 24x16 role=mono color=text "\"x\"" code=string
+text 514,225.5 64x16 role=mono color=text ", new = "
+text 578,225.5 24x16 role=mono color=text "[[y" code=string
 text 202,245 24x16 role=mono color=text "z]]" code=string
 text 226,245 8x16 role=mono color=text "}"
 text 202,264.5 24x16 role=mono color=text "end" code=keyword

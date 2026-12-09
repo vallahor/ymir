@@ -29,8 +29,8 @@ const PROBLEMS_MAX = FIELDS_MAX + 8;
 /// The fields whose slip changes what a call does: an unknown field near one of them is a typo
 /// even when the call ignores other unknown fields.
 const BEHAVIOR = [_][]const u8{
-    "oldText",
-    "newText",
+    "old",
+    "new",
     "path",
     "paths",
     "command",
@@ -58,31 +58,22 @@ const BEHAVIOR = [_][]const u8{
 pub const Intent = enum { msg, plan, claim };
 
 /// Tools with codemode-specific field handling outside the coordination intents.
-const SpecialTool = enum { bash, edit };
+const SpecialTool = enum { bash };
 
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
-    old_text,
-    new_text,
     file,
 
     fn canonical(alias: FieldAlias) []const u8 {
         return switch (alias) {
-            .old_text => "oldText",
-            .new_text => "newText",
             .file => "path",
         };
     }
 };
 
 const FIELD_ALIASES = std.StaticStringMap(FieldAlias).initComptime(.{
-    .{ "old_text", .old_text },
-    .{ "new_text", .new_text },
     .{ "file", .file },
 });
-
-/// Most batch edit entries inspected for nested old_text/new_text aliases.
-const EDITS_ALIAS_MAX: usize = 1024;
 
 /// The call options every tool takes besides its schema fields.
 pub const CallOption = enum { expect, always };
@@ -204,9 +195,6 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     var ignored: std.ArrayList([]const u8) = .empty;
     const lenient = intent_tool != .plan;
     try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
-    if (special == .edit) {
-        try normalize_edit_items(ev, &fields, &problems, &taken);
-    }
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
@@ -345,50 +333,8 @@ pub fn choices_of(
     return out.items;
 }
 
-/// The field k is a typo of (oldtext, comand, pth), or "". any: every field may be the one
+/// The field k is a typo of (comand, pth), or "". any: every field may be the one
 /// meant; else only the required and behavior fields.
-/// Normalize safe aliases (`old_text` -> `oldText`, `new_text` -> `newText`) inside each
-/// entry of `tools.edit{edits={...}}`, rejecting when both alias and canonical are passed.
-fn normalize_edit_items(
-    ev: *Eval,
-    fields: *const Fields,
-    problems: *std.ArrayList([]const u8),
-    taken: *std.ArrayList([]const u8),
-) LuaFailure!void {
-    const edits_val = fields.get("edits");
-    if (edits_val.kind != .table) return;
-    const edits_t = edits_val.u.t;
-    var index: usize = 1;
-    while (index <= EDITS_ALIAS_MAX) : (index += 1) {
-        const item = value.raw_get(&ev.o, edits_t, value.int_value(@intCast(index)));
-        if (item.kind == .nil) break;
-        if (item.kind != .table) continue;
-        const item_t = item.u.t;
-        for ([_]FieldAlias{ .old_text, .new_text }) |alias| {
-            const alias_name = @tagName(alias);
-            const canon = alias.canonical();
-            const alias_val = value.raw_get_str(&ev.o, item_t, alias_name);
-            if (alias_val.kind == .nil) continue;
-            if (value.raw_get_str(&ev.o, item_t, canon).kind != .nil) {
-                try problems.append(
-                    ev.arena,
-                    try ev.arena.print(
-                        "edits[{d}]: unknown field {s} (did you mean {s}? it is given too)",
-                        .{ index, alias_name, canon },
-                    ),
-                );
-            } else {
-                try value.raw_set_str(&ev.o, ev.arena, item_t, canon, alias_val);
-                try value.raw_set_str(&ev.o, ev.arena, item_t, alias_name, NIL);
-                try taken.append(
-                    ev.arena,
-                    try ev.arena.print("edits[{d}].{s} as {s}", .{ index, alias_name, canon }),
-                );
-            }
-        }
-    }
-}
-
 pub fn typo_of(
     k: []const u8,
     valid: []const []const u8,

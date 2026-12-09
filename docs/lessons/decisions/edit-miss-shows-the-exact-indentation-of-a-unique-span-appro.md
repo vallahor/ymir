@@ -6,7 +6,7 @@
 
 ## Symptom
 
-F06: an edit whose oldText differs from the file only in indentation fails with no exact bytes.
+F06: an edit whose old differs from the file only in indentation fails with no exact bytes.
 
 ## Cause
 
@@ -14,7 +14,7 @@ The model could not see the file's exact whitespace.
 
 ## Fix
 
-User 2026-11-28 ~19:00: approved. The miss adds 'oldText (exact file bytes, Lua string): "..."' for a unique span. Commit 37658e6c.
+User 2026-11-28 ~19:00: approved. The miss adds 'old (exact file bytes, Lua string): "..."' for a unique span. Commit 37658e6c.
 
 ## Where
 

@@ -298,13 +298,13 @@ test "guide hint reference edits" {
         "changed and is listed in missing.";
     const one: Call = .{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/a.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}",
+        .args = "{\"path\":\"/w/src/a.c\",\"old\":\"old(\",\"new\":\"new(\"}",
     };
     const two: Call = .{ .name = "edit", .args = "{\"path\":\"/w/src/a.c\"," ++
-        "\"oldText\":\"#include <a.h>\",\"newText\":\"#include <a.h>\\n#include <b.h>\"}" };
+        "\"old\":\"#include <a.h>\",\"new\":\"#include <a.h>\\n#include <b.h>\"}" };
     const other: Call = .{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"old(\",\"newText\":\"new(\"}",
+        .args = "{\"path\":\"/w/src/b.c\",\"old\":\"old(\",\"new\":\"new(\"}",
     };
     try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{one}), hint_text));
     try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{ one, two }), hint_text));
@@ -369,8 +369,8 @@ test "guide hint reference edits" {
     try testing.expect(!has(try turn_batch(&e, &arena, HINT_CONTEXT, &.{replace}), hint_text));
     const again = try hint_batch(&e, &arena, HINT_CONTEXT, &.{ two, .{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/b.c\",\"oldText\":\"#include <a.h>\"," ++
-            "\"newText\":\"#include <a.h>\\n#include <b.h>\"}",
+        .args = "{\"path\":\"/w/src/b.c\",\"old\":\"#include <a.h>\"," ++
+            "\"new\":\"#include <a.h>\\n#include <b.h>\"}",
     } });
     try expect_hint_fragment("{find=\"old(\", with=\"new(\"}, {insert=\"#include <b.h>\"", again);
     var f: Guide = .init(testing.allocator);
@@ -446,7 +446,7 @@ test "guide hint reference tests" {
     defer e.deinit();
     _ = try hint_batch(&e, &arena, context, &.{.{
         .name = "edit",
-        .args = "{\"path\":\"src/n.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        .args = "{\"path\":\"src/n.odin\",\"old\":\"a\",\"new\":\"b\"}",
     }});
     try expect_no_hint_prefix(prefix, try hint_batch(&e, &arena, context, &.{read_a}));
     var r: Guide = .init(testing.allocator);
@@ -812,12 +812,12 @@ test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files
     const context: Context = .{ .io = testing.io };
     const first = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"a.zig\",\"oldText\":\"old_name(\",\"newText\":\"new_name(\"}",
+        .args = "{\"path\":\"a.zig\",\"old\":\"old_name(\",\"new\":\"new_name(\"}",
     }};
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &first));
-    const second = [_]Call{.{ .name = "edit", .args = "{\"path\":\"b.zig\",\"edits\":[{\"oldText" ++
-        "\":\"old_name(\",\"newText\":\"new_name(\"},{\"oldText\":\"const a = 1;\"," ++
-        "\"newText\":\"const a = 1;\\nconst b = 2;\"}]}" }};
+    const second = [_]Call{.{ .name = "edit", .args = "{\"path\":\"b.zig\",\"edits\":[{\"old" ++
+        "\":\"old_name(\",\"new\":\"new_name(\"},{\"old\":\"const a = 1;\"," ++
+        "\"new\":\"const a = 1;\\nconst b = 2;\"}]}" }};
     const text = try run_batch(&guide, &arena, context, &second);
     try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ comptime TEXT.get(.edits)));
     try testing.expect(std.mem.find(u8, text, "old_name(") != null);
@@ -826,7 +826,7 @@ test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files
     _ = try run_batch(&guide, &arena, context, &script);
     const third = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"c.zig\",\"oldText\":\"old_name(\",\"newText\":\"new_name(\"}",
+        .args = "{\"path\":\"c.zig\",\"old\":\"old_name(\",\"new\":\"new_name(\"}",
     }};
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &third));
 }
@@ -863,7 +863,7 @@ test "guide: a refused call is neither a verification nor a mutation" {
         },
         .{
             .name = "edit",
-            .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            .args = "{\"path\":\"a.zig\",\"old\":\"a\",\"new\":\"b\"}",
             .text = "Blocked",
             .failed = true,
             .refused = true,
@@ -924,7 +924,7 @@ test "guide: the phase line reads a script's nested calls and is not sent twice 
     const edit = [_]Call{
         .{
             .name = "edit",
-            .args = "{\"path\":\"/p/src/b.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            .args = "{\"path\":\"/p/src/b.zig\",\"old\":\"a\",\"new\":\"b\"}",
         },
     };
     const change = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .nested = &edit }};
@@ -961,7 +961,7 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
     try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several subagents"));
     const refused = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        .args = "{\"path\":\"a.zig\",\"old\":\"a\",\"new\":\"b\"}",
         .failed = true,
         .refused = true,
     }};
@@ -2216,7 +2216,7 @@ test "guide: route_inline fires for main checkout edit with no open inline stage
 
     const edit_call = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
     }};
     const ctx: Context = .{
         .io = testing.io,
@@ -2241,7 +2241,7 @@ test "guide: route_inline stays silent when stage open, scratch file, live child
 
     const edit_call = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
     }};
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
@@ -2833,7 +2833,7 @@ test "guide: route bench replay produces no route guide line" {
         .{
             .name = "edit",
             .args = "{\"path\":\"/w/server/src/agent/guide.zig\"," ++
-                "\"oldText\":\"a\",\"newText\":\"b\"}",
+                "\"old\":\"a\",\"new\":\"b\"}",
         },
         .{ .name = "bash", .args = "{\"command\":\"zig build check\"}", .text = "ok" },
     };
@@ -2903,7 +2903,7 @@ test "guide: route classifies bare globals identically to tools.* and detects ne
     // tools.edit, bare edit, and nested codemode bare write all fire route_inline identically.
     const tools_edit = [_]Call{.{
         .name = "tools.edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
     }};
     var g1: Guide = .init(testing.allocator);
     defer g1.deinit();

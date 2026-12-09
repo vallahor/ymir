@@ -589,7 +589,7 @@ test "codemode reference: each direct call pattern hints once" {
     const fixture_1 = [_]ReferenceHintCall{
         .{
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"a\",\"new\":\"b\"}",
             .want = "",
         },
         .{
@@ -920,7 +920,7 @@ test "reference contract: pattern hints once per pattern" {
             &chain,
             arena,
             "edit",
-            "{\"path\":\"src/a.odin\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            "{\"path\":\"src/a.odin\",\"old\":\"a\",\"new\":\"b\"}",
             "ok",
             1,
         ),

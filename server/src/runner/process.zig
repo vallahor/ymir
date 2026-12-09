@@ -9717,7 +9717,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
         "already applied; reads run first; effects run in script order and do not run after a " ++
         "failure; a failure the script does not read stops what comes after it.";
     const edit =
-        \\tools.edit{path="src/a.go", oldText="count := 0", newText="count := 1"}
+        \\tools.edit{path="src/a.go", old="count := 0", new="count := 1"}
         \\
     ;
     const Case = struct { code: []const u8, guide: []const u8 };
@@ -11899,7 +11899,7 @@ test "runner process: native subagent scratch writes stay in the run folder" {
         \\local tmp = base .. '/.ymir/local/tmp'
         \\local own = tmp .. '/s_1'
         \\tools.write{path=own .. '/ok', content='first'}
-        \\tools.edit{path=own .. '/ok', oldText='first', newText='edited'}
+        \\tools.edit{path=own .. '/ok', old='first', new='edited'}
         \\for _, p in ipairs({tmp, tmp..'/shared', tmp..'/s_10/file', own..'/../s_10/file',
         \\    own..'/link/file', base..'/home/file'}) do
         \\    local ok, r = pcall(tools.write,{path=p,content='bad'})
@@ -12773,7 +12773,7 @@ test "runner process: library roots protection refuses write, edit and Bash" {
         .{
             .name = "edit",
             .args_json =
-            \\{"path":"user-alias","oldText":"original","newText":"changed"}
+            \\{"path":"user-alias","old":"original","new":"changed"}
             ,
         },
         .{ .name = "bash", .arg = "command", .value = "echo changed > project-roots" },
@@ -12822,7 +12822,7 @@ test "hard_lock_roots_file: a copy into the roots file is refused; read and cat 
         .{ .name = "write", .args_json = "{\"path\":\".ymir/roots.json\",\"content\":\"x\"}" },
         .{
             .name = "edit",
-            .args_json = "{\"path\":\".ymir/roots.json\",\"oldText\":\"{\",\"newText\":\"[\"}",
+            .args_json = "{\"path\":\".ymir/roots.json\",\"old\":\"{\",\"new\":\"[\"}",
         },
         .{ .name = "bash", .arg = "command", .value = "cp x .ymir/roots.json" },
         .{ .name = "bash", .arg = "command", .value = "echo x > .ymir/roots.json" },
@@ -12910,22 +12910,22 @@ test "runner process: staged edits and replace_all previews keep the disk when t
     };
     const cases = [_]Case{
         .{
-            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
-                "{oldText='a = 2',newText='a = 3'}}}",
+            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+                "{old='a = 2',new='a = 3'}}}",
             .want = "",
             .disk = "a = 3\n",
             .failed = false,
         },
         .{
-            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
-                "{oldText='missing',newText='a = 3'}}}",
+            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+                "{old='missing',new='a = 3'}}}",
             .want = "Nothing from this call was written",
             .disk = "a = 1\n",
             .failed = true,
         },
         .{
-            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
-                "{oldText='a = 2',newText='a = 3'}}}",
+            .code = "tools.edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
+                "{old='a = 2',new='a = 3'}}}",
             .read_only = true,
             .want = "read-only",
             .disk = "a = 1\n",

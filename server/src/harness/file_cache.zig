@@ -262,10 +262,10 @@ test "reference same-file cache" {
     try testing.expectEqual(0, Probe.reads);
 
     const edits = [_][]const u8{
-        "{\"path\":\"a.odin\",\"oldText\":\"x := 1\",\"newText\":\"x := 10\"}",
-        "{\"path\":\"a.odin\",\"oldText\":\"z := 3\",\"newText\":\"z := 4\"}",
-        "{\"path\":\"a.odin\",\"oldText\":\"x := 10\",\"newText\":\"x := 11\\n\\tw := 0\"}",
-        "{\"path\":\"a.odin\",\"oldText\":\"x := 10\",\"newText\":\"x := 11\"}",
+        "{\"path\":\"a.odin\",\"old\":\"x := 1\",\"new\":\"x := 10\"}",
+        "{\"path\":\"a.odin\",\"old\":\"z := 3\",\"new\":\"z := 4\"}",
+        "{\"path\":\"a.odin\",\"old\":\"x := 10\",\"new\":\"x := 11\\n\\tw := 0\"}",
+        "{\"path\":\"a.odin\",\"old\":\"x := 10\",\"new\":\"x := 11\"}",
     };
     var want: [edits.len]@import("catalog.zig").Result = undefined;
     for (edits, &want) |args, *result|
@@ -286,7 +286,7 @@ test "reference same-file cache" {
     try testing.expectEqualStrings("[in two 8-10]", moved.nav);
 
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "package a\n\nthree :: proc() {}\n" });
-    const change = "{\"path\":\"a.odin\",\"oldText\":\"three\",\"newText\":\"four\"}";
+    const change = "{\"path\":\"a.odin\",\"old\":\"three\",\"new\":\"four\"}";
     const edited = try tools.edit(arena, &cached, Args.parse(arena, change), false);
     try testing.expect(!edited.failed);
     const now = try tmp.dir.readFileAlloc(io, path, arena, .limited(128));

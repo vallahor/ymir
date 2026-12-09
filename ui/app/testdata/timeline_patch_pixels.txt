@@ -54,7 +54,7 @@ border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=us
 text 192,154.75 16x16 role=ui color=muted "ϟ" icon=zap
 text 216,154.75 48x16 role=ui color=tool "Script"
 scissor_start 268,154.75 446x16
-text 272,154.75 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
+text 272,154.75 352x16 role=mono color=text "tools.edit{path=\"a.zig\",old=\"one\",new=\"two\"}"
 scissor_end 0,0 0x0
 text 718,155.75 56x14 role=small color=faint_text "+1 lines"
 text 208,175.5 40x16 role=bold color=strong "a.zig"

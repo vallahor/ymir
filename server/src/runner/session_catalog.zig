@@ -2065,17 +2065,17 @@ test "session catalog: the codemode edit tool has the fields of the outcome piec
         "{text:string, metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
         "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}} (structured=true); " ++
         "errors raise.";
-    const near = "near?:integer (line of the wanted match when oldText repeats), ";
+    const near = "near?:integer (line of the wanted match when old repeats), ";
     const cases = [_]struct { value: []const u8, want: []const u8 }{
         .{
             .value = "none",
-            .want = head ++ "newText:string, oldText:string})[], newText?:string, " ++
-                "oldText?:string, " ++ tail,
+            .want = head ++ "new:string, old:string})[], new?:string, " ++
+                "old?:string, " ++ tail,
         },
         .{
             .value = "near",
-            .want = head ++ "near?:integer, newText:string, oldText:string})[], " ++ near ++
-                "newText?:string, oldText?:string, " ++ tail,
+            .want = head ++ "near?:integer, new:string, old:string})[], " ++ near ++
+                "new?:string, old?:string, " ++ tail,
         },
     };
     const stop: std.atomic.Value(bool) = .init(false);

@@ -871,7 +871,7 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
         \\for i = 1, 3 do
         \\  tools.write{path=p, content="x" .. "y"}
         \\end
-        \\local function f() tools.edit{path="docs/b.md", oldText="a", newText="b"} end
+        \\local function f() tools.edit{path="docs/b.md", old="a", new="b"} end
         \\tools.write{path=compute(), content=""}
         \\msg{to="parent", text="hi"}
         \\tools.bash{command="git push", opts={1, 2}}
@@ -1016,7 +1016,7 @@ test "policy_prerun: a hard-locked write or edit is refused when it runs, not be
     defer parser.deinit();
     const source =
         \\tools.write{path='.git/approval-test', content='blocked'}
-        \\tools.edit{path='.git/config', oldText='a', newText='b'}
+        \\tools.edit{path='.git/config', old='a', new='b'}
         \\tools.read{path='/h/.ssh/k'}
         \\tools.write{path='docs/a.md', content=''}
     ;
@@ -1063,7 +1063,7 @@ test "policy_prerun: a policy deny on a hard-locked write or edit refuses before
     const source =
         \\tools.read{path='README.md'}
         \\tools.write{path='.git/approval-test', content='x'}
-        \\tools.edit{path='.git/config', oldText='bare', newText='x'}
+        \\tools.edit{path='.git/config', old='bare', new='x'}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1400,7 +1400,7 @@ test "policy_prerun: bare globals hit the same policy checks and hard locks as t
         \\scout{path="/h/.ssh"}
         \\lsp{path="/h/.ssh/a.zig"}
         \\write{path="docs/a.md", content="x"}
-        \\edit{path="docs/b.md", oldText="a", newText="b"}
+        \\edit{path="docs/b.md", old="a", new="b"}
         \\skill{load="zig-lang"}
         \\ask_user{questions={}}
     ;
@@ -1435,7 +1435,7 @@ test "policy_prerun: bare write and edit share locked_at_run and layer deny beha
     defer parser.deinit();
     const source =
         \\write{path=".git/approval-test", content="blocked"}
-        \\edit{path=".git/config", oldText="a", newText="b"}
+        \\edit{path=".git/config", old="a", new="b"}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

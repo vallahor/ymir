@@ -962,10 +962,10 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
         \\tools.write{path='out.txt', content='written'}
         \\text('AFTER-WRITE')
         \\text(tools.write{path='.git/approval-test', content='blocked', expect='any'})
-        \\local function edit() tools.edit{path='out.txt', oldText='written', newText='changed'} end
+        \\local function edit() tools.edit{path='out.txt', old='written', new='changed'} end
         \\assert(not pcall(edit))
         \\for i=1,2 do
-        \\  text(tools.edit{path='out.txt', oldText='written', newText='changed', expect='any'})
+        \\  text(tools.edit{path='out.txt', old='written', new='changed', expect='any'})
         \\end
         \\text('AFTER-RETRIES')
         \\edit()

@@ -1268,7 +1268,7 @@ const Block = struct {
     text: []const u8 = "",
 };
 
-/// The block of a tool row from the call's arguments: an edit's `oldText` and `newText` (one
+/// The block of a tool row from the call's arguments: an edit's `old` and `new` (one
 /// pair, or each pair of `edits`) as diff lines, or a codemode call's `code`. The wire has no
 /// diff for an edit call, so the block shows the text the call replaces and puts, not lines of
 /// the file. Other tools have no block.
@@ -1290,18 +1290,14 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
                     const items = edits.array.items;
                     for (items[0..@min(items.len, BLOCK_EDITS_MAX)]) |item| {
                         if (item != .object) continue;
-                        const old = string_field(item.object, "old") orelse
-                            string_field(item.object, "oldText") orelse continue;
-                        const new = string_field(item.object, "new") orelse
-                            string_field(item.object, "newText") orelse "";
+                        const old = string_field(item.object, "old") orelse continue;
+                        const new = string_field(item.object, "new") orelse "";
                         try append_change(scratch, &out, old, new);
                     }
                 }
             }
-            if (string_field(object, "old") orelse string_field(object, "oldText")) |old| {
-                const new = string_field(object, "new") orelse
-                    string_field(object, "newText") orelse "";
-                try append_change(scratch, &out, old, new);
+            if (string_field(object, "old")) |old| {
+                try append_change(scratch, &out, old, string_field(object, "new") orelse "");
             }
             if (out.items.len == 0) return .{};
             return .{ .kind = .diff, .text = out.items };
@@ -1940,7 +1936,7 @@ test "timeline: an edit call's block is its changes as diff lines; a codemode ca
 
     _ = try apply_text(&timeline, arena,
         \\{"seq":1,"session":"s","type":"item.started","data":{"id":"i_1","kind":"tool_call","status":"running","data":{"tool":"edit",
-        \\ "args":{"path":"a","edits":[{"oldText":"a\nb\n","newText":"c"},{"oldText":"d","newText":""}],"oldText":"e","newText":"f\ng"}}}}
+        \\ "args":{"path":"a","edits":[{"old":"a\nb\n","new":"c"},{"old":"d","new":""}],"old":"e","new":"f\ng"}}}}
     );
     try testing.expectEqual(BlockKind.diff, timeline.row(0).detail.tool.block_kind);
     try testing.expectEqualStrings("-a\n-b\n+c\n-d\n-e\n+f\n+g\n", timeline.row(0).block);
@@ -1994,7 +1990,7 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
     // A direct edit's patch shows instead of its arguments' changes; a write has its patch.
     _ = try apply_text(&timeline, arena,
         \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a","oldText":"a","newText":"b"},"result":{"path":"a","edits":1,"line":1,"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}}}
+        \\ "args":{"path":"a","old":"a","new":"b"},"result":{"path":"a","edits":1,"line":1,"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}}}
     );
     try testing.expectEqual(BlockKind.none, timeline.row(1).detail.tool.block_kind);
     try testing.expectEqualStrings("", timeline.row(1).block);
@@ -2009,7 +2005,7 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
     // result patch is not a change.
     _ = try apply_text(&timeline, arena,
         \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a","oldText":"a","newText":"b"},"result":{"path":"a"}}}}
+        \\ "args":{"path":"a","old":"a","new":"b"},"result":{"path":"a"}}}}
     );
     try testing.expectEqual(BlockKind.diff, timeline.row(3).detail.tool.block_kind);
     try testing.expectEqualStrings("-a\n+b\n", timeline.row(3).block);
@@ -2144,7 +2140,7 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     // An edit's patch: its spans are offsets in the patch.
     _ = try apply_text(&timeline, arena,
         \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a.zig","oldText":"a","newText":"b"},"result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
+        \\ "args":{"path":"a.zig","old":"a","new":"b"},"result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
         \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
     );
     const edit = timeline.row(1);
@@ -2156,7 +2152,7 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
     // takes none.
     _ = try apply_text(&timeline, arena,
         \\{"seq":3,"session":"s","type":"item.completed","data":{"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\ "args":{"path":"a.zig","oldText":"a","newText":"b"},"output":"",
+        \\ "args":{"path":"a.zig","old":"a","new":"b"},"output":"",
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,1,1]]},{"field":"args.code","spans":[[0,1,1]]}]}}}
     );
     try testing.expectEqual(0, timeline.row(2).body_code.len);

@@ -686,7 +686,7 @@ test "recorded changes: file order, grouped parts, and only recorded successes" 
         \\ {"id":"failed","kind":"tool_call","status":"failed","data":{"tool":"edit",
         \\  "args":{"path":"failed"},"result":{"patch":"+no"}}},
         \\ {"id":"args","kind":"tool_call","status":"completed","data":{"tool":"edit",
-        \\  "args":{"path":"args","oldText":"old","newText":"new"}}},
+        \\  "args":{"path":"args","old":"old","new":"new"}}},
         \\ {"id":"change","kind":"file_change","status":"completed","data":{"path":"a",
         \\  "kind":"modify","diff":"--- a/a\n+++ b/a\n@@ -2 +2 @@\n-old\n+new"}},
         \\ {"id":"script","kind":"tool_call","status":"failed","data":{"tool":"codemode",

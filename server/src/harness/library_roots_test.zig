@@ -398,8 +398,8 @@ test "library roots: refusals name the rule and a file problem shows once" {
         error.FileNotFound,
         fixture.tmp.dir.access(testing.io, "lib/b.txt", .{}),
     );
-    const edit = fixture.call(.edit, "{\"path\":\"lib:a.txt\",\"oldText\":\"alpha\"," ++
-        "\"newText\":\"beta\"}");
+    const edit = fixture.call(.edit, "{\"path\":\"lib:a.txt\",\"old\":\"alpha\"," ++
+        "\"new\":\"beta\"}");
     try testing.expect(edit.failed);
     try has(edit.text, "read-only");
     const kept = try fixture.tmp.dir.readFileAlloc(

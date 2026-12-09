@@ -257,15 +257,15 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "edit",
-        .description = "Replace text in a file. oldText must match exactly once. edits: several " ++
+        .description = "Replace text in a file. old must match exactly once. edits: several " ++
             "replacements, in order, written once. near=LINE picks the match closest to that " ++
             "line. An edits item written against the original file applies there when it " ++
             "overlaps no earlier item.",
         .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"near":{"type":"integer","description":"line of the wanted match when oldText repeats"},"oldText":{"type":"string"},"newText":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"near":{"type":"integer","description":"line of the wanted match when oldText repeats"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"near":{"type":"integer","description":"line of the wanted match when old repeats"},"old":{"type":"string"},"new":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"near":{"type":"integer","description":"line of the wanted match when old repeats"},"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path"]}
         ,
         .effect = .write,
-        .fields = &.{ "path", "oldText", "newText", "edits", "near" },
+        .fields = &.{ "path", "old", "new", "edits", "near" },
     },
     .{
         .name = "bash",

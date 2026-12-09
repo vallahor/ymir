@@ -74,8 +74,8 @@ const MODEL_SCRIPT =
     \\local r = tools.read{path="greet.py"}
     \\if tostring(r):find("GREETING", 1, true) then text("READ-" .. "OK") end
     \\
-++ "tools.edit{path=\"greet.py\", oldText=[[GREETING = 'hello']], " ++
-    "newText=[[GREETING = 'hello, smoke']]}\n" ++
+++ "tools.edit{path=\"greet.py\", old=[[GREETING = 'hello']], " ++
+    "new=[[GREETING = 'hello, smoke']]}\n" ++
     \\text(tools.bash{command="echo BASH-$((6*7))"})
     \\
 ;

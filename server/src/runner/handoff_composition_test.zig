@@ -422,13 +422,13 @@ const Case = struct {
         \\{\"path\":\"fixture.txt\"}
     );
     const FIRST_EDIT = tool_reply("edit", "handoff_first_edit",
-        \\{\"path\":\"fixture.txt\",\"oldText\":\"before\",\"newText\":\"middle\"}
+        \\{\"path\":\"fixture.txt\",\"old\":\"before\",\"new\":\"middle\"}
     );
     const SECOND_EDIT = tool_reply("edit", "handoff_second_edit",
-        \\{\"path\":\"fixture.txt\",\"oldText\":\"middle\",\"newText\":\"after\"}
+        \\{\"path\":\"fixture.txt\",\"old\":\"middle\",\"new\":\"after\"}
     );
     const ONLY_EDIT = tool_reply("edit", "handoff_only_edit",
-        \\{\"path\":\"fixture.txt\",\"oldText\":\"before\",\"newText\":\"after\"}
+        \\{\"path\":\"fixture.txt\",\"old\":\"before\",\"new\":\"after\"}
     );
     const DONE: fake.Reply = .{ .script = .{ .text = ANSWER } };
     const OVERLOAD: fake.Reply = .{ .status = .{

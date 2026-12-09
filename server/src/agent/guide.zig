@@ -114,7 +114,7 @@ pub const Kind = enum {
 pub const GUIDE_HINT_MAX: u8 = 2;
 /// The start of a guide line in a tool result.
 pub const PREFIX = "[ymir guide] ";
-/// Edits: an edit's oldText and newText count up to these bytes each.
+/// Edits: an edit's old and new count up to these bytes each.
 pub const PAIR_BYTES_MAX = 120;
 /// Search: more hits is an exhaustive job, where grep is right.
 pub const HITS_MAX = 40;
@@ -763,7 +763,7 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
     return out.written();
 }
 
-/// Edits: the same oldText -> newText (each at most `PAIR_BYTES_MAX` bytes) in edits of 2
+/// Edits: the same old -> new (each at most `PAIR_BYTES_MAX` bytes) in edits of 2
 /// or more files, in this batch or with the last pair of an earlier one; or replace_all wrote
 /// files and this batch or the next edits 2 or more of them. One edit_files call filled from
 /// those calls, with `PREFIX` (empty: none). Failed edits do not count. Never again once a
@@ -810,21 +810,17 @@ pub fn hint_edits(
             const list = array_of(args, "edits");
             if (list.len > 0) {
                 for (list) |item| {
-                    const old = text_of(item, "old");
-                    const new = text_of(item, "new");
                     try edits.append(arena, .{
                         .path = path,
-                        .old = if (old.len > 0) old else text_of(item, "oldText"),
-                        .new = if (new.len > 0) new else text_of(item, "newText"),
+                        .old = text_of(item, "old"),
+                        .new = text_of(item, "new"),
                     });
                 }
             } else {
-                const old = text_of(args, "old");
-                const new = text_of(args, "new");
                 try edits.append(arena, .{
                     .path = path,
-                    .old = if (old.len > 0) old else text_of(args, "oldText"),
-                    .new = if (new.len > 0) new else text_of(args, "newText"),
+                    .old = text_of(args, "old"),
+                    .new = text_of(args, "new"),
                 });
             }
         }
@@ -898,7 +894,7 @@ pub fn hint_edits(
         old = edits.items[pair.?].old;
         new = edits.items[pair.?].new;
     }
-    // The insert: the line another edit added (its newText is its oldText plus one line).
+    // The insert: the line another edit added (its new is its old plus one line).
     var insert: []const u8 = "<the line to add>";
     for (edits.items) |edit| {
         if (edit.old.len == 0 or (eql(edit.old, old) and eql(edit.new, new))) continue;
@@ -1605,7 +1601,7 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
     _ = try guide.turn(arena, context, &.{script_of(&.{.{
         .name = "edit",
         .args = "{\"path\":\"" ++ old_temp ++ "count.py\"," ++
-            "\"oldText\":\"j+=2\\n                    ;\\n\",\"newText\":\"j+=2\\n\"}",
+            "\"old\":\"j+=2\\n                    ;\\n\",\"new\":\"j+=2\\n\"}",
         .failed = true,
     }})}, false);
     var script = script_of(&.{

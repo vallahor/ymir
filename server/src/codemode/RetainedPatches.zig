@@ -422,7 +422,7 @@ test "codemode retention: a live edit record has the exact wire key order" {
     defer memory.deinit();
     const arena = memory.allocator();
     var patches: RetainedPatches = .empty;
-    const args = "{\"newText\":\"b\",\"oldText\":\"a\",\"path\":\"a\"}";
+    const args = "{\"new\":\"b\",\"old\":\"a\",\"path\":\"a\"}";
     const details = "{\"patch\":\"@@ -1,1 +1,1 @@\\n-a\\n+b\\n\"}";
     try patches.start(arena, 1, .edit, args);
     try patches.end(arena, "c1", 1, .edit, details, false);

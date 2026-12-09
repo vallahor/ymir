@@ -1403,7 +1403,7 @@ fn write_edit_problem(
     const path = args.string("path") orelse return "path must be a string";
     // OS paths are C strings; content and replacement strings stay byte data.
     if (std.mem.findScalar(u8, path, 0) != null) return "path must not contain NUL bytes";
-    const keys = [_][]const u8{ "oldText", "newText" };
+    const keys = [_][]const u8{ "old", "new" };
     switch (tool) {
         .write => {
             if (args.string("content") == null) return "content must be a string";
@@ -1435,7 +1435,7 @@ fn write_edit_problem(
     return null;
 }
 
-/// One replacement; `near`: the line of the wanted match when oldText repeats (0: none).
+/// One replacement; `near`: the line of the wanted match when old repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };
 
 /// The line an edit's near= names; 0 when absent or not a line.
@@ -1522,15 +1522,15 @@ fn edit_batch(
         for (items) |item| {
             const one: Args = .{ .object = item.object };
             try replacements.append(arena, .{
-                .old = one.string("oldText").?,
-                .new = one.string("newText").?,
+                .old = one.string("old").?,
+                .new = one.string("new").?,
                 .near = near_of(one),
             });
         }
     } else {
         try replacements.append(arena, .{
-            .old = args.string("oldText").?,
-            .new = args.string("newText").?,
+            .old = args.string("old").?,
+            .new = args.string("new").?,
             .near = near_of(args),
         });
     }
@@ -1575,7 +1575,7 @@ fn edit_batch(
     var spans: std.ArrayList(edit_match.Span) = .empty;
     var mapped: std.ArrayList(usize) = .empty;
     for (replacements.items, 1..) |replacement, number| {
-        if (replacement.old.len == 0) return fail(arena, "edit {d}: oldText is empty", .{number});
+        if (replacement.old.len == 0) return fail(arena, "edit {d}: old is empty", .{number});
         var from_original = false;
         var at: usize = 0;
         if (std.mem.find(u8, content, replacement.old)) |found| {
@@ -5305,7 +5305,7 @@ fn expect_edit_text(text: []const u8, part: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
-// no reference test: git grep 'oldText (exact file bytes' at a0301b53d.
+// no reference test: git grep 'old (exact file bytes' at a0301b53d.
 test "harness edit: exact indentation hint uses only a unique original disk span" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5313,44 +5313,44 @@ test "harness edit: exact indentation hint uses only a unique original disk span
     const original = "\t\tanchor(\"file\")\n";
     try fixture.put("f.txt", original);
     const miss = try fixture.call(edit,
-        \\{"path":"f.txt","oldText":"\t\t\tanchor(\"file\")\n","newText":"x"}
+        \\{"path":"f.txt","old":"\t\t\tanchor(\"file\")\n","new":"x"}
     , false);
     try testing.expect(miss.failed);
     try expect_edit_text(
         miss.text,
-        "\noldText (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\\n\"\n",
+        "\nold (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\\n\"\n",
     );
     try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
 
     const batch = try fixture.call(edit,
-        \\{"path":"f.txt","edits":[{"oldText":"\t\t","newText":" "},
+        \\{"path":"f.txt","edits":[{"old":"\t\t","new":" "},
     ++
-        \\{"oldText":"\t\t\tanchor(\"file\")","newText":"x"}]}
+        \\{"old":"\t\t\tanchor(\"file\")","new":"x"}]}
     , false);
     try testing.expect(batch.failed);
     try expect_edit_text(
         batch.text,
-        "\noldText (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\"\n",
+        "\nold (exact file bytes, Lua string): \"\\t\\tanchor(\\\"file\\\")\"\n",
     );
     try testing.expectEqualStrings(original, try disk(&fixture, "f.txt"));
 
     const ambiguous = original ++ "    anchor(\"file\")\n";
     try fixture.put("f.txt", ambiguous);
     const repeated = try fixture.call(edit,
-        \\{"path":"f.txt","oldText":"\t\t\tanchor(\"file\")","newText":"x"}
+        \\{"path":"f.txt","old":"\t\t\tanchor(\"file\")","new":"x"}
     , false);
     try testing.expect(repeated.failed);
-    try testing.expect(std.mem.find(u8, repeated.text, "oldText (exact file bytes") == null);
+    try testing.expect(std.mem.find(u8, repeated.text, "old (exact file bytes") == null);
     try testing.expectEqualStrings(ambiguous, try disk(&fixture, "f.txt"));
 
     const regular = try fixture.call(edit,
-        \\{"path":"f.txt","oldText":"not in file","newText":"x"}
+        \\{"path":"f.txt","old":"not in file","new":"x"}
     , false);
     try testing.expect(regular.failed);
     try testing.expectEqualStrings(
-        "edit 1: oldText not found in f.txt (it must match exactly, whitespace included). " ++
+        "edit 1: old not found in f.txt (it must match exactly, whitespace included). " ++
             "Original disk context (earlier edits in this batch were not applied): " ++
-            "No line of oldText is in the file: read the file again. " ++
+            "No line of old is in the file: read the file again. " ++
             "Nothing from this call was written to the target file.",
         regular.text,
     );

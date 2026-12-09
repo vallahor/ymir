@@ -283,7 +283,7 @@ test "fold regions: current edit text and earlier reads of the edited file" {
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = source ++ "\n" });
     const edit_json =
-        \\{"path":"a.zig","edits":[{"oldText":"    return 1;","newText":"    return 2;"}]}
+        \\{"path":"a.zig","edits":[{"old":"    return 1;","new":"    return 2;"}]}
     ;
     const edit = try harness_files.edit(
         arena,
@@ -377,15 +377,15 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
         \\local path = 'notes.txt'
         \\local old = 'seven'
         \\local new = 'SEVEN'
-        \\tools.edit {path=path, edits={{oldText=old, newText=new}}}
-        \\tools.edit {path=path, oldText=[=[
+        \\tools.edit {path=path, edits={{old=old, new=new}}}
+        \\tools.edit {path=path, old=[=[
         \\three
-        \\missing]=], newText='not applied'}
+        \\missing]=], new='not applied'}
     ;
     const edit = try harness_files.edit(
         arena,
         &.{ .io = io, .root = cwd },
-        .parse(arena, "{\"path\":\"notes.txt\",\"oldText\":\"seven\",\"newText\":\"SEVEN\"}"),
+        .parse(arena, "{\"path\":\"notes.txt\",\"old\":\"seven\",\"new\":\"SEVEN\"}"),
         false,
     );
     try testing.expect(!edit.failed);
@@ -403,14 +403,14 @@ test "fold regions: merge padded spans and find an unapplied edit by its first l
                     .id = "",
                     .name = "edit",
                     .args_json =
-                    \\{"path":"notes.txt","oldText":"seven","newText":"SEVEN"}
+                    \\{"path":"notes.txt","old":"seven","new":"SEVEN"}
                     ,
                 } },
                 .{ .tool_call = .{
                     .id = "",
                     .name = "edit",
                     .args_json =
-                    \\{"path":"notes.txt","oldText":"three\nmissing","newText":"not applied"}
+                    \\{"path":"notes.txt","old":"three\nmissing","new":"not applied"}
                     ,
                 } },
             },
@@ -505,11 +505,11 @@ test "reference: fold regions" {
             .args = "{\"path\":\"src/a.odin\",\"offset\":3,\"limit\":3}",
         },
         .{
-            .code = "local p = \"src/a.odin\"\ntools.edit{path=p, oldText=[=[\treturn " ++
-                "{p.x * k, p.y * k}]=], newText=[=[\tq := p\n\treturn {q.x * k, q.y * k}]=]}",
+            .code = "local p = \"src/a.odin\"\ntools.edit{path=p, old=[=[\treturn " ++
+                "{p.x * k, p.y * k}]=], new=[=[\tq := p\n\treturn {q.x * k, q.y * k}]=]}",
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"\\treturn {p.x * k, p.y * k}\"," ++
-                "\"newText\":\"\\tq := p\\n\\treturn {q.x * k, q.y * k}\"}",
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"\\treturn {p.x * k, p.y * k}\"," ++
+                "\"new\":\"\\tq := p\\n\\treturn {q.x * k, q.y * k}\"}",
         },
     });
     const got = try regions(io, arena, cwd, span, access);
@@ -520,8 +520,8 @@ test "reference: fold regions" {
     // a failed edit (native tool): its first line is found, indentation ignored
     const failed = try region_span(arena, &.{.{
         .name = "edit",
-        .args = "{\"path\":\"src/a.odin\",\"edits\":[{\"oldText\":\"keep :: proc() {}\\n" ++
-            "not there\",\"newText\":\"not applied\"}]}",
+        .args = "{\"path\":\"src/a.odin\",\"edits\":[{\"old\":\"keep :: proc() {}\\n" ++
+            "not there\",\"new\":\"not applied\"}]}",
         .failed = true,
     }});
     try testing.expectEqualStrings(
@@ -532,7 +532,7 @@ test "reference: fold regions" {
     // An edit that the policy refused ran nothing: no region, unlike the reference.
     const refused = try region_span(arena, &.{.{
         .name = "edit",
-        .args = "{\"path\":\"src/a.odin\",\"oldText\":\"keep :: proc() {}\",\"newText\":\"x\"}",
+        .args = "{\"path\":\"src/a.odin\",\"old\":\"keep :: proc() {}\",\"new\":\"x\"}",
         .failed = true,
         .refused = true,
     }});
@@ -590,29 +590,29 @@ test "reference: fold regions keep the newest regions under the block limit" {
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.odin", .data = source });
     const span = try region_span(arena, &.{
         .{
-            .code = "tools.edit{path=\"src/a.odin\", oldText=\"old_big :: proc() {\\n" ++
-                "not there\", newText=\"not applied\"}",
+            .code = "tools.edit{path=\"src/a.odin\", old=\"old_big :: proc() {\\n" ++
+                "not there\", new=\"not applied\"}",
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"old_big :: proc() {\\nnot there\"," ++
-                "\"newText\":\"not applied\"}",
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"old_big :: proc() {\\nnot there\"," ++
+                "\"new\":\"not applied\"}",
             .failed = true,
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText=\"" ++ line_a ++ "\"}",
+            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_a ++ "\"}",
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\" ++ line_a[1..] ++
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\" ++ line_a[1..] ++
                 "\"}",
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText=\"" ++ line_b ++ "\"}",
+            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new=\"" ++ line_b ++ "\"}",
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\" ++ line_b[1..] ++
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\" ++ line_b[1..] ++
                 "\"}",
         },
         .{
-            .code = "tools.edit{path=\"src/a.odin\", oldText=\"x\", newText='\\tx, y: int,'}",
+            .code = "tools.edit{path=\"src/a.odin\", old=\"x\", new='\\tx, y: int,'}",
             .name = "edit",
-            .args = "{\"path\":\"src/a.odin\",\"oldText\":\"x\",\"newText\":\"\\tx, y: int,\"}",
+            .args = "{\"path\":\"src/a.odin\",\"old\":\"x\",\"new\":\"\\tx, y: int,\"}",
         },
     });
     const got = try regions(io, arena, cwd, span, .{ .gate = &gate });

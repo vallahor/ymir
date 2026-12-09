@@ -240,7 +240,7 @@ pub fn read_completed(
     check_catalog.forget(index);
 }
 
-/// The note of a failed edit's file goes after its "oldText not found" text; a call that
+/// The note of a failed edit's file goes after its "old not found" text; a call that
 /// succeeds on the file clears its note.
 fn noted(
     check_catalog: *CheckCatalog,
@@ -261,8 +261,7 @@ fn noted(
     const file = try format_note.real(arena, check_catalog.tool.io, slot.file);
     const index = check_catalog.notes.getIndex(file) orelse return;
     const note = check_catalog.notes.values()[index];
-    const miss = (std.mem.find(u8, out.text, "old not found") != null or
-        std.mem.find(u8, out.text, "oldText not found") != null) and
+    const miss = std.mem.find(u8, out.text, "old not found") != null and
         std.mem.find(u8, out.text, "applied already") == null;
     if (slot.tool == .edit and out.failed and miss) {
         out.text = try arena.print("{s}\nnote: {s}", .{ out.text, note });
@@ -315,7 +314,7 @@ test "reference: a failed edit gets the format note until a read clears it" {
     const root = try fixture.dir.realPathFileAlloc(testing.io, ".", arena);
     const file = try std.fs.path.join(arena, &.{ root, "a.go" });
     const miss = try arena.print(
-        "edit 1: oldText not found in {s} (it must match exactly)",
+        "edit 1: old not found in {s} (it must match exactly)",
         .{file},
     );
     var stub: NoteStub = .{ .result = .{ .text = miss, .failed = true } };
@@ -338,7 +337,7 @@ test "reference: a failed edit gets the format note until a read clears it" {
     try catalog_view.keep_notes(&.{.{ .file = file, .text = "gofmt reformatted lines 2 of a.go" }});
     const calls = catalog_view.catalog();
     const stop: std.atomic.Value(bool) = .init(false);
-    const args = "{\"path\":\"a.go\",\"oldText\":\"x\",\"newText\":\"y\"}";
+    const args = "{\"path\":\"a.go\",\"old\":\"x\",\"new\":\"y\"}";
     const edit = try calls.start("edit", args, false, &stop);
     const failed = try calls.wait(edit, arena);
     const suffix = "\nnote: gofmt reformatted lines 2 of a.go";

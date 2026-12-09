@@ -9,7 +9,7 @@
 //!   dedupe:    a range already shown is named, not sent again (no producer here)
 //!   revert:    mark{}, revert(m) and e:revert() in codemode; on with composite too
 //!   trace:     a codemode run with effects ends with its execution trace
-//!   near:      edit's near=LINE picks the match of a repeated oldText closest to that line
+//!   near:      edit's near=LINE picks the match of a repeated old closest to that line
 //!   guide:     the phase guide's text after each tool batch
 //!   staged:    an edits item that matches only the original file applies there
 //!   order:     the description's call-order clause names the script order and the early reads

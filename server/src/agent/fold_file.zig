@@ -223,18 +223,16 @@ fn read_args(arena: Allocator, use: *Use, args: Args) Allocator.Error!void {
         if (edits == .array) {
             for (edits.array.items) |item| {
                 const edit: Args = .{ .object = if (item == .object) item.object else null };
-                const old = edit.string("old") orelse edit.string("oldText") orelse "";
-                const new = edit.string("new") orelse edit.string("newText") orelse "";
-                try use.olds.append(arena, old);
-                try use.news.append(arena, new);
+                try use.olds.append(arena, edit.string("old") orelse "");
+                try use.news.append(arena, edit.string("new") orelse "");
             }
             return;
         }
     }
-    if (args.string("old") orelse args.string("oldText")) |old| {
+    if (args.string("old")) |old| {
         if (old.len == 0) return;
         try use.olds.append(arena, old);
-        try use.news.append(arena, args.string("new") orelse args.string("newText") orelse "");
+        try use.news.append(arena, args.string("new") orelse "");
     }
 }
 

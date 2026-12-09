@@ -81,24 +81,24 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "bash_exit", .code = "text(tools.bash({command=\"echo out; echo err >&2;" ++
         " exit 3\"}, {structured=false}))" },
     .{ .name = "edit", .code = "text(tools.edit{path=\"src/b.go\", " ++
-        "oldText=\"helper\", newText=\"helper_two\"})" },
+        "old=\"helper\", new=\"helper_two\"})" },
     .{ .name = "write_new", .code = "text(tools.write{path=\"src/c.go\", " ++
         "content=\"package a\\n\\nconst c = 1\\n\"})" },
-    .{ .name = "edit_then_read", .code = "tools.edit{path=\"src/a.go\", oldText=\"count := 0\"," ++
-        " newText=\"count := 1\"}; t" ++
+    .{ .name = "edit_then_read", .code = "tools.edit{path=\"src/a.go\", old=\"count := 0\"," ++
+        " new=\"count := 1\"}; t" ++
         "ext(tools.read{path=\"src/a.go\", offset=5, " ++
         "limit=1})" },
     .{ .name = "syntax_error", .code = "text(\"a\"" },
     .{ .name = "script_error", .code = "local t = nil\ntext(t.x)" },
     .{ .name = "unknown_global", .code = "text(lenn(\"x\"))" },
-    .{ .name = "tool_error", .code = "tools.edit{path=\"src/b.go\", oldText=\"return\", " ++
-        "newText=\"return 0 +\"}\ntoo" ++
+    .{ .name = "tool_error", .code = "tools.edit{path=\"src/b.go\", old=\"return\", " ++
+        "new=\"return 0 +\"}\ntoo" ++
         "ls.read{path=\"src/none.go" ++
-        "\"}\ntools.edit{path=\"src/a.go\", oldText=\"main\", " ++
-        "newText=\"main2\"}" },
+        "\"}\ntools.edit{path=\"src/a.go\", old=\"main\", " ++
+        "new=\"main2\"}" },
     .{ .name = "expect_fail", .code = "tools.read{path=\"src/none.go\", expect=\"fail\"}; " ++
-        "tools.edit{path=\"src/a.go\", oldText=\"func " ++
-        "main()\", newText=\"func main2()\"}" },
+        "tools.edit{path=\"src/a.go\", old=\"func " ++
+        "main()\", new=\"func main2()\"}" },
     .{ .name = "bash_secret", .code = "text(tools.bash{command=\"echo " ++
         "password=abcd1234efgh5678; echo " ++
         "ghp_0123456789abcdefghij0123\"})" },
@@ -907,8 +907,8 @@ test "codemode description examples: each published chain runs on the real tools
             \\for _,i in ipairs(tools.grep({pattern=[=[old_name\(]=],path="src"},
             \\  {structured=true}).items) do
             \\  text(tools.read{path=i.path,offset=math.max(i.line-2,1),limit=5})
-            \\  tools.edit{path=i.path,oldText=i.text,
-            \\    newText=(i.text:gsub("old_name%(","new_name("))}
+            \\  tools.edit{path=i.path,old=i.text,
+            \\    new=(i.text:gsub("old_name%(","new_name("))}
             \\end
             ,
             .after = "text(read_all('src/b.go'))",
@@ -1351,17 +1351,17 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
         \\e(tools.write, {path='victim.txt', content=17})
         \\e(tools.write, {path='new.txt', content=false})
-        \\e(tools.edit, {path='victim.txt', oldText='preserve sentinel', newText=json.null})
-        \\e(tools.edit, {path='victim.txt', edits={{oldText='preserve', newText='changed'},
-        \\  {oldText='sentinel', newText={}}}})
+        \\e(tools.edit, {path='victim.txt', old='preserve sentinel', new=json.null})
+        \\e(tools.edit, {path='victim.txt', edits={{old='preserve', new='changed'},
+        \\  {old='sentinel', new={}}}})
         \\e(tools.edit, {path='victim.txt', edits={}})
         \\e(tools.edit, {path='victim.txt', edits='x'})
         \\e(tools.edit, {path='victim.txt', edits={'x'}})
         \\e(tools.write, {path='a\0b', content='x'})
-        \\tools.edit{path='victim.txt', edits={{oldText='preserve', newText='kept'}},
-        \\  oldText='sentinel', newText='lost'}
+        \\tools.edit{path='victim.txt', edits={{old='preserve', new='kept'}},
+        \\  old='sentinel', new='lost'}
         \\text(read_all('victim.txt'))
-        \\tools.edit{path='victim.txt', oldText='kept sentinel', newText=''}
+        \\tools.edit{path='victim.txt', old='kept sentinel', new=''}
         \\tools.write{path='empty.txt', content=''}
         \\text('[' .. read_all('victim.txt') .. read_all('empty.txt') .. ']')
     , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
@@ -1369,14 +1369,14 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
     const nothing = " Nothing from this call was written to the target file.\n";
     const expected = "invalid write arguments: content must be a string\n" ++
         "invalid write arguments: content must be a string\n" ++
-        "invalid edit arguments: newText must be a string" ++ nothing ++
-        "invalid edit arguments: edit 2: newText must be a string" ++ nothing ++
+        "invalid edit arguments: new must be a string" ++ nothing ++
+        "invalid edit arguments: edit 2: new must be a string" ++ nothing ++
         // edits={} is an empty object, as json.encode writes it.
         "invalid edit arguments: edits must be an array" ++ nothing ++
         "invalid edit arguments: edits must be an array" ++ nothing ++
         "invalid edit arguments: edit 1 must be an object" ++ nothing ++
         "invalid write arguments: path must not contain NUL bytes\n" ++
-        // edits wins over a top-level oldText.
+        // edits wins over a top-level old.
         "kept sentinel\n" ++
         // Empty strings are valid: both files end empty.
         "[]\n";

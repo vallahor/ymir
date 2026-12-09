@@ -55,7 +55,7 @@ pub const TEXT = std.enums.EnumArray(Composite, []const u8).init(.{
         "the script before the edit.",
 });
 
-/// Bytes of a source line filled in as oldText at most.
+/// Bytes of a source line filled in as old at most.
 pub const LINE_BYTES_MAX = 160;
 /// The lines C1's read shows around one failing line (5 before, 5 after).
 pub const C1_READ = 11;
@@ -178,7 +178,7 @@ fn named(state: *const State) []const u8 {
 
 const Fill = struct { path: []const u8, edit: []const u8, offset: []const u8, limit: u64 };
 
-/// C1's values: the file, the edit's fields (one oldText, or one edits entry per failing line;
+/// C1's values: the file, the edit's fields (one old, or one edits entry per failing line;
 /// with near= when that piece is on, else a repeated line is left out), the read's offset and
 /// limit past the last failing line.
 fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfMemory}!Fill {

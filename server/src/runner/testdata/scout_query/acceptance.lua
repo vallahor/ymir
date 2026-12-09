@@ -87,7 +87,7 @@ assert(#listed.investigation.queries==4 and listed.investigation.queries[1].targ
 assert(not contains(packet(listed),'negative input') and not contains(packet(listed),'empty report'),packet(listed))
 local uses=tools.scout({path='.',investigation_id=investigation,queries={{id='uses',op='occurrences',from='body',limit=1}},run={'uses'},view='full'},{structured=true})
 assert(#uses.queries==1 and uses.queries[1].id=='uses' and not contains(packet(uses),'negative input'),packet(uses))
-tools.edit{path='src/pricing/pricing.odin',oldText='negative input',newText='negative amount'}
+tools.edit{path='src/pricing/pricing.odin',old='negative input',new='negative amount'}
 local fresh=tools.scout({path='.',investigation_id=investigation,run={'body'},view='full'},{structured=true})
 assert(contains(packet(fresh),'negative amount') and not contains(packet(fresh),'negative input'),packet(fresh))
 text({manual=baseline,orientation=orient,nested=nested,composed=r,expanded=expanded,compact=compact,compact_expanded=compact_expanded,registry=registry,updated=updated,listed=listed,uses=uses,fresh=fresh})

@@ -500,10 +500,6 @@ test "reference: codemode payload failure contract" {
     try testing.expect(std.mem.find(u8, DELEGATE, "subagent.code{fix=\"#N\"}") != null);
     for ([_][]const u8{
         "tools.",
-        "oldText",
-        "newText",
-        "old_text",
-        "new_text",
     }) |forbidden| {
         try testing.expect(std.mem.find(u8, head, forbidden) == null);
         try testing.expect(std.mem.find(u8, TAIL, forbidden) == null);

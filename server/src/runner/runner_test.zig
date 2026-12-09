@@ -3811,7 +3811,7 @@ test "runner: a direct edit's completed tool item has its patch in the result" {
     defer fixture.deinit();
     const details = "{\"path\":\"a\",\"edits\":1,\"line\":1," ++
         "\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}";
-    const args = "{\"path\":\"a\",\"oldText\":\"a\",\"newText\":\"b\"}";
+    const args = "{\"path\":\"a\",\"old\":\"a\",\"new\":\"b\"}";
     const outputs = [_]agent_seam.Output{
         .{ .tool_start = .{ .call_id = "c1", .name = "edit", .args = args } },
         .{ .tool_end = .{ .call_id = "c1", .output = "Edited a", .details = details } },

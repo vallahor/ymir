@@ -11,8 +11,8 @@ agent {"type":"agent_start"}
 agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
 agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
-agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"e1","name":"edit","arguments":{"path":"src/parser.odin","edits":[{"oldText":"x","newText":"y"}]}},{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/gone.odin"}}],"timestamp":1761700001000}}
-agent {"type":"tool_execution_start","toolCallId":"e1","toolName":"edit","args":{"path":"src/parser.odin","edits":[{"oldText":"x","newText":"y"}]}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"e1","name":"edit","arguments":{"path":"src/parser.odin","edits":[{"old":"x","new":"y"}]}},{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/gone.odin"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"e1","toolName":"edit","args":{"path":"src/parser.odin","edits":[{"old":"x","new":"y"}]}}
 agent {"type":"tool_execution_end","toolCallId":"e1","toolName":"edit","result":{"content":[{"type":"text","text":"Could not find the exact text in src/parser.odin"}]},"isError":true}
 agent {"type":"tool_execution_start","toolCallId":"r1","toolName":"read","args":{"path":"src/gone.odin"}}
 agent {"type":"tool_execution_end","toolCallId":"r1","toolName":"read","result":{"content":[{"type":"text","text":"ENOENT"}]},"isError":true}

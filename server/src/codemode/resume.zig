@@ -274,8 +274,8 @@ pub const Args = struct {
     replace: []const u8 = "",
     /// old and new in place of code.
     patch: bool = false,
-    old_text: []const u8 = "",
-    new_text: []const u8 = "",
+    old: []const u8 = "",
+    new: []const u8 = "",
 };
 
 pub const Form = union(enum) {
@@ -459,11 +459,11 @@ fn args_of(
             },
             .replace => args.replace = text,
             .old => {
-                args.old_text = text;
+                args.old = text;
                 args.patch = true;
             },
             .new => {
-                args.new_text = text;
+                args.new = text;
                 has_new = true;
             },
         }
@@ -482,7 +482,7 @@ fn args_of(
                 return .{ .args = args };
             }
             if (has_code and args.patch) return .usage;
-            if (args.patch and (!has_new or args.replace.len > 0 or args.old_text.len == 0)) {
+            if (args.patch and (!has_new or args.replace.len > 0 or args.old.len == 0)) {
                 return .usage;
             }
             if (!args.patch and has_new) return .usage;
@@ -578,7 +578,7 @@ pub fn prepare(
             // again.
             from = k.point;
             const tail = old[spans[k.point].start..];
-            const count = std.mem.count(u8, tail, args.old_text);
+            const count = std.mem.count(u8, tail, args.old);
             if (count != 1) return .{
                 .refused = try arena.print(
                     "resume: old matches {d} times in s{d}-s{d} (the text from the failed " ++
@@ -586,11 +586,11 @@ pub fn prepare(
                     .{ count, k.point + 1, n, k.id },
                 ),
             };
-            const i = spans[k.point].start + std.mem.find(u8, tail, args.old_text).?;
+            const i = spans[k.point].start + std.mem.find(u8, tail, args.old).?;
             source = try std.mem.concat(
                 memory,
                 u8,
-                &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] },
+                &.{ old[0..i], args.new, old[i + args.old.len ..] },
             );
         } else {
             const pre = if (a < n) spans[a].start else old.len;
@@ -868,14 +868,14 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
     try testing.expectEqualStrings("s3-", code.replace);
     const patch = (try form(gpa, arena, "resume{run=\"r1\", old=[[a]], new=[[b]]}")).args;
     try testing.expect(patch.patch);
-    try testing.expectEqualStrings("a", patch.old_text);
-    try testing.expectEqualStrings("b", patch.new_text);
-    // Legacy oldText/newText are rejected; only old/new are accepted.
+    try testing.expectEqualStrings("a", patch.old);
+    try testing.expectEqualStrings("b", patch.new);
+    // Unknown fields are rejected; only run, code, replace, old, and new are accepted.
     try testing.expect(
         try form(
             gpa,
             arena,
-            "resume{run=\"r1\", oldText=[[a]], newText=[[b]]}",
+            "resume{run=\"r1\", bogus=[[a]]}",
         ) == .usage,
     );
     // Both code and old, a patch with replace, a variable, a bad id, no table.

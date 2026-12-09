@@ -20,24 +20,24 @@ test "model tools: near adds two fields and extends the edit description" {
         std.mem.count(u8, near.schema, "\"near\":{\"type\":\"integer\""),
     );
     try std.testing.expectEqualStrings(
-        "Edit exact text; each oldText must match once. Batch edits[]." ++
+        "Edit exact text; each old must match once. Batch edits[]." ++
             " near=LINE picks the match closest to that line.",
         near.description,
     );
 }
 
-const EDIT_TEXT = "Edit exact text; each oldText must match once. Batch edits[].";
+const EDIT_TEXT = "Edit exact text; each old must match once. Batch edits[].";
 const EDIT_NEAR = " near=LINE picks the match closest to that line.";
 const EDIT_STAGED = " An edits item written against the original file applies there when it " ++
     "overlaps no earlier item.";
 const NEAR_FIELD = "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match " ++
-    "when oldText repeats\"},";
+    "when old repeats\"},";
 
 fn edit_schema(comptime near: []const u8) []const u8 {
-    const texts = "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}";
+    const texts = "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}}";
     return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
         "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
-        near ++ texts ++ ",\"required\":[\"oldText\",\"newText\"]}}," ++
+        near ++ texts ++ ",\"required\":[\"old\",\"new\"]}}," ++
         near ++ texts ++ ",\"required\":[\"path\"]}";
 }
 

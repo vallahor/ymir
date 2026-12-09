@@ -328,9 +328,9 @@ const Lax = struct {
             const entry = try map.getOrPut(lax.arena, key);
             if (entry.found_existing) {
                 const old = entry.value_ptr.*;
-                const old_text = (try canonical(lax.arena, old)) orelse unreachable;
-                const new_text = (try canonical(lax.arena, item)) orelse unreachable;
-                if (!std.mem.eql(u8, old_text, new_text)) try lax.dups.append(lax.arena, key);
+                const prev_json = (try canonical(lax.arena, old)) orelse unreachable;
+                const next_json = (try canonical(lax.arena, item)) orelse unreachable;
+                if (!std.mem.eql(u8, prev_json, next_json)) try lax.dups.append(lax.arena, key);
                 if (empty(item) and !empty(old)) item = old;
             }
             entry.value_ptr.* = item;
@@ -592,9 +592,9 @@ fn quote(arena: Allocator, text: []const u8, quote_char: u8) Allocator.Error![]c
 
 const testing = std.testing;
 
-const BAD_CUT = "{\"path\":\"sphinx/domains/cpp.py\",\"oldText\":\"    def _parse_literal(self):" ++
+const BAD_CUT = "{\"path\":\"sphinx/domains/cpp.py\",\"old\":\"    def _parse_literal(self):" ++
     "\\n        # -> integer-lit";
-const BAD_COLON = "{\"path\":\"a.py\",\"newText\"}";
+const BAD_COLON = "{\"path\":\"a.py\",\"new\"}";
 const BAD_QUOTE = "{\"command\":\"echo \"hi\"\"}";
 const RAW_NEWLINE = "{\"command\":\"ls\n\twc -l\"}";
 const TRAILING = "{\"path\":\"a.txt\",\"limit\":3,}";
@@ -627,7 +627,7 @@ test "tool_args: text that cannot be read is kept under raw_arguments with its e
         try testing.expect(std.mem.find(u8, c.err, "line 1, column ") != null);
     }
     try testing.expectEqualStrings("the arguments are not valid JSON: the text ends inside a " ++
-        "string (it may be cut off) at line 1, column 99 (byte 98 of 98), near \"" ++
+        "string (it may be cut off) at line 1, column 95 (byte 94 of 94), near \"" ++
         "literal(self):\\\\n        # -> integer-lit\"; the call did not run", (try check(
         arena,
         BAD_CUT,
@@ -636,9 +636,9 @@ test "tool_args: text that cannot be read is kept under raw_arguments with its e
         "after a value (a \" inside a string must be written \\\") at line 1, column 19 " ++
         "(byte 18 of 23), near \"{\\\"command\\\":\\\"echo \\\"hi\\\"\\\"}\"; the call did not run", (try check(arena, BAD_QUOTE)).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: expected ':' after the " ++
-        "key \"newText\" at line 1, column 25 (byte 24 of 25), near " ++
+        "key \"new\" at line 1, column 21 (byte 20 of 21), near " ++
         "\"{\\\"path\\\":\\\"a.py\\\"," ++
-        "\\\"newText\\\"}\"; the call did not run", (try check(arena, BAD_COLON)).err);
+        "\\\"new\\\"}\"; the call did not run", (try check(arena, BAD_COLON)).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: the arguments must be " ++
         "one JSON object at line 1, column 1 (byte 0 of 5), near \"[1,2]\"; the call did not run", (try check(arena, "[1,2]")).err);
     try testing.expectEqualStrings("the arguments are not valid JSON: extra text after the " ++
@@ -683,10 +683,10 @@ test "tool_args: valid text is written with sorted keys, the streamed order drop
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "{\"newText\":\"delta\",\"oldText\":\"bravo\",\"path\":\"src/notes.txt\"}",
+        "{\"new\":\"delta\",\"old\":\"bravo\",\"path\":\"src/notes.txt\"}",
         (try check(
             arena,
-            "{\"path\":\"src/notes.txt\",\"oldText\":\"bravo\",\"newText\":\"delta\"}",
+            "{\"path\":\"src/notes.txt\",\"old\":\"bravo\",\"new\":\"delta\"}",
         )).args,
     );
     try testing.expectEqualStrings(

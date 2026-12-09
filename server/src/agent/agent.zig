@@ -6598,7 +6598,7 @@ test "reference: a sibling edit runs before codemode and the read" {
         .{ .tool_call = .{
             .id = "e1",
             .name = "edit",
-            .args_json = "{\"path\":\"a.txt\",\"oldText\":\"before\",\"newText\":\"after\"}",
+            .args_json = "{\"path\":\"a.txt\",\"old\":\"before\",\"new\":\"after\"}",
         } },
         .{ .tool_call = .{
             .id = "c1",
@@ -7104,7 +7104,7 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             .id = "root/with/slashes",
             .name = "codemode",
             .args_json =
-            \\{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"}
+            \\{"code":"tools.edit{path='owned.txt', old='old', new='new'}"}
             ,
             .args_note = args_note,
         } },
@@ -7233,7 +7233,7 @@ test "codemode retention: keeps an earlier patch after failure and cancel" {
     defer native.deinit();
     for ([_]bool{ false, true }) |stop| {
         var fixture: RetentionRunFixture = .{ .stop_after_edit = stop };
-        const call = "tools.edit{path=\"a\",oldText=\"a\",newText=\"b\"}; ";
+        const call = "tools.edit{path=\"a\",old=\"a\",new=\"b\"}; ";
         const script = if (stop)
             call ++ "while true do end"
         else

@@ -1182,7 +1182,7 @@ const BARE_TOOLS = [_]Tool{
         .name = "edit",
         .description = "",
         .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
-            "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}," ++
+            "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}}," ++
             "\"required\":[\"path\"]}",
         .effect = .write,
         .strict = true,
@@ -1236,8 +1236,8 @@ test "codemode static check: bare globals validate required fields, types, and o
         (try check_bare_source(arena, &parser, "write{path='a.zig'}")).?,
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: edit: path is required; fields: newText, oldText, path",
-        (try check_bare_source(arena, &parser, "edit{oldText='a', newText='b'}")).?,
+        "[string \"codemode\"]:1:1: edit: path is required; fields: new, old, path",
+        (try check_bare_source(arena, &parser, "edit{old='a', new='b'}")).?,
     );
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: bash: command is required; fields: command, timeout",

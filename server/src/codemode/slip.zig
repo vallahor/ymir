@@ -855,7 +855,7 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         .{ "f{a=\"it's \\\"y\\\" \"z\" w\", b=1}", "write \"it's \\\"y\\\" \\\"z\\\" w\"" },
         // a long string's closer inside its text
         .{
-            "tools.edit{path=\"a\", oldText=[=[x = t[1]=] y]=], newText=\"b\"}",
+            "tools.edit{path=\"a\", old=[=[x = t[1]=] y]=], new=\"b\"}",
             "line 1: the [=[ string of line 1 ends at the ]=] on line 1, which its own text " ++
                 "holds: open and close it one level up, [==[ ... ]==]",
         },
@@ -883,7 +883,7 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
                 "}, write …(json.encode(load(\"g\")))",
         },
         .{ "text(tools.read{path=\"a\", x=\"say \"hi:\" b\"})", "write [=[say \"hi:\" b]=]" },
-        .{ "text(tools.read{path='oldText':'x'})", "" },
+        .{ "text(tools.read{path='old':'x'})", "" },
         .{
             "text(tools.grep{pattern=\"case \\\\\"get\\\\\"|x\", glob=\"*.odin\"})",
             "line 1: the \" before get ends the string \"...\" early: write 'case " ++
@@ -891,16 +891,16 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
                 "[=[ ... ]=]",
         },
         .{
-            "text(async.edit{path=\"a\", edits={{oldText=\"b\"}}.await)",
+            "text(async.edit{path=\"a\", edits={{old=\"b\"}}.await)",
             "line 1: the " ++
                 "{ that opens at line 1 (async.edit{) is still open at this .await: close it " ++
                 "with } after }",
         },
         .{
-            "tools.edit{path=\"a\", oldText=\"b\"\nlocal x = 1",
+            "tools.edit{path=\"a\", old=\"b\"\nlocal x = 1",
             "line 2: the " ++
                 "{ that opens at line 1 (tools.edit{) is still open at this local: close it " ++
-                "with } after \"b\", write …it{path=\"a\", oldText=\"b\"}",
+                "with } after \"b\", write …s.edit{path=\"a\", old=\"b\"}",
         },
         .{
             "f(g(1)",

@@ -534,7 +534,7 @@ test "fold outline: refresh edited files in last-edit order and carry previous p
     try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "fn ignored() void {}\n" });
 
     const edit_json =
-        \\{"path":"main.zig","oldText":"fn before()","newText":"// docs\n\npub fn after()"}
+        \\{"path":"main.zig","old":"fn before()","new":"// docs\n\npub fn after()"}
     ;
     const edit = try harness_files.edit(
         arena,

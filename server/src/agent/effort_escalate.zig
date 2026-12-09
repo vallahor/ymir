@@ -135,7 +135,7 @@ const EDIT: Call = .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" };
 const EDIT_FAIL: Call = .{
     .name = "edit",
     .args = "{\"path\":\"src/a.zig\"}",
-    .text = "oldText not found",
+    .text = "old not found",
     .failed = true,
 };
 const WRITE_FAIL: Call = .{

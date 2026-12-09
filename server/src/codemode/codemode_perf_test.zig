@@ -226,7 +226,7 @@ test "codemode loop brake: the 3rd identical call is refused with a next step" {
 
 test "codemode loop brake: the same failure twice refuses the 3rd as an error loop" {
     var brake: loop_brake.Brake = .{};
-    const key = loop_brake.canonical_key("tools.edit{path='a', oldText='x', newText='y'}");
+    const key = loop_brake.canonical_key("tools.edit{path='a', old='x', new='y'}");
     const failed: loop_brake.Outcome = .{
         .result = 9,
         .failed = true,
@@ -585,7 +585,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
     var calls: Calls = .{ .gpa = testing.allocator };
     defer calls.deinit();
     // The run's own result: an edit that failed changed no state.
-    const failing = "tools.edit{path='a', oldText='x', newText='y', fail=true}";
+    const failing = "tools.edit{path='a', old='x', new='y', fail=true}";
     const ran = try codemode.run(testing.allocator, state.allocator(), calls.catalog(), failing, .{
         .stop = &stop,
     });
@@ -596,7 +596,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "tools.edit{path='a', oldText='x', newText='y'}",
+        "tools.edit{path='a', old='x', new='y'}",
         .{ .stop = &stop },
     );
     try testing.expect(edited.state_changed);
@@ -609,7 +609,7 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
     };
     defer tool.deinit();
     const tools = tool.tools();
-    const args = "{\"code\":\"tools.edit{path='a', oldText='x', newText='y', fail=true}\"}";
+    const args = "{\"code\":\"tools.edit{path='a', old='x', new='y', fail=true}\"}";
     const before = calls.count("edit");
     var last: agent_tools.Result = undefined;
     for ([_][]const u8{ "e1", "e2", "e3" }) |id| {

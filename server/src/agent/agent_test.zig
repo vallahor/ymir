@@ -784,9 +784,9 @@ const REFERENCE_CATALOG_CALL =
     "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
     "string,',1,true) then found=true end end\n" ++
     "assert(found)\n" ++
-    "tools.edit{path='input.txt',oldText=[=[Item :: struct {\n" ++
+    "tools.edit{path='input.txt',old=[=[Item :: struct {\n" ++
     "  value: string,\n" ++
-    "}]=],newText=[=[Item :: struct {\n" ++
+    "}]=],new=[=[Item :: struct {\n" ++
     "  value: int,\n" ++
     "}]=]}\n" ++
     "assert(string.find(tools.read{path='input.txt'},'value: int,',1,true))\n" ++
@@ -952,7 +952,7 @@ test "guide phase reference: git phases" {
         try guide_answer(arena, "", &.{.{
             .id = "c1",
             .name = "codemode",
-            .args_json = "{\"code\":\"tools.edit{path='a.txt',oldText='one',newText='uno'}\"}",
+            .args_json = "{\"code\":\"tools.edit{path='a.txt',old='one',new='uno'}\"}",
         }}),
         try guide_answer(arena, "", &.{.{
             .id = "b2",
@@ -964,7 +964,7 @@ test "guide phase reference: git phases" {
             .{
                 .id = "e1",
                 .name = "edit",
-                .args_json = "{\"path\":\"a.txt\",\"oldText\":\"two\",\"newText\":\"four\"}",
+                .args_json = "{\"path\":\"a.txt\",\"old\":\"two\",\"new\":\"four\"}",
             },
             .{ .id = "b4", .name = "bash", .args_json = check },
         }),
@@ -972,7 +972,7 @@ test "guide phase reference: git phases" {
             .{
                 .id = "e2",
                 .name = "edit",
-                .args_json = "{\"path\":\"a.txt\",\"oldText\":\"four\",\"newText\":\"three\"}",
+                .args_json = "{\"path\":\"a.txt\",\"old\":\"four\",\"new\":\"three\"}",
             },
             .{ .id = "b5", .name = "bash", .args_json = check },
         }),
@@ -3767,7 +3767,7 @@ test "agent core: effort escalation: a failed edit sends the next request one le
     // An effort change keeps this provider's cache: `on` escalates.
     h.descriptor.flags.effort_cache_safe = .yes;
     h.native.set_effort_escalate(.on);
-    var t: TestTools = .{ .text = "oldText not found", .failed = true };
+    var t: TestTools = .{ .text = "old not found", .failed = true };
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -7761,13 +7761,13 @@ test "fold regions reference: a second note replaces the previous regions" {
     const source = "repo/src/a.odin";
     try dir.writeFile(io, .{ .sub_path = source, .data = REGIONS_SOURCE });
     const replies = [_]fake.Reply{
-        try fold_script(arena, "c1", "tools.edit{path=\"src/a.odin\", oldText=\"a\", " ++
-            "newText=\"keep :: proc() {}\"}"),
+        try fold_script(arena, "c1", "tools.edit{path=\"src/a.odin\", old=\"a\", " ++
+            "new=\"keep :: proc() {}\"}"),
         // End the turn without using the reply reserved for the fold.
         .{ .script = .{ .text = "done" } },
         .{ .script = .{ .text = "" } },
-        try fold_script(arena, "c2", "tools.edit{path=\"src/a.odin\", oldText=\"a\", " ++
-            "newText=\"\\tx := 1\"}"),
+        try fold_script(arena, "c2", "tools.edit{path=\"src/a.odin\", old=\"a\", " ++
+            "new=\"\\tx := 1\"}"),
         .{ .script = .{ .text = "ok" } },
         .{ .script = .{ .text = "model summary: no block\n\n" ++ REGIONS_HEAD ++
             "\nbogus\n" ++ REGIONS_END } },
@@ -7878,15 +7878,15 @@ test "fold outline reference: the outline is kept and rebuilt on the next fold" 
     native.set_fold_at(2000);
     const history = &native.history;
     try history.append_text(.user, "edit the files");
-    try outline_call(history, "edit", "{\"path\":\"src/a.odin\",\"oldText\":\"a\"," ++
-        "\"newText\":\"b\"}", &.{});
+    try outline_call(history, "edit", "{\"path\":\"src/a.odin\",\"old\":\"a\"," ++
+        "\"new\":\"b\"}", &.{});
     try outline_call(history, "codemode", "{\"code\":\"local p=\\\"src/b.py\\\"\\n" ++
-        "tools.edit{path=p, oldText=\\\"x\\\", newText=\\\"y\\\"}\\n" ++
+        "tools.edit{path=p, old=\\\"x\\\", new=\\\"y\\\"}\\n" ++
         "tools.write{path='notes.txt', content='z'}\"}", &.{
         .{ .tool_call = .{
             .id = "c1.1",
             .name = "edit",
-            .args_json = "{\"path\":\"src/b.py\",\"oldText\":\"x\",\"newText\":\"y\"}",
+            .args_json = "{\"path\":\"src/b.py\",\"old\":\"x\",\"new\":\"y\"}",
         } },
         .{ .tool_call = .{
             .id = "c1.2",
@@ -7969,7 +7969,7 @@ fn fold_fixture_pair(
 test "agent core: a refused edit does not put file content in the fold note" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool_name = "edit", .tool_args =
-        \\{"path":"blocked.zig","oldText":"marker","newText":"replacement"}
+        \\{"path":"blocked.zig","old":"marker","new":"replacement"}
         } },
         .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "the summary" } },

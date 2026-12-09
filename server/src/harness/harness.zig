@@ -897,7 +897,7 @@ test "harness script byte cache: dispatch reads once and respects effects and ad
     }
     Probe.denied = false;
     for ([_]struct { []const u8, []const u8, []const u8 }{
-        .{ "edit", "{\"path\":\"a.txt\",\"oldText\":\"one\",\"newText\":\"two\"}", "two" },
+        .{ "edit", "{\"path\":\"a.txt\",\"old\":\"one\",\"new\":\"two\"}", "two" },
         .{ "write", "{\"path\":\"a.txt\",\"content\":\"three\"}", "three" },
         .{ "bash", "{\"command\":\"printf four > a.txt\"}", "four" },
     }) |row| {

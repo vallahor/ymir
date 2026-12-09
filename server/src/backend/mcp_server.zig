@@ -1959,7 +1959,7 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
             "accept={\"ok\"}, scout_skip=\"docs\"}",
     ));
     try std.testing.expect(!is_inline_python(
-        "tools.edit{path=\"doc.md\", oldText=\"a\", newText=\"python -c 'print(1)'\"}",
+        "tools.edit{path=\"doc.md\", old=\"a\", new=\"python -c 'print(1)'\"}",
     ));
     try std.testing.expect(!is_inline_python(
         "tools.grep{pattern=\"python3 -c\", path=\"server\"}",
