@@ -7581,3 +7581,57 @@ test "timeline_view: P3 offscreen settle respects 4ms budget while visible rows 
     try testing.expectEqual(cur_gen, view.rows.items[0].width_gen);
     try testing.expectEqual(cur_gen, view.rows.items[rows_total - 1].width_gen);
 }
+
+test "timeline_view: clicking Show Work opens running group below quote or truncated user bubble" {
+    const patch = "@@ -1,3 +1,12 @@\\n line 1\\n-old line\\n+new 1\\n+new 2\\n+new 3\\n" ++
+        "+new 4\\n+new 5\\n+new 6\\n+new 7\\n+new 8\\n+new 9\\n+new 10\\n";
+    // Case 1: user bubble with a multi-line quote collapses quote lines into one cite chip.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer f.deinit();
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
+            "\"items\":[" ++
+            "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"> quoted line one\\n> quoted line two\\n> quoted line three\\n" ++
+            "> quoted line four\\n\\nPlease inspect this change.\"}}," ++
+            "{\"id\":\"e1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"ui/app/mention.zig\"}," ++
+            "\"result\":{\"patch\":\"" ++ patch ++ "\"}}}," ++
+            "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{\"tool\":\"read\",\"args\":{\"path\":\"ui/app/mention.zig\"}}}" ++
+            "]}";
+        try f.load(json);
+        const before = try f.frame();
+        const pt = try label_center(&before, "Show Work · 1 tool · 1 running");
+        try click(&f, pt);
+        const after = try f.record();
+        try testing.expect(std.mem.find(u8, after, "Hide Work · 1 tool · 1 running") != null);
+    }
+    // Case 2: long user bubble scrolled mid-bubble at top of viewport with diff + running.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 16 };
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 360 }, 1);
+        const json =
+            "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
+            "\"items\":[" ++
+            "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"L1\\nL2\\nL3\\nL4\\nL5\\nL6\\nL7\\nL8\\nL9\\nL10\\n" ++
+            "L11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\\nL20\"}}," ++
+            "{\"id\":\"e1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{\"tool\":\"edit\",\"args\":{\"path\":\"ui/app/mention.zig\"}," ++
+            "\"result\":{\"patch\":\"" ++ patch ++ "\"}}}," ++
+            "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{\"tool\":\"read\",\"args\":{\"path\":\"ui/app/mention.zig\"}}}" ++
+            "]}";
+        try f.load(json);
+        const before = try f.frame();
+        const pt = try label_center(&before, "Show Work · 1 tool · 1 running");
+        try click(&f, pt);
+        const after = try f.record();
+        try testing.expect(std.mem.find(u8, after, "Hide Work · 1 tool · 1 running") != null);
+    }
+}
