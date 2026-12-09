@@ -975,6 +975,7 @@ pub fn draw_fence_header(
             .gap = .none,
         });
     }
+    try Gap.put_w(ctx, @src(), pad_x);
     return action;
 }
 

@@ -1359,7 +1359,11 @@ test "kit markdown: blocks, inline spans, fence Clipboard copy, table and docume
     try expect(ctx.find_tag("copy_fence") == null);
     try t.move_to(ctx, "markdown_fence");
     _ = try t.settle(ctx, &screen);
-    try expect(ctx.find_tag("copy_fence") != null);
+    const hovered_fence = try box_of(ctx, "markdown_fence");
+    const copy_btn = try box_of(ctx, "copy_fence");
+    const pad_x = metrics.RichText.FENCE_PAD_X * Markdown.rich_scale(ctx);
+    const right_inset = (hovered_fence.x + hovered_fence.width) - (copy_btn.x + copy_btn.width);
+    try expect(@abs(right_inset - pad_x) <= 0.5);
     try t.click_tag(ctx, "copy_fence");
     _ = try t.settle(ctx, &screen);
     try std.testing.expectEqualStrings("const x = 1;", t.clipboard_text());
