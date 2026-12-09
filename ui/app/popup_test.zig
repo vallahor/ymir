@@ -524,11 +524,17 @@ test "app slash menu: Tab and Enter complete the command without sending it" {
     try testing.expect(!app.palette.shown);
     try testing.expectEqualStrings("/review ", app.composer.text());
     try testing.expectEqual(Intent.none, app.take_intent());
-    // `/` in a typed text is text.
+    // Mid-prompt `/` offers skills only, never slash commands; with no skills it stays hidden.
     try screen.t.type_char('/');
     try screen.settle();
-    try testing.expect(!app.menu.active);
+    try testing.expect(!app.menu.visible(&app.palette, &app.status));
+    try testing.expect(screen.ctx.find_tag("menu_body") == null);
     try testing.expectEqualStrings("/review /", app.composer.text());
+    // `/` inside a word (path) does not open any menu.
+    app.composer.set_text("");
+    try screen.t.write_text("src/foo");
+    try screen.settle();
+    try testing.expect(!app.menu.active);
     // Enter completes even an exact match.
     app.composer.set_text("");
     try screen.t.write_text("/review");
@@ -540,35 +546,255 @@ test "app slash menu: Tab and Enter complete the command without sending it" {
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
-// reference: src/gui/app_mention.odin:360 (skill_rows) and src/trigger/trigger.odin:31 (`$`
-// opens the skills); the edit: src/trigger/trigger_test.odin:169.
-test "app mention: $ opens the skills; Enter puts /skill:NAME first and drops $query" {
+test "app mention: $ skill picker works at column 0 and mid-prompt, preserving surrounding text" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
     app.palette.skill_rows = false;
     try app.palette.fill(gpa, .{
-        .commands = &.{.{ .name = "review" }},
-        .skills = &.{ .{ .name = "brainstorm", .description = "Ideas" }, .{ .name = "pdf" } },
+        .commands = &.{ .{ .name = "clear" }, .{ .name = "quit" }, .{ .name = "review" } },
+        .skills = &.{
+            .{ .name = "brainstorm", .description = "Ideas", .on = true },
+            .{ .name = "zig-lang", .description = "Zig core" },
+            .{ .name = "pdf", .description = "PDF reader" },
+        },
     }, .{}, &.{});
-    try screen.t.write_text("fix the bug $brai");
-    try screen.settle();
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
-    const rows = app.menu.rows(&app.palette, &app.status, &buffer);
-    try testing.expectEqual(1, rows.len);
-    try testing.expectEqualStrings("brainstorm", rows[0].label);
+
+    // Column 0 `$` lists all skills, wraps with Up/Down, and inserts cleanly.
+    try screen.t.type_char('$');
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    const all_rows = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(3, all_rows.len);
+    try testing.expect(all_rows[0].marked);
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqual(2, app.menu.cursor);
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.menu.cursor);
+    try screen.t.write_text("zig");
+    try screen.settle();
+    const col0 = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, col0.len);
+    try testing.expectEqualStrings("zig-lang", col0[0].label);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:zig-lang ", app.composer.text());
+    try testing.expect(!app.menu.active);
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Mid-prompt `$` at end of prompt preserves prefix text.
+    app.composer.set_text("");
+    try screen.t.write_text("fix bug with $zig");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    const mid = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, mid.len);
+    try testing.expectEqualStrings("zig-lang", mid[0].label);
     try testing.expect(screen.ctx.find_tag("menu_body") != null);
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expectEqualStrings("/skill:brainstorm fix the bug ", app.composer.text());
+    try testing.expectEqualStrings("fix bug with /skill:zig-lang ", app.composer.text());
     try testing.expectEqual(app.composer.len, app.composer.caret);
-    try testing.expectEqual(Intent.none, app.take_intent());
-    // A price is no skill (src/trigger/trigger_test.odin:78).
-    app.composer.set_text("");
-    try screen.t.write_text("it costs $20");
-    try screen.settle();
     try testing.expect(!app.menu.active);
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Mid-prompt `$` with suffix text preserves both prefix and suffix cleanly.
+    app.composer.set_text("fix bug with $zig please");
+    app.composer.caret_to = 17;
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try testing.expectEqualStrings("zig", app.menu.word());
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("fix bug with /skill:zig-lang please", app.composer.text());
+    try testing.expectEqual(@as(u32, "fix bug with /skill:zig-lang ".len), app.composer.caret);
+    try testing.expect(!app.menu.active);
+
+    // After newline, `$` triggers and preserves both lines.
+    app.composer.set_text("first line\n$brai\nlast line");
+    app.composer.caret_to = 16;
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings(
+        "first line\n/skill:brainstorm \nlast line",
+        app.composer.text(),
+    );
+    try testing.expect(!app.menu.active);
+}
+
+test "app slash skill: mid-prompt / opens skills only and replaces only the token" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{
+        .commands = &.{
+            .{ .name = "clear", .description = "Clear session" },
+            .{ .name = "quit", .description = "Quit session" },
+            .{ .name = "review", .description = "Review changes" },
+        },
+        .skills = &.{
+            .{ .name = "ymir-ui", .description = "UI layout guide", .on = true },
+            .{ .name = "zig-lang", .description = "Zig core" },
+        },
+    }, .{}, &.{});
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+
+    // Mid-prompt `/` after space lists skills only (no builtins or slash commands).
+    try screen.t.write_text("audit layout with /");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    const listed = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(2, listed.len);
+    for (listed) |row| {
+        try testing.expect(!std.mem.eql(u8, row.label, "compact"));
+        try testing.expect(!std.mem.eql(u8, row.label, "btw"));
+        try testing.expect(!std.mem.eql(u8, row.label, "plan"));
+        try testing.expect(!std.mem.eql(u8, row.label, "clear"));
+        try testing.expect(!std.mem.eql(u8, row.label, "quit"));
+        try testing.expect(!std.mem.eql(u8, row.label, "review"));
+    }
+    try testing.expect(listed[0].marked);
+
+    // Filtering by `/ymir` and pressing Enter replaces only `/ymir`.
+    try screen.t.write_text("ymir");
+    try screen.settle();
+    const filtered = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, filtered.len);
+    try testing.expectEqualStrings("ymir-ui", filtered[0].label);
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("audit layout with /skill:ymir-ui ", app.composer.text());
+    try testing.expect(!app.menu.active);
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Mid-prompt `/ymir` with suffix text preserves prefix and suffix cleanly.
+    app.composer.set_text("audit layout with /ymir before merge");
+    app.composer.caret_to = 23;
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings(
+        "audit layout with /skill:ymir-ui before merge",
+        app.composer.text(),
+    );
+    try testing.expectEqual(@as(u32, "audit layout with /skill:ymir-ui ".len), app.composer.caret);
+    try testing.expect(!app.menu.active);
+
+    // Mid-prompt `/skill:zig` also filters skills and replaces only `/skill:zig`.
+    app.composer.set_text("");
+    try screen.t.write_text("review this using /skill:zig");
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    const prefixed = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqual(1, prefixed.len);
+    try testing.expectEqualStrings("zig-lang", prefixed[0].label);
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("review this using /skill:zig-lang ", app.composer.text());
+    try testing.expect(!app.menu.active);
+
+    // Mid-prompt `/` after newline opens skill picker and preserves surrounding lines.
+    app.composer.set_text("line one\n/ymir\nline two");
+    app.composer.caret_to = 14;
+    try screen.settle();
+    try testing.expect(app.menu.active);
+    try testing.expectEqual(.skill, app.menu.trigger);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("line one\n/skill:ymir-ui \nline two", app.composer.text());
+    try testing.expect(!app.menu.active);
+
+    // Typing `/clear` mid-prompt yields zero rows (commands are excluded).
+    app.composer.set_text("");
+    try screen.t.write_text("do not /clear");
+    try screen.settle();
+    try testing.expect(!app.menu.visible(&app.palette, &app.status));
+    try testing.expect(screen.ctx.find_tag("menu_body") == null);
+}
+
+test "app skill trigger: negative cases do not open the skill picker" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{
+            .{ .name = "zig-lang", .description = "Zig core" },
+            .{ .name = "bar", .description = "Bar skill" },
+        },
+    }, .{}, &.{});
+    const cases = [_][]const u8{
+        "src/foo/bar",
+        "https://example.com",
+        "check https://example.com/bar",
+        "see /usr/local/bar",
+        "foo$bar",
+        "price$10",
+        "it costs $20",
+        "ratio 1 /2",
+        "$ ",
+        "use / ",
+    };
+    for (cases) |prompt| {
+        app.composer.set_text("");
+        try screen.t.write_text(prompt);
+        try screen.settle();
+        try testing.expect(!app.menu.active);
+        try testing.expect(!app.menu.visible(&app.palette, &app.status));
+        try testing.expect(screen.ctx.find_tag("menu_body") == null);
+    }
+}
+
+test "app skill rows: skips blank names, marks loaded skills, and strips skill: prefix" {
+    var palette: palette_file.Palette = .{};
+    defer palette.deinit(gpa);
+    palette.skill_rows = false;
+    try palette.fill(gpa, .{
+        .commands = &.{
+            .{ .name = "clear", .description = "Clear session" },
+            .{ .name = "quit", .description = "Quit session" },
+            .{ .name = "review", .description = "Review changes" },
+        },
+        .skills = &.{
+            .{ .name = "", .description = "Empty" },
+            .{ .name = "   ", .description = "Spaces" },
+            .{ .name = "zig-lang", .description = "Zig core", .on = true },
+            .{ .name = "ymir-ui", .description = "UI guide", .on = false },
+        },
+    }, .{}, &.{});
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    const all = palette.skill_trigger_rows("", &buffer);
+    try testing.expectEqual(2, all.len);
+    try testing.expectEqualStrings("zig-lang", all[0].label);
+    try testing.expect(all[0].marked);
+    try testing.expectEqualStrings("ymir-ui", all[1].label);
+    try testing.expect(!all[1].marked);
+    const by_name = palette.skill_trigger_rows("zig", &buffer);
+    try testing.expectEqual(1, by_name.len);
+    try testing.expectEqualStrings("zig-lang", by_name[0].label);
+    const by_prefix = palette.skill_trigger_rows("skill:zig", &buffer);
+    try testing.expectEqual(1, by_prefix.len);
+    try testing.expectEqualStrings("zig-lang", by_prefix[0].label);
+    try testing.expectEqual(2, palette.skill_trigger_rows("skill:", &buffer).len);
+    try testing.expectEqual(0, palette.skill_trigger_rows("clear", &buffer).len);
+    try testing.expectEqual(0, palette.skill_trigger_rows("compact", &buffer).len);
 }
 
 // reference: src/trigger/trigger_test.odin:92 (a files row with another symbol; an off row opens

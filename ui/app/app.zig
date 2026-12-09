@@ -6393,7 +6393,7 @@ pub const App = struct {
             .toggle_changes, .compact, .copy_session_path => unreachable,
             .manage_skills, .skills_menu, .session => unreachable,
         }
-        _ = app.menu.follow(app.composer.text(), app.composer.caret);
+        _ = app.menu.follow(app.composer.text(), app.composer.caret_to orelse app.composer.caret);
     }
 
     /// The lines a popup takes in the frame flow.
