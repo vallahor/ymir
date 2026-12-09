@@ -15,6 +15,8 @@ const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
 const workflow_journal = @import("../workflow/journal.zig");
+const workflow_return_format = @import("../workflow/return_format.zig");
+const requests_module = @import("requests.zig");
 const actor_module = @import("actor.zig");
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -2372,4 +2374,322 @@ test "S8 C13: parent auto-sleeps with live children and wakes per child" {
     try s.send(.{ .turn_ended = .{ .run = parent, .end = .{ .done = "all done" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(parent).state);
     try testing.expectEqual(run_module.EndCause.done, s.actor.get(parent).cause);
+}
+
+const FakeRevisionResolver = struct {
+    commit: ?[]const u8 = null,
+
+    fn resolver(self: *FakeRevisionResolver) Scheduler.RevisionResolver {
+        return .{ .context = self, .resolve_fn = resolve };
+    }
+
+    fn resolve(
+        raw: *anyopaque,
+        arena: std.mem.Allocator,
+        _: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const commit = self.commit orelse return null;
+        return try arena.dupe(u8, commit);
+    }
+};
+
+fn send_workflow_start(
+    s: *Scheduler,
+    db: Db,
+    arena: std.mem.Allocator,
+    parent: []const u8,
+    run_id: []const u8,
+    wf_name: []const u8,
+    code: []const u8,
+    idempotency_key: []const u8,
+    source_revision: workflow_journal.SourceRevision,
+    enqueued_commit: []const u8,
+    now_ms: i64,
+) !requests_module.Reply {
+    const wf_run: Run = .{
+        .role = .workflow,
+        .worktree = false,
+        .id = run_id,
+        .name = if (wf_name.len > 0) wf_name else "workflow",
+        .parent = parent,
+        .task = "workflow",
+        .workflow_code = code,
+        .workflow_name = wf_name,
+    };
+    const call_id = try requests_module.send(db, testing.allocator, parent, .{
+        .kind = .start,
+        .run = wf_run,
+        .idempotency_key = idempotency_key,
+        .source_revision = source_revision,
+        .enqueued_commit = enqueued_commit,
+    }, now_ms);
+    _ = try requests_module.serve(s);
+    const raw = (try db_module.reply_take(db, arena, call_id)) orelse
+        return error.TestUnexpectedResult;
+    return try requests_module.parse_reply(arena, raw.text);
+}
+
+test "subagents scheduler: workflow idempotency_key deduplicates live and done runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const code = "sleep{ms = 60000}\nreturn 'ok'";
+    // 1. First start creates yw_idem_1.
+    const r1 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_idem_1",
+        "deploy",
+        code,
+        "key-deploy-1",
+        .latest,
+        "",
+        1_000,
+    );
+    try testing.expect(r1.ok);
+    try testing.expectEqualStrings("yw_idem_1", r1.id);
+    try testing.expectEqual(@as(usize, 1), s.actor.entries.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(0).state);
+
+    // 2. Duplicate while live returns existing run id without triggering live-name refusal.
+    const r2 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_idem_2",
+        "deploy",
+        code,
+        "key-deploy-1",
+        .latest,
+        "",
+        1_100,
+    );
+    try testing.expect(r2.ok);
+    try testing.expectEqualStrings("yw_idem_1", r2.id);
+    try testing.expectEqual(@as(usize, 1), s.actor.entries.items.len);
+
+    // 3. Complete yw_idem_1; duplicate after completion still returns yw_idem_1.
+    rig.fake_clock.wall += 70_000;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(0).state);
+
+    const r3 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_idem_3",
+        "deploy",
+        code,
+        "key-deploy-1",
+        .latest,
+        "",
+        72_000,
+    );
+    try testing.expect(r3.ok);
+    try testing.expectEqualStrings("yw_idem_1", r3.id);
+    try testing.expectEqual(@as(usize, 1), s.actor.entries.items.len);
+
+    // 4. Different idempotency_key under same parent starts a new run.
+    const r4 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_idem_4",
+        "deploy-b",
+        code,
+        "key-deploy-2",
+        .latest,
+        "",
+        73_000,
+    );
+    try testing.expect(r4.ok);
+    try testing.expectEqualStrings("yw_idem_4", r4.id);
+    try testing.expectEqual(@as(usize, 2), s.actor.entries.items.len);
+
+    // 5. Same idempotency_key under a different parent starts a distinct run.
+    const r5 = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s2",
+        "yw_idem_5",
+        "deploy-c",
+        code,
+        "key-deploy-1",
+        .latest,
+        "",
+        74_000,
+    );
+    try testing.expect(r5.ok);
+    try testing.expectEqualStrings("yw_idem_5", r5.id);
+    try testing.expectEqual(@as(usize, 3), s.actor.entries.items.len);
+}
+
+test "subagents scheduler: workflow source_revision pinned refuses drift and latest continues" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var fake_rev: FakeRevisionResolver = .{ .commit = "aaa111111111" };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .notice = NoticeHook.none,
+        .revision_resolver = fake_rev.resolver(),
+    });
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case A: pinned succeeds when HEAD matches enqueued_commit across resume.
+    const r_ok = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_pin_ok",
+        "",
+        "sleep{ms = 5000}\nreturn 'pinned-ok'",
+        "",
+        .pinned,
+        "",
+        1_000,
+    );
+    try testing.expect(r_ok.ok);
+    const ok_idx = s.actor.find("yw_pin_ok").?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(ok_idx).state);
+    const meta_ok = (try workflow_journal.load_run_meta(rig.t.db, arena, "yw_pin_ok")).?;
+    try testing.expectEqual(workflow_journal.SourceRevision.pinned, meta_ok.source_revision);
+    try testing.expectEqualStrings("aaa111111111", meta_ok.enqueued_commit);
+
+    rig.fake_clock.wall += 10_000;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(ok_idx).state);
+    try testing.expectEqualStrings("pinned-ok", s.actor.get(ok_idx).result);
+
+    // Case B: pinned refuses BEFORE running Lua code when HEAD changes before resume.
+    fake_rev.commit = "ccc333333333";
+    const r_drift = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_pin_drift",
+        "",
+        "sleep{ms = 5000}\ncleanup{id = 'yw_never'}\nreturn 'must-not-run'",
+        "",
+        .pinned,
+        "",
+        20_000,
+    );
+    try testing.expect(r_drift.ok);
+    const drift_idx = s.actor.find("yw_pin_drift").?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(drift_idx).state);
+
+    fake_rev.commit = "ddd444444444";
+    rig.fake_clock.wall += 10_000;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(drift_idx).state);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(drift_idx).@"error", "source_revision_changed") != null,
+    );
+    const drift_steps = try workflow_journal.journal_load(rig.t.db, arena, "yw_pin_drift");
+    try testing.expectEqual(@as(usize, 1), drift_steps.len);
+    try testing.expectEqual(workflow_journal.State.failed, drift_steps[0].state);
+    try testing.expectEqual(workflow_journal.Cause.source_revision_changed, drift_steps[0].cause);
+
+    // Case C: latest continues normally when HEAD changes before resume.
+    fake_rev.commit = "eee555555555";
+    const r_latest = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_latest_ok",
+        "",
+        "sleep{ms = 5000}\nreturn 'latest-ok'",
+        "",
+        .latest,
+        "",
+        40_000,
+    );
+    try testing.expect(r_latest.ok);
+    const latest_idx = s.actor.find("yw_latest_ok").?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(latest_idx).state);
+
+    fake_rev.commit = "fff666666666";
+    rig.fake_clock.wall += 10_000;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(latest_idx).state);
+    try testing.expectEqualStrings("latest-ok", s.actor.get(latest_idx).result);
+}
+
+test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 KiB" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const code =
+        \\sleep{ms = 1000}
+        \\return string.rep("payload-line-0123456789\n", 400)
+    ;
+    const r = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_big_out",
+        "report-wf",
+        code,
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_000,
+    );
+    try testing.expect(r.ok);
+    const idx = s.actor.find("yw_big_out").?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx).state);
+
+    rig.fake_clock.wall += 5_000;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(idx).state);
+
+    // Full answer remains intact in project.db for query{}.
+    const db_row = (try db_module.run_get(rig.t.db, arena, "yw_big_out")).?;
+    try testing.expect(db_row.result.len > 0);
+    const full_answer = (try db_module.run_answer(rig.t.db, arena, "yw_big_out")).?;
+    try testing.expect(full_answer.len > 8192);
+
+    // Parent mail is compact TOON and strictly <= 4 KiB with query{} pointer.
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    const mail_text = mails[0].text;
+    try testing.expect(mail_text.len <= workflow_return_format.RETURN_CAP_BYTES);
+    try testing.expect(std.unicode.utf8ValidateSlice(mail_text));
+    try testing.expect(
+        std.mem.find(u8, mail_text, "summary: workflow report-wf (yw_big_out) done") != null,
+    );
+    try testing.expect(std.mem.find(u8, mail_text, "revision: latest 1234567890ab") != null);
+    try testing.expect(
+        std.mem.find(u8, mail_text, "phases[1]{n,verb,state,cause,attempt,child}:") != null,
+    );
+    try testing.expect(std.mem.find(u8, mail_text, "truncated") != null);
+    try testing.expect(
+        std.mem.find(u8, mail_text, "query{from=\"runs\",where={id=\"yw_big_out\"}}") != null,
+    );
 }

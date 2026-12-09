@@ -305,9 +305,22 @@ pub const TOOLS = [_]Tool{
             "\"enum\":[\"start\",\"run\",\"resume\",\"patch\"]}," ++
             "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
             "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
-            "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}}}",
+            "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}," ++
+            "\"idempotency_key\":{\"type\":\"string\"}," ++
+            "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}}}",
         .effect = .agents,
-        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run", "inline" },
+        .fields = &.{
+            "action",
+            "code",
+            "path",
+            "name",
+            "args",
+            "ref",
+            "run",
+            "inline",
+            "idempotency_key",
+            "source_revision",
+        },
         .strict = true,
     },
     .{

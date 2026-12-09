@@ -16,6 +16,7 @@ const actor_module = @import("actor.zig");
 const limits_module = @import("limits.zig");
 const peer = @import("../policy/peer.zig");
 const route_module = @import("route.zig");
+const workflow_journal = @import("../workflow/journal.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -114,6 +115,12 @@ pub const Request = struct {
     project: []const u8 = "",
     /// workflow_deliver: the verb of the stage; `text` holds its result as JSON.
     verb: ?run_module.TaskKind = null,
+    /// start (workflow): deduplication key scoped to the parent session; empty disables dedup.
+    idempotency_key: []const u8 = "",
+    /// start (workflow): revision policy (`latest` or `pinned`).
+    source_revision: workflow_journal.SourceRevision = .latest,
+    /// start (workflow): commit hash captured at enqueue time; empty triggers resolution.
+    enqueued_commit: []const u8 = "",
 };
 
 /// Where an inline workflow stands after a start or a `deliver{}`.
@@ -367,6 +374,13 @@ fn handle_cleanup(
     return "";
 }
 
+fn map_journal_error(err: workflow_journal.Error) Scheduler.Error {
+    return switch (err) {
+        error.VersionNewer, error.VersionOlder, error.ObjectMismatch => error.BadRow,
+        else => |e| e,
+    };
+}
+
 fn handle(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
@@ -378,6 +392,26 @@ fn handle(
         .start => {
             const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
+            if (run.role == .workflow) {
+                workflow_journal.ensure(scheduler.db) catch |err|
+                    return map_journal_error(err);
+                if (request.idempotency_key.len > 0) {
+                    const existing = workflow_journal.lookup_idempotency_key(
+                        scheduler.db,
+                        arena,
+                        run.parent,
+                        request.idempotency_key,
+                    ) catch |err| return map_journal_error(err);
+                    if (existing) |found| {
+                        if (run.exec_mode == .inline_local) return .{
+                            .ok = true,
+                            .id = found.run,
+                            .inline_state = try inline_state(scheduler, arena, found.run),
+                        };
+                        return .{ .ok = true, .id = found.run };
+                    }
+                }
+            }
             if (scheduler.actor.find(run.id) != null)
                 return .{ .ok = false, .@"error" = "run id in use" };
             // C21: a workflow that fails its dry run starts nothing and creates no run.
@@ -392,6 +426,32 @@ fn handle(
                     .ok = false,
                     .@"error" = try route_module.text(arena, .workflow_dry_run, .{ .detail = why }),
                 };
+                const enqueued_commit = if (request.enqueued_commit.len > 0)
+                    request.enqueued_commit
+                else
+                    try scheduler.resolve_workflow_revision(arena, run.cwd);
+                const owned = try run.clone(scheduler.gpa);
+                const started = scheduler.start_workflow(arena, owned, .{
+                    .idempotency_key = request.idempotency_key,
+                    .source_revision = request.source_revision,
+                    .enqueued_commit = enqueued_commit,
+                }) catch |err| switch (err) {
+                    error.LimitRefused => return .{
+                        .ok = false,
+                        .@"error" = try arena.dupe(u8, scheduler.refused()),
+                    },
+                    else => |e| return e,
+                };
+                const run_id = switch (started) {
+                    .started => run.id,
+                    .existing => |ex_id| ex_id,
+                };
+                if (run.exec_mode == .inline_local) return .{
+                    .ok = true,
+                    .id = run_id,
+                    .inline_state = try inline_state(scheduler, arena, run_id),
+                };
+                return .{ .ok = true, .id = run_id };
             }
             const owned = try run.clone(scheduler.gpa);
             _ = scheduler.start(owned) catch |err| switch (err) {
@@ -400,11 +460,6 @@ fn handle(
                     .@"error" = try arena.dupe(u8, scheduler.refused()),
                 },
                 else => |e| return e,
-            };
-            if (run.role == .workflow and run.exec_mode == .inline_local) return .{
-                .ok = true,
-                .id = run.id,
-                .inline_state = try inline_state(scheduler, arena, run.id),
             };
             return .{ .ok = true, .id = run.id };
         },

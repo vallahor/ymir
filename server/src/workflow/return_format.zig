@@ -218,7 +218,13 @@ fn write_phase_row(w: *Writer, step: journal.Step) Allocator.Error!void {
     write_all(w, ",") catch return error.OutOfMemory;
     switch (step.cause) {
         .none => write_all(w, "-") catch return error.OutOfMemory,
-        .host_restart, .child_failed, .refused, .@"error" => {
+        .host_restart,
+        .child_failed,
+        .refused,
+        .failed_after_side_effect,
+        .source_revision_changed,
+        .@"error",
+        => {
             model_text.cell(w, @tagName(step.cause)) catch return error.OutOfMemory;
         },
     }

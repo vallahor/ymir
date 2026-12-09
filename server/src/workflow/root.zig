@@ -7,6 +7,8 @@ pub const native = @import("native.zig");
 pub const native_lane = @import("native_lane.zig");
 pub const native_strategies = @import("native_strategies.zig");
 pub const native_integrate = @import("native_integrate.zig");
+pub const project_workflows = @import("project_workflows.zig");
+pub const return_format = @import("return_format.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
 pub const WorkflowAction = enum { run, start, @"resume", patch };
@@ -14,6 +16,8 @@ pub const WorkflowAction = enum { run, start, @"resume", patch };
 test {
     _ = journal;
     _ = runtime;
+    _ = project_workflows;
+    _ = return_format;
     _ = native;
     _ = native_lane;
     _ = native_strategies;

@@ -1273,7 +1273,9 @@ test "workflow patch: golden texts for workflow tool, codemode helper, decide, p
                     "\"enum\":[\"start\",\"run\",\"resume\",\"patch\"]}," ++
                     "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
                     "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
-                    "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}}}",
+                    "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}," ++
+                    "\"idempotency_key\":{\"type\":\"string\"}," ++
+                    "\"source_revision\":{\"type\":\"string\",\"enum\":[\"latest\",\"pinned\"]}}}",
                 tool.schema_json,
             );
         }

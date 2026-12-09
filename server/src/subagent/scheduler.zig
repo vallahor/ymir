@@ -38,6 +38,7 @@ const prices = @import("../spend/prices.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
+const workflow_return_format = @import("../workflow/return_format.zig");
 const handoff_module = @import("handoff.zig");
 const Coordinator = @import("tools.zig");
 const requests_module = @import("requests.zig");
@@ -243,6 +244,27 @@ pub const Failover = struct {
     max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
 };
 
+/// Resolves the current git revision for workflow `source_revision = .pinned` checks.
+pub const RevisionResolver = struct {
+    context: *anyopaque,
+    resolve_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        cwd: []const u8,
+    ) error{OutOfMemory}!?[]const u8,
+};
+
+pub const WorkflowStartMeta = struct {
+    idempotency_key: []const u8 = "",
+    source_revision: workflow_journal.SourceRevision = .latest,
+    enqueued_commit: []const u8 = "",
+};
+
+pub const WorkflowStartResult = union(enum) {
+    started: u32,
+    existing: []const u8,
+};
+
 pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
@@ -271,6 +293,8 @@ pub const Options = struct {
     io: ?std.Io = null,
     /// Prices tokens on every usage event without a precomputed estimate.
     pricer: prices.Pricer = .none,
+    /// Optional git revision resolver for workflows; null uses `git rev-parse HEAD`.
+    revision_resolver: ?RevisionResolver = null,
 };
 
 pub const CancelMode = enum { guarded, forced, internal };
@@ -1061,18 +1085,41 @@ pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Er
 /// Each limit plugin first decides: `refuse` (or `stop`) frees the run and returns
 /// `error.LimitRefused` (the reasons: `refused`); `hold` admits it queued, with no process,
 /// asked again every `limit_recheck_ms` as a held run is.
-pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
-    var gated = run;
+fn map_journal_error(err: workflow_journal.Error) Error {
+    return switch (err) {
+        error.VersionNewer, error.VersionOlder, error.ObjectMismatch => error.BadRow,
+        else => |e| e,
+    };
+}
+
+pub fn resolve_workflow_revision(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const dir = if (cwd.len > 0) cwd else scheduler.options.project_root;
+    if (scheduler.options.revision_resolver) |resolver| {
+        const resolved = try resolver.resolve_fn(resolver.context, arena, dir);
+        return resolved orelse "";
+    }
+    if (dir.len == 0) return "";
+    const io = scheduler.options.io orelse std.Io.Threaded.global_single_threaded.io();
+    return workflow_runtime.resolve_git_head(arena, io, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GitFailed => "",
+    };
+}
+
+fn gate_start(scheduler: *Scheduler, gated: *Run) Error!void {
     // A reviewer is a read-only leaf: the run under review keeps its review at any level.
-    const level = scheduler.actor.level_under(run.parent);
-    if (run.role != .reviewer and level > actor_module.NEST_MAX) {
+    const level = scheduler.actor.level_under(gated.parent);
+    if (gated.role != .reviewer and level > actor_module.NEST_MAX) {
         const text = std.mem.print(
             &scheduler.refused_buffer,
             "subagents nest at most {d} levels: {s} is at level {d}",
-            .{ actor_module.NEST_MAX, run.parent, level - 1 },
+            .{ actor_module.NEST_MAX, gated.parent, level - 1 },
         ) catch scheduler.refused_buffer[0..0];
         scheduler.refused_len = @intCast(text.len);
-        gated.deinit(scheduler.gpa);
         return error.LimitRefused;
     }
     if (gated.role == .workflow and gated.workflow_name.len > 0) {
@@ -1083,14 +1130,13 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
                 .{gated.workflow_name},
             ) catch scheduler.refused_buffer[0..0];
             scheduler.refused_len = @intCast(text.len);
-            gated.deinit(scheduler.gpa);
             return error.LimitRefused;
         }
     }
-    scheduler.start_gate(&gated) catch |err| {
-        gated.deinit(scheduler.gpa);
-        return err;
-    };
+    try scheduler.start_gate(gated);
+}
+
+fn admit_gated(scheduler: *Scheduler, gated: Run) Error!u32 {
     const index: u32 = @intCast(scheduler.actor.entries.items.len);
     scheduler.admit(gated) catch |err| {
         if (scheduler.actor.entries.items.len > index) {
@@ -1117,6 +1163,50 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     db_module.event_add(scheduler.db, at, added.id, .start, added.task) catch |err|
         std.log.warn("subagents: the start event of {s} was not written: {t}", .{ added.id, err });
     return index;
+}
+
+pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
+    var gated = run;
+    scheduler.gate_start(&gated) catch |err| {
+        gated.deinit(scheduler.gpa);
+        return err;
+    };
+    return scheduler.admit_gated(gated);
+}
+
+/// Checks start gates, registers `workflow_run_meta` atomically (deduplicating on
+/// `(parent, idempotency_key)`), and admits the workflow run only if it is newly created.
+pub fn start_workflow(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    run: Run,
+    meta: WorkflowStartMeta,
+) Error!WorkflowStartResult {
+    var gated = run;
+    scheduler.gate_start(&gated) catch |err| {
+        gated.deinit(scheduler.gpa);
+        return err;
+    };
+    const reg = workflow_journal.register_run(scheduler.db, arena, .{
+        .run = gated.id,
+        .owner_session = gated.parent,
+        .idempotency_key = meta.idempotency_key,
+        .enqueued_commit = meta.enqueued_commit,
+        .source_revision = meta.source_revision,
+        .created = scheduler.clock.wall_ms(),
+    }) catch |err| {
+        gated.deinit(scheduler.gpa);
+        return map_journal_error(err);
+    };
+    switch (reg) {
+        .existing => |ex| {
+            gated.deinit(scheduler.gpa);
+            return .{ .existing = ex.run };
+        },
+        .created => {},
+    }
+    const index = try scheduler.admit_gated(gated);
+    return .{ .started = index };
 }
 
 /// Admits `run` and stops at the first failed effect: a start whose row was not written
@@ -1636,19 +1726,72 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     defer gpa.free(answer);
     var progress_arena: std.heap.ArenaAllocator = .init(gpa);
     defer progress_arena.deinit();
-    const facts = scheduler.plan_facts(progress_arena.allocator(), run);
+    const progress_alloc = progress_arena.allocator();
+    const facts = scheduler.plan_facts(progress_alloc, run);
     const snapshot = facts.progress;
-    const prose = if (answer.len != 0) answer else run.result;
-    const review = try risk_review.notice_of(progress_arena.allocator(), run);
-    var event = child_end_event(progress_arena.allocator(), run);
+    var prose: []const u8 = if (answer.len != 0) answer else run.result;
+    if (run.role == .workflow) {
+        const steps = workflow_journal.journal_load(
+            scheduler.db,
+            progress_alloc,
+            run.id,
+        ) catch |err| steps_err: {
+            std.log.warn(
+                "subagents: workflow journal load for {s} failed: {t}",
+                .{ run.id, err },
+            );
+            break :steps_err &.{};
+        };
+        const meta = workflow_journal.load_run_meta(
+            scheduler.db,
+            progress_alloc,
+            run.id,
+        ) catch |err| meta_err: {
+            std.log.warn(
+                "subagents: workflow run meta load for {s} failed: {t}",
+                .{ run.id, err },
+            );
+            break :meta_err null;
+        };
+        const ret_status: workflow_return_format.ReturnStatus = switch (run.state) {
+            .done => .done,
+            .cancelled => .cancelled,
+            else => .failed,
+        };
+        var step_cause: []const u8 = "";
+        var i = steps.len;
+        while (i > 0) {
+            i -= 1;
+            const st = steps[i];
+            if (st.state == .failed and st.cause != .none) {
+                step_cause = @tagName(st.cause);
+                break;
+            }
+        }
+        const meta_rev: []const u8 = if (meta) |m| m.source_revision.to_sql() else "";
+        const meta_commit: []const u8 = if (meta) |m| m.enqueued_commit else "";
+        prose = try workflow_return_format.format_completion(progress_alloc, .{
+            .run_id = run.id,
+            .name = if (run.workflow_name.len > 0) run.workflow_name else run.name,
+            .status = ret_status,
+            .cause = step_cause,
+            .source_revision = meta_rev,
+            .enqueued_commit = meta_commit,
+            .steps = steps,
+            .result = if (run.state == .done) prose else "",
+            .err = if (run.state != .done) run.@"error" else "",
+        });
+    }
+    const review = try risk_review.notice_of(progress_alloc, run);
+    var event = child_end_event(progress_alloc, run);
     event.verdict = review.verdict orelse facts.verdict;
-    const text = try end_text_event(
+    const raw_text = try end_text_event(
         gpa,
         run,
         event,
         scheduler.actor.subtree_usage(index),
         if (snapshot.len == 0) prose else try std.mem.concat(
-            progress_arena.allocator(),
+            progress_alloc,
             u8,
             &.{ snapshot, "\n\n", prose },
         ),
@@ -1656,6 +1799,12 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
         facts.unjudged,
         scheduler.actor.config,
     );
+    const text = if (run.role == .workflow and
+        raw_text.len > workflow_return_format.RETURN_CAP_BYTES)
+    capped: {
+        defer gpa.free(raw_text);
+        break :capped try workflow_return_format.cap_payload(gpa, run.id, raw_text);
+    } else raw_text;
     defer gpa.free(text);
     const now = scheduler.clock.wall_ms();
     // A consultant's answer is its caller's tool result: the notice is read history, and
@@ -3288,6 +3437,14 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (!(stmt.step() catch |e| return map_err(e))) return null;
             return stmt.column_int(0);
         }
+
+        fn current_revision(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.scheduler.resolve_workflow_revision(arena, self.cwd);
+        }
     };
 
     const verb_cleanup = struct {
@@ -3396,12 +3553,26 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .skills = skills,
         .model = model,
     };
+    var meta_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer meta_arena.deinit();
+    const meta = workflow_journal.load_run_meta(
+        scheduler.db,
+        meta_arena.allocator(),
+        owner,
+    ) catch |err| meta_err: {
+        std.log.warn(
+            "subagents: workflow run meta load for {s} failed: {t}",
+            .{ owner, err },
+        );
+        break :meta_err null;
+    };
     const verbs = [_]workflow_runtime.VerbHandler{
         .{
             .verb = .cleanup,
             .name = "cleanup",
             .call = verb_cleanup,
             .ctx = &ctx,
+            .side_effect_kind = .cleanup_mutation,
         },
         .{
             .verb = .handoff,
@@ -3425,9 +3596,12 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .send_decide = Ctx.send_decide,
             .lookup_reply = Ctx.lookup_reply,
             .find_call = Ctx.find_call,
+            .current_revision = Ctx.current_revision,
         },
         .verbs = &verbs,
         .exec_mode = runtime_exec_mode(exec_mode),
+        .source_revision = if (meta) |m| m.source_revision else .latest,
+        .enqueued_commit = if (meta) |m| m.enqueued_commit else "",
     }) catch |err| {
         var buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(

@@ -11437,7 +11437,10 @@ fn native_workflow(
 }
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
+const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
+const project_workflows = @import("../workflow/project_workflows.zig");
+const workflow_return_format = @import("../workflow/return_format.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 
 const PathResolveError = std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError;
@@ -11684,12 +11687,49 @@ pub fn workflow_call(
                     .failed = true,
                 },
             } else null;
+            const idempotency_key: []const u8 = if (obj.get("idempotency_key")) |kv| blk: {
+                if (kv != .string) return .{
+                    .text = try arena.print(
+                        "{s}: idempotency_key must be a string",
+                        .{fn_name},
+                    ),
+                    .failed = true,
+                };
+                break :blk kv.string;
+            } else "";
+            const source_revision: workflow_journal.SourceRevision = if (obj.get(
+                "source_revision",
+            )) |sv| blk: {
+                if (sv != .string or sv.string.len == 0) return .{
+                    .text = try arena.print(
+                        "{s}: source_revision must be \"latest\" or \"pinned\"",
+                        .{fn_name},
+                    ),
+                    .failed = true,
+                };
+                break :blk workflow_journal.SourceRevision.parse(sv.string) catch return .{
+                    .text = try arena.print(
+                        "{s}: source_revision must be \"latest\" or \"pinned\"",
+                        .{fn_name},
+                    ),
+                    .failed = true,
+                };
+            } else .latest;
             const code_opt = obj.get("code");
             const path_opt = obj.get("path");
-            if ((code_opt != null) == (path_opt != null)) return .{
-                .text = try arena.print("{s}: give exactly one of code or path", .{fn_name}),
-                .failed = true,
-            };
+            const name_opt = obj.get("name");
+            if ((code_opt != null and path_opt != null) or
+                (code_opt == null and path_opt == null and name_opt == null))
+            {
+                return .{
+                    .text = try arena.print("{s}: give exactly one of code or path", .{fn_name}),
+                    .failed = true,
+                };
+            }
+            const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+                coordination.coordinator.caller.cwd
+            else
+                coordination.root;
             var wf_code: []const u8 = "";
             var wf_path: []const u8 = "";
             if (code_opt) |code_val| {
@@ -11713,6 +11753,105 @@ pub fn workflow_call(
                         wf_path = path_val.string;
                     },
                     .err => |refusal| return .{ .text = try refusal.format(arena), .failed = true },
+                }
+            } else if (name_opt) |name_val| {
+                if (name_val != .string or name_val.string.len == 0) return .{
+                    .text = try arena.print("{s}: name must be a non-empty string", .{fn_name}),
+                    .failed = true,
+                };
+                if (coordination.coordinator.tree == .untrusted) return .{
+                    .text = try PathRefusal.format(.untrusted, arena),
+                    .failed = true,
+                };
+                const load_res = try project_workflows.load_project_workflow(
+                    arena,
+                    coordination.io,
+                    workspace,
+                    name_val.string,
+                );
+                switch (load_res) {
+                    .refused => |ref| return .{
+                        .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
+                        .failed = true,
+                    },
+                    .not_found => return .{
+                        .text = try arena.print(
+                            "{s}: workflow \"{s}\" not found in .ymir/workflows/",
+                            .{ fn_name, name_val.string },
+                        ),
+                        .failed = true,
+                    },
+                    .ok => |loaded| {
+                        if (coordination.policy_gate) |gate| {
+                            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
+                                coordination.io,
+                                workspace,
+                                arena,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return .{
+                                    .text = try (PathRefusal{ .unresolvable = .{
+                                        .path = loaded.path,
+                                        .err = err,
+                                    } }).format(arena),
+                                    .failed = true,
+                                },
+                            };
+                            const joined = try std.fs.path.join(arena, &.{ real_ws, loaded.path });
+                            const real_target = std.Io.Dir.cwd().realPathFileAlloc(
+                                coordination.io,
+                                joined,
+                                arena,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return .{
+                                    .text = try (PathRefusal{ .unresolvable = .{
+                                        .path = loaded.path,
+                                        .err = err,
+                                    } }).format(arena),
+                                    .failed = true,
+                                },
+                            };
+                            const read_args = try std.json.Stringify.valueAlloc(
+                                arena,
+                                .{ .path = real_target },
+                                .{},
+                            );
+                            const bound = try gate.decide_bound(arena, .{
+                                .name = "read",
+                                .args = read_args,
+                                .id = fn_name,
+                                .ask_denied = true,
+                            }, .model);
+                            switch (bound.result) {
+                                .allow => {
+                                    if (bound.resolved_path.len == 0 or
+                                        !std.mem.eql(u8, bound.resolved_path, real_target) or
+                                        !path_inside_workspace(bound.resolved_path, real_ws))
+                                    {
+                                        return .{
+                                            .text = try (PathRefusal{ .policy_mismatch = .{
+                                                .path = loaded.path,
+                                                .expected = real_target,
+                                                .resolved = bound.resolved_path,
+                                            } }).format(arena),
+                                            .failed = true,
+                                        };
+                                    }
+                                },
+                                .deny => |why| return .{
+                                    .text = try arena.dupe(u8, why),
+                                    .failed = true,
+                                },
+                                .ask => return .{
+                                    .text = try PathRefusal.format(.policy_ask, arena),
+                                    .failed = true,
+                                },
+                            }
+                        }
+                        wf_code = loaded.code;
+                        wf_path = loaded.path;
+                    },
                 }
             }
             // C7: main starts with workflow.start{} or runs inline; an orchestrator runs.
@@ -11797,10 +11936,27 @@ pub fn workflow_call(
                 .workflow_args = wf_args_json,
                 .exec_mode = exec_mode,
             };
+            const enqueued_commit: []const u8 = if (workspace.len > 0)
+                workflow_runtime.resolve_git_head(
+                    arena,
+                    coordination.io,
+                    workspace,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.GitFailed => "",
+                }
+            else
+                "";
             const reply = request(
                 coordination,
                 arena,
-                .{ .kind = .start, .run = wf_run },
+                .{
+                    .kind = .start,
+                    .run = wf_run,
+                    .idempotency_key = idempotency_key,
+                    .source_revision = source_revision,
+                    .enqueued_commit = enqueued_commit,
+                },
             ) catch |err| {
                 return .{
                     .text = try arena.print("{s} failed: {t}", .{ fn_name, err }),
@@ -11970,7 +12126,11 @@ fn workflow_inline_result(
                 .{ run_id, run_id },
             ) catch break :write,
         }
-        const text = buffer.written();
+        const raw_text = buffer.written();
+        const text = if (raw_text.len > workflow_return_format.RETURN_CAP_BYTES)
+            try workflow_return_format.cap_payload(arena, run_id, raw_text)
+        else
+            raw_text;
         const details = try std.json.Stringify.valueAlloc(
             arena,
             .{ .run = run_id, .text = text, .state = state },
@@ -21156,6 +21316,269 @@ test "runner coordination: workflow.run N1 lexical escape rejected before OS loo
 
     const runs = try db_module.run_load_all(coordination.db, arena);
     try testing.expectEqual(@as(usize, 0), runs.len);
+}
+
+test "runner coordination: workflow.start loads named project workflows and refuses bad names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.createDirPath(io, ".ymir/workflows");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/ship.lua",
+        .data = "return 'shipped'",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/broken.lua",
+        .data = "local x =",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/guide.md",
+        .data = "# markdown skill",
+    });
+
+    var clock: clock_module.FakeClock = .{ .wall = 30_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var main: Coordination = undefined;
+    try main.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_pw", .session = "s_pw", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main.deinit();
+    var orchestrator: Coordination = undefined;
+    try orchestrator.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{
+            .id = "yw_00000000000000pw",
+            .session = "s_pw",
+            .cwd = root,
+            .role = .orchestrator,
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer orchestrator.deinit();
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Named project workflow loads from .ymir/workflows/ship.lua on action=start.
+    const started = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"ship\"}");
+    try testing.expect(!started.failed);
+    const row = try s4_run_of(arena, host.db, started);
+    try testing.expectEqualStrings(".ymir/workflows/ship.lua", row.workflow_path);
+    try testing.expectEqualStrings("return 'shipped'", row.workflow_code);
+    try testing.expectEqualStrings("ship", row.workflow_name);
+
+    // 2. Named project workflow runs inline via action=run.
+    const ran = try orchestrator.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"ship\",\"inline\":true}",
+    );
+    try testing.expect(!ran.failed);
+    try testing.expect(std.mem.find(u8, ran.text, "done: shipped") != null);
+
+    // 3. Rejects .md names.
+    const r_md = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"guide.md\"}");
+    try testing.expect(r_md.failed);
+    try testing.expect(std.mem.find(u8, r_md.text, ".md") != null);
+
+    // 4. Rejects path traversal.
+    const r_trav = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"../ship\"}");
+    try testing.expect(r_trav.failed);
+
+    // 5. Rejects invalid Lua syntax.
+    const r_syn = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"broken\"}");
+    try testing.expect(r_syn.failed);
+
+    // 6. Rejects missing workflow name.
+    const r_missing = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"nonexistent\"}",
+    );
+    try testing.expect(r_missing.failed);
+    try testing.expect(std.mem.find(u8, r_missing.text, ".ymir/workflows/") != null);
+
+    // 7. Rejects untrusted tree.
+    main.coordinator.tree = .untrusted;
+    const r_untrusted = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"ship\"}");
+    try testing.expect(r_untrusted.failed);
+    try testing.expect(std.mem.find(u8, r_untrusted.text, "untrusted") != null);
+}
+
+test "runner coordination: workflow.start passes idempotency_key, source_revision, and caps inline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    const FixedRev = struct {
+        fn resolve(
+            _: *anyopaque,
+            arena: Allocator,
+            _: []const u8,
+        ) error{OutOfMemory}!?[]const u8 {
+            return try arena.dupe(u8, "deadbeef12345678");
+        }
+    };
+    var rev_dummy: u8 = 0;
+
+    var clock: clock_module.FakeClock = .{ .wall = 30_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .revision_resolver = .{ .context = &rev_dummy, .resolve_fn = FixedRev.resolve },
+    });
+    defer host.scheduler.deinit();
+
+    var main: Coordination = undefined;
+    try main.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_meta", .session = "s_meta", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main.deinit();
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Invalid source_revision values and non-string idempotency_key are refused.
+    const bad_rev = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 1\",\"source_revision\":\"branch\"}",
+    );
+    try testing.expect(bad_rev.failed);
+    try testing.expect(std.mem.find(u8, bad_rev.text, "source_revision") != null);
+
+    const empty_rev = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 1\",\"source_revision\":\"\"}",
+    );
+    try testing.expect(empty_rev.failed);
+    try testing.expect(std.mem.find(u8, empty_rev.text, "source_revision") != null);
+
+    const bad_key = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 1\",\"idempotency_key\":42}",
+    );
+    try testing.expect(bad_key.failed);
+    try testing.expect(std.mem.find(u8, bad_key.text, "idempotency_key") != null);
+
+    // 2. Repeated workflow.start with same idempotency_key deduplicates to same run id.
+    const s1 = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"sleep{ms=60000}; return 'ok'\"," ++
+            "\"idempotency_key\":\"coord-idem-1\",\"source_revision\":\"latest\"}",
+    );
+    try testing.expect(!s1.failed);
+    const row1 = try s4_run_of(arena, host.db, s1);
+
+    const s2 = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"sleep{ms=60000}; return 'ok'\"," ++
+            "\"idempotency_key\":\"coord-idem-1\",\"source_revision\":\"latest\"}",
+    );
+    try testing.expect(!s2.failed);
+    const row2 = try s4_run_of(arena, host.db, s2);
+    try testing.expectEqualStrings(row1.id, row2.id);
+
+    const meta1 = (try workflow_journal.load_run_meta(host.db, arena, row1.id)).?;
+    try testing.expectEqualStrings("coord-idem-1", meta1.idempotency_key);
+    try testing.expectEqual(workflow_journal.SourceRevision.latest, meta1.source_revision);
+
+    // 3. source_revision="pinned" records pinned policy and resolved commit.
+    const expected_commit = workflow_runtime.resolve_git_head(arena, io, root) catch
+        "deadbeef12345678";
+    const s_pin = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 'pin-ok'\"," ++
+            "\"idempotency_key\":\"coord-pin-1\",\"source_revision\":\"pinned\"}",
+    );
+    try testing.expect(!s_pin.failed);
+    const row_pin = try s4_run_of(arena, host.db, s_pin);
+    const meta_pin = (try workflow_journal.load_run_meta(host.db, arena, row_pin.id)).?;
+    try testing.expectEqual(workflow_journal.SourceRevision.pinned, meta_pin.source_revision);
+    try testing.expectEqualStrings(expected_commit, meta_pin.enqueued_commit);
+
+    // 4. Inline completion text > 4 KiB is capped with query{} pointer.
+    const huge = try arena.alloc(u8, 6000);
+    @memset(huge, 'z');
+    const inline_res = try workflow_inline_result(arena, "yw_inline_cap", .{ .done = huge });
+    try testing.expect(!inline_res.failed);
+    try testing.expect(inline_res.text.len <= workflow_return_format.RETURN_CAP_BYTES);
+    try testing.expect(std.mem.find(u8, inline_res.text, "truncated") != null);
+    try testing.expect(
+        std.mem.find(u8, inline_res.text, "query{from=\"runs\",where={id=\"yw_inline_cap\"}}") !=
+            null,
+    );
 }
 
 fn write_test_bundle(
