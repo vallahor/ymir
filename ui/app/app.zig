@@ -814,6 +814,27 @@ pub const App = struct {
         };
     }
 
+    /// Allocates and initializes an `App` on the heap so callers keep it off the call stack.
+    pub noinline fn create(gpa: Allocator) Allocator.Error!*App {
+        const app = try gpa.create(App);
+        app.* = .{
+            .gpa = gpa,
+            .timeline = .init(gpa),
+            .subagent_timeline = .init(gpa),
+            .diff = .{ .gpa = gpa },
+            .git = .init(gpa),
+            .subagent_profiles = .init(gpa),
+        };
+        return app;
+    }
+
+    /// Deinitializes and frees an `App` allocated with `create`.
+    pub fn destroy(app: *App) void {
+        const gpa = app.gpa;
+        app.deinit();
+        gpa.destroy(app);
+    }
+
     pub fn deinit(app: *App) void {
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);

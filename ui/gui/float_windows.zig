@@ -19,6 +19,8 @@ const FloatWindows = @This();
 
 comptime {
     assert(dock.FLOATS_MAX <= window.OTHERS_MAX);
+    // Floating-window Renderers live on the heap so `app_loop` stays small on the main stack.
+    assert(@sizeOf(FloatWindows) <= 256);
 }
 
 /// The smallest window side, in logical pixels.
@@ -31,14 +33,14 @@ const Slot = struct {
     schedule: ymui.renderer.Schedule,
 };
 
-slots: [dock.FLOATS_MAX]Slot = undefined,
-open: [dock.FLOATS_MAX]bool = @splat(false),
+/// Heap-allocated per open floating window so `app_loop` keeps `Renderer` arrays off the stack.
+slots: [dock.FLOATS_MAX]?*Slot = @splat(null),
 display: settings.Display,
 paint_mode: window.PaintMode,
 
 pub fn deinit(windows: *FloatWindows, gpa: std.mem.Allocator) void {
     for (0..dock.FLOATS_MAX) |slot| {
-        if (windows.open[slot]) windows.close(gpa, @intCast(slot));
+        if (windows.slots[slot] != null) windows.close(gpa, @intCast(slot));
     }
     windows.* = undefined;
 }
@@ -54,7 +56,8 @@ pub fn sync(
     for (app.dock.floats, 0..) |float, number| {
         const slot: u32 = @intCast(number);
         const shown = float.root != .none;
-        if (shown == windows.open[slot]) continue;
+        const open = windows.slots[slot] != null;
+        if (shown == open) continue;
         if (shown) {
             try windows.open_slot(gpa, io, slot, float.rect);
         } else {
@@ -70,8 +73,9 @@ fn open_slot(
     slot: u32,
     rect: dock.WindowRect,
 ) window.InitError!void {
-    assert(!windows.open[slot]);
-    const item = &windows.slots[slot];
+    assert(windows.slots[slot] == null);
+    const item = try gpa.create(Slot);
+    errdefer gpa.destroy(item);
     try item.renderer.init(gpa, io, .{
         .title = "ymir",
         .width = side(rect.width),
@@ -85,7 +89,7 @@ fn open_slot(
     item.ctx = try ymui.Context.create(gpa, windows.display.context_options());
     item.ctx.clipboard = input.clipboard;
     item.schedule = .{ .input = true };
-    windows.open[slot] = true;
+    windows.slots[slot] = item;
 }
 
 fn side(length: i32) u16 {
@@ -93,18 +97,18 @@ fn side(length: i32) u16 {
 }
 
 fn close(windows: *FloatWindows, gpa: std.mem.Allocator, slot: u32) void {
-    assert(windows.open[slot]);
-    const item = &windows.slots[slot];
+    const item = windows.slots[slot] orelse unreachable;
     item.ctx.destroy(gpa);
     item.renderer.deinit();
-    windows.open[slot] = false;
+    gpa.destroy(item);
+    windows.slots[slot] = null;
 }
 
 /// The renderers by slot for the main renderer's wait.
 pub fn renderers(windows: *FloatWindows) [dock.FLOATS_MAX]?*Renderer {
     var result: [dock.FLOATS_MAX]?*Renderer = @splat(null);
-    for (&result, &windows.slots, windows.open) |*out, *item, open| {
-        if (open) out.* = &item.renderer;
+    for (&result, windows.slots) |*out, maybe_item| {
+        if (maybe_item) |item| out.* = &item.renderer;
     }
     return result;
 }
@@ -112,8 +116,8 @@ pub fn renderers(windows: *FloatWindows) [dock.FLOATS_MAX]?*Renderer {
 /// What the windows' events asked: a closed window docks its panels back, and a moved or
 /// resized window keeps its new place in the tree.
 pub fn update(windows: *FloatWindows, app: *App) void {
-    for (&windows.slots, windows.open, 0..) |*item, open, number| {
-        if (!open) continue;
+    for (windows.slots, 0..) |maybe_item, number| {
+        const item = maybe_item orelse continue;
         const slot: u32 = @intCast(number);
         if (item.renderer.quit_requested) {
             item.renderer.quit_requested = false;
@@ -134,8 +138,8 @@ pub fn update(windows: *FloatWindows, app: *App) void {
 /// The milliseconds until the first window's frame is due; null: none is due.
 pub fn delay(windows: *FloatWindows) ?u32 {
     var result: ?u32 = null;
-    for (&windows.slots, windows.open) |*item, open| {
-        if (!open) continue;
+    for (windows.slots) |maybe_item| {
+        const item = maybe_item orelse continue;
         const pending = item.renderer.expose_pending;
         const due = item.renderer.frame_delay(item.schedule, pending) orelse continue;
         result = @min(result orelse due, due);
@@ -153,8 +157,8 @@ pub fn draw(
     changed: bool,
 ) !bool {
     var main_due = false;
-    for (&windows.slots, windows.open, 0..) |*item, open, number| {
-        if (!open) continue;
+    for (windows.slots, 0..) |maybe_item, number| {
+        const item = maybe_item orelse continue;
         const renderer = &item.renderer;
         if (renderer.event_list.events.items.len > 0) item.schedule.input = true;
         const pending = changed or renderer.expose_pending;
