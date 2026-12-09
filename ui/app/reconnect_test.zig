@@ -360,8 +360,10 @@ test "session browsing: the first completed turn reads the server title" {
         \\{"session":"root","seq":8,"type":"turn.completed","data":{"status":"completed"}}
     ;
     try send_event(s.peer.?, event);
+    const page_id = s.client.next_id + 1;
     try s.reply(0, ROOT_READ); // The runner did not set a title.
-    try s.reply(1, PAGE); // The project list derives it from the first prompt.
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try write_reply(s.peer.?, page_id, PAGE); // The project list derives it from the first prompt.
     try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     try s.frames(&.{"Root work"});
