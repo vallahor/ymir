@@ -16,6 +16,14 @@ const subagents = @import("subagent_tabs.zig");
 const subagent_activity = @import("subagent_activity.zig");
 const sidebar_card = @import("sidebar_card.zig");
 const sidebar_detail = @import("sidebar_detail.zig");
+
+pub const WaitingKind = sidebar_detail.WaitingKind;
+pub const WaitingItem = sidebar_detail.WaitingItem;
+pub const WaitingList = sidebar_detail.WaitingList;
+pub const AssociationKind = sidebar_card.AssociationKind;
+pub const AssociationState = sidebar_card.AssociationState;
+pub const Association = sidebar_card.Association;
+pub const AssociationList = sidebar_card.AssociationList;
 const sidebar_actions = @import("sidebar_actions.zig");
 const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
@@ -195,9 +203,9 @@ pub const Name = struct {
     bytes: [NAME_BYTES_MAX]u8 = undefined,
     len: u8 = 0,
 
-    /// Keeps the start of `text` that fits, at a codepoint's end.
+    /// Keeps the start of `text` that fits, at a grapheme cluster end.
     pub fn set(name: *Name, text: []const u8) void {
-        const clipped = markdown.clip_utf8(text, NAME_BYTES_MAX);
+        const clipped = sidebar_card.clip_grapheme_safe(text, NAME_BYTES_MAX);
         @memcpy(name.bytes[0..clipped.len], clipped);
         name.len = @intCast(clipped.len);
     }
@@ -212,9 +220,9 @@ pub const Root = struct {
     bytes: [std.fs.max_path_bytes]u8 = undefined,
     len: u16 = 0,
 
-    /// Keeps the start of `text` that fits, at a codepoint's end.
+    /// Keeps the start of `text` that fits, at a grapheme cluster end.
     pub fn set(root: *Root, text: []const u8) void {
-        const clipped = markdown.clip_utf8(text, root.bytes.len);
+        const clipped = sidebar_card.clip_grapheme_safe(text, root.bytes.len);
         @memcpy(root.bytes[0..clipped.len], clipped);
         root.len = @intCast(clipped.len);
     }
@@ -444,9 +452,29 @@ pub const RenameState = struct {
     }
 
     pub fn set_text(self: *RenameState, value: []const u8) void {
-        const clipped = markdown.clip_utf8(value, self.buf.len);
+        const clipped = sidebar_card.clip_grapheme_safe(value, self.buf.len);
         @memcpy(self.buf[0..clipped.len], clipped);
         self.len = @intCast(clipped.len);
+    }
+};
+
+/// Deferred association hover popover state drawn above all sidebar rows in `sidebar_post`.
+pub const AssocPopover = struct {
+    open: bool = false,
+    pinned: bool = false,
+    chip_hovered: bool = false,
+    chip_id: ymui.Id = .none,
+    overlay_id: ymui.Id = .none,
+    anchor: Rect = .{},
+    owner: u32 = 0,
+    subagent_index: ?u32 = null,
+    list: AssociationList = .{},
+
+    pub fn close(self: *AssocPopover) void {
+        self.open = false;
+        self.pinned = false;
+        self.chip_hovered = false;
+        self.overlay_id = .none;
     }
 };
 
@@ -492,6 +520,12 @@ pub const Side = struct {
     revealed: u32 = 0,
     forest_cache: SubagentForestCache = .{},
     hover_card: HoverCard = .{},
+    /// Hover/click popover for multi-issue/PR/subagent association chips.
+    assoc_popover: AssocPopover = .{},
+    /// Last association activated from a chip or popover click.
+    last_activated_assoc: ?sidebar_card.card_associations.StoredAssociation = null,
+    /// Expand state of the live "Waiting on you (N)" indicator drawer.
+    waiting_expanded: bool = false,
     /// The subagent row that the pointer clicked: it shows no hover card over the opened tab
     /// until the pointer leaves it.
     card_closed: ymui.Id = .none,
@@ -769,14 +803,17 @@ pub fn row_reason(
 ) []const u8 {
     if (status != .waiting and status != .failed) return "";
     const entry = &app.sessions.items[index];
+    var stripped_buf: [TEXT_BYTES_MAX]u8 = undefined;
     if (status == .waiting) {
-        const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
-        if (prompt.len == 0) return "";
+        const raw_prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
+        if (raw_prompt.len == 0) return "";
+        const prompt = sidebar_card.strip_markdown_links_for_preview(raw_prompt, &stripped_buf);
         const prefix = if (entry.waiting_is_ask) "Asked: " else "Awaiting: ";
         return std.mem.print(buffer, "{s}{s}", .{ prefix, prompt }) catch "";
     }
-    const msg = std.mem.trim(u8, entry.fail_msg(), " \t\r\n");
-    if (msg.len == 0) return "";
+    const raw_msg = std.mem.trim(u8, entry.fail_msg(), " \t\r\n");
+    if (raw_msg.len == 0) return "";
+    const msg = sidebar_card.strip_markdown_links_for_preview(raw_msg, &stripped_buf);
     return std.mem.print(buffer, "Failed: {s}", .{msg}) catch "";
 }
 
@@ -1878,9 +1915,307 @@ fn ask_first_question(title: []const u8, buf: *[WAITING_PROMPT_BYTES_MAX]u8) ?[]
     if (list.len == 0) return null;
     const q = std.mem.trim(u8, list[0].question, " \t\r\n");
     if (q.len == 0) return null;
-    const clipped = markdown.clip_utf8(q, buf.len);
+    const clipped = sidebar_card.clip_grapheme_safe(q, buf.len);
     @memcpy(buf[0..clipped.len], clipped);
     return buf[0..clipped.len];
+}
+
+fn contains_icase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn is_mcp_auth_prompt(text: []const u8) bool {
+    if (text.len == 0) return false;
+    const mentions_mcp = contains_icase(text, "mcp");
+    if (!mentions_mcp) return false;
+    return contains_icase(text, "auth") or contains_icase(text, "oauth") or
+        contains_icase(text, "sign in") or contains_icase(text, "login") or
+        contains_icase(text, "token");
+}
+
+fn current_session_index(app: *const App) ?u32 {
+    const count = app.session_count();
+    for (0..count) |i| {
+        const idx: u32 = @intCast(i);
+        if (app.is_current(idx)) return idx;
+    }
+    return null;
+}
+
+/// Derive all live "Waiting on you" items strictly from current live state
+/// (no stale notification table — items vanish automatically once resolved).
+pub fn derive_waiting_items(app: *const App, out: *WaitingList) void {
+    out.clear();
+    const cur_idx = current_session_index(app);
+    var cur_has_request = false;
+    const count = app.session_count();
+    var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
+
+    for (0..count) |i| {
+        const idx: u32 = @intCast(i);
+        const entry = &app.sessions.items[idx];
+        if (entry.waiting_len == 0) continue;
+        const prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
+        if (prompt.len == 0) continue;
+        const kind: WaitingKind = if (is_mcp_auth_prompt(prompt))
+            .mcp_auth
+        else if (entry.waiting_is_ask)
+            .ask_user
+        else
+            .approval;
+        out.append(kind, idx, null, row_title(app, idx, &title_buf), prompt);
+        if (cur_idx != null and cur_idx.? == idx) cur_has_request = true;
+    }
+
+    // Also inspect the active session's live timeline in case callers derive before a draw pass.
+    if (!cur_has_request) {
+        const row_total = app.timeline.row_count();
+        for (0..row_total) |r| {
+            const row = app.timeline.row(@intCast(r));
+            if (row.kind != .request or row.detail != .request) continue;
+            if (row.detail.request.answer != .open) continue;
+            const raw_title = std.mem.trim(u8, row.title, " \t\r\n");
+            var q_buf: [WAITING_PROMPT_BYTES_MAX]u8 = undefined;
+            const session_title = if (cur_idx) |ci|
+                row_title(app, ci, &title_buf)
+            else
+                "Current session";
+            if (ask_first_question(raw_title, &q_buf)) |question| {
+                out.append(.ask_user, cur_idx, null, session_title, question);
+            } else {
+                const text = if (raw_title.len > 0)
+                    raw_title
+                else
+                    std.mem.trim(u8, row.body, " \t\r\n");
+                const kind: WaitingKind = if (is_mcp_auth_prompt(text)) .mcp_auth else .approval;
+                out.append(kind, cur_idx, null, session_title, text);
+            }
+            break;
+        }
+    }
+
+    // Live scheduled/waiting continuation banner on the active session.
+    if (app.continuation.active()) {
+        const label = app.continuation.label();
+        const prompt = app.continuation.prompt();
+        const cont_title = if (label.len > 0) label else "Continuation";
+        const cont_detail = if (prompt.len > 0)
+            prompt
+        else if (app.continuation.waiting)
+            "Waiting for agent to become idle"
+        else
+            "Continuation pending";
+        out.append(.wait_continue, cur_idx, null, cont_title, cont_detail);
+    }
+
+    // Live subagents blocked on user approval or answer.
+    const sub_count = app.subagent_count();
+    var derived_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    for (0..sub_count) |k| {
+        const idx: u32 = @intCast(k);
+        if (!app.subagents.states[idx].is_live()) continue;
+        const meta = &app.subagents.meta[idx];
+        if (meta.activity != .approval and meta.reason != .needs_answer) continue;
+        const kind: WaitingKind = if (meta.reason == .needs_answer) .ask_user else .approval;
+        const sub_title = app.subagent_display_title(idx, &derived_buf);
+        const detail = if (kind == .ask_user) "Needs an answer" else "Approval requested";
+        out.append(kind, cur_idx, idx, sub_title, detail);
+    }
+}
+
+/// Route a click on a "Waiting on you" item directly to its owning session or subagent.
+pub fn jump_to_waiting_item(app: *App, item: WaitingItem) void {
+    app.side.waiting_expanded = false;
+    if (item.subagent_index) |sub_idx| {
+        if (item.session_index) |owner| {
+            app.selected = owner;
+            if (app.is_current(owner)) {
+                app.open_subagent(sub_idx);
+            } else {
+                app.intent = .{ .open = owner };
+            }
+            app.focus = .composer;
+            return;
+        }
+    }
+    if (item.session_index) |idx| {
+        if (idx < app.session_count()) {
+            app.selected = idx;
+            app.side.pending = null;
+            if (app.is_current(idx)) {
+                if (app.active_subagent_tab() != null) {
+                    app.activate_subagent_tab(null);
+                    if (app.btw_active()) app.ask(.btw_leave);
+                }
+            } else {
+                app.intent = .{ .open = idx };
+            }
+            app.focus = .composer;
+            return;
+        }
+    }
+    if (app.active_subagent_tab() != null) {
+        app.activate_subagent_tab(null);
+        if (app.btw_active()) app.ask(.btw_leave);
+    }
+    app.focus = .composer;
+}
+
+/// Extract linked issue/PR associations for a session row from its title and subagents.
+fn collect_session_associations(app: *const App, index: u32, title: []const u8) AssociationList {
+    var list: AssociationList = .{};
+    const default_state: AssociationState = switch (row_status(app, index)) {
+        .running => .running,
+        .failed => .failed,
+        .idle, .unread, .waiting => .open,
+    };
+    list.extract_from_text(title, title, default_state);
+    const current = app.is_current(index);
+    if (current) {
+        const sub_count = app.subagent_count();
+        for (0..sub_count) |k| {
+            const sub_idx: u32 = @intCast(k);
+            const st: AssociationState = switch (app.subagents.states[sub_idx]) {
+                .queued, .running, .sleeping => .running,
+                .done => .done,
+                .failed, .died, .cancelled => .failed,
+            };
+            var buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const sub_title = app.subagent_display_title(sub_idx, &buf);
+            list.extract_from_text(sub_title, sub_title, st);
+            list.extract_from_text(app.subagents.meta[sub_idx].task.get(), sub_title, st);
+        }
+    } else {
+        const range = app.side.background.range(app.session_id(index));
+        const end = @min(range.start + range.count, app.side.background.count);
+        for (range.start..end) |k| {
+            const sub_idx: u32 = @intCast(k);
+            const st: AssociationState = switch (app.side.background.states[sub_idx]) {
+                .queued, .running, .sleeping => .running,
+                .done => .done,
+                .failed, .died, .cancelled => .failed,
+            };
+            var buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const sub_title = app.background_subagent_display_title(sub_idx, &buf);
+            list.extract_from_text(sub_title, sub_title, st);
+            list.extract_from_text(app.side.background.meta[sub_idx].task.get(), sub_title, st);
+        }
+    }
+    return list;
+}
+
+/// Suppress the redundant sidebar pill when the sole waiting item is already the open
+/// approval/ask card on the active session's Main view.
+fn waiting_needs_sidebar_pill(app: *const App, list: *const WaitingList) bool {
+    if (list.count() == 0) return false;
+    if (list.count() == 1 and app.card.request_len > 0 and app.active_subagent_tab() == null) {
+        const only = list.slice()[0];
+        if (only.subagent_index == null and (only.kind == .approval or only.kind == .ask_user)) {
+            if (only.session_index) |idx| {
+                if (app.is_current(idx)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Draw the compact "Waiting on you (N)" pill and optional expandable list of actionable items.
+/// Returns the vertical height consumed (0 when hidden).
+fn draw_waiting_section(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    width: f32,
+    list: *const WaitingList,
+) Error!f32 {
+    if (!waiting_needs_sidebar_pill(app, list)) {
+        app.side.waiting_expanded = false;
+        return 0;
+    }
+    const pixels = ctx.metrics.unit == .pixel;
+    const pill_h: f32 = if (pixels) sizes.folder else 1;
+    const item_h: f32 = if (pixels) sizes.row else 1;
+    const gap_h: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.xs)) else 0;
+    const pill_id = try ctx.make_id(@src(), .none);
+    const pill_hit = try ymui.element.interact(ctx, @src(), pill_id, .{ .tab = null });
+    if (pill_hit.clicked) {
+        app.side.waiting_expanded = !app.side.waiting_expanded;
+        ctx.refresh(@src());
+    }
+    var head_buf: [48]u8 = undefined;
+    const head_text = list.format_header(&head_buf);
+    const chev = kit.Chevron.icon_of(app.side.waiting_expanded);
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var pill = div().with_id(pill_id).tag("waiting_on_you").semantic(.button)
+        .flex_row().w(.{ .fixed = width }).h(.{ .fixed = pill_h })
+        .items_center().gap(.xs).px(if (pixels) .sm else .none)
+        .bg(if (pill_hit.hovered) .hover else .raised)
+        .rounded(if (pixels) .round else .none);
+    if (pixels) pill = pill.border_1().border_color(.warning);
+    _ = pill.child(elements.text("●").text_role(.small).text_color(.warning).whitespace_nowrap())
+        .child(elements.fmt_text("{s}", .{head_text}).text_role(.small).text_color(.strong)
+            .whitespace_nowrap())
+        .child(div().w(.grow).h(.grow))
+        .child(elements.text(chev.glyph()).text_role(.small).text_color(.muted)
+        .whitespace_nowrap());
+    try tree.lower(ctx, pill);
+    var consumed = pill_h;
+
+    if (app.side.waiting_expanded) {
+        const shown_max: usize = @min(list.slice().len, 6);
+        var tag_buf: [32]u8 = undefined;
+        var text_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        var fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const pad_w: f32 = if (pixels) 24 else 4;
+        const inner_w = @max(1, width - pad_w);
+        for (list.slice()[0..shown_max], 0..) |item, idx| {
+            const row_id = try ctx.make_id(@src(), .{ .number = idx });
+            const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+            if (hit.clicked) {
+                jump_to_waiting_item(app, item);
+                ctx.refresh(@src());
+            }
+            const row_tag = std.mem.print(&tag_buf, "waiting_item_{d}", .{idx}) catch
+                "waiting_item";
+            const summary = if (item.title().len > 0 and item.detail().len > 0)
+                std.mem.print(&text_buf, "{s} · {s} — {s}", .{
+                    item.kind.label(),
+                    item.title(),
+                    item.detail(),
+                }) catch item.kind.label()
+            else if (item.title().len > 0)
+                std.mem.print(&text_buf, "{s} · {s}", .{
+                    item.kind.label(),
+                    item.title(),
+                }) catch item.kind.label()
+            else
+                item.kind.label();
+            const shown = fit_text(ctx, .small, summary, inner_w, &fit_buf);
+            var row_el = div().with_id(row_id).tag(row_tag).semantic(.button)
+                .flex_row().w(.{ .fixed = width }).h(.{ .fixed = item_h })
+                .items_center().gap(.xs).px(if (pixels) .sm else .none)
+                .overflow_x_hidden();
+            if (hit.hovered) row_el = row_el.bg(.hover).rounded(.round);
+            _ = row_el.child(elements.text("●").text_role(.small)
+                .text_color(item.kind.color()).whitespace_nowrap())
+                .child(elements.fmt_text("{s}", .{shown}).text_role(.small)
+                .text_color(.text).whitespace_nowrap());
+            try tree.lower(ctx, row_el);
+            consumed += item_h;
+        }
+    }
+    if (gap_h > 0) {
+        try tree.lower(ctx, kit.Gap.h(gap_h));
+        consumed += gap_h;
+    }
+    return consumed;
 }
 
 /// Sync the active session's waiting dialog prompt and failure reason from its live timeline
@@ -1954,9 +2289,12 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     sizes.subagent = app.spacing.subagent_height(&ctx.metrics, sizes.subagent);
     const cells = ctx.metrics.unit == .cell;
     sync_active_session_attention(app);
+    var waiting_list: WaitingList = .{};
+    derive_waiting_items(app, &waiting_list);
     plan(app);
     side_drag(app, ctx);
     app.side.hover_card.active = false;
+    app.side.assoc_popover.chip_hovered = false;
     const padding: ymui.metrics.Space = if (cells) .none else .md;
     const pad: f32 = @floatFromInt(ctx.metrics.space(padding));
     // A side card in cells has its line at its right.
@@ -1970,7 +2308,15 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try kit.Gap.put_h(ctx, @src(), search_gap);
-    const list_height = frame.height - top - search_gap - sizes.search - sizes.foot;
+    const waiting_height = try draw_waiting_section(
+        app,
+        ctx,
+        sizes,
+        frame.width - 2 * pad - border,
+        &waiting_list,
+    );
+    const list_height = frame.height - top - search_gap - sizes.search -
+        waiting_height - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
             .width = frame.width - 2 * pad - border,
@@ -1989,16 +2335,99 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     sync_status_more_usage(app, ctx);
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
-    if (!app.side.hover_card.active or app.side.ctx_menu.open) return;
-    if (app.cleanup.open or app.quit_dialog.open or
-        app.end_session.open or app.layout_dialog.open) return;
-    if (app.side.drag.dragging or ctx.pointer_down) return;
+    if (app.side.ctx_menu.open or app.cleanup.open or app.quit_dialog.open or
+        app.end_session.open or app.layout_dialog.open or app.side.drag.dragging)
+    {
+        app.side.assoc_popover.close();
+        return;
+    }
+    if (try draw_assoc_popover_post(app, ctx)) return;
+    if (!app.side.hover_card.active or ctx.pointer_down) return;
     const hc = app.side.hover_card;
     switch (hc.kind) {
         .subagent => try draw_subagent_card(app, ctx, hc.row, hc.owner, hc.subagent_index),
         .oracle => try draw_oracle_card(app, ctx, hc.row, hc.owner),
         .need_you => try draw_need_you_card(app, ctx, hc.row, hc.owner),
+        .associations => {},
     }
+}
+
+fn draw_assoc_popover_post(app: *App, ctx: *Context) Error!bool {
+    const pop = &app.side.assoc_popover;
+    if (!pop.open or !pop.list.has_popover()) {
+        pop.close();
+        return false;
+    }
+    const chip_box = ctx.box_of(pop.chip_id) orelse pop.anchor;
+    const overlay_box = if (pop.overlay_id != .none) ctx.box_of(pop.overlay_id) else null;
+
+    for (ctx.frame_events()) |event| {
+        switch (event.data) {
+            .key => |key| {
+                if (key.code == .escape) {
+                    pop.close();
+                    ctx.refresh(@src());
+                    return false;
+                }
+            },
+            .mouse => |mouse| {
+                if (mouse.action != .press) continue;
+                const in_chip = chip_box.contains(mouse.position);
+                const in_overlay = if (overlay_box) |ob| ob.contains(mouse.position) else false;
+                if (!in_chip and !in_overlay) {
+                    pop.close();
+                    ctx.refresh(@src());
+                    return false;
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (!pop.pinned and !pop.chip_hovered) {
+        const ptr = ctx.pointer;
+        const in_chip = chip_box.contains(ptr);
+        const in_overlay = if (overlay_box) |ob| ob.contains(ptr) else false;
+        const in_bridge = if (overlay_box) |ob| blk: {
+            const min_x = @min(chip_box.x, ob.x);
+            const max_x = @max(chip_box.x + chip_box.width, ob.x + ob.width);
+            const min_y = @min(chip_box.y, ob.y);
+            const max_y = @max(chip_box.y + chip_box.height, ob.y + ob.height);
+            break :blk ptr.x >= min_x and ptr.x <= max_x and ptr.y >= min_y and ptr.y <= max_y;
+        } else false;
+        if (!in_chip and !in_overlay and !in_bridge) {
+            pop.close();
+            return false;
+        }
+    }
+
+    const res = try sidebar_card.draw_associations_popover(
+        ctx,
+        chip_box,
+        &pop.list,
+        app.spacing.pixels(&ctx.metrics, .run),
+    );
+    pop.overlay_id = res.overlay_id;
+    if (res.clicked) |idx| {
+        if (idx < pop.list.count()) {
+            app.side.last_activated_assoc = pop.list.items[idx];
+            if (pop.subagent_index) |sub_idx| {
+                app.selected = pop.owner;
+                if (app.is_current(pop.owner)) {
+                    app.open_subagent(sub_idx);
+                } else {
+                    app.intent = .{ .open = pop.owner };
+                }
+            } else if (pop.owner < app.session_count()) {
+                app.selected = pop.owner;
+                if (!app.is_current(pop.owner)) app.intent = .{ .open = pop.owner };
+            }
+            app.focus = .composer;
+        }
+        pop.close();
+        ctx.refresh(@src());
+    }
+    return true;
 }
 
 fn draw_need_you_card(app: *const App, ctx: *Context, row: Rect, owner: u32) Error!void {
@@ -2743,11 +3172,66 @@ fn draw_session(
         try toggle_pin_session(app, index);
         ctx.refresh(@src());
     }
+    var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const title_or_id = row_title(app, index, &resolved_buf);
+    const assoc = collect_session_associations(app, index, title_or_id);
+    var assoc_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
+    const assoc_chip = assoc.format_chip(&assoc_chip_buf);
+    var assoc_chip_id: ymui.Id = .none;
+    var assoc_chip_hit: ymui.element.Interaction = .{ .id = .none };
+    if (assoc_chip.len > 0) {
+        assoc_chip_id = try ctx.make_id(@src(), .{ .text = session_id });
+        assoc_chip_hit = try ymui.element.interact(ctx, @src(), assoc_chip_id, .{ .tab = null });
+        if (assoc_chip_hit.clicked) {
+            if (assoc.has_popover()) {
+                const same = app.side.assoc_popover.open and
+                    app.side.assoc_popover.chip_id == assoc_chip_id and
+                    app.side.assoc_popover.pinned;
+                if (same) {
+                    app.side.assoc_popover.close();
+                } else {
+                    app.side.assoc_popover = .{
+                        .open = true,
+                        .pinned = true,
+                        .chip_hovered = true,
+                        .chip_id = assoc_chip_id,
+                        .anchor = ctx.box_of(assoc_chip_id) orelse .{},
+                        .owner = index,
+                        .subagent_index = null,
+                        .list = assoc,
+                    };
+                }
+            } else if (assoc.count() > 0) {
+                app.side.last_activated_assoc = assoc.items[0];
+                app.selected = index;
+                if (!app.is_current(index)) app.intent = .{ .open = index };
+                app.focus = .composer;
+            }
+            ctx.refresh(@src());
+        } else if (assoc_chip_hit.hovered and assoc.has_popover()) {
+            const existing_overlay = if (app.side.assoc_popover.chip_id == assoc_chip_id)
+                app.side.assoc_popover.overlay_id
+            else
+                .none;
+            app.side.assoc_popover = .{
+                .open = true,
+                .pinned = app.side.assoc_popover.pinned and
+                    app.side.assoc_popover.chip_id == assoc_chip_id,
+                .chip_hovered = true,
+                .chip_id = assoc_chip_id,
+                .overlay_id = existing_overlay,
+                .anchor = ctx.box_of(assoc_chip_id) orelse .{},
+                .owner = index,
+                .subagent_index = null,
+                .list = assoc,
+            };
+        }
+    }
     const renaming = app.side.rename.active_for(session_id);
     // A menu and its input belong to the session, not the slot in the latest listing.
     const id = try ctx.make_id(@src(), .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.clicked and !renaming) {
+    if (hit.clicked and !renaming and !assoc_chip_hit.clicked) {
         app.selected = index;
         app.side.pending = null;
         if (app.is_current(index) and app.active_subagent_tab() != null) {
@@ -2840,8 +3324,14 @@ fn draw_session(
             room -= proj_w;
         }
     }
-    var resolved_buf: [TEXT_BYTES_MAX]u8 = undefined;
-    const title_or_id = row_title(app, index, &resolved_buf);
+    const assoc_pad: f32 = if (ctx.metrics.unit == .pixel) 8 else 0;
+    const assoc_w: f32 = if (assoc_chip.len > 0)
+        ctx.text_size(.small, assoc_chip).width + assoc_pad + gap
+    else
+        0;
+    const show_assoc = assoc_chip.len > 0 and
+        (ctx.metrics.unit != .pixel or room - assoc_w >= min_title);
+    if (show_assoc) room -= assoc_w;
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
 
@@ -2861,6 +3351,19 @@ fn draw_session(
         } else {
             try inner.lower(ctx, div().w(.grow).overflow_x_hidden().child(title));
         }
+    }
+    if (show_assoc) {
+        var assoc_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const assoc_tag = std.mem.print(&assoc_tag_buf, "session_assoc_{d}", .{index}) catch
+            "session_assoc";
+        var chip_el = div().with_id(assoc_chip_id).tag(assoc_tag).semantic(.button)
+            .items_center().px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .bg(if (assoc_chip_hit.hovered) .hover else .raised)
+            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
+        if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);
+        _ = chip_el.child(elements.fmt_text("{s}", .{assoc_chip}).text_role(.small)
+            .text_color(.accent).whitespace_nowrap());
+        try inner.lower(ctx, chip_el);
     }
     if (count > 0) {
         var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
@@ -3318,6 +3821,80 @@ fn draw_child(
     else
         .ymir;
 
+    var child_assoc: AssociationList = .{};
+    const child_assoc_state: AssociationState = switch (state) {
+        .queued, .running, .sleeping => .running,
+        .done => .done,
+        .failed, .died, .cancelled => .failed,
+    };
+    child_assoc.extract_from_text(title, title, child_assoc_state);
+    if (current) {
+        child_assoc.extract_from_text(app.subagents.description(i), title, child_assoc_state);
+        child_assoc.extract_from_text(app.subagents.meta[i].task.get(), title, child_assoc_state);
+    } else {
+        child_assoc.extract_from_text(
+            app.side.background.meta[i].task.get(),
+            title,
+            child_assoc_state,
+        );
+    }
+    var child_chip_buf: [sidebar_card.CHIP_BYTES_MAX]u8 = undefined;
+    const child_chip = child_assoc.format_chip(&child_chip_buf);
+    var child_chip_id: ymui.Id = .none;
+    var child_chip_hit: ymui.element.Interaction = .{ .id = .none };
+    if (child_chip.len > 0) {
+        child_chip_id = try ctx.make_id(@src(), .{ .text = run });
+        child_chip_hit = try ymui.element.interact(ctx, @src(), child_chip_id, .{ .tab = null });
+        if (child_chip_hit.clicked) {
+            if (child_assoc.has_popover()) {
+                const same = app.side.assoc_popover.open and
+                    app.side.assoc_popover.chip_id == child_chip_id and
+                    app.side.assoc_popover.pinned;
+                if (same) {
+                    app.side.assoc_popover.close();
+                } else {
+                    app.side.assoc_popover = .{
+                        .open = true,
+                        .pinned = true,
+                        .chip_hovered = true,
+                        .chip_id = child_chip_id,
+                        .anchor = ctx.box_of(child_chip_id) orelse .{},
+                        .owner = child.owner,
+                        .subagent_index = i,
+                        .list = child_assoc,
+                    };
+                }
+            } else if (child_assoc.count() > 0) {
+                app.side.last_activated_assoc = child_assoc.items[0];
+                app.selected = child.owner;
+                if (current) {
+                    app.open_subagent(i);
+                } else {
+                    app.side.pending = app.side.background.ids[i];
+                    app.intent = .{ .open = child.owner };
+                }
+            }
+            ctx.refresh(@src());
+        } else if (child_chip_hit.hovered and child_assoc.has_popover()) {
+            const existing_overlay = if (app.side.assoc_popover.chip_id == child_chip_id)
+                app.side.assoc_popover.overlay_id
+            else
+                .none;
+            app.side.assoc_popover = .{
+                .open = true,
+                .pinned = app.side.assoc_popover.pinned and
+                    app.side.assoc_popover.chip_id == child_chip_id,
+                .chip_hovered = true,
+                .chip_id = child_chip_id,
+                .overlay_id = existing_overlay,
+                .anchor = ctx.box_of(child_chip_id) orelse .{},
+                .owner = child.owner,
+                .subagent_index = i,
+                .list = child_assoc,
+            };
+        }
+    }
+
     const id = try ctx.make_id(@src(), .{ .text = run });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     const menu_hit = side_target_row(
@@ -3331,7 +3908,7 @@ fn draw_child(
         subagent_kind,
         true,
     );
-    if (!menu_hit and hit.clicked) {
+    if (!menu_hit and hit.clicked and !child_chip_hit.clicked) {
         app.selected = child.owner;
         app.side.card_closed = id;
         if (current) {
@@ -3445,7 +4022,18 @@ fn draw_child(
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const left_used = row_left + sizes.subagent_arrow + extra_indent + sizes.subagent_title_left;
     const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
-    const title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
+    const chip_pad: f32 = if (ctx.metrics.unit == .pixel) 8 else 0;
+    const chip_gap: f32 = if (ctx.metrics.unit == .pixel) 4 else 1;
+    const chip_w: f32 = if (child_chip.len > 0)
+        ctx.text_size(.small, child_chip).width + chip_pad + chip_gap
+    else
+        0;
+    const base_title_room = @max(0, row_width - inset - left_used - sizes.row_right - time_w);
+    const show_child_chip = child_chip.len > 0 and base_title_room > chip_w + 24;
+    const title_room = if (show_child_chip)
+        @max(0, base_title_room - chip_w)
+    else
+        base_title_room;
     const raw_title = if (title.len > 0) title else "Unnamed subagent";
     var title_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const shown_title = fit_text(ctx, .small, raw_title, title_room, &title_buf);
@@ -3457,13 +4045,31 @@ fn draw_child(
     const title_id = try clip.lower_id(ctx, kit.SideRow.meta(shown_title, ink).text_role(.small));
     clip.end(ctx);
     ctx.align_icon_to_capital(arrow, title_id);
+    if (show_child_chip) {
+        var ctag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const ctag = std.mem.print(&ctag_buf, "child_assoc_{d}_{d}", .{ child.owner, i }) catch
+            "child_assoc";
+        var chip_el = div().with_id(child_chip_id).tag(ctag).semantic(.button)
+            .items_center().px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .bg(if (child_chip_hit.hovered) .hover else .raised)
+            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
+        if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);
+        _ = chip_el.child(elements.fmt_text("{s}", .{child_chip}).text_role(.small)
+            .text_color(.accent).whitespace_nowrap());
+        try line.lower(ctx, kit.Gap.w(chip_gap));
+        try line.lower(ctx, chip_el);
+    }
     if (took.len > 0) try line.lower(ctx, kit.SideRow.meta(took, .faint));
     line.end(ctx);
 
-    // Second line: status, plan progress hover, and verified diff counts via sidebar_detail.
+    // Second line: status, live model+effort badge, plan progress hover, and verified diff counts.
     var snap = if (current) app.subagents.snapshot(i) else subagent_activity.Snapshot{
         .state = state,
         .role = role,
+        .specialty = app.side.background.meta[i].specialty,
+        .agent = app.side.background.meta[i].agent.get(),
+        .model = app.side.background.meta[i].model.get(),
+        .thinking = app.side.background.meta[i].thinking.get(),
         .needs_you = needs_you,
         .paused = app.side.background.meta[i].paused,
     };
@@ -3525,7 +4131,9 @@ fn draw_child(
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
     if (!hit.hovered and app.side.card_closed == id) app.side.card_closed = .none;
     const card_shown = app.side.card_closed != id;
-    if (card_shown and hit.hovered and !hit.pressed and !app.side.drag.dragging) {
+    if (card_shown and hit.hovered and !child_chip_hit.hovered and
+        !hit.pressed and !app.side.drag.dragging)
+    {
         if (ctx.box_of(id)) |box| {
             app.side.hover_card = .{
                 .active = true,
@@ -4161,8 +4769,8 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
     }
 }
 
-/// `text` when it fits in `width` in `role`, else its longest start with "…" that fits; whole
-/// codepoints.
+/// `text` when it fits in `width` in `role`, else its longest start with "…" that fits;
+/// grapheme-cluster safe.
 pub fn fit_text(
     ctx: *const Context,
     role: ymui.metrics.TextRole,
@@ -4174,15 +4782,14 @@ pub fn fit_text(
     const ellipsis = "…";
     assert(buffer.len >= ellipsis.len);
     const kept_max = @min(text.len, buffer.len - ellipsis.len);
-    // The longest start that fits: a binary search over the byte count, at codepoint starts.
+    // The longest start that fits: binary search over byte count snapped to grapheme cluster ends.
     var low: usize = 0;
     var high: usize = kept_max;
     var best: ?usize = null;
     for (0..64) |_| {
         if (low > high) break;
         const probe = low + (high - low) / 2;
-        var middle = probe;
-        while (middle > 0 and middle < text.len and text[middle] & 0xC0 == 0x80) middle -= 1;
+        const middle = sidebar_card.clip_grapheme_safe(text, probe).len;
         @memcpy(buffer[0..middle], text[0..middle]);
         @memcpy(buffer[middle..][0..ellipsis.len], ellipsis);
         if (ctx.text_size(role, buffer[0 .. middle + ellipsis.len]).width <= width) {
