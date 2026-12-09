@@ -794,6 +794,8 @@ fn draw_overlay(
     height: f32,
     body: OverlayBody,
 ) Error!ymui.Id {
+    // A sidebar hover card or popover replaces any underlying row tooltip; never draw both.
+    ctx.clear_tooltip();
     const tag: []const u8 = switch (body) {
         .card, .need_you => "subagent_card",
         .associations => "assoc_popover",

@@ -223,7 +223,7 @@ fn pointer_on_tip(ctx: *const Context, state: *const State) bool {
     }) == .yes;
 }
 
-fn clear_state(state: *State) void {
+pub fn clear_state(state: *State) void {
     state.owner = .none;
     state.phase = .idle;
     state.deadline_ms = 0;
