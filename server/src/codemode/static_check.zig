@@ -635,8 +635,6 @@ const BareEditField = enum {
     mode,
     old,
     new,
-    old_text,
-    new_text,
     glob,
     paths,
     qid,

@@ -40,7 +40,7 @@ pub const EditMode = enum {
     steps,
 };
 
-/// One exact single-file replacement (`old`/`new` or `oldText`/`newText`).
+/// One exact single-file replacement (`old` and `new`).
 pub const ExactEdit = struct {
     old: []const u8,
     new: []const u8,
@@ -229,10 +229,6 @@ const TopField = enum {
     path,
     old,
     new,
-    oldText,
-    newText,
-    old_text,
-    new_text,
     near,
     edits,
     glob,
@@ -250,10 +246,6 @@ const TopField = enum {
 const ExactItemField = enum {
     old,
     new,
-    oldText,
-    newText,
-    old_text,
-    new_text,
     near,
 };
 
@@ -430,35 +422,7 @@ fn parse_exact_item(
             }
         }
     }
-    const old_short = get(obj, "old");
-    const old_camel = get(obj, "oldText");
-    const old_snake = get(obj, "old_text");
-    const old_count = @as(u8, @intFromBool(old_short != null)) +
-        @as(u8, @intFromBool(old_camel != null)) +
-        @as(u8, @intFromBool(old_snake != null));
-    if (old_count > 1) {
-        return .{ .err = try arena.print(
-            "Error: edit {d}: duplicate old text field.\n" ++
-                "Next step: pass only old=\"...\".",
-            .{number},
-        ) };
-    }
-    const new_short = get(obj, "new");
-    const new_camel = get(obj, "newText");
-    const new_snake = get(obj, "new_text");
-    const new_count = @as(u8, @intFromBool(new_short != null)) +
-        @as(u8, @intFromBool(new_camel != null)) +
-        @as(u8, @intFromBool(new_snake != null));
-    if (new_count > 1) {
-        return .{ .err = try arena.print(
-            "Error: edit {d}: duplicate new text field.\n" ++
-                "Next step: pass only new=\"...\".",
-            .{number},
-        ) };
-    }
-    const old_val = old_short orelse old_camel orelse old_snake;
-    const new_val = new_short orelse new_camel orelse new_snake;
-    const old_str = string_of(old_val) orelse {
+    const old_str = string_of(get(obj, "old")) orelse {
         return .{ .err = try arena.print(
             "Error: edit {d}: missing required string field old.\n" ++
                 "Next step: provide the exact existing text in old=\"...\".",
@@ -472,7 +436,7 @@ fn parse_exact_item(
             .{number},
         ) };
     }
-    const new_str = string_of(new_val) orelse {
+    const new_str = string_of(get(obj, "new")) orelse {
         return .{ .err = try arena.print(
             "Error: edit {d}: missing required string field new.\n" ++
                 "Next step: provide the replacement text in new=\"...\" (empty string deletes).",
@@ -755,18 +719,7 @@ fn check_mode_fields(
         const tf = std.meta.stringToEnum(TopField, key).?;
         const allowed = switch (mode) {
             .exact => switch (tf) {
-                .mode,
-                .path,
-                .old,
-                .new,
-                .oldText,
-                .newText,
-                .old_text,
-                .new_text,
-                .near,
-                .edits,
-                .dry,
-                => true,
+                .mode, .path, .old, .new, .near, .edits, .dry => true,
                 else => false,
             },
             .replace => switch (tf) {
@@ -823,8 +776,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
     } else null;
 
     const has_exact = get(o, "edits") != null or get(o, "old") != null or
-        get(o, "oldText") != null or get(o, "old_text") != null or
-        get(o, "new") != null or get(o, "newText") != null or get(o, "new_text") != null;
+        get(o, "new") != null;
     const has_replace = get(o, "find") != null or get(o, "with") != null;
     const has_steps = get(o, "steps") != null;
 
@@ -857,9 +809,8 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
                 return .{ .err = "Error: edit{}: exact mode requires a non-empty path string.\n" ++
                     "Next step: pass path=\"src/a.zig\" with old/new or edits={{...}}." };
             }
-            const has_single = get(o, "old") != null or get(o, "oldText") != null or
-                get(o, "old_text") != null or get(o, "new") != null or
-                get(o, "newText") != null or get(o, "new_text") != null or get(o, "near") != null;
+            const has_single = get(o, "old") != null or get(o, "new") != null or
+                get(o, "near") != null;
             if (get(o, "edits")) |ev| {
                 if (has_single) {
                     return .{ .err = "Error: edit{}: specify either edits={{...}} or top-level " ++

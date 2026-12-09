@@ -416,7 +416,7 @@ test "file helpers: a statement end counts brackets; has_line takes whole lines 
     try testing.expect(!try helpers.has_line(state.allocator(), "a\nbb\n", "b\n"));
 }
 
-test "unified_edit: exact mode supports old/new, oldText/newText, ordered edits and dry run" {
+test "unified_edit: exact mode supports old/new, ordered edits and dry run" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -449,21 +449,7 @@ test "unified_edit: exact mode supports old/new, oldText/newText, ordered edits 
     try testing.expectEqual(@as(usize, 1), parsed1.changed_paths.len);
     try testing.expectEqualStrings("src/a.zig", parsed1.changed_paths[0]);
 
-    // Classic oldText/newText aliases
-    var fake2: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/a.zig"},
-        .texts = &.{"const a = 1;\n"},
-    };
-    const res2 = try helpers.edit_structured(
-        arena,
-        fake2.unified_files(),
-        try args(arena, "{\"path\":\"src/a.zig\",\"oldText\":\"a = 1\",\"newText\":\"a = 9\"}"),
-    );
-    try testing.expect(res2.ok);
-    try testing.expectEqualStrings("const a = 9;\n", fake2.contents.items[0]);
-
-    // Ordered multi-edit where edit 2 depends on edit 1, mixing old/new and oldText/newText
+    // Ordered multi-edit where edit 2 depends on edit 1
     var fake3: Fake = .{
         .arena = arena,
         .paths = &.{"src/a.zig"},
@@ -476,7 +462,7 @@ test "unified_edit: exact mode supports old/new, oldText/newText, ordered edits 
             arena,
             "{\"path\":\"src/a.zig\",\"edits\":[" ++
                 "{\"old\":\"alpha\",\"new\":\"ALPHA\"}," ++
-                "{\"oldText\":\"ALPHA\\nbeta\",\"newText\":\"ALPHA\\nBETA\"}]}",
+                "{\"old\":\"ALPHA\\nbeta\",\"new\":\"ALPHA\\nBETA\"}]}",
         ),
     );
     try testing.expect(res3.ok);
@@ -825,12 +811,8 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "outside the project",
         },
         .{
-            .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"oldText\":\"a\",\"new\":\"b\"}",
-            .needle = "duplicate old text field",
-        },
-        .{
-            .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"old_text\":\"a\",\"new\":\"b\"}",
-            .needle = "duplicate old text field",
+            .json = "{\"path\":\"src/a.zig\",\"old\":\"\",\"new\":\"b\"}",
+            .needle = "old must not be empty",
         },
         .{
             .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"new\":\"b\"," ++
