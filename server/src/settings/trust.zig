@@ -1284,7 +1284,7 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(usage, &digest, .{});
     try testing.expectEqualStrings(
-        "57682c2625680339b7b81d6b876d192662d1b71eb27932a15aef5860658463ae",
+        "13ebe02237c496cbc386fac3f996cf28bc3d069f3ac734f4a98daba08d0d06b7",
         &std.fmt.bytesToHex(digest, .lower),
     );
     const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);

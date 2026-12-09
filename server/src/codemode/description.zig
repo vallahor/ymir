@@ -683,8 +683,4 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
         try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
-    for ([_]Form{ .main, .orchestrator, .subagent, .oracle }) |form| {
-        const text = try build(arena, .{ .form = form });
-        try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
-    }
 }

@@ -2307,7 +2307,7 @@ test "db read: the project db notes give the reference miss hints" {
     defer project.close();
     try project.exec(
         \\CREATE TABLE run (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT,
-        \\ orchestrator TEXT NOT NULL DEFAULT 's_1');
+        \\ session TEXT NOT NULL DEFAULT 's_1', orchestrator TEXT NOT NULL DEFAULT 's_1');
         \\INSERT INTO run (id, state, note) VALUES ('yw_a', 'running', NULL),
         \\ ('yw_b', 'ended', 'ok'), ('yw_c', 'ended', 'x');
         \\CREATE TABLE vault (id TEXT, raw TEXT); INSERT INTO vault VALUES ('v', 'secret');

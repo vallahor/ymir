@@ -449,7 +449,6 @@ test "store: a new project file has the decision table, its index and every obje
         if (idx > 0) try expected_names.append(testing.allocator, ' ');
         try expected_names.appendSlice(testing.allocator, obj.name);
     }
-    try expected_names.appendSlice(testing.allocator, " mail_sender");
     var names = try db.prepare("SELECT group_concat(name, ' ') " ++
         "FROM (SELECT name FROM sqlite_schema " ++
         "WHERE name NOT LIKE 'sqlite_%' ORDER BY rowid)");
