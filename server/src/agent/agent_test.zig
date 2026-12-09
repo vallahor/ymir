@@ -7568,7 +7568,7 @@ const REGIONS_SOURCE = "package a\n\nPoint :: struct {\n\tx, y: int,\n}\n\n" ++
     "scale :: proc(p: Point, k: int) -> Point {\n\tq := p\n\treturn {q.x * k, q.y * k}\n}\n" ++
     "\nkeep :: proc() {}\n";
 const REGIONS_HEAD = "[current text] the code you were editing, as the files are now at this " ++
-    "fold (newer than your earlier reads; copy oldText from here, not from memory):";
+    "fold (newer than your earlier reads; copy old from here, not from memory):";
 const REGIONS_END = "[end of current text]";
 const FOLD_PADDING = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 const FOLD_PAD = FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++ FOLD_PADDING ++

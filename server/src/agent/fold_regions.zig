@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 
 pub const HEAD = "[current text] the code you were editing, as the files are now at this fold " ++
-    "(newer than your earlier reads; copy oldText from here, not from memory):";
+    "(newer than your earlier reads; copy old from here, not from memory):";
 pub const END = "[end of current text]";
 const BLOCK_BYTES_MAX = 6000;
 const REGION_BYTES_MAX = 2500;
@@ -329,7 +329,7 @@ test "fold regions: current edit text and earlier reads of the edited file" {
     const expected =
         \\[current text] the code you were editing, as the files are now at this fold (newer than
     ;
-    const head = expected ++ " your earlier reads; copy oldText from here, not from memory):\n";
+    const head = expected ++ " your earlier reads; copy old from here, not from memory):\n";
     const body =
         \\== a.zig lines 8-11:
         \\/// Last edit.

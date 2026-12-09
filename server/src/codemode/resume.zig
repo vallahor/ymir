@@ -35,7 +35,7 @@ pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", co
     "the only statement";
 pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or " ++
-    "resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
+    "resume{run=\"rN\", old=[[...]], new=[[...]]} in place of code (no replace)";
 pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
     "only statement";
 pub const CONTINUE_USAGE = "continue: send continue{run=\"rN\"} with a constant run id string";
@@ -69,7 +69,7 @@ const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement)
 const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d}). If a fix " ++
     "lets {s} run unchanged: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code, then " ++
     "{s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
-const PATCH_LINE = "For a long s{d}, oldText=[[...]], newText=[[...]] in place of code patches " ++
+const PATCH_LINE = "For a long s{d}, old=[[...]], new=[[...]] in place of code patches " ++
     "its text (it must match once from s{d} on), so s{d} is not sent again.";
 const ELSE_LINE = "If {s}, send a whole script{s}.";
 const END_LINE = "A script that only reads keeps the run; one with effects drops it.";
@@ -260,7 +260,7 @@ pub const CallKind = enum {
 pub const ResumeMode = enum {
     /// Replace statements with `code`.
     replace,
-    /// Patch text from the failed statement on with `oldText`/`newText`.
+    /// Patch text from the failed statement on with `old`/`new`.
     patch,
     /// Re-execute the kept waiting statement verbatim with preserved locals.
     continue_wait,
@@ -272,7 +272,7 @@ pub const Args = struct {
     call: CallKind = .resume_call,
     code: []const u8 = "",
     replace: []const u8 = "",
-    /// oldText and newText in place of code.
+    /// old and new in place of code.
     patch: bool = false,
     old_text: []const u8 = "",
     new_text: []const u8 = "",
@@ -332,13 +332,13 @@ const CALLS = std.StaticStringMap(CallKind).initComptime(.{
     .{ "continue", .continue_call },
 });
 
-const Field = enum { run, code, replace, old_text, new_text };
+const Field = enum { run, code, replace, old, new };
 const FIELDS = std.StaticStringMap(Field).initComptime(.{
     .{ "run", .run },
     .{ "code", .code },
     .{ "replace", .replace },
-    .{ "oldText", .old_text },
-    .{ "newText", .new_text },
+    .{ "old", .old },
+    .{ "new", .new },
 });
 
 const SingleCall = struct {
@@ -458,11 +458,11 @@ fn args_of(
                 has_code = true;
             },
             .replace => args.replace = text,
-            .old_text => {
+            .old => {
                 args.old_text = text;
                 args.patch = true;
             },
-            .new_text => {
+            .new => {
                 args.new_text = text;
                 has_new = true;
             },
@@ -549,7 +549,7 @@ pub fn prepare(
                 .continue_call => .{
                     .refused = try arena.print(
                         "continue: run r{d} is a failed run, not a waiting run; send " ++
-                            "resume{{run=\"r{d}\", code=[[...]]}} or oldText/newText",
+                            "resume{{run=\"r{d}\", code=[[...]]}} or old/new",
                         .{ k.id, k.id },
                     ),
                 },
@@ -581,8 +581,8 @@ pub fn prepare(
             const count = std.mem.count(u8, tail, args.old_text);
             if (count != 1) return .{
                 .refused = try arena.print(
-                    "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed " ++
-                        "statement on); run r{d} is kept: send an oldText that matches once there",
+                    "resume: old matches {d} times in s{d}-s{d} (the text from the failed " ++
+                        "statement on); run r{d} is kept: send an old that matches once there",
                     .{ count, k.point + 1, n, k.id },
                 ),
             };
@@ -790,7 +790,7 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
         try w.print(arena, " {s}", .{END_LINE});
         try w.print(
             arena,
-            "\nresume{{run=\"r{d}\", oldText=[[<the wrong part of s{d}>]], newText=[[<its fix>]]}}",
+            "\nresume{{run=\"r{d}\", old=[[<the wrong part of s{d}>]], new=[[<its fix>]]}}",
             .{ id, a },
         );
     }
@@ -866,23 +866,31 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
     try testing.expectEqual(2, code.id);
     try testing.expectEqualStrings("print(1)", code.code);
     try testing.expectEqualStrings("s3-", code.replace);
-    const patch = (try form(gpa, arena, "resume{run=\"r1\", oldText=[[a]], newText=[[b]]}")).args;
+    const patch = (try form(gpa, arena, "resume{run=\"r1\", old=[[a]], new=[[b]]}")).args;
     try testing.expect(patch.patch);
     try testing.expectEqualStrings("a", patch.old_text);
     try testing.expectEqualStrings("b", patch.new_text);
-    // Both code and oldText, a patch with replace, a variable, a bad id, no table.
+    // Legacy oldText/newText are rejected; only old/new are accepted.
     try testing.expect(
         try form(
             gpa,
             arena,
-            "resume{run=\"r1\", code=[[x]], oldText=[[a]], newText=[[b]]}",
+            "resume{run=\"r1\", oldText=[[a]], newText=[[b]]}",
+        ) == .usage,
+    );
+    // Both code and old, a patch with replace, a variable, a bad id, no table.
+    try testing.expect(
+        try form(
+            gpa,
+            arena,
+            "resume{run=\"r1\", code=[[x]], old=[[a]], new=[[b]]}",
         ) == .usage,
     );
     try testing.expect(
         try form(
             gpa,
             arena,
-            "resume{run=\"r1\", oldText=[[a]], newText=[[b]], replace=\"s1\"}",
+            "resume{run=\"r1\", old=[[a]], new=[[b]], replace=\"s1\"}",
         ) == .usage,
     );
     try testing.expect(try form(gpa, arena, "local c = 'x' resume{run=\"r1\", code=c}") == .alone);

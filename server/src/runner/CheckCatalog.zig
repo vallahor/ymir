@@ -261,7 +261,8 @@ fn noted(
     const file = try format_note.real(arena, check_catalog.tool.io, slot.file);
     const index = check_catalog.notes.getIndex(file) orelse return;
     const note = check_catalog.notes.values()[index];
-    const miss = std.mem.find(u8, out.text, "oldText not found") != null and
+    const miss = (std.mem.find(u8, out.text, "old not found") != null or
+        std.mem.find(u8, out.text, "oldText not found") != null) and
         std.mem.find(u8, out.text, "applied already") == null;
     if (slot.tool == .edit and out.failed and miss) {
         out.text = try arena.print("{s}\nnote: {s}", .{ out.text, note });

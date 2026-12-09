@@ -1290,14 +1290,18 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
                     const items = edits.array.items;
                     for (items[0..@min(items.len, BLOCK_EDITS_MAX)]) |item| {
                         if (item != .object) continue;
-                        const old = string_field(item.object, "oldText") orelse continue;
-                        const new = string_field(item.object, "newText") orelse "";
+                        const old = string_field(item.object, "old") orelse
+                            string_field(item.object, "oldText") orelse continue;
+                        const new = string_field(item.object, "new") orelse
+                            string_field(item.object, "newText") orelse "";
                         try append_change(scratch, &out, old, new);
                     }
                 }
             }
-            if (string_field(object, "oldText")) |old| {
-                try append_change(scratch, &out, old, string_field(object, "newText") orelse "");
+            if (string_field(object, "old") orelse string_field(object, "oldText")) |old| {
+                const new = string_field(object, "new") orelse
+                    string_field(object, "newText") orelse "";
+                try append_change(scratch, &out, old, new);
             }
             if (out.items.len == 0) return .{};
             return .{ .kind = .diff, .text = out.items };

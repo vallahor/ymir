@@ -4432,7 +4432,7 @@ test "codemode resume: a failed run is kept; its report names the statements and
     );
     try expect_has(
         r.result.text,
-        "\nresume{run=\"r1\", oldText=[[<the wrong part of s3>]], newText=[[<its fix>]]}",
+        "\nresume{run=\"r1\", old=[[<the wrong part of s3>]], new=[[<its fix>]]}",
     );
 }
 
@@ -4458,11 +4458,11 @@ test "codemode resume: the report of a kept run names the statements not run by 
             "\nresume: run r1 kept. If only s4 (the failed statement) must change: one call " ++
             "resume{run=\"r1\", code=[[...]]} runs your code in place of s4, then s5 with the " ++
             "kept locals; s1-s3 do not run again and their effects stay. Keep the local names " ++
-            "s4 declares. For a long s4, oldText=[[...]], newText=[[...]] in place of code " ++
+            "s4 declares. For a long s4, old=[[...]], new=[[...]] in place of code " ++
             "patches its text (it must match once from s4 on), so s4 is not sent again. If the " ++
             "fix is elsewhere, send a whole script that does not repeat s1-s3. A script that " ++
             "only reads keeps the run; one with effects drops it." ++
-            "\nresume{run=\"r1\", oldText=[[<the wrong part of s4>]], newText=[[<its fix>]]}",
+            "\nresume{run=\"r1\", old=[[<the wrong part of s4>]], new=[[<its fix>]]}",
     );
     try testing.expect(std.mem.find(u8, r.result.text, "code=[[error(\"boom\")]]") == null);
     try testing.expect(std.mem.find(u8, r.result.text, "statements:") == null);
@@ -4559,7 +4559,7 @@ test "codemode resume: the code runs in place of the failed statement with the k
     try testing.expect(slot.kept == null);
 }
 
-test "codemode resume: oldText and newText patch the failed statement" {
+test "codemode resume: old and new patch the failed statement" {
     var r: Run = .init();
     defer r.deinit();
     var slot: resume_module.Slot = .{};
@@ -4568,7 +4568,7 @@ test "codemode resume: oldText and newText patch the failed statement" {
     try go_kept(
         &r,
         &slot,
-        "resume{run=\"r1\", oldText=[[error(\"boom\")]], newText=[[n = n + 2]]}",
+        "resume{run=\"r1\", old=[[error(\"boom\")]], new=[[n = n + 2]]}",
     );
     try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 44");
 }
