@@ -2346,9 +2346,9 @@ const AstDispatchKey = enum {
 const PathColumn = enum {
     path,
     old_path,
-    target_path,
-    path_a,
-    path_b,
+    resolved_path,
+    file_a,
+    file_b,
 };
 
 const VirtualMergeKey = enum {
@@ -2361,11 +2361,11 @@ const VirtualMergeKey = enum {
 
 const VirtualContinueOverrideKey = enum {
     limit,
+    offset,
     format,
     select,
     order,
     where,
-    grouped,
 };
 
 const QueryRoute = union(enum) {
@@ -2761,8 +2761,7 @@ fn extract_paths_from_rows(
             if (out.items.len >= query_session.HANDLE_PATHS_MAX) return out.items;
             if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
             if (entry.value_ptr.* != .string) continue;
-            const trimmed = std.mem.trim(u8, entry.value_ptr.string, " \t\r\n");
-            if (trimmed.len == 0 or std.fs.path.isAbsolute(trimmed)) continue;
+            const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
             if (seen.contains(trimmed)) continue;
             try seen.put(arena, trimmed, {});
             try out.append(arena, trimmed);
@@ -2798,8 +2797,7 @@ fn record_repo_handle_paths(
                     if (paths_out.items.len >= query_session.HANDLE_PATHS_MAX) break;
                     if (std.meta.stringToEnum(PathColumn, entry.key_ptr.*) == null) continue;
                     if (entry.value_ptr.* != .string) continue;
-                    const trimmed = std.mem.trim(u8, entry.value_ptr.string, " \t\r\n");
-                    if (trimmed.len == 0 or std.fs.path.isAbsolute(trimmed)) continue;
+                    const trimmed = query_session.confined_handle_path(entry.value_ptr.string) orelse continue;
                     if (seen.contains(trimmed)) continue;
                     try seen.put(arena, trimmed, {});
                     try paths_out.append(arena, trimmed);
@@ -2885,6 +2883,7 @@ fn inject_paths_for_backend(
     resolved_paths: []const []const u8,
 ) Allocator.Error!void {
     const arr_val = try make_string_array_value(arena, resolved_paths);
+    _ = obj.swapRemove("path");
     switch (backend) {
         .file, .graph => {
             _ = obj.swapRemove("paths");

@@ -706,3 +706,151 @@ test "query dispatch: error-as-prompt on missing from or unknown handle" {
     try testing.expect(unknown.failed);
     try testing.expect(std.mem.find(u8, unknown.text, "Next step:") != null);
 }
+
+test "query dispatch: git_coupled and imports resolved_path cross-source pipelines" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("127.0.0.1");
+        \\}
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 1" });
+
+    // Second co-change touching both src/app.zig and src/net.zig so git_coupled pairs them.
+    try write_file(fx.tmp.dir, "src/app.zig",
+        \\pub fn send_packet(addr: []const u8) void {
+        \\    log_event("packet-v2", addr);
+        \\}
+        \\
+        \\fn log_event(tag: []const u8, addr: []const u8) void {
+        \\    _ = tag;
+        \\    _ = addr;
+        \\}
+    );
+    try write_file(fx.tmp.dir, "src/net.zig",
+        \\const app = @import("app.zig");
+        \\
+        \\pub fn dispatch() void {
+        \\    app.send_packet("10.0.0.1");
+        \\}
+    );
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig", "src/net.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Co-change 2" });
+
+    // 1. git_coupled emits file_a / file_b -> piping into symbols must extract both paths.
+    const coupled_res = try fx.coord.query(arena, "{\"from\":\"git_coupled\",\"window\":10}");
+    try testing.expect(!coupled_res.failed);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/app.zig") != null);
+    try testing.expect(std.mem.find(u8, coupled_res.text, "src/net.zig") != null);
+    const coupled_qid = try extract_qid(arena, coupled_res.details_json);
+    try testing.expect(coupled_qid.len > 0);
+
+    const coupled_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\",\"path\":\"src\"}}",
+        .{coupled_qid},
+    );
+    const coupled_pipe = try fx.coord.query(arena, coupled_pipe_args);
+    try testing.expect(!coupled_pipe.failed);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "0 paths in source handle") == null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "send_packet") != null);
+    try testing.expect(std.mem.find(u8, coupled_pipe.text, "dispatch") != null);
+
+    // 2. imports on src/net.zig emits resolved_path="src/app.zig" -> piping into strings
+    // must reach "packet-v2" which exists only in src/app.zig, and ignore conflicting path=.
+    const imports_res = try fx.coord.query(
+        arena,
+        "{\"from\":\"imports\",\"path\":\"src/net.zig\"}",
+    );
+    try testing.expect(!imports_res.failed);
+    try testing.expect(std.mem.find(u8, imports_res.text, "src/app.zig") != null);
+    const imports_qid = try extract_qid(arena, imports_res.details_json);
+    try testing.expect(imports_qid.len > 0);
+
+    const imports_pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"strings\",\"paths\":\"{s}\",\"path\":\"src/net.zig\"}}",
+        .{imports_qid},
+    );
+    const imports_pipe = try fx.coord.query(arena, imports_pipe_args);
+    try testing.expect(!imports_pipe.failed);
+    try testing.expect(std.mem.find(u8, imports_pipe.text, "packet-v2") != null);
+
+    // 3. Virtual handle continue accepts explicit offset override.
+    const commits_res = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits_res.failed);
+    const commits_qid = try extract_qid(arena, commits_res.details_json);
+    const jump_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"continue\":\"{s}\",\"offset\":0,\"limit\":1}}",
+        .{commits_qid},
+    );
+    const jump_res = try fx.coord.query(arena, jump_args);
+    try testing.expect(!jump_res.failed);
+    try testing.expect(std.mem.find(u8, jump_res.text, "Co-change 2") != null);
+}
+
+test "query dispatch: handle path confinement drops traversal, NUL, and root-only entries" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // Save a virtual handle containing unsafe paths alongside one valid path.
+    const qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q77-aa",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        1,
+        false,
+        &.{
+            "../secret",
+            "a/../../etc/passwd",
+            "src/app\x00.zig",
+            ".",
+            "./",
+            "/etc/passwd",
+            "src/app.zig",
+        },
+    );
+    const vh = fx.coord.query_state.virtual_handles.get(qid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), vh.paths.len);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
+
+    // Handle containing only unsafe paths yields 0 stored paths and skips downstream scan.
+    const unsafe_qid = try fx.coord.query_state.virtual_handles.save_with_id(
+        "q78-bb",
+        .file,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        0,
+        false,
+        &.{ "../secret", "a/../../etc/passwd", "a\x00b", ".", "./" },
+    );
+    const pipe_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"symbols\"}}",
+        .{unsafe_qid},
+    );
+    const pipe_res = try fx.coord.query(arena, pipe_args);
+    try testing.expect(!pipe_res.failed);
+    try testing.expect(std.mem.find(u8, pipe_res.text, "0 paths in source handle") != null);
+}

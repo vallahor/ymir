@@ -4,6 +4,7 @@
 //! - Per-database cached schema and foreign-key introspection (`PRAGMA table_list`,
 //!   `PRAGMA table_xinfo`, `PRAGMA foreign_key_list`) filtered by `db_read` anti-secrets rules.
 const std = @import("std");
+const confine = @import("../search/confine.zig");
 const sqlite = @import("../store/sqlite.zig");
 const db_read = @import("db_read.zig");
 pub const obs_query = @import("obs_query.zig");
@@ -380,6 +381,18 @@ pub fn format_qid(allocator: Allocator, seq: u32, spec_json: []const u8) Allocat
     return std.fmt.allocPrint(allocator, "q{d}-{c}{c}", .{ seq, c0, c1 });
 }
 
+/// Trims `raw` and validates it as a non-empty relative path confined to the project root.
+/// Returns the trimmed path, or `null` for empty, root-only (`.` / `./`), absolute, or escaping
+/// paths (`..`, NUL bytes, drive letters, or disallowed separators).
+pub fn confined_handle_path(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    var buf: [confine.PARTS_MAX][]const u8 = undefined;
+    const parts = confine.parts_of(trimmed, confine.NATIVE, &buf) catch return null;
+    if (parts.len == 0) return null;
+    return trimmed;
+}
+
 pub const VirtualHandle = struct {
     qid: []u8,
     backend: VirtualBackend,
@@ -428,9 +441,7 @@ pub const VirtualHandleStore = struct {
         }
         for (raw_paths) |raw| {
             if (out.items.len >= HANDLE_PATHS_MAX) break;
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            if (std.fs.path.isAbsolute(trimmed)) continue;
+            const trimmed = confined_handle_path(raw) orelse continue;
             var dup = false;
             for (out.items) |existing| {
                 if (std.mem.eql(u8, existing, trimmed)) {
@@ -629,6 +640,73 @@ pub const Session = struct {
         return format_qid(arena, seq, spec_json);
     }
 };
+
+test "query_session: VirtualHandleStore confines handle paths" {
+    const testing = std.testing;
+    var store = VirtualHandleStore.init(testing.allocator);
+    defer store.deinit();
+
+    const raw_paths = [_][]const u8{
+        "../secret",
+        "a/../../etc/passwd",
+        "a\x00b",
+        ".",
+        "./",
+        "/etc/passwd",
+        "   ",
+        "src/app.zig",
+        "  src/net.zig\n",
+        "src/app.zig",
+    };
+    const qid = try store.save_with_id(
+        "q1-aa",
+        .git,
+        "{}",
+        "",
+        "{}",
+        0,
+        10,
+        2,
+        false,
+        &raw_paths,
+    );
+    const vh = store.get(qid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), vh.paths.len);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
+    try testing.expectEqualStrings("src/net.zig", vh.paths[1]);
+}
+
+test "query_session: VirtualHandleStore cap 64 FIFO eviction and paths cap 256" {
+    const testing = std.testing;
+    var store = VirtualHandleStore.init(testing.allocator);
+    defer store.deinit();
+
+    // 1. Insert 65 handles -> oldest ("q0-aa") is evicted FIFO; cap stays 64.
+    var id_buf: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < VIRTUAL_HANDLE_CAPACITY + 1) : (i += 1) {
+        const id = try std.fmt.bufPrint(&id_buf, "q{d}-aa", .{i});
+        _ = try store.save_with_id(id, .file, "{}", "", "{}", 0, 10, 1, false, &.{"src/a.zig"});
+    }
+    try testing.expectEqual(VIRTUAL_HANDLE_CAPACITY, store.entries.items.len);
+    try testing.expect(store.get("q0-aa") == null);
+    try testing.expect(store.get("q1-aa") != null);
+    try testing.expect(store.get("q64-aa") != null);
+
+    // 2. Passing more than HANDLE_PATHS_MAX (256) distinct valid paths caps stored paths at 256.
+    const total_paths = HANDLE_PATHS_MAX + 10;
+    var path_storage: [total_paths][24]u8 = undefined;
+    var path_slices: [total_paths][]const u8 = undefined;
+    var j: usize = 0;
+    while (j < total_paths) : (j += 1) {
+        path_slices[j] = try std.fmt.bufPrint(&path_storage[j], "src/file_{d}.zig", .{j});
+    }
+    _ = try store.save_with_id("q99-bb", .graph, "{}", "", "{}", 0, 10, 1, false, &path_slices);
+    const vh = store.get("q99-bb") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(HANDLE_PATHS_MAX, vh.paths.len);
+    try testing.expectEqualStrings("src/file_0.zig", vh.paths[0]);
+    try testing.expectEqualStrings("src/file_255.zig", vh.paths[HANDLE_PATHS_MAX - 1]);
+}
 
 test {
     _ = @import("obs_query_test.zig");
