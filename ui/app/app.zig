@@ -306,6 +306,107 @@ pub const SubagentLoad = struct {
     end_read: bool = false,
 };
 
+/// Staged state for an in-flight asynchronous palette refresh.
+/// Tracks a monotonic generation and session identity so duplicate requests dedupe cleanly
+/// and stale or out-of-order replies after a session or project switch are discarded.
+pub const PaletteLoad = struct {
+    pub const CorePending = packed struct(u8) {
+        commands: bool = false,
+        models: bool = false,
+        schema: bool = false,
+        _pad: u5 = 0,
+
+        pub fn any(self: CorePending) bool {
+            return self.commands or self.models or self.schema;
+        }
+    };
+
+    pub const ExtraPending = packed struct(u8) {
+        providers: bool = false,
+        settings: bool = false,
+        model_tools: bool = false,
+        context: bool = false,
+        auto_skill: bool = false,
+        _pad: u3 = 0,
+
+        pub fn any(self: ExtraPending) bool {
+            return self.providers or self.settings or self.model_tools or
+                self.context or self.auto_skill;
+        }
+    };
+
+    generation: u64 = 0,
+    active_generation: u64 = 0,
+    project_catalog_gen: u64 = 0,
+    session: ?session_views.Id = null,
+    core_pending: CorePending = .{},
+    extra_pending: ExtraPending = .{},
+    core_applied: bool = false,
+    core_any_ok: bool = false,
+    stage_arena: ?std.heap.ArenaAllocator = null,
+    commands: wire.CommandsListResult = .{},
+    models: wire.ModelListResult = .{},
+    settings: []const wire.SettingSchema = &.{},
+
+    pub fn deinit(self: *PaletteLoad) void {
+        self.clear_stage();
+    }
+
+    pub fn clear_stage(self: *PaletteLoad) void {
+        if (self.stage_arena) |*arena| arena.deinit();
+        self.stage_arena = null;
+        self.commands = .{};
+        self.models = .{};
+        self.settings = &.{};
+    }
+
+    /// Invalidates any in-flight refresh and frees its staged replies.
+    pub fn cancel(self: *PaletteLoad) void {
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
+        self.active_generation = 0;
+        self.session = null;
+        self.core_pending = .{};
+        self.extra_pending = .{};
+        self.core_applied = false;
+        self.core_any_ok = false;
+        self.clear_stage();
+    }
+
+    pub fn in_flight(self: *const PaletteLoad) bool {
+        return self.active_generation != 0 and
+            (self.core_pending.any() or self.extra_pending.any());
+    }
+
+    pub fn in_flight_for(self: *const PaletteLoad, session_id: []const u8) bool {
+        if (!self.in_flight()) return false;
+        const owner = self.session orelse return false;
+        return std.mem.eql(u8, owner.text(), session_id);
+    }
+
+    pub fn matches(self: *const PaletteLoad, session_id: []const u8, gen: u64) bool {
+        if (self.active_generation == 0 or self.active_generation != gen) return false;
+        const owner = self.session orelse return false;
+        return std.mem.eql(u8, owner.text(), session_id);
+    }
+
+    pub fn begin(self: *PaletteLoad, gpa: Allocator, session_id: []const u8) u64 {
+        self.cancel();
+        self.active_generation = self.generation;
+        self.session = session_views.Id.of(session_id);
+        self.stage_arena = std.heap.ArenaAllocator.init(gpa);
+        return self.active_generation;
+    }
+
+    pub fn finish_if_idle(self: *PaletteLoad) void {
+        if (!self.core_pending.any() and !self.extra_pending.any()) {
+            self.active_generation = 0;
+            self.session = null;
+            self.clear_stage();
+        }
+    }
+};
+
 /// How often a subagent tab asks for the new events of a run read from its run folder.
 pub const SUBAGENT_POLL_MS: u64 = 1000;
 
@@ -572,6 +673,7 @@ pub const App = struct {
     session_auto_skills: [AUTO_SKILLS_MAX]AutoSkill = undefined,
     auto_skills_len: u8 = 0,
     auto_skills_checked: bool = false,
+    auto_skills_guard: u8 = 0,
     /// Deferred initial prompt for a newly started session.
     kickoff_bytes: [KICKOFF_BYTES_MAX]u8 = undefined,
     kickoff_len: u16 = 0,
@@ -616,6 +718,7 @@ pub const App = struct {
     pending_git_action: ?git_panel.Action = null,
     open_details: ?session_views.Id = null,
     open_palette_due: bool = false,
+    palette_load: PaletteLoad = .{},
     subagents_refresh_due: bool = false,
     subagent_event_epoch: u64 = 0,
     diff_pending: bool = false,
@@ -759,6 +862,7 @@ pub const App = struct {
         app.code_checks.deinit();
         app.terminals.deinit(app.gpa);
         app.window_themes.deinit(app.gpa);
+        app.palette_load.deinit();
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
@@ -1501,6 +1605,7 @@ pub const App = struct {
 
     pub fn set_project_root(app: *App, path: []const u8) void {
         if (path.len > app.project_root_bytes.len) return;
+        if (!std.mem.eql(u8, app.project_root(), path)) app.palette_load.cancel();
         @memcpy(app.project_root_bytes[0..path.len], path);
         app.project_root_len = @intCast(path.len);
         app.composer.set_project_root(path);
@@ -2768,6 +2873,7 @@ pub const App = struct {
         app.prompt_wait = false;
         app.clear_wait = false;
         app.auto_skills_checked = false;
+        app.auto_skills_guard = 0;
     }
 
     /// The panels of a session start again at every session change.
@@ -2778,6 +2884,7 @@ pub const App = struct {
         app.status.clear();
         app.settings_window.reset();
         app.usage_page.shown = false;
+        app.palette_load.cancel();
         app.palette.forget();
         app.skills.close();
     }
@@ -6040,7 +6147,7 @@ pub const App = struct {
                 const has_session = app.current() != null;
                 if (has_session or pixels) {
                     app.palette.open_footer(if (typed.action == .model) .model else .access);
-                    if (typed.action == .model or (has_session and !app.palette.loaded)) {
+                    if (typed.action == .model) {
                         app.ask(.palette_load);
                     }
                     ctx.refresh(@src());

@@ -3400,10 +3400,14 @@ test "link: palette_load reuses an in-flight project model/list without sending 
     try link.load_project_draft(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(client.catalog_id != null);
 
-    // Palette opens while the project catalog is still in flight: waits for id 2, sends no id 3.
+    // Palette opens while the project catalog is still in flight: reuses id 2 without blocking
+    // or sending id 3, and read_connected applies the reply when it arrives.
     app.intent = .palette_load;
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(client.catalog_id != null);
+    try testing.expect(try link.read_connected(&app, &client, arena, .{ .id = "p_1" }));
     try testing.expect(client.catalog_id == null);
+    try testing.expect(app.palette.loaded);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("Fake One", app.status.model_chip_name());
 
@@ -4665,6 +4669,205 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
         subagent_tabs.State.running,
         app.subagents.states[@backingInt(app.subagents.find("sub_btw").?)],
     );
+}
+
+test "link: palette_load dispatches asynchronously, dedupes in flight, and updates out of order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "async-palette-load",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    inline for (.{
+        .@"commands/list",
+        .@"model/list",
+        .@"settings/schema",
+        .@"x-ymir/providers/list",
+        .@"settings/read",
+        .@"skills/set",
+    }) |method| client.served.insert(method);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "One", .status = .idle }});
+    try app.set_current("s_1");
+    try app.palette.fill(gpa, .{}, .{ .models = &.{.{
+        .provider = "cached",
+        .id = "old-model",
+        .name = "Cached Old",
+    }} }, &.{});
+    app.palette.open_footer(.model);
+
+    // Perform dispatches phase-1 RPCs without waiting for any peer replies and keeps cached models.
+    app.intent = .palette_load;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(app.palette_load.in_flight_for("s_1"));
+    try testing.expect(client.has_async_tag(.commands_list, "s_1"));
+    try testing.expect(app.palette.loaded);
+    try testing.expectEqual(@as(usize, 1), app.palette.entries.items.len);
+    const next_id_after_first = client.next_id;
+    try testing.expectEqual(@as(i64, 6), next_id_after_first);
+
+    // A second palette_load while in flight for the same session dedupes and sends nothing new.
+    app.intent = .palette_load;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqual(next_id_after_first, client.next_id);
+
+    // Peer replies arrive out of order: settings/read (5), providers (4), models (2), schema (3),
+    // commands/list (1). Schema enables model_tools and context phase-2 reads.
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"settings\":[" ++
+            "{\"key\":\"model\",\"value\":\"live/fresh-model\",\"scope\":\"session\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"providers\":[" ++
+            "{\"id\":\"live\",\"name\":\"Live\",\"key_env\":\"LIVE_KEY\",\"key\":\"none\"}]," ++
+            "\"env_file\":\"/state/env\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[" ++
+            "{\"provider\":\"live\",\"id\":\"fresh-model\"," ++
+            "\"name\":\"Live Fresh\",\"context_window\":256000}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"settings\":[" ++
+            "{\"key\":\"tools_mode\",\"type\":\"string\",\"scopes\":[\"global\"]}," ++
+            "{\"key\":\"tools_mode_models\",\"type\":\"object\",\"scopes\":[\"global\"]}," ++
+            "{\"key\":\"context\",\"type\":\"object\",\"scopes\":[\"global\"]}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"commands\":[" ++
+            "{\"name\":\"help\",\"description\":\"Help\"}],\"skills\":[]}}\n",
+    );
+
+    var saw_change = false;
+    for (0..50) |_| {
+        if (try link.read_connected(&app, &client, arena, .{ .id = "p_1" })) saw_change = true;
+        if (app.palette_load.core_applied and !app.palette_load.extra_pending.providers and
+            !app.palette_load.extra_pending.settings) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(saw_change);
+    try testing.expect(app.palette_load.core_applied);
+    try testing.expect(app.palette.shown and app.palette.level == .models);
+    try testing.expectEqualStrings("Live Fresh", app.status.model_chip_name());
+    try testing.expectEqual(@as(usize, 1), app.palette.providers.count);
+    try testing.expect(app.palette.model_tools.supported);
+    // Phase-2 model_tools (id 6) and context (id 7) were dispatched asynchronously.
+    try testing.expectEqual(@as(i64, 8), client.next_id);
+    try testing.expect(app.palette_load.in_flight_for("s_1"));
+
+    // Reply to phase-2 requests out of order: context (7), model_tools (6).
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"settings\":[" ++
+            "{\"key\":\"context\",\"value\":{\"auto_compact\":true},\"scope\":\"global\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"settings\":[" ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\",\"scope\":\"global\"}]}}\n",
+    );
+    for (0..50) |_| {
+        _ = try link.read_connected(&app, &client, arena, .{ .id = "p_1" });
+        if (!app.palette_load.in_flight()) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(!app.palette_load.in_flight());
+    try testing.expect(!client.has_async(.commands_list));
+    try testing.expect(app.palette.model_tools.ready);
+}
+
+test "link: async palette_load discards stale replies after session and project switches" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "async-palette-stale",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe",
+        .@"commands/list",
+        .@"model/list",
+        .@"settings/schema",
+        .@"settings/read",
+    }) |method| client.served.insert(method);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_a", .title = "A", .status = .idle },
+        .{ .id = "s_b", .title = "B", .status = .idle },
+    });
+    try app.set_current("s_a");
+
+    // Start async palette refresh for s_a (ids 1..4: commands, models, schema, settings).
+    app.intent = .palette_load;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(app.palette_load.in_flight_for("s_a"));
+
+    // Switch session to s_b before s_a replies arrive.
+    try app.set_current("s_b");
+    try testing.expect(!app.palette_load.in_flight());
+    try testing.expect(!app.palette.loaded);
+
+    // Late replies for s_a arrive on the socket: they must be discarded, never applied to s_b.
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"commands\":[" ++
+            "{\"name\":\"stale\",\"description\":\"\"}],\"skills\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[" ++
+            "{\"provider\":\"stale\",\"id\":\"old\",\"name\":\"Stale Model\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"settings\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"settings\":[" ++
+            "{\"key\":\"model\",\"value\":\"stale/old\",\"scope\":\"session\"}]}}\n",
+    );
+    for (0..20) |_| {
+        _ = try link.read_connected(&app, &client, arena, .{ .id = "p_1" });
+        if (!client.has_async(.commands_list)) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(!client.has_async(.commands_list));
+    try testing.expect(!app.palette.loaded);
+    try testing.expectEqual(@as(usize, 0), app.palette.entries.items.len);
+    try testing.expectEqualStrings("", app.status.model());
+
+    // Now test project switch on Start View (no open session): stale project model/list is ignored.
+    try app.leave_session();
+    app.set_project_root("/project-a");
+    app.intent = .palette_load;
+    try link.perform(&app, &client, arena, .{ .root = "/project-a" });
+    const proj_a_id = client.catalog_id orelse return error.TestUnexpectedResult;
+
+    // Switch project root before project A's reply arrives.
+    app.set_project_root("/project-b");
+    var stale_reply_buf: [256]u8 = undefined;
+    const stale_reply = std.fmt.bufPrint(
+        &stale_reply_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"models\":[" ++
+            "{{\"provider\":\"proj-a\",\"id\":\"m1\",\"name\":\"Proj A\"}}]}}}}\n",
+        .{proj_a_id},
+    ) catch unreachable;
+    try writer.interface.writeAll(stale_reply);
+    for (0..20) |_| {
+        _ = try link.read_connected(&app, &client, arena, .{ .root = "/project-b" });
+        if (client.catalog_id == null) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expect(client.catalog_id == null);
+    try testing.expect(!app.palette.loaded);
+    try testing.expectEqual(@as(usize, 0), app.palette.entries.items.len);
 }
 
 fn find_async_id(
