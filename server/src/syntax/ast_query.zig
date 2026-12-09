@@ -6,8 +6,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ts = @import("ts.zig");
 const Finder = @import("../scout/finder.zig");
+const Stop = @import("../search/stop.zig");
 
 pub const MATCHES_MAX: u32 = 2048;
+pub const CURSOR_ITERS_MAX: u32 = 65_536;
 pub const CAPTURES_MAX: u32 = 32;
 pub const SUGGESTIONS_MAX: usize = 5;
 const ANCESTORS_MAX: u32 = 128;
@@ -34,6 +36,7 @@ pub const QueryOptions = struct {
     inside: []const []const u8 = &.{},
     not_inside: []const []const u8 = &.{},
     matches_max: u32 = MATCHES_MAX,
+    stop: ?Stop = null,
 };
 
 pub const CompileFailure = struct {
@@ -97,6 +100,7 @@ pub fn compile(
         &err_type,
     );
     if (raw) |query| {
+        errdefer ts.ts_query_delete(query);
         const count = ts.ts_query_capture_count(query);
         const names = try arena.alloc([]const u8, count);
         for (0..count) |i| {
@@ -140,7 +144,11 @@ fn format_compile_error(
         .syntax, .none, _ => "AST query syntax error",
     };
     if (token.len > 0) {
-        w.print("{s} \"{s}\" at offset {d}", .{ label, token, offset }) catch return error.OutOfMemory;
+        w.print("{s} \"{s}\" at offset {d}", .{
+            label,
+            token,
+            offset,
+        }) catch return error.OutOfMemory;
     } else {
         w.print("{s} at offset {d}", .{ label, offset }) catch return error.OutOfMemory;
     }
@@ -155,7 +163,7 @@ fn format_compile_error(
     return out.written();
 }
 
-/// Enumerates all named node kinds of `language` and returns up to `max` closest matches to `needle`.
+/// Enumerates named node kinds of `language` and returns up to `max` closest matches.
 pub fn suggest_node_kinds(
     arena: Allocator,
     language: *const ts.Language,
@@ -221,66 +229,115 @@ pub fn did_you_mean(
     return result;
 }
 
-/// Extracts literal substrings from an S-expression `match` query that must appear in source
-/// for the query to possibly match. Used to skip tree-sitter parsing on non-matching files.
+/// Extracts mandatory literal substrings from an S-expression `match` query.
+/// Soundly returns empty for multi-pattern queries, alternations, optional groups,
+/// negated predicates, and multi-argument predicates.
 pub fn extract_literals(
     arena: Allocator,
     match_source: []const u8,
 ) Allocator.Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
+    const Entry = struct { text: []const u8, depth: u32 };
+    var entries: std.ArrayList(Entry) = .empty;
     var i: usize = 0;
     var paren_depth: u32 = 0;
-    var in_negated_pred = false;
-    var in_any_pred = false;
+    var bracket_depth: u32 = 0;
+    var top_patterns: u32 = 0;
+
+    var in_pred = false;
     var pred_depth: u32 = 0;
+    var pred_positive = false;
+    var pred_capture_args: u32 = 0;
+    var pred_string_args: u32 = 0;
+    var pred_other_args: u32 = 0;
+    var pred_literal: ?[]const u8 = null;
 
     while (i < match_source.len) {
         const ch = match_source[i];
+        if (std.ascii.isWhitespace(ch)) {
+            i += 1;
+            continue;
+        }
         if (ch == ';') {
             while (i < match_source.len and match_source[i] != '\n') i += 1;
             continue;
         }
         if (ch == '(') {
+            if (paren_depth == 0 and bracket_depth == 0) {
+                top_patterns += 1;
+                if (top_patterns > 1) return &.{};
+            }
             paren_depth += 1;
             i += 1;
-            // Check if this starts a predicate like (#eq? ...) or (#not-eq? ...)
             while (i < match_source.len and std.ascii.isWhitespace(match_source[i])) i += 1;
             if (i < match_source.len and match_source[i] == '#') {
-                const start = i;
+                const start = i + 1;
+                i += 1;
                 while (i < match_source.len and !std.ascii.isWhitespace(match_source[i]) and
                     match_source[i] != '(' and match_source[i] != ')') i += 1;
-                const pred = match_source[start..i];
-                if (std.mem.eql(u8, pred, "#eq?") or
-                    std.mem.eql(u8, pred, "#contains?") or
-                    std.mem.eql(u8, pred, "#prefix?") or
-                    std.mem.eql(u8, pred, "#suffix?"))
-                {
-                    // Literals inside these positive predicates are required!
-                } else {
-                    in_negated_pred = true;
-                    pred_depth = paren_depth;
-                }
+                const pred_name = match_source[start..i];
+                in_pred = true;
+                pred_depth = paren_depth;
+                pred_capture_args = 0;
+                pred_string_args = 0;
+                pred_other_args = 0;
+                pred_literal = null;
+                pred_positive = if (std.meta.stringToEnum(Predicate, pred_name)) |p| switch (p) {
+                    .@"eq?", .@"contains?", .@"prefix?", .@"suffix?" => true,
+                    else => false,
+                } else false;
             }
             continue;
         }
         if (ch == ')') {
-            if (in_negated_pred and paren_depth == pred_depth) in_negated_pred = false;
+            const closing = paren_depth;
+            if (in_pred and paren_depth == pred_depth) {
+                if (pred_positive and bracket_depth == 0 and
+                    pred_capture_args == 1 and pred_string_args == 1 and pred_other_args == 0)
+                {
+                    if (pred_literal) |lit| {
+                        try entries.append(arena, .{ .text = lit, .depth = closing });
+                    }
+                }
+                in_pred = false;
+            }
             if (paren_depth > 0) paren_depth -= 1;
             i += 1;
+            var j = i;
+            while (j < match_source.len and std.ascii.isWhitespace(match_source[j])) j += 1;
+            const optional = j < match_source.len and
+                (match_source[j] == '?' or match_source[j] == '*');
+            if (optional) {
+                if (closing <= 1) return &.{};
+                var keep: usize = 0;
+                for (entries.items) |e| {
+                    if (e.depth < closing) {
+                        entries.items[keep] = e;
+                        keep += 1;
+                    }
+                }
+                entries.items.len = keep;
+            }
             continue;
         }
         if (ch == '[') {
-            // Alternation group `[ ... ]`: literals inside are optional, not required.
-            in_any_pred = true;
+            if (paren_depth == 0 and bracket_depth == 0) {
+                top_patterns += 1;
+                if (top_patterns > 1) return &.{};
+            }
+            bracket_depth += 1;
             i += 1;
             continue;
         }
         if (ch == ']') {
-            in_any_pred = false;
+            if (bracket_depth > 0) bracket_depth -= 1;
             i += 1;
             continue;
         }
         if (ch == '"') {
+            if (!in_pred and paren_depth == 0 and bracket_depth == 0) {
+                top_patterns += 1;
+                if (top_patterns > 1) return &.{};
+            }
             i += 1;
             const start = i;
             var has_escape = false;
@@ -295,21 +352,66 @@ pub fn extract_literals(
             }
             const end = i;
             if (i < match_source.len and match_source[i] == '"') i += 1;
-            // Skip if followed by `?` or `*` quantifier (optional token).
-            var j = i;
-            while (j < match_source.len and std.ascii.isWhitespace(match_source[j])) j += 1;
-            const optional = j < match_source.len and (match_source[j] == '?' or match_source[j] == '*');
-            if (!in_negated_pred and !in_any_pred and !has_escape and !optional) {
-                const lit = match_source[start..end];
-                if (lit.len >= 2) {
-                    try out.append(arena, lit);
+            const lit = match_source[start..end];
+            if (in_pred) {
+                pred_string_args += 1;
+                if (!has_escape and lit.len >= 2 and pred_string_args == 1) {
+                    pred_literal = lit;
+                } else {
+                    pred_literal = null;
                 }
+            } else {
+                var j = i;
+                while (j < match_source.len and std.ascii.isWhitespace(match_source[j])) j += 1;
+                const optional = j < match_source.len and
+                    (match_source[j] == '?' or match_source[j] == '*');
+                if (bracket_depth == 0 and !has_escape and !optional and lit.len >= 2) {
+                    try entries.append(arena, .{ .text = lit, .depth = paren_depth });
+                }
+            }
+            continue;
+        }
+        if (in_pred) {
+            if (ch == '@') {
+                pred_capture_args += 1;
+            } else {
+                pred_other_args += 1;
+            }
+            i += 1;
+            while (i < match_source.len and !std.ascii.isWhitespace(match_source[i]) and
+                match_source[i] != '(' and match_source[i] != ')' and
+                match_source[i] != '"') i += 1;
+            continue;
+        }
+        if (paren_depth == 0 and bracket_depth == 0) {
+            if (ch == '@') {
+                i += 1;
+                while (i < match_source.len and !std.ascii.isWhitespace(match_source[i]) and
+                    match_source[i] != '(' and match_source[i] != ')' and
+                    match_source[i] != '[' and match_source[i] != ']') i += 1;
+                continue;
+            }
+            if (ch == '?' or ch == '*' or ch == '+' or ch == '.') {
+                i += 1;
+                continue;
+            }
+            const tok_start = i;
+            while (i < match_source.len and !std.ascii.isWhitespace(match_source[i]) and
+                match_source[i] != '(' and match_source[i] != ')' and
+                match_source[i] != '[' and match_source[i] != ']' and
+                match_source[i] != '"') i += 1;
+            const tok = match_source[tok_start..i];
+            if (tok.len > 0 and tok[tok.len - 1] != ':') {
+                top_patterns += 1;
+                if (top_patterns > 1) return &.{};
             }
             continue;
         }
         i += 1;
     }
-    return out.items;
+    const out = try arena.alloc([]const u8, entries.items.len);
+    for (entries.items, 0..) |e, idx| out[idx] = e.text;
+    return out;
 }
 
 /// Fast byte-level pre-filter: returns true iff every required literal appears in `data`.
@@ -320,6 +422,20 @@ pub fn file_passes_prefilter(data: []const u8, literals: []const []const u8) boo
     }
     return true;
 }
+
+const CursorWatch = struct {
+    stop: Stop,
+    ended: ?Stop.Error = null,
+
+    fn query_progress(state: *ts.QueryCursorState) callconv(.c) bool {
+        const watch: *CursorWatch = @ptrCast(@alignCast(state.payload.?));
+        watch.stop.check() catch |err| {
+            watch.ended = err;
+            return true;
+        };
+        return false;
+    }
+};
 
 /// Executes a compiled AST query over `tree` and returns normalized `AstMatch` rows.
 pub fn execute(
@@ -334,13 +450,32 @@ pub fn execute(
     const cursor = ts.ts_query_cursor_new() orelse return &.{};
     defer ts.ts_query_cursor_delete(cursor);
 
-    ts.ts_query_cursor_exec(cursor, compiled.query, ts.ts_tree_root_node(tree));
+    var watch: CursorWatch = undefined;
+    var cursor_opts: ts.QueryCursorOptions = undefined;
+    if (opts.stop) |stop| {
+        watch = .{ .stop = stop };
+        cursor_opts = .{
+            .payload = &watch,
+            .progress_callback = CursorWatch.query_progress,
+        };
+        ts.ts_query_cursor_exec_with_options(
+            cursor,
+            compiled.query,
+            ts.ts_tree_root_node(tree),
+            &cursor_opts,
+        );
+    } else {
+        ts.ts_query_cursor_exec(cursor, compiled.query, ts.ts_tree_root_node(tree));
+    }
 
     var rows: std.ArrayList(AstMatch) = .empty;
     var match: ts.QueryMatch = undefined;
     var seen: u32 = 0;
+    var iters: u32 = 0;
 
-    while (seen < opts.matches_max and ts.ts_query_cursor_next_match(cursor, &match)) {
+    while (seen < opts.matches_max and iters < CURSOR_ITERS_MAX and
+        ts.ts_query_cursor_next_match(cursor, &match)) : (iters += 1)
+    {
         if (!predicates_pass(compiled.query, match, source)) continue;
         const cap_count = @min(match.capture_count, CAPTURES_MAX);
         if (cap_count == 0) continue;
@@ -350,8 +485,12 @@ pub fn execute(
         const end_line = ts.ts_node_end_point(primary).row + 1;
         const enclosing = enclosing_of(defs, start_line);
 
-        if (opts.inside.len > 0 and !matches_any_scope(primary, enclosing, opts.inside)) continue;
-        if (opts.not_inside.len > 0 and matches_any_scope(primary, enclosing, opts.not_inside)) continue;
+        if (opts.inside.len > 0 and !matches_any_scope(primary, enclosing, opts.inside)) {
+            continue;
+        }
+        if (opts.not_inside.len > 0 and matches_any_scope(primary, enclosing, opts.not_inside)) {
+            continue;
+        }
 
         const caps = try arena.alloc(Capture, cap_count);
         for (0..cap_count) |idx| {
@@ -445,7 +584,11 @@ fn predicates_pass(query: *const ts.Query, match: ts.QueryMatch, data: []const u
                 .done => "",
             };
             const hit = switch (known) {
-                .@"eq?", .@"not-eq?", .@"any-of?", .@"not-any-of?" => std.mem.eql(u8, subject, value),
+                .@"eq?", .@"not-eq?", .@"any-of?", .@"not-any-of?" => std.mem.eql(
+                    u8,
+                    subject,
+                    value,
+                ),
                 .@"contains?", .@"not-contains?" => std.mem.find(u8, subject, value) != null,
                 .@"prefix?" => std.mem.startsWith(u8, subject, value),
                 .@"suffix?" => std.mem.endsWith(u8, subject, value),

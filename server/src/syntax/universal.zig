@@ -7,6 +7,7 @@ const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const Stop = @import("../search/stop.zig");
 
 /// Closed set of repository/AST entities supported by unified `query{}`.
 pub const RepoEntity = enum {
@@ -48,7 +49,7 @@ pub const SymbolRow = struct {
     line: u32,
     end_line: u32,
     name: []const u8,
-    kind: []const u8,
+    kind: Finder.DefKind,
     enclosing: []const u8,
     signature: []const u8,
     text: []const u8,
@@ -135,8 +136,21 @@ pub const LangInfo = struct {
     is_zon: bool = false,
 };
 
+pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
 const NODES_MAX: u32 = 200_000;
 const ROWS_PER_FILE_MAX: u32 = 4096;
+const RECURSION_MAX: u32 = 64;
+
+const SPECIAL_EXTENSIONS = std.StaticStringMap(enum { zon }).initComptime(.{
+    .{ "zon", .zon },
+});
+
+fn is_zon_ext(ext: []const u8) bool {
+    if (ext.len != 3) return false;
+    var buf: [3]u8 = undefined;
+    for (ext, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return SPECIAL_EXTENSIONS.has(&buf);
+}
 
 /// Returns a grammar install hint if `path` matches a downloadable (non-builtin) grammar.
 pub fn missing_grammar_hint(path: []const u8) ?[]const u8 {
@@ -150,7 +164,7 @@ pub fn missing_grammar_hint(path: []const u8) ?[]const u8 {
 /// Resolves canonical language id and built-in grammar for a file path.
 pub fn language_for_path(path: []const u8) LangInfo {
     const ext = grammars.extension_of(path);
-    if (std.ascii.eqlIgnoreCase(ext, "zon")) {
+    if (is_zon_ext(ext)) {
         return .{ .id = "zon", .builtin = .zig, .is_zon = true };
     }
     if (grammars.known_of_path(path)) |known| {
@@ -165,15 +179,14 @@ pub fn language_for_path(path: []const u8) LangInfo {
 /// Resolves a user-supplied `lang` filter (e.g. "zig", "zon", "ts", "js", "md", "yml")
 /// to a built-in grammar if available.
 pub fn builtin_for_lang_name(name: []const u8) ?grammars.Builtin {
-    if (std.ascii.eqlIgnoreCase(name, "zon")) return .zig;
-    if (std.ascii.eqlIgnoreCase(name, "js")) return .javascript;
-    if (std.ascii.eqlIgnoreCase(name, "ts")) return .typescript;
-    if (std.ascii.eqlIgnoreCase(name, "py")) return .python;
-    if (std.ascii.eqlIgnoreCase(name, "rs")) return .rust;
-    if (std.ascii.eqlIgnoreCase(name, "md")) return .markdown;
-    if (std.ascii.eqlIgnoreCase(name, "yml")) return .yaml;
-    if (std.ascii.eqlIgnoreCase(name, "sh")) return .bash;
+    if (is_zon_ext(name)) return .zig;
     if (grammars.known_of_id(name)) |known| {
+        return switch (known) {
+            .builtin => |b| b,
+            .download => null,
+        };
+    }
+    if (grammars.known_of_extension(name)) |known| {
         return switch (known) {
             .builtin => |b| b,
             .download => null,
@@ -182,14 +195,66 @@ pub fn builtin_for_lang_name(name: []const u8) ?grammars.Builtin {
     return null;
 }
 
+const ParseWatch = struct {
+    stop: Stop,
+    ended: ?Stop.Error = null,
+
+    fn parse_progress(state: *ts.ParseState) callconv(.c) bool {
+        const watch: *ParseWatch = @ptrCast(@alignCast(state.payload.?));
+        watch.stop.check() catch |err| {
+            watch.ended = err;
+            return true;
+        };
+        return false;
+    }
+};
+
+fn read_input(
+    payload: ?*anyopaque,
+    byte_index: u32,
+    _: ts.Point,
+    bytes_read: *u32,
+) callconv(.c) [*]const u8 {
+    const source: *const []const u8 = @ptrCast(@alignCast(payload.?));
+    const start = @min(byte_index, source.len);
+    bytes_read.* = @intCast(source.len - start);
+    return source.ptr + start;
+}
+
 /// Parses `source` with `builtin` grammar. Caller must `ts.ts_tree_delete(tree)`.
 pub fn parse_tree(builtin: grammars.Builtin, source: []const u8) ?*ts.Tree {
-    if (source.len > std.math.maxInt(u32)) return null;
+    return parse_tree_with_stop(builtin, source, null);
+}
+
+/// Parses `source` with `builtin` grammar and an optional deadline/cancellation `Stop`.
+/// Caller must `ts.ts_tree_delete(tree)`.
+pub fn parse_tree_with_stop(
+    builtin: grammars.Builtin,
+    source: []const u8,
+    stop: ?Stop,
+) ?*ts.Tree {
+    if (source.len > SOURCE_BYTES_MAX) return null;
     const parser = ts.ts_parser_new() orelse return null;
     defer ts.ts_parser_delete(parser);
     const lang = grammars.builtin_grammar(builtin).language;
     if (!ts.ts_parser_set_language(parser, lang)) return null;
-    return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
+    const s = stop orelse {
+        return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
+    };
+    var watch: ParseWatch = .{ .stop = s };
+    var src = source;
+    const input: ts.Input = .{
+        .payload = @ptrCast(&src),
+        .read = read_input,
+        .encoding = .utf8,
+        .decode = null,
+    };
+    return ts.ts_parser_parse_with_options(
+        parser,
+        null,
+        input,
+        .{ .payload = &watch, .progress_callback = ParseWatch.parse_progress },
+    );
 }
 
 /// Converts `Finder.Def` list into normalized `SymbolRow` slices.
@@ -207,7 +272,7 @@ pub fn extract_symbols(
             .line = def.first,
             .end_line = def.last,
             .name = def.name,
-            .kind = @tagName(def.kind),
+            .kind = def.kind,
             .enclosing = def.parent,
             .signature = sig,
             .text = sig,
@@ -446,14 +511,16 @@ pub fn extract_markdown(
                     std.mem.trimEnd(u8, source[fence_body_start..pos], "\r\n")
                 else
                     "";
-                try code_blocks.append(arena, .{
-                    .path = path,
-                    .line = fence_start_line,
-                    .end_line = line_num,
-                    .lang = fence_lang,
-                    .text = body_end,
-                    .heading = fence_heading,
-                });
+                if (code_blocks.items.len < ROWS_PER_FILE_MAX) {
+                    try code_blocks.append(arena, .{
+                        .path = path,
+                        .line = fence_start_line,
+                        .end_line = line_num,
+                        .lang = fence_lang,
+                        .text = body_end,
+                        .heading = fence_heading,
+                    });
+                }
                 in_fence = false;
             }
             pos = next_pos;
@@ -486,13 +553,15 @@ pub fn extract_markdown(
             stack[h.level] = h.text;
             for (h.level + 1..7) |clear_lvl| stack[clear_lvl] = "";
             current_heading = h.text;
-            try headings.append(arena, .{
-                .path = path,
-                .line = line_num,
-                .level = h.level,
-                .text = h.text,
-                .parent = parent,
-            });
+            if (headings.items.len < ROWS_PER_FILE_MAX) {
+                try headings.append(arena, .{
+                    .path = path,
+                    .line = line_num,
+                    .level = h.level,
+                    .text = h.text,
+                    .parent = parent,
+                });
+            }
             try extract_inline_links(arena, &links, path, line_num, h.text, current_heading);
             pos = next_pos;
             continue;
@@ -504,7 +573,7 @@ pub fn extract_markdown(
     }
 
     // Unclosed fence at EOF
-    if (in_fence) {
+    if (in_fence and code_blocks.items.len < ROWS_PER_FILE_MAX) {
         const body = if (fence_body_start <= source.len)
             std.mem.trimEnd(u8, source[fence_body_start..], "\r\n")
         else
@@ -543,8 +612,24 @@ pub fn extract_pairs(
     const builtin = lang.builtin orelse return &.{};
     const t = tree orelse return &.{};
     switch (builtin) {
-        .json => try extract_json_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t), ""),
-        .yaml => try extract_yaml_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t), ""),
+        .json => try extract_json_pairs(
+            arena,
+            &rows,
+            path,
+            source,
+            ts.ts_tree_root_node(t),
+            "",
+            0,
+        ),
+        .yaml => try extract_yaml_pairs(
+            arena,
+            &rows,
+            path,
+            source,
+            ts.ts_tree_root_node(t),
+            "",
+            0,
+        ),
         .toml => try extract_toml_pairs(arena, &rows, path, source, ts.ts_tree_root_node(t)),
         else => {},
     }
@@ -560,6 +645,20 @@ fn join_key_path(arena: Allocator, prefix: []const u8, key: []const u8) Allocato
     return std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key });
 }
 
+const JSON_NODES = std.StaticStringMap(enum { pair }).initComptime(.{
+    .{ "pair", .pair },
+});
+
+const JSON_VALUE_KINDS = std.StaticStringMap(PairKind).initComptime(.{
+    .{ "string", .string },
+    .{ "number", .number },
+    .{ "true", .boolean },
+    .{ "false", .boolean },
+    .{ "null", .null },
+    .{ "object", .object },
+    .{ "array", .array },
+});
+
 fn extract_json_pairs(
     arena: Allocator,
     rows: *std.ArrayList(PairRow),
@@ -567,16 +666,16 @@ fn extract_json_pairs(
     source: []const u8,
     node: ts.Node,
     prefix: []const u8,
+    depth: u32,
 ) Allocator.Error!void {
-    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
-    const k = ts.kind(node);
-    if (std.mem.eql(u8, k, "pair")) {
+    if (depth >= RECURSION_MAX or rows.items.len >= ROWS_PER_FILE_MAX) return;
+    if (JSON_NODES.has(ts.kind(node))) {
         const key_node = ts.ts_node_child_by_field_name(node, "key", 3);
         const val_node = ts.ts_node_child_by_field_name(node, "value", 5);
         if (!ts.ts_node_is_null(key_node) and !ts.ts_node_is_null(val_node)) {
             const key = try unquote_string(arena, ts.text(key_node, source));
             const key_path = try join_key_path(arena, prefix, key);
-            const val_kind = classify_json_value(ts.kind(val_node));
+            const val_kind = JSON_VALUE_KINDS.get(ts.kind(val_node)) orelse .string;
             const val_text = if (val_kind == .string)
                 try unquote_string(arena, ts.text(val_node, source))
             else
@@ -590,7 +689,7 @@ fn extract_json_pairs(
                 .kind = val_kind,
             });
             if (val_kind == .object or val_kind == .array) {
-                try extract_json_pairs(arena, rows, path, source, val_node, key_path);
+                try extract_json_pairs(arena, rows, path, source, val_node, key_path, depth + 1);
             }
             return;
         }
@@ -598,19 +697,33 @@ fn extract_json_pairs(
     const count = ts.ts_node_named_child_count(node);
     for (0..count) |i| {
         const child = ts.ts_node_named_child(node, @intCast(i));
-        try extract_json_pairs(arena, rows, path, source, child, prefix);
+        try extract_json_pairs(arena, rows, path, source, child, prefix, depth + 1);
     }
 }
 
-fn classify_json_value(kind: []const u8) PairKind {
-    if (std.mem.eql(u8, kind, "string")) return .string;
-    if (std.mem.eql(u8, kind, "number")) return .number;
-    if (std.mem.eql(u8, kind, "true") or std.mem.eql(u8, kind, "false")) return .boolean;
-    if (std.mem.eql(u8, kind, "null")) return .null;
-    if (std.mem.eql(u8, kind, "object")) return .object;
-    if (std.mem.eql(u8, kind, "array")) return .array;
-    return .string;
-}
+const YamlNode = enum {
+    pair,
+    wrapper,
+    object,
+    array,
+    quoted,
+    plain,
+};
+
+const YAML_NODES = std.StaticStringMap(YamlNode).initComptime(.{
+    .{ "block_mapping_pair", .pair },
+    .{ "flow_pair", .pair },
+    .{ "block_node", .wrapper },
+    .{ "flow_node", .wrapper },
+    .{ "block_mapping", .object },
+    .{ "flow_mapping", .object },
+    .{ "block_sequence", .array },
+    .{ "flow_sequence", .array },
+    .{ "double_quote_scalar", .quoted },
+    .{ "single_quote_scalar", .quoted },
+    .{ "block_scalar", .quoted },
+    .{ "plain_scalar", .plain },
+});
 
 fn extract_yaml_pairs(
     arena: Allocator,
@@ -619,10 +732,10 @@ fn extract_yaml_pairs(
     source: []const u8,
     node: ts.Node,
     prefix: []const u8,
+    depth: u32,
 ) Allocator.Error!void {
-    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
-    const k = ts.kind(node);
-    if (std.mem.eql(u8, k, "block_mapping_pair") or std.mem.eql(u8, k, "flow_pair")) {
+    if (depth >= RECURSION_MAX or rows.items.len >= ROWS_PER_FILE_MAX) return;
+    if (YAML_NODES.get(ts.kind(node)) == .pair) {
         const key_node = ts.ts_node_child_by_field_name(node, "key", 3);
         const val_node = ts.ts_node_child_by_field_name(node, "value", 5);
         if (!ts.ts_node_is_null(key_node)) {
@@ -631,7 +744,10 @@ fn extract_yaml_pairs(
             const key_path = try join_key_path(arena, prefix, key);
             if (!ts.ts_node_is_null(val_node)) {
                 const unwrapped = unwrap_yaml_value(val_node);
-                const val_kind = classify_yaml_value(ts.kind(unwrapped), ts.text(unwrapped, source));
+                const val_kind = classify_yaml_value(
+                    ts.kind(unwrapped),
+                    ts.text(unwrapped, source),
+                );
                 const raw_val = std.mem.trim(u8, ts.text(unwrapped, source), " \t\r\n");
                 const val_text = if (val_kind == .string)
                     try unquote_string(arena, raw_val)
@@ -646,7 +762,15 @@ fn extract_yaml_pairs(
                     .kind = val_kind,
                 });
                 if (val_kind == .object or val_kind == .array) {
-                    try extract_yaml_pairs(arena, rows, path, source, val_node, key_path);
+                    try extract_yaml_pairs(
+                        arena,
+                        rows,
+                        path,
+                        source,
+                        val_node,
+                        key_path,
+                        depth + 1,
+                    );
                 }
             } else {
                 try rows.append(arena, .{
@@ -664,7 +788,7 @@ fn extract_yaml_pairs(
     const count = ts.ts_node_named_child_count(node);
     for (0..count) |i| {
         const child = ts.ts_node_named_child(node, @intCast(i));
-        try extract_yaml_pairs(arena, rows, path, source, child, prefix);
+        try extract_yaml_pairs(arena, rows, path, source, child, prefix, depth + 1);
     }
 }
 
@@ -672,8 +796,7 @@ fn unwrap_yaml_value(node: ts.Node) ts.Node {
     var cur = node;
     var depth: u32 = 0;
     while (depth < 6) : (depth += 1) {
-        const k = ts.kind(cur);
-        if (std.mem.eql(u8, k, "block_node") or std.mem.eql(u8, k, "flow_node")) {
+        if (YAML_NODES.get(ts.kind(cur)) == .wrapper) {
             if (ts.ts_node_named_child_count(cur) > 0) {
                 cur = ts.ts_node_named_child(cur, 0);
                 continue;
@@ -685,16 +808,35 @@ fn unwrap_yaml_value(node: ts.Node) ts.Node {
 }
 
 fn classify_yaml_value(kind: []const u8, text: []const u8) PairKind {
-    if (std.mem.eql(u8, kind, "block_mapping") or std.mem.eql(u8, kind, "flow_mapping")) return .object;
-    if (std.mem.eql(u8, kind, "block_sequence") or std.mem.eql(u8, kind, "flow_sequence")) return .array;
-    if (std.mem.eql(u8, kind, "double_quote_scalar") or std.mem.eql(u8, kind, "single_quote_scalar") or
-        std.mem.eql(u8, kind, "block_scalar")) return .string;
-    if (std.mem.eql(u8, kind, "plain_scalar")) {
-        const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        return classify_scalar_text(trimmed);
-    }
+    if (YAML_NODES.get(kind)) |yn| switch (yn) {
+        .object => return .object,
+        .array => return .array,
+        .quoted => return .string,
+        .plain, .pair, .wrapper => {},
+    };
     return classify_scalar_text(std.mem.trim(u8, text, " \t\r\n"));
 }
+
+const TomlNode = enum { table, key, pair, inline_table };
+
+const TOML_NODES = std.StaticStringMap(TomlNode).initComptime(.{
+    .{ "table", .table },
+    .{ "table_array_element", .table },
+    .{ "bare_key", .key },
+    .{ "quoted_key", .key },
+    .{ "dotted_key", .key },
+    .{ "pair", .pair },
+    .{ "inline_table", .inline_table },
+});
+
+const TOML_VALUE_KINDS = std.StaticStringMap(PairKind).initComptime(.{
+    .{ "string", .string },
+    .{ "integer", .number },
+    .{ "float", .number },
+    .{ "boolean", .boolean },
+    .{ "inline_table", .object },
+    .{ "array", .array },
+});
 
 fn extract_toml_pairs(
     arena: Allocator,
@@ -707,23 +849,31 @@ fn extract_toml_pairs(
     for (0..count) |i| {
         if (rows.items.len >= ROWS_PER_FILE_MAX) return;
         const child = ts.ts_node_named_child(root, @intCast(i));
-        const k = ts.kind(child);
-        if (std.mem.eql(u8, k, "table") or std.mem.eql(u8, k, "table_array_element")) {
-            var table_prefix: []const u8 = "";
-            const sub_count = ts.ts_node_named_child_count(child);
-            for (0..sub_count) |j| {
-                const sub = ts.ts_node_named_child(child, @intCast(j));
-                const sk = ts.kind(sub);
-                if (std.mem.eql(u8, sk, "bare_key") or std.mem.eql(u8, sk, "quoted_key") or
-                    std.mem.eql(u8, sk, "dotted_key"))
-                {
-                    table_prefix = std.mem.trim(u8, ts.text(sub, source), " \t\r\n");
-                } else if (std.mem.eql(u8, sk, "pair")) {
-                    try emit_toml_pair(arena, rows, path, source, sub, table_prefix);
+        switch (TOML_NODES.get(ts.kind(child)) orelse continue) {
+            .table => {
+                var table_prefix: []const u8 = "";
+                const sub_count = ts.ts_node_named_child_count(child);
+                for (0..sub_count) |j| {
+                    const sub = ts.ts_node_named_child(child, @intCast(j));
+                    switch (TOML_NODES.get(ts.kind(sub)) orelse continue) {
+                        .key => {
+                            table_prefix = std.mem.trim(u8, ts.text(sub, source), " \t\r\n");
+                        },
+                        .pair => try emit_toml_pair(
+                            arena,
+                            rows,
+                            path,
+                            source,
+                            sub,
+                            table_prefix,
+                            0,
+                        ),
+                        else => {},
+                    }
                 }
-            }
-        } else if (std.mem.eql(u8, k, "pair")) {
-            try emit_toml_pair(arena, rows, path, source, child, "");
+            },
+            .pair => try emit_toml_pair(arena, rows, path, source, child, "", 0),
+            else => {},
         }
     }
 }
@@ -735,8 +885,9 @@ fn emit_toml_pair(
     source: []const u8,
     node: ts.Node,
     prefix: []const u8,
+    depth: u32,
 ) Allocator.Error!void {
-    if (rows.items.len >= ROWS_PER_FILE_MAX) return;
+    if (depth >= RECURSION_MAX or rows.items.len >= ROWS_PER_FILE_MAX) return;
     if (ts.ts_node_named_child_count(node) < 2) return;
     const key_node = ts.ts_node_named_child(node, 0);
     const val_node = ts.ts_node_named_child(node, 1);
@@ -744,7 +895,7 @@ fn emit_toml_pair(
     const key = try unquote_string(arena, raw_key);
     const key_path = try join_key_path(arena, prefix, key);
     const vk = ts.kind(val_node);
-    const val_kind = classify_toml_value(vk);
+    const val_kind = TOML_VALUE_KINDS.get(vk) orelse .string;
     const raw_val = std.mem.trim(u8, ts.text(val_node, source), " \t\r\n");
     const val_text = if (val_kind == .string) try unquote_string(arena, raw_val) else raw_val;
     try rows.append(arena, .{
@@ -755,24 +906,15 @@ fn emit_toml_pair(
         .value = val_text,
         .kind = val_kind,
     });
-    if (std.mem.eql(u8, vk, "inline_table")) {
+    if (TOML_NODES.get(vk) == .inline_table) {
         const sub_count = ts.ts_node_named_child_count(val_node);
         for (0..sub_count) |i| {
             const sub = ts.ts_node_named_child(val_node, @intCast(i));
-            if (std.mem.eql(u8, ts.kind(sub), "pair")) {
-                try emit_toml_pair(arena, rows, path, source, sub, key_path);
+            if (TOML_NODES.get(ts.kind(sub)) == .pair) {
+                try emit_toml_pair(arena, rows, path, source, sub, key_path, depth + 1);
             }
         }
     }
-}
-
-fn classify_toml_value(kind: []const u8) PairKind {
-    if (std.mem.eql(u8, kind, "string")) return .string;
-    if (std.mem.eql(u8, kind, "integer") or std.mem.eql(u8, kind, "float")) return .number;
-    if (std.mem.eql(u8, kind, "boolean")) return .boolean;
-    if (std.mem.eql(u8, kind, "inline_table")) return .object;
-    if (std.mem.eql(u8, kind, "array")) return .array;
-    return .string;
 }
 
 const ZonParser = struct {
@@ -789,7 +931,9 @@ const ZonParser = struct {
                 self.pos += 1;
             } else if (c == ' ' or c == '\t' or c == '\r') {
                 self.pos += 1;
-            } else if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '/') {
+            } else if (c == '/' and self.pos + 1 < self.source.len and
+                self.source[self.pos + 1] == '/')
+            {
                 while (self.pos < self.source.len and self.source[self.pos] != '\n') self.pos += 1;
             } else {
                 break;
@@ -797,9 +941,15 @@ const ZonParser = struct {
         }
     }
 
-    fn parse_root(self: *ZonParser, arena: Allocator, rows: *std.ArrayList(PairRow)) Allocator.Error!void {
+    fn parse_root(
+        self: *ZonParser,
+        arena: Allocator,
+        rows: *std.ArrayList(PairRow),
+    ) Allocator.Error!void {
         self.skip_ws();
-        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '{') {
+        if (self.pos + 1 < self.source.len and
+            self.source[self.pos] == '.' and self.source[self.pos + 1] == '{')
+        {
             self.pos += 2;
             try self.parse_struct_body(arena, rows, "", 0);
         }
@@ -852,7 +1002,9 @@ const ZonParser = struct {
     }
 
     fn parse_key(self: *ZonParser, arena: Allocator) Allocator.Error![]const u8 {
-        if (self.pos + 1 < self.source.len and self.source[self.pos] == '@' and self.source[self.pos + 1] == '"') {
+        if (self.pos + 1 < self.source.len and
+            self.source[self.pos] == '@' and self.source[self.pos + 1] == '"')
+        {
             self.pos += 1;
             const raw = self.scan_quoted();
             return unquote_string(arena, raw);
@@ -881,7 +1033,9 @@ const ZonParser = struct {
         self.skip_ws();
         if (self.pos >= self.source.len) return .{ .text = "", .kind = .null };
         // Nested struct/array `.{ ... }`
-        if (self.pos + 1 < self.source.len and self.source[self.pos] == '.' and self.source[self.pos + 1] == '{') {
+        if (self.pos + 1 < self.source.len and
+            self.source[self.pos] == '.' and self.source[self.pos + 1] == '{')
+        {
             const start = self.pos;
             self.pos += 2;
             const before = rows.items.len;
@@ -900,7 +1054,8 @@ const ZonParser = struct {
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
             if (c == ',' or c == '}' or c == '\n' or c == '\r') break;
-            if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '/') break;
+            if (c == '/' and self.pos + 1 < self.source.len and
+                self.source[self.pos + 1] == '/') break;
             self.pos += 1;
         }
         const raw = std.mem.trim(u8, self.source[start..self.pos], " \t");
@@ -925,9 +1080,16 @@ const ZonParser = struct {
     }
 };
 
+const SCALAR_LITERALS = std.StaticStringMap(PairKind).initComptime(.{
+    .{ "null", .null },
+    .{ "~", .null },
+    .{ "true", .boolean },
+    .{ "false", .boolean },
+});
+
 fn classify_scalar_text(text: []const u8) PairKind {
-    if (text.len == 0 or std.mem.eql(u8, text, "null") or std.mem.eql(u8, text, "~")) return .null;
-    if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false")) return .boolean;
+    if (text.len == 0) return .null;
+    if (SCALAR_LITERALS.get(text)) |k| return k;
     if (is_number_text(text)) return .number;
     return .string;
 }
@@ -942,7 +1104,9 @@ fn is_number_text(s: []const u8) bool {
         const c = s[i];
         if (std.ascii.isDigit(c)) {
             has_digit = true;
-        } else if (c == '.' or c == '_' or c == 'e' or c == 'E' or c == '+' or c == '-' or c == 'x' or c == 'X') {
+        } else if (c == '.' or c == '_' or c == 'e' or c == 'E' or
+            c == '+' or c == '-' or c == 'x' or c == 'X')
+        {
             continue;
         } else {
             return false;
@@ -1003,18 +1167,20 @@ fn extract_inline_links(
     heading: []const u8,
 ) Allocator.Error!void {
     var i: usize = 0;
-    while (i < line.len) {
+    while (i < line.len and links.items.len < ROWS_PER_FILE_MAX) {
         if (line[i] == '[') {
-            // Skip image syntax `![alt](url)`? Keep or include; standard markdown links start at `[`
             if (std.mem.findScalarPos(u8, line, i + 1, ']')) |close_b| {
                 if (close_b + 1 < line.len and line[close_b + 1] == '(') {
                     if (std.mem.findScalarPos(u8, line, close_b + 2, ')')) |close_p| {
                         const label = line[i + 1 .. close_b];
                         const raw_target = std.mem.trim(u8, line[close_b + 2 .. close_p], " \t");
-                        // Strip optional title after space: `[text](url "title")`
-                        const target_end = std.mem.findAny(u8, raw_target, " \t") orelse raw_target.len;
+                        const target_end = std.mem.findAny(
+                            u8,
+                            raw_target,
+                            " \t",
+                        ) orelse raw_target.len;
                         const target = raw_target[0..target_end];
-                        if (target.len > 0) {
+                        if (target.len > 0 and links.items.len < ROWS_PER_FILE_MAX) {
                             try links.append(arena, .{
                                 .path = path,
                                 .line = line_num,
@@ -1034,13 +1200,15 @@ fn extract_inline_links(
                 if (std.mem.startsWith(u8, inside, "http://") or
                     std.mem.startsWith(u8, inside, "https://"))
                 {
-                    try links.append(arena, .{
-                        .path = path,
-                        .line = line_num,
-                        .text = inside,
-                        .target = inside,
-                        .heading = heading,
-                    });
+                    if (links.items.len < ROWS_PER_FILE_MAX) {
+                        try links.append(arena, .{
+                            .path = path,
+                            .line = line_num,
+                            .text = inside,
+                            .target = inside,
+                            .heading = heading,
+                        });
+                    }
                     i = close_a + 1;
                     continue;
                 }
@@ -1054,17 +1222,23 @@ fn extract_inline_links(
 // Code AST classification helpers
 // ---------------------------------------------------------------------------
 
+const CallNodeKind = enum { call, new_expr };
+
+const CALL_NODE_KINDS = std.StaticStringMap(CallNodeKind).initComptime(.{
+    .{ "call_expression", .call },
+    .{ "call", .call },
+    .{ "function_call", .call },
+    .{ "method_invocation", .call },
+    .{ "invocation_expression", .call },
+    .{ "function_call_expression", .call },
+    .{ "member_call_expression", .call },
+    .{ "scoped_call_expression", .call },
+    .{ "macro_invocation", .call },
+    .{ "new_expression", .new_expr },
+});
+
 fn is_call_node(kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "call_expression") or
-        std.mem.eql(u8, kind, "call") or
-        std.mem.eql(u8, kind, "function_call") or
-        std.mem.eql(u8, kind, "method_invocation") or
-        std.mem.eql(u8, kind, "invocation_expression") or
-        std.mem.eql(u8, kind, "function_call_expression") or
-        std.mem.eql(u8, kind, "member_call_expression") or
-        std.mem.eql(u8, kind, "scoped_call_expression") or
-        std.mem.eql(u8, kind, "macro_invocation") or
-        std.mem.eql(u8, kind, "new_expression");
+    return CALL_NODE_KINDS.has(kind);
 }
 
 fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
@@ -1079,28 +1253,24 @@ fn callee_of(node: ts.Node, kind: []const u8, source: []const u8) ?[]const u8 {
     if (ts.ts_node_named_child_count(node) > 0) {
         const first = ts.ts_node_named_child(node, 0);
         const text = std.mem.trim(u8, ts.text(first, source), " \t\r\n");
-        if (text.len > 0 and !std.mem.eql(u8, kind, "new_expression")) return text;
+        if (text.len > 0 and CALL_NODE_KINDS.get(kind) != .new_expr) return text;
     }
     return null;
 }
 
+const STRING_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "string", {} },
+    .{ "string_literal", {} },
+    .{ "multiline_string_literal", {} },
+    .{ "interpreted_string_literal", {} },
+    .{ "raw_string_literal", {} },
+    .{ "template_string", {} },
+    .{ "raw_string", {} },
+    .{ "quoted_string", {} },
+});
+
 fn is_string_node(kind: []const u8) bool {
-    if (std.mem.eql(u8, kind, "string_content") or
-        std.mem.eql(u8, kind, "string_fragment") or
-        std.mem.eql(u8, kind, "string_start") or
-        std.mem.eql(u8, kind, "string_end") or
-        std.mem.eql(u8, kind, "escape_sequence"))
-    {
-        return false;
-    }
-    return std.mem.eql(u8, kind, "string") or
-        std.mem.eql(u8, kind, "string_literal") or
-        std.mem.eql(u8, kind, "multiline_string_literal") or
-        std.mem.eql(u8, kind, "interpreted_string_literal") or
-        std.mem.eql(u8, kind, "raw_string_literal") or
-        std.mem.eql(u8, kind, "template_string") or
-        std.mem.eql(u8, kind, "raw_string") or
-        std.mem.eql(u8, kind, "quoted_string");
+    return STRING_NODE_KINDS.has(kind);
 }
 
 pub fn unquote_string(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -1120,8 +1290,9 @@ pub fn unquote_string(arena: Allocator, raw: []const u8) Allocator.Error![]const
         return out.items;
     }
     // Python triple-quoted strings
-    if (raw.len >= 6 and ((std.mem.startsWith(u8, raw, "\"\"\"") and std.mem.endsWith(u8, raw, "\"\"\"")) or
-        (std.mem.startsWith(u8, raw, "'''") and std.mem.endsWith(u8, raw, "'''"))))
+    if (raw.len >= 6 and
+        ((std.mem.startsWith(u8, raw, "\"\"\"") and std.mem.endsWith(u8, raw, "\"\"\"")) or
+            (std.mem.startsWith(u8, raw, "'''") and std.mem.endsWith(u8, raw, "'''"))))
     {
         return raw[3 .. raw.len - 3];
     }
@@ -1178,25 +1349,38 @@ fn extract_import_node(
 ) Allocator.Error!?ImportRow {
     const start_line = ts.ts_node_start_point(node).row + 1;
     const line_txt = line_text_at_byte(source, ts.ts_node_start_byte(node));
+    const ImportNodeKind = enum {
+        builtin_function,
+        import_spec,
+        use_declaration,
+        import_statement,
+        import_from_statement,
+        preproc_include,
+        function_call,
+        import_declaration,
+        using_directive,
+        namespace_use_declaration,
+        call,
+    };
+    const import_kind = std.meta.stringToEnum(ImportNodeKind, kind) orelse return null;
+    const RequireCallee = enum { require, require_relative };
     switch (builtin) {
         .zig => {
-            if (std.mem.eql(u8, kind, "builtin_function")) {
-                const raw = ts.text(node, source);
-                if (!std.mem.startsWith(u8, raw, "@import")) return null;
-                const target = try first_string_child(arena, node, source) orelse return null;
-                const alias = zig_import_alias(node, source);
-                return .{
-                    .path = path,
-                    .line = start_line,
-                    .target = target,
-                    .alias = alias,
-                    .text = line_txt,
-                };
-            }
-            return null;
+            if (import_kind != .builtin_function) return null;
+            const raw = ts.text(node, source);
+            if (!std.mem.startsWith(u8, raw, "@import")) return null;
+            const target = try first_string_child(arena, node, source) orelse return null;
+            const alias = zig_import_alias(node, source);
+            return .{
+                .path = path,
+                .line = start_line,
+                .target = target,
+                .alias = alias,
+                .text = line_txt,
+            };
         },
         .go => {
-            if (!std.mem.eql(u8, kind, "import_spec")) return null;
+            if (import_kind != .import_spec) return null;
             const path_node = ts.ts_node_child_by_field_name(node, "path", 4);
             if (ts.ts_node_is_null(path_node)) return null;
             const name_node = ts.ts_node_child_by_field_name(node, "name", 4);
@@ -1209,9 +1393,12 @@ fn extract_import_node(
             };
         },
         .rust => {
-            if (!std.mem.eql(u8, kind, "use_declaration")) return null;
+            if (import_kind != .use_declaration) return null;
             const arg = ts.ts_node_child_by_field_name(node, "argument", 8);
-            const raw = if (!ts.ts_node_is_null(arg)) ts.text(arg, source) else ts.text(node, source);
+            const raw = if (!ts.ts_node_is_null(arg))
+                ts.text(arg, source)
+            else
+                ts.text(node, source);
             return .{
                 .path = path,
                 .line = start_line,
@@ -1221,9 +1408,12 @@ fn extract_import_node(
             };
         },
         .python => {
-            if (std.mem.eql(u8, kind, "import_statement")) {
+            if (import_kind == .import_statement) {
                 const name_n = ts.ts_node_child_by_field_name(node, "name", 4);
-                const raw = if (!ts.ts_node_is_null(name_n)) ts.text(name_n, source) else ts.text(node, source);
+                const raw = if (!ts.ts_node_is_null(name_n))
+                    ts.text(name_n, source)
+                else
+                    ts.text(node, source);
                 return .{
                     .path = path,
                     .line = start_line,
@@ -1232,9 +1422,12 @@ fn extract_import_node(
                     .text = line_txt,
                 };
             }
-            if (std.mem.eql(u8, kind, "import_from_statement")) {
+            if (import_kind == .import_from_statement) {
                 const mod = ts.ts_node_child_by_field_name(node, "module_name", 11);
-                const raw = if (!ts.ts_node_is_null(mod)) ts.text(mod, source) else ts.text(node, source);
+                const raw = if (!ts.ts_node_is_null(mod))
+                    ts.text(mod, source)
+                else
+                    ts.text(node, source);
                 return .{
                     .path = path,
                     .line = start_line,
@@ -1246,7 +1439,7 @@ fn extract_import_node(
             return null;
         },
         .javascript, .typescript, .tsx => {
-            if (!std.mem.eql(u8, kind, "import_statement")) return null;
+            if (import_kind != .import_statement) return null;
             const src_n = ts.ts_node_child_by_field_name(node, "source", 6);
             if (ts.ts_node_is_null(src_n)) return null;
             return .{
@@ -1258,7 +1451,7 @@ fn extract_import_node(
             };
         },
         .c, .cpp => {
-            if (!std.mem.eql(u8, kind, "preproc_include")) return null;
+            if (import_kind != .preproc_include) return null;
             const path_n = ts.ts_node_child_by_field_name(node, "path", 4);
             if (ts.ts_node_is_null(path_n)) return null;
             const raw = std.mem.trim(u8, ts.text(path_n, source), " \t\"<>");
@@ -1271,9 +1464,9 @@ fn extract_import_node(
             };
         },
         .lua => {
-            if (!std.mem.eql(u8, kind, "function_call")) return null;
+            if (import_kind != .function_call) return null;
             const callee = callee_of(node, kind, source) orelse return null;
-            if (!std.mem.eql(u8, callee, "require")) return null;
+            if (std.meta.stringToEnum(RequireCallee, callee) != .require) return null;
             const target = try first_string_child(arena, node, source) orelse return null;
             return .{
                 .path = path,
@@ -1284,7 +1477,7 @@ fn extract_import_node(
             };
         },
         .java => {
-            if (!std.mem.eql(u8, kind, "import_declaration")) return null;
+            if (import_kind != .import_declaration) return null;
             return .{
                 .path = path,
                 .line = start_line,
@@ -1294,7 +1487,7 @@ fn extract_import_node(
             };
         },
         .csharp => {
-            if (!std.mem.eql(u8, kind, "using_directive")) return null;
+            if (import_kind != .using_directive) return null;
             return .{
                 .path = path,
                 .line = start_line,
@@ -1304,7 +1497,7 @@ fn extract_import_node(
             };
         },
         .php => {
-            if (!std.mem.eql(u8, kind, "namespace_use_declaration")) return null;
+            if (import_kind != .namespace_use_declaration) return null;
             return .{
                 .path = path,
                 .line = start_line,
@@ -1314,11 +1507,9 @@ fn extract_import_node(
             };
         },
         .ruby => {
-            if (!std.mem.eql(u8, kind, "call")) return null;
+            if (import_kind != .call) return null;
             const callee = callee_of(node, kind, source) orelse return null;
-            if (!std.mem.eql(u8, callee, "require") and !std.mem.eql(u8, callee, "require_relative")) {
-                return null;
-            }
+            if (std.meta.stringToEnum(RequireCallee, callee) == null) return null;
             const target = try first_string_child(arena, node, source) orelse return null;
             return .{
                 .path = path,
@@ -1332,7 +1523,11 @@ fn extract_import_node(
     }
 }
 
-fn first_string_child(arena: Allocator, node: ts.Node, source: []const u8) Allocator.Error!?[]const u8 {
+fn first_string_child(
+    arena: Allocator,
+    node: ts.Node,
+    source: []const u8,
+) Allocator.Error!?[]const u8 {
     var cursor = ts.ts_tree_cursor_new(node);
     defer ts.ts_tree_cursor_delete(&cursor);
     var visited: u32 = 0;
@@ -1350,15 +1545,23 @@ fn first_string_child(arena: Allocator, node: ts.Node, source: []const u8) Alloc
     return null;
 }
 
+const ZIG_ALIAS_NODES = std.StaticStringMap(enum {
+    variable_declaration,
+    identifier,
+}).initComptime(.{
+    .{ "variable_declaration", .variable_declaration },
+    .{ "identifier", .identifier },
+});
+
 fn zig_import_alias(node: ts.Node, source: []const u8) []const u8 {
     var cur = ts.ts_node_parent(node);
     var depth: u32 = 0;
     while (!ts.ts_node_is_null(cur) and depth < 4) : (depth += 1) {
-        if (std.mem.eql(u8, ts.kind(cur), "variable_declaration")) {
+        if (ZIG_ALIAS_NODES.get(ts.kind(cur)) == .variable_declaration) {
             const count = ts.ts_node_named_child_count(cur);
             for (0..count) |i| {
                 const ch = ts.ts_node_named_child(cur, @intCast(i));
-                if (std.mem.eql(u8, ts.kind(ch), "identifier")) {
+                if (ZIG_ALIAS_NODES.get(ts.kind(ch)) == .identifier) {
                     return ts.text(ch, source);
                 }
             }
@@ -1369,13 +1572,17 @@ fn zig_import_alias(node: ts.Node, source: []const u8) []const u8 {
     return "";
 }
 
+const IDENT_NODE_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{ "identifier", {} },
+    .{ "type_identifier", {} },
+    .{ "field_identifier", {} },
+    .{ "property_identifier", {} },
+    .{ "constant", {} },
+    .{ "shorthand_field_identifier", {} },
+});
+
 fn is_identifier_kind(kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "identifier") or
-        std.mem.eql(u8, kind, "type_identifier") or
-        std.mem.eql(u8, kind, "field_identifier") or
-        std.mem.eql(u8, kind, "property_identifier") or
-        std.mem.eql(u8, kind, "constant") or
-        std.mem.eql(u8, kind, "shorthand_field_identifier");
+    return IDENT_NODE_KINDS.has(kind);
 }
 
 fn classify_ref(node: ts.Node, defs: []const Finder.Def, line: u32, name: []const u8) RefKind {
@@ -1481,27 +1688,28 @@ pub fn fallback_extract_symbols(
     return rows.items;
 }
 
-const GenericDef = struct { kind: []const u8, name: []const u8 };
+const GenericDef = struct { kind: Finder.DefKind, name: []const u8 };
 
 fn generic_def_name(line: []const u8) ?GenericDef {
-    const prefixes = [_]struct { kw: []const u8, kind: []const u8 }{
-        .{ .kw = "public func ", .kind = "function" },
-        .{ .kw = "private func ", .kind = "function" },
-        .{ .kw = "func ", .kind = "function" },
-        .{ .kw = "fun ", .kind = "function" },
-        .{ .kw = "fn ", .kind = "function" },
-        .{ .kw = "def ", .kind = "function" },
-        .{ .kw = "class ", .kind = "type" },
-        .{ .kw = "struct ", .kind = "type" },
-        .{ .kw = "enum ", .kind = "type" },
-        .{ .kw = "protocol ", .kind = "type" },
-        .{ .kw = "interface ", .kind = "type" },
+    const prefixes = [_]struct { kw: []const u8, kind: Finder.DefKind }{
+        .{ .kw = "public func ", .kind = .function },
+        .{ .kw = "private func ", .kind = .function },
+        .{ .kw = "func ", .kind = .function },
+        .{ .kw = "fun ", .kind = .function },
+        .{ .kw = "fn ", .kind = .function },
+        .{ .kw = "def ", .kind = .function },
+        .{ .kw = "class ", .kind = .type },
+        .{ .kw = "struct ", .kind = .type },
+        .{ .kw = "enum ", .kind = .type },
+        .{ .kw = "protocol ", .kind = .type },
+        .{ .kw = "interface ", .kind = .type },
     };
     for (prefixes) |p| {
         if (std.mem.startsWith(u8, line, p.kw)) {
             const rest = std.mem.trimStart(u8, line[p.kw.len..], " \t");
             var end: usize = 0;
-            while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
+            while (end < rest.len and
+                (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
             if (end > 0) return .{ .kind = p.kind, .name = rest[0..end] };
         }
     }
@@ -1529,7 +1737,9 @@ pub fn fallback_extract_calls(
                 while (start > 0 and (std.ascii.isAlphanumeric(line[start - 1]) or
                     line[start - 1] == '_' or line[start - 1] == '.')) start -= 1;
                 const cand = line[start..i];
-                if (cand.len >= 2 and !is_control_keyword(cand) and generic_def_name(line) == null) {
+                if (cand.len >= 2 and !is_control_keyword(cand) and
+                    generic_def_name(line) == null)
+                {
                     try rows.append(arena, .{
                         .path = path,
                         .line = line_num,
@@ -1545,10 +1755,20 @@ pub fn fallback_extract_calls(
     return rows.items;
 }
 
+const CONTROL_KEYWORDS = std.StaticStringMap(void).initComptime(.{
+    .{ "if", {} },
+    .{ "for", {} },
+    .{ "while", {} },
+    .{ "switch", {} },
+    .{ "return", {} },
+    .{ "catch", {} },
+    .{ "guard", {} },
+    .{ "sizeof", {} },
+    .{ "typeof", {} },
+});
+
 fn is_control_keyword(s: []const u8) bool {
-    const kws = [_][]const u8{ "if", "for", "while", "switch", "return", "catch", "guard", "sizeof", "typeof" };
-    for (kws) |kw| if (std.mem.eql(u8, s, kw)) return true;
-    return false;
+    return CONTROL_KEYWORDS.has(s);
 }
 
 pub fn fallback_extract_strings(
@@ -1669,7 +1889,8 @@ pub fn fallback_extract_refs(
             while (i < line.len and rows.items.len < ROWS_PER_FILE_MAX) {
                 if (std.ascii.isAlphabetic(line[i]) or line[i] == '_') {
                     const start = i;
-                    while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
+                    while (i < line.len and
+                        (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
                     const ident = line[start..i];
                     if (ident.len >= 2) {
                         try rows.append(arena, .{
@@ -1752,7 +1973,8 @@ test "universal: Zig code entities (calls, strings, comments, imports, refs)" {
     var saw_msg_use = false;
     for (refs) |r| {
         if (std.mem.eql(u8, r.name, "greet") and r.kind == .definition) saw_greet_def = true;
-        if (std.mem.eql(u8, r.name, "msg") and std.mem.eql(u8, r.enclosing, "greet")) saw_msg_use = true;
+        if (std.mem.eql(u8, r.name, "msg") and
+            std.mem.eql(u8, r.enclosing, "greet")) saw_msg_use = true;
     }
     try std.testing.expect(saw_greet_def);
     try std.testing.expect(saw_msg_use);
@@ -1804,7 +2026,13 @@ test "universal: pairs across JSON, YAML, TOML, and Zig ZON" {
         const src = "{\"server\": {\"port\": 8080, \"tls\": true}}";
         const tree = parse_tree(.json, src) orelse return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
-        const pairs = try extract_pairs(arena, "cfg.json", src, tree, language_for_path("cfg.json"));
+        const pairs = try extract_pairs(
+            arena,
+            "cfg.json",
+            src,
+            tree,
+            language_for_path("cfg.json"),
+        );
         var found_port = false;
         for (pairs) |p| {
             if (std.mem.eql(u8, p.key_path, "server.port")) {
@@ -1821,7 +2049,13 @@ test "universal: pairs across JSON, YAML, TOML, and Zig ZON" {
         const src = "server:\n  port: 9090\n  host: localhost\n";
         const tree = parse_tree(.yaml, src) orelse return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
-        const pairs = try extract_pairs(arena, "cfg.yaml", src, tree, language_for_path("cfg.yaml"));
+        const pairs = try extract_pairs(
+            arena,
+            "cfg.yaml",
+            src,
+            tree,
+            language_for_path("cfg.yaml"),
+        );
         var found_port = false;
         var found_host = false;
         for (pairs) |p| {
@@ -1845,7 +2079,13 @@ test "universal: pairs across JSON, YAML, TOML, and Zig ZON" {
         const src = "[server]\nport = 7070\nenabled = true\n";
         const tree = parse_tree(.toml, src) orelse return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
-        const pairs = try extract_pairs(arena, "cfg.toml", src, tree, language_for_path("cfg.toml"));
+        const pairs = try extract_pairs(
+            arena,
+            "cfg.toml",
+            src,
+            tree,
+            language_for_path("cfg.toml"),
+        );
         var found_port = false;
         for (pairs) |p| {
             if (std.mem.eql(u8, p.key_path, "server.port")) {
@@ -1859,10 +2099,17 @@ test "universal: pairs across JSON, YAML, TOML, and Zig ZON" {
 
     // Zig ZON
     {
-        const src = ".{\n    .server = .{\n        .port = 6060,\n        .name = \"ymir\",\n    },\n}\n";
+        const src =
+            ".{\n    .server = .{\n        .port = 6060,\n        .name = \"ymir\",\n    },\n}\n";
         const tree = parse_tree(.zig, src) orelse return error.TestUnexpectedResult;
         defer ts.ts_tree_delete(tree);
-        const pairs = try extract_pairs(arena, "build.zig.zon", src, tree, language_for_path("build.zig.zon"));
+        const pairs = try extract_pairs(
+            arena,
+            "build.zig.zon",
+            src,
+            tree,
+            language_for_path("build.zig.zon"),
+        );
         var found_port = false;
         var found_name = false;
         for (pairs) |p| {
