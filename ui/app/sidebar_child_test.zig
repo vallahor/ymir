@@ -1929,3 +1929,57 @@ test "sidebar dependent: background session keeps finished parent with live revi
     try T.expect(!s.shown("child_1_0"));
     try T.expect(!s.shown("child_1_1"));
 }
+
+test "sidebar session switch: leaving a session preserves live subagents and live updates" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "sess_a", .title = "Session A", .status = .idle },
+        .{ .id = "sess_b", .title = "Session B", .status = .idle },
+    });
+    try s.app.set_current("sess_a");
+    try s.app.update_subagent(.{
+        .session = "sub_live",
+        .state = "running",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Build fix",
+        .started_ms = 1_000,
+    });
+    try s.frame();
+    _ = try s.text_box("child_0_0", "Build fix");
+
+    // Switching away flushes sess_a's live subagents into the background roster.
+    try s.app.switch_session("sess_b", .existing);
+    try s.frame();
+    try T.expectEqual(@as(u32, 1), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+
+    // Background subagent.updated adds a second live subagent and updates the first in place.
+    try s.app.update_background_subagent("sess_a", .{
+        .session = "sub_live",
+        .state = "sleeping",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Build fix",
+    });
+    try s.app.update_background_subagent("sess_a", .{
+        .session = "sub_second",
+        .state = "queued",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Lint pass",
+    });
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+    _ = try s.text_box("child_0_1", "Lint pass");
+
+    // Seeding back when returning to sess_a restores both rows immediately.
+    try s.app.switch_session("sess_a", .existing);
+    s.app.seed_subagents_from_background("sess_a");
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+    _ = try s.text_box("child_0_1", "Lint pass");
+}

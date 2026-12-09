@@ -222,14 +222,14 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     if (partial) app.composer.set_notice(.info, "Subagent list is partial", .{});
 }
 
-/// The rosters of the page's sessions and of the sessions no group lists any more go; the
-/// sessions of the other groups keep their rows.
+/// The rosters of sessions with a fresh reply in `page` and of sessions no group lists any more
+/// go; sessions whose roster reply was not received keep their cached rows.
 fn drop_group_rosters(app: *App, page: *const SessionPage) void {
     const background = &app.side.background;
     var index: u32 = 0;
     while (index < background.owner_count) {
         const owner = background.owners[index].get();
-        if (app.find_session(owner) != null and !page_lists(page, owner)) {
+        if (app.find_session(owner) != null and !page_received(page, owner)) {
             index += 1;
             continue;
         }
@@ -237,9 +237,10 @@ fn drop_group_rosters(app: *App, page: *const SessionPage) void {
     }
 }
 
-fn page_lists(page: *const SessionPage, id: []const u8) bool {
-    for (page.sessions) |summary| {
-        if (std.mem.eql(u8, summary.id, id)) return true;
+fn page_received(page: *const SessionPage, id: []const u8) bool {
+    const limit = @min(page.sessions.len, Rosters.OWNERS_MAX);
+    for (page.sessions[0..limit], 0..) |summary, index| {
+        if (std.mem.eql(u8, summary.id, id)) return page.received[index];
     }
     return false;
 }
@@ -271,9 +272,11 @@ fn replace_roster(app: *App, owner: []const u8, rows: []const wire.SubagentInfo)
         if (view) |found| &app.views.items[found].dismissed else &.{};
     app.side.background.append(owner, rows, dismissed) catch {
         app.composer.set_notice(.info, "Subagent list is partial", .{});
+        app.side.forest_cache.invalidate();
         return;
     };
     if (view) |found| app.views.items[found].dismissed.load_background(rows);
+    app.side.forest_cache.invalidate();
 }
 
 /// The first page of the project's sessions, newest first.
@@ -331,7 +334,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     var left_rows: ?[]const wire.SubagentInfo = null;
     if (app.current()) |current| {
         left = try arena.dupe(u8, current);
-        left_rows = try left_roster(client, arena, current);
+        left_rows = try left_roster(client, arena, app.btw.parent_of(current));
     }
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
@@ -349,7 +352,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     try state_file.add_project(app.gpa, &app.ui_state, root);
     const group = try sidebar.add_project_group(app, root);
     try install_group(app, page, group);
-    if (left) |before| if (left_rows) |rows| replace_roster(app, before, rows);
+    if (left) |before| if (left_rows) |rows| replace_roster(app, app.btw.parent_of(before), rows);
     enter_folder(app, root, draft_key);
     adopted = true;
 }
@@ -915,7 +918,15 @@ fn open_session(
         );
         subagents = list.subagents;
     }
-    if (same_owner or subagents.len > 0) {
+    app.subagents_refresh_due = false;
+    if (details == .background and subagents.len == 0) {
+        if (app.subagents.count == 0 and app.subagents.need_you_kept == 0 and
+            app.subagents.counts.more == 0 and app.subagents.counts.need_you == 0)
+        {
+            app.seed_subagents_from_background(subagent_owner);
+        }
+        app.subagents_refresh_due = true;
+    } else if (same_owner or subagents.len > 0) {
         if (app.load_subagents(subagents)) {
             app.composer.set_notice(.info, "Subagent list is partial", .{});
         }
@@ -927,8 +938,9 @@ fn open_session(
 }
 
 /// The left session goes on in the background (src/gui/app_sessions.odin:251 show_open): its
-/// subscription stays while it is one of the `RELEASE_KEEP` most recent views or a queue
-/// watches it. The view that a switch moved out of that set lets its subscription go.
+/// subscription stays while it is one of the `RELEASE_KEEP` most recent views, a queue watches
+/// it, or it owns live subagents. The view that a switch moved out of that set lets its
+/// subscription go.
 fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) Error!void {
     const keep = @import("session_views.zig").RELEASE_KEEP;
     if (!kept_subscribed(app, before, keep)) try client.unsubscribe(arena, before);
@@ -942,6 +954,7 @@ fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) E
 
 fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
     if (app.queues.slot_for(id)) |slot| if (slot.watching) return true;
+    if (app.side.background.has_live(id)) return true;
     const at = app.view_index(id) orelse return false;
     return at < keep;
 }
@@ -1209,7 +1222,10 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     if (!client.is_snapshot_hydrated(id)) {
         try begin_session_read_async(app, client, id);
     }
-    if (app.subagents.count == 0 and client.serves(.@"subagents/list")) {
+    if ((app.subagents_refresh_due or app.subagents.count == 0) and
+        client.serves(.@"subagents/list"))
+    {
+        app.subagents_refresh_due = false;
         try begin_subagents_list_async(app, client, app.btw.parent_of(id), id);
     }
     app.offer_grammars();
@@ -3854,8 +3870,17 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .request, .unknown => return .ignored,
     };
     if (event.type == .@"turn.started") app.btw.mark_used(event.session);
-    const id = app.current() orelse return .ignored;
+    const id = app.current() orelse return apply_parked(app, scratch, event);
     if (!std.mem.eql(u8, event.session, id)) {
+        if (event.type == .@"subagent.updated" and
+            std.mem.eql(u8, event.session, app.btw.parent_of(id)))
+        {
+            const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            app.update_subagent(data) catch
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+            return .applied;
+        }
         const subagent = app.subagents.find(event.session) orelse {
             if (app.subagents.find_need_you(event.session) != null) {
                 switch (event.type) {
@@ -4101,6 +4126,12 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
                 return .ignored;
             if (data.title) |title| app.set_session_title(event.session, title);
         },
+        .@"subagent.updated" => {
+            const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            app.update_background_subagent(app.btw.parent_of(event.session), data) catch
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+        },
         .@"turn.started" => {
             q.due = false;
             app.set_status(event.session, .running);
@@ -4171,6 +4202,18 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
             if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
             app.set_status(event.session, .interrupted);
         },
+        .@"subagent.updated" => {
+            const owner = app.btw.parent_of(event.session);
+            if (app.find_session(owner) == null and app.view_index(owner) == null and
+                app.side.background.range(owner).count == 0)
+            {
+                return .ignored;
+            }
+            const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
+                return .ignored;
+            app.update_background_subagent(owner, data) catch
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+        },
         else => return .ignored,
     }
     return .applied;
@@ -4205,7 +4248,6 @@ fn cancel_session_async(client: *Client) void {
         .subagent_diff,
         .session_read,
         .settings_read,
-        .subagents_list,
         .queue_list,
         .commands_list,
         .session_stats,
@@ -4261,6 +4303,7 @@ fn begin_subagents_list_async(
     current_id: []const u8,
 ) Error!void {
     if (client.has_async_tag(.subagents_list, owner)) return;
+    app.subagents_list_epoch = app.subagent_event_epoch;
     _ = client.begin_async(
         .subagents_list,
         .@"subagents/list",
@@ -4430,13 +4473,16 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                     changed = true;
                     continue;
                 };
+                const owner = tag;
                 const expected = if (aux.len > 0) aux else tag;
-                if (app.current()) |cur| if (std.mem.eql(u8, cur, expected)) {
-                    if (app.load_subagents(list.subagents)) {
-                        app.composer.set_notice(.info, "Subagent list is partial", .{});
-                    }
-                    changed = true;
-                };
+                const is_current_owner = if (app.current()) |cur|
+                    std.mem.eql(u8, cur, expected) or
+                        std.mem.eql(u8, app.btw.parent_of(cur), owner)
+                else
+                    false;
+                const stale = app.subagent_event_epoch != app.subagents_list_epoch;
+                apply_subagents_list(app, owner, list.subagents, is_current_owner, stale);
+                changed = true;
             },
             .queue_list => {
                 const list = client.take_async(arena, view.id, .@"queue/list") catch |err| {
@@ -4803,10 +4849,51 @@ pub fn mark_disconnected(app: *App, client: *Client) void {
     freeze_deliveries(app);
 }
 
+fn apply_subagents_list(
+    app: *App,
+    owner: []const u8,
+    rows: []const wire.SubagentInfo,
+    is_current_owner: bool,
+    stale: bool,
+) void {
+    if (!stale) {
+        if (is_current_owner) {
+            if (app.load_subagents(rows)) {
+                app.composer.set_notice(.info, "Subagent list is partial", .{});
+            }
+        } else if (owner.len > 0) {
+            replace_roster(app, owner, rows);
+        }
+        return;
+    }
+    var partial = false;
+    if (is_current_owner) {
+        for (rows) |row| {
+            if (app.subagents.find(row.session)) |existing| {
+                if (app.subagents.states[@backingInt(existing)].is_live()) continue;
+            }
+            app.update_subagent(row) catch {
+                partial = true;
+            };
+        }
+    } else if (owner.len > 0) {
+        for (rows) |row| {
+            if (app.side.background.find_state(owner, row.session)) |existing| {
+                if (existing.is_live()) continue;
+            }
+            app.update_background_subagent(owner, row) catch {
+                partial = true;
+            };
+        }
+    }
+    if (partial) app.composer.set_notice(.info, "Subagent list is partial", .{});
+}
+
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
     app.open_details = null;
     app.open_palette_due = false;
+    app.subagents_refresh_due = false;
     app.diff.request = null;
     app.status.usage.connected(false);
     app.card.answered = false;

@@ -615,6 +615,9 @@ pub const App = struct {
     pending_git_action: ?git_panel.Action = null,
     open_details: ?session_views.Id = null,
     open_palette_due: bool = false,
+    subagents_refresh_due: bool = false,
+    subagent_event_epoch: u64 = 0,
+    subagents_list_epoch: u64 = 0,
     diff_pending: bool = false,
     /// The last Git answer of each project, held against the first answer back there.
     /// The file of a turn card row to open when the turn's recorded edits arrive.
@@ -1154,8 +1157,16 @@ pub const App = struct {
         return app.views.items.len - 1;
     }
 
+    fn current_subagent_dismissed(app: *App) *subagent_tabs.Dismissals {
+        if (app.current()) |cur| {
+            const owner = app.btw.parent_of(cur);
+            if (app.view_index(owner)) |idx| return &app.views.items[idx].dismissed;
+        }
+        return &app.views.items[0].dismissed;
+    }
+
     pub fn load_subagents(app: *App, rows: []const wire.SubagentInfo) bool {
-        const dismissed = &app.views.items[0].dismissed;
+        const dismissed = app.current_subagent_dismissed();
         const partial = app.subagents.load(rows, dismissed);
         app.side.forest_cache.invalidate();
         app.restore_subagent_order();
@@ -1164,12 +1175,52 @@ pub const App = struct {
     }
 
     pub fn update_subagent(app: *App, row: wire.SubagentUpdatedData) subagent_tabs.Error!void {
+        app.subagent_event_epoch += 1;
         try app.subagents.update(row);
         app.side.forest_cache.invalidate();
         // A subagent past the slots only changes the counts.
         const subagent = app.subagents.find(row.session) orelse return;
-        const dismissed = &app.views.items[0].dismissed;
+        const dismissed = app.current_subagent_dismissed();
         dismissed.update(&app.subagents, subagent);
+    }
+
+    /// Flushes the active session's `subagents` into `side.background` under `owner` before
+    /// switching away so live rows stay visible in the sidebar.
+    pub fn stash_subagents(app: *App, owner: []const u8) void {
+        if (app.subagents.count == 0 and app.subagents.need_you_kept == 0 and
+            app.subagents.counts.more == 0 and app.subagents.counts.need_you == 0 and
+            app.subagents_refresh_due)
+        {
+            return;
+        }
+        const dismissed: *const subagent_tabs.Dismissals =
+            if (app.view_index(owner)) |found| &app.views.items[found].dismissed else &.{};
+        app.side.background.stash(owner, &app.subagents, dismissed) catch {
+            app.composer.set_notice(.info, "Subagent list is partial", .{});
+        };
+        app.side.forest_cache.invalidate();
+    }
+
+    /// Seeds `subagents` from cached `side.background` rows for `owner` while async refresh runs.
+    pub fn seed_subagents_from_background(app: *App, owner: []const u8) void {
+        app.subagents.seed_from_background(&app.side.background, owner);
+        app.side.forest_cache.invalidate();
+        app.restore_subagent_order();
+    }
+
+    /// Applies one `subagent.updated` payload to a background/parked owner's sidebar roster.
+    pub fn update_background_subagent(
+        app: *App,
+        owner: []const u8,
+        row: wire.SubagentUpdatedData,
+    ) subagent_tabs.Error!void {
+        app.subagent_event_epoch += 1;
+        const view = app.view_index(owner);
+        if (view) |found| app.views.items[found].dismissed.update_row(row);
+        const dismissed: *const subagent_tabs.Dismissals =
+            if (view) |found| &app.views.items[found].dismissed else &.{};
+        try app.side.background.upsert(owner, row, dismissed);
+        app.side.forest_cache.invalidate();
     }
 
     fn sweep_subagents(app: *App, ctx: *Context) Allocator.Error!void {
@@ -1935,6 +1986,7 @@ pub const App = struct {
         if (app.find_session(id)) |idx| {
             if (app.session_status(idx) == .running) return false;
         }
+        if (app.side.background.has_live(id)) return false;
         return true;
     }
 
@@ -2328,9 +2380,12 @@ pub const App = struct {
             else
                 false;
             const kept_subagents = if (same_root) app.subagents else null;
-            if (app.current() != null) {
-                if (!same_root and !app.order_pending) {
-                    try app.views.items[0].keep(app.gpa, &app.subagents);
+            if (app.current()) |old| {
+                if (!same_root) {
+                    if (!app.order_pending) {
+                        try app.views.items[0].keep(app.gpa, &app.subagents);
+                    }
+                    app.stash_subagents(app.btw.parent_of(old));
                 }
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
@@ -2624,6 +2679,7 @@ pub const App = struct {
             try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
         }
         errdefer comptime unreachable;
+        if (app.current()) |old| app.stash_subagents(app.btw.parent_of(old));
         app.save_session_panel_keep();
         app.order_pending = false;
         app.shell_item_len = 0;
@@ -2672,6 +2728,7 @@ pub const App = struct {
         app.files.open_len = 0;
         app.crumb_title_len = 0;
         app.subagents = .{};
+        app.subagents_refresh_due = false;
         app.crumb_menu = .{};
         app.continuation.clear();
         app.agent_exited = false;
