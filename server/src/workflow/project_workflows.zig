@@ -60,6 +60,38 @@ pub const Refusal = struct {
     }
 };
 
+/// A validated and confined `.ymir/workflows/<name>.lua` path resolved without reading bytes.
+pub const ResolvedProjectPath = struct {
+    name: []u8,
+    rel_path: []u8,
+    real_ws: [:0]u8,
+    real_target: [:0]u8,
+
+    pub fn deinit(self: *ResolvedProjectPath, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.rel_path);
+        gpa.free(self.real_ws);
+        gpa.free(self.real_target);
+        self.* = undefined;
+    }
+};
+
+/// Outcome of resolving and confining a named project workflow path before reading bytes.
+pub const ResolvePathResult = union(enum) {
+    ok: ResolvedProjectPath,
+    not_found,
+    refused: Refusal,
+
+    pub fn deinit(self: *ResolvePathResult, gpa: Allocator) void {
+        switch (self.*) {
+            .ok => |*resolved| resolved.deinit(gpa),
+            .not_found => {},
+            .refused => |*refusal| refusal.deinit(gpa),
+        }
+        self.* = .not_found;
+    }
+};
+
 /// Outcome of loading one named project workflow from `<workspace>/.ymir/workflows/<name>.lua`.
 pub const LoadResult = union(enum) {
     ok: LoadedWorkflow,
@@ -128,35 +160,36 @@ pub fn validate_lua_syntax(gpa: Allocator, code: []const u8) error{OutOfMemory}!
     return try gpa.dupe(u8, msg);
 }
 
-/// Loads and validates `<workspace>/.ymir/workflows/<name>.lua`.
-/// Validates the name before touching the filesystem and enforces strict symlink containment.
-pub fn load_project_workflow(
+/// Validates `name` and confines `<workspace>/.ymir/workflows/<name>.lua` inside the workspace
+/// without reading file bytes or parsing Lua.
+pub fn resolve_project_workflow_path(
     gpa: Allocator,
     io: std.Io,
     workspace: []const u8,
     name: []const u8,
-) error{OutOfMemory}!LoadResult {
+) error{OutOfMemory}!ResolvePathResult {
     if (validate_name(name)) |kind| {
-        return make_refused(gpa, kind, try name_refusal_detail(gpa, kind, name));
+        return .{ .refused = .{
+            .kind = kind,
+            .detail = try name_refusal_detail(gpa, kind, name),
+        } };
     }
     if (workspace.len == 0) {
-        return make_refused(
-            gpa,
-            .outside_root,
-            try gpa.dupe(u8, "workspace root path is empty"),
-        );
+        return .{ .refused = .{
+            .kind = .outside_root,
+            .detail = try gpa.dupe(u8, "workspace root path is empty"),
+        } };
     }
 
     const cwd = std.Io.Dir.cwd();
     const real_ws = cwd.realPathFileAlloc(io, workspace, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return make_refused(
-            gpa,
-            .io_error,
-            try gpa.print("cannot resolve workspace root: {s}", .{@errorName(err)}),
-        ),
+        else => return .{ .refused = .{
+            .kind = .io_error,
+            .detail = try gpa.print("cannot resolve workspace root: {s}", .{@errorName(err)}),
+        } },
     };
-    defer gpa.free(real_ws);
+    errdefer gpa.free(real_ws);
 
     const workflows_joined = try std.fs.path.join(gpa, &.{ real_ws, WORKFLOWS_REL_DIR });
     defer gpa.free(workflows_joined);
@@ -167,21 +200,25 @@ pub fn load_project_workflow(
         gpa,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound, error.NotDir => return .not_found,
-        else => return make_refused(
-            gpa,
-            .io_error,
-            try gpa.print("cannot resolve workflows folder: {s}", .{@errorName(err)}),
-        ),
+        error.FileNotFound, error.NotDir => {
+            gpa.free(real_ws);
+            return .not_found;
+        },
+        else => {
+            const detail = try gpa.print(
+                "cannot resolve workflows folder: {s}",
+                .{@errorName(err)},
+            );
+            gpa.free(real_ws);
+            return .{ .refused = .{ .kind = .io_error, .detail = detail } };
+        },
     };
     defer gpa.free(real_workflows_dir);
 
     if (!is_strictly_inside(real_workflows_dir, real_ws)) {
-        return make_refused(
-            gpa,
-            .symlink_escape,
-            try gpa.dupe(u8, "workflows folder resolves outside the workspace root"),
-        );
+        const detail = try gpa.dupe(u8, "workflows folder resolves outside the workspace root");
+        gpa.free(real_ws);
+        return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
 
     const filename = try gpa.print("{s}{s}", .{ name, WORKFLOW_EXT });
@@ -192,50 +229,76 @@ pub fn load_project_workflow(
 
     // Verify literal joined path through kernel lookup (Darwin realpath guard).
     const st = cwd.statFile(io, joined, .{}) catch |err| switch (err) {
-        error.FileNotFound => return .not_found,
-        else => return make_refused(
-            gpa,
-            .io_error,
-            try gpa.print("cannot stat workflow file: {s}", .{@errorName(err)}),
-        ),
+        error.FileNotFound => {
+            gpa.free(real_ws);
+            return .not_found;
+        },
+        else => {
+            const detail = try gpa.print("cannot stat workflow file: {s}", .{@errorName(err)});
+            gpa.free(real_ws);
+            return .{ .refused = .{ .kind = .io_error, .detail = detail } };
+        },
     };
     if (st.kind != .file) {
-        return make_refused(
-            gpa,
-            .io_error,
-            try gpa.dupe(u8, "workflow path is not a regular file"),
-        );
+        const detail = try gpa.dupe(u8, "workflow path is not a regular file");
+        gpa.free(real_ws);
+        return .{ .refused = .{ .kind = .io_error, .detail = detail } };
     }
 
     const real_target = cwd.realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => return .not_found,
-        else => return make_refused(
-            gpa,
-            .io_error,
-            try gpa.print("cannot resolve workflow file: {s}", .{@errorName(err)}),
-        ),
+        error.FileNotFound => {
+            gpa.free(real_ws);
+            return .not_found;
+        },
+        else => {
+            const detail = try gpa.print("cannot resolve workflow file: {s}", .{@errorName(err)});
+            gpa.free(real_ws);
+            return .{ .refused = .{ .kind = .io_error, .detail = detail } };
+        },
     };
-    defer gpa.free(real_target);
+    errdefer gpa.free(real_target);
 
     if (!is_strictly_inside(real_target, real_workflows_dir)) {
-        return make_refused(
-            gpa,
-            .symlink_escape,
-            try gpa.dupe(u8, "workflow file resolves outside .ymir/workflows"),
-        );
+        const detail = try gpa.dupe(u8, "workflow file resolves outside .ymir/workflows");
+        gpa.free(real_target);
+        gpa.free(real_ws);
+        return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
     if (!is_strictly_inside(real_target, real_ws)) {
-        return make_refused(
-            gpa,
-            .outside_root,
-            try gpa.dupe(u8, "workflow file resolves outside the workspace root"),
-        );
+        const detail = try gpa.dupe(u8, "workflow file resolves outside the workspace root");
+        gpa.free(real_target);
+        gpa.free(real_ws);
+        return .{ .refused = .{ .kind = .outside_root, .detail = detail } };
     }
 
+    const owned_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(owned_name);
+
+    const rel_path = try gpa.print("{s}/{s}{s}", .{ WORKFLOWS_REL_DIR, name, WORKFLOW_EXT });
+    errdefer gpa.free(rel_path);
+
+    return .{ .ok = .{
+        .name = owned_name,
+        .rel_path = rel_path,
+        .real_ws = real_ws,
+        .real_target = real_target,
+    } };
+}
+
+/// Reads bytes from an already-confined workflow file path and validates size, non-empty content,
+/// and Lua 5.4 syntax without executing it.
+pub fn read_and_validate_workflow(
+    gpa: Allocator,
+    io: std.Io,
+    target_path: []const u8,
+    name: []const u8,
+    rel_path: []const u8,
+) error{OutOfMemory}!LoadResult {
+    const cwd = std.Io.Dir.cwd();
     const code = cwd.readFileAlloc(
         io,
-        real_target,
+        target_path,
         gpa,
         .limited(run_module.WORKFLOW_CODE_MAX + 1),
     ) catch |err| switch (err) {
@@ -258,24 +321,18 @@ pub fn load_project_workflow(
     errdefer gpa.free(code);
 
     if (code.len > run_module.WORKFLOW_CODE_MAX) {
-        gpa.free(code);
-        return make_refused(
-            gpa,
-            .too_large,
-            try gpa.print(
-                "workflow exceeds {d} byte limit",
-                .{run_module.WORKFLOW_CODE_MAX},
-            ),
+        const detail = try gpa.print(
+            "workflow exceeds {d} byte limit",
+            .{run_module.WORKFLOW_CODE_MAX},
         );
+        gpa.free(code);
+        return make_refused(gpa, .too_large, detail);
     }
 
     if (std.mem.trim(u8, code, " \t\r\n").len == 0) {
+        const detail = try gpa.dupe(u8, "workflow file is empty");
         gpa.free(code);
-        return make_refused(
-            gpa,
-            .empty_file,
-            try gpa.dupe(u8, "workflow file is empty"),
-        );
+        return make_refused(gpa, .empty_file, detail);
     }
 
     if (try validate_lua_syntax(gpa, code)) |diag| {
@@ -286,14 +343,39 @@ pub fn load_project_workflow(
     const owned_name = try gpa.dupe(u8, name);
     errdefer gpa.free(owned_name);
 
-    const rel_path = try gpa.print("{s}/{s}{s}", .{ WORKFLOWS_REL_DIR, name, WORKFLOW_EXT });
-    errdefer gpa.free(rel_path);
+    const owned_path = try gpa.dupe(u8, rel_path);
+    errdefer gpa.free(owned_path);
 
     return .{ .ok = .{
         .name = owned_name,
-        .path = rel_path,
+        .path = owned_path,
         .code = code,
     } };
+}
+
+/// Loads and validates `<workspace>/.ymir/workflows/<name>.lua`.
+/// Validates the name before touching the filesystem and enforces strict symlink containment.
+pub fn load_project_workflow(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!LoadResult {
+    var resolved = try resolve_project_workflow_path(gpa, io, workspace, name);
+    switch (resolved) {
+        .not_found => return .not_found,
+        .refused => |ref| return .{ .refused = ref },
+        .ok => |*path_info| {
+            defer path_info.deinit(gpa);
+            return read_and_validate_workflow(
+                gpa,
+                io,
+                path_info.real_target,
+                path_info.name,
+                path_info.rel_path,
+            );
+        },
+    }
 }
 
 /// Resolves a workflow name: saved project `.lua` workflows override built-in native strategies.
@@ -832,6 +914,35 @@ fn syntax_oom_probe(gpa: Allocator) error{OutOfMemory}!void {
 
 test "project_workflows: validate_lua_syntax handles allocation failures without leaking" {
     try testing.checkAllAllocationFailures(testing.allocator, syntax_oom_probe, .{});
+}
+
+fn load_oom_probe(gpa: Allocator, io: std.Io, ws: []const u8) error{OutOfMemory}!void {
+    const names = [_][]const u8{ "ok_wf", "empty_wf", "bad_syn", "too_big" };
+    for (names) |name| {
+        var res = try load_project_workflow(gpa, io, ws, name);
+        res.deinit(gpa);
+    }
+}
+
+test "project_workflows: load_project_workflow handles OOM on all paths without double-free" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try create_file(tmp.dir, io, ".ymir/workflows/ok_wf.lua", "return { ok = true }\n");
+    try create_file(tmp.dir, io, ".ymir/workflows/empty_wf.lua", "   \n\t  ");
+    try create_file(tmp.dir, io, ".ymir/workflows/bad_syn.lua", "local x =");
+
+    const huge = try gpa.alloc(u8, run_module.WORKFLOW_CODE_MAX + 1);
+    defer gpa.free(huge);
+    @memset(huge, 'a');
+    try create_file(tmp.dir, io, ".ymir/workflows/too_big.lua", huge);
+
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws);
+
+    try testing.checkAllAllocationFailures(gpa, load_oom_probe, .{ io, ws });
 }
 
 test {

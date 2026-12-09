@@ -3851,3 +3851,260 @@ test "workflow revision: pinned refuses before Lua execution on mismatch and lat
         else => return error.TestUnexpectedResult,
     }
 }
+
+test "workflow journal: register_run OOM rolls back cleanly without double-unlock or orphan" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var arena: std.heap.ArenaAllocator = .init(failing.allocator());
+        defer arena.deinit();
+        const res = journal.register_run(rig.t.db, arena.allocator(), .{
+            .run = "yw_oom_reg",
+            .owner_session = "s_oom",
+            .idempotency_key = "k_oom",
+            .enqueued_commit = "abc123",
+            .source_revision = .pinned,
+            .created = 1_000,
+        });
+        if (res) |_| {
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            var check_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer check_arena.deinit();
+            const found = try journal.load_run_meta(rig.t.db, check_arena.allocator(), "yw_oom_reg");
+            try testing.expect(found == null);
+        }
+    }
+    try testing.expect(saw_oom);
+
+    var ok_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer ok_arena.deinit();
+    const final = try journal.load_run_meta(rig.t.db, ok_arena.allocator(), "yw_oom_reg");
+    try testing.expect(final != null);
+    try testing.expectEqualStrings("yw_oom_reg", final.?.run);
+}
+
+test "workflow decide: records mail_sent before send_decide and blocks duplicate mail on replay" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const State = struct {
+        db: journal.Db,
+        owner: []const u8,
+        send_calls: u32 = 0,
+        saw_mail_sent_before_send: bool = false,
+
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn send_decide(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.send_calls += 1;
+            const guard = journal.journal_step_guard(
+                self.db,
+                arena,
+                .{ .run = self.owner, .n = 1 },
+            ) catch return error.Failed;
+            if (guard.side_effect == .mail_sent) {
+                self.saw_mail_sent_before_send = true;
+            }
+            // Simulate a failure/crash before journal_child writes step.child.
+            return error.Failed;
+        }
+    };
+
+    const owner = "yw_decide_guard_1";
+    var st: State = .{ .db = rig.t.db, .owner = owner };
+    const cbs: runtime.Callbacks = .{
+        .ctx = &st,
+        .start_child = State.start_child,
+        .lookup_child = State.lookup_child,
+        .list_children = State.list_children,
+        .read_mail = State.read_mail,
+        .send_decide = State.send_decide,
+    };
+    const code =
+        \\local ans = decide{ question = "Ship?" }
+        \\if type(ans) == "table" and ans.cause then return ans.cause end
+        \\return tostring(ans)
+    ;
+
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 5_000,
+        .callbacks = cbs,
+    });
+    defer r1.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), st.send_calls);
+    try testing.expect(st.saw_mail_sent_before_send);
+    switch (r1) {
+        .failed => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Replay must fail the step with failed_after_side_effect without calling send_decide again.
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 5_100,
+        .callbacks = cbs,
+    });
+    defer r2.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), st.send_calls);
+    switch (r2) {
+        .done => |out| try testing.expectEqualStrings("failed_after_side_effect", out),
+        else => return error.TestUnexpectedResult,
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[0].cause);
+    try testing.expectEqual(journal.SideEffectKind.mail_sent, steps[0].side_effect);
+}
+
+test "workflow pluggable verb: preserves refused cause while marking post-effect errors" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const State = struct {
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn verb_refuse(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            return .{ .failed = .{
+                .cause = .refused,
+                .result = "{\"ok\":false,\"error\":\"dirty worktree\"}",
+            } };
+        }
+        fn verb_fail(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            return .{ .failed = .{
+                .cause = .@"error",
+                .result = "{\"ok\":false,\"error\":\"mid-flight io error\"}",
+            } };
+        }
+    };
+
+    var st: State = .{};
+    const cbs: runtime.Callbacks = .{
+        .ctx = &st,
+        .start_child = State.start_child,
+        .lookup_child = State.lookup_child,
+        .list_children = State.list_children,
+        .read_mail = State.read_mail,
+    };
+    const verbs = [_]runtime.VerbHandler{
+        .{
+            .verb = .cleanup,
+            .name = "cleanup_refuse",
+            .call = State.verb_refuse,
+            .ctx = &st,
+            .side_effect_kind = .cleanup_mutation,
+        },
+        .{
+            .verb = .cleanup,
+            .name = "cleanup_err",
+            .call = State.verb_fail,
+            .ctx = &st,
+            .side_effect_kind = .cleanup_mutation,
+        },
+    };
+
+    const owner = "yw_cleanup_refuse_1";
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code =
+        \\local a = cleanup_refuse{}
+        \\local b = cleanup_err{}
+        \\return tostring(a.ok) .. ":" .. tostring(b.ok)
+        ,
+        .now_ms = 6_000,
+        .callbacks = cbs,
+        .verbs = &verbs,
+    });
+    defer res.deinit(gpa);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("false:false", out),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try testing.expectEqual(journal.State.failed, steps[0].state);
+    try testing.expectEqual(journal.Cause.refused, steps[0].cause);
+    try testing.expectEqual(journal.State.failed, steps[1].state);
+    try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[1].cause);
+}

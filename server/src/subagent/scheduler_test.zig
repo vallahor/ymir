@@ -2693,3 +2693,136 @@ test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 
         std.mem.find(u8, mail_text, "query{from=\"runs\",where={id=\"yw_big_out\"}}") != null,
     );
 }
+
+test "subagents scheduler: start_workflow cleans up workflow_run_meta when admit_gated fails" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Fill the actor table to RUNS_MAX with terminal entries so admit_gated returns RunsFull.
+    try s.actor.entries.ensureTotalCapacity(gpa, actor_module.RUNS_MAX);
+    var i: u32 = 0;
+    while (i < actor_module.RUNS_MAX) : (i += 1) {
+        s.actor.entries.appendAssumeCapacity(.{ .run = .{ .state = .done } });
+    }
+
+    var run1: Run = .{ .role = .workflow };
+    try run1.set(gpa, "id", "yw_full_1");
+    try run1.set(gpa, "parent", "main:s_full");
+    try run1.set(gpa, "workflow_code", "return 'ok'");
+
+    try testing.expectError(
+        error.RunsFull,
+        s.start_workflow(arena, run1, .{
+            .idempotency_key = "key-after-full",
+            .source_revision = .latest,
+        }),
+    );
+
+    // The failed start must not leave an orphaned workflow_run_meta row.
+    const orphan = try workflow_journal.lookup_idempotency_key(
+        rig.t.db,
+        arena,
+        "main:s_full",
+        "key-after-full",
+    );
+    try testing.expect(orphan == null);
+
+    // Free capacity; a retry with the same idempotency_key now succeeds.
+    s.actor.entries.clearRetainingCapacity();
+
+    var run2: Run = .{ .role = .workflow };
+    try run2.set(gpa, "id", "yw_full_2");
+    try run2.set(gpa, "parent", "main:s_full");
+    try run2.set(gpa, "workflow_code", "return 'ok'");
+
+    const started = try s.start_workflow(arena, run2, .{
+        .idempotency_key = "key-after-full",
+        .source_revision = .latest,
+    });
+    switch (started) {
+        .started => |idx| try testing.expectEqualStrings("yw_full_2", s.actor.get(idx).id),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "subagents scheduler: inline workflow idempotency returns persisted done after restart" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // First scheduler runs an inline_local workflow to completion and persists it to project.db.
+    {
+        var s1 = rig.scheduler(NoticeHook.none);
+        defer s1.deinit();
+
+        var run: Run = .{
+            .role = .workflow,
+            .exec_mode = .inline_local,
+        };
+        try run.set(gpa, "id", "yw_inline_persisted");
+        try run.set(gpa, "parent", "main:s_restart");
+        try run.set(gpa, "workflow_code", "return 'persisted-ok'");
+        defer run.deinit(gpa);
+
+        const call_id = try requests_module.send(rig.t.db, gpa, "main:s_restart", .{
+            .kind = .start,
+            .run = run,
+            .idempotency_key = "key-inline-restart",
+            .source_revision = .latest,
+        }, 1_000);
+        try testing.expectEqual(@as(u32, 1), try requests_module.serve(&s1));
+        var reply_row = (try db_module.reply_take(rig.t.db, gpa, call_id)).?;
+        defer reply_row.deinit(gpa);
+        const rep = try requests_module.parse_reply(arena, reply_row.text);
+        try testing.expect(rep.ok);
+        try testing.expectEqualStrings("yw_inline_persisted", rep.id);
+        switch (rep.inline_state.?) {
+            .done => |out| try testing.expectEqualStrings("persisted-ok", out),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Fresh recovered scheduler does not hold terminal runs in memory; repeated inline start
+    // with the same idempotency_key must fall back to project.db and return .done.
+    {
+        var s2 = rig.scheduler(NoticeHook.none);
+        defer s2.deinit();
+        _ = try s2.recover();
+        try testing.expect(s2.actor.find("yw_inline_persisted") == null);
+
+        var run: Run = .{
+            .role = .workflow,
+            .exec_mode = .inline_local,
+        };
+        try run.set(gpa, "id", "yw_inline_retry");
+        try run.set(gpa, "parent", "main:s_restart");
+        try run.set(gpa, "workflow_code", "return 'should-not-run'");
+        defer run.deinit(gpa);
+
+        const call_id = try requests_module.send(rig.t.db, gpa, "main:s_restart", .{
+            .kind = .start,
+            .run = run,
+            .idempotency_key = "key-inline-restart",
+            .source_revision = .latest,
+        }, 2_000);
+        try testing.expectEqual(@as(u32, 1), try requests_module.serve(&s2));
+        var reply_row = (try db_module.reply_take(rig.t.db, gpa, call_id)).?;
+        defer reply_row.deinit(gpa);
+        const rep = try requests_module.parse_reply(arena, reply_row.text);
+        try testing.expect(rep.ok);
+        try testing.expectEqualStrings("yw_inline_persisted", rep.id);
+        switch (rep.inline_state.?) {
+            .done => |out| try testing.expectEqualStrings("persisted-ok", out),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}

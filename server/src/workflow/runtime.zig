@@ -1079,9 +1079,6 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
         return rt.trigger_suspend(ev, .reply, existing_call, 0);
     }
 
-    const send_decide = rt.opts.callbacks.send_decide orelse {
-        return lua_eval.throw(ev, "decide: mail callback unavailable");
-    };
     const call_text = blk: {
         if (options.items.len == 0) break :blk question;
         var out: std.ArrayList(u8) = .empty;
@@ -1092,6 +1089,43 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
             try out.appendSlice(ev.arena, opt);
         }
         break :blk out.items;
+    };
+    if (rt.opts.callbacks.find_call) |find_call| {
+        const existing_id = find_call(rt.opts.callbacks.ctx, call_text) catch |err| {
+            return lua_eval.throw(ev, try ev.arena.print("decide find_call failed: {t}", .{err}));
+        };
+        if (existing_id) |call_id| {
+            var id_buf: [32]u8 = undefined;
+            const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
+            journal.journal_record_side_effect(
+                rt.opts.db,
+                ref,
+                .mail_sent,
+                id_str,
+                rt.opts.now_ms,
+            ) catch |err| {
+                const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
+                return lua_eval.throw(ev, msg);
+            };
+            journal.journal_child(rt.opts.db, ref, id_str) catch |err| {
+                const msg = try ev.arena.print("workflow journal_child error: {t}", .{err});
+                return lua_eval.throw(ev, msg);
+            };
+            return rt.trigger_suspend(ev, .reply, id_str, 0);
+        }
+    }
+    const send_decide = rt.opts.callbacks.send_decide orelse {
+        return lua_eval.throw(ev, "decide: mail callback unavailable");
+    };
+    journal.journal_record_side_effect(
+        rt.opts.db,
+        ref,
+        .mail_sent,
+        "pending",
+        rt.opts.now_ms,
+    ) catch |err| {
+        const msg = try ev.arena.print("workflow side_effect error: {t}", .{err});
+        return lua_eval.throw(ev, msg);
     };
     const call_id = send_decide(rt.opts.callbacks.ctx, ev.arena, call_text) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("decide mail failed: {t}", .{err}));
@@ -1260,6 +1294,7 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
     const recorded_outcome: journal.Outcome = switch (outcome) {
         .done => outcome,
         .failed => |f_out| blk: {
+            if (f_out.cause == .refused) break :blk outcome;
             const guard = journal.journal_step_guard(rt.opts.db, ev.arena, ref) catch |gerr| gblk: {
                 std.log.warn("workflow: journal_step_guard on verb fail failed: {t}", .{gerr});
                 break :gblk journal.StepGuard{};

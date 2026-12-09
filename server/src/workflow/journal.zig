@@ -651,15 +651,26 @@ pub fn register_run(db: Db, arena: Allocator, meta: RunMeta) Error!RegisterResul
         try ins.bind_int(6, meta.created);
         _ = try ins.step();
     }
-    try db.commit();
-    return .{ .created = .{
+    const created: RunMeta = .{
         .run = try arena.dupe(u8, meta.run),
         .owner_session = try arena.dupe(u8, meta.owner_session),
         .idempotency_key = try arena.dupe(u8, meta.idempotency_key),
         .enqueued_commit = try arena.dupe(u8, meta.enqueued_commit),
         .source_revision = meta.source_revision,
         .created = meta.created,
-    } };
+    };
+    try db.commit();
+    return .{ .created = created };
+}
+
+/// Deletes the `workflow_run_meta` row for `run_id`, if present.
+pub fn delete_run_meta(db: Db, run_id: []const u8) Error!void {
+    if (run_id.len == 0) return;
+    try ensure(db);
+    var stmt = try db.prepare("DELETE FROM workflow_run_meta WHERE run = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    _ = try stmt.step();
 }
 
 pub fn lookup_idempotency_key(

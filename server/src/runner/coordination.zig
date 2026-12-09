@@ -11695,7 +11695,16 @@ pub fn workflow_call(
                     ),
                     .failed = true,
                 };
-                break :blk kv.string;
+                if (kv.string.len == 0) break :blk "";
+                const trimmed = std.mem.trim(u8, kv.string, " \t\r\n");
+                if (trimmed.len == 0) return .{
+                    .text = try arena.print(
+                        "{s}: idempotency_key must not be whitespace-only",
+                        .{fn_name},
+                    ),
+                    .failed = true,
+                };
+                break :blk trimmed;
             } else "";
             const source_revision: workflow_journal.SourceRevision = if (obj.get(
                 "source_revision",
@@ -11763,13 +11772,13 @@ pub fn workflow_call(
                     .text = try PathRefusal.format(.untrusted, arena),
                     .failed = true,
                 };
-                const load_res = try project_workflows.load_project_workflow(
+                const path_res = try project_workflows.resolve_project_workflow_path(
                     arena,
                     coordination.io,
                     workspace,
                     name_val.string,
                 );
-                switch (load_res) {
+                switch (path_res) {
                     .refused => |ref| return .{
                         .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
                         .failed = true,
@@ -11781,40 +11790,12 @@ pub fn workflow_call(
                         ),
                         .failed = true,
                     },
-                    .ok => |loaded| {
+                    .ok => |resolved| {
+                        var approved_path: []const u8 = resolved.real_target;
                         if (coordination.policy_gate) |gate| {
-                            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
-                                coordination.io,
-                                workspace,
-                                arena,
-                            ) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => return .{
-                                    .text = try (PathRefusal{ .unresolvable = .{
-                                        .path = loaded.path,
-                                        .err = err,
-                                    } }).format(arena),
-                                    .failed = true,
-                                },
-                            };
-                            const joined = try std.fs.path.join(arena, &.{ real_ws, loaded.path });
-                            const real_target = std.Io.Dir.cwd().realPathFileAlloc(
-                                coordination.io,
-                                joined,
-                                arena,
-                            ) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => return .{
-                                    .text = try (PathRefusal{ .unresolvable = .{
-                                        .path = loaded.path,
-                                        .err = err,
-                                    } }).format(arena),
-                                    .failed = true,
-                                },
-                            };
                             const read_args = try std.json.Stringify.valueAlloc(
                                 arena,
-                                .{ .path = real_target },
+                                .{ .path = resolved.real_target },
                                 .{},
                             );
                             const bound = try gate.decide_bound(arena, .{
@@ -11826,18 +11807,22 @@ pub fn workflow_call(
                             switch (bound.result) {
                                 .allow => {
                                     if (bound.resolved_path.len == 0 or
-                                        !std.mem.eql(u8, bound.resolved_path, real_target) or
-                                        !path_inside_workspace(bound.resolved_path, real_ws))
+                                        !std.mem.eql(u8, bound.resolved_path, resolved.real_target) or
+                                        !path_inside_workspace(
+                                            bound.resolved_path,
+                                            resolved.real_ws,
+                                        ))
                                     {
                                         return .{
                                             .text = try (PathRefusal{ .policy_mismatch = .{
-                                                .path = loaded.path,
-                                                .expected = real_target,
+                                                .path = resolved.rel_path,
+                                                .expected = resolved.real_target,
                                                 .resolved = bound.resolved_path,
                                             } }).format(arena),
                                             .failed = true,
                                         };
                                     }
+                                    approved_path = bound.resolved_path;
                                 },
                                 .deny => |why| return .{
                                     .text = try arena.dupe(u8, why),
@@ -11849,8 +11834,30 @@ pub fn workflow_call(
                                 },
                             }
                         }
-                        wf_code = loaded.code;
-                        wf_path = loaded.path;
+                        const load_res = try project_workflows.read_and_validate_workflow(
+                            arena,
+                            coordination.io,
+                            approved_path,
+                            resolved.name,
+                            resolved.rel_path,
+                        );
+                        switch (load_res) {
+                            .refused => |ref| return .{
+                                .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
+                                .failed = true,
+                            },
+                            .not_found => return .{
+                                .text = try arena.print(
+                                    "{s}: workflow \"{s}\" not found in .ymir/workflows/",
+                                    .{ fn_name, name_val.string },
+                                ),
+                                .failed = true,
+                            },
+                            .ok => |loaded| {
+                                wf_code = loaded.code;
+                                wf_path = loaded.path;
+                            },
+                        }
                     },
                 }
             }
@@ -12131,9 +12138,24 @@ fn workflow_inline_result(
             try workflow_return_format.cap_payload(arena, run_id, raw_text)
         else
             raw_text;
+        const capped_state: requests.InlineReply = switch (state) {
+            .done => |result| .{
+                .done = if (result.len > workflow_return_format.RETURN_CAP_BYTES)
+                    try workflow_return_format.cap_payload(arena, run_id, result)
+                else
+                    result,
+            },
+            .failed => |why| .{
+                .failed = if (why.len > workflow_return_format.RETURN_CAP_BYTES)
+                    try workflow_return_format.cap_payload(arena, run_id, why)
+                else
+                    why,
+            },
+            .stage, .waiting => state,
+        };
         const details = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .run = run_id, .text = text, .state = state },
+            .{ .run = run_id, .text = text, .state = capped_state },
             .{},
         );
         return .{ .text = text, .details_json = details, .failed = ended_failed };
@@ -21532,6 +21554,13 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     try testing.expect(bad_key.failed);
     try testing.expect(std.mem.find(u8, bad_key.text, "idempotency_key") != null);
 
+    const ws_key = try main.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"code\":\"return 1\",\"idempotency_key\":\"   \\t\\n\"}",
+    );
+    try testing.expect(ws_key.failed);
+    try testing.expect(std.mem.find(u8, ws_key.text, "whitespace-only") != null);
+
     // 2. Repeated workflow.start with same idempotency_key deduplicates to same run id.
     const s1 = try main.workflow_call(
         arena,
@@ -21544,7 +21573,7 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     const s2 = try main.workflow_call(
         arena,
         "{\"action\":\"start\",\"code\":\"sleep{ms=60000}; return 'ok'\"," ++
-            "\"idempotency_key\":\"coord-idem-1\",\"source_revision\":\"latest\"}",
+            "\"idempotency_key\":\" coord-idem-1 \",\"source_revision\":\"latest\"}",
     );
     try testing.expect(!s2.failed);
     const row2 = try s4_run_of(arena, host.db, s2);
@@ -21568,7 +21597,7 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
     try testing.expectEqual(workflow_journal.SourceRevision.pinned, meta_pin.source_revision);
     try testing.expectEqualStrings(expected_commit, meta_pin.enqueued_commit);
 
-    // 4. Inline completion text > 4 KiB is capped with query{} pointer.
+    // 4. Inline workflow return formatting > 4 KiB is capped in both text and details_json.
     const huge = try arena.alloc(u8, 6000);
     @memset(huge, 'z');
     const inline_res = try workflow_inline_result(arena, "yw_inline_cap", .{ .done = huge });
@@ -21579,6 +21608,108 @@ test "runner coordination: workflow.start idempotency, revision pin, and cap" {
         std.mem.find(u8, inline_res.text, "query{from=\"runs\",where={id=\"yw_inline_cap\"}}") !=
             null,
     );
+    const parsed_done = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        inline_res.details_json,
+        .{},
+    );
+    const done_state = parsed_done.object.get("state").?.object.get("done").?.string;
+    try testing.expect(done_state.len <= workflow_return_format.RETURN_CAP_BYTES);
+    try testing.expect(std.mem.find(u8, done_state, "truncated") != null);
+
+    const inline_fail = try workflow_inline_result(arena, "yw_inline_fail", .{ .failed = huge });
+    try testing.expect(inline_fail.failed);
+    try testing.expect(inline_fail.text.len <= workflow_return_format.RETURN_CAP_BYTES);
+    const parsed_fail = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        inline_fail.details_json,
+        .{},
+    );
+    const fail_state = parsed_fail.object.get("state").?.object.get("failed").?.string;
+    try testing.expect(fail_state.len <= workflow_return_format.RETURN_CAP_BYTES);
+    try testing.expect(std.mem.find(u8, fail_state, "truncated") != null);
+}
+
+test "runner coordination: workflow.start enforces policy_gate before reading named workflow" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home");
+
+    // Invalid Lua syntax and oversized file: both must be denied by policy BEFORE reading/parsing.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.ymir/workflows/denied_bad_lua.lua",
+        .data = "local broken =",
+    });
+    const big = try gpa.alloc(u8, run_module.WORKFLOW_CODE_MAX + 32);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.ymir/workflows/denied_big.lua",
+        .data = big,
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rule_json = try std.json.Stringify.valueAlloc(arena, .{
+        .rules = &[_]struct { deny: []const u8 }{
+            .{ .deny = "file.read .ymir/workflows/denied_bad_lua.lua" },
+            .{ .deny = "file.read .ymir/workflows/denied_big.lua" },
+        },
+    }, .{});
+
+    var clock: clock_module.FakeClock = .{ .wall = 45_000 };
+    const policy = try policy_check.Policy.load(gpa, &.{rule_json}, .{
+        .home = home,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "main:s_pol", .session = "s_pol", .cwd = ws },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    const r_syn = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"denied_bad_lua\"}",
+    );
+    try testing.expect(r_syn.failed);
+    try testing.expect(std.mem.find(u8, r_syn.text, "Blocked by the global policy rule") != null);
+    try testing.expect(std.mem.find(u8, r_syn.text, "syntax") == null);
+
+    const r_big = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"denied_big\"}",
+    );
+    try testing.expect(r_big.failed);
+    try testing.expect(std.mem.find(u8, r_big.text, "Blocked by the global policy rule") != null);
+    try testing.expect(std.mem.find(u8, r_big.text, "byte limit") == null);
 }
 
 fn write_test_bundle(

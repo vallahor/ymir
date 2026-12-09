@@ -159,19 +159,37 @@ fn inline_state(
     arena: std.mem.Allocator,
     id: []const u8,
 ) std.mem.Allocator.Error!InlineReply {
-    const index = scheduler.actor.find(id) orelse return .{ .failed = "no such run" };
-    const run = scheduler.actor.get(index);
-    switch (run.state) {
-        .done => return .{ .done = try arena.dupe(u8, run.result) },
-        .failed, .cancelled, .died => return .{ .failed = try arena.dupe(u8, run.@"error") },
-        .sleeping, .queued, .running => {},
+    if (scheduler.actor.find(id)) |index| {
+        const run = scheduler.actor.get(index);
+        switch (run.state) {
+            .done => return .{ .done = try arena.dupe(u8, run.result) },
+            .failed, .cancelled, .died => return .{ .failed = try arena.dupe(u8, run.@"error") },
+            .sleeping, .queued, .running => {},
+        }
+        const stage = scheduler.active_inline_stage(id) orelse return .waiting;
+        return .{ .stage = .{
+            .seq = stage.step_seq,
+            .kind = stage.kind,
+            .task = try arena.dupe(u8, stage.task),
+        } };
     }
-    const stage = scheduler.active_inline_stage(id) orelse return .waiting;
-    return .{ .stage = .{
-        .seq = stage.step_seq,
-        .kind = stage.kind,
-        .task = try arena.dupe(u8, stage.task),
-    } };
+    const persisted = db_module.run_get(scheduler.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const run = persisted orelse return .{ .failed = "no such run" };
+    return switch (run.state) {
+        .done => blk: {
+            if (run.result.len > 0) break :blk .{ .done = run.result };
+            const ans = db_module.run_answer(scheduler.db, arena, id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            break :blk .{ .done = ans orelse "" };
+        },
+        .failed, .cancelled, .died => .{ .failed = run.@"error" },
+        .sleeping, .queued, .running => .waiting,
+    };
 }
 
 pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 = "" };

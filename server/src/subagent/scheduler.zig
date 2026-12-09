@@ -1198,14 +1198,22 @@ pub fn start_workflow(
         gated.deinit(scheduler.gpa);
         return map_journal_error(err);
     };
-    switch (reg) {
+    const created_run = switch (reg) {
         .existing => |ex| {
             gated.deinit(scheduler.gpa);
             return .{ .existing = ex.run };
         },
-        .created => {},
-    }
-    const index = try scheduler.admit_gated(gated);
+        .created => |c| c.run,
+    };
+    const index = scheduler.admit_gated(gated) catch |err| {
+        workflow_journal.delete_run_meta(scheduler.db, created_run) catch |del_err| {
+            std.log.warn(
+                "subagents: workflow run meta cleanup for {s} failed: {t}",
+                .{ created_run, del_err },
+            );
+        };
+        return err;
+    };
     return .{ .started = index };
 }
 
