@@ -51,7 +51,8 @@ const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
 /// Subagent runner processes at once over all projects: each project's run slots.
 pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (Actor.Config{}).slots_max;
-/// The longest stdout line of a subagent runner that is kept: its end line has the agent's last text.
+/// The longest stdout line of a subagent runner that is kept: its end line has the agent's
+/// last text.
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a subagent runner kept at once: its usage lines are taken as they come, its end
 /// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
@@ -533,7 +534,10 @@ pub fn delete_ready(h: *Host, index: u32) void {
         requests.answer(&project.scheduler, arena, job.sender, job.call, .{
             .ok = false,
             .@"error" = housekeeping.ENCODE_FAILED,
-        }) catch |fallback| std.log.warn("subagents: the delete refusal was not written: {t}", .{fallback});
+        }) catch |fallback| std.log.warn(
+            "subagents: the delete refusal was not written: {t}",
+            .{fallback},
+        );
     };
 }
 
@@ -846,7 +850,11 @@ fn load_project_plan_summary(
     step_n: u32,
 ) ?protocol.SubagentPlanSummary {
     if (plan_id <= 0 or h.config.state_root.len == 0) return null;
-    const file = paths.join(arena, .native, &.{ h.config.state_root, "planner.db" }) catch return null;
+    const file = paths.join(
+        arena,
+        .native,
+        &.{ h.config.state_root, "planner.db" },
+    ) catch return null;
     const path = arena.dupeSentinel(u8, file, 0) catch return null;
     var refusal: store.Refusal = .{};
     var db = store.open(.planner, path, .read_only, &refusal) catch return null;
@@ -952,7 +960,12 @@ fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
     for (h.projects.items[0..count], 0..) |entry, i| {
         const index: u32 = @intCast(i);
         if (!h.subagents[index].open) {
-            const db_file = paths.project_file(h.gpa, .native, entry.root, .project_db) catch continue;
+            const db_file = paths.project_file(
+                h.gpa,
+                .native,
+                entry.root,
+                .project_db,
+            ) catch continue;
             defer h.gpa.free(db_file);
             std.Io.Dir.cwd().access(h.io, db_file, .{}) catch continue;
             if (!open(h, index, .existing)) continue;
@@ -1024,7 +1037,11 @@ pub fn serve_cleanup(
     for (params.runs) |run_id| {
         const found = find_run_for_cleanup(h, run_id) orelse {
             if (failed.len == 0) {
-                failed = std.fmt.allocPrint(arena, "{s}: no such subagent", .{run_id}) catch "no such subagent";
+                failed = std.fmt.allocPrint(
+                    arena,
+                    "{s}: no such subagent",
+                    .{run_id},
+                ) catch "no such subagent";
             }
             continue;
         };
@@ -1037,7 +1054,10 @@ pub fn serve_cleanup(
                         .run_id = run_id,
                         .path = arena.dupe(u8, run.wt_path) catch "",
                         .branch = arena.dupe(u8, run.wt_branch) catch "",
-                    }) catch {};
+                    }) catch |err| std.log.warn(
+                        "subagents: cleanup plan item dropped: {t}",
+                        .{err},
+                    );
                 }
             },
             .keep, .retry, .discard => {
@@ -1048,13 +1068,22 @@ pub fn serve_cleanup(
                     .plan => unreachable,
                 };
                 if (cleanup_module.may_decide(run, cleanup_module.PERSON, how)) {
-                    project.scheduler.send(.{ .cleanup_decide = .{ .run = found.index, .how = how } }) catch |err| {
+                    project.scheduler.send(.{
+                        .cleanup_decide = .{ .run = found.index, .how = how },
+                    }) catch |err| {
                         if (failed.len == 0) {
-                            failed = std.fmt.allocPrint(arena, "{s}: {t}", .{ run_id, err }) catch "cleanup failed";
+                            failed = std.fmt.allocPrint(
+                                arena,
+                                "{s}: {t}",
+                                .{ run_id, err },
+                            ) catch "cleanup failed";
                         }
                         continue;
                     };
-                    ended.append(arena, run_id) catch {};
+                    ended.append(arena, run_id) catch |err| std.log.warn(
+                        "subagents: cleanup ended item dropped: {t}",
+                        .{err},
+                    );
                 } else |refusal| {
                     if (failed.len == 0) {
                         failed = std.fmt.allocPrint(
@@ -1667,7 +1696,10 @@ fn take_usage(h: *Host, proc: *Proc, seen_bytes: usize) void {
                 .wait = tool.wait,
             } };
             sink.project.scheduler.send(msg) catch |err| {
-                std.log.warn("subagents: activity of run {d} was not taken: {t}", .{ sink.run, err });
+                std.log.warn(
+                    "subagents: activity of run {d} was not taken: {t}",
+                    .{ sink.run, err },
+                );
             };
         }
         pub fn drift(sink: @This(), line: wire.Drift) void {
@@ -1809,7 +1841,12 @@ const DeleteReceiver = struct {
         return null;
     }
 
-    fn init(fixture: *DeleteReceiver, arena: std.mem.Allocator, root: []const u8, cwd: []const u8) !void {
+    fn init(
+        fixture: *DeleteReceiver,
+        arena: std.mem.Allocator,
+        root: []const u8,
+        cwd: []const u8,
+    ) !void {
         fixture.loop = try host.Loop.init(gpa, io, fixture.clock.clock(), .{});
         errdefer fixture.loop.deinit();
         fixture.pool = try host.Pool.init(gpa, io, &fixture.loop, POOL_TOKEN, .{
@@ -1877,7 +1914,11 @@ const DeleteReceiver = struct {
         return error.UnknownTool;
     }
 
-    fn no_wait(_: *anyopaque, _: catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!catalog.Result {
+    fn no_wait(
+        _: *anyopaque,
+        _: catalog.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!catalog.Result {
         unreachable;
     }
 
@@ -1907,8 +1948,12 @@ const DeleteReceiver = struct {
             .coordination = fixture.runner.helpers(),
         });
         if (result.failed) return error.ScriptFailed;
-        if (std.mem.cutPrefix(u8, result.text, "ok:")) |value| return .{ .text = value, .failed = false };
-        if (std.mem.cutPrefix(u8, result.text, "error:")) |value| return .{ .text = value, .failed = true };
+        if (std.mem.cutPrefix(u8, result.text, "ok:")) |value| {
+            return .{ .text = value, .failed = false };
+        }
+        if (std.mem.cutPrefix(u8, result.text, "error:")) |value| {
+            return .{ .text = value, .failed = true };
+        }
         return error.NoToolResult;
     }
 
@@ -1953,7 +1998,13 @@ const DeleteReceiver = struct {
         return error.FixtureTimeout;
     }
 
-    fn seed(fixture: *DeleteReceiver, id: []const u8, tree: []const u8, branch: []const u8, cleanup: run_module.Cleanup) !void {
+    fn seed(
+        fixture: *DeleteReceiver,
+        id: []const u8,
+        tree: []const u8,
+        branch: []const u8,
+        cleanup: run_module.Cleanup,
+    ) !void {
         try db_module.run_put(fixture.project[0].db, gpa, &.{
             .id = id,
             .parent = "sup:s_1",
@@ -1975,12 +2026,23 @@ const DeleteReceiver = struct {
             return error.GitFailed, "\r\n");
     }
 
-    fn row(arena: std.mem.Allocator, tree: []const u8, head: []const u8, tail: []const u8) ![]const u8 {
+    fn row(
+        arena: std.mem.Allocator,
+        tree: []const u8,
+        head: []const u8,
+        tail: []const u8,
+    ) ![]const u8 {
         return arena.print("yw_delete · done · branch ymir/w unmerged (ahead 2 of main)" ++
             " · worktree {s} [source] · head {s}{s}", .{ tree, head[0..12], tail });
     }
 
-    fn expect_run(fixture: *DeleteReceiver, id: []const u8, cleanup: []const u8, tree: []const u8, branch: []const u8) !void {
+    fn expect_run(
+        fixture: *DeleteReceiver,
+        id: []const u8,
+        cleanup: []const u8,
+        tree: []const u8,
+        branch: []const u8,
+    ) !void {
         var query = try fixture.project[0].db.prepare("SELECT json_extract(data,'$.cleanup'), " ++
             "json_extract(data,'$.wt_path'),json_extract(data,'$.wt_branch') FROM run WHERE id=?1");
         defer query.finalize();
@@ -2002,7 +2064,7 @@ const HeldCleanup = struct {
     }
 };
 
-test "subagent delete receiver: live delete and cleanup reservations, both caller and project folders" {
+test "subagent delete receiver: live delete and cleanup reservations, caller/project dirs" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -2021,7 +2083,10 @@ test "subagent delete receiver: live delete and cleanup reservations, both calle
         try fixture.seed("yw_delete", tree, "ymir/w", .waiting);
         _ = try fixture.project[0].scheduler.recover();
         var held: HeldCleanup = .{};
-        fixture.project[0].cleaner.executor = .{ .context = &held, .submit_fn = HeldCleanup.submit };
+        fixture.project[0].cleaner.executor = .{
+            .context = &held,
+            .submit_fn = HeldCleanup.submit,
+        };
 
         // Start one delete and leave its completion in the pool. A second call may not
         // displace it, and a due cleanup sweep must not submit while it is held.
@@ -2033,7 +2098,11 @@ test "subagent delete receiver: live delete and cleanup reservations, both calle
         serve(&fixture.project[0]);
         try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
         try testing.expect(held.job == null);
-        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, false), "another delete is at work; retry in a moment", true);
+        try DeleteReceiver.outcome(
+            try fixture.receive(arena, DeleteReceiver.ARGS, false),
+            "another delete is at work; retry in a moment",
+            true,
+        );
         try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
         try testing.expect(held.job == null);
         try fixture.finish_job();
@@ -2041,19 +2110,42 @@ test "subagent delete receiver: live delete and cleanup reservations, both calle
             return error.NoFirstReply;
         try testing.expect((try requests.parse_reply(arena, reply.text)).ok);
 
-        const caller_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: your own folder is in its worktree");
-        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{caller_refusal}), false);
+        const caller_refusal = try DeleteReceiver.row(
+            arena,
+            tree,
+            head,
+            " · cleanup waiting · 0 min · \"two\" → refused: " ++
+                "your own folder is in its worktree",
+        );
+        try DeleteReceiver.outcome(
+            try fixture.receive(arena, DeleteReceiver.ARGS, true),
+            try arena.print("0 deleted.\n{s}", .{caller_refusal}),
+            false,
+        );
         try testing.expect(held.job == null);
 
         // A real cleaner submission owns a slot and the tree, even before its executor runs it.
         serve(&fixture.project[0]);
         try testing.expect(held.job != null);
         fixture.runner.coordinator.caller.cwd = root;
-        const cleanup_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: a cleanup check is at work on it; retry in a moment");
-        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{cleanup_refusal}), false);
+        const cleanup_refusal = try DeleteReceiver.row(
+            arena,
+            tree,
+            head,
+            " · cleanup waiting · 0 min · \"two\" → refused: " ++
+                "a cleanup check is at work on it; retry in a moment",
+        );
+        try DeleteReceiver.outcome(
+            try fixture.receive(arena, DeleteReceiver.ARGS, true),
+            try arena.print("0 deleted.\n{s}", .{cleanup_refusal}),
+            false,
+        );
         try fixture.expect_run("yw_delete", "waiting", tree, "ymir/w");
         try std.Io.Dir.cwd().access(io, tree, .{});
-        try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+        try testing.expectEqualStrings(
+            head,
+            try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }),
+        );
 
         // Finish the retained cleaner job before freeing its slot; the dirty tree still stays.
         const job = held.job.?;
@@ -2067,8 +2159,17 @@ test "subagent delete receiver: live delete and cleanup reservations, both calle
     try inside_fixture.init(arena, tree, root);
     defer inside_fixture.deinit();
     try inside_fixture.seed("yw_delete", tree, "ymir/w", .none);
-    const host_refusal = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → refused: the running Ymir's folder is in its worktree");
-    try DeleteReceiver.outcome(try inside_fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{host_refusal}), false);
+    const host_refusal = try DeleteReceiver.row(
+        arena,
+        tree,
+        head,
+        " · 0 min · \"two\" → refused: the running Ymir's folder is in its worktree",
+    );
+    try DeleteReceiver.outcome(
+        try inside_fixture.receive(arena, DeleteReceiver.ARGS, true),
+        try arena.print("0 deleted.\n{s}", .{host_refusal}),
+        false,
+    );
     try inside_fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
 }
@@ -2129,15 +2230,25 @@ test "subagent delete receiver: database failure, reply failure and a committed 
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
 
-    const tail = try arena.print(" · 0 min · \"two\" → deleted: worktree {s} removed; branch ymir/w deleted at {s}", .{ tree, head });
+    const tail = try arena.print(
+        " · 0 min · \"two\" → deleted: worktree {s} removed; branch ymir/w deleted at {s}",
+        .{ tree, head },
+    );
     const row = try DeleteReceiver.row(arena, tree, head, tail);
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("1 deleted.\n{s}", .{row}), false);
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, DeleteReceiver.ARGS, true),
+        try arena.print("1 deleted.\n{s}", .{row}),
+        false,
+    );
     try fixture.expect_run("yw_delete", "deleted", "", "");
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
-    try testing.expectEqual(null, try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }));
+    try testing.expectEqual(
+        null,
+        try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }),
+    );
 }
 
-test "subagent delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
+test "subagent delete receiver: git refuses worktree/branch; status keeps deletion reason" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -2157,7 +2268,11 @@ test "subagent delete receiver: git refuses the worktree or branch; status keeps
 
     // With no worktree, a failed ref deletion still records the reason and keeps the ref.
     _ = try DeleteReceiver.git_line(arena, root, &.{ "branch", "ymir/branch-only", "main" });
-    const branch_head = try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" });
+    const branch_head = try DeleteReceiver.git_line(
+        arena,
+        root,
+        &.{ "rev-parse", "ymir/branch-only" },
+    );
     try fixture.seed("yw_branch", "", "ymir/branch-only", .none);
     const branch_prefix = try arena.print(
         "0 deleted.\nyw_branch · done · branch ymir/branch-only merged (ahead 0 of main)" ++
@@ -2166,8 +2281,16 @@ test "subagent delete receiver: git refuses the worktree or branch; status keeps
     );
     const delete_branch = "{id='yw_branch', discard=true}";
     const other_tree = try std.fs.path.join(arena, &.{ root, "branch-tree" });
-    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "add", other_tree, "ymir/branch-only" });
-    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), try arena.print("{s}its branch is checked out in {s}", .{ branch_prefix, other_tree }), false);
+    _ = try DeleteReceiver.git_line(
+        arena,
+        root,
+        &.{ "worktree", "add", other_tree, "ymir/branch-only" },
+    );
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, delete_branch, true),
+        try arena.print("{s}its branch is checked out in {s}", .{ branch_prefix, other_tree }),
+        false,
+    );
     try fixture.expect_run("yw_branch", "", "", "ymir/branch-only");
     try std.Io.Dir.cwd().access(io, other_tree, .{});
     _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "remove", other_tree });
@@ -2178,9 +2301,16 @@ test "subagent delete receiver: git refuses the worktree or branch; status keeps
         "{s}the branch ymir/branch-only could not be deleted (it moved from {s}?)",
         .{ branch_prefix, branch_head },
     );
-    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, delete_branch, true),
+        branch_refusal,
+        false,
+    );
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
-    try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
+    try testing.expectEqualStrings(
+        branch_head,
+        try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }),
+    );
     try DeleteReceiver.outcome(try fixture.status_call(
         arena,
         "{id='yw_branch'}",
@@ -2195,21 +2325,51 @@ test "subagent delete receiver: git refuses the worktree or branch; status keeps
 
     // A locked checkout requires two --force flags. A discard never supplies the second.
     _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "lock", tree });
-    const refusal = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: git could not remove the worktree {s}", .{tree}));
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{refusal}), false);
+    const refusal = try DeleteReceiver.row(
+        arena,
+        tree,
+        head,
+        try arena.print(
+            " · 0 min · \"two\" → refused: git could not remove the worktree {s}",
+            .{tree},
+        ),
+    );
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, DeleteReceiver.ARGS, true),
+        try arena.print("0 deleted.\n{s}", .{refusal}),
+        false,
+    );
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
-    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    try testing.expectEqualStrings(
+        head,
+        try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }),
+    );
     _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "unlock", tree });
 
     // The ref is readable at selection and recheck, but Git cannot lock it to delete it.
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/refs/heads/ymir/w.lock", .data = "" });
-    const partial = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: worktree {s} removed; " ++
-        "the branch ymir/w could not be deleted (it moved from {s}?)", .{ tree, head }));
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{partial}), false);
+    const partial = try DeleteReceiver.row(
+        arena,
+        tree,
+        head,
+        try arena.print(
+            " · 0 min · \"two\" → refused: worktree {s} removed; " ++
+                "the branch ymir/w could not be deleted (it moved from {s}?)",
+            .{ tree, head },
+        ),
+    );
+    try DeleteReceiver.outcome(
+        try fixture.receive(arena, DeleteReceiver.ARGS, true),
+        try arena.print("0 deleted.\n{s}", .{partial}),
+        false,
+    );
     try fixture.expect_run("yw_delete", "deleted", "", "ymir/w");
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
-    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    try testing.expectEqualStrings(
+        head,
+        try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }),
+    );
     try tmp.dir.deleteFile(io, "repo/.git/refs/heads/ymir/w.lock");
 
     try DeleteReceiver.outcome(

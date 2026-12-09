@@ -154,12 +154,14 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .single_read = "The last 2 calls each held one read. Next, one script: every read you " ++
         "can name now, and the follow-up reads chosen in Lua from the first result " ++
         "(for _,h in ipairs(r.items) do ... end).",
-    .clone = "This start passes no code evidence, so the subagent begins from the brief only. %s " ++
-        "(%s) is already in this session: a clone hands it to the next subagent without a " ++
+    .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
+        "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
+        "without a " ++
         "rerun. Limit: a clone is the stored result; the subagent sees which files changed " ++
         "since.",
-    .delegate = "If you delegate steps of this plan: one script starts the subagents of the steps " ++
-        "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
+    .delegate = "If you delegate steps of this plan: one script starts the subagents of " ++
+        "the steps that can run now, and the turn can end after it; each report arrives as " ++
+        "mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
         "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
         "plan id.",

@@ -493,7 +493,8 @@ test "route: refusal texts" {
         .{ RemovedCall.report, "report{} is removed. Use done{...}." },
         .{
             RemovedCall.subagent,
-            "subagent{} is removed. Use subagent.status{}, subagent.cancel{}, or subagent.handoff{}.",
+            "subagent{} is removed. Use subagent.status{}, subagent.cancel{}, " ++
+                "or subagent.handoff{}.",
         },
         .{ RemovedCall.subagents, "subagents{} is removed. Use subagent.list{}." },
         .{

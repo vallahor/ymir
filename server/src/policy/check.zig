@@ -548,7 +548,14 @@ fn spawn_role_of(
             const role = run_module.Role.parse(raw) catch return .subagent;
             return switch (role) {
                 .orchestrator => .orchestrator,
-                .main, .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => .subagent,
+                .main,
+                .oracle,
+                .subagent,
+                .reviewer,
+                .specialist,
+                .consultant,
+                .workflow,
+                => .subagent,
             };
         };
         return sub.to_role();
@@ -594,7 +601,8 @@ fn start_spawn(
         .null, .integer, .float, .string, .array, .object => try runs.worktree_default(arena),
     } else try runs.worktree_default(arena);
     // The subagent tools are new: no rule named their starts "subagent".
-    const was_subagent = role != .subagent and std.meta.stringToEnum(SubagentTool, tool_name) == null;
+    const was_subagent = role != .subagent and
+        std.meta.stringToEnum(SubagentTool, tool_name) == null;
     try append_spawn(arena, out, role, model, worktree, was_subagent);
 }
 

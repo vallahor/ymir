@@ -143,8 +143,8 @@ test "quote refusal: msg names the recipient it cannot reach with escapes" {
             .source = "return select(2, pcall(tools.msg, {action='send', to=" ++ LUA_VALUE ++
                 ", text='x'}))",
             .text = "msg: nobody to send as \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" " ++
-                "(\"orchestrator\", parent(), a live subagent's id or name, \"*\" or an array of " ++
-                "these)",
+                "(\"orchestrator\", parent(), a live subagent's id or name, \"*\" or an " ++
+                "array of these)",
         },
         .{
             .source = "return select(2, pcall(tools.msg, {action='send', to={" ++ LUA_VALUE ++

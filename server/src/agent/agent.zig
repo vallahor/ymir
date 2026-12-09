@@ -1686,7 +1686,8 @@ fn turn(native: *Native) TurnError!TurnResult {
                         skills.pending()
                     else
                         false;
-                    const more = orchestrator_steered or native.steers.items.len > 0 or skills_pending;
+                    const more = orchestrator_steered or
+                        native.steers.items.len > 0 or skills_pending;
                     if (!more) native.accepting_steers = false;
                     native.unlock();
                     if (more) continue;
@@ -3963,8 +3964,9 @@ fn fold_notice_line(
 }
 
 const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
-    "subagent start (start_subagent in codemode), which creates and tracks a managed worktree and " ++
-    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
+    "subagent start (start_subagent in codemode), which creates and tracks a managed " ++
+    "worktree and copies configured worktree-include paths. Manual worktrees add placement, " ++
+    "status and " ++
     "cleanup work, plus artifact copying. Use the assigned subagent tree. Explicit " ++
     "user-requested Git operations remain allowed; this is advisory only.";
 

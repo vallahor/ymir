@@ -1395,7 +1395,7 @@ test "subagents changes: collects commit, run with typed result, mail, check in 
     try testing.expectEqualStrings("no changes\ncursor 4000:check:yw_c1:1", again.text);
 }
 
-test "subagents changes: limit cuts losslessly and next call continues without losing same-ms items" {
+test "subagents changes: limit cuts losslessly and next call keeps same-ms items" {
     var tdb: db_module.TestDb = try .init();
     defer tdb.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

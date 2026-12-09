@@ -455,7 +455,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
             .{ case_id, child.stdout, child.stderr },
         );
         try testing.expect(child.term.success());
-        const finished = subagent_wire.find_end(arena, child.stdout) orelse return error.NoSubagentEnd;
+        const finished = subagent_wire.find_end(arena, child.stdout) orelse
+            return error.NoSubagentEnd;
         try testing.expectEqual(subagent_wire.Status.completed, finished.status);
     }
     try serving.await(io);

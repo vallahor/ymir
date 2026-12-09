@@ -1174,7 +1174,8 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> subagent" 
     defer denied_host.deinit(gpa);
     try testing.expectEqual(EvaluateResult{ .deny = .deny_host_not_allowed }, denied_host);
 
-    // If vault baseline only allows .query while subagent chain requires .headers_only, fail closed.
+    // If vault baseline only allows .query while subagent chain requires .headers_only,
+    // fail closed.
     const query_only_baseline: VaultBaseline = .{
         .allowed_hosts = &.{
             .{ .host = "uploads.github.com", .port = 443, .allow_http = false },

@@ -386,8 +386,9 @@ const ORACLE_CALLS_MAX = 32;
 /// `sup:<session>`: the mail recipient of a session.
 const RECIPIENT_BYTES = SESSION_PREFIX.len + SESSION_ID_BYTES_MAX;
 /// The head of an oracle's turn: what it is and how it answers.
-pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its subagents from this conversation " ++
-    "with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only " ++
+pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its subagents from this " ++
+    "conversation with msg reply (id=#number). Use the user's words, plan and decisions; " ++
+    "ask_user if only " ++
     "the user can decide. No edits or new subagents. Main receives your answers.";
 /// The client of an item that the agent itself puts in the user role.
 const NOTICE_CLIENT = "ymir";
@@ -1482,7 +1483,9 @@ pub fn oracle_check(runner: *Runner) !void {
         },
         .end => {
             // The unanswered calls of the oracle are main's again.
-            if (handler.len > 0) _ = subagent_db.oracle_set(db, recipient, "", handler) catch return;
+            if (handler.len > 0) {
+                _ = subagent_db.oracle_set(db, recipient, "", handler) catch return;
+            }
             runner.oracle_open = false;
             runner.drop_seed_file();
             _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
@@ -1658,7 +1661,12 @@ fn held_tell(runner: *Runner) !void {
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
         const recipient = recipient_of(&recipient_buffer, runner.session_id);
         const db = runner.project_db;
-        const heads = subagent_db.mail_unread_heads(db, arena, recipient, HELD_NAMED_MAX) catch |err|
+        const heads = subagent_db.mail_unread_heads(
+            db,
+            arena,
+            recipient,
+            HELD_NAMED_MAX,
+        ) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return,
@@ -2393,7 +2401,10 @@ pub fn tool_verb_of(arena: std.mem.Allocator, tool_name: []const u8, args_json: 
             .sent => "Checked sent messages",
         } else "Sent to",
         .ymir_wait, .wait => "Waited for",
-        .ymir_subagent, .subagent => if (std.meta.stringToEnum(SubagentVerbAction, action_text)) |action| switch (action) {
+        .ymir_subagent, .subagent => if (std.meta.stringToEnum(
+            SubagentVerbAction,
+            action_text,
+        )) |action| switch (action) {
             .start => "Started subagent",
             .status, .list => "Checked subagents",
             .wait => "Waited for subagent",
@@ -6144,7 +6155,11 @@ fn session_export(
         };
     const subagent_dirs = [_][]const u8{ subagent_dir, runner.state_root };
     const count: usize = if (runner.state_root.len == 0) 1 else subagent_dirs.len;
-    const exported = exporter.read(arena, runner.session_db_path, subagent_dirs[0..count]) catch |err|
+    const exported = exporter.read(
+        arena,
+        runner.session_db_path,
+        subagent_dirs[0..count],
+    ) catch |err|
         switch (err) {
             error.NoSession => return runner.reply_kind(id, .not_found, "no such session"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -7992,7 +8007,11 @@ fn path_within(candidate: []const u8, folder: []const u8) bool {
     return candidate[folder.len] == std.fs.path.sep;
 }
 
-fn lookup_subagent_run(db: store.Db, arena: std.mem.Allocator, run_id: []const u8) !?run_module.Run {
+fn lookup_subagent_run(
+    db: store.Db,
+    arena: std.mem.Allocator,
+    run_id: []const u8,
+) !?run_module.Run {
     var statement = db.prepare("SELECT data FROM run WHERE id = ?1 LIMIT 1") catch return null;
     defer statement.finalize();
     statement.bind_text(1, run_id) catch return null;

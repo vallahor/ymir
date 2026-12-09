@@ -256,7 +256,10 @@ fn has_recovery(run: *const Run) bool {
 /// tree, and the log says so.
 fn wait(prep: *Prep, index: u32) void {
     prep.waiting.append(prep.gpa, index) catch |err|
-        std.log.warn("subagents: run {d} lost its place in the worktree queue: {t}", .{ index, err });
+        std.log.warn(
+            "subagents: run {d} lost its place in the worktree queue: {t}",
+            .{ index, err },
+        );
 }
 
 /// Answers whether `token` belongs to this Prep.
@@ -1961,7 +1964,8 @@ fn expect_restore_refusal(receiver: *@import("../runner/coordination.zig"), aren
     );
     try testing.expect(!notice.failed);
     const line = try arena.print(
-        "[ymir_subagent FAILED] **subagent** (runId `yw_restore`, exit 1) (failed: {s}) · cause start",
+        "[ymir_subagent FAILED] **subagent** (runId `yw_restore`, exit 1) " ++
+            "(failed: {s}) · cause start",
         .{why},
     );
     // A host notice has no mail head: its first line is the notice.
@@ -1977,7 +1981,7 @@ fn restore_row(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) !Run 
     return Run.decode(arena, statement.column_text(0));
 }
 
-test "subagents prep: no folder at the path and the run's branch there: the tree checks the branch out as it is" {
+test "subagents prep: no folder at path with branch present checks out branch as is" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2027,7 +2031,7 @@ test "subagents prep: no folder at the path and the run's branch there: the tree
     }
 }
 
-test "subagents prep: a folder at the path that is the run's whole worktree on its branch is adopted" {
+test "subagents prep: folder at path that is run worktree on its branch is adopted" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2057,7 +2061,7 @@ test "subagents prep: a folder at the path that is the run's whole worktree on i
     );
 }
 
-test "subagents prep: a plain folder, a wrong tree, a partial add or a refused add fails the start and keeps everything" {
+test "subagents prep: plain folder, wrong tree, or failed add fails start and keeps state" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2157,7 +2161,7 @@ const CanceledOpen = struct {
     }
 };
 
-test "subagents prep: a stop while the repair reads the run's folder keeps the run queued with no failure" {
+test "subagents prep: stop while repair reads run folder keeps run queued without failure" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

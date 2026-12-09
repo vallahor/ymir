@@ -215,7 +215,13 @@ test "typed_wait_harness: urgent and call mail suspend admitted wait_for/bash wi
     defer db.close();
 
     const subagent_id = "yw_harness_wait";
-    try db_module.run_put(db, arena, &.{ .id = subagent_id, .task = "long wait" }, subagent_id, null);
+    try db_module.run_put(
+        db,
+        arena,
+        &.{ .id = subagent_id, .task = "long wait" },
+        subagent_id,
+        null,
+    );
 
     var wait: AdmittedWait = .{
         .kind = .wait_for,

@@ -395,7 +395,7 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
 
 // no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
 // (no hit; the stop path is policy_ask.odin:330 approval_wait).
-test "runner claude: ask stop: an abort ends a subagent's open ask at once, as the deny the run was stopped" {
+test "runner claude: ask stop: abort ends subagent open ask at once as stopped deny" {
     // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var t = try subagents_db.TestDb.init();

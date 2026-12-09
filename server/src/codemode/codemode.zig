@@ -2319,7 +2319,8 @@ fn setup(ev: *Eval) LuaFailure!void {
                 Value,
                 &.{ mail_wait, turn_wait, subagent_wait },
             );
-            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait.u.func))] = subagent_values;
+            const wait_idx = ev.o.native_index(@backingInt(wait.u.func));
+            ev.o.natives.items(.vals)[wait_idx] = subagent_values;
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);

@@ -600,7 +600,14 @@ pub const Role = enum {
     pub fn policy_spawn_word(role: Role) []const u8 {
         return switch (role) {
             .main => "subagent",
-            .orchestrator, .subagent, .reviewer, .specialist, .consultant, .oracle, .workflow => @tagName(role),
+            .orchestrator,
+            .subagent,
+            .reviewer,
+            .specialist,
+            .consultant,
+            .oracle,
+            .workflow,
+            => @tagName(role),
         };
     }
 

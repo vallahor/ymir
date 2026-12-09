@@ -485,7 +485,7 @@ test "subagents wire: only the last complete tool snapshot stays for the exit" {
 }
 
 // no reference test: git grep -inE 'take_usage\(' a0301b53d -- 'src/subagent_host/*test.odin'
-test "subagents wire: usage and drift lines go to the sink in order; other lines and a partial line stay" {
+test "subagents wire: usage and drift lines go to sink in order; other/partial lines stay" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_usage(&buffer.writer, .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 });

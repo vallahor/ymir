@@ -61,7 +61,9 @@ pub fn verify(arena: Allocator, io: Io, runtime: ?Runtime, input: Input) Allocat
         var cleanup: std.heap.ArenaAllocator = .init(arena);
         defer cleanup.deinit();
         const removed = git(cleanup.allocator(), io, input.cwd, &.{ "worktree", "remove", "--force", base_tree }) catch null;
-        if (removed == null) std.log.warn("subagents: temporary test worktree was not unregistered", .{});
+        if (removed == null) {
+            std.log.warn("subagents: temporary test worktree was not unregistered", .{});
+        }
     }
     const patch = try std.fs.path.join(arena, &.{ parent, "test.patch" });
     const range = try arena.print("{s}..{s}", .{ fork, head });

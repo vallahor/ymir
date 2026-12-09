@@ -531,7 +531,9 @@ fn step(
     var out: std.ArrayList(Cross) = .empty;
     for (std.enums.values(Signal)) |signal| {
         var first = limit(focus.role, signal);
-        if (signal == .idle and focus.role == .subagent and !focus.progress_seen) first = FIRST_CHECK;
+        if (signal == .idle and focus.role == .subagent and !focus.progress_seen) {
+            first = FIRST_CHECK;
+        }
         if (first == 0) continue;
         const second = if (signal == .idle) first + NOTE_GAP else 2 * first;
         const n = focus.count.get(signal);
@@ -1005,7 +1007,7 @@ test "focus: uses outside the project count; the agent's own /tmp folder and a t
     try testing.expectEqual(0, asks.focus.count.get(.external));
 }
 
-test "focus: idle needs rounds and active time; a subagent before its first check has the lower limit" {
+test "focus: idle needs rounds and active time; subagent before first check has lower limit" {
     var t = try Fixture.init(.subagent, "Fix src/a.zig.");
     defer t.deinit();
     const look: notes.Call = test_call("grep", "{\"path\":\"src/a.zig\"}");

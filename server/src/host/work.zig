@@ -1279,7 +1279,7 @@ fn test_count(db: store.Db, sql: []const u8) !i64 {
     return statement.column_int(0);
 }
 
-test "fork subagent: a fork copies the parent's history under its own meta without its queue or inbox; it never writes over a session; a missing parent makes nothing" {
+test "fork subagent: copies parent history without queue/inbox, no overwrite, missing parent" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

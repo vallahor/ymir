@@ -464,8 +464,9 @@ pub fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]con
 /// The hint a bash sleep gets while `live` subagents of this agent run; "" when none run.
 pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Error![]const u8 {
     if (live == 0 or !is_sleep_poll(command)) return "";
-    return arena.print("hint: {d} of your subagents run. Their ends and messages come as mail and " ++
-        "their changes as [ymir status] lines in tool results: do other work, or end your " ++
+    return arena.print("hint: {d} of your subagents run. Their ends and messages come as " ++
+        "mail and their changes as [ymir status] lines in tool results: do other work, or end " ++
+        "your " ++
         "turn, instead of sleep polls.", .{live});
 }
 
@@ -544,10 +545,13 @@ pub fn sleep_text(arena: Allocator, end: SleepEnd) Allocator.Error![]const u8 {
             seconds,
             SLEEP_POINTER,
         }),
-        .subagent_ended => arena.print("sleep: ended after {d} s: a subagent ended. Next time {s}", .{
-            seconds,
-            SLEEP_POINTER,
-        }),
+        .subagent_ended => arena.print(
+            "sleep: ended after {d} s: a subagent ended. Next time {s}",
+            .{
+                seconds,
+                SLEEP_POINTER,
+            },
+        ),
         .stopped => "sleep: stopped",
     };
 }

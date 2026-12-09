@@ -4958,7 +4958,10 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     try testing.expect(std.mem.find(u8, subagent, description.DELEGATE) == null);
     try testing.expect(std.mem.find(u8, subagent, description.REPORT_HELPER) != null);
 
-    const subagent_plain = try described_codemode(arena, .{ .form = .subagent, .tree_sitter = true });
+    const subagent_plain = try described_codemode(
+        arena,
+        .{ .form = .subagent, .tree_sitter = true },
+    );
     const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
     try testing.expectEqualStrings(subagent_plain, oracle);
     try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);

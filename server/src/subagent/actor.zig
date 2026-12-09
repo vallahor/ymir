@@ -1696,7 +1696,7 @@ const Fixture = struct {
     }
 };
 
-test "subagents actor: an end with a tree waits for its cleanup apart from its state; a resume clears the asks" {
+test "subagents actor: end with tree waits for cleanup apart from state; resume clears asks" {
     var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});

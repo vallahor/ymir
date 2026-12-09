@@ -74,7 +74,12 @@ test "subagent_scout: first request uses the receiver checkout" {
     });
     try checkout_git(arena, &env, parent, &.{ "add", CHECKOUT_SOURCE });
     try checkout_git(arena, &env, parent, &.{ "commit", "-qm", "fixture" });
-    try checkout_git(arena, &env, parent, &.{ "worktree", "add", "-q", "-b", "subagent", checkout });
+    try checkout_git(
+        arena,
+        &env,
+        parent,
+        &.{ "worktree", "add", "-q", "-b", "subagent", checkout },
+    );
     try tmp.dir.writeFile(io, .{
         .sub_path = "parent/" ++ CHECKOUT_SOURCE,
         .data = "package fixture\n" ++ PARENT_FACT ++ " :: proc() {}\n",
@@ -189,7 +194,12 @@ test "subagent_scout: first request uses the receiver checkout" {
     try testing.expect(orchestrator_id.len > 0);
 
     // Switch caller to the orchestrator in the subagent checkout.
-    coordinator.caller = .{ .id = orchestrator_id, .session = orchestrator_id, .cwd = checkout, .policy = "{}" };
+    coordinator.caller = .{
+        .id = orchestrator_id,
+        .session = orchestrator_id,
+        .cwd = checkout,
+        .policy = "{}",
+    };
 
     // 2. Orchestrator starts narrow child with lessons and symbols query.
     const child_start = try codemode.run(

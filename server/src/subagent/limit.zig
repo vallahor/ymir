@@ -315,7 +315,7 @@ fn cut(text: []const u8) []const u8 {
 
 const testing = std.testing;
 
-test "subagents limit: an answer enters through one enum lookup; anything else continues with the reason" {
+test "subagents limit: answer enters through enum lookup; anything else continues with reason" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

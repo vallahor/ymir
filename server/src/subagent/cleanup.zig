@@ -1565,7 +1565,7 @@ const NoRunners = struct {
     fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
 };
 
-test "subagents cleanup: a tree that is not merged stays until the parent approves; then it goes and the branch stays" {
+test "subagents cleanup: unmerged tree stays until parent approves; then branch stays" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1748,7 +1748,7 @@ test "subagents cleanup: a resume during the check waits for it; a second one is
     try testing.expectEqual(@as(usize, 0), s.resumes_held.items.len);
 }
 
-test "subagents cleanup: a person's cleanup_resolve request row keeps or discards; a reply row answers" {
+test "subagents cleanup: person cleanup_resolve request keeps/discards; reply row answers" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1896,8 +1896,8 @@ test "subagents cleanup: a person's cleanup_resolve request row keeps or discard
     )) == .failed);
 }
 
-// reference: src/subagent_host/cleanup.odin:498 (the hold text; "needs you: " once a person decides)
-test "subagents cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
+// reference: src/subagent_host/cleanup.odin:498 (hold text; "needs you: " once person decides)
+test "subagents cleanup: next step waits for end and merge; parent asked, then person" {
     const clean_merged: Facts = .{ .merged = true, .dirty = false };
     const clean_open: Facts = .{ .merged = false, .dirty = false };
     const dirty: Facts = .{ .merged = true, .dirty = true, .held = "a.txt" };
@@ -2699,7 +2699,7 @@ test "subagents cleanup: the regenerable folders of a merged tree go with a mark
     for (cases) |case| try data_case(io, memory, case);
 }
 
-test "subagents cleanup: moving run evidence preserves runs/<id>/out/red.log after worktree removal" {
+test "subagents cleanup: moving run evidence keeps runs/<id>/out/red.log after removal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

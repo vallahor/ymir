@@ -1437,7 +1437,9 @@ test "approval: the parent's code answers by its policy; an ask goes up the chai
     const cards = try serve(db, tree.arena(), 40, top);
     try testing.expectEqual(1, cards.len);
     const text = try card_text(tree.arena(), cards[0].row.origin, cards[0].body, cards[0].rule);
-    try testing.expect(std.mem.find(u8, text, "subagent builder (bash): exec npm publish?") != null);
+    try testing.expect(
+        std.mem.find(u8, text, "subagent builder (bash): exec npm publish?") != null,
+    );
     try testing.expect(std.mem.find(
         u8,
         text,

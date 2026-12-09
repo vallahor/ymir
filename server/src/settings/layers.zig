@@ -2421,7 +2421,9 @@ test "settings merge: session_start" {
 test "settings merge: removed subagents_budget" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "subagents_budget", .value = "{\"rounds\":2}" }} });
+    stack.set(.global, .{
+        .members = &.{.{ .key = "subagents_budget", .value = "{\"rounds\":2}" }},
+    });
     stack.set(
         .project,
         .{ .members = &.{.{ .key = "subagents_budget", .value = "{\"rounds\":4}" }} },

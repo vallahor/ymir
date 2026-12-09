@@ -1247,8 +1247,8 @@ test "secret_grant_scopes: a subagent gets no card and the note to ask its orche
     const arena = arena_state.allocator();
     var grant: GrantCard = .{ .gpa = testing.allocator, .io = testing.io, .card = null };
     defer grant.deinit();
-    const note = "a subagent cannot allow it: ask your orchestrator (msg); its own call on the path " ++
-        "asks the user, and an Allow for this project reaches you";
+    const note = "a subagent cannot allow it: ask your orchestrator (msg); its own call on " ++
+        "the path asks the user, and an Allow for this project reaches you";
     const seam = grant.seam();
     for (0..2) |_| {
         const offered = try seam.offer_fn(seam.context, arena, "/h/.w", "read", "/h/.w");

@@ -690,8 +690,9 @@ test "ledger native refusals: direct and computed Lua calls agree" {
 
 // reference: src/agent_core/codemode_output_test.odin:110
 const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
-    "subagent start (start_subagent in codemode), which creates and tracks a managed worktree and " ++
-    "copies configured worktree-include paths. Manual worktrees add placement, status and " ++
+    "subagent start (start_subagent in codemode), which creates and tracks a managed " ++
+    "worktree and copies configured worktree-include paths. Manual worktrees add placement, " ++
+    "status and " ++
     "cleanup work, plus artifact copying. Use the assigned subagent tree. Explicit " ++
     "user-requested Git operations remain allowed; this is advisory only.";
 
@@ -2218,7 +2219,9 @@ test "agent core: the notes after a batch come in their order, the last result's
         \\hint: nav line
         \\lesson 1 (2026-11-20): a lesson · lessons{id=1}
         \\hint: project line
-        \\hint: 2 of your subagents run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.
+    ++ "\nhint: 2 of your subagents run. Their ends and messages come as mail and their " ++
+        "changes as [ymir status] lines in tool results: do other work, or end your turn, " ++
+        "instead of sleep polls.\n" ++
         \\[ymir status] w1: sleeping
         \\[ymir focus] focus line
         \\[ymir guide] 

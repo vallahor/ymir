@@ -4489,7 +4489,11 @@ pub fn grep(
 
         var threads: [NATIVE_GREP_THREADS_MAX]?std.Thread = @splat(null);
         for (1..thread_count) |w| {
-            threads[w] = std.Thread.spawn(.{}, NativeScanShared.run, .{&pool_threads[w]}) catch null;
+            threads[w] = std.Thread.spawn(
+                .{},
+                NativeScanShared.run,
+                .{&pool_threads[w]},
+            ) catch null;
         }
         defer for (1..thread_count) |w| {
             if (threads[w]) |thread| thread.join();

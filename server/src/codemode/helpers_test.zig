@@ -3035,7 +3035,8 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
         );
     }
-    // subagent.code{} routes through coordination helper .subagent with kind="code" and role="subagent".
+    // subagent.code{} routes through coordination helper .subagent with kind="code" and
+    // role="subagent".
     const named = try codemode.run(
         testing.allocator,
         arena,

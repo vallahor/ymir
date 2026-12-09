@@ -535,7 +535,7 @@ fn expect_not(md: []const u8, part: []const u8) !void {
     return error.TestUnexpectedContains;
 }
 
-test "session export: a fixture session becomes Markdown with its texts, folded calls and subagents" {
+test "session export: fixture session becomes Markdown with texts, folded calls, subagents" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -564,7 +564,8 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
         "<details><summary>Tool: bash {\"command\":\"echo ```\"} · error</summary>\n\n" ++
         "````json\n{\"command\":\"echo ```\"}\n````\n\n```\nexit 1\n```\n\n</details>\n\n" ++
         "## Assistant · anthropic/claude\n\nFixed.\n\n" ++
-        "## Subagents\n\n- `yw_a` · builder · subagent · done\n  - `yw_b` · reviewer · failed\n\n";
+        "## Subagents\n\n- `yw_a` · builder · subagent · done\n" ++
+        "  - `yw_b` · reviewer · failed\n\n";
     try testing.expectEqualStrings(expected, md);
     try expect_has(md, "# Fix the <parser>\n");
     // The user's and the assistant's texts.
@@ -584,7 +585,8 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
     // The session's subagents, then theirs; another session's are not.
     try expect_has(
         md,
-        "## Subagents\n\n- `yw_a` · builder · subagent · done\n  - `yw_b` · reviewer · failed\n",
+        "## Subagents\n\n- `yw_a` · builder · subagent · done\n" ++
+            "  - `yw_b` · reviewer · failed\n",
     );
     try expect_not(md, "yw_x");
     const please = std.mem.find(u8, md, "Please fix").?;

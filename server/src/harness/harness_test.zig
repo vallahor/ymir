@@ -1973,8 +1973,11 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         &fixture.no_stop,
     );
     try testing.expect(msg.is_error);
-    try testing.expectEqualStrings("no tool \"msg\"; Ymir tools (msg, plan, subagent...) run inside " ++
-        "codemode as tools.NAME{...}", msg.text);
+    try testing.expectEqualStrings(
+        "no tool \"msg\"; Ymir tools (msg, plan, subagent...) run inside " ++
+            "codemode as tools.NAME{...}",
+        msg.text,
+    );
     var stop: std.atomic.Value(bool) = .init(true);
     const stopped = tools.run(arena, .{ .id = "3", .name = "ls", .args_json = "{}" }, &stop);
     try testing.expect(stopped.is_error);

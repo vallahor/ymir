@@ -114,7 +114,8 @@ pub const SINGLE_SCHEMA =
 
 pub const SUBAGENT_TOOL: Tool = .{
     .name = "subagent",
-    .description = "Start a subagent run with an explicit role (subagent, reviewer, or specialist).",
+    .description = "Start a subagent run with an explicit role " ++
+        "(subagent, reviewer, or specialist).",
     .schema_json = SINGLE_SCHEMA,
     .effect = .agents,
     .fields = &SUBAGENT_FIELDS,
@@ -407,7 +408,8 @@ pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_che
             .investigate => .investigate,
             .design => .design,
             .docs => .docs,
-            // S9 will switch `.integrate` to `.integrate` once `resolve_role` admits subagent `of=`.
+            // S9 will switch `.integrate` to `.integrate` once `resolve_role` admits
+            // subagent `of=`.
             .integrate => .code,
             .review, .eval, .summarize => .code,
         } else .code,
@@ -690,7 +692,8 @@ test "subagent shared decode enforces role, kind (subagent-only), of (reviewer),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Subagent with kind=fix -> ok
-    const subagent_fix = "{\"role\":\"subagent\",\"kind\":\"fix\",\"task\":\"hi\",\"accept\":[\"ok\"]}";
+    const subagent_fix = "{\"role\":\"subagent\",\"kind\":\"fix\"," ++
+        "\"task\":\"hi\",\"accept\":[\"ok\"]}";
     switch (try decode_start(arena, null, null, subagent_fix)) {
         .ok => |dec| {
             try testing.expectEqual(SubagentRole.subagent, dec.role);
@@ -1180,7 +1183,8 @@ test "S7 C8: native subagent kind=integrate starts without of= and preserves kin
         arena,
         null,
         null,
-        "{\"role\":\"subagent\",\"kind\":\"integrate\",\"task\":\"merge\",\"accept\":[\"zig build test\"]}",
+        "{\"role\":\"subagent\",\"kind\":\"integrate\"," ++
+            "\"task\":\"merge\",\"accept\":[\"zig build test\"]}",
     )) {
         .ok => |dec| {
             try testing.expectEqual(SubagentRole.subagent, dec.role);

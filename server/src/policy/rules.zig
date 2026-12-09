@@ -426,7 +426,9 @@ test "policy_match_exec: words in order, a final star, alternatives" {
 }
 
 test "words match: one word each, the rest is free" {
-    try testing.expect(words_match("* model=*opus*", "subagent model=x/claude-opus-4 worktree=yes"));
+    try testing.expect(
+        words_match("* model=*opus*", "subagent model=x/claude-opus-4 worktree=yes"),
+    );
     try testing.expect(!words_match("consultant *", "subagent model=a"));
     try testing.expect(words_match("push.*", "push.force"));
     try testing.expect(!words_match("a b", "a"));

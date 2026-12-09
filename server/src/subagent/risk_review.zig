@@ -563,7 +563,11 @@ fn cut_len(text: []const u8, max: usize) usize {
 }
 
 /// The reviewer's task: the reasons, the diff stat, the subagent's report and how to answer.
-pub fn brief(arena: Allocator, subagent: []const u8, review: *const Review) error{OutOfMemory}![]u8 {
+pub fn brief(
+    arena: Allocator,
+    subagent: []const u8,
+    review: *const Review,
+) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     brief_write(&out.writer, subagent, review) catch return error.OutOfMemory;
     return out.written();
@@ -1779,7 +1783,7 @@ test "risk review: a told mark that does not write once goes with the notice at 
     try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
 }
 
-test "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the subagent's own" {
+test "risk review: reviewer uses route model unless Claude, else subagent own model" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

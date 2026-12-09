@@ -731,8 +731,12 @@ fn look_result(
 ) Allocator.Error!catalog_module.Result {
     const given = input.object.get("id") orelse std.json.Value.null;
     const id = if (given == .string) given.string else "";
-    if (id.len == 0) return .{ .text = "subagent_look result: which subagent (id)?", .failed = true };
-    const found = coordination.run_state(arena, id) catch |err| return failed(arena, "subagent", err);
+    if (id.len == 0) {
+        return .{ .text = "subagent_look result: which subagent (id)?", .failed = true };
+    }
+    const found = coordination.run_state(arena, id) catch |err| {
+        return failed(arena, "subagent", err);
+    };
     if (found.state == null) return refused(arena, "subagent: no subagent {s}", .{id});
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
@@ -977,8 +981,8 @@ fn msg(
         args.to = (coordination.msg_recipient(arena, given) catch |err|
             return failed(arena, "msg", err)) orelse return .{
             .text = try arena.print(
-                "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's id or name, " ++
-                    "\"*\" or an array of these)",
+                "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's " ++
+                    "id or name, \"*\" or an array of these)",
                 .{ if (args.call) "call" else "send", try link_module.quote_alloc(arena, given) },
             ),
             .failed = true,
@@ -3470,7 +3474,8 @@ fn subagent_limit(
         );
         if (res.failed) return .{
             .text = try arena.print(
-                "Interrupted: {s} The limit is unchanged: at most {d} of your subagents run at once.",
+                "Interrupted: {s} The limit is unchanged: at most {d} of your subagents " ++
+                    "run at once.",
                 .{ res.text, cur },
             ),
             .failed = true,
@@ -6760,7 +6765,8 @@ test "runner coordination: reference start with no name checks the task type" {
 test "runner coordination: oracle refusal on subagent.code" {
     try expect_coordination_refusal(.oracle,
         \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known'}))
-    , "subagent start: an oracle only answers the subagents' calls; the main session starts subagents");
+    , "subagent start: an oracle only answers the subagents' calls; " ++
+        "the main session starts subagents");
 }
 
 test "runner coordination: a vertical tab task is refused as empty" {
@@ -11332,7 +11338,10 @@ test "subagent model: accepts openai-chatgpt models that start accepts" {
         &stop,
     );
     try testing.expect(bad_subagent.failed);
-    try testing.expectEqualStrings("subagent.handoff: \"bad\" is not provider/id", bad_subagent.text);
+    try testing.expectEqualStrings(
+        "subagent.handoff: \"bad\" is not provider/id",
+        bad_subagent.text,
+    );
 
     const bad_start = try Coordination.helper_call(
         &coordination,
@@ -14765,7 +14774,8 @@ test "runner coordination: a review run that ended without a verdict says so in 
     const args = "{\"ids\":[\"yw_rev\"],\"seconds\":0}";
     const no_verdict = "No verdict recorded: this review run ended without a kind=review " ++
         "entry, so its report is not an approval. Resume the reviewer to record its verdict: " ++
-        "tools.subagent{action=\\\"resume\\\", id=\\\"yw_rev\\\", text=\\\"record your verdict\\\"}.";
+        "tools.subagent{action=\\\"resume\\\", id=\\\"yw_rev\\\", " ++
+        "text=\\\"record your verdict\\\"}.";
     const bare = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!bare.failed);
     try testing.expect(std.mem.find(u8, bare.details_json, "\\n" ++ no_verdict) != null);
@@ -14898,7 +14908,7 @@ test "runner coordination: a stop ends wait{} at once" {
     try testing.expectEqualStrings("subagent: no subagent w1", none.text);
 }
 
-test "risk review: wait{} on a done subagent says its review runs; a finished review follows its answer" {
+test "risk review: wait{} on done subagent says review runs; finished review follows answer" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -15112,8 +15122,9 @@ test "subagent status: the run's line, next, cleanup and worktree; a wait that t
         .input = 10,
         .output = 5,
     }, "s_1", "");
-    const line = "yw_idle (fixer) · subagent · sleeping · idle: waiting_message · answer cost " ++
-        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm) · usage " ++
+    const line = "yw_idle (fixer) · subagent · sleeping · idle: waiting_message · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage " ++
         "own: 1 turns, 5 tokens, 0 s active; subtree: 20 tokens · waits for message yw_w · " ++
         "fix it\nnext: a message wakes it (msg send)";
     const status = try Coordination.helper_call(
@@ -17378,7 +17389,8 @@ test "runner coordination: subagent limit sets tree limit, asks above Settings a
         try testing.expect(std.mem.find(
             u8,
             posted,
-            "The agent wants 4 subagents at once (per-session limit 2). Allow until this task ends?",
+            "The agent wants 4 subagents at once (per-session limit 2). " ++
+                "Allow until this task ends?",
         ) != null);
         try card.resolve("{\"answers\":[{\"picked\":[1]}]}");
         th.join();

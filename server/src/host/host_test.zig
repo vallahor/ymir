@@ -1353,7 +1353,7 @@ test "host subagents: tools.start_subagent inherits the one-shot model override"
     try expect_subagent_model(.one_shot);
 }
 
-test "host subagents: a host with --state and no YMIR_STATE_DIR gives its subagent that state root" {
+test "host subagents: --state without YMIR_STATE_DIR gives subagent that state root" {
     try expect_subagent_model(.state_flag);
 }
 
@@ -1480,7 +1480,8 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
             .tool_arg = "code",
         } },
         .{ .script = .{
-            .tool = "done{status='pass', summary='Subagent finished', checks={{cmd='true', exit=0}}}",
+            .tool = "done{status='pass', summary='Subagent finished', " ++
+                "checks={{cmd='true', exit=0}}}",
             .tool_name = "codemode",
             .tool_arg = "code",
         } },
@@ -3364,7 +3365,8 @@ const SubagentExitFixture = struct {
 };
 
 // reference: src/subagent_host/scheduler_test.odin:24 (the fixture's YMIR_SUBAGENT_AGENT command)
-// The command replaces `<runner> --run --subagent` and its pin: src/subagent_host/scheduler.odin:129.
+// The command replaces `<runner> --run --subagent` and its pin:
+// src/subagent_host/scheduler.odin:129.
 test "host subagents: YMIR_SUBAGENT_AGENT replaces the whole subagent command, with no pin" {
     try start_subagent_and_mail(.{
         .script = "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/agent_argv\"\nexit 7\n",
@@ -3576,7 +3578,11 @@ fn start_subagent_and_mail(exit: ?SubagentExitFixture) !void {
             try testing.expectError(error.FileNotFound, cwd.statFile(io, pin_folder, .{}));
         } else {
             // The subagent started from the pin of this build.
-            const pinned = try paths.join(arena, .native, &.{ pin_folder, "test", "fake_subagent" });
+            const pinned = try paths.join(
+                arena,
+                .native,
+                &.{ pin_folder, "test", "fake_subagent" },
+            );
             _ = try std.Io.Dir.cwd().statFile(io, pinned, .{});
         }
     }
@@ -4265,7 +4271,7 @@ fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !vo
     return error.NotFound;
 }
 
-test "host subagents: discard of a subagent whose tree holds an uncommitted file removes the tree and the branch; a refused cleanup gives conflict after the cancel" {
+test "host subagents: discard removes uncommitted tree and branch; refused cleanup conflicts" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -4712,7 +4718,10 @@ test "host subagents: subagent.updated is durable and replays via after_seq" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const Note = struct { method: []const u8, params: struct { data: protocol.SubagentUpdatedData } };
+    const Note = struct {
+        method: []const u8,
+        params: struct { data: protocol.SubagentUpdatedData },
+    };
     var cancelled_seq: i64 = 0;
     for (0..LINES_MAX) |_| {
         const line = try runner.expect("\"method\":\"host/subagent.updated\"");

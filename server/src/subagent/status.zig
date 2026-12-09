@@ -233,7 +233,8 @@ pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!
 /// What the parent can do now; empty: nothing, the run goes on by itself.
 pub fn next(reason: Reason) []const u8 {
     return switch (reason) {
-        .slot => "it starts when a slot frees; subagent limit raises the tree's limit, or cancel it",
+        .slot => "it starts when a slot frees; subagent limit raises the tree's limit, " ++
+            "or cancel it",
         .retry_wait => "the host resumes it after a backoff; cancel it to stop",
         .report_nudge => "it was asked once to call report{}; its end comes next",
         .waiting_lock => "it waits for a claim another run holds; the holder's end or release " ++

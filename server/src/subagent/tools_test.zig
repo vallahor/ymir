@@ -288,8 +288,8 @@ test "subagent start: with nothing to infer it starts with a fallback name and a
     const expected = try rig.arena.allocator().print(
         "Started {s} (subagent, subagent) in /p, with no " ++
             "worktree of its own. You get a message when it ends; keep working meanwhile. " ++
-            "Scout skipped: \"no files\".\nIt needs a name: subagent{{id=\"{s}\", name=\"...\"}} " ++
-            "renames it.",
+            "Scout skipped: \"no files\".\nIt needs a name: " ++
+            "subagent{{id=\"{s}\", name=\"...\"}} renames it.",
         .{ run.id, run.id },
     );
     try testing.expectEqualStrings(expected, started.text);
@@ -458,7 +458,10 @@ test "subagents tools: start refuses invalid scout recipes before admission" {
         .{ .expression = "{{path='src',limit=20001}}", .why = "scout limit must be 1..20000" },
         .{ .expression = "{{path='src',depth=9}}", .why = "scout depth must be 1..8" },
         .{ .expression = "{{path='src',json='yes'}}", .why = "scout watch and json must be booleans" },
-        .{ .expression = "{{path='src',selection=0}}", .why = "unknown subagent scout query field" },
+        .{
+            .expression = "{{path='src',selection=0}}",
+            .why = "unknown subagent scout query field",
+        },
     };
     for (cases) |case| {
         const script = try rig.arena.allocator().print(
@@ -790,7 +793,7 @@ test "subagents tools: agent.orchestrator from a caller other than main is refus
     }
 }
 
-test "subagents tools: the coordination tools are strict: a misspelt field is taken, a missing required one fails" {
+test "subagents tools: coordination tools are strict: misspelt taken, missing required fails" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -837,7 +840,7 @@ test "subagents tools: the coordination tools are strict: a misspelt field is ta
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
-test "subagents tools: agent.oracle takes the consult arguments and refuses with the consult texts" {
+test "subagents tools: agent.oracle takes consult arguments and refuses with consult texts" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -1020,7 +1023,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
 }
 
 // reference: src/agent_core/oracle_test.odin:76
-test "subagents tools: a consultant and an oracle start no subagents; an oracle's reply is told to main" {
+test "subagents tools: consultant and oracle start no subagents; oracle reply told to main" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -1709,14 +1712,18 @@ test "subagents tools: msg to an ended child resumes it; to a running one it is 
         "return tools.msg({action=\"send\", to=\"orchestrator\", text=\"hi\", expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, no_parent.text, "msg: nobody to send as " ++
-        "\"orchestrator\" (\"orchestrator\", parent(), a live subagent's id or name, \"*\" or an " ++
-        "array of these)") != null);
+        "\"orchestrator\" (\"orchestrator\", parent(), a live subagent's id or name, " ++
+        "\"*\" or an array of these)") != null);
     rig.coordinator.caller.id = id;
     const up = try rig.go(
         "return tools.msg{action=\"call\", to=\"orchestrator\", text=\"which color?\"}",
     );
-    try testing.expect(std.mem.find(u8, up.text, " sent to orchestrator (queued; main gets it at " ++
-        "its next request, or as a new turn when idle). Keep working:") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        up.text,
+        " sent to orchestrator (queued; main gets it at " ++
+            "its next request, or as a new turn when idle). Keep working:",
+    ) != null);
     rig.coordinator.caller.id = "sup:s1";
     // Running: plain mail.
     const sent = try rig.go(script);
@@ -1792,7 +1799,7 @@ test "subagents tools: msg to a failed child resumes it" {
 }
 
 // reference: src/agent_core/mail_state_test.odin:22
-test "subagents tools: msg to everyone, to an ended run, and the sent list give the reference bytes" {
+test "subagents tools: msg to everyone, ended run, and sent list give reference bytes" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -2015,8 +2022,11 @@ test "subagents tools: wait gives the reference refusals and hands each kind to 
     // A session is not a subagent: its subagents' messages come to it.
     const session = try rig.coordinator.call(arena, .wait, "{\"for\":\"message\"}");
     try testing.expect(session.failed);
-    try testing.expectEqualStrings("wait is a subagent's: a orchestrator gets its subagents' messages " ++
-        "and ends as they come (keep working, or end your turn).", session.text);
+    try testing.expectEqualStrings(
+        "wait is a subagent's: a orchestrator gets its subagents' messages " ++
+            "and ends as they come (keep working, or end your turn).",
+        session.text,
+    );
     rig.coordinator.caller.id = "yw_x";
     const Case = struct { args: []const u8, text: []const u8 };
     for ([_]Case{
@@ -2058,7 +2068,11 @@ test "subagents tools: wait gives the reference refusals and hands each kind to 
         .{ .args = "{\"for\":\"message\"}", .kind = .message, .arg = "" },
         .{ .args = "{\"for\":\"message\",\"arg\":\"yw_b\"}", .kind = .message, .arg = "yw_b" },
         .{ .args = "{\"for\":\"reply\",\"arg\":\"#3\"}", .kind = .reply, .arg = "#3" },
-        .{ .args = "{\"for\":\"subagent\",\"arg\":\"builder\"}", .kind = .subagent, .arg = "builder" },
+        .{
+            .args = "{\"for\":\"subagent\",\"arg\":\"builder\"}",
+            .kind = .subagent,
+            .arg = "builder",
+        },
         .{ .args = "{\"for\":\"children\"}", .kind = .children, .arg = "" },
         .{ .args = "{\"for\":\"timer\",\"seconds\":0.5}", .kind = .timer, .arg = "" },
     }, 1..) |case, count| {
@@ -2226,7 +2240,8 @@ test "subagents tools: the msg tool reads its arguments as the reference does" {
     rig.coordinator.caller.id = "yw_s";
     // Progress is history: read at once, nobody is woken.
     const progress = try rig.go(
-        "return tools.msg{action=\"progress\", to=\"orchestrator\", text=\"local checks complete\"}",
+        "return tools.msg{action=\"progress\", to=\"orchestrator\", " ++
+            "text=\"local checks complete\"}",
     );
     try testing.expect(std.mem.find(u8, progress.text, "Progress recorded in history; no " ++
         "recipient notified.") != null);
@@ -2244,8 +2259,9 @@ test "subagents tools: the msg tool reads its arguments as the reference does" {
         .{ .code = "to=\"orchestrator\", text=\"  \"", .text = "msg: the text is empty" },
         .{
             .code = "to=\"missing-subagent\", text=\"status\"",
-            .text = "msg: nobody to progress as \"missing-subagent\" (\"orchestrator\", parent(), " ++
-                "a live subagent's id or name, \"*\" or an array of these)",
+            .text = "msg: nobody to progress as \"missing-subagent\" " ++
+                "(\"orchestrator\", parent(), a live subagent's id or name, " ++
+                "\"*\" or an array of these)",
         },
     };
     for (progress_refusals) |case| {
@@ -2325,8 +2341,11 @@ test "subagents tools: the msg tool reads its arguments as the reference does" {
         "return tools.msg({{action=\"forward\", id={d}, expect=\"fail\"}})",
         .{main_asked},
     ));
-    try testing.expect(std.mem.find(u8, top.text, "msg forward: you have no orchestrator; decide " ++
-        "it yourself or ask the user") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        top.text,
+        "msg forward: you have no orchestrator; decide it yourself or ask the user",
+    ) != null);
 }
 
 test "subagents tools: approval: only the holder answers an item handed to its model, once" {
@@ -2511,7 +2530,8 @@ test "subagents tools: query on two session trees: neither caller reads the othe
         },
         // plan_runs: a run of another session has no at.
         .{
-            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_x', role='subagent'}, " ++
+            .code = "local r=query{from='plan_runs', " ++
+                "where={plan=9, run='yw_x', role='subagent'}, " ++
                 "select={'run','at'}}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
             .want = "1 nil",
         },
@@ -2523,7 +2543,8 @@ test "subagents tools: query on two session trees: neither caller reads the othe
         // The shared plan 9: visible, the other session's run as minimal rows only.
         .{ .code = "text(query{from='plans', where={id=9}}.rows[1].title)", .want = "Plan nine" },
         .{
-            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_x', role='subagent'}, " ++
+            .code = "local r=query{from='plan_runs', " ++
+                "where={plan=9, run='yw_x', role='subagent'}, " ++
                 "select={'run','role','state','step','run.task'}}; text(r.rows[1].role .. ' ' " ++
                 ".. r.rows[1].state .. ' ' .. r.rows[1].step .. ' ' .. " ++
                 "tostring(r.rows[1]['run.task']))",
@@ -2743,7 +2764,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     );
 }
 
-test "coordination tools: the nested TOOL_CATALOG entry of plan, subagent, msg and claim is the direct one" {
+test "coordination tools: nested TOOL_CATALOG entry of plan, subagent, msg, claim is direct" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -2833,8 +2854,8 @@ test "task kind: worktree=false and no kind gives investigate" {
     defer rig.deinit();
     const arena = rig.arena.allocator();
     const started = try rig.go(
-        "return tools.subagent{role='subagent', task='audit logs', accept={'ok'}, worktree=false, " ++
-            "scout_skip='no files'}",
+        "return tools.subagent{role='subagent', task='audit logs', accept={'ok'}, " ++
+            "worktree=false, scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
     const id = rig.scheduler.actor.get(0).id;

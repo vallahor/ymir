@@ -187,8 +187,9 @@ const PLAN_SCHEMA =
     " this id (next: N)\"}}}";
 
 const MSG_DESCRIPTION =
-    "to: subagent id/name, orchestrator or * (tree). progress: useful history only, no wake; do n" ++
-    "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
+    "to: subagent id/name, orchestrator or * (tree). progress: useful history only, no wake; " ++
+    "do not send routine progress or ACKs. send: next-request delivery; returns each id and " ++
+    "state" ++
     " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
     "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
     "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
@@ -1143,7 +1144,9 @@ pub fn start_child_json(
         if (args_json.len == 0) "{}" else args_json,
         .{},
     ) catch return .{ .text = "subagent: the arguments are not JSON", .failed = true };
-    if (parsed != .object) return .{ .text = "subagent: the arguments are not JSON", .failed = true };
+    if (parsed != .object) {
+        return .{ .text = "subagent: the arguments are not JSON", .failed = true };
+    }
     const object = parsed.object;
     const options: SubagentStartOptions = .{
         .skills = object.get("skills") orelse .null,
@@ -1418,7 +1421,8 @@ fn start_with_options(
     );
     if (options != null and coordinator.caller.role == .oracle) return coordinator.refuse(
         arena,
-        "subagent start: an oracle only answers the subagents' calls; the main session starts subagents",
+        "subagent start: an oracle only answers the subagents' calls; " ++
+            "the main session starts subagents",
         .{},
     );
     const request_id = if (options) |extra| extra.request_id else "";
@@ -2107,8 +2111,8 @@ fn step_task(
         "{s} in codemode (status=\"blocked\" with the reason when " ++
         "you cannot go on); the host closes the step when that result validates as pass. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
-        "there. Ask the subagent of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
-        "the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
+        "there. Ask the subagent of a step yours uses with msg{{to=...}}; " ++
+        "plan{{plan={d}}} shows the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
         return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
@@ -2528,7 +2532,10 @@ fn started_result(
         "";
     // A fallback name: one later call renames the subagent.
     const rename = if (unnamed)
-        try arena.print("\nIt needs a name: subagent{{id=\"{s}\", name=\"...\"}} renames it.", .{id})
+        try arena.print(
+            "\nIt needs a name: subagent{{id=\"{s}\", name=\"...\"}} renames it.",
+            .{id},
+        )
     else
         "";
     const role_tag = if (run.role.is_subagent())
@@ -3359,8 +3366,8 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
         );
         return coordinator.refuse(
             arena,
-            "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's id or name, " ++
-                "\"*\" or an array of these)",
+            "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's " ++
+                "id or name, \"*\" or an array of these)",
             .{ args.action, try link.quote_alloc(arena, args.to) },
         );
     }
@@ -3924,12 +3931,15 @@ fn copy_to_orchestrator(
         .event_kind = .copy,
         .sender = db_module.SENDER_YMIR,
         .recipient = orchestrator,
-        .text = try arena.print(db_module.COPY_PREFIX ++ "main {s} your subagent {s} (#{d}):\n{s}", .{
-            if (args.call) "asked" else "wrote to",
-            recipient,
-            id,
-            args.text,
-        }),
+        .text = try arena.print(
+            db_module.COPY_PREFIX ++ "main {s} your subagent {s} (#{d}):\n{s}",
+            .{
+                if (args.call) "asked" else "wrote to",
+                recipient,
+                id,
+                args.text,
+            },
+        ),
     }, now);
     if (coordinator.ring) |ring| ring(orchestrator);
 }
@@ -4033,8 +4043,8 @@ const WAIT_DESCRIPTION = "End turn until message (arg: sender; its end wakes you
 const WAIT_SCHEMA = "{\"type\":\"object\",\"required\":[\"for\"],\"properties\":{\"for\":" ++
     "{\"type\":\"string\",\"enum\":[\"message\",\"reply\",\"subagent\",\"children\",\"timer\"]}," ++
     "\"arg\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}}}";
-pub const WAIT_NOT_SUBAGENT = "wait is a subagent's: a orchestrator gets its subagents' messages and " ++
-    "ends as they come (keep working, or end your turn).";
+pub const WAIT_NOT_SUBAGENT = "wait is a subagent's: a orchestrator gets its subagents' " ++
+    "messages and ends as they come (keep working, or end your turn).";
 
 /// A subagent's checked wait: what wakes it, and its time limit in seconds (0 or less: none).
 pub const TurnWait = struct {

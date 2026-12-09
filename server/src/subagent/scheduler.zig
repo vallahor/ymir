@@ -1002,8 +1002,8 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
         answer,
     )) |_| true else |err| written: {
         if (!logged) std.log.warn(
-            "subagents: the answer of run {s} did not reach project.db: {t}; it is written again " ++
-                "on a later tick",
+            "subagents: the answer of run {s} did not reach project.db: {t}; " ++
+                "it is written again on a later tick",
             .{ entry.run.id, err },
         );
         break :written false;
@@ -1511,7 +1511,10 @@ fn status_refresh(scheduler: *Scheduler, index: u32) void {
             call,
             run.parent,
         ) catch |err| asks: {
-            std.log.warn("subagents: the call {d} of {s} was not read: {t}", .{ call, run.id, err });
+            std.log.warn(
+                "subagents: the call {d} of {s} was not read: {t}",
+                .{ call, run.id, err },
+            );
             break :asks false;
         };
     }
@@ -1594,7 +1597,10 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
         }
         if (facts.verdict == null and run.of.len > 0) {
             const row = branch_ledger.get(scheduler.db, arena, run.of) catch |err| row: {
-                std.log.warn("subagents: branch verdict for {s} was not read: {t}", .{ run.of, err });
+                std.log.warn(
+                    "subagents: branch verdict for {s} was not read: {t}",
+                    .{ run.of, err },
+                );
                 break :row null;
             };
             if (row) |found| {
@@ -3433,7 +3439,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .run = index,
             .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
         } }) catch |send_err| {
-            std.log.warn("subagents: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
+            std.log.warn(
+                "subagents: workflow fail notice for {s} failed: {t}",
+                .{ owner, send_err },
+            );
         };
         return;
     };
@@ -3460,7 +3469,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 return;
             };
             scheduler.persist(index) catch |err| {
-                std.log.warn("subagents: inline stage persist for {s} failed: {t}", .{ owner, err });
+                std.log.warn(
+                    "subagents: inline stage persist for {s} failed: {t}",
+                    .{ owner, err },
+                );
             };
             if (exec_mode == .inline_background) {
                 scheduler.dispatch_inline_background_stage(index, owner, st) catch |err| {
@@ -3860,14 +3872,18 @@ test "subagents scheduler: the end notice: status, result and review come before
         "subtree: cost unknown (excludes summaries and keepwarm)";
     const done = try end_text(testing.allocator, &run, .{}, "the answer", false, .{});
     defer testing.allocator.free(done);
-    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
-        usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
-        "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer", done);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
+            usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
+            "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer",
+        done,
+    );
     // A review run without its verdict: the line comes under the head line.
     const unjudged = try end_text(testing.allocator, &run, .{}, "the answer", true, .{});
     defer testing.allocator.free(unjudged);
-    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
-        "\nNo verdict recorded: this review run ended without a kind=review entry, so its " ++
+    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** " ++
+        "(runId `yw_t`, exit 0)\nNo verdict recorded: this review run ended without a " ++
+        "kind=review entry, so its " ++
         "report is not an approval. Resume the reviewer to record its verdict: tools.subagent{" ++
         "action=\"resume\", id=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
         "yourself must come from your own review of the diff; it shows as recorded by you." ++
@@ -3880,8 +3896,11 @@ test "subagents scheduler: the end notice: status, result and review come before
     defer testing.allocator.free(blocked);
     const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
         "remove what blocks it and resume it, or reassign the work\n";
-    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
-        usage_line ++ blocked_head ++ "Result: blocked · 01234567 · no key\n\n", blocked);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
+            usage_line ++ blocked_head ++ "Result: blocked · 01234567 · no key\n\n",
+        blocked,
+    );
     // The branch moved after the review: the line says to review again.
     run.report = .pass;
     run.risk_review_state = .done;

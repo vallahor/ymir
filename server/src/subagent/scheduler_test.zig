@@ -265,7 +265,8 @@ test "subagents scheduler idle alarm: zero disables it" {
 }
 
 // reference: src/subagent_host/actor.odin:362 (the text), src/subagent_host/scheduler.odin:1039
-// (urgent mail from ymir to the parent); src/subagent_host/actor_test.odin:288 checks "said nothing".
+// (urgent mail from ymir to the parent); src/subagent_host/actor_test.odin:288 checks
+// "said nothing".
 test "subagents scheduler: a stalled run's parent gets one urgent mail" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -386,9 +387,12 @@ test "subagents scheduler: runs a request; the end notice is mail to the parent"
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.child_end, mails[0].kind());
-    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
-        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
+            "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+            "unknown (excludes summaries and keepwarm)\n\nchild result",
+        mails[0].text,
+    );
 }
 
 /// The child end notices in `recipient`'s mail that name run `id`.
@@ -527,9 +531,12 @@ test "subagents scheduler: each message counts the active time of the running ru
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
-        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent completed] **subagent** (runId `yw_c`, exit 0)\n" ++
+            "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
+            "unknown (excludes summaries and keepwarm)\n\nchild result",
+        mails[0].text,
+    );
 }
 
 /// The states of the updates that went out, in order.
@@ -647,7 +654,7 @@ test "subagents scheduler: a run's end lets its claims go; the next in line gets
     try testing.expectEqual(@as(usize, 0), bus.wants.items.len);
 }
 
-test "subagents scheduler: the end notice shows the open steps of the run's plan before the answer" {
+test "subagents scheduler: end notice shows open steps of run plan before answer" {
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -747,10 +754,13 @@ test "subagents scheduler: a turn without report tells the parent its last text,
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-        try testing.expectEqualStrings("[ymir_subagent no_report] **subagent** (runId `yw_w`) wa\n\n" ++
-            "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it " ++
-            "once to call report{}. Next: wait for its end (it comes next), or steer or " ++
-            "cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
+        try testing.expectEqualStrings(
+            "[ymir_subagent no_report] **subagent** (runId `yw_w`) wa\n\n" ++
+                "Status: queued: report_nudge\nIts turn ended without report{}; the host asked " ++
+                "it once to call report{}. Next: wait for its end (it comes next), or steer or " ++
+                "cancel it.\n\nLast text:\nREPORT ALPHA",
+            mails[0].text,
+        );
     }
     // The nudged turn ends: the end notice follows; no second nudge.
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
@@ -784,10 +794,13 @@ test "subagents scheduler: a cancelled run's notice names who cancelled it and i
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir_subagent cancelled] **subagent** (runId `yw_c`, exit 1) " ++
-        "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer cost " ++
-        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-        "Status: failed: cancelled\n\n", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir_subagent cancelled] **subagent** (runId `yw_c`, exit 1) " ++
+            "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer " ++
+            "cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+            "keepwarm)\n\nStatus: failed: cancelled\n\n",
+        mails[0].text,
+    );
 }
 
 test "subagents scheduler: start with unwritten row fails with cause start; no leaks" {
@@ -816,7 +829,7 @@ test "subagents scheduler: start with unwritten row fails with cause start; no l
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
 
-test "subagents scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
+test "subagents scheduler: provider 429 ends run with error parent sees; no quota gate" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
@@ -842,8 +855,12 @@ test "subagents scheduler: a provider 429 ends the run with an error the parent 
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_subagent FAILED] **subagent** " ++
-        "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mails[0].text,
+        "[ymir_subagent FAILED] **subagent** " ++
+            "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n",
+    ));
     // The run row keeps the error for every client that reads it.
     const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
     defer {
@@ -907,7 +924,7 @@ test "subagents scheduler: the row keeps the host's status: a planned retry, a c
     try testing.expectEqualStrings("queued: retry_wait (connection)", events.column_text(0));
 }
 
-test "subagents scheduler: a turn end whose row writes fail still ends the run and tells the parent" {
+test "subagents scheduler: turn end with failed row writes still ends run and tells parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     // The warnings of the failed writes and of the close (the rows and the answer are still
@@ -1514,7 +1531,8 @@ test "subagents scheduler: the parent and monitor hear only the crash that stays
     defer db_module.Mail.free_all(testing.allocator, down);
     try testing.expectEqual(@as(usize, 1), down.len);
     try testing.expectEqualStrings(
-        "[ymir down] yw_crash (subagent) ended: died — the agent exited (code 9) before finishing",
+        "[ymir down] yw_crash (subagent) ended: died — " ++
+            "the agent exited (code 9) before finishing",
         down[0].text,
     );
 }
@@ -1705,9 +1723,12 @@ test "subagents scheduler: a long call with no progress gets one urgent mail wit
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expect(mails[0].urgent);
-    try testing.expectEqualStrings("[ymir] subagent yw_h shows no progress in one long tool call " ++
-        "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: check on " ++
-        "it (subagent status), steer or cancel it.", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir] subagent yw_h shows no progress in one long tool call " ++
+            "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: " ++
+            "check on it (subagent status), steer or cancel it.",
+        mails[0].text,
+    );
 }
 
 // no reference test: automatic overnight subagent failover via CredentialPool is new in Ymir

@@ -23,8 +23,8 @@ const INTRO = "This session has a security policy: these rules hold for every ro
     "calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is " ++
     "final for that call: the same action in another form is refused too. ";
 const INTRO_ASK = "An ask waits for the user's approval on a card. ";
-const INTRO_ASK_SUBAGENT = "An ask waits for an approval: a subagent cannot ask the user, so your " ++
-    "parent decides (by its policy, or its user's card). ";
+const INTRO_ASK_SUBAGENT = "An ask waits for an approval: a subagent cannot ask the user, " ++
+    "so your parent decides (by its policy, or its user's card). ";
 const INTRO_LIMIT =
     "Limit: this is the policy when the session started; a change arrives as a notice.\n";
 
@@ -318,7 +318,8 @@ test "policy_section: the block bytes of each role; a repeated line is listed on
     policy.role = .subagent;
     const subagent_block = try section_of(&policy);
     defer testing.allocator.free(subagent_block);
-    const subagent_head = head ++ "An ask waits for an approval: a subagent cannot ask the user, " ++
+    const subagent_head = head ++
+        "An ask waits for an approval: a subagent cannot ask the user, " ++
         "so your parent decides (by its policy, or its user's card). ";
     try testing.expectEqualStrings(subagent_head ++ limit ++ all, subagent_block);
     policy.role = .reviewer;

@@ -898,8 +898,8 @@ const OWNER_RUN = "substr(p.session,instr(p.session,'/runs/')+6," ++
     "length(p.session)-instr(p.session,'/runs/')-16)";
 const PLAN_RUNS = "SELECT x.plan,x.step,x.run,x.role,min(x.at) AS at," ++
     "(SELECT r.state FROM main.run r WHERE r.id=x.run) AS state FROM (" ++
-    "SELECT CAST(r.plan AS INTEGER) AS plan,r.step,r.id AS run,'subagent' AS role,r.created AS at " ++
-    "FROM main.run r WHERE CAST(r.plan AS INTEGER)>0 " ++
+    "SELECT CAST(r.plan AS INTEGER) AS plan,r.step,r.id AS run,'subagent' AS role," ++
+    "r.created AS at FROM main.run r WHERE CAST(r.plan AS INTEGER)>0 " ++
     "UNION ALL SELECT s.plan,s.n,s.who,'assignee',s.updated " ++
     "FROM planner.step s WHERE substr(s.who,1,3)='yw_' " ++
     "UNION ALL SELECT e.plan,e.n,e.author,CASE e.kind WHEN 0 THEN 'tasker' " ++
@@ -1267,7 +1267,10 @@ fn caller_value(
     const word = std.meta.stringToEnum(enum { me, mine }, value.string) orelse return value;
     return switch (word) {
         .me => if (ref.column.kind != .text) value else .{ .string = if (builder.from == .mail or
-            subagent_caller(builder.caller)) builder.caller.id else caller_session(builder.caller) },
+            subagent_caller(builder.caller))
+            builder.caller.id
+        else
+            caller_session(builder.caller) },
         .mine => switch (ref.column.name) {
             .plan => if (builder.caller.plan != 0)
                 .{ .integer = builder.caller.plan }
@@ -3602,8 +3605,8 @@ const BAD = [_][2][]const u8{
         "settings, session_settings, kv, lessons, plans, steps, criteria, entries" },
     .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
     .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
-        "fields: id, name, state, cause, parent, orchestrator, created, ended, plan, step, task, " ++
-        "model, " ++
+        "fields: id, name, state, cause, parent, orchestrator, created, ended, plan, step, " ++
+        "task, model, " ++
         "agent, cost, cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
         "answer; relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
@@ -3760,25 +3763,95 @@ const Case = struct {
 const NO_PLAN_CALLER: Caller = .{ .id = "sup:s_m", .session = "s_m", .cwd = "/p" };
 
 const CASES = [_]Case{
-    .{ .request = "{\"from\":\"steps\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"entries\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
-    .{ .request = "{\"from\":\"criteria\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
+    .{
+        .request = "{\"from\":\"steps\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.plan = ?",
+        .not = "t.n = ?",
+        .scope_text = "your session tree; plan 7 (yours)",
+    },
+    .{
+        .request = "{\"from\":\"entries\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.plan = ? AND t.n = ?",
+        .not = "",
+        .scope_text = "your session tree; plan 7 step 2 (yours)",
+    },
+    .{
+        .request = "{\"from\":\"criteria\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.plan = ? AND t.n = ?",
+        .not = "",
+        .scope_text = "your session tree; plan 7 step 2 (yours)",
+    },
     .{ .request = "{\"from\":\"entries\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"entries\",\"where\":{\"plan\":8}}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.\"plan\" = ?", .not = "t.n = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"entries\",\"where\":{\"n\":1}}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.\"n\" = ? AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
-    .{ .request = "{\"from\":\"decisions\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{
+        .request = "{\"from\":\"entries\",\"where\":{\"plan\":8}}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.\"plan\" = ?",
+        .not = "t.n = ?",
+        .scope_text = "your session tree",
+    },
+    .{
+        .request = "{\"from\":\"entries\",\"where\":{\"n\":1}}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.\"n\" = ? AND t.plan = ?",
+        .not = "t.n = ?",
+        .scope_text = "your session tree; plan 7 (yours)",
+    },
+    .{
+        .request = "{\"from\":\"decisions\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.plan = ?",
+        .not = "t.n = ?",
+        .scope_text = "your session tree; plan 7 (yours)",
+    },
     .{ .request = "{\"from\":\"plan_runs\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "", .scope_text = "your session tree; plan 7 (yours)" },
     .{ .request = "{\"from\":\"plan_runs\",\"where\":{\"run\":\"yw_a\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"run\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
     .{ .request = "{\"from\":\"plan_sessions\",\"where\":{\"session\":\"s_m\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"session\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"mail\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "your session tree; to or from yw_w (yours)" },
+    .{
+        .request = "{\"from\":\"mail\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND (t.sender = ? OR t.recipient = ?)",
+        .not = "",
+        .scope_text = "your session tree; to or from yw_w (yours)",
+    },
     .{ .request = "{\"from\":\"mail\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "to or from sup:s_m (yours)" },
     .{ .request = "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"sender\" = ?", .not = "t.recipient = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"events\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " AND t.run = ?", .not = "", .scope_text = "your session tree; run yw_w (yours)" },
+    .{
+        .request = "{\"from\":\"events\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " AND t.run = ?",
+        .not = "",
+        .scope_text = "your session tree; run yw_w (yours)",
+    },
     .{ .request = "{\"from\":\"events\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.run = ?", .scope_text = "your session tree" },
     .{ .request = "{\"from\":\"runs\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.id = ?", .scope_text = "your session tree" },
-    .{ .request = "{\"from\":\"settings\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "project-wide" },
+    .{
+        .request = "{\"from\":\"settings\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " WHERE 1 ORDER BY",
+        .not = "",
+        .scope_text = "project-wide",
+    },
     // Messages: `run` names the session scope; the test below reads it through `run`.
-    .{ .request = "{\"from\":\"messages\"}", .caller = SUBAGENT_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "" },
+    .{
+        .request = "{\"from\":\"messages\"}",
+        .caller = SUBAGENT_CALLER,
+        .step = 2,
+        .has = " WHERE 1 ORDER BY",
+        .not = "",
+        .scope_text = "",
+    },
     .{ .request = "{\"from\":\"steps\"}", .caller = NO_PLAN_CALLER, .step = 0, .has = "", .not = "t.plan = ?", .scope_text = "your session tree" },
 };
 
@@ -3818,7 +3891,12 @@ test "query map: defaults, me/mine caller values, messages scope, and plan_runs"
     try testing.expect(std.mem.startsWith(u8, msg_result.text, "scope: your session\n"));
     const mail = try build_text(arena, "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", PLAN_CALLER, 2);
     try expect_args(&.{ .{ .text = "sup:s_m" }, .{ .int = 21 } }, mail.args);
-    const runs = try build_text(arena, "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}", SUBAGENT_CALLER, 2);
+    const runs = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}",
+        SUBAGENT_CALLER,
+        2,
+    );
     try expect_args(&.{ .{ .text = "yw_w" }, .{ .int = 21 } }, runs.args);
     const mine = try build_text(
         arena,

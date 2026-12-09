@@ -2443,13 +2443,17 @@ test "orch-role b2: a deny spawn subagent rule still refuses every start main na
     const cases = [_]struct { tool: []const u8, args: []const u8 }{
         .{
             .tool = "subagent",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"orchestrator\"}}",
+            .args = "{\"action\":\"start\",\"task\":\"x\"," ++
+                "\"metadata\":{\"role\":\"orchestrator\"}}",
         },
         .{
             .tool = "subagent",
             .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"orchestrator\"}",
         },
-        .{ .tool = "subagent", .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}" },
+        .{
+            .tool = "subagent",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}",
+        },
         .{ .tool = "subagent", .args = "{\"action\":\"start\",\"task\":\"x\",\"of\":\"yw_o\"}" },
         .{ .tool = "subagent", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}" },
     };

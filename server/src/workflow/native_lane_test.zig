@@ -1387,7 +1387,8 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     try testing.expect(r7 == .wait);
     try testing.expectEqual(@as(u32, 3), host.steer_calls);
 
-    // Replay 8: subagent finishes pass -> advances cleanly past all 3 steer rows without divergence!
+    // Replay 8: subagent finishes pass -> advances cleanly past all 3 steer rows without
+    // divergence!
     host.set_child_status(subagent_id, .{
         .id = subagent_id,
         .state = .done,

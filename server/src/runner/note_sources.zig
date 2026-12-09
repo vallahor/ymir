@@ -228,7 +228,13 @@ fn sleep_wait(context: *anyopaque, ms: u32, stop: *const std.atomic.Value(bool))
 /// An unread message waits for the agent. A failed read is no mail: the sleep goes on.
 fn mail_waits(subagents: *Subagents) bool {
     var buffer: [SENDER_BYTES_MAX]u8 = undefined;
-    const sender = subagent_db.mail_pending(subagents.db, &buffer, subagents.push.me, "", 0) catch |err|
+    const sender = subagent_db.mail_pending(
+        subagents.db,
+        &buffer,
+        subagents.push.me,
+        "",
+        0,
+    ) catch |err|
         switch (err) {
             // The row is there; only its sender is too long to copy.
             error.BadRow => return true,
@@ -245,7 +251,12 @@ const STEERS_MAX = 64;
 fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
     const owner = from(context);
     const subagents = if (owner.subagents) |*subagents| subagents else return &.{};
-    const mail = subagent_db.steer_take(subagents.db, arena, subagents.push.me, STEERS_MAX) catch |err|
+    const mail = subagent_db.steer_take(
+        subagents.db,
+        arena,
+        subagents.push.me,
+        STEERS_MAX,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |other| {
@@ -445,7 +456,7 @@ const store = @import("../store/store.zig");
 const subagents_db = @import("../subagent/db.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 
-test "note sources: with subagents the sleep hint counts the live children and the status lines come" {
+test "note sources: with subagents the sleep hint counts live children and status lines come" {
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
     defer db.close();

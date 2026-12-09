@@ -275,7 +275,11 @@ fn dispatch(
         return try handler(current.context, arena, mail, parsed);
     }
     if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
-    const current = housekeeper orelse return .{ .ok = false, .@"error" = "the delete could not look at the runs (the subagents' database does not open)" };
+    const current = housekeeper orelse return .{
+        .ok = false,
+        .@"error" = "the delete could not look at the runs " ++
+            "(the subagents' database does not open)",
+    };
     const args = parsed.housekeep orelse return .{ .ok = false, .@"error" = "bad request" };
     return current.begin(current.context, arena, mail, args);
 }

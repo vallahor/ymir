@@ -398,8 +398,9 @@ pub fn read_subagents_db(
 
 const testing = std.testing;
 
-// no reference test: git grep -n 'SubagentPlanSummary\|diff_ready' a0301b53d -- src (rich SubagentInfo wire builder is new in Zig server)
-test "subagents info: from_run maps role, phase, reason, needs_you, paused, held, diff counts, depth and plan summary" {
+// no reference test: git grep -n 'SubagentPlanSummary\|diff_ready' a0301b53d -- src
+// (rich SubagentInfo wire builder is new in Zig server)
+test "subagents info: from_run maps role, phase, reason, flags, diff counts, depth, plan" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

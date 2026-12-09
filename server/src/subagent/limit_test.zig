@@ -369,7 +369,7 @@ test "subagents limit route: each decision writes one audit row and shows its re
     );
 }
 
-test "subagents limit route: a stop ends the run cancelled with cause limit and the reason in error" {
+test "subagents limit route: stop ends run cancelled with cause limit and reason in error" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);
@@ -401,7 +401,7 @@ test "subagents limit route: a hold keeps no process until the user resumes" {
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
-test "subagents limit route: a hold at a start keeps the run queued; only a stop at a start is a refuse" {
+test "subagents limit route: hold at start keeps run queued; only stop at start refuses" {
     var rig = try Rig.init();
     defer rig.deinit();
     try rig.load("cap", CAP_SOURCE);

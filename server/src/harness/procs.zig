@@ -1236,7 +1236,9 @@ const Slot = struct {
 
     /// Keeps bytes that came on `channel`. The caller holds the mutex.
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
-        if (procs.subagent_output and channel != .cwd and !slot.job) slot.recovery_bytes += bytes.len;
+        if (procs.subagent_output and channel != .cwd and !slot.job) {
+            slot.recovery_bytes += bytes.len;
+        }
         if (procs.subagent_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
             slot.keep_recovery(procs, bytes);
         }

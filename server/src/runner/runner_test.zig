@@ -1112,7 +1112,7 @@ fn answer_of(db_path: [:0]const u8) ![2][]u8 {
     return .{ answer, by };
 }
 
-test "runner: approval: a subagent's ask opens the card at the top; the user's answer closes its row" {
+test "runner: approval: subagent ask opens card at top; user answer closes its row" {
     const approval_module = @import("../policy/approval.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5949,8 +5949,8 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
     const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"setting" ++
         "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
         "start\",\"value\":{\"env\":" ++
-        "{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\",\"YMIR_SUBAGENTS_DI" ++
-        "R\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
+        "{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\"," ++
+        "\"YMIR_SUBAGENTS_DIR\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
     defer testing.allocator.free(start);
     try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
     try testing.expectEqualStrings("odin", procs.env_get("YMIR_SEARCH").?);
@@ -7260,8 +7260,8 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
     var buffer: [160]u8 = undefined;
     const turn_text = try std.mem.print(
         &buffer,
-        "\"[ymir_subagent completed] wa\\n\\n#{d} from yw_a (a call: answer with msg reply id {d})" ++
-            ":\\nwhich db?\"",
+        "\"[ymir_subagent completed] wa\\n\\n#{d} from yw_a " ++
+            "(a call: answer with msg reply id {d}):\\nwhich db?\"",
         .{ call, call },
     );
     try testing.expect(count(fixture.out.written(), turn_text) > 0);
@@ -9628,7 +9628,8 @@ test "runner: fs/read highlights fenced code blocks inside a markdown file" {
     try testing.expect(found);
 }
 
-// no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin' (vcs/diff metadata and subagent selector are Zig wire extensions)
+// no reference test: git grep -n 'vcs/diff' a0301b53d -- 'src/*test*.odin' 'src/**/*test*.odin'
+// (vcs/diff metadata and subagent selector are Zig wire extensions)
 test "runner: vcs/diff includes file status, is_test and optional subagent worktree" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

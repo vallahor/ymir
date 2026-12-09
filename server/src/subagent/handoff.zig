@@ -1430,7 +1430,7 @@ fn test_git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8)
     if (out == null) return error.GitFailed;
 }
 
-test "subagents handoff: collector fills packet from db, planner, journal, mail, git and transcript" {
+test "subagents handoff: collector fills packet from db, planner, journal, mail, git, log" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

@@ -493,7 +493,8 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .start_subagent_context = .{
             .kind = .any,
             .layers = .initOne(.project),
-            .effect = "Receiver-local files and role-specific signatures in a subagent's first notice.",
+            .effect = "Receiver-local files and role-specific signatures in a " ++
+                "subagent's first notice.",
         },
         .claim_policy = .{
             .kind = .any,

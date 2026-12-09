@@ -483,8 +483,8 @@ pub const Policy = struct {
                     .decision = .ask,
                     .layer = .role,
                     .rule = "role subagent",
-                    .why = "the parent merges: a subagent asks before a push, a branch delete or " ++
-                        "a worktree remove",
+                    .why = "the parent merges: a subagent asks before a push, a branch " ++
+                        "delete or a worktree remove",
                 };
                 return allow;
             },

@@ -1,5 +1,5 @@
-//! The subagent rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite is the IPC
-//! between
+//! The subagent rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite
+//! is the IPC between
 //! the scheduler, the runners and the clients: a row is the message, a bell ring only says
 //! "look again". Every row survives a restart of any process.
 
@@ -2641,7 +2641,7 @@ test "subagents db: bells by owner, and rows of dead processes are pruned" {
 // reference: src/subagent_observe/observe_test.odin:82
 // The reference decides the pin prune by scheduler_identity (src/subagent_host/scheduler.odin:144):
 // a scheduler row of a process that runs no more is no other live scheduler.
-test "subagents db: a scheduler is alone when the other bell rows of its name are of gone processes" {
+test "subagents db: scheduler is alone when other bell rows of its name are gone processes" {
     var t = try TestDb.init();
     defer t.deinit();
     const liveness: Liveness = .{ .context = undefined, .alive_fn = alive_odd };
@@ -2658,7 +2658,7 @@ test "subagents db: a scheduler is alone when the other bell rows of its name ar
     try testing.expect(!try bell_alone(t.db, "scheduler", 11, liveness));
 }
 
-test "subagents db: claims live in kv bus; a busy claim waits and its holder gets mail; release grants it" {
+test "subagents db: claims live in kv bus; busy claim waits, holder gets mail, release grants" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2700,7 +2700,7 @@ test "subagents db: claims live in kv bus; a busy claim waits and its holder get
 }
 
 // reference: src/agent_core/oracle_test.odin:76
-test "subagents db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {
+test "subagents db: oracle takes waiting calls; end routes back to main; survives restart" {
     const gpa = testing.allocator;
     var t = try TestDb.init();
     defer t.deinit();

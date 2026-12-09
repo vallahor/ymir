@@ -596,7 +596,8 @@ fn select(
     const caller = context.caller;
     if (args.leftovers and caller.role != .main) return .{ .refused = .{
         .text = try arena.print(
-            "subagent {t}: leftovers is a main session's: a subagent sees only its own session tree",
+            "subagent {t}: leftovers is a main session's: " ++
+                "a subagent sees only its own session tree",
             .{action},
         ),
         .failed = true,
@@ -686,7 +687,8 @@ fn select(
 }
 
 pub const BUSY = "another delete is at work; retry in a moment";
-pub const DB_FAILED = "the delete could not look at the runs (the subagents' database does not open)";
+pub const DB_FAILED = "the delete could not look at the runs " ++
+    "(the subagents' database does not open)";
 pub const ENCODE_FAILED = "the delete's answer could not be written";
 const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
 
@@ -721,7 +723,9 @@ pub const Job = struct {
             return;
         }
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse {
-            job.selection = .{ .refused = .{ .text = "subagent delete: no such caller", .failed = true } };
+            job.selection = .{
+                .refused = .{ .text = "subagent delete: no such caller", .failed = true },
+            };
             return;
         };
         var snapshot: Snapshot = .{};
@@ -750,11 +754,14 @@ pub const Job = struct {
         const now = scheduler.clock.wall_ms();
         const args = job.request.args;
         const runs = try Runs.index(arena, try subagent_db.run_load_all(scheduler.db, arena));
-        if (runs.items.len > subagent_db.RUNS_ALL_MAX) return .{ .text = DB_FAILED, .failed = true };
+        if (runs.items.len > subagent_db.RUNS_ALL_MAX) {
+            return .{ .text = DB_FAILED, .failed = true };
+        }
         const caller = caller_of(runs, job.sender, job.request.cwd) orelse
             return .{ .text = "subagent delete: no such caller", .failed = true };
         if (args.leftovers and caller.role != .main) return .{
-            .text = "subagent delete: leftovers is a main session's: a subagent sees only its own session tree",
+            .text = "subagent delete: leftovers is a main session's: " ++
+                "a subagent sees only its own session tree",
             .failed = true,
         };
         const check: Context = .{
@@ -1074,7 +1081,10 @@ fn mark(
     if (scheduler.actor.find(row.id)) |index| {
         const run = scheduler.actor.get(index);
         try mark_run(scheduler.gpa, run, why, branch_gone);
-        scheduler.persist(index) catch |err| std.log.warn("subagents: delete row save failed: {t}", .{err});
+        scheduler.persist(index) catch |err| std.log.warn(
+            "subagents: delete row save failed: {t}",
+            .{err},
+        );
     } else if (runs.by_id.get(row.id)) |number| {
         var run = runs.items[number];
         try mark_run(arena, &run, why, branch_gone);

@@ -930,7 +930,8 @@ test "search: lessons are found by words, identifiers, titles, diacritics and pr
         index,
         "docs/lessons/folds.md",
         "folds",
-        "# Fold brief\nA subagent keeps its task across a fold.\n\n# Other\nNothing about it here.\n",
+        "# Fold brief\nA subagent keeps its task across a fold.\n\n" ++
+            "# Other\nNothing about it here.\n",
     );
     try put_lesson(
         index,

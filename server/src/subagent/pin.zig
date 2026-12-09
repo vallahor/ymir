@@ -263,7 +263,10 @@ test "subagents pin: reference test_runner_pin: pin, library, stale folder, reus
     const got_library = try Io.Dir.cwd().readFile(io, library, &content_buffer);
     try testing.expectEqualStrings("library v1", got_library);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, stale_file, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "subagents/bin/oldbuild", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "subagents/bin/oldbuild", .{}),
+    );
 
     var again_buffer: [PATH_MAX]u8 = undefined;
     const again = try pin(source, io, &again_buffer, dir, src, id, 1);

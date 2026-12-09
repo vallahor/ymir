@@ -425,7 +425,7 @@ test "subagents bus: overlap of paths, folders and globs" {
     try testing.expect(!overlap("src/*.zig", "docs/"));
 }
 
-test "subagents bus: a busy claim waits; release grants it with an urgent note; the JSON round trips" {
+test "subagents bus: busy claim waits; release grants with urgent note; JSON round trips" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
