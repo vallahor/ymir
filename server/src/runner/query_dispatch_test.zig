@@ -1504,7 +1504,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(mtime.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"owner\" in where on files; valid columns: path, lang, " ++
-            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size\n" ++
+            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, target\n" ++
             "Next step: query{from=\"files\", format=\"rows\"}",
         mtime.text,
     );
