@@ -547,7 +547,7 @@ test "timeline_view: a backend script item without nested items draws its edit's
     const json =
         \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
         \\ {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\  "args":{"code":"tools.edit{path='owned.txt', old='old', new='new'}"},
+        \\  "args":{"code":"edit{path='owned.txt', old='old', new='new'}"},
         \\  "output":"product-summary","x-ymir/call_id":"call-1","result":{"ms":3,
         \\  "nestedCalls":{"calls":[{"arguments":{"path":"owned.txt"},
         \\  "details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
@@ -2435,21 +2435,21 @@ test "lua display: an open script shows the server's display and Copy keeps the 
 
 test "lua display: live running codemode row updates on item.updated before item.completed" {
     const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"tools.bash{command=[=[a\\nb]=]}\"," ++
-        "\"text\":\"tools.bash {\\n  command = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[11,0,1],[2,10,1],[3,11,0],[7,12,1],[2,18,1],[10,19,1],[2,28,1]]," ++
+        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
+        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
+        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
         "\"colors\":[]}";
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"tools.bash{command=[=[a\\nb]=]}\"}",
+        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}",
         "running",
     );
     defer f.deinit();
     try open_group(&f);
     f.view.set_open(0, true);
     const before = try f.record();
-    try testing.expect(std.mem.find(u8, before, "tools.bash {") == null);
-    try testing.expect(std.mem.find(u8, before, "command = [=[a") == null);
+    try testing.expect(std.mem.find(u8, before, "run {") == null);
+    try testing.expect(std.mem.find(u8, before, "cmd = [=[a") == null);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -2466,23 +2466,23 @@ test "lua display: live running codemode row updates on item.updated before item
     try testing.expectEqual(.applied, try f.timeline.apply(arena, upd));
     try testing.expectEqual(.running, f.timeline.row(0).state);
     const after = try f.record();
-    try testing.expect(std.mem.find(u8, after, "tools.bash {") != null);
-    try testing.expect(std.mem.find(u8, after, "command = [=[a") != null);
+    try testing.expect(std.mem.find(u8, after, "run {") != null);
+    try testing.expect(std.mem.find(u8, after, "cmd = [=[a") != null);
     try testing.expect(std.mem.find(u8, after, "b]=]") != null);
 }
 
-// no reference test: user report 2026-12-04, a two-line bash script card lost its second
+// no reference test: user report 2026-12-04, a two-line run script card lost its second
 // line and its closing brace.
-test "lua display: a two-line bash script card shows both lines and the closing brace" {
-    // The server's display of `tools.bash{command=[=[a\nb]=]}` (lua_display_wire.encode).
+test "lua display: a two-line run script card shows both lines and the closing brace" {
+    // The server's display of `run{cmd=[=[a\nb]=]}` (lua_display_wire.encode).
     const display = "\"x-ymir/lua_display\":{\"version\":1," ++
-        "\"source\":\"tools.bash{command=[=[a\\nb]=]}\"," ++
-        "\"text\":\"tools.bash {\\n  command = [=[a\\nb]=]\\n}\"," ++
-        "\"map\":[[11,0,1],[2,10,1],[3,11,0],[7,12,1],[2,18,1],[10,19,1],[2,28,1]]," ++
+        "\"source\":\"run{cmd=[=[a\\nb]=]}\"," ++
+        "\"text\":\"run {\\n  cmd = [=[a\\nb]=]\\n}\"," ++
+        "\"map\":[[4,0,1],[2,3,1],[3,4,0],[3,5,1],[2,7,1],[10,8,1],[2,17,1]]," ++
         "\"colors\":[]}";
     var f = try MarkdownFrame.init_tool(
         "codemode",
-        "\"args\":{\"code\":\"tools.bash{command=[=[a\\nb]=]}\"}," ++ display ++
+        "\"args\":{\"code\":\"run{cmd=[=[a\\nb]=]}\"}," ++ display ++
             ",\"output\":\"done\"",
         "completed",
     );
@@ -2500,8 +2500,8 @@ test "lua display: a two-line bash script card shows both lines and the closing 
         try shown.appendSlice(gpa, result.bytes(cmd.kind.text.text));
         try shown.append(gpa, '|');
     }
-    try testing.expect(std.mem.find(u8, shown.items, "tools.bash {|") != null);
-    try testing.expect(std.mem.find(u8, shown.items, "command = [=[a|") != null);
+    try testing.expect(std.mem.find(u8, shown.items, "run {|") != null);
+    try testing.expect(std.mem.find(u8, shown.items, "cmd = [=[a|") != null);
     try testing.expect(std.mem.find(u8, shown.items, "|b]=]|") != null);
     try testing.expect(std.mem.find(u8, shown.items, "|}|") != null);
     // Copy keeps the script's bytes.
@@ -2509,7 +2509,7 @@ test "lua display: a two-line bash script card shows both lines and the closing 
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     try testing.expectEqualStrings(
-        "tools.bash{command=[=[a\nb]=]}",
+        "run{cmd=[=[a\nb]=]}",
         f.renderer.clipboard_text(),
     );
 }
@@ -2523,7 +2523,7 @@ fn init_patch_script() !MarkdownFrame {
     for (1..31) |n| try patch.print(gpa, "+x{d}\\n", .{n});
     var fields: std.ArrayList(u8) = .empty;
     defer fields.deinit(gpa);
-    try fields.print(gpa, "\"args\":{{\"code\":\"tools.edit{{path=\\\"a.zig\\\"}}\\n" ++
+    try fields.print(gpa, "\"args\":{{\"code\":\"edit{{path=\\\"a.zig\\\"}}\\n" ++
         "local b = 2\"}},\"output\":\"Build Summary: 3 of 3 steps\"," ++
         "\"x-ymir/call_id\":\"c_1\",\"result\":{{\"nestedCalls\":{{\"calls\":[" ++
         "{{\"id\":\"c_1/1\",\"name\":\"edit\",\"status\":\"ok\"," ++
@@ -2587,7 +2587,7 @@ test "tool card: a direct edit's diff and a script's nested edit's diff put the 
         \\  "result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-one\n+two\n"}}},
         \\ {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"Next."}},
         \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"codemode",
-        \\  "args":{"code":"tools.edit{path=\"ui/app/x.zig\"}"},"output":"done",
+        \\  "args":{"code":"edit{path=\"ui/app/x.zig\"}"},"output":"done",
         \\  "x-ymir/call_id":"c_2"}},
         \\ {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit",
         \\  "args":{"path":"ui/app/x.zig"},"parent":"i_3","x-ymir/call_id":"c_2/1",
@@ -4111,7 +4111,7 @@ test "script card: a long script line wraps inside the card under its indent" {
     for (1..40) |n| try line.print(gpa, " + w{d:0>2}", .{n});
     try line.appendSlice(gpa, " + LASTWORD");
     const fields = try std.mem.concat(gpa, u8, &.{
-        "\"args\":{\"code\":\"tools.edit{path=\\\"a.zig\\\", old=[=[\\n",
+        "\"args\":{\"code\":\"edit{path=\\\"a.zig\\\", old=[=[\\n",
         line.items,
         "\\n]=]}\"},\"output\":\"done\"",
     });
@@ -4156,7 +4156,7 @@ test "script card: a long script line wraps inside the card under its indent" {
     _ = try f.record();
     try click(&f, try Testing.center_of(f.ctx, "copy_fence"));
     const code = try std.mem.concat(gpa, u8, &.{
-        "tools.edit{path=\"a.zig\", old=[=[\n", line.items, "\n]=]}",
+        "edit{path=\"a.zig\", old=[=[\n", line.items, "\n]=]}",
     });
     defer gpa.free(code);
     // The test renderer keeps the start of a copy.
@@ -4167,7 +4167,7 @@ test "script card: a long script line wraps inside the card under its indent" {
 // no reference test: user report 2026-12-04, a running script card lost the end of line 1
 // and all of line 2.
 test "script card: a running script shows every line of its script, wrapped" {
-    const script = "local r = tools.bash({command=\"zig build test -Dgui -j2 " ++
+    const script = "local r = run({cmd=\"zig build test -Dgui -j2 " ++
         "-Dfilter='sideways bar' --summary all 2>&1 | grep -E 'run test|error' | head; " ++
         "echo EXIT ${PIPESTATUS[0]}\", timeout=1800},{structured=true})\n" ++
         "text(r.text or r.tail)";

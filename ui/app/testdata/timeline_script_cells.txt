@@ -30,12 +30,11 @@ text 9,4 1x1 role=mono color=text "1" code=number
 text 10,4 9x1 role=mono color=text ", #paths "
 text 19,4 2x1 role=mono color=text "do" code=keyword_control
 rectangle 1,5 78x1 color=raised radius=none
-text 1,5 8x1 role=mono color=text "  tools."
-text 9,5 4x1 role=mono color=text "edit" code=function
-text 13,5 24x1 role=mono color=text "{path = paths[i], old = "
-text 37,5 3x1 role=mono color=text "\"x\"" code=string
-text 40,5 8x1 role=mono color=text ", new = "
-text 48,5 3x1 role=mono color=text "[[y" code=string
+text 1,5 6x1 role=mono color=text "  edit" code=function
+text 7,5 24x1 role=mono color=text "{path = paths[i], old = "
+text 31,5 3x1 role=mono color=text "\"x\"" code=string
+text 34,5 8x1 role=mono color=text ", new = "
+text 42,5 3x1 role=mono color=text "[[y" code=string
 rectangle 1,6 78x1 color=raised radius=none
 text 1,6 3x1 role=mono color=text "z]]" code=string
 text 4,6 1x1 role=mono color=text "}"

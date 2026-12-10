@@ -3,7 +3,7 @@ include lib/start_turn.txt
 density 1
 size 1400 900
 call start_turn "show matches"
-agent {"type":"tool_execution_start","toolCallId":"p","toolName":"codemode","args":{"code":"text(tools.grep{pattern='match'})"}}
+agent {"type":"tool_execution_start","toolCallId":"p","toolName":"codemode","args":{"code":"text(grep{pattern='match'})"}}
 agent {"type":"tool_execution_start","toolCallId":"p/1","parentToolCallId":"p","toolName":"grep","args":{"pattern":"match"}}
 agent {"type":"tool_execution_end","toolCallId":"p/1","parentToolCallId":"p","toolName":"grep","result":{"content":[{"type":"text","text":"matches found"}]},"isError":false}
 agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","result":{"content":[{"type":"text","text":"match 01\nmatch 02\nmatch 03\nmatch 04\nmatch 05\nmatch 06\nmatch 07\nmatch 08\nmatch 09\nmatch 10\nmatch 11\nmatch 12\nmatch 13\nmatch 14\nmatch 15\nmatch 16\nmatch 17\nmatch 18\nmatch 19\nmatch 20\nmatch 21\nmatch 22"}]},"isError":false}
