@@ -1932,7 +1932,7 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
     // Non-shell string literals, prose briefs, edits, greps, and comments must NOT be refused.
     try std.testing.expect(!is_inline_python(
         "subagent.code{task=\"Never run python3 -c in bash\", " ++
-            "accept={\"ok\"}, scout_skip=\"docs\"}",
+            "accept={\"ok\"}, query_skip=\"docs\"}",
     ));
     try std.testing.expect(!is_inline_python(
         "edit{path=\"doc.md\", old=\"a\", new=\"python -c 'print(1)'\"}",

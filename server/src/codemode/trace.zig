@@ -736,7 +736,7 @@ test "codemode trace: a bash call is one row without effect; no file changed" {
     )).?;
     try t.call_end(arena, i, false);
     try testing.expectEqualStrings(
-        "trace[1]{line,call,outcome,effect:raw}:\n  1,bash,ok,-\nnet: no file " ++
+        "trace[1]{line,call,outcome,effect:raw}:\n  1,run,ok,-\nnet: no file " ++
             "changed\nverified: none in this run",
         try t.text(arena, .{}),
     );
@@ -806,7 +806,7 @@ test "codemode trace: the outcomes failed, expected fail and not finished" {
     t.expected(b);
     _ = try t.call_start(arena, .{ .stmt = 2, .line = 3 }, CallName.decode("mcp__x__y"), "", false);
     try testing.expectEqualStrings(
-        "trace[3]{line,call,outcome,effect:raw}:\n  1,bash,failed,-\n  2,bash,expected fail,-\n " ++
+        "trace[3]{line,call,outcome,effect:raw}:\n  1,run,failed,-\n  2,run,expected fail,-\n " ++
             " 3,mcp__x__y,not finished,-\nnet: no file changed\nverified: none in this run",
         try t.text(arena, .{}),
     );
@@ -829,7 +829,7 @@ test "codemode trace: more than 3 calls in a row end with a count; the summary c
         try t.call_end(arena, i, false);
     }
     try testing.expectEqualStrings(
-        "trace[1]{line,call,outcome,effect:raw}:\n  4,\"bash, mcp__a, mcp__b and 2 " ++
+        "trace[1]{line,call,outcome,effect:raw}:\n  4,\"run, mcp__a, mcp__b and 2 " ++
             "more\",ok,-\nnet: no file changed\nverified: none in this run",
         try t.text(arena, .{}),
     );

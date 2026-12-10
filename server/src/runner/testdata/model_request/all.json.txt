@@ -31,7 +31,7 @@ oll subagents by default. Use pushed mail; continue independent work or end your
  the user explicitly asks you to wait.\nFor an ambiguous request, state your reading in one line
 , then act. Ask the user only when readings differ in result and a wrong guess is costly.\nPass 
 code evidence with every start that touches code: pass query={{clone=r.qid}} from an earlier que
-ry{}/grep{}, or name the files in the task. scout_skip is only for a task with no checkout sourc
+ry{}/grep{}, or name the files in the task. query_skip is only for a task with no checkout sourc
 e.\nBefore the first edit, write one line `Done when: <call>`: the check the request names, or t
 he narrowest one that covers the changed files.\n\n<language_style>\nUse STE-inspired prose in r
 eplies to the user and other agents: short sentences, active verbs, consistent terms and readabl
@@ -158,7 +158,7 @@ rt); if not ok then return end; text(run{cmd=\"<test>\"})\nSmall projection: loc
 edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\
 "code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\nRepo state: text(gi
 t{})\n\nShell to codemode (run{} stays for builds and project scripts; inline interpreter one-li
-ners are blocked in bash, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}
+ners are blocked in run{}, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}
 ; wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/grep/find/ls/jq/git ->
  grep{...}, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\",...}, git{}; s
 qlite3 -> query{db=\"F\",from=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: read{path=\"run.lo
@@ -179,7 +179,7 @@ ual git worktree add).\nGitHub auto-hydration: subagent.fix{issue=\"#N\"}, subag
 "}, or subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and comments automatically.\n
 Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; text(subagent.code{
 task=[=[<goal, scope, check, report>]=],name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=
-r.qid}}})\nNo qid: name the target files in the task; scout_skip=\"<why>\" only without checkout
+r.qid}}})\nNo qid: name the target files in the task; query_skip=\"<why>\" only without checkout
  source. Use pushed mail; wait only when blocked or asked; no polling.\nCoordination (implicit r
 un/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. subagent.code|fix|investigate|design
 |docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true: checklist+schema)

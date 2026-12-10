@@ -627,8 +627,8 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         },
         .{
             .source = "signature('nope')",
-            .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names " ++
-                "and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not " ++
+            .text = "[script error]\nunknown tool: nope; help(\"<topic>\") searches the tools and " ++
+                "signature(NAME) gives a form. This is a runtime discovery miss; do not " ++
                 "replay earlier effects.",
         },
     };
@@ -920,11 +920,11 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
     try testing.expectEqualStrings(
         \\false bash {"command":"x","fail":true}
         \\
-        \\[tool error: bash]
+        \\[tool error: run]
         \\bash {"command":"y","fail":true}
-        \\summary: call 3 failed (line 3): bash; 1 ok; 1 not run
+        \\summary: call 3 failed (line 3): run; 1 ok; 1 not run
         \\calls[2]{n,status,tool,arg:raw}:
-        \\  1,failed,bash,
+        \\  1,failed,run,
         \\  2,ok,write,a.txt
         \\not_run[1]{line,code:raw}:
         \\  4,write{path="b.txt"}
@@ -1064,7 +1064,7 @@ test "codemode: an unread structured failure stops the next call with an effect;
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
-        "line 1: bash failed (expected ok); print(pcall(write, {path=\"b\"})) not run"));
+        "line 1: run failed (expected ok); print(pcall(write, {path=\"b\"})) not run"));
 }
 
 test "codemode: after an outcome stop only the statements that hold always=true run" {
@@ -1079,7 +1079,7 @@ test "codemode: after an outcome stop only the statements that hold always=true 
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
-        "line 1: bash failed (expected ok); write{path=\"skipped\"} not run"));
+        "line 1: run failed (expected ok); write{path=\"skipped\"} not run"));
     try testing.expect(std.mem.find(u8, r.result.text, "1 ok; 1 not run") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "not_run[1]") != null);
 }
@@ -1462,7 +1462,7 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
         std.mem.find(
             u8,
             r.result.text,
-            "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;",
+            "already ran 11 calls: read 10 ok; run 1 failed. The last 8: read f4 ok;",
         ) != null,
     );
     try testing.expect(
@@ -2696,7 +2696,7 @@ fn refuse_deny(
     for (calls) |call| {
         if (std.mem.find(u8, call.args, "DENY") != null) return arena.print(
             "{s} its {s}{{...}} call. refused by the test policy",
-            .{ prerun_module.REFUSED, call.name },
+            .{ prerun_module.REFUSED, catalog_module.shown_name(call.name) },
         );
     }
     return "";
@@ -3286,7 +3286,7 @@ test "codemode streamed run: an unread failure stops before a later statement wi
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(result.failed);
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
-        "line 1: bash failed (expected ok); write{path='b.txt', content='x'} not run"));
+        "line 1: run failed (expected ok); write{path='b.txt', content='x'} not run"));
 }
 
 test "codemode streamed run: keep the first read error and run only independent reads" {
@@ -3611,7 +3611,7 @@ test "codemode: a call that the cancel ends stays open and out of the guide's re
     try testing.expect(result.failed);
     try testing.expectEqualStrings(
         "[stopped]\ncancelled\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
-            "  1,bash,not finished,-\nnet: no file changed\nverified: none in this run",
+            "  1,run,not finished,-\nnet: no file changed\nverified: none in this run",
         result.text,
     );
     try testing.expectEqual(0, result.nested.len);
@@ -3930,7 +3930,7 @@ test "codemode trace: a helper's failed call is a failure of its row; the script
     ;
     const result = try disk.go(arena_state.allocator(), source, true);
     try expect_has(result.text, "not found in 1 s (the process still runs)\nexit 1");
-    try expect_has(result.text, "  1,wait_for,failed,-\n  2,bash,expected fail,-\n");
+    try expect_has(result.text, "  1,wait_for,failed,-\n  2,run,expected fail,-\n");
 }
 
 // no reference test: git grep -n 'returned before' a0301b53d -- src (only engine.odin:316)
@@ -3964,7 +3964,7 @@ test "codemode trace: a helper's own call without file or process effect gets no
     const result = try disk.go(arena_state.allocator(), source, true);
     try expect_has(
         result.text,
-        "trace[2]{line,call,outcome,effect:raw}:\n  2,bash,expected fail,-\n" ++
+        "trace[2]{line,call,outcome,effect:raw}:\n  2,run,expected fail,-\n" ++
             "  3,proc_stack,expected fail,-\n",
     );
 }
@@ -4416,7 +4416,7 @@ const Searches = struct {
             .path_scoped = true,
         },
         .{
-            .name = "scout",
+            .name = "lsp",
             .description = "",
             .schema_json = "{}",
             .effect = .read,
@@ -6034,7 +6034,7 @@ test "prerun: denied subagent.code refuses before earlier write executes" {
     var opts = r.opts();
     opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
     try r.go(
-        "write{path='a', content='b'}\nsubagent.code{task='x', scout_skip='none'}",
+        "write{path='a', content='b'}\nsubagent.code{task='x', query_skip='none'}",
         opts,
     );
     try testing.expect(r.result.failed);

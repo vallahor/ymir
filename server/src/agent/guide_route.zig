@@ -416,8 +416,7 @@ fn hint_clone(
             .start => |v| v,
             else => continue,
         };
-        if (field(args, "query") != null or field(args, "scout") != null or
-            field(args, "scout_skip") == null) continue;
+        if (field(args, "query") != null or field(args, "query_skip") == null) continue;
         const scope = guide.scope;
         const covers = scope.len == 0 or
             std.mem.eql(u8, scope, ".") or

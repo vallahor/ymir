@@ -8384,7 +8384,7 @@ test "runner process: a deny rule inside a tree that a rule makes writable again
     });
 }
 
-test "runner process: one codemode call runs scout, read outline and lsp through the session catalog" {
+test "runner process: one codemode call runs grep, read outline and lsp through the session catalog" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8864,7 +8864,7 @@ test "runner process: subagent first prompt has start evidence; first search has
         return error.MissingScout;
     try testing.expectEqualStrings(exact_signature, sent_context);
 
-    // A scout_skip start carries no selection: the receiver gets no map (as the reference).
+    // A query_skip start carries no selection: the receiver gets no map (as the reference).
     const skipped = try start_scout.prepare(arena, null, null, "no source needed", "");
     try testing.expect(!skipped.failed);
     const plain = try start_subagent_notice(arena, "Answer from the brief.", .{
@@ -9041,7 +9041,7 @@ test "reference explore: a subagent's start notice holds the start evidence only
     }
 }
 
-test "start scout: a start with no scout puts the file its task names in the first notice" {
+test "start query: a start with no query puts the file its task names in the first notice" {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -9884,7 +9884,7 @@ test "runner process: streamed cleanup bash reports its tree change" {
     const stopped = output[1];
     errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
     try testing.expect(stopped.failed);
-    try testing.expect(std.mem.find(u8, stopped.text, "\n  3,bash,ok,tree changed\n") != null);
+    try testing.expect(std.mem.find(u8, stopped.text, "\n  3,run,ok,tree changed\n") != null);
     try testing.expect(std.mem.find(u8, stopped.text, "\ntree: changed by the bash or MCP calls at line 3\n") != null);
     try testing.expectError(error.FileNotFound, rig.tmp.dir.access(
         testing.io,
@@ -9951,7 +9951,7 @@ test "runner process: an empty table in a coordination helper gives the referenc
         \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
         \\local r = {}
         \\r[1] = json.encode(wait{ids={}, seconds=0})
-        \\r[2] = e(subagent.code, {task='x', skills={}, scout_skip='p'})
+        \\r[2] = e(subagent.code, {task='x', skills={}, query_skip='p'})
         \\r[3] = e(claim, {paths={}})
         \\return table.concat(r, '\n')
     ;
@@ -9960,7 +9960,7 @@ test "runner process: an empty table in a coordination helper gives the referenc
     // wait{ids={}} waits for no run and reads no mail. skills={} and paths={} are not lists
     // of names.
     const want = "{}\nsubagent.code: unknown field skills. " ++
-        "Form: subagent.code{task, accept, scout|scout_skip}.\n" ++
+        "Form: subagent.code{task, accept, query|query_skip}.\n" ++
         "claim: the arguments are not JSON\n";
     try testing.expect(std.mem.startsWith(u8, output.text, want));
 }
@@ -11305,7 +11305,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
     const cases = [_]struct { script: []const u8, text: []const u8 }{
         .{
             .script = call ++ "local s = {task='x', accept={'ok'}, name='a test run', " ++
-                "model='p/denied', scout_skip='a test'}\nreturn call(subagent.code, s)",
+                "model='p/denied', query_skip='a test'}\nreturn call(subagent.code, s)",
             .text = spawn_denied,
         },
         .{

@@ -28,7 +28,7 @@ pub const Context = struct {
     query_handles: ?*const query_session.VirtualHandleStore = null,
 };
 
-/// Whether `scout_skip` is refused when the task names files in the read root.
+/// Whether `query_skip` is refused when the task names files in the read root.
 pub const SkipPolicy = enum {
     refuse_named_source,
     allow_named_source,
@@ -38,10 +38,10 @@ pub const Options = struct {
     /// Override the checkout root used to resolve named paths; null: sender's checkout.
     root: ?[]const u8 = null,
     skip_policy: SkipPolicy = .refuse_named_source,
-    /// When set, a missing scout/scout_skip with no named paths returns the typed
+    /// When set, a missing scout/query_skip with no named paths returns the typed
     /// `input_check.InputRefusal.no_scout` refusal for this verb.
     verb: ?input_check.StartVerb = null,
-    /// Optional `query={{clone="<qid>"}}` handoff packets composed with `scout`/`scout_skip`.
+    /// Optional `query={{clone="<qid>"}}` handoff packets composed with `scout`/`query_skip`.
     query: ?Value = null,
 };
 
@@ -96,10 +96,10 @@ pub fn prepare_with(
 
     if (skip) |reason| {
         if (std.mem.trim(u8, reason, " \t\r\n").len == 0) {
-            return refusal("scout_skip must be a nonempty reason");
+            return refusal("query_skip must be a nonempty reason");
         }
-        if (reason.len > BYTES_MAX) return refusal("scout_skip reason is too large");
-        if (scout != null) return refusal("choose scout or scout_skip, not both");
+        if (reason.len > BYTES_MAX) return refusal("query_skip reason is too large");
+        if (scout != null) return refusal("choose scout or query_skip, not both");
         if (!has_query_clones) {
             switch (options.skip_policy) {
                 .allow_named_source => return .{ .text = "" },
@@ -107,9 +107,9 @@ pub fn prepare_with(
                     const named = try named_paths(arena, context, task, options.root);
                     // The task names source the receiver can read: a reason does not replace it.
                     if (named.len != 0) return refusal(try arena.print(
-                        "scout_skip refused: the task names checkout source. " ++
-                            "Send scout={{{{{s}}}}} or scout={{{{clone=\"<scout id>\"}}}}; " ++
-                            "a start with neither field runs this recipe itself",
+                        "query_skip refused: the task names checkout source ({s}). " ++
+                            "Send query={{{{clone=\"<qid>\"}}}}, " ++
+                            "or start with neither field to read these files",
                         .{try scope_field(arena, named)},
                     ));
                     return .{ .text = "" };
@@ -130,18 +130,18 @@ pub fn prepare_with(
             try combined_items.appendSlice(arena, nr.array.items);
         } else if (options.verb) |verb| {
             return refusal(try input_check.refusal_text(arena, .{
-                .refusal = .no_scout,
+                .refusal = .no_query,
                 .verb = verb,
-                .field = "scout",
+                .field = "query",
             }));
         } else {
             return refusal(
-                "start requires receiver-local scout recipes or a nonempty scout_skip reason",
+                "start requires a query handoff or a nonempty query_skip reason",
             );
         }
     }
     if (combined_items.items.len == 0 or combined_items.items.len > ITEMS_MAX) {
-        return refusal("scout/query handoff must contain 1..4 items total");
+        return refusal("query handoff must contain 1..4 items total");
     }
     var packets: [ITEMS_MAX]Packet = undefined;
     var cloned = false;
@@ -149,7 +149,7 @@ pub fn prepare_with(
         if (item != .object) return refusal("each scout object needs a scoped path");
         if (item.object.get("clone")) |clone| {
             if (clone != .string or item.object.count() != 1) {
-                return refusal("a scout clone takes only clone=\"<scout id>\"");
+                return refusal("a query clone takes only clone=\"<qid>\"");
             }
             const record = try clone_record(arena, context, clone.string, options.root);
             if (record == .refused) return refusal(record.refused);
@@ -171,7 +171,7 @@ pub fn prepare_with(
         } else {
             return refusal(try arena.print(
                 "scout clones encode to {d} bytes; a subagent start takes " ++
-                    "at most {d}; clone a narrower result or pass a scout recipe",
+                    "at most {d}; clone a narrower result",
                 .{ data.len, max_bytes - FRAME_BYTES },
             ));
         }
@@ -658,7 +658,7 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
         };
     }
     if (item.object.get("text") != null) return .{
-        .refused = "start requires receiver-local scout recipes or a nonempty scout_skip reason",
+        .refused = "start requires a query handoff or a nonempty query_skip reason",
     };
     const run = item.object.get("run");
     // An inventory recipe keeps its controls. The receiver runs it after its tool gate.

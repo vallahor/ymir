@@ -182,7 +182,7 @@ test "subagent_scout: first request uses the receiver checkout" {
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Supervise source inspection.",name="orchestrator",
-        \\  accept={"zig build check"},worktree=false,scout={{path="src",mode="tree"}}}
+        \\  accept={"zig build check"},worktree=false,query_skip="fixture"}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
@@ -206,10 +206,9 @@ test "subagent_scout: first request uses the receiver checkout" {
         gpa,
         arena,
         coord.catalog(),
-        \\local r=subagent.code{task="Inspect only the assigned source.",name="narrow child",
-        \\  accept={"zig build check"},worktree=false,lessons="on",scout={{path="src/narrow",
-        \\  queries={{id="fact",op="symbols",symbol="Subagent_Checkout_Fact"}},run={"fact"},
-        \\  json=true}}}
+        \\local r=subagent.code{task="Inspect only the assigned source.",
+        \\  name="narrow child",accept={"zig build check"},worktree=false,lessons="on",
+        \\  query_skip="fixture"}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt)
         \\assert(not receipt:find("Subagent_Checkout_Fact",1,true), receipt); text(id)
@@ -229,10 +228,8 @@ test "subagent_scout: first request uses the receiver checkout" {
 
     // 3. Orchestrator starts review child of the narrow child with body query and view="full".
     const review_lua = try arena.print(
-        \\local r=subagent.review{{task="Review Subagent_Checkout_Fact and its body.",
-        \\  name="review child",of="{s}",worktree=false,scout={{{{path="src/narrow",
-        \\  queries={{{{id="fact",op="body",symbol="Subagent_Checkout_Fact"}}}},run={{"fact"}},
-        \\  view="full"}}}}}}
+        \\local r=subagent.review{{task="Review the assigned source.",
+        \\  name="review child",of="{s}",worktree=false,query_skip="fixture"}}
         \\local id,receipt=r.run,r.text
         \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
@@ -243,17 +240,17 @@ test "subagent_scout: first request uses the receiver checkout" {
     try testing.expect(!review_start.failed);
     const review_id = std.mem.trim(u8, review_start.text, " \r\n\t");
 
-    // 4. Orchestrator starts unscouted child with scout_skip; receipt must include the reason.
+    // 4. Orchestrator starts unscouted child with query_skip; receipt must include the reason.
     const omitted_start = try codemode.run(
         gpa,
         arena,
         coord.catalog(),
         \\local r=subagent.code{task="Inspect the assigned source without orientation.",
         \\  name="plain child",accept={"zig build check"},worktree=false,
-        \\  scout_skip="The assigned source is already " ..
+        \\  query_skip="The assigned source is already " ..
         \\  "specified; this fixture checks an unscouted first request."}
         \\local id,receipt=r.run,r.text
-        \\assert(receipt:find("Scout skipped:",1,true) and
+        \\assert(receipt:find("Query skipped:",1,true) and
         \\  receipt:find("The assigned source is already specified",1,true),receipt); text(id)
     ,
         .{ .stop = &stop_flag },
@@ -273,12 +270,12 @@ test "subagent_scout: first request uses the receiver checkout" {
         return error.MissingPlainRow;
 
     try testing.expectEqualStrings("", parent_row.lessons);
-    try expect_contains(parent_row.scout_seed, "\"path\":\"src\"");
+    try testing.expectEqualStrings("", parent_row.scout_seed);
 
     try testing.expectEqualStrings(orchestrator_id, child_row.parent);
     try testing.expectEqual(subagent.Role.subagent, child_row.role);
     try testing.expectEqualStrings("on", child_row.lessons);
-    try expect_contains(child_row.scout_seed, "\"path\":\"src/narrow\"");
+    try testing.expectEqualStrings("", child_row.scout_seed);
     try testing.expect(std.mem.find(u8, child_row.task, CHECKOUT_FACT) == null);
 
     try testing.expectEqualStrings(child_id, review_row.of);
@@ -381,10 +378,6 @@ fn expect_checkout_request(
         return;
     }
     try expect_contains(evidence, "<scout_map>");
-    if (std.mem.find(u8, row.scout_seed, "\"mode\":\"tree\"") != null) {
-        try expect_contains(evidence, "narrow");
-        return;
-    }
     try expect_contains(evidence, CHECKOUT_FACT);
     try expect_contains(evidence, CHECKOUT_SOURCE);
     const evidence_start = std.mem.find(u8, evidence, "Evidence ") orelse
@@ -401,8 +394,7 @@ fn expect_checkout_request(
         "Expand with expand=", checkout,     "\"investigation\":",
     };
     for (noise) |part| try testing.expect(std.mem.find(u8, evidence, part) == null);
-    const has_body = std.mem.find(u8, evidence, REVIEW_MARKER) != null;
-    try testing.expectEqual(row.role == .reviewer, has_body);
+    if (row.role != .reviewer) try testing.expect(std.mem.find(u8, evidence, REVIEW_MARKER) == null);
 }
 
 const Case = struct {

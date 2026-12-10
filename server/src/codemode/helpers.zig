@@ -2246,8 +2246,8 @@ fn unknown_tool_text(arena: Allocator, name: []const u8) Allocator.Error![]const
     else
         "";
     return arena.print(
-        "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
-            "schemas.{s} This is a runtime discovery miss; do not replay earlier effects.",
+        "unknown tool: {s}; help(\"<topic>\") searches the tools and signature(NAME) " ++
+            "gives a form.{s} This is a runtime discovery miss; do not replay earlier effects.",
         .{ name, models },
     );
 }
@@ -2599,7 +2599,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         (unified_tool_available(c.context.catalog, name) and help.SIGNATURES.has(name));
     if (is_helper and !has_help) {
         if (!value.truthy(get(ev, ev.globals, name))) return eval.throw(ev, try ev.arena.print(
-            "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers",
+            "contract: unknown tool or helper {s}; help(\"<topic>\") searches the tools and helpers",
             .{name},
         ));
     }

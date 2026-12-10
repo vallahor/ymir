@@ -34,7 +34,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
         "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
         "read-only summarize subagent on a cheap model. " ++
-        "agent.orchestrator{goal:string, accept:string[], limits?:string, query|scout_skip} " ++
+        "agent.orchestrator{goal:string, accept:string[], limits?:string, query|query_skip} " ++
         "-> {run, text}: main only; starts an orchestrator that owns the goal. " ++
         "agent.oracle{question:string, handoff?:string, context?:\"handoff\"|\"full\", " ++
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
@@ -663,9 +663,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.code", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",  "accept", "query",  "scout",    "scout_skip", "name",
-                "model", "effort", "inline", "worktree", "lessons",    "step",
-                "plan",  "brief",  "group",  "policy",   "metadata",
+                "task",     "accept", "query",  "query_skip", "name",
+                "model",    "effort", "inline", "worktree",   "lessons",
+                "step",     "plan",   "brief",  "group",      "policy",
+                "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -673,9 +674,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.fix", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",  "accept", "query",  "scout",    "scout_skip", "name",
-                "model", "effort", "inline", "worktree", "lessons",    "step",
-                "plan",  "brief",  "group",  "policy",   "metadata",
+                "task",     "accept", "query",  "query_skip", "name",
+                "model",    "effort", "inline", "worktree",   "lessons",
+                "step",     "plan",   "brief",  "group",      "policy",
+                "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -683,9 +685,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.investigate", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "query",  "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",   "query",  "query_skip", "name",    "model",
+                "effort", "inline", "worktree",   "lessons", "step",
+                "plan",   "brief",  "group",      "policy",  "metadata",
             },
             .required = &.{"task"},
         },
@@ -693,9 +695,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.design", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",   "query",  "scout",    "scout_skip", "name", "model",
-                "effort", "inline", "worktree", "lessons",    "step", "plan",
-                "brief",  "group",  "policy",   "metadata",
+                "task",   "query",  "query_skip", "name",    "model",
+                "effort", "inline", "worktree",   "lessons", "step",
+                "plan",   "brief",  "group",      "policy",  "metadata",
             },
             .required = &.{"task"},
         },
@@ -703,9 +705,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.docs", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",  "accept", "query",  "scout",    "scout_skip", "name",
-                "model", "effort", "inline", "worktree", "lessons",    "step",
-                "plan",  "brief",  "group",  "policy",   "metadata",
+                "task",     "accept", "query",  "query_skip", "name",
+                "model",    "effort", "inline", "worktree",   "lessons",
+                "step",     "plan",   "brief",  "group",      "policy",
+                "metadata",
             },
             .required = &.{ "task", "accept" },
         },
@@ -713,9 +716,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.review", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",  "of",     "query",  "scout",    "scout_skip", "name",
-                "model", "effort", "inline", "worktree", "lessons",    "step",
-                "plan",  "brief",  "group",  "policy",   "metadata",
+                "task",     "of",     "query",  "query_skip", "name",
+                "model",    "effort", "inline", "worktree",   "lessons",
+                "step",     "plan",   "brief",  "group",      "policy",
+                "metadata",
             },
             .required = &.{ "task", "of" },
         },
@@ -723,10 +727,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.eval", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",       "task",       "goal", "accept", "checks", "query",
-                "scout",    "scout_skip", "name", "model",  "effort", "inline",
-                "worktree", "lessons",    "step", "plan",   "brief",  "group",
-                "policy",   "metadata",
+                "of",         "task", "goal",  "accept", "checks", "query",
+                "query_skip", "name", "model", "effort", "inline", "worktree",
+                "lessons",    "step", "plan",  "brief",  "group",  "policy",
+                "metadata",
             },
             .required = &.{"of"},
         },
@@ -760,9 +764,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.specialist", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "name",  "task",   "specialist", "query",    "scout",    "scout_skip",
-                "model", "effort", "inline",     "worktree", "lessons",  "step",
-                "plan",  "brief",  "group",      "policy",   "metadata",
+                "name",     "task",   "specialist", "query",    "query_skip",
+                "model",    "effort", "inline",     "worktree", "lessons",
+                "step",     "plan",   "brief",      "group",    "policy",
+                "metadata",
             },
             .required = &.{ "name", "task" },
         },
@@ -1024,7 +1029,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "msg", "msg{text=\"ready for review\"}" },
     .{
         "subagent",
-        "local s = subagent.code{task=\"fix foo\", scout_skip=\"scoped\"}; text(s.text)",
+        "local s = subagent.code{task=\"fix foo\", query_skip=\"scoped\"}; text(s.text)",
     },
 });
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
@@ -1046,13 +1051,13 @@ pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
 pub const WORKFLOW_GUIDE =
     "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, of?, " ++
-    "scout?, scout_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "query?, query_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, state.mail{}." ++
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
-    "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
-    "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
-    "scout_skip is refused for source tasks); an orchestrator starts and waits in one " ++
+    "worktree=false to edit the current checkout; name the source files in the task when " ++
+    "it works on checkout source (caller qids do not cross into a workflow; " ++
+    "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
     "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
     "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
@@ -1061,30 +1066,30 @@ pub const WORKFLOW_GUIDE =
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{
-    \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
+    \\  task = args.task or "implement change", kind = "code", query_skip = "example",
     \\}
     \\local w = wait{runs = {c.run}}
     \\return w.runs[1].result
     ++ "\n-- intermediate (examples/workflows/review_loop.lua):\n" ++
     \\local c = subagent.start{
-    \\  task = args.task or "implement", kind = "code", scout_skip = "example",
+    \\  task = args.task or "implement", kind = "code", query_skip = "example",
     \\}
     \\local w = wait{runs = {c.run}}
     \\local r = subagent.start{
-    \\  task = "review " .. c.run, kind = "review", of = c.run, scout_skip = "example",
+    \\  task = "review " .. c.run, kind = "review", of = c.run, query_skip = "example",
     \\}
     \\local rw = wait{runs = {r.run}}
     \\if rw.runs[1].result:find("changes", 1, true) then
-    \\  local f = subagent.start{task = "rework", kind = "fix", scout_skip = "example"}
+    \\  local f = subagent.start{task = "rework", kind = "fix", query_skip = "example"}
     \\  return wait{runs = {f.run}}.runs[1].result
     \\end
     \\return w.runs[1].result
     ++ "\n-- advanced (examples/workflows/parallel_lanes.lua):\n" ++
     \\local a = subagent.start{
-    \\  task = args.a or "lane A", kind = "code", scout_skip = "example",
+    \\  task = args.a or "lane A", kind = "code", query_skip = "example",
     \\}
     \\local b = subagent.start{
-    \\  task = args.b or "lane B", kind = "code", scout_skip = "example",
+    \\  task = args.b or "lane B", kind = "code", query_skip = "example",
     \\}
     \\local w = wait{runs = {a.run, b.run}}
     \\return w.runs[1].result .. "; " .. w.runs[2].result

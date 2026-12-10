@@ -263,7 +263,7 @@ fn start_fields_out(o: std.json.ObjectMap) void {
 }
 
 const START_FIELDS = [_][]const u8{
-    "task", "scout", "scout_skip", "model", "name", "effort", "policy",
+    "task", "query_skip", "model", "name", "effort", "policy",
 };
 
 /// A JSON string's text; "" for any other value or none.

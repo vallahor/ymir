@@ -135,7 +135,7 @@ const HEAD_SEARCH =
     "after=\"^[#]include \",last=true}}})\n" ++
     "Repo state: text(git{})\n\n" ++
     "Shell to codemode (run{} stays for builds and project scripts; " ++
-    "inline interpreter one-liners are blocked in bash, use Lua):\n" ++
+    "inline interpreter one-liners are blocked in run{}, use Lua):\n" ++
     "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
@@ -174,7 +174,7 @@ pub const DELEGATE =
     "Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
     "text(subagent.code{task=[=[<goal, scope, check, report>]=]," ++
     "name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\n" ++
-    "No qid: name the target files in the task; scout_skip=\"<why>\" only without " ++
+    "No qid: name the target files in the task; query_skip=\"<why>\" only without " ++
     "checkout source. Use pushed mail; wait only when blocked or asked; no polling.";
 pub const TAIL =
     "\n" ++
@@ -336,7 +336,6 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         // Only rewrite built-in examples, not project-supplied text.
         var rendered = out.items;
         for ([_]struct { []const u8, []const u8 }{
-            .{ "in bash", "in powershell" },
             .{ "sleep 9; make", "Start-Sleep -Seconds 9; make" },
         }) |pair| rendered = try std.mem.replaceOwned(u8, arena, rendered, pair[0], pair[1]);
         out = .fromOwnedSlice(rendered);
@@ -700,7 +699,7 @@ test "codemode description: inline interpreter clause, accept field, and catalog
 
     const main = try build(arena, .{ .form = .main });
     try testing.expect(
-        std.mem.find(u8, main, "inline interpreter one-liners are blocked in bash") != null,
+        std.mem.find(u8, main, "inline interpreter one-liners are blocked in run{}") != null,
     );
     try testing.expect(std.mem.find(u8, main, "accept={\"<check>\"}") != null);
     try testing.expect(std.mem.find(u8, main, DELEGATE) != null);
@@ -708,7 +707,7 @@ test "codemode description: inline interpreter clause, accept field, and catalog
 
     const ps = try build(arena, .{ .form = .main, .powershell = true });
     try testing.expect(
-        std.mem.find(u8, ps, "inline interpreter one-liners are blocked in powershell") != null,
+        std.mem.find(u8, ps, "inline interpreter one-liners are blocked in run{}") != null,
     );
 
     // Subagents, oracles, and main runs without subagent in catalog omit delegation docs.

@@ -67,11 +67,11 @@ pub const Verb = enum {
 pub const KNOWN_SPECIALISTS: []const []const u8 = &.{};
 
 pub const SUBAGENT_FIELDS = [_][]const u8{
-    "role",     "kind",   "name",  "specialist", "task",    "of",
-    "accept",   "checks", "goal",  "since",      "scope",   "audience",
-    "inline",   "step",   "plan",  "brief",      "model",   "effort",
-    "worktree", "group",  "scout", "scout_skip", "lessons", "policy",
-    "metadata", "issue",  "pr",    "fix",
+    "role",     "kind",   "name",       "specialist", "task",   "of",
+    "accept",   "checks", "goal",       "since",      "scope",  "audience",
+    "inline",   "step",   "plan",       "brief",      "model",  "effort",
+    "worktree", "group",  "query_skip", "lessons",    "policy", "metadata",
+    "issue",    "pr",     "fix",
 };
 
 const COMMON_PROPS =
@@ -85,9 +85,7 @@ const COMMON_PROPS =
     "\"xhigh\"],\"type\":\"string\"}," ++
     "\"worktree\":{\"type\":\"boolean\"}," ++
     "\"group\":{\"type\":\"string\"}," ++
-    "\"scout\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4," ++
-    "\"items\":{\"type\":\"object\"}}," ++
-    "\"scout_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
+    "\"query_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
     "\"accept\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
     "\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
     "\"goal\":{\"type\":\"string\"}," ++
@@ -197,9 +195,9 @@ pub const SummarizeAudience = enum {
     }
 };
 pub const AGENT_ORCHESTRATOR_GOAL_ERROR =
-    "agent.orchestrator: goal is required: agent.orchestrator{goal=\"...\", scout_skip=\"...\"}";
+    "agent.orchestrator: goal is required: agent.orchestrator{goal=\"...\", query_skip=\"...\"}";
 pub const AGENT_ORCHESTRATOR_ACCEPT_ERROR = "agent.orchestrator: accept is required: " ++
-    "agent.orchestrator{goal=\"...\", accept={\"...\"}, scout_skip=\"...\"}";
+    "agent.orchestrator{goal=\"...\", accept={\"...\"}, query_skip=\"...\"}";
 pub const AGENT_ORCHESTRATOR_LIMITS_ERROR = "agent.orchestrator: limits must be a string";
 /// Bounds the acceptance list that goes into the orchestrator's task.
 const ACCEPT_COUNT_MAX = 32;
@@ -806,7 +804,7 @@ test "subagent shared decode enforces role, kind (subagent-only), of (reviewer),
     switch (try decode_start(arena, .reviewer, null, "{\"task\":\"check\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.review: of is required: of=\"<run id>\". " ++
-                "Form: subagent.review{task, of, scout|scout_skip}.",
+                "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -858,7 +856,7 @@ test "orch-verbs eval: verb eval, task kind eval, and decode_start" {
     switch (try decode_start(arena, .reviewer, .eval, "{}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.eval: of is required: of=\"<run id>\". " ++
-                "Form: subagent.eval{task, of, scout|scout_skip}.",
+                "Form: subagent.eval{task, of, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -951,7 +949,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     switch (try decode_start(arena, .reviewer, .review, "{\"inline\":true}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.review: of is required: of=\"<run id>\". " ++
-                "Form: subagent.review{task, of, scout|scout_skip}.",
+                "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -959,7 +957,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     switch (try decode_start(arena, .reviewer, .eval, "{\"inline\":true}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.eval: of is required: of=\"<run id>\". " ++
-                "Form: subagent.eval{task, of, scout|scout_skip}.",
+                "Form: subagent.eval{task, of, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -968,7 +966,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     switch (try decode_start(arena, .specialist, null, "{\"inline\":true,\"name\":\"x\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.specialist: inline=true needs a profile kind; none is known. " ++
-                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+                "Form: subagent.specialist{name, task, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -977,7 +975,7 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     switch (try decode_start(arena, .subagent, .code, "{\"inline\":\"yes\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: inline must be a boolean. " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1095,7 +1093,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .subagent, .code, bogus_json)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: unknown field bogus. " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1110,7 +1108,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .reviewer, .review, "{\"task\":\"check\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.review: of is required: of=\"<run id>\". " ++
-                "Form: subagent.review{task, of, scout|scout_skip}.",
+                "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1118,7 +1116,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .specialist, null, "{\"task\":\"audit\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.specialist: name is required: name=\"<profile name>\". " ++
-                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+                "Form: subagent.specialist{name, task, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1128,7 +1126,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .subagent, .code, "{\"task\":42,\"accept\":[\"c\"]}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: task must be a string. " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1153,7 +1151,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .subagent, .code, bad_effort)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: effort=max is not valid; allowed: low, medium, high, xhigh. " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1171,7 +1169,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .subagent, .code, blank_uni)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1181,7 +1179,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .subagent, .docs, "{\"task\":\"write docs\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.docs: accept is required: accept={\"<check that proves it>\"}. " ++
-                "Form: subagent.docs{task, accept, scout|scout_skip}.",
+                "Form: subagent.docs{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1196,9 +1194,9 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .{ .require_scout = true },
     )) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.investigate: start requires receiver-local scout recipes or a nonempty " ++
-                "scout_skip reason: scout={...} or scout_skip=\"<why>\". " ++
-                "Form: subagent.investigate{task, scout|scout_skip}.",
+            "subagent.investigate: start requires a query handoff or a nonempty " ++
+                "query_skip reason: query={{clone=\"<qid>\"}} or query_skip=\"<why>\". " ++
+                "Form: subagent.investigate{task, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1209,7 +1207,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     switch (try decode_start(arena, .specialist, null, inline_spec)) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.specialist: inline=true needs a profile kind; none is known. " ++
-                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+                "Form: subagent.specialist{name, task, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1227,7 +1225,7 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: model bad/x is not allowed; allowed: a/1, b/2 " ++
                 "(settings verb_models). " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,
@@ -1292,7 +1290,7 @@ test "S7 C8: native subagent kind=integrate starts without of= and preserves kin
     )) {
         .refused => |msg| try testing.expectEqualStrings(
             "subagent.code: accept is required: accept={\"<check that proves it>\"}. " ++
-                "Form: subagent.code{task, accept, scout|scout_skip}.",
+                "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
         .ok, .inline_stage => return error.TestExpectedEqual,

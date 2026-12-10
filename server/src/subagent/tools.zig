@@ -135,8 +135,7 @@ const START_FIELDS = [_][]const u8{
     "effort",
     "worktree",
     "group",
-    "scout",
-    "scout_skip",
+    "query_skip",
     "query",
     "lessons",
 };
@@ -1088,8 +1087,7 @@ const StartArgs = struct {
     effort: std.json.Value = .{ .number_string = "" },
     worktree: ?bool = null,
     group: []const u8 = "",
-    scout: ?std.json.Value = null,
-    scout_skip: ?[]const u8 = null,
+    query_skip: ?[]const u8 = null,
     query: ?std.json.Value = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
@@ -1183,9 +1181,9 @@ pub fn start_child_json(
     };
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "kind",    "name",  "step",       "of",    "model",    "effort",
-        "worktree", "group",   "scout", "scout_skip", "query", "metadata", "policy",
-        "agent",    "lessons", "issue", "pr",         "fix",
+        "task",     "kind",  "name",       "step",  "of",       "model",  "effort",
+        "worktree", "group", "query_skip", "query", "metadata", "policy", "agent",
+        "lessons",  "issue", "pr",         "fix",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1489,10 +1487,6 @@ fn start_with_options(
     {
         return coordinator.refuse(arena, "subagent start: the task is empty", .{});
     }
-    if (options != null) if (args.scout) |given| {
-        if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
-            return .{ .text = "subagent: scout must contain 1..4 selected slices", .failed = true };
-    };
     // A name never refuses a start: an unusable one gives way to the step title or the task.
     var name = try subagent_name.standard(arena, args.name) orelse "";
     if (name.len == 0) if (hydrated_target) |ht| {
@@ -1616,9 +1610,9 @@ fn start_with_options(
         }
         break :review_cwd coordinator.caller.cwd;
     } else coordinator.caller.cwd;
-    const effective_scout_skip: ?[]const u8 = if (args.scout_skip != null)
-        args.scout_skip
-    else if (hydrated_target != null and args.scout == null and args.query == null)
+    const effective_query_skip: ?[]const u8 = if (args.query_skip != null)
+        args.query_skip
+    else if (hydrated_target != null and args.query == null)
         "hydrated from GitHub target"
     else
         null;
@@ -1626,8 +1620,8 @@ fn start_with_options(
         const scout = try start_scout.prepare_with(
             arena,
             coordinator.scout,
-            args.scout,
-            effective_scout_skip,
+            null,
+            effective_query_skip,
             effective_task,
             .{
                 .root = if (is_review) run_cwd else null,
@@ -1812,7 +1806,7 @@ fn start_with_options(
         },
     } else null;
     var effective_args = args;
-    effective_args.scout_skip = effective_scout_skip;
+    effective_args.query_skip = effective_query_skip;
     return started_result(arena, &run, named.source == .fallback, effective_args, hydrated_meta);
 }
 
@@ -2733,11 +2727,11 @@ fn started_result(
         try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
     else
         try arena.print("in {s}, with no worktree of its own", .{run.cwd});
-    const note = if (args.scout_skip) |reason|
-        try arena.print(" Scout skipped: {s}.", .{try link.quote_alloc(arena, reason)})
-    else if (args.scout == null)
+    const note = if (args.query_skip) |reason|
+        try arena.print(" Query skipped: {s}.", .{try link.quote_alloc(arena, reason)})
+    else if (args.query == null)
         // A start with neither field passes only with a recipe from its task's names.
-        " Scout derived from the files the task names."
+        " Query derived from the files the task names."
     else
         "";
     // A fallback name: one later call renames the subagent.

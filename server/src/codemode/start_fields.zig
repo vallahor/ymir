@@ -3,8 +3,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const FIELDS = [_][]const u8{
-    "task",       "kind", "step",  "plan",   "of",       "scout",
-    "scout_skip", "name", "model", "effort", "worktree", "lessons",
+    "task",       "kind", "step",  "plan",   "of",
+    "query_skip", "name", "model", "effort", "worktree",
+    "lessons",
 };
 pub const TEXT = text: {
     var list: []const u8 = "";
@@ -34,8 +35,7 @@ pub fn unknown(
             step,
             plan,
             of,
-            scout,
-            scout_skip,
+            query_skip,
             name,
             model,
             effort,
@@ -57,8 +57,7 @@ pub fn unknown(
             .kind,
             .step,
             .of,
-            .scout,
-            .scout_skip,
+            .query_skip,
             .name,
             .model,
             .effort,

@@ -810,7 +810,7 @@ test "reference: native catalog checks model schemas and subagent wait availabil
             }
             _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, schema.schema, .{});
         }
-        for ([_][]const u8{ "explore", "scout", "task_context", "wait" }) |name| {
+        for ([_][]const u8{ "explore", "task_context", "wait" }) |name| {
             for (schemas) |schema| try testing.expect(!std.mem.eql(u8, name, schema.name));
         }
         const bash = try ledger_schema(schemas, "bash");
@@ -1859,7 +1859,7 @@ test "reference scout: clone evidence into a subagent session" {
     try testing.expect(!first.failed);
     const id = try clone_evidence_id(first.text);
     for ([_]struct { []const u8, []const u8 }{
-        .{ "[{\"clone\":\"s1\",\"evidence\":\"forged\"}]", "only clone=\"<scout id>\"" },
+        .{ "[{\"clone\":\"s1\",\"evidence\":\"forged\"}]", "only clone=\"<qid>\"" },
         .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
     }) |case| {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});

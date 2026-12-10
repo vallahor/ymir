@@ -417,7 +417,6 @@ test "harness catalog: names, lanes and effects agree" {
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
     }
-    try testing.expectEqual(@as(?Kind, null), kind_of("scout"));
 }
 
 test "harness catalog: the tool payload stays under its ceilings" {

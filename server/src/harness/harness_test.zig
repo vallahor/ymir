@@ -1852,7 +1852,6 @@ test "harness catalog: a call open at an interrupt ends failed with interrupted"
     , true, &fixture.no_stop);
     const read = try tools.wait(read_id, fixture.arena_state.allocator());
     try testing.expect(!read.failed);
-    try testing.expectError(error.UnknownTool, tools.start("scout", "{}", false, &fixture.no_stop));
 }
 
 /// Sets `flag` once the file `path` exists (at most 5 s).
@@ -1963,7 +1962,7 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     try testing.expectEqualStrings("", read.details);
     const unknown = tools.run(
         arena,
-        .{ .id = "2", .name = "scout", .args_json = "{}" },
+        .{ .id = "2", .name = "no_such_tool", .args_json = "{}" },
         &fixture.no_stop,
     );
     try testing.expect(unknown.is_error);

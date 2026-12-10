@@ -331,7 +331,7 @@ test "workflow replay: idempotent child start finds existing child after lost ro
         owner,
         "session:s1",
         "idem",
-        "local a = subagent.start{task=\"slice A\", scout_skip=\"workflow test\"}\nreturn a.run",
+        "local a = subagent.start{task=\"slice A\", query_skip=\"workflow test\"}\nreturn a.run",
     );
     const idx = try s.start(wf);
     const run = s.actor.get(idx);
@@ -381,7 +381,7 @@ test "workflow replay: wake on child end replays workflow and returns child resu
         "yw_0000000000000004",
         "session:s1",
         "waiter",
-        \\local a = subagent.start{task="do work", scout_skip="workflow test"}
+        \\local a = subagent.start{task="do work", query_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\return w.runs[1].state .. ":" .. w.runs[1].result
         ,
@@ -482,7 +482,7 @@ test "workflow lifecycle: host auto-resume wakes workflow at recover after offli
             owner,
             "session:s1",
             "auto-resume",
-            \\local a = subagent.start{task="work", scout_skip="workflow test"}
+            \\local a = subagent.start{task="work", query_skip="workflow test"}
             \\local w = wait{runs={a.run}}
             \\return w.runs[1].result
             ,
@@ -523,7 +523,7 @@ test "workflow lifecycle: resume by name reruns failed workflow from its journal
         "yw_0000000000000008",
         "session:s1",
         "resumable",
-        \\local a = subagent.start{task="step1", scout_skip="workflow test"}
+        \\local a = subagent.start{task="step1", query_skip="workflow test"}
         \\local m = state.mail{}
         \\if #m == 0 then error("waiting for go") end
         \\return a.run .. ":" .. m[1].text
@@ -589,7 +589,7 @@ test "workflow lifecycle: purge keeps children of a live workflow run" {
         "yw_0000000000000010",
         "session:s1",
         "keeper",
-        \\local a = subagent.start{task="child1", scout_skip="workflow test"}
+        \\local a = subagent.start{task="child1", query_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\sleep{ms=60000}
         \\return w.runs[1].result
@@ -685,7 +685,7 @@ test "workflow policy: chain copies to children and start route checks apply" {
         "yw_0000000000000012",
         "sup:s1",
         "policy-wf",
-        \\local a = subagent.start{task="slice A", scout_skip="workflow test"}
+        \\local a = subagent.start{task="slice A", query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -704,7 +704,7 @@ test "workflow policy: chain copies to children and start route checks apply" {
         "yw_000000000000012b",
         "sup:s1",
         "bad-model-wf",
-        \\local a = subagent.start{task="slice B", model="not-a-model", scout_skip="workflow test"}
+        \\local a = subagent.start{task="slice B", model="not-a-model", query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -723,7 +723,7 @@ test "workflow policy: empty workflow policy does not produce fail-closed child 
         "yw_000000000000012c",
         "sup:s1",
         "empty-policy-wf",
-        \\local a = subagent.start{task="slice C", scout_skip="workflow test"}
+        \\local a = subagent.start{task="slice C", query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -1498,7 +1498,7 @@ test "workflow wait: reported child exposes status, branch, head, and verdict" {
         "yw_0000000000000301",
         "session:s1",
         "wait-reported",
-        \\local a = subagent.start{task="build feature", scout_skip="workflow test"}
+        \\local a = subagent.start{task="build feature", query_skip="workflow test"}
         \\local w = wait{ids={a.run}}
         \\local r = w.runs[1]
         \\return r.id .. "|" .. r.state .. "|" .. r.result .. "|" .. r.error .. "|" ..
@@ -1553,7 +1553,7 @@ test "workflow wait: unreported child without ledger returns empty structured fi
         "yw_0000000000000302",
         "session:s1",
         "wait-unreported",
-        \\local a = subagent.start{task="quick note", scout_skip="workflow test"}
+        \\local a = subagent.start{task="quick note", query_skip="workflow test"}
         \\local w = wait{ids={a.run}}
         \\local r = w.runs[1]
         \\return type(r.status) .. ":" .. r.status .. "|" ..
@@ -1585,8 +1585,8 @@ test "workflow wait: failed child preserves state, error, and report status" {
         "yw_0000000000000303",
         "session:s1",
         "wait-failed",
-        \\local a = subagent.start{task="fail with report", scout_skip="workflow test"}
-        \\local b = subagent.start{task="fail plain", scout_skip="workflow test"}
+        \\local a = subagent.start{task="fail with report", query_skip="workflow test"}
+        \\local b = subagent.start{task="fail plain", query_skip="workflow test"}
         \\local w = wait{ids={a.run, b.run}}
         \\local r1, r2 = w.runs[1], w.runs[2]
         \\return r1.state .. ":" .. r1.error .. ":" .. r1.status .. "|" ..
@@ -1685,8 +1685,8 @@ test "workflow wait: reviewer child resolves verdict from review table" {
         "yw_0000000000000305",
         "session:s1",
         "wait-reviewer",
-        \\local r1 = subagent.start{task="review lane 1", scout_skip="workflow test"}
-        \\local r2 = subagent.start{task="review lane 2", scout_skip="workflow test"}
+        \\local r1 = subagent.start{task="review lane 1", query_skip="workflow test"}
+        \\local r2 = subagent.start{task="review lane 2", query_skip="workflow test"}
         \\local w = wait{ids={r1.run, r2.run}}
         \\return w.runs[1].verdict .. "|" .. w.runs[1].branch .. "|" ..
         \\  w.runs[2].verdict .. "|" .. w.runs[2].branch
@@ -1737,7 +1737,7 @@ test "workflow wait: wait without ids uses list_children and returns enriched fi
         "yw_0000000000000306",
         "session:s1",
         "wait-all",
-        \\local a = subagent.start{task="lane work", scout_skip="workflow test"}
+        \\local a = subagent.start{task="lane work", query_skip="workflow test"}
         \\local w = wait{}
         \\local r = w.runs[1]
         \\return r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
@@ -1957,7 +1957,7 @@ test "workflow wait: start_child after restart reuses persisted ended child" {
         owner,
         "session:s1",
         "wf4a-idem-restart",
-        "local a = subagent.start{task=\"slice A\", scout_skip=\"workflow test\"}\nreturn a.run",
+        "local a = subagent.start{task=\"slice A\", query_skip=\"workflow test\"}\nreturn a.run",
     );
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
@@ -2003,7 +2003,7 @@ test "workflow wait: start_child refuses when persisted run belongs to another p
         "session:s1",
         "wf4a-foreign-collision",
         \\local ok, err = pcall(function()
-        \\  return subagent.start{task="slice A", scout_skip="workflow test"}
+        \\  return subagent.start{task="slice A", query_skip="workflow test"}
         \\end)
         \\return tostring(ok) .. "|" .. tostring(err)
         ,
@@ -2790,7 +2790,7 @@ test "workflow inline: inline_local pragma and inline=false escape spawns child"
         \\  kind="review",
         \\  task="spawned review for " .. s1.tag,
         \\  inline=false,
-        \\  scout_skip="workflow test",
+        \\  query_skip="workflow test",
         \\}
         \\local w = wait{ids={child.run}}
         \\return s1.tag .. ":" .. w.runs[1].result
@@ -3067,14 +3067,14 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         \\  kind = "review",
         \\  of = "yw_code1000000001",
         \\  task = "review code1",
-        \\  scout_skip = "no files",
+        \\  query_skip = "no files",
         \\}
         \\local r2 = subagent.start{
         \\  kind = "review",
         \\  of = "yw_code2000000002",
         \\  task = "review code2",
         \\  worktree = false,
-        \\  scout_skip = "no files",
+        \\  query_skip = "no files",
         \\}
         \\return r1.run .. "," .. r2.run
         ,
@@ -3099,7 +3099,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         \\  kind = "review",
         \\  of = "yw_foreign0000001",
         \\  task = "review foreign",
-        \\  scout_skip = "no files",
+        \\  query_skip = "no files",
         \\}
         \\return r.run
         ,
@@ -3122,7 +3122,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         \\  kind = "review",
         \\  of = "yw_outside0000001",
         \\  task = "review outside",
-        \\  scout_skip = "no files",
+        \\  query_skip = "no files",
         \\}
         \\return r.run
         ,

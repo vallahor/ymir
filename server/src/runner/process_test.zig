@@ -310,8 +310,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
                 "%s %d %i %f %g %e %x %X %o %c %q %%, with flags, width and precision; " ++
                 "%v is %s of any value (a table as JSON).\n" ++
                 "signature(\"none_here\"): not available: [script error]?unknown tool: " ++
-                "none_here; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
-                "schemas. This is a runtime discovery miss; do not replay…\n",
+                "none_here; help(\"<topic>\") searches the tools and signature(NAME) gives a " ++
+                "form. This is a runtime discovery miss; do not replay ear…\n",
         },
         .{
             .setting = "[]",

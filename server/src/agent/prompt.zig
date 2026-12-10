@@ -79,7 +79,7 @@ pub const PROMPT_MAIN = "\n\n" ++
 /// find again the code that its sender read.
 pub const PROMPT_START_SCOUT = "\nPass code evidence with every start that touches code: " ++
     "pass query={{clone=r.qid}} from an earlier query{}/grep{}, or name the files in the task. " ++
-    "scout_skip is only for a task with no checkout source.";
+    "query_skip is only for a task with no checkout source.";
 
 pub const PROMPT_STYLE =
     \\<language_style>

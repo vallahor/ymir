@@ -83,7 +83,7 @@ pub const Kind = enum {
     search,
     /// A read-only call with one read op directly after another read-only call with one read op.
     single_read,
-    /// A subagent start with scout_skip while a session scout id covers its task: the clone.
+    /// A subagent start with query_skip while a session scout id covers its task: the clone.
     clone,
     /// A main session created a plan and started no subagent: the starts of its ready steps.
     delegate,
@@ -103,7 +103,7 @@ pub const Kind = enum {
     route_refused,
     /// 2+ subagent.status{} calls in one batch or status within 30 s of start with no mail.
     route_status,
-    /// A subagent start verb used scout_skip while a session scout covers its task.
+    /// A subagent start verb used query_skip while a session scout covers its task.
     route_clone,
     /// A code/fix/integrate child ended pass with no review/eval started.
     route_review,
@@ -535,7 +535,7 @@ pub fn hint(
     if (guide.scout_id.len > 0) for (calls) |call| {
         if (tool_of(call) != .subagent) continue;
         const args = parse(arena, call.args) orelse continue;
-        if (action_of(args) != .start or field(args, "scout_skip") == null) continue;
+        if (action_of(args) != .start or field(args, "query_skip") == null) continue;
         const scope = guide.scope;
         const covers = scope.len == 0 or eql(
             scope,

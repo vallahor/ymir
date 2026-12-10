@@ -1332,7 +1332,7 @@ fn nudge_cat(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     return .{
         .kind = .cat,
         .text = try arena.print(
-            "hint: avoid cat in bash. Next step: text(read{{path={f}, offset=1, limit=80}})",
+            "hint: avoid cat in run{{}}. Next step: text(read{{path={f}, offset=1, limit=80}})",
             .{std.json.fmt(path, .{})},
         ),
     };
@@ -1359,7 +1359,7 @@ fn nudge_head(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .head,
         .text = try arena.print(
-            "hint: avoid head in bash. Next step: " ++
+            "hint: avoid head in run{{}}. Next step: " ++
                 "text(read{{path={f}, offset=1, limit={d}}})",
             .{ std.json.fmt(path, .{}), n },
         ),
@@ -1389,7 +1389,7 @@ fn nudge_tail(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .tail,
         .text = try arena.print(
-            "hint: avoid tail in bash. Next step: text(read{{path={f}, tail={d}}})",
+            "hint: avoid tail in run{{}}. Next step: text(read{{path={f}, tail={d}}})",
             .{ std.json.fmt(path, .{}), n },
         ),
     };
@@ -1424,7 +1424,7 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
         return .{
             .kind = .sed,
             .text = try arena.print(
-                "hint: avoid sed -i in bash. Next step: edit{{path={f}, " ++
+                "hint: avoid sed -i in run{{}}. Next step: edit{{path={f}, " ++
                     "old=[=[...]=], new=[=[...]=]}} or " ++
                     "edit{{glob=..., find=..., with=...}}",
                 .{std.json.fmt(target, .{})},
@@ -1440,7 +1440,7 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
                 return .{
                     .kind = .sed,
                     .text = try arena.print(
-                        "hint: avoid sed in bash. Next step: text(read{{path={f}, " ++
+                        "hint: avoid sed in run{{}}. Next step: text(read{{path={f}, " ++
                             "offset={d}, limit={d}}})",
                         .{ std.json.fmt(path, .{}), a, b - a + 1 },
                     ),
@@ -1452,7 +1452,7 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     return .{
         .kind = .sed,
         .text = try arena.print(
-            "hint: avoid sed in bash. Next step: text(read{{path={f}, offset=1, limit=80}})",
+            "hint: avoid sed in run{{}}. Next step: text(read{{path={f}, offset=1, limit=80}})",
             .{std.json.fmt(path, .{})},
         ),
     };
@@ -1464,7 +1464,7 @@ fn nudge_ls(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     return .{
         .kind = .ls,
         .text = try arena.print(
-            "hint: avoid ls in bash. Next step: text(grep{{path={f}}}) or " ++
+            "hint: avoid ls in run{{}}. Next step: text(grep{{path={f}}}) or " ++
                 "text(query{{from=\"files\", path={f}}})",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
@@ -1477,7 +1477,7 @@ fn nudge_du(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     return .{
         .kind = .du,
         .text = try arena.print(
-            "hint: avoid du in bash. Next step: text(stat{{path={f}}}.text) or " ++
+            "hint: avoid du in run{{}}. Next step: text(stat{{path={f}}}.text) or " ++
                 "text(query{{from=\"files\", path={f}}})",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
@@ -1493,7 +1493,7 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     if (path.len == 0) {
         return .{
             .kind = .wc,
-            .text = "hint: avoid wc in bash. Next step: " ++
+            .text = "hint: avoid wc in run{}. Next step: " ++
                 "text(read({path=\"src/file.zig\", limit=1}, {structured=true}).total)",
         };
     }
@@ -1501,7 +1501,7 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         return .{
             .kind = .wc,
             .text = try arena.print(
-                "hint: avoid wc -c in bash. Next step: text(stat{{path={f}}}.size)",
+                "hint: avoid wc -c in run{{}}. Next step: text(stat{{path={f}}}.size)",
                 .{std.json.fmt(path, .{})},
             ),
         };
@@ -1509,7 +1509,7 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     return .{
         .kind = .wc,
         .text = try arena.print(
-            "hint: avoid wc in bash. Next step: " ++
+            "hint: avoid wc in run{{}}. Next step: " ++
                 "text(read({{path={f}, limit=1}}, {{structured=true}}).total)",
             .{std.json.fmt(path, .{})},
         ),
@@ -1522,7 +1522,7 @@ fn nudge_stat(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .stat,
         .text = try arena.print(
-            "hint: avoid stat in bash. Next step: text(stat{{path={f}}}.text)",
+            "hint: avoid stat in run{{}}. Next step: text(stat{{path={f}}}.text)",
             .{std.json.fmt(target, .{})},
         ),
     };
@@ -1534,14 +1534,14 @@ fn nudge_df(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         return .{
             .kind = .df,
             .text = try arena.print(
-                "hint: avoid df in bash. Next step: text(disk_free{{path={f}}}.text)",
+                "hint: avoid df in run{{}}. Next step: text(disk_free{{path={f}}}.text)",
                 .{std.json.fmt(path, .{})},
             ),
         };
     }
     return .{
         .kind = .df,
-        .text = "hint: avoid df in bash. Next step: text(disk_free{}.text)",
+        .text = "hint: avoid df in run{}. Next step: text(disk_free{}.text)",
     };
 }
 
@@ -1551,7 +1551,7 @@ fn nudge_find(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .find,
         .text = try arena.print(
-            "hint: avoid find/fd in bash. Next step: " ++
+            "hint: avoid find/fd in run{{}}. Next step: " ++
                 "text(query{{from=\"files\", path={f}, glob=\"*.zig\"}})",
             .{std.json.fmt(target, .{})},
         ),
@@ -1587,7 +1587,7 @@ fn nudge_grep(arena: Allocator, words: []const []const u8) Allocator.Error!?Bash
     return .{
         .kind = .grep,
         .text = try arena.print(
-            "hint: avoid grep/rg in bash. Next step: " ++
+            "hint: avoid grep/rg in run{{}}. Next step: " ++
                 "text(grep{{pattern={f}, path={f}}})",
             .{ std.json.fmt(pat, .{}), std.json.fmt(dir, .{}) },
         ),
@@ -1622,7 +1622,7 @@ fn nudge_jq(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
     return .{
         .kind = .jq,
         .text = try arena.print(
-            "hint: avoid jq in bash. Next step: text(query{{from=\"json\", path={f}}}) or " ++
+            "hint: avoid jq in run{{}}. Next step: text(query{{from=\"json\", path={f}}}) or " ++
                 "read{{path={f}, json=true}}",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
@@ -1635,7 +1635,7 @@ fn nudge_sqlite3(arena: Allocator, words: []const []const u8) Allocator.Error!?B
     return .{
         .kind = .sqlite3,
         .text = try arena.print(
-            "hint: avoid sqlite3 in bash. Next step: text(query{{db={f}, from=\"...\"}}) or " ++
+            "hint: avoid sqlite3 in run{{}}. Next step: text(query{{db={f}, from=\"...\"}}) or " ++
                 "text(db{{path={f}, sql=\"...\"}})",
             .{ std.json.fmt(target, .{}), std.json.fmt(target, .{}) },
         ),
@@ -1661,7 +1661,7 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     return switch (sub) {
         .status => .{
             .kind = .git_status,
-            .text = "hint: avoid git status in bash. Next step: text(query{from=\"status\"})",
+            .text = "hint: avoid git status in run{}. Next step: text(query{from=\"status\"})",
         },
         .diff => blk: {
             var is_staged = false;
@@ -1675,20 +1675,20 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
             if (is_staged) {
                 break :blk .{
                     .kind = .git_diff,
-                    .text = "hint: avoid git diff --cached in bash. Next step: " ++
+                    .text = "hint: avoid git diff --cached in run{}. Next step: " ++
                         "text(git{staged=true, hunks=true}) or " ++
                         "text(query{from=\"diff\", staged=true})",
                 };
             }
             break :blk .{
                 .kind = .git_diff,
-                .text = "hint: avoid git diff in bash. Next step: " ++
+                .text = "hint: avoid git diff in run{}. Next step: " ++
                     "text(query{from=\"diff\", base=\"HEAD\"}) or text(git{hunks=true})",
             };
         },
         .log => .{
             .kind = .git_log,
-            .text = "hint: avoid git log in bash. Next step: " ++
+            .text = "hint: avoid git log in run{}. Next step: " ++
                 "text(query{from=\"commits\", limit=20})",
         },
         .show => blk: {
@@ -1702,7 +1702,7 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
                 break :blk .{
                     .kind = .git_show,
                     .text = try arena.print(
-                        "hint: avoid git show in bash. Next step: text(git{{show={f}}})",
+                        "hint: avoid git show in run{{}}. Next step: text(git{{show={f}}})",
                         .{std.json.fmt(spec, .{})},
                     ),
                 };
@@ -1711,7 +1711,7 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
             break :blk .{
                 .kind = .git_show,
                 .text = try arena.print(
-                    "hint: avoid git show in bash. Next step: " ++
+                    "hint: avoid git show in run{{}}. Next step: " ++
                         "text(query{{from=\"commits\", rev={f}}}) or text(git{{rev={f}}})",
                     .{ std.json.fmt(rev, .{}), std.json.fmt(rev, .{}) },
                 ),
@@ -1734,7 +1734,7 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
             break :blk .{
                 .kind = .git_blame,
                 .text = try arena.print(
-                    "hint: avoid git blame in bash. Next step: " ++
+                    "hint: avoid git blame in run{{}}. Next step: " ++
                         "text(query{{from=\"blame\", path={f}}})",
                     .{std.json.fmt(target, .{})},
                 ),
@@ -1742,87 +1742,87 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
         },
         .rev_parse => .{
             .kind = .git_rev_parse,
-            .text = "hint: avoid git rev-parse in bash. Next step: " ++
+            .text = "hint: avoid git rev-parse in run{}. Next step: " ++
                 "text(git.rev_parse{ref=\"HEAD\", short=true})",
         },
         .branch => .{
             .kind = .git_branch,
-            .text = "hint: avoid git branch in bash. Next step: " ++
+            .text = "hint: avoid git branch in run{}. Next step: " ++
                 "text(git.branches{}) or text(git.branch{action=\"create\", name=\"...\"})",
         },
         .tag => .{
             .kind = .git_tag,
-            .text = "hint: avoid git tag in bash. Next step: " ++
+            .text = "hint: avoid git tag in run{}. Next step: " ++
                 "text(git.tags{}) or text(git.tag{action=\"create\", name=\"v1.0.0\"})",
         },
         .stash => .{
             .kind = .git_stash,
-            .text = "hint: avoid git stash in bash. Next step: " ++
+            .text = "hint: avoid git stash in run{}. Next step: " ++
                 "text(git.stashes{}) or text(git.stash{action=\"push\", message=\"wip\"})",
         },
         .add => .{
             .kind = .git_add,
-            .text = "hint: avoid git add in bash. Next step: " ++
+            .text = "hint: avoid git add in run{}. Next step: " ++
                 "text(git.add{paths={\"...\"}}) or text(git.add{all=true})",
         },
         .commit => .{
             .kind = .git_commit,
-            .text = "hint: avoid git commit in bash. Next step: " ++
+            .text = "hint: avoid git commit in run{}. Next step: " ++
                 "text(git.commit{message=\"...\"})",
         },
         .merge => .{
             .kind = .git_merge,
-            .text = "hint: avoid git merge in bash. Next step: text(git.merge{ref=\"main\"})",
+            .text = "hint: avoid git merge in run{}. Next step: text(git.merge{ref=\"main\"})",
         },
         .cherry_pick => .{
             .kind = .git_cherry_pick,
-            .text = "hint: avoid git cherry-pick in bash. Next step: " ++
+            .text = "hint: avoid git cherry-pick in run{}. Next step: " ++
                 "text(git.cherry_pick{rev=\"SHA\"})",
         },
         .rebase => .{
             .kind = .git_rebase,
-            .text = "hint: avoid git rebase in bash. Next step: text(git.rebase{onto=\"main\"})",
+            .text = "hint: avoid git rebase in run{}. Next step: text(git.rebase{onto=\"main\"})",
         },
         .@"switch", .checkout => .{
             .kind = .git_switch,
-            .text = "hint: avoid git switch/checkout in bash. Next step: " ++
+            .text = "hint: avoid git switch/checkout in run{}. Next step: " ++
                 "text(git.switch{branch=\"...\"}) or text(git.restore{paths={\"...\"}})",
         },
         .restore => .{
             .kind = .git_restore,
-            .text = "hint: avoid git restore in bash. Next step: " ++
+            .text = "hint: avoid git restore in run{}. Next step: " ++
                 "text(git.restore{paths={\"...\"}})",
         },
         .reset => .{
             .kind = .git_reset,
-            .text = "hint: avoid git reset in bash. Next step: " ++
+            .text = "hint: avoid git reset in run{}. Next step: " ++
                 "text(git.reset{mode=\"mixed\", ref=\"HEAD\"})",
         },
         .fetch => .{
             .kind = .git_fetch,
-            .text = "hint: avoid git fetch in bash. Next step: text(git.fetch{remote=\"origin\"})",
+            .text = "hint: avoid git fetch in run{}. Next step: text(git.fetch{remote=\"origin\"})",
         },
         .pull => .{
             .kind = .git_pull,
-            .text = "hint: avoid git pull in bash. Next step: " ++
+            .text = "hint: avoid git pull in run{}. Next step: " ++
                 "text(git.pull{remote=\"origin\", ff_only=true})",
         },
         .push => .{
             .kind = .git_push,
-            .text = "hint: avoid git push in bash. Next step: text(git.push{remote=\"origin\"})",
+            .text = "hint: avoid git push in run{}. Next step: text(git.push{remote=\"origin\"})",
         },
         .rm => .{
             .kind = .git_rm,
-            .text = "hint: avoid git rm in bash. Next step: text(git.rm{paths={\"...\"}})",
+            .text = "hint: avoid git rm in run{}. Next step: text(git.rm{paths={\"...\"}})",
         },
         .mv => .{
             .kind = .git_mv,
-            .text = "hint: avoid git mv in bash. Next step: " ++
+            .text = "hint: avoid git mv in run{}. Next step: " ++
                 "text(git.mv{source=\"a\", destination=\"b\"})",
         },
         .worktree => .{
             .kind = .git_worktree,
-            .text = "hint: avoid manual git worktree in bash. Next step: " ++
+            .text = "hint: avoid manual git worktree in run{}. Next step: " ++
                 "subagent.code{task=..., accept={\"<check>\"}}",
         },
     };

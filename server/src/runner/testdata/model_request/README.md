@@ -25,7 +25,7 @@ stdio and pins the tool-data warning in the description.
 `chat_guide` holds the scripts, check settings and exact guide suffixes from
 paired loopback captures. It does not pin the preceding codemode result.
 
-`chat_subagent` pins the first request of a subagent started with `scout_skip`.
+`chat_subagent` pins the first request of a subagent started with `query_skip`.
 The checkout root and subagent ID are the only replacements. The test checks
 out the fixture commit, discovers its instructions and skill, and sends the
 subagent brief and the checkout notice to the loopback receiver.

@@ -98,7 +98,7 @@ test "codemode os: a signed exit keeps the failure on the outer call" {
         errdefer std.debug.print("{s}\n", .{received.text});
         try testing.expect(received.failed);
         try testing.expect(std.mem.find(u8, received.text, "signed tuple") != null);
-        try testing.expect(std.mem.find(u8, received.text, "bash failed (expected ok)") != null);
+        try testing.expect(std.mem.find(u8, received.text, "run failed (expected ok)") != null);
         try testing.expectEqual(1, fake.results.items.len);
     }
 }
@@ -1810,13 +1810,13 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return select(2, pcall(signature, 5))",
-            .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has " ++
-                "their schemas. This is a runtime discovery miss; do not replay earlier effects.",
+            .text = "unknown tool: 5; help(\"<topic>\") searches the tools and signature(NAME) " ++
+                "gives a form. This is a runtime discovery miss; do not replay earlier effects.",
         },
         .{
             .source = "return select(2, pcall(signature, 'nope'))",
-            .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
-                "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
+            .text = "unknown tool: nope; help(\"<topic>\") searches the tools and signature(NAME) " ++
+                "gives a form. This is a runtime discovery miss; do not replay earlier " ++
                 "effects.",
         },
         .{
@@ -1879,15 +1879,15 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         // A value that is no string shows as tostring gives it.
         .{
             .source = "return select(2, pcall(signature))",
-            .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
-                "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
+            .text = "unknown tool: nil; help(\"<topic>\") searches the tools and signature(NAME) " ++
+                "gives a form. This is a runtime discovery miss; do not replay earlier " ++
                 "effects.",
         },
         // A name with "model" in it, in any case, adds the models sentence.
         .{
             .source = "return select(2, pcall(signature, 'list_Models'))",
-            .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and " ++
-                "TOOL_CATALOG has their schemas. No tool lists models: " ++
+            .text = "unknown tool: list_Models; help(\"<topic>\") searches the tools and " ++
+                "signature(NAME) gives a form. No tool lists models: " ++
                 "subagent.code{model=\"provider/id\"} refuses an unknown id and names the " ++
                 "connected ones. This is a runtime discovery miss; do not replay earlier effects.",
         },
@@ -1899,8 +1899,8 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         // contract has its own miss texts.
         .{
             .source = "return select(2, pcall(contract, 'nope'))",
-            .text = "contract: unknown tool or helper nope; ALL_TOOLS lists the tools, " ++
-                "signature(NAME) the helpers",
+            .text = "contract: unknown tool or helper nope; help(\"<topic>\") searches the " ++
+                "tools and helpers",
         },
         .{
             .source = "return tostring(contract('read')) ~= signature('read')",
@@ -2081,7 +2081,7 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     const inside_head = "[script error]\nline 2: steps failed (expected ok); " ++
         "try(steps, {'make'}) not run";
     try testing.expect(std.mem.startsWith(u8, inside.text, inside_head));
-    const summary = "\nsummary: call 2 failed (line 2): bash; 1 ok; 1 not run\n" ++
+    const summary = "\nsummary: call 2 failed (line 2): run; 1 ok; 1 not run\n" ++
         "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n";
     try testing.expect(std.mem.find(u8, inside.text, summary) != null);
     // Read: r.ok handles the failure; the next steps runs and the run does not fail.
@@ -2340,12 +2340,12 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
         testing.allocator,
         arena,
         fake.catalog(),
-        "return agent.orchestrator{goal='own it', accept={'done'}, scout_skip='no files'}",
+        "return agent.orchestrator{goal='own it', accept={'done'}, query_skip='no files'}",
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!started.failed);
     try testing.expectEqualStrings(
-        "subagent {\"scout_skip\":\"no files\"," ++
+        "subagent {\"query_skip\":\"no files\"," ++
             "\"task\":\"own it\\nAccept:\\n- done\",\"role\":\"orchestrator\"}",
         desk.seen,
     );
@@ -3787,7 +3787,7 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     try testing.expect(std.mem.endsWith(
         u8,
         mixed.text,
-        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,bash,ok,-\n" ++
+        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,run,ok,-\n" ++
             "net: no file changed\nverified: none in this run",
     ));
     try testing.expectEqualStrings(
@@ -3964,8 +3964,8 @@ test "reference: git state symbols across committed and worktree changes" {
         "n.txt (no grammar) hunks: -2,1 +2,1";
     errdefer std.debug.print("Git symbols:\n{s}\n", .{state.text});
     try testing.expect(std.mem.find(u8, state.text, want) != null);
-    const data = try codemode.run(testing.allocator, arena, fake.catalog(), "local f=git" ++
-        "_data{range='HEAD~1..HEAD',symbols=true}.symbols.files; " ++
+    const data = try codemode.run(testing.allocator, arena, fake.catalog(), "local f=git(" ++
+        "{range='HEAD~1..HEAD',symbols=true},{structured=true}).symbols.files; " ++
         "local i=f[1].items[1]; return table.concat({#f,i.change,i.signature},'|')", options);
     try testing.expectEqualStrings("4|modified|a :: proc()", data.text);
     try tmp.dir.writeFile(testing.io, .{
@@ -6379,14 +6379,14 @@ test "workflow W2 help and contract: signature and contract golden" {
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
         "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
-        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, " ++
+        "of?, query?, query_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, " ++
         "state.mail{}." ++
         "\nReplay rule: a program must call the same steps in the same order; " ++
         "reads of state are not steps." ++
         "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
-        "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
-        "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
-        "scout_skip is refused for source tasks); an orchestrator starts and waits in one " ++
+        "worktree=false to edit the current checkout; name the source files in the task when " ++
+        "it works on checkout source (caller qids do not cross into a workflow; " ++
+        "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
         "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
         "workflow.start{...}, and its end comes as mail." ++
         "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
@@ -6395,30 +6395,30 @@ test "workflow W2 help and contract: signature and contract golden" {
         "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{
-        \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
+        \\  task = args.task or "implement change", kind = "code", query_skip = "example",
         \\}
         \\local w = wait{runs = {c.run}}
         \\return w.runs[1].result
         \\-- intermediate (examples/workflows/review_loop.lua):
         \\local c = subagent.start{
-        \\  task = args.task or "implement", kind = "code", scout_skip = "example",
+        \\  task = args.task or "implement", kind = "code", query_skip = "example",
         \\}
         \\local w = wait{runs = {c.run}}
         \\local r = subagent.start{
-        \\  task = "review " .. c.run, kind = "review", of = c.run, scout_skip = "example",
+        \\  task = "review " .. c.run, kind = "review", of = c.run, query_skip = "example",
         \\}
         \\local rw = wait{runs = {r.run}}
         \\if rw.runs[1].result:find("changes", 1, true) then
-        \\  local f = subagent.start{task = "rework", kind = "fix", scout_skip = "example"}
+        \\  local f = subagent.start{task = "rework", kind = "fix", query_skip = "example"}
         \\  return wait{runs = {f.run}}.runs[1].result
         \\end
         \\return w.runs[1].result
         \\-- advanced (examples/workflows/parallel_lanes.lua):
         \\local a = subagent.start{
-        \\  task = args.a or "lane A", kind = "code", scout_skip = "example",
+        \\  task = args.a or "lane A", kind = "code", query_skip = "example",
         \\}
         \\local b = subagent.start{
-        \\  task = args.b or "lane B", kind = "code", scout_skip = "example",
+        \\  task = args.b or "lane B", kind = "code", query_skip = "example",
         \\}
         \\local w = wait{runs = {a.run, b.run}}
         \\return w.runs[1].result .. "; " .. w.runs[2].result
@@ -6515,7 +6515,7 @@ test "codemode helpers: summarize signature and contract pinned" {
             "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
             "read-only summarize subagent on a cheap model. " ++
             "agent.orchestrator{goal:string, accept:string[], limits?:string, " ++
-            "query|scout_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
+            "query|query_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
             "the goal. agent.oracle{question:string, handoff?:string, " ++
             "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
             "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: " ++
@@ -6548,9 +6548,9 @@ test "S7 help: contract() returns per-verb ARGUMENTS for all 9 subagent start ve
         required: []const []const u8,
         has_field: []const u8,
     }{
-        .{ .name = "subagent.code", .required = &.{ "task", "accept" }, .has_field = "scout" },
+        .{ .name = "subagent.code", .required = &.{ "task", "accept" }, .has_field = "query" },
         .{ .name = "subagent.fix", .required = &.{ "task", "accept" }, .has_field = "policy" },
-        .{ .name = "subagent.investigate", .required = &.{"task"}, .has_field = "scout_skip" },
+        .{ .name = "subagent.investigate", .required = &.{"task"}, .has_field = "query_skip" },
         .{ .name = "subagent.design", .required = &.{"task"}, .has_field = "metadata" },
         .{ .name = "subagent.docs", .required = &.{ "task", "accept" }, .has_field = "group" },
         .{ .name = "subagent.review", .required = &.{ "task", "of" }, .has_field = "worktree" },

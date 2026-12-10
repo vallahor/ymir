@@ -64,7 +64,7 @@ local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; text(pick(r,{\"
 ))\nRefactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",
 regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\n
 Repo state: text(git{})\n\nShell to codemode (run{} stays for builds and project scripts; inline
- interpreter one-liners are blocked in bash, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",
+ interpreter one-liners are blocked in run{}, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",
 offset=10,limit=31}; wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/gre
 p/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"bla
 me\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs:
@@ -85,7 +85,7 @@ ed worktree; no manual git worktree add).\nGitHub auto-hydration: subagent.fix{i
 bagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and commen
 ts automatically.\nHandoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; 
 text(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2-5 words>\",accept={\"<check
->\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; scout_skip=\"<why>\" on
+>\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; query_skip=\"<why>\" on
 ly without checkout source. Use pushed mail; wait only when blocked or asked; no polling.\nCoord
 ination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. subagent.code|fix
 |investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true
@@ -134,7 +134,7 @@ ent user corrections and Stop/steer/cancel take precedence.\n- Be concise in the
  your turn. Wait when the user explicitly asks you to wait.\nFor an ambiguous request, state you
 r reading in one line, then act. Ask the user only when readings differ in result and a wrong gu
 ess is costly.\nPass code evidence with every start that touches code: pass query={{clone=r.qid}
-} from an earlier query{}/grep{}, or name the files in the task. scout_skip is only for a task w
+} from an earlier query{}/grep{}, or name the files in the task. query_skip is only for a task w
 ith no checkout source.\nBefore the first edit, write one line `Done when: <call>`: the check th
 e request names, or the narrowest one that covers the changed files.\n\n<language_style>\nUse ST
 E-inspired prose in replies to the user and other agents: short sentences, active verbs, consist

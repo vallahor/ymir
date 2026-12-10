@@ -1146,8 +1146,7 @@ const ForwardArgs = union(enum) {
         agent: ?[]const u8 = null,
         step: u32,
         of: []const u8,
-        scout: ?std.json.Value,
-        scout_skip: ?[]const u8,
+        query_skip: ?[]const u8,
         name: []const u8,
         model: []const u8,
         effort: ?std.json.Value,
@@ -1496,8 +1495,7 @@ const StartArgs = struct {
     step: u32 = 0,
     plan: i64 = 0,
     of: []const u8 = "",
-    scout: ?std.json.Value = null,
-    scout_skip: ?[]const u8 = null,
+    query_skip: ?[]const u8 = null,
     name: []const u8 = "",
     model: []const u8 = "",
     effort: std.json.Value = .{ .number_string = "" },
@@ -1626,7 +1624,7 @@ fn subagent(
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
 
-/// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a subagent run; a
+/// start{task, kind?, step?, of?, scout or query_skip, name?, ...}: starts a subagent run; a
 /// missing or unusable name is inferred (subagent/subagent_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
@@ -1646,7 +1644,7 @@ fn start(
     };
     if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
     const task_required: catalog_module.Result = .{
-        .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}",
+        .text = "start: task is required: start{task=\"...\", step=N, query_skip=\"...\"}",
         .failed = true,
     };
     // The task is checked before the field types, as the reference does.
@@ -1666,8 +1664,7 @@ fn start(
         .agent = if (args.agent.len > 0) args.agent else null,
         .step = args.step,
         .of = args.of,
-        .scout = args.scout,
-        .scout_skip = args.scout_skip,
+        .query_skip = args.query_skip,
         .name = args.name,
         .model = args.model,
         .effort = if (args.effort == .number_string and args.effort.number_string.len == 0)
@@ -1790,8 +1787,8 @@ fn start_subagent(
     }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
-        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
+        "task",     "kind",  "name",       "step",     "of",     "model", "effort",
+        "worktree", "group", "query_skip", "metadata", "policy", "agent",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1894,8 +1891,7 @@ const StepIn = struct {
     name: []const u8 = "",
     model: []const u8 = "",
     effort: ?std.json.Value = null,
-    scout: ?std.json.Value = null,
-    scout_skip: ?[]const u8 = null,
+    query_skip: ?[]const u8 = null,
     skills: ?std.json.Value = null,
 };
 const PlanArgs = struct {
@@ -3716,7 +3712,7 @@ pub fn query_with(
             }
             const scout = coordination.active_scout() orelse return .{
                 .failed = true,
-                .text = "Error: query: repository/AST queries require an active session scout.\n" ++
+                .text = "Error: query: repository/AST queries require an active session.\n" ++
                     "Next step: run inside an active session or query a SQLite/Ymir table.",
             };
             const res = try repo_query.run_repo_query_value(scout, arena, effective_val, true, .{
@@ -8062,7 +8058,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
     const source = "subagent.code{task=\"Q7CHILDTASK: answer with done\", " ++
-        "accept={\"ok\"}, model=\"bad\", scout_skip=\"probe: no source investigation needed\"}";
+        "accept={\"ok\"}, model=\"bad\", query_skip=\"probe: no source investigation needed\"}";
     const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
@@ -8125,7 +8121,7 @@ test "runner coordination: subagent.code rejects of= and subagent.specialist pre
 
     // (a) subagent.code{..., of="w1"} must be refused at subagent_start, never start a reviewer.
     const spoof = try coordination_script_text(testing.allocator, arena,
-        \\local ok, err = pcall(subagent.code, {task="x", scout_skip="none", of="w1"})
+        \\local ok, err = pcall(subagent.code, {task="x", query_skip="none", of="w1"})
         \\assert(not ok, "expected refusal")
         \\return tostring(err)
     );
@@ -8133,7 +8129,7 @@ test "runner coordination: subagent.code rejects of= and subagent.specialist pre
 
     // (b) subagent.specialist{...} must preserve subagent_role=.specialist and specialist name.
     const spec = try coordination_script_text(testing.allocator, arena,
-        \\local ok, err = pcall(subagent.specialist, {name="sec", task="x", scout_skip="none"})
+        \\local ok, err = pcall(subagent.specialist, {name="sec", task="x", query_skip="none"})
         \\assert(not ok, "expected refusal")
         \\return tostring(err)
     );
@@ -8146,14 +8142,14 @@ test "runner coordination: start refuses removed net fields with generic start r
         .main,
         \\return select(2, pcall(subagent.code, {task = "x", net = "# x\n## Places\n- a\n"}))
     ,
-        "subagent.code: unknown field net. Form: subagent.code{task, accept, scout|scout_skip}.",
+        "subagent.code: unknown field net. Form: subagent.code{task, accept, query|query_skip}.",
     );
     try expect_coordination_refusal(
         .main,
         \\return select(2, pcall(subagent.code, {task = "x", net_strategy = "lane"}))
     ,
         "subagent.code: unknown field net_strategy. " ++
-            "Form: subagent.code{task, accept, scout|scout_skip}.",
+            "Form: subagent.code{task, accept, query|query_skip}.",
     );
     try expect_coordination_refusal(
         .main,
@@ -8195,35 +8191,35 @@ fn expect_coordination_refusal(
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(subagent.code, {task = {}}))
-    , "subagent.code: task must be a string. Form: subagent.code{task, accept, scout|scout_skip}.");
+    , "subagent.code: task must be a string. Form: subagent.code{task, accept, query|query_skip}.");
 }
 
 test "runner coordination: oracle refusal on subagent.code" {
     try expect_coordination_refusal(.oracle,
-        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known'}))
+        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, query_skip='known'}))
     , "subagent start: an oracle only answers the subagents' calls; " ++
         "the main session starts subagents");
 }
 
 test "runner coordination: a vertical tab task is refused as empty" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='\v', accept={'ok'}, scout_skip='known'}))
+        \\return select(2, pcall(subagent.code, {task='\v', accept={'ok'}, query_skip='known'}))
     , "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
-        "Form: subagent.code{task, accept, scout|scout_skip}.");
+        "Form: subagent.code{task, accept, query|query_skip}.");
 }
 
 test "runner coordination: the start policy precedes the skills shape" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known',
+        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, query_skip='known',
         \\  policy='bad'}))
     , "subagent start: policy: subagent start : not JSON");
 }
 
 test "runner coordination: an empty task takes precedence over start skills" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='', accept={'ok'}, scout_skip='known'}))
+        \\return select(2, pcall(subagent.code, {task='', accept={'ok'}, query_skip='known'}))
     , "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
-        "Form: subagent.code{task, accept, scout|scout_skip}.");
+        "Form: subagent.code{task, accept, query|query_skip}.");
 }
 
 test "runner coordination: a supplied zero step refuses state done" {
@@ -12980,7 +12976,7 @@ test "subagent model: accepts openai-chatgpt models that start accepts" {
         arena,
         .subagent,
         "{\"role\":\"subagent\",\"task\":\"work\",\"accept\":[\"ok\"],\"name\":\"check\"," ++
-            "\"model\":\"bad\",\"scout_skip\":\"none\"}",
+            "\"model\":\"bad\",\"query_skip\":\"none\"}",
         &stop,
     );
     try testing.expect(bad_start.failed);
@@ -14024,7 +14020,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         arena.allocator(),
         tools_catalog,
         "return subagent.code({task='t', accept={'ok'}, name='late', " ++
-            "scout_skip='no files'}, {expect=\"fail\"})",
+            "query_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -14043,7 +14039,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         arena.allocator(),
         tools_catalog,
         "return subagent.code{task=\"build it\", accept={'ok'}, name=\"builder\", " ++
-            "effort='xhigh', scout_skip='no files', " ++
+            "effort='xhigh', query_skip='no files', " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{
             .stop = &stop,
@@ -14069,7 +14065,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         arena.allocator(),
         tools_catalog,
         "return subagent.code{task='default',accept={'ok'},name='default subagent'," ++
-            "scout_skip='no files'}",
+            "query_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
@@ -14079,7 +14075,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "local r = agent.orchestrator{goal='lead', accept={'done'}, scout_skip='no files'}; " ++
+        "local r = agent.orchestrator{goal='lead', accept={'done'}, query_skip='no files'}; " ++
             "return r.run",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
@@ -14088,7 +14084,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     thread.join();
     joined = true;
     try testing.expect(!started.failed);
-    try testing.expect(std.mem.find(u8, started.text, "Scout skipped:") != null);
+    try testing.expect(std.mem.find(u8, started.text, "Query skipped:") != null);
 
     // The row that came too late still starts its run. The helper forwards effort to the host.
     try testing.expectEqual(@as(usize, 4), host.scheduler.actor.entries.items.len);
@@ -14108,7 +14104,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         return error.MissingVerb).string);
     const receipt = try arena.allocator().print(
         "Started {s} (subagent, subagent) in /p, with no worktree of its own. " ++
-            "You get a message when it ends; keep working meanwhile. Scout skipped: \"no files\".",
+            "You get a message when it ends; keep working meanwhile. Query skipped: \"no files\".",
         .{run.id},
     );
     const wire_output = try std.json.Stringify.valueAlloc(
@@ -14228,7 +14224,7 @@ test "runner coordination: subagent start and plan steps name only selected skil
         \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\plan{step=1, skills={' sample', 'sample'}}
         \\local r = {p({step=1, skills={'other'}})}
-        \\r[2] = subagent.code{task='t', accept={'ok'}, name='w', scout_skip='p',
+        \\r[2] = subagent.code{task='t', accept={'ok'}, name='w', query_skip='p',
         \\  worktree=true, policy={rules={{deny='exec git push *'}}}}.text
         \\return table.concat(r, '\n')
     , .{ .stop = &stop, .coordination = coordination.helpers() });
@@ -19942,7 +19938,7 @@ test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     // Invalid kind and effort produce the standard validation errors on subagent start.
     const bad_kind = try coordination.subagent(
         alloc,
-        "{\"role\":\"subagent\",\"task\":\"x\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
+        "{\"role\":\"subagent\",\"task\":\"x\",\"kind\":\"bogus\",\"query_skip\":\"no files\"}",
     );
     try testing.expect(bad_kind.failed);
     try testing.expectEqualStrings(
@@ -19954,12 +19950,12 @@ test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     const bad_effort = try coordination.subagent(
         alloc,
         "{\"role\":\"subagent\",\"task\":\"x\",\"accept\":[\"ok\"],\"effort\":\"bogus\"," ++
-            "\"scout_skip\":\"no files\"}",
+            "\"query_skip\":\"no files\"}",
     );
     try testing.expect(bad_effort.failed);
     try testing.expectEqualStrings(
         "subagent.code: effort=bogus is not valid; allowed: low, medium, high, xhigh. " ++
-            "Form: subagent.code{task, accept, scout|scout_skip}.",
+            "Form: subagent.code{task, accept, query|query_skip}.",
         bad_effort.text,
     );
 
@@ -19990,7 +19986,7 @@ test "ORCH-S1(d): subagent action=start accepts kind and effort like start" {
     const ok_start = try coordination.subagent(
         alloc,
         "{\"role\":\"subagent\",\"task\":\"implement fix\",\"kind\":\"fix\",\"accept\":[\"ok\"]," ++
-            "\"effort\":\"high\",\"worktree\":false,\"scout_skip\":\"no files\"}",
+            "\"effort\":\"high\",\"worktree\":false,\"query_skip\":\"no files\"}",
     );
     try testing.expect(!ok_start.failed);
     try testing.expectEqual(@as(?run_module.TaskKind, .fix), hook.kind);
@@ -20298,7 +20294,7 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
         arena,
         "{\"action\":\"start\",\"name\":\"pol-chain\"," ++
             "\"code\":\"local a = subagent.start{task=\\\"c1\\\", " ++
-            "scout_skip=\\\"test\\\"}; return a.run\"}",
+            "query_skip=\\\"test\\\"}; return a.run\"}",
     );
     try testing.expect(!res.failed);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});

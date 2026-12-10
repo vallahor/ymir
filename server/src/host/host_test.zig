@@ -1445,13 +1445,13 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     const fake = @import("../providers/fake.zig");
     const script =
         \\local subagent = subagent.code{task='Check the receiver', name='Receiver check',
-        \\    accept={'receiver checked'}, scout_skip='No files are needed', worktree=false}
+        \\    accept={'receiver checked'}, query_skip='No files are needed', worktree=false}
         \\return wait{ids={subagent.run}, seconds=15}
     ;
     const direct_script =
         \\local started = subagent.code{task='Check the receiver',
         \\    name='Receiver check', accept={'receiver checked'},
-        \\    scout_skip='No files are needed', worktree=true}
+        \\    query_skip='No files are needed', worktree=true}
         \\return wait{ids={started.run}, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);

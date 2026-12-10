@@ -967,7 +967,7 @@ test "file undo: snap_writes is true for write, edit, bash and codemode" {
 test "file undo: snap_writes is false for reads, other tools and an empty batch" {
     const reads = comptime calls_of(&.{ "read", "grep", "find", "ls" });
     try testing.expect(!snap_writes(&reads));
-    const other = comptime calls_of(&.{ "mcp__server__tool", "scout" });
+    const other = comptime calls_of(&.{ "mcp__server__tool", "query" });
     try testing.expect(!snap_writes(&other));
     try testing.expect(!snap_writes(&.{}));
 }

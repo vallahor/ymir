@@ -100,26 +100,26 @@ const GIT_DIFF_FLAGS = std.StaticStringMap(GitDiffFlag).initComptime(.{
 });
 
 pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
-    .status = "hint: query{from=\"status\"} gives repo status without bash",
+    .status = "hint: query{from=\"status\"} gives repo status without run{}",
     .diff = "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
-        "gives diffs without bash",
-    .log = "hint: query{from=\"commits\", limit=20} gives commit history without bash",
+        "gives diffs without run{}",
+    .log = "hint: query{from=\"commits\", limit=20} gives commit history without run{}",
     .show = "hint: query{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
-        "reads commits without bash",
+        "reads commits without run{}",
     .blame = "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols " ++
-        "without bash",
+        "without run{}",
 });
 
-/// A shell wrapper a native call or helper covers without bash.
+/// A shell wrapper a native call or helper covers without run{}.
 pub const NativeRead = enum { find, grep, json, stat, disk };
 
 pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
-    .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without bash",
+    .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without run{}",
     .grep = "hint: query{from=\"refs\", path=..., where={text={contains=...}}} " ++
-        "searches without bash",
-    .json = "hint: query{from=\"json\", path=...} queries JSON without bash",
-    .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without bash",
-    .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without bash",
+        "searches without run{}",
+    .json = "hint: query{from=\"json\", path=...} queries JSON without run{}",
+    .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
+    .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
 });
 
 pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
@@ -422,7 +422,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             if (dir.len == 0) dir = ".";
             return arena.print(
                 "hint: query{{from=\"refs\", path={f}, glob={f}, " ++
-                    "where={{text={{contains=...}}}}}} finds the same without bash",
+                    "where={{text={{contains=...}}}}}} finds the same without run{{}}",
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
@@ -965,7 +965,7 @@ test "shell hints: a bash read or search of code files names its read or grep ca
     );
     try testing.expectEqualStrings(
         "hint: query{from=\"refs\", path=\"src\", glob=\"*.zig\", where={text={contains=...}}} " ++
-            "finds the same without bash",
+            "finds the same without run{}",
         try bash_nav(arena, "grep -rn --include=*.zig foo src"),
     );
     // A grep without -r searches no tree; a file with no definitions gets none.
@@ -981,7 +981,7 @@ test "shell hints: a bash command's words keep quoted blanks; a quoted separator
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const grep_hint = "hint: query{{from=\"refs\", path=\"{s}\", glob=\"{s}\", " ++
-        "where={{text={{contains=...}}}}}} finds the same without bash";
+        "where={{text={{contains=...}}}}}} finds the same without run{{}}";
     // A quoted pattern with a blank is one word: the folder after it is the path.
     try testing.expectEqualStrings(
         try arena.print(grep_hint, .{ ".", "*.odin" }),
@@ -1302,14 +1302,14 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const status_hint = "hint: query{from=\"status\"} gives repo status without bash";
+    const status_hint = "hint: query{from=\"status\"} gives repo status without run{}";
     const diff_hint =
-        "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without bash";
-    const log_hint = "hint: query{from=\"commits\", limit=20} gives commit history without bash";
+        "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") gives diffs without run{}";
+    const log_hint = "hint: query{from=\"commits\", limit=20} gives commit history without run{}";
     const show_hint = "hint: query{from=\"commits\", rev=...} or " ++
-        "git{show=\"REV:PATH\"} reads commits without bash";
+        "git{show=\"REV:PATH\"} reads commits without run{}";
     const blame_hint =
-        "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols without bash";
+        "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols without run{}";
 
     const positives = [_]struct { command: []const u8, want: []const u8 }{
         .{ .command = "git status", .want = status_hint },

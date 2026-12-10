@@ -688,7 +688,7 @@ test "guide hint reference clone" {
         .text = "Evidence s1-ab (scope: src; files as of now). Rows are verbatim.",
     };
     const skip: Call = .{ .name = "subagent", .args = "{\"action\":\"start\"," ++
-        "\"task\":\"Fix src/a.odin\",\"scout_skip\":\"known target\"}" };
+        "\"task\":\"Fix src/a.odin\",\"query_skip\":\"known target\"}" };
     _ = try hint_batch(&a, &arena, HINT_CONTEXT, &.{scout});
     const expected = "This start passes no code evidence, so the subagent begins from the brief " ++
         "only. s1-ab (src) is already in this session: a clone hands it to the next subagent " ++
@@ -711,7 +711,7 @@ test "guide hint reference clone" {
     defer d.deinit();
     _ = try hint_batch(&d, &arena, HINT_CONTEXT, &.{scout});
     const start: Call = .{ .name = "subagent", .args = "{\"action\":\"start\"," ++
-        "\"task\":\"Fix src/a.odin\",\"scout\":[{\"clone\":\"s1-ab\"}]}" };
+        "\"task\":\"Fix src/a.odin\",\"query\":[{\"clone\":\"s1-ab\"}]}" };
     const known = try hint_batch(&d, &arena, HINT_CONTEXT, &.{start});
     try testing.expect(!has(known, "clone=\"s1-ab\"}}}"));
 }
@@ -2595,7 +2595,7 @@ test "guide: route_status stays silent when one status call after 30 s or mail a
     }, &one_status, false));
 }
 
-test "guide: route_clone fires for start verb with scout_skip covered by session scout" {
+test "guide: route_clone fires for start verb with query_skip covered by session scout" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -2614,7 +2614,7 @@ test "guide: route_clone fires for start verb with scout_skip covered by session
 
     const start_skip = [_]Call{.{
         .name = "subagent.code",
-        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"scout_skip\":\"known\"}",
+        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"query_skip\":\"known\"}",
     }};
     const out = try guide.hint(arena, .{
         .io = testing.io,
@@ -2627,7 +2627,7 @@ test "guide: route_clone fires for start verb with scout_skip covered by session
     );
 }
 
-test "guide: route_clone stays silent when scout passed or no session scout" {
+test "guide: route_clone stays silent when query passed or no session scout" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -2636,7 +2636,7 @@ test "guide: route_clone stays silent when scout passed or no session scout" {
 
     const start_skip = [_]Call{.{
         .name = "subagent.code",
-        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"scout_skip\":\"known\"}",
+        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"query_skip\":\"known\"}",
     }};
     // No session scout yet.
     try testing.expectEqualStrings("", try guide.hint(arena, .{
@@ -2658,7 +2658,7 @@ test "guide: route_clone stays silent when scout passed or no session scout" {
     const with_scout = [_]Call{.{
         .name = "subagent.code",
         .args = "{\"task\":\"update server/src/agent/guide.zig\"," ++
-            "\"scout\":[{\"clone\":\"s7-ab\"}]}",
+            "\"query\":[{\"clone\":\"s7-ab\"}]}",
     }};
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
@@ -2845,7 +2845,7 @@ test "guide: route bench replay produces no route guide line" {
 
     const one_start = [_]Call{.{
         .name = "subagent.code",
-        .args = "{\"task\":\"update server/src/agent\",\"scout\":[{\"clone\":\"s1-00\"}]}",
+        .args = "{\"task\":\"update server/src/agent\",\"query\":[{\"clone\":\"s1-00\"}]}",
     }};
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
@@ -2879,7 +2879,6 @@ test "guide: route classifies bare globals and detects nested edits" {
         .{ .bare = "bash", .expected = .exec_call },
         .{ .bare = "run", .expected = .exec_call },
         .{ .bare = "grep", .expected = .read_call },
-        .{ .bare = "scout", .expected = .read_call },
         .{ .bare = "lsp", .expected = .read_call },
         .{ .bare = "skill", .expected = .other },
         .{ .bare = "ask_user", .expected = .other },

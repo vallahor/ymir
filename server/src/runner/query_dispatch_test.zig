@@ -334,7 +334,7 @@ test "query dispatch: unknown handle and mixed-backend batch errors" {
     fx.coord.coordinator.scout = null;
     const no_scout = try fx.coord.query(arena, "{\"from\":\"symbols\",\"path\":\"src\"}");
     try testing.expect(no_scout.failed);
-    try testing.expect(std.mem.find(u8, no_scout.text, "active session scout") != null);
+    try testing.expect(std.mem.find(u8, no_scout.text, "require an active session.") != null);
 }
 
 test "query dispatch: top-level db batch routes repo-named tables to SQL" {
@@ -418,7 +418,7 @@ test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>
     const repo_qid = sym_json.object.get("qid").?.string;
     try testing.expect(repo_qid.len > 0);
 
-    // 2. input_check accepts `query={{clone="<qid>"}}` as a valid scope without scout/scout_skip.
+    // 2. input_check accepts `query={{clone="<qid>"}}` as a valid scope without scout/query_skip.
     const check_json = try std.fmt.allocPrint(
         arena,
         "{{\"task\":\"inspect packet\",\"accept\":[\"zig build check\"]," ++
@@ -444,7 +444,7 @@ test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>
     try testing.expect(std.mem.find(u8, prep.text, repo_qid) != null);
     try testing.expect(std.mem.find(u8, prep.text, "send_packet") != null);
 
-    // 4. Composes cleanly with `scout_skip` without failing.
+    // 4. Composes cleanly with `query_skip` without failing.
     const prep_with_skip = try start_scout.prepare_with(
         arena,
         fx.coord.coordinator.scout,

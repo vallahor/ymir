@@ -10657,7 +10657,7 @@ test "agent core: an image over 3750000 bytes keeps the refusal of its read" {
 }
 
 const ScoutOverlap = struct {
-    first: enum { bash, scout },
+    first: enum { bash, grep },
     second_started: std.Io.Event = .unset,
     overlapped: bool = false,
 
@@ -10685,18 +10685,18 @@ const ScoutOverlap = struct {
 
 // no reference test: git grep -n -E 'scout.*bash|bash.*scout' -- 'src/harness/*_test.odin'
 // Expected dependency: src/harness/catalog.odin:73 and src/harness/exec.odin:62–77.
-test "agent core: scout and bash run beside each other in either order" {
+test "agent core: a grep call and bash run beside each other in either order" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const bash: ReferenceCall = .{ .id = "b", .name = "bash", .args =
         \\{"command":"sleep 0.3; echo HITWORD > seen.txt"}
     };
-    const scout: ReferenceCall = .{ .id = "s", .name = "scout", .args =
-        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"HITWORD"}]}
+    const grep: ReferenceCall = .{ .id = "s", .name = "grep", .args =
+        \\{"pattern":"HITWORD","path":"."}
     };
-    const batches = [_][2]ReferenceCall{ .{ bash, scout }, .{ scout, bash } };
-    const first_calls = [_]@FieldType(ScoutOverlap, "first"){ .bash, .scout };
+    const batches = [_][2]ReferenceCall{ .{ bash, grep }, .{ grep, bash } };
+    const first_calls = [_]@FieldType(ScoutOverlap, "first"){ .bash, .grep };
     for (batches, first_calls) |calls, first| {
         const replies = [_]fake.Reply{
             .{ .recorded = try record_reference_calls(arena, &calls) },

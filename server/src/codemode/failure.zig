@@ -930,7 +930,7 @@ test "codemode failure: the script's own error names the line and the count of c
     try testing.expectEqualStrings(
         \\summary: the script failed at line 2 after 1 call; 1 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
-        \\  1,ok,bash,
+        \\  1,ok,run,
     , text);
 }
 

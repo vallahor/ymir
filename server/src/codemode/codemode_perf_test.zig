@@ -1206,7 +1206,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         opts,
     );
     try testing.expect(!first.failed);
-    try testing.expect(std.mem.find(u8, first.text, "hint: avoid ls in bash. Next step:") != null);
+    try testing.expect(std.mem.find(u8, first.text, "hint: avoid ls in run{}. Next step:") != null);
     try testing.expect(std.mem.find(u8, first.text, "grep{path=\"server/src\"}") != null);
 
     // Second ls in the same session is deduped.
@@ -1248,7 +1248,7 @@ test "codemode bash nudges: session emits once per wrapper kind, resets on fold,
         "text(run{cmd='ls -la'})",
         opts,
     );
-    try testing.expect(std.mem.find(u8, after_fold.text, "hint: avoid ls in bash.") != null);
+    try testing.expect(std.mem.find(u8, after_fold.text, "hint: avoid ls in run{}.") != null);
 }
 
 test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, and snippet caps" {

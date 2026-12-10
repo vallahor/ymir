@@ -880,7 +880,7 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     try testing.expect(std.mem.find(
         u8,
         main.text,
-        "its 2 refused calls: write{...} (write docs/a.md), edit{...} (edit docs/b.md)",
+        "its 2 refused calls: write{...} (docs/a.md), edit{...} (docs/b.md)",
     ) != null);
     // One rule, named once.
     const first = std.mem.find(u8, main.text, "docs are generated").?;
@@ -922,7 +922,7 @@ test "policy_prerun: a `..` with a local bound to a string is literal; a compute
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     try testing.expectEqual(1, calls.len);
-    try testing.expectEqualStrings("{\"command\":\"npm publish\"}", calls[0].args);
+    try testing.expectEqualStrings("{\"cmd\":\"npm publish\",\"command\":\"npm publish\"}", calls[0].args);
 }
 
 test "policy_prerun: empty tool arguments are an object; nested lists stay arrays" {
@@ -1021,7 +1021,7 @@ test "policy_prerun: a hard-locked write or edit is refused when it runs, not be
     try testing.expectEqual(2, result.refused.len);
     try testing.expectEqualStrings("read", result.refused[0].call.tool);
     try testing.expectEqualStrings("write", result.refused[1].call.tool);
-    try testing.expect(std.mem.find(u8, result.text, "(write docs/a.md)") != null);
+    try testing.expect(std.mem.find(u8, result.text, "(docs/a.md)") != null);
     try testing.expect(std.mem.find(u8, result.text, ".git") == null);
     // With no other refusal the script runs: the per-call gate refuses the locked call.
     const locked = try prerun(
@@ -1064,7 +1064,7 @@ test "policy_prerun: a policy deny on a hard-locked write or edit refuses before
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     // The policy's deny comes before the hard lock: no call runs, the text names the rule.
     try testing.expectEqualStrings(REFUSED ++ " its 2 refused calls: write{...} " ++
-        "(write .git/approval-test), edit{...} (edit .git/config). " ++
+        "(.git/approval-test), edit{...} (.git/config). " ++
         "Blocked by the global policy rule \"deny file.write **\".", result.text);
     try testing.expectEqual(2, result.refused.len);
     var db = try @import("../store/sqlite.zig").Db.open(":memory:", .read_write_create);
@@ -1116,7 +1116,7 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     try testing.expect(std.mem.find(
         u8,
         result.text,
-        "write{...} (write docs/a.md)",
+        "write{...} (docs/a.md)",
     ) != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny exec chmod *\"") != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny file.write docs/**\"") != null);
@@ -1132,7 +1132,7 @@ test "policy_prerun: subagent.code and agent.summarize refuse before earlier wri
     defer parser.deinit();
     const source =
         \\write{path="a.txt", content="b"}
-        \\subagent.code{task="x", scout_skip="none"}
+        \\subagent.code{task="x", query_skip="none"}
         \\agent.summarize{of="session"}
         \\subagent.code{task="inline", inline=true}
     ;
@@ -1159,7 +1159,7 @@ test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier w
     defer parser.deinit();
     const source =
         \\write{path="a.txt", content="b"}
-        \\agent.orchestrator{goal="x", scout_skip="none"}
+        \\agent.orchestrator{goal="x", query_skip="none"}
         \\agent.oracle{question="q"}
         \\agent.status{}
     ;
@@ -1188,7 +1188,7 @@ test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write an
     defer parser.deinit();
     const source =
         \\write{path="a.txt", content="b"}
-        \\subagent.code{task="x", scout_skip="none"}
+        \\subagent.code{task="x", query_skip="none"}
         \\workflow.start{code="return 1"}
         \\workflow.run{code="return 1", inline=true}
         \\workflow.resume{ref="w"}
@@ -1402,10 +1402,10 @@ test "policy_prerun: bare globals hit policy checks and hard locks" {
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    // 4 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
-    try testing.expectEqual(@as(usize, 6), result.refused.len);
+    // 3 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
+    try testing.expectEqual(@as(usize, 5), result.refused.len);
     try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
-    try testing.expect(std.mem.find(u8, result.text, "read{...} (read /h/.ssh/k)") != null);
+    try testing.expect(std.mem.find(u8, result.text, "read{...} (/h/.ssh/k)") != null);
     try testing.expect(std.mem.find(u8, result.text, "docs are generated") != null);
 }
 
@@ -1452,8 +1452,8 @@ test "policy_prerun: bare write and edit share locked_at_run and layer deny beha
     );
     try testing.expectEqual(@as(usize, 2), refused.refused.len);
     try testing.expectEqualStrings(
-        REFUSED ++ " its 2 refused calls: write{...} (write .git/approval-test), " ++
-            "edit{...} (edit .git/config). Blocked by the global policy rule " ++
+        REFUSED ++ " its 2 refused calls: write{...} (.git/approval-test), " ++
+            "edit{...} (.git/config). Blocked by the global policy rule " ++
             "\"deny file.write **\".",
         refused.text,
     );

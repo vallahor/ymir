@@ -110,7 +110,7 @@ rom=\"refs\",path=\"src\",where={name=\"main\"}}; text(pick(r,{\"path\",\"line\"
 ext(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kind
 s={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\nRepo state: tex
 t(git{})\n\nShell to codemode (run{} stays for builds and project scripts; inline interpreter on
-e-liners are blocked in bash, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit
+e-liners are blocked in run{}, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit
 =31}; wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/grep/find/ls/jq/gi
 t -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\",...}, git{
 }; sqlite3 -> query{db=\"F\",from=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: read{path=\"ru
