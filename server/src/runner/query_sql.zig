@@ -16,6 +16,7 @@ const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const file_query = @import("../scout/file_query.zig");
 const query_next = @import("../scout/query_next.zig");
+const query_time = @import("../scout/query_time.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 
 const Allocator = std.mem.Allocator;
@@ -729,6 +730,14 @@ fn run_single(
     switch (norm_res) {
         .err => |msg| return .{ .failed = true, .text = msg },
         .ok => |norm_obj| effective_obj = norm_obj,
+    }
+    if (is_ymir) {
+        const own = if (raw_obj.get("continue") == null) raw_obj else effective_obj;
+        const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        switch (try query_time.resolve_query(arena, from_name, effective_obj, own, now_ms)) {
+            .ok => |resolved| effective_obj = resolved,
+            .err => |text| return .{ .failed = true, .text = text },
+        }
     }
 
     var result = if (is_ymir) blk: {

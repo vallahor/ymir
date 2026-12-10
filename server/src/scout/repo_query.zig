@@ -5,6 +5,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
+const assert = std.debug.assert;
 const universal = @import("../syntax/universal.zig");
 const ast_query = @import("../syntax/ast_query.zig");
 const ts = @import("../syntax/ts.zig");
@@ -134,6 +135,8 @@ pub const IssueKind = enum {
     ast_query_error,
     /// A column name that the query read as its clear alias (`size` as `bytes`).
     column_alias,
+    /// Files over the byte bound that a text filter could not read.
+    files_unread,
 };
 
 pub const Issue = struct {
@@ -817,6 +820,8 @@ const QueryOutcome = struct {
     files_scanned: usize = 0,
     files_parsed: usize = 0,
     files_skipped_prefilter: usize = 0,
+    /// Files over the byte bound that a text filter could not read.
+    files_unread: usize = 0,
     fallback_files: usize = 0,
     coverage: Coverage = .syntax,
     fallback_notes: []const []const u8 = &.{},
@@ -933,6 +938,7 @@ fn execute_single(
     var files_scanned: usize = 0;
     var files_parsed: usize = 0;
     var files_skipped_prefilter: usize = 0;
+    var files_unread: usize = 0;
     var fallback_files: usize = 0;
     var coverage: Coverage = .syntax;
     var fallback_notes: []const []const u8 = &.{};
@@ -1041,7 +1047,7 @@ fn execute_single(
         const scan_res = blk: {
             // Fast fff in-memory frecency path for `from="files"` when line counts are not needed.
             if (entity == .files and start_file_index == 0 and literals.items.len == 0 and
-                !query_needs_lines(obj))
+                !query_needs_lines(obj) and !FilesView.of(obj).wide)
             {
                 if (searcher) |s| {
                     if (try try_fff_files_scan(
@@ -1135,6 +1141,7 @@ fn execute_single(
         files_scanned = scan_res.files_scanned;
         files_parsed = scan_res.files_parsed;
         files_skipped_prefilter = scan_res.files_skipped_prefilter;
+        files_unread = scan_res.files_unread;
         fallback_files = scan_res.fallback_files;
         coverage = scan_res.coverage;
         fallback_notes = scan_res.fallback_notes;
@@ -1458,6 +1465,7 @@ fn execute_single(
         .files_scanned = files_scanned,
         .files_parsed = files_parsed,
         .files_skipped_prefilter = files_skipped_prefilter,
+        .files_unread = files_unread,
         .fallback_files = fallback_files,
         .coverage = coverage,
         .fallback_notes = fallback_notes,
@@ -1491,6 +1499,7 @@ const ScanResult = struct {
     files_scanned: usize = 0,
     files_parsed: usize = 0,
     files_skipped_prefilter: usize = 0,
+    files_unread: usize = 0,
     fallback_files: usize = 0,
     coverage: Coverage = .syntax,
     fallback_notes: []const []const u8 = &.{},
@@ -1518,6 +1527,9 @@ fn scan_entity(
     var syntax_files: usize = 0;
     var fallback_notes: std.ArrayList([]const u8) = .empty;
     const parses_max = scout.effective_bounds().parses_max;
+    const view: FilesView = if (entity == .files) .of(obj) else .{};
+    var unread: std.ArrayList([]const u8) = .empty;
+    var tree_budget: TreeBudget = .{};
 
     // For `from="ast"`, extract match, inside, not_inside, and match literals upfront.
     var ast_match_src: []const u8 = "";
@@ -1591,7 +1603,7 @@ fn scan_entity(
 
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
-        if (src.kind != .file) continue;
+        if (src.kind != .file and !view.wide) continue;
 
         parse_stop.check() catch |err| switch (err) {
             error.Canceled => return .{ .fatal_error = "query: interrupted" },
@@ -1649,7 +1661,17 @@ fn scan_entity(
         if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
 
         if (entity == .files) {
+            if (src.kind == .directory) {
+                // The root is the scope, not a row; a folder holds no text to match.
+                if (std.mem.eql(u8, src.path, src.root) or all_literals.items.len > 0) continue;
+                try rows.append(arena, try folder_row(scout, arena, src.path, false, &tree_budget));
+                continue;
+            }
             files_scanned += 1;
+            if (all_literals.items.len > 0 and src.source_limit) {
+                try unread.append(arena, src.path);
+                continue;
+            }
             if (all_literals.items.len > 0 and
                 !ast_query.file_passes_prefilter(src.data, all_literals.items))
             {
@@ -1668,6 +1690,8 @@ fn scan_entity(
             try r.put(arena, "lines", .{ .int = @intCast(size.lines) });
             try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
             try r.put(arena, "frecency", .{ .int = 0 });
+            try r.put(arena, "mtime", mtime_cell(scout, src.path));
+            if (view.wide) try put_wide_cells(arena, &r, .file, false, .null);
             try rows.append(arena, r);
             continue;
         }
@@ -2028,11 +2052,25 @@ fn scan_entity(
         };
     }
 
+    var partial: ?Partial = null;
+    if (view.ignored and all_literals.items.len == 0) {
+        try append_ignored_rows(scout, arena, sources, glob_pat, &tree_budget, &rows);
+    }
+    if (tree_budget.cut) partial = .walk;
+    if (unread.items.len > 0) {
+        partial = .file_bytes_max;
+        try issues.append(arena, .{
+            .kind = .files_unread,
+            .message = try unread_message(arena, unread.items),
+        });
+    }
     return .{
         .rows = rows.items,
+        .partial = partial,
         .files_scanned = files_scanned,
         .files_parsed = files_parsed,
         .files_skipped_prefilter = files_skipped_prefilter,
+        .files_unread = unread.items.len,
         .fallback_files = fallback_files,
         .coverage = compute_coverage(syntax_files, fallback_files),
         .fallback_notes = fallback_notes.items,
@@ -2934,7 +2972,10 @@ fn maybe_slice(val: CellValue, full_text: bool, limits: QueryLimits) CellValue {
 
 fn render_outcome_issues(bw: *std.Io.Writer, issues: []const Issue) Allocator.Error!void {
     for (issues) |iss| {
-        const verb = if (iss.kind == .column_alias) "" else "ignored ";
+        const verb = switch (iss.kind) {
+            .column_alias, .files_unread => "",
+            else => "ignored ",
+        };
         bw.print("note: {s}{s}", .{ verb, iss.message }) catch return error.OutOfMemory;
         if (iss.did_you_mean.len > 0) {
             bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
@@ -3110,6 +3151,9 @@ fn format_rendered_text(
     if (qid.len > 0) fw.print(", qid={s}", .{qid}) catch return error.OutOfMemory;
     if (outcome.partial) |reason| {
         fw.print(", partial=true, partial_reason={t}", .{reason}) catch return error.OutOfMemory;
+    }
+    if (outcome.files_unread > 0) {
+        fw.print(", files_unread={d}", .{outcome.files_unread}) catch return error.OutOfMemory;
     }
     if (outcome.fallback_files > 0) {
         fw.print(", coverage={s} fallback_files={d}", .{
@@ -3293,6 +3337,9 @@ fn encode_outcome_json(
     if (o.partial) |reason| {
         w.print(",\"partial_reason\":\"{t}\"", .{reason}) catch return error.OutOfMemory;
     }
+    if (o.files_unread > 0) {
+        w.print(",\"files_unread\":{d}", .{o.files_unread}) catch return error.OutOfMemory;
+    }
     if (o.next_offset) |no| {
         w.print(",\"next\":{d}", .{no}) catch return error.OutOfMemory;
     } else if (o.next_file_index) |nf| {
@@ -3468,7 +3515,10 @@ fn write_single_line(w: *std.Io.Writer, text: []const u8) Allocator.Error!void {
 
 fn entity_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => &.{ "path", "lang", "bytes", "lines", "ext", "frecency" },
+        .files => &.{
+            "path",     "lang",  "bytes", "lines",   "ext",
+            "frecency", "mtime", "kind",  "ignored", "tree_size",
+        },
         .symbols => &.{
             "path", "line",      "end_line",  "name",
             "kind", "enclosing", "signature", "text",
@@ -3490,6 +3540,8 @@ fn entity_columns(entity: RepoEntity) []const []const u8 {
 /// the value and not the key.
 const COLUMN_ALIASES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "size", "bytes" },
+    .{ "modified", "mtime" },
+    .{ "type", "kind" },
 });
 
 /// Each `where`, `group` and `order` column passes, or gets one rewrite per clear alias.
@@ -3636,7 +3688,7 @@ fn format_issue_error(
             "query{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
             .{ target, if (sug.len > 0) sug else "name" },
         ) catch return error.OutOfMemory,
-        .column_alias => w.print("query{{from=\"{s}\", limit=20}}", .{target}) catch
+        .column_alias, .files_unread => w.print("query{{from=\"{s}\", limit=20}}", .{target}) catch
             return error.OutOfMemory,
         .ast_query_error => w.writeAll(
             "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
@@ -3906,6 +3958,238 @@ fn row_keys(arena: Allocator, row: Row) Allocator.Error![]const []const u8 {
 }
 
 const FileSize = struct { bytes: u64, lines: u64 };
+
+/// What a `files` query lists beyond plain file rows.
+const FilesView = struct {
+    /// Rows carry `kind`, `ignored` and `tree_size`, and folders get rows.
+    wide: bool = false,
+    /// Entries the walk leaves out (ignore rules, hidden names, unentered folders) get rows.
+    ignored: bool = false,
+
+    const WIDE_COLUMNS = [_][]const u8{ "kind", "ignored", "tree_size" };
+    const CLAUSES = [_][]const u8{ "where", "select", "order", "group", "having", "agg" };
+
+    fn of(obj: std.json.ObjectMap) FilesView {
+        var view: FilesView = .{};
+        for (CLAUSES) |clause| {
+            const value = obj.get(clause) orelse continue;
+            for (WIDE_COLUMNS) |column| {
+                if (json_mentions(value, column, 0)) view.wide = true;
+            }
+        }
+        if (obj.get("where")) |where| view.ignored = json_mentions(where, "ignored", 0);
+        return view;
+    }
+};
+
+/// Nested clause values deeper than this are not searched for a column name.
+const MENTION_DEPTH_MAX: u32 = 16;
+
+/// True when `val` names `column`: an object key, or a string such as an `order` entry.
+fn json_mentions(val: JsonValue, column: []const u8, depth: u32) bool {
+    if (depth >= MENTION_DEPTH_MAX) return false;
+    switch (val) {
+        .string => |s| return std.mem.eql(u8, parse_order_spec(s).field, column),
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (json_mentions(item, column, depth + 1)) return true;
+            }
+            return false;
+        },
+        .object => |map| {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, column)) return true;
+                if (json_mentions(entry.value_ptr.*, column, depth + 1)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// The `kind` of a `files` row.
+const EntryKind = enum { file, dir };
+
+fn put_wide_cells(
+    arena: Allocator,
+    row: *Row,
+    kind: EntryKind,
+    ignored: bool,
+    tree_bytes: CellValue,
+) Allocator.Error!void {
+    try row.put(arena, "kind", .{ .string = @tagName(kind) });
+    try row.put(arena, "ignored", .{ .boolean = ignored });
+    try row.put(arena, "tree_size", tree_bytes);
+}
+
+const PathStat = struct { bytes: u64, mtime_s: i64 };
+
+/// The size and modification time of `path`, with no link followed at the last part. Null
+/// when the tree is not on disk or the path does not stat.
+fn stat_path(scout: *Scout, path: []const u8) ?PathStat {
+    const disk = scout.access_tree().disk_copy() orelse return null;
+    const location = disk.locate(path) orelse return null;
+    const stat = location.dir.statFile(scout.io, location.path, .{
+        .follow_symlinks = false,
+    }) catch return null;
+    return .{
+        .bytes = stat.size,
+        .mtime_s = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_s)),
+    };
+}
+
+fn mtime_cell(scout: *Scout, path: []const u8) CellValue {
+    const stat = stat_path(scout, path) orelse return .null;
+    return .{ .int = stat.mtime_s };
+}
+
+/// Entries all `tree_size` walks of one query list at most.
+const TREE_SIZE_ENTRIES_MAX: u32 = 100_000;
+/// Entries one listing of a walked folder gives to the ignored rows at most.
+const IGNORED_LIST_ENTRIES_MAX: u32 = 4096;
+
+/// The entry budget that the `tree_size` walks of one query share.
+const TreeBudget = struct {
+    entries_left: u32 = TREE_SIZE_ENTRIES_MAX,
+    /// A walk stopped at the budget: its folder has no size.
+    cut: bool = false,
+};
+
+fn child_path(arena: Allocator, folder: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.eql(u8, folder, ".")) return arena.dupe(u8, name);
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ folder, name });
+}
+
+/// The bytes of the files under folder `root`, each from a stat; ignored and hidden entries
+/// count too. Null when the tree is not on disk or the budget ran out.
+fn tree_size(scout: *Scout, root: []const u8, budget: *TreeBudget) Allocator.Error!?u64 {
+    const tree = scout.access_tree();
+    if (tree.disk_copy() == null) return null;
+    var scratch_state: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    // Each folder on the stack is an entry the budget already paid for.
+    var stack: std.ArrayList([]const u8) = .empty;
+    try stack.append(scratch, root);
+    var total: u64 = 0;
+    while (stack.pop()) |folder| {
+        const listing = try tree.list(scratch, folder, budget.entries_left);
+        assert(listing.examined <= budget.entries_left);
+        budget.entries_left -= listing.examined;
+        if (listing.cut) {
+            budget.cut = true;
+            return null;
+        }
+        for (listing.entries) |entry| {
+            const path = try child_path(scratch, folder, entry.name);
+            if ((try tree.denied(scratch, path)).len > 0) continue;
+            switch (entry.kind) {
+                .directory => try stack.append(scratch, path),
+                .file => if (stat_path(scout, path)) |stat| {
+                    total += stat.bytes;
+                },
+            }
+        }
+    }
+    return total;
+}
+
+fn folder_row(
+    scout: *Scout,
+    arena: Allocator,
+    path: []const u8,
+    ignored: bool,
+    budget: *TreeBudget,
+) Allocator.Error!Row {
+    var r: Row = .empty;
+    try r.put(arena, "path", .{ .string = path });
+    try r.put(arena, "lang", .{ .string = "" });
+    try r.put(arena, "bytes", .null);
+    try r.put(arena, "lines", .null);
+    try r.put(arena, "ext", .{ .string = "" });
+    try r.put(arena, "frecency", .{ .int = 0 });
+    try r.put(arena, "mtime", mtime_cell(scout, path));
+    const size: CellValue = if (try tree_size(scout, path, budget)) |bytes|
+        .{ .int = @intCast(@min(bytes, std.math.maxInt(i64))) }
+    else
+        .null;
+    try put_wide_cells(arena, &r, .dir, ignored, size);
+    return r;
+}
+
+/// Rows for the entries the walk left out under each walked folder: ignored, hidden and
+/// unentered names. They are listed, not entered.
+fn append_ignored_rows(
+    scout: *Scout,
+    arena: Allocator,
+    sources: []const scout_query.Source,
+    glob_pat: []const u8,
+    budget: *TreeBudget,
+    rows: *std.ArrayList(Row),
+) Allocator.Error!void {
+    const tree = scout.access_tree();
+    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    for (sources) |src| try walked.put(arena, src.path, {});
+    for (sources) |src| {
+        if (src.kind != .directory) continue;
+        const listing = try tree.list(arena, src.path, IGNORED_LIST_ENTRIES_MAX);
+        if (listing.cut) budget.cut = true;
+        for (listing.entries) |entry| {
+            const path = try child_path(arena, src.path, entry.name);
+            if (walked.contains(path)) continue;
+            if (glob_pat.len > 0 and !glob_match(glob_pat, path)) continue;
+            if ((try tree.denied(arena, path)).len > 0) continue;
+            switch (entry.kind) {
+                .directory => {
+                    const row = try folder_row(scout, arena, path, true, budget);
+                    try rows.append(arena, row);
+                },
+                .file => {
+                    const stat = stat_path(scout, path);
+                    var r: Row = .empty;
+                    try r.put(arena, "path", .{ .string = path });
+                    try r.put(arena, "lang", .{ .string = universal.language_for_path(path).id });
+                    try r.put(arena, "bytes", if (stat) |s|
+                        .{ .int = @intCast(@min(s.bytes, std.math.maxInt(i64))) }
+                    else
+                        .null);
+                    try r.put(arena, "lines", .null);
+                    try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
+                    try r.put(arena, "frecency", .{ .int = 0 });
+                    try r.put(arena, "mtime", if (stat) |s| .{ .int = s.mtime_s } else .null);
+                    try put_wide_cells(arena, &r, .file, true, .null);
+                    try rows.append(arena, r);
+                },
+            }
+        }
+    }
+}
+
+/// Files named in an unread note at most.
+const UNREAD_NAMES_MAX: usize = 8;
+
+fn unread_message(arena: Allocator, paths: [][]const u8) Allocator.Error![]const u8 {
+    std.mem.sort([]const u8, paths, {}, string_less);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("contains did not read {d} {s} over the file byte bound: ", .{
+        paths.len,
+        if (paths.len == 1) "file" else "files",
+    }) catch return error.OutOfMemory;
+    for (paths[0..@min(paths.len, UNREAD_NAMES_MAX)], 0..) |path, index| {
+        if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(path) catch return error.OutOfMemory;
+    }
+    if (paths.len > UNREAD_NAMES_MAX) {
+        w.print(", +{d} more", .{paths.len - UNREAD_NAMES_MAX}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+fn string_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
 
 /// Bytes `measure_file` reads in one step.
 const MEASURE_CHUNK_BYTES = 64 * 1024;
@@ -4239,6 +4523,7 @@ fn try_fff_files_scan(
         try r.put(arena, "lines", .null);
         try r.put(arena, "ext", .{ .string = grammars.extension_of(rel) });
         try r.put(arena, "frecency", .{ .int = hit.total_frecency });
+        try r.put(arena, "mtime", .{ .int = @intCast(@min(hit.modified, std.math.maxInt(i64))) });
         try rows.append(arena, r);
     }
     return .{
@@ -4554,6 +4839,8 @@ fn try_fff_zero_hit_fallback(
             try r.put(arena, "lines", .null);
             try r.put(arena, "ext", .{ .string = grammars.extension_of(rel) });
             try r.put(arena, "frecency", .{ .int = hit.total_frecency });
+            const modified = @min(hit.modified, std.math.maxInt(i64));
+            try r.put(arena, "mtime", .{ .int = @intCast(modified) });
             try rows.append(arena, r);
         }
         if (rows.items.len == 0) return .none;

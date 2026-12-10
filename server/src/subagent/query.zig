@@ -906,7 +906,7 @@ pub const Place = struct {
     backlog_project: []const u8 = "",
 };
 
-const ROWS_MAX = 200;
+pub const ROWS_MAX = 200;
 const FIELDS_MAX = 64;
 const IN_MAX = 100;
 pub const OFFSET_MAX: u32 = 1_000_000;

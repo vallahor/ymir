@@ -13,6 +13,7 @@ test {
     _ = @import("reference_scan_test.zig");
     _ = @import("reference_render_test.zig");
     _ = @import("query_next.zig");
+    _ = @import("query_time.zig");
 }
 
 const File = struct { path: []const u8, data: []const u8 };
