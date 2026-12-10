@@ -664,12 +664,6 @@ fn open_coordination(
 const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError ||
     Coordination.OpenError;
 
-/// The file undo's job check: a background job of the session's shells runs now.
-fn jobs_running(context: *anyopaque) bool {
-    const shells: *@import("../harness/procs.zig") = @ptrCast(@alignCast(context));
-    return shells.jobs_running();
-}
-
 /// The prompt role of a runner's agent: reads the run's canonical role directly
 /// (no re-derivation from `of`), else oracle or main.
 pub fn prompt_role_of(subagent_run: ?SubagentRun, oracle: bool) prompt.Role {
@@ -1310,8 +1304,8 @@ pub fn run(
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     gate.guide_on = section_on;
     const wants_fake = backend == .fake;
-    // File undo: the main session's snapshots on the turn loop's hooks. It outlives the agent,
-    // whose task thread calls the hooks.
+    // Checkpoint snapshots on the turn loop's hooks (taken only on checkpoint/rewind). It
+    // outlives the agent, whose task thread calls the hooks.
     const file_system: paths.FileSystemProbe = .{ .io = io };
     var undo: Undo = try .init(gpa, io, .{
         .subagent = subagent_run != null,
@@ -1321,11 +1315,6 @@ pub fn run(
         .snapshots = init.environ_map.get("YMIR_SNAPSHOTS"),
     }, file_system.probe(), session_id, init.environ_map);
     defer undo.deinit();
-    // A batch that runs with a background job makes its files uncertain.
-    if (session_tools.harness.shells()) |shells| undo.jobs = .{
-        .context = shells,
-        .running_fn = jobs_running,
-    };
     // Models joins the native task before this source and its focus state are freed.
     // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
@@ -1806,7 +1795,6 @@ pub fn run(
         .limit = if (subagent_run == null and plugins != null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
-        .undo = &undo,
         .search = &session_tools.harness.search,
         .highlighter = &highlighter,
         .grammars = &session_catalog.store,

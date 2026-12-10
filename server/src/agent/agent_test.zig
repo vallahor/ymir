@@ -6460,44 +6460,6 @@ test "agent core: rewind with files puts back the files the exploration changed 
     try testing.expectEqual(.active, saved.steps[0].state);
 }
 
-test "agent core: file undo: a turn whose bash call writes is undone: the edit, the removal and the new file" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var env = try testing.environ.createMap(testing.allocator);
-    defer env.deinit();
-    var undo = try start_undo(&tmp, arena, &env);
-    defer undo.deinit();
-    const replies = [_]fake.Reply{
-        .{ .recorded = WRITING_BASH },
-        .{ .script = .{ .text = "done" } },
-    };
-    var h: Harness = undefined;
-    try h.start(&replies, false);
-    defer h.close();
-    var w: WritingTools = .{ .dir = tmp.dir };
-    h.native.tools = w.tools();
-    h.native.hooks = undo.hooks();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "change the files" });
-    try pull(&h.native, &out, null);
-    try h.finish();
-    try testing.expectEqualStrings("two", read_or_none(tmp.dir, arena, "f.txt"));
-    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "gone.txt"));
-    // The turn's before, after and files; the turn ended.
-    try testing.expectEqual(@as(usize, 3), (try undo.store.?.list(arena, .own)).len);
-    try testing.expect(undo.group_ns == null);
-    const done = (try undo.undo_files(arena, .{})).done;
-    try testing.expectEqualStrings("Files restored (3): f.txt, gone.txt, made.txt", done.text);
-    try testing.expectEqualStrings("fruit\n", read_or_none(tmp.dir, arena, "f.txt"));
-    try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
-    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
-    try testing.expect(try undo.undo_files(arena, .{}) == .no_turn);
-}
-
 /// The system message text of a chat body: the first message's content.
 fn system_text_of(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
