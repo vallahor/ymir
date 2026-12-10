@@ -1228,8 +1228,8 @@ fn trim_tool_output(output: []const u8) []const u8 {
 }
 
 /// A failure that will resume gives up its slot, but does not tell its parent or clean up.
-/// A step limit resumes an orchestrator once; it resumes another run only after `progress`
-/// (commits or file changes in the turn), and progress allows one more resume.
+/// A step limit resumes an orchestrator once; it resumes another run once, and only after
+/// `progress` (commits or file changes in the turn).
 fn fail(
     actor: *Actor,
     index: u32,
@@ -1242,7 +1242,6 @@ fn fail(
     const run = actor.get(index);
     if (cause == .step_limit and (run.is_orchestrator() or progress) and !run.released) {
         const count = &run.retries.counts[@backingInt(EndCause.step_limit)];
-        if (progress) count.* = 0;
         if (count.* == 0) {
             try actor.note_set(run, .failed, cause, message, .{});
             try run.set(actor.gpa, "resume_text", STEP_LIMIT_RESUME_TEXT);
