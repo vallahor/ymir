@@ -1,7 +1,8 @@
 # Access: free by default
 
-Status: design, 2026-12-10, third version. Review yw_95f7715394ef677c (5 blockers) and re-review
-yw_01a0cf39c2469581 (4 blockers) are answered; section 9 maps each blocker to its answer. No code changes yet.
+Status: design, 2026-12-10, fourth version. Review yw_95f7715394ef677c (5 blockers), re-review
+yw_01a0cf39c2469581 (4 blockers) and third review yw_4ec3b6d0f1325424 (2 blockers) are answered; section 9 maps each
+blocker to its answer. No code changes yet.
 
 User decisions (12-10, lessons 363 and 367):
 
@@ -50,8 +51,10 @@ does not resolve (link loop, too deep) is denied.
   (`server/src/platform/secrets.zig:99`): it catches a key under a name the table misses, not a link or a copy
   elsewhere.
 - Detected by identity: at host start the module records the device and inode of each regular file under the
-  table's home entries (bounded, as the secrets scan is now) and checks the opened handle's device and inode before
-  it returns bytes. This catches a hard link to a key anywhere. A key made after the scan is caught by its path; a
+  table's home entries (bounded, as the secrets scan is now). `check_path` stats the path (links followed) and
+  matches its device and inode against this set for every tool path, every walk entry and every rg or fff hit; a
+  tool that opens the file also matches the opened handle before it returns bytes. This catches a hard link to a
+  key anywhere, also one that rg or fff opened by themselves. A key made after the scan is caught by its path; a
   hard link to it is caught after the next scan (a change of a floor folder's time starts one).
 - Commands: `security find-*-password` and `security dump-keychain`.
 
@@ -115,8 +118,8 @@ one click expose every key on the machine.
 
 ### 1.5 run{}
 
-The access module checks `run{}` too: a scan of the command words and redirects (a copy of
-`server/src/policy/shell_tokens.zig`) finds path words for (a), (c) and (d) and the commands of (b). This is best
+The access module checks `run{}` too: a scan of the command words and redirects
+(`server/src/shell/tokens.zig`, a copy of `server/src/policy/shell_tokens.zig`; section 2.1) finds path words for (a), (c) and (d) and the commands of (b). This is best
 effort, stated in the UI and the docs:
 
 - a path built at run time, a script file, or a program that opens keys by itself is not seen;
@@ -129,7 +132,8 @@ effort, stated in the UI and the docs:
 ### 1.6 Walks
 
 One rule: **no walker returns a path that the access module denies.** One place: `access.check_path(path, .read)`,
-the same call every tool makes. The floor has folders, single files, name patterns (`.env*` anywhere, `.netrc`,
+the same call every tool makes. It matches the path forms and the identity (device and inode from a stat) of
+1.2 (a), so a walker needs no open handle to catch a hard link. The floor has folders, single files, name patterns (`.env*` anywhere, `.netrc`,
 `.npmrc`), mode-detected entries and grants, so a folder list alone is not enough. Each walker applies the rule so:
 
 | Walker | How |
@@ -139,15 +143,16 @@ the same call every tool makes. The floor has folders, single files, name patter
 | fff (`try_fff_discover`, `server/src/codemode/unified_grep.zig:628`) | each hit path asks `check_path` before its lines return |
 | query `files` and other listings | each row path asks `check_path` |
 
-rg and fff open files themselves: the prefilter keeps rg from most floor files, and the per-hit check keeps any
-floor bytes from reaching the model. Today `server/src/policy/gate.zig:504-515` (search_excludes) returns null when
+rg and fff open files themselves: the prefilter keeps rg from most floor files, and the per-hit check (path and
+identity) keeps any floor bytes from reaching the model, also through a hard link inside the tree. Today `server/src/policy/gate.zig:504-515` (search_excludes) returns null when
 it cannot build a list, and `server/src/harness/files.zig:4187-4207` then skips rg and fff (lesson 73 item 3). With
 the per-hit check rg and fff are always safe to use, so that fallback goes. This replaces the refusal of a search
 from a folder that holds the home (`server/src/policy/check.zig:2118`).
 
-Test (slice 3): a fixture home with `.ssh/id_test`, `.env`, `.netrc`, `.env.example` and `src/a.txt`, each holding
-the word `needle`. grep (builtin, fff, rg), query `files`, scout and the symbol walk from the fixture home return
-`src/a.txt` and `.env.example`, and never `.ssh/id_test`, `.env` or `.netrc`.
+Test (slice 3): a fixture home with `.ssh/id_test`, `.env`, `.netrc`, `.env.example`, `src/a.txt` and
+`src/key_link` (a hard link to `.ssh/id_test`), each holding the word `needle`. grep (builtin, fff, rg), query
+`files`, scout and the symbol walk from the fixture home return `src/a.txt` and `.env.example`, and never
+`.ssh/id_test`, `.env`, `.netrc` or `src/key_link`.
 
 ### 1.7 Asks
 
@@ -263,8 +268,9 @@ The `<security_policy>` block in the system text goes; the refusal lines explain
 
 ## 2. Inventory
 
-DELETE: goes away. COPY: slice 1 copies it into the access module; the original goes in slice 5. CHANGE: stays,
-rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
+DELETE: goes away. COPY: slice 1 copies it into the access module or `server/src/shell/`; the original goes in
+slice 5. MOVE: slice 2 moves the named part to a home outside policy for a caller that is not about access. CHANGE:
+stays, rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
 
 ### 2.1 server/src/policy (21 071 lines, 202 tests) and the portability files (460 lines, 3 tests)
 
@@ -272,25 +278,38 @@ rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` 
 |---|---|---|---|---|
 | `action.zig` | 182 | 1 | action kinds | COPY (trimmed: read, write, exec, git) |
 | `rules.zig` | 482 | 7 | glob and word matcher, `star_match`, `glob_match`, `env_file` | COPY |
-| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY (run{} scan) |
+| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY to `server/src/shell/tokens.zig` (run{} scan; also used by `server/src/agent/guide_phase.zig:16`) |
 | `peer.zig` | 446 | 1 | cross-session admission (`cross_read`) | COPY the admission part (KEEP the behavior: decision 12-05, sessions read each other by default, a lock per project or session) |
 | `audit.zig` | 615 | 6 | `policy_event` rows; `write_credential_egress` | COPY the credential egress row only (1.2 (e)) |
 | `approval.zig` | 2 043 | 14 | the subagent approval chain; the credential egress card (`:1189`) | COPY the egress card only (1.2 (e)) |
 | `root.zig` | 47 | 0 | exports | DELETE |
 | `check.zig` | 2 289 | 0 | the one check, path locks, secret table, PowerShell scan | DELETE |
 | `check_test.zig` | 2 653 | 40 | tests of check.zig | DELETE |
-| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths` | DELETE |
+| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths`, `read_only_denial` | MOVE `read_only_denial` (`:583-612`, 30 lines) and its read-only git set (about 10 lines) into `server/src/agent/guide_phase.zig`, its only caller outside policy (`:528-529`); DELETE the rest |
 | `gate.zig` | 1 700 | 0 | the gate, `search_excludes` | DELETE (a gate of about 200 lines in the access module) |
 | `gate_test.zig` | 1 959 | 43 | tests of gate.zig | DELETE |
 | `policy_test.zig` | 1 337 | 37 | layers, floor, rules | DELETE |
 | `prerun.zig` | 1 635 | 19 | the script pre-run check | DELETE |
-| `bash.zig` | 1 814 | 10 | the bash intent parse | DELETE |
+| `bash.zig` | 1 814 | 10 | the bash intent parse; program names; real path | MOVE `Program` (`:637-741`, 105 lines), `basename` (`:780-784`), `is_assignment` (`:786-793`) and `real_path` (`:1487-1520`, 34 lines) to `server/src/shell/words.zig` (about 155 lines); replace `parse` (`:141-185`, it needs the whole intent parser) per caller (below); DELETE the rest |
 | `inline_code.zig` | 1 154 | 12 | inline interpreter code refusal | DELETE |
 | `section.zig` | 457 | 12 | `<security_policy>` text | DELETE |
 | `shell_flow.zig`, `shell_header.zig` | 456 | 0 | shell input flow | DELETE |
 | `server/src/policy_portability_test.zig`, `policy_portability_observe.zig` | 460 | 3 | portability | DELETE |
 
-All 21 531 lines and 205 tests go in slice 5; the access module holds about 1 600 copied lines.
+All 21 531 lines and 205 tests go in slice 5. Copied or moved before that: about 1 040 lines into the access
+module, about 715 into `server/src/shell/` (560 tokens, 155 words) and about 40 into `guide_phase.zig`.
+
+The callers of `bash.zig` and `layers.zig` that are not about access, and their replacement (slice 2):
+
+| Caller | Uses | Replacement |
+|---|---|---|
+| `server/src/agent/guide_phase.zig:623` `shell_may_mutate_cwd` | `bash.parse`, then "all actions read only" | split the command with `server/src/shell/tokens.zig`; a command is read only when its program (`Program.of`) is in the read-only set of the moved `read_only_denial` or is git with a read-only subcommand (`is_read_only_git_sub`, already in the file); about 30 lines |
+| `server/src/agent/guide_phase.zig:528-529`, `:534-535`, `:596`, `:600`, `:664`, `:754`, `:760` | `layers.Action`, `read_only_denial`, `basename`, `Program.of`, `is_assignment` | the moved functions; `Action` becomes the access copy of `action.zig` |
+| `server/src/agent/agent.zig:4053` `adds_worktree` | `bash.parse`, then a `git worktree.add` action | split with `server/src/shell/tokens.zig`; true when a command's program is git and its words are `worktree add`; about 15 lines |
+| `server/src/runner/runner.zig:6267-6268` export destination | `bash.real_path` | `server/src/shell/words.zig:real_path` |
+
+`server/src/agent/guide_phase.zig` is a candidate in the bloat cut (its heuristic layers). If that cut lands first,
+the move shrinks to what `agent.zig` and `runner.zig` still use: `real_path` and the token split.
 
 ### 2.2 Per-tool fences and walks outside policy
 
@@ -354,12 +373,14 @@ imports `server/src/policy/bash.zig`, so the sandbox goes before the policy fold
 | Area | Now | Removed | Added | After |
 |---|---|---|---|---|
 | server/src/policy and portability | 21 531 | 21 531 | 0 | 0 |
-| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 900 (~1 600 copied, ~700 new code, ~600 new tests) | ~2 900 |
+| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 350 (~1 040 copied, ~700 new code, ~600 new tests) | ~2 350 |
+| server/src/shell (new: tokens and words, copied or moved from policy) | 0 | 0 | ~715 | ~715 |
+| `guide_phase.zig` and `agent.zig` (moved `read_only_denial`, two token splits) | n/a | 0 | ~85 | n/a |
 | server/src/sandbox (recommended: delete) | 7 702 | 7 702 | 0 | 0 |
 | settings/trust and its branches | ~1 870 | ~1 870 | ~120 | ~120 |
 | per-tool fences, external agents and caller wiring (49 policy and 41 sandbox importers) | n/a | ~3 000 to 5 000 (estimate) | ~500 | n/a |
 
-Old access code: about 31.1k lines; after: about 3k plus caller wiring, about 90 % less. Each slice reports its real
+Old access code: about 31.1k lines; after: about 3.3k plus caller wiring, about 89 % less. Each slice reports its real
 `git diff --stat`.
 
 ## 4. Sandbox for run{}: keep as opt-in, or delete
@@ -394,18 +415,20 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
 
 1. **Access module, no callers.** New `server/src/access/`: the secret table with paths, name patterns and
    identities, (b), (c), (d) with the host config row and file, the rule list, the run{} scan, `check_path` and
-   `rg_globs`, the full-access value, the peer admission and the egress entry. It copies `rules.zig`, `action.zig`,
-   `shell_tokens.zig` and the parts of `peer.zig`, `audit.zig` and `approval.zig` named in 2.1, and moves no file,
-   so every importer still builds.
+   `rg_globs`, the full-access value, the peer admission and the egress entry. It copies `rules.zig`, `action.zig` and
+   the parts of `peer.zig`, `audit.zig` and `approval.zig` named in 2.1, and copies `shell_tokens.zig` to
+   `server/src/shell/tokens.zig`. It moves no file, so every importer still builds.
    Tests (about 45): link, `..`, case, symlinked home, new file in a linked folder, link loop, hard link outside the
-   home (identity), `.env`, `.netrc` and `.env.example` in any folder; each (b) item and its near miss
+   home (identity by stat, with no open), `.env`, `.netrc` and `.env.example` in any folder; each (b) item and its near miss
    (`git push`, `rm -rf ./build`); rule order and any deny; full access lifts (b), (c) and asks, not (a), (d) or
    (e); a grant opens one path only; (d) refuses a write to `access.json` under full access; a file that differs
    from the applied row is not applied until confirmed, and Deny writes the row back; the scan finds redirects,
    here-docs and `grep -r ~`; `rg_globs` of a fixture home.
    Removed: 0. Check: `zig build test -Dfilter="access:"`.
-2. **The gate switch.** Every slice 2 importer in the table above calls the access module, not
-   `server/src/policy`. The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main
+2. **The gate switch.** Every slice 2 importer in the table above calls the access module or
+   `server/src/shell/`, not `server/src/policy`. The parts of `bash.zig` and `layers.zig` marked MOVE in 2.1 move,
+   and their callers get the replacements of 2.1 (tests: `shell_may_mutate_cwd` and `adds_worktree` keep their
+   current cases; the export destination resolves a link). The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main
    card; a lane's ask is a deny. `/ymir-access`, grants and rules go to the host. The `rules`, `secret_grants` and
    `policy_grants` keys leave the settings table; the `sandbox` key stays until slice 4, because
    `server/src/sandbox/admission.zig:76` reads it: until then `/ymir-access full` also writes `sandbox` off, as
@@ -490,7 +513,8 @@ deleted again in slice 3. Close it with a pointer to this design.
 4. Full access lifts (b), (c) and user asks only; nothing lifts (d); only a user grant of one path lifts (a).
 5. Only the host reads or writes (d); runners get it over the socket pair; a disk change applies only after the
    host's card; the full-access switch is in session memory only.
-6. No walker returns a path that `check_path` denies; the walk fixture passes for each backend.
+6. No walker returns a path that `check_path` denies, by path or by identity; the walk fixture (with the hard
+   link) passes for each backend.
 7. Every project key that starts a process has `starts_process`; the confirmation is stored only in (d).
 8. Each slice is green alone; each policy importer is named in one slice; no test names a removed symbol; deleted
    tests are listed per commit.
@@ -516,3 +540,10 @@ Re-review yw_01a0cf39c2469581:
 | 2. agy: permission requests to the module and the full-access fallback are wrong | both dropped; the 12-04 guards stay (allow codemode, deny others, stop on the first native tool); the flag goes with the trace cited; slice 4 removes the start refusal at `server/src/backend/child.zig:803` (1.10) |
 | 3. Walk excludes are folders only | one rule, no walker returns a denied path: per-entry checks for the builtin walk, rg globs for names and folders as a prefilter, a per-hit check for rg and fff; the fixture has `.env`, `.netrc` and `.env.example` (1.6) |
 | 4. Slice 4 not green alone | order sandbox before policy; each of the 49 importers named in one slice; the `sandbox` key leaves in slice 4; cross-session admission kept (decision 12-05) from an access copy; the credential egress card stays in the critical set, its form deferred to `docs/design/vault-lean.md`; the lsp cut goes before slice 2 or slice 2 repoints its one import (5) |
+
+Third review yw_4ec3b6d0f1325424:
+
+| Blocker | Answer |
+|---|---|
+| 1. `bash.zig` and `layers.zig` marked DELETE while callers outside access use parts of them | `Program`, `basename`, `is_assignment` and `real_path` move to `server/src/shell/words.zig`; `read_only_denial` moves to `guide_phase.zig`; `parse` is replaced per caller by a token split; counts corrected in 2.1 and 3; the move shrinks if the bloat cut of `guide_phase.zig` lands first (2.1, slice 2) |
+| 2. The per-hit check is by path only, so a hard link inside the tree passes rg and fff | `check_path` stats every path, walk entry and hit and matches device and inode; the fixture has a hard link to a floor file (1.2 (a), 1.6) |
