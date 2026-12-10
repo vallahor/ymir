@@ -232,6 +232,8 @@ open_tools: std.ArrayList(OpenTool) = .empty,
 /// How the last turn ended and the agent's last text in it (a subagent's answer).
 last_status: protocol.TurnStatus = .running,
 last_failure_kind: agent_module.FailureKind = .other,
+/// The last turn's step limit came after commits or file changes in the turn.
+last_failure_progress: bool = false,
 last_provider_end: ?@import("../providers/transport.zig").Ended = null,
 last_text: std.ArrayList(u8) = .empty,
 plugins: ?*Host,
@@ -2611,6 +2613,7 @@ fn begin_prompt(
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
     runner.last_failure_kind = .other;
+    runner.last_failure_progress = false;
     runner.last_provider_end = null;
     runner.last_answer_id_len = 0;
     errdefer runner.turn.clearRetainingCapacity();
@@ -2814,6 +2817,7 @@ pub fn step(runner: *Runner) !void {
             const text = if (output == .failure) output.failure.text else output.ended;
             if (output == .failure) {
                 runner.last_failure_kind = output.failure.kind;
+                runner.last_failure_progress = output.failure.progress;
                 runner.last_provider_end = output.failure.provider_end;
                 runner.failed_calls += 1;
             }

@@ -1619,6 +1619,7 @@ fn finish(h: *Host, proc: *Proc) void {
         .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
             .cause = line.cause(),
             .@"error" = clip(line.text),
+            .progress = line.progress,
         } }, .usage = line.usage } },
         // The agent's wait ended the turn: the run sleeps without a process.
         .wait => .{ .turn_ended = .{ .run = index, .end = .{ .wait = .{
