@@ -560,6 +560,7 @@ pub fn build(b: *std.Build) void {
         test_step,
         check,
         exe,
+        conformance_exe,
         build_id,
         version,
         state_db,
@@ -841,6 +842,7 @@ fn add_ui(
     test_step: *std.Build.Step,
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
+    conformance_exe: *std.Build.Step.Compile,
     build_id: []const u8,
     version: []const u8,
     state_db: *std.Build.Module,
@@ -894,6 +896,7 @@ fn add_ui(
         },
     });
     server_exe.root_module.addImport("oneshot", oneshot);
+    conformance_exe.root_module.addImport("oneshot", oneshot);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
