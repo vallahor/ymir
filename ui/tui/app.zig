@@ -267,6 +267,10 @@ pub fn sandbox_off(app: *const App) bool {
     return std.meta.stringToEnum(SandboxVal, name) == .off;
 }
 
+pub fn is_full_mode(app: *const App) bool {
+    return app.status.current[MODE] == @backingInt(status_file.Mode.full);
+}
+
 pub fn branch(app: *const App) []const u8 {
     return app.branch_bytes[0..app.branch_len];
 }
@@ -298,6 +302,12 @@ fn is_subscription_provider(provider: []const u8) bool {
     return std.meta.stringToEnum(SubProvider, provider) != null;
 }
 
+fn safe_money(buf: *[usage_format.TEXT_MAX]u8, amount: f64) []const u8 {
+    if (!std.math.isFinite(amount) or amount <= 0) return "$0.00";
+    if (amount < 0.005) return "<$0.01";
+    return std.mem.print(buf, "${d:.2}", .{amount}) catch "$0.00";
+}
+
 /// Format cost for the footer: $0.00 before first turn, $X.XX when priced, (sub) or $X.XX (sub)
 /// when unknown on subscription backends; never $?.
 pub fn format_cost(app: *const App, buf: *[usage_format.TEXT_MAX]u8) []const u8 {
@@ -305,30 +315,24 @@ pub fn format_cost(app: *const App, buf: *[usage_format.TEXT_MAX]u8) []const u8 
     if (app.status.tree_cost) |tree| {
         if (tree.unknown > 0) {
             if (tree.total > 0 and std.math.isFinite(tree.total)) {
-                const usd = usage_format.money(&money_buf, tree.total);
-                if (!std.mem.eql(u8, usd, "$?")) {
-                    return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
-                }
+                const usd = safe_money(&money_buf, tree.total);
+                return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
             }
             return "(sub)";
         }
-        const usd = usage_format.money(buf, tree.total);
-        return if (std.mem.eql(u8, usd, "$?")) "$0.00" else usd;
+        return safe_money(buf, tree.total);
     }
     if (app.cost_unknown) {
         if (app.raw_cost) |raw| {
             if (raw > 0 and std.math.isFinite(raw)) {
-                const usd = usage_format.money(&money_buf, raw);
-                if (!std.mem.eql(u8, usd, "$?")) {
-                    return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
-                }
+                const usd = safe_money(&money_buf, raw);
+                return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
             }
         }
         return "(sub)";
     }
     if (app.status.effective_cost()) |amount| {
-        const usd = usage_format.money(buf, amount);
-        return if (std.mem.eql(u8, usd, "$?")) "$0.00" else usd;
+        return safe_money(buf, amount);
     }
     if (is_subscription_provider(app.provider_name()) and
         (app.turns > 0 or app.status.input > 0 or app.status.output > 0))
@@ -540,7 +544,9 @@ fn refresh_stats(app: *App, client: *Client, arena: Allocator) Error!void {
 
 fn refresh_vcs(app: *App, client: *Client, arena: Allocator) Error!void {
     if (!client.serves(.@"vcs/status") or app.session_len == 0) return;
-    const res = client.call(arena, .@"vcs/status", .{ .session = app.session() }) catch |err| switch (err) {
+    const res = client.call(arena, .@"vcs/status", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
         error.Remote => return,
         else => return err,
     };

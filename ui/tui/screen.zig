@@ -329,9 +329,21 @@ const Lines = struct {
                     try lines.wrap_newline(indent, wrap_prefix, wrap_prefix_style, wrap_bg);
                 }
             } else {
-                try lines.put_run_with_wrap(text.slice(end, start), null, wrap_prefix, wrap_prefix_style, wrap_bg);
+                try lines.put_run_with_wrap(
+                    text.slice(end, start),
+                    null,
+                    wrap_prefix,
+                    wrap_prefix_style,
+                    wrap_bg,
+                );
             }
-            try lines.put_run_with_wrap(text.slice(start, stop), indent, wrap_prefix, wrap_prefix_style, wrap_bg);
+            try lines.put_run_with_wrap(
+                text.slice(start, stop),
+                indent,
+                wrap_prefix,
+                wrap_prefix_style,
+                wrap_bg,
+            );
             end = stop;
         }
     }
@@ -347,9 +359,17 @@ const Lines = struct {
             const style: Style = switch (part.kind) {
                 .bold => .{ .fg = lines.palette.strong, .bg = plain.bg, .mods = .{ .bold = true } },
                 .italic => .{ .fg = plain.fg, .bg = plain.bg, .mods = .{ .italic = true } },
-                .strike => .{ .fg = lines.palette.muted, .bg = plain.bg, .mods = .{ .strike = true } },
+                .strike => .{
+                    .fg = lines.palette.muted,
+                    .bg = plain.bg,
+                    .mods = .{ .strike = true },
+                },
                 .code, .path => .{ .fg = lines.palette.inline_code, .bg = plain.bg },
-                .link => .{ .fg = lines.palette.accent, .bg = plain.bg, .mods = .{ .underline = .single } },
+                .link => .{
+                    .fg = lines.palette.accent,
+                    .bg = plain.bg,
+                    .mods = .{ .underline = .single },
+                },
                 .text => plain,
             };
             const span = parts.bytes(part);
@@ -390,7 +410,9 @@ const Lines = struct {
             const grapheme = segmenter.next() orelse break;
             if (lines.column + grapheme.width > lines.width) break;
             const abs_off: u32 = base_offset + @as(u32, @intCast(local_off));
-            while (span_idx < spans.len and spans[span_idx].start + spans[span_idx].len <= abs_off) {
+            while (span_idx < spans.len and
+                spans[span_idx].start + spans[span_idx].len <= abs_off)
+            {
                 span_idx += 1;
             }
             const fg = if (span_idx < spans.len and
@@ -605,6 +627,35 @@ fn draw_highlighted_lines(
     }
 }
 
+fn draw_head_lines(
+    lines: *Lines,
+    text: []const u8,
+    max_lines: usize,
+    expanded: bool,
+    indent: u16,
+    fg: Color,
+) !void {
+    const trimmed = trim_trailing_newline(text);
+    if (trimmed.len == 0) return;
+    const bg = lines.palette.surface;
+    const total = count_text_lines(trimmed);
+    const limit = if (expanded) EXPANDED_LINES_MAX else max_lines;
+    var shown: usize = 0;
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    for (0..@min(total, EXPANDED_LINES_MAX + 1)) |_| {
+        const raw = it.next() orelse break;
+        if (shown >= limit) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
+        try lines.put(line, .{ .fg = fg, .bg = bg }, false);
+        try lines.fill_row(bg);
+        shown += 1;
+    }
+    if (total > shown) {
+        try draw_collapse_note(lines, total - shown, false, indent, bg);
+    }
+}
+
 fn draw_tail_lines(
     lines: *Lines,
     text: []const u8,
@@ -676,10 +727,19 @@ fn draw_unified_diff(
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (shown >= limit) continue;
 
+        const dim_muted: Style = .{
+            .fg = lines.palette.muted,
+            .bg = bg_surface,
+            .mods = .{ .dim = true },
+        };
         if (line.len > 0 and line[0] == timeline.PATCH_PATH_MARK) {
             have_hunk = false;
             if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg_surface });
-            try lines.put(line[1..], .{ .fg = lines.palette.strong, .bg = bg_surface, .mods = .{ .bold = true } }, false);
+            try lines.put(line[1..], .{
+                .fg = lines.palette.strong,
+                .bg = bg_surface,
+                .mods = .{ .bold = true },
+            }, false);
             try lines.fill_row(bg_surface);
             shown += 1;
             continue;
@@ -689,7 +749,11 @@ fn draw_unified_diff(
             new_line = hunk.new;
             have_hunk = true;
             if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg_surface });
-            try lines.put(line, .{ .fg = lines.palette.accent, .bg = bg_surface, .mods = .{ .dim = true } }, false);
+            try lines.put(line, .{
+                .fg = lines.palette.accent,
+                .bg = bg_surface,
+                .mods = .{ .dim = true },
+            }, false);
             try lines.fill_row(bg_surface);
             shown += 1;
             continue;
@@ -699,14 +763,14 @@ fn draw_unified_diff(
             std.mem.startsWith(u8, line, "diff --git "))
         {
             if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg_surface });
-            try lines.put(line, .{ .fg = lines.palette.muted, .bg = bg_surface, .mods = .{ .dim = true } }, false);
+            try lines.put(line, dim_muted, false);
             try lines.fill_row(bg_surface);
             shown += 1;
             continue;
         }
         if (line.len > 0 and line[0] == '\\') {
             if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg_surface });
-            try lines.put(line, .{ .fg = lines.palette.muted, .bg = bg_surface, .mods = .{ .dim = true } }, false);
+            try lines.put(line, dim_muted, false);
             try lines.fill_row(bg_surface);
             shown += 1;
             continue;
@@ -730,27 +794,59 @@ fn draw_unified_diff(
             const num_text = switch (kind) {
                 .add => std.mem.print(&num_buf, "     {d:>4} ", .{new_line}) catch "          ",
                 .remove => std.mem.print(&num_buf, "{d:>4}      ", .{old_line}) catch "          ",
-                .context => std.mem.print(&num_buf, "{d:>4} {d:>4} ", .{ old_line, new_line }) catch "          ",
+                .context => std.mem.print(
+                    &num_buf,
+                    "{d:>4} {d:>4} ",
+                    .{ old_line, new_line },
+                ) catch "          ",
             };
             try lines.put(num_text, .{ .fg = lines.palette.line_number, .bg = row_bg }, false);
         }
         switch (kind) {
             .add => {
-                try lines.put("+", .{ .fg = lines.palette.diff_add_gutter, .bg = row_bg, .mods = .{ .bold = true } }, false);
+                const add_g: Style = .{
+                    .fg = lines.palette.diff_add_gutter,
+                    .bg = row_bg,
+                    .mods = .{ .bold = true },
+                };
+                try lines.put("+", add_g, false);
                 try lines.put(" ", .{ .bg = row_bg }, false);
-                try lines.put_highlighted_slice(line[1..], @intCast(line_start + 1), spans, row_bg, lines.palette.text);
+                try lines.put_highlighted_slice(
+                    line[1..],
+                    @intCast(line_start + 1),
+                    spans,
+                    row_bg,
+                    lines.palette.text,
+                );
                 new_line += 1;
             },
             .remove => {
-                try lines.put("-", .{ .fg = lines.palette.diff_remove_gutter, .bg = row_bg, .mods = .{ .bold = true } }, false);
+                const rem_g: Style = .{
+                    .fg = lines.palette.diff_remove_gutter,
+                    .bg = row_bg,
+                    .mods = .{ .bold = true },
+                };
+                try lines.put("-", rem_g, false);
                 try lines.put(" ", .{ .bg = row_bg }, false);
-                try lines.put_highlighted_slice(line[1..], @intCast(line_start + 1), spans, row_bg, lines.palette.text);
+                try lines.put_highlighted_slice(
+                    line[1..],
+                    @intCast(line_start + 1),
+                    spans,
+                    row_bg,
+                    lines.palette.text,
+                );
                 old_line += 1;
             },
             .context => {
                 try lines.put("  ", .{ .bg = row_bg }, false);
                 const skip_prefix: usize = @intFromBool(line.len > 0 and line[0] == ' ');
-                try lines.put_highlighted_slice(line[skip_prefix..], @intCast(line_start + skip_prefix), spans, row_bg, lines.palette.text);
+                try lines.put_highlighted_slice(
+                    line[skip_prefix..],
+                    @intCast(line_start + skip_prefix),
+                    spans,
+                    row_bg,
+                    lines.palette.text,
+                );
                 if (have_hunk) {
                     old_line += 1;
                     new_line += 1;
@@ -779,11 +875,25 @@ fn draw_tool_card(
         return draw_codemode_card(lines, app, row, body, first, count, now_ms);
     }
     const bg = lines.palette.surface;
-    const icon_color = state_color(lines.palette, row.state);
-    try lines.put(state_icon(row.state), .{ .fg = icon_color, .bg = bg, .mods = .{ .bold = true } }, false);
+    const icon_style: Style = .{
+        .fg = state_color(lines.palette, row.state),
+        .bg = bg,
+        .mods = .{ .bold = true },
+    };
+    const verb_style: Style = .{
+        .fg = lines.palette.tool,
+        .bg = bg,
+        .mods = .{ .bold = true },
+    };
+    const dur_style: Style = .{
+        .fg = lines.palette.muted,
+        .bg = bg,
+        .mods = .{ .dim = true },
+    };
+    try lines.put(state_icon(row.state), icon_style, false);
     try lines.put(" ", .{ .bg = bg }, false);
     const verb_label = if (row.tool_verb.len > 0) row.tool_verb else row.title;
-    try lines.put(verb_label, .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+    try lines.put(verb_label, verb_style, false);
 
     const subj_end = std.mem.findAny(u8, row.subject, "\r\n") orelse row.subject.len;
     const subject = row.subject[0..subj_end];
@@ -797,7 +907,10 @@ fn draw_tool_card(
         (body.len > 0 or row.state == .failed))
     {
         const badge: []const u8 = if (row.state == .completed) "exit 0" else "exit 1";
-        const badge_fg = if (row.state == .completed) lines.palette.success else lines.palette.danger;
+        const badge_fg = if (row.state == .completed)
+            lines.palette.success
+        else
+            lines.palette.danger;
         if (lines.column + badge.len + 2 <= lines.width) {
             try lines.put("  ", .{ .bg = bg }, false);
             try lines.put(badge, .{ .fg = badge_fg, .bg = bg, .mods = .{ .bold = true } }, false);
@@ -808,7 +921,7 @@ fn draw_tool_card(
     const dur = format_duration(&dur_buf, tool.duration_ms, tool.started_ms, row.state, now_ms);
     if (dur.len > 0 and lines.column + dur.len + 2 <= lines.width) {
         try lines.put("  ", .{ .bg = bg }, false);
-        try lines.put(dur, .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.put(dur, dur_style, false);
     }
     try lines.fill_row(bg);
 
@@ -820,14 +933,52 @@ fn draw_tool_card(
     }
 
     if (row.state == .failed and body.len > 0) {
-        try draw_tail_lines(lines, body, COLLAPSE_OUTPUT_LINES, app.tools_expanded, indent, lines.palette.danger_text);
+        try draw_tail_lines(
+            lines,
+            body,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            indent,
+            lines.palette.danger_text,
+        );
     } else if (tool.verb == .read and body.len > 0) {
-        try draw_highlighted_lines(lines, body, row.body_code, COLLAPSE_OUTPUT_LINES, app.tools_expanded, indent, lines.palette.text);
+        try draw_highlighted_lines(
+            lines,
+            body,
+            row.body_code,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            indent,
+            lines.palette.text,
+        );
     } else if ((tool.verb == .bash or tool.verb == .shell_list) and body.len > 0) {
-        try draw_tail_lines(lines, body, COLLAPSE_OUTPUT_LINES, app.tools_expanded, indent, lines.palette.text);
+        try draw_tail_lines(
+            lines,
+            body,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            indent,
+            lines.palette.text,
+        );
     } else if (app.tools_expanded and body.len > 0 and row.patch.len == 0) {
-        try draw_highlighted_lines(lines, body, row.body_code, COLLAPSE_OUTPUT_LINES, true, indent, lines.palette.text);
+        try draw_highlighted_lines(
+            lines,
+            body,
+            row.body_code,
+            COLLAPSE_OUTPUT_LINES,
+            true,
+            indent,
+            lines.palette.text,
+        );
     }
+}
+
+fn buf_write(w: *Writer, bytes: []const u8) void {
+    w.writeAll(bytes) catch return;
+}
+
+fn buf_print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
+    w.print(fmt, args) catch return;
 }
 
 fn draw_codemode_card(
@@ -841,6 +992,11 @@ fn draw_codemode_card(
 ) !void {
     const bg = lines.palette.surface;
     const tool = row.detail.tool;
+    const dur_style: Style = .{
+        .fg = lines.palette.muted,
+        .bg = bg,
+        .mods = .{ .dim = true },
+    };
 
     // Collect nested child rows belonging to this codemode call.
     var children: [NESTED_CHILDREN_MAX]u32 = undefined;
@@ -874,22 +1030,31 @@ fn draw_codemode_card(
     }
 
     // Header: icon + codemode + call count summary + duration.
-    const icon_color = state_color(lines.palette, row.state);
-    try lines.put(state_icon(row.state), .{ .fg = icon_color, .bg = bg, .mods = .{ .bold = true } }, false);
+    const icon_style: Style = .{
+        .fg = state_color(lines.palette, row.state),
+        .bg = bg,
+        .mods = .{ .bold = true },
+    };
+    const verb_style: Style = .{
+        .fg = lines.palette.tool,
+        .bg = bg,
+        .mods = .{ .bold = true },
+    };
+    try lines.put(state_icon(row.state), icon_style, false);
     try lines.put(" ", .{ .bg = bg }, false);
-    try lines.put("codemode", .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+    try lines.put("codemode", verb_style, false);
 
     const total_calls = if (child_count > 0) child_count else tool.retained;
     if (total_calls > 0) {
         var summary_buf: [128]u8 = undefined;
         var sw: Writer = .fixed(&summary_buf);
         const noun: []const u8 = if (total_calls == 1) "call" else "calls";
-        sw.print("  {d} {s}", .{ total_calls, noun }) catch {};
+        buf_print(&sw, "  {d} {s}", .{ total_calls, noun });
         if (verb_count > 0) {
-            sw.writeAll(" · ") catch {};
+            buf_write(&sw, " · ");
             for (verbs[0..verb_count], 0..) |v, i| {
-                if (i > 0) sw.writeAll(", ") catch {};
-                sw.writeAll(v) catch {};
+                if (i > 0) buf_write(&sw, ", ");
+                buf_write(&sw, v);
             }
         }
         try lines.put(sw.buffered(), .{ .fg = lines.palette.muted, .bg = bg }, false);
@@ -899,13 +1064,21 @@ fn draw_codemode_card(
     const dur = format_duration(&dur_buf, tool.duration_ms, tool.started_ms, row.state, now_ms);
     if (dur.len > 0 and lines.column + dur.len + 2 <= lines.width) {
         try lines.put("  ", .{ .bg = bg }, false);
-        try lines.put(dur, .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.put(dur, dur_style, false);
     }
     try lines.fill_row(bg);
 
     const indent: u16 = if (lines.width > 6) 2 else 0;
     const script = if (row.block.len > 0) row.block else row.subject;
-    if (script.len > 0) {
+    // Do not repeat a single child's command text when collapsed; Ctrl+O reveals the Lua wrapper.
+    const skip_dup_script = blk: {
+        if (app.tools_expanded or child_count != 1 or script.len == 0) break :blk false;
+        const only = app.timeline.row(children[0]);
+        const end = std.mem.findAny(u8, only.subject, "\r\n") orelse only.subject.len;
+        const subj = only.subject[0..end];
+        break :blk subj.len > 0 and std.mem.find(u8, script, subj) != null;
+    };
+    if (script.len > 0 and !skip_dup_script) {
         try draw_highlighted_lines(
             lines,
             script,
@@ -923,9 +1096,15 @@ fn draw_codemode_card(
         const child = app.timeline.row(c_idx);
         const c_tool = child.detail.tool;
         const is_last = i + 1 == child_count;
+        const conn_style: Style = .{ .fg = lines.palette.border_focus, .bg = bg };
+        const c_icon_style: Style = .{
+            .fg = state_color(lines.palette, child.state),
+            .bg = bg,
+            .mods = .{ .bold = true },
+        };
         if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
-        try lines.put(if (is_last) "└─ " else "├─ ", .{ .fg = lines.palette.border_focus, .bg = bg }, false);
-        try lines.put(state_icon(child.state), .{ .fg = state_color(lines.palette, child.state), .bg = bg, .mods = .{ .bold = true } }, false);
+        try lines.put(if (is_last) "└─ " else "├─ ", conn_style, false);
+        try lines.put(state_icon(child.state), c_icon_style, false);
         try lines.put(" ", .{ .bg = bg }, false);
         const c_verb = if (child.tool_verb.len > 0) child.tool_verb else child.title;
         try lines.put(c_verb, .{ .fg = lines.palette.tool, .bg = bg }, false);
@@ -936,23 +1115,50 @@ fn draw_codemode_card(
             try lines.put(c_subj, .{ .fg = lines.palette.text, .bg = bg }, false);
         }
         var c_dur_buf: [24]u8 = undefined;
-        const c_dur = format_duration(&c_dur_buf, c_tool.duration_ms, c_tool.started_ms, child.state, now_ms);
+        const c_dur = format_duration(
+            &c_dur_buf,
+            c_tool.duration_ms,
+            c_tool.started_ms,
+            child.state,
+            now_ms,
+        );
         if (c_dur.len > 0 and lines.column + c_dur.len + 2 <= lines.width) {
             try lines.put("  ", .{ .bg = bg }, false);
-            try lines.put(c_dur, .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+            try lines.put(c_dur, dur_style, false);
         }
         try lines.fill_row(bg);
 
         const child_indent: u16 = @min(indent + 3, lines.width -| 4);
         if (child.patch.len > 0) {
             any_child_patch = true;
-            try draw_unified_diff(lines, child.patch, child.patch_code, app.tools_expanded, child_indent);
+            try draw_unified_diff(
+                lines,
+                child.patch,
+                child.patch_code,
+                app.tools_expanded,
+                child_indent,
+            );
         }
         const c_body = markdown.clip_utf8(child.body, BODY_BYTES_MAX);
         if (child.state == .failed and c_body.len > 0) {
-            try draw_tail_lines(lines, c_body, COLLAPSE_OUTPUT_LINES, app.tools_expanded, child_indent, lines.palette.danger_text);
+            try draw_tail_lines(
+                lines,
+                c_body,
+                COLLAPSE_OUTPUT_LINES,
+                app.tools_expanded,
+                child_indent,
+                lines.palette.danger_text,
+            );
         } else if (app.tools_expanded and c_tool.verb == .read and c_body.len > 0) {
-            try draw_highlighted_lines(lines, c_body, child.body_code, COLLAPSE_OUTPUT_LINES, true, child_indent, lines.palette.text);
+            try draw_highlighted_lines(
+                lines,
+                c_body,
+                child.body_code,
+                COLLAPSE_OUTPUT_LINES,
+                true,
+                child_indent,
+                lines.palette.text,
+            );
         }
     }
 
@@ -960,19 +1166,33 @@ fn draw_codemode_card(
         try draw_unified_diff(lines, row.patch, row.patch_code, app.tools_expanded, indent);
     }
     if (row.state == .failed and body.len > 0) {
-        try draw_tail_lines(lines, body, COLLAPSE_OUTPUT_LINES, app.tools_expanded, indent, lines.palette.danger_text);
+        try draw_head_lines(
+            lines,
+            body,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            indent,
+            lines.palette.danger_text,
+        );
     }
 }
 
-fn draw_command_card(lines: *Lines, app: *const App, row: timeline.RowView, body: []const u8) !void {
+fn draw_command_card(
+    lines: *Lines,
+    app: *const App,
+    row: timeline.RowView,
+    body: []const u8,
+) !void {
     const bg = lines.palette.surface;
     const cmd = if (row.detail == .command) row.detail.command else timeline.Command{};
     const failed = row.state == .failed or (cmd.exit != null and cmd.exit.? != 0);
     const icon_color = if (failed) lines.palette.danger else state_color(lines.palette, row.state);
-    try lines.put(state_icon(if (failed) .failed else row.state), .{ .fg = icon_color, .bg = bg, .mods = .{ .bold = true } }, false);
+    const icon_style: Style = .{ .fg = icon_color, .bg = bg, .mods = .{ .bold = true } };
+    const cmd_style: Style = .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } };
+    try lines.put(state_icon(if (failed) .failed else row.state), icon_style, false);
     try lines.put(" ", .{ .bg = bg }, false);
     const cmd_end = std.mem.findAny(u8, row.title, "\r\n") orelse row.title.len;
-    try lines.put(row.title[0..cmd_end], .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+    try lines.put(row.title[0..cmd_end], cmd_style, false);
 
     if (cmd.exit) |code| {
         var badge_buf: [24]u8 = undefined;
@@ -988,7 +1208,14 @@ fn draw_command_card(lines: *Lines, app: *const App, row: timeline.RowView, body
     if (body.len > 0) {
         const indent: u16 = if (lines.width > 6) 2 else 0;
         const body_fg = if (failed) lines.palette.danger_text else lines.palette.text;
-        try draw_tail_lines(lines, body, COLLAPSE_OUTPUT_LINES, app.tools_expanded, indent, body_fg);
+        try draw_tail_lines(
+            lines,
+            body,
+            COLLAPSE_OUTPUT_LINES,
+            app.tools_expanded,
+            indent,
+            body_fg,
+        );
     }
 }
 
@@ -1037,8 +1264,13 @@ fn draw_agent_block(
                     const lang = std.mem.trim(u8, std.mem.trimStart(u8, bytes, " `"), " \t");
                     if (lang.len > 0) {
                         const bg = lines.palette.surface;
+                        const lang_style: Style = .{
+                            .fg = lines.palette.faint,
+                            .bg = bg,
+                            .mods = .{ .dim = true },
+                        };
                         try lines.put("  ", .{ .bg = bg }, false);
-                        try lines.put(lang, .{ .fg = lines.palette.faint, .bg = bg, .mods = .{ .dim = true } }, false);
+                        try lines.put(lang, lang_style, false);
                         try lines.fill_row(bg);
                     }
                 }
@@ -1047,7 +1279,13 @@ fn draw_agent_block(
                 const bg = lines.palette.surface;
                 const pad: u16 = @min(2, lines.width -| 2);
                 if (pad > 0) try lines.put_spaces(pad, .{ .bg = bg });
-                try lines.put_highlighted_slice(bytes, line.start, body_code, bg, lines.palette.text);
+                try lines.put_highlighted_slice(
+                    bytes,
+                    line.start,
+                    body_code,
+                    bg,
+                    lines.palette.text,
+                );
                 try lines.fill_row(bg);
             },
             .heading => {
@@ -1100,7 +1338,8 @@ fn draw_agent_block(
                 const hang = @min(lines.column, lines.width -| 1);
                 const content_bytes = if (bytes.len >= 2) bytes[2..] else "";
                 const display = try lines.style_text(content_bytes, q_style);
-                try lines.put_words_styled(display, hang, "│", .{ .fg = lines.palette.muted }, .default);
+                const bar_s: Style = .{ .fg = lines.palette.muted };
+                try lines.put_words_styled(display, hang, "│", bar_s, .default);
                 try lines.newline();
             },
             .table_head, .table_body => {
@@ -1116,8 +1355,11 @@ fn draw_agent_block(
                 }
                 try lines.newline();
                 if (line.kind == .table_head) {
-                    const rule_len = @min(lines.width, @as(u16, tcells.count) * 10);
-                    try lines.put_repeat("─", @max(rule_len, @min(lines.width, 16)), .{ .fg = lines.palette.border });
+                    const rule_len = @max(
+                        @min(lines.width, @as(u16, tcells.count) * 10),
+                        @min(lines.width, 16),
+                    );
+                    try lines.put_repeat("─", rule_len, .{ .fg = lines.palette.border });
                     try lines.newline();
                 }
             },
@@ -1167,19 +1409,24 @@ fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !voi
                 row.detail.compaction.tokens_before >= 0 and
                 row.detail.compaction.tokens_after >= 0)
             {
+                const comp = row.detail.compaction;
                 var before_buf: [usage_format.TEXT_MAX]u8 = undefined;
                 var after_buf: [usage_format.TEXT_MAX]u8 = undefined;
-                const before_s = usage_format.tokens(&before_buf, @intCast(row.detail.compaction.tokens_before));
-                const after_s = usage_format.tokens(&after_buf, @intCast(row.detail.compaction.tokens_after));
-                break :blk std.mem.print(&title_buf, "Compacted {s} → {s}", .{ before_s, after_s }) catch "Compacted";
+                const before_s = usage_format.tokens(&before_buf, @intCast(comp.tokens_before));
+                const after_s = usage_format.tokens(&after_buf, @intCast(comp.tokens_after));
+                break :blk std.mem.print(
+                    &title_buf,
+                    "Compacted {s} → {s}",
+                    .{ before_s, after_s },
+                ) catch "Compacted";
             }
             break :blk "Compacted";
         }
         const NoticeTag = enum { interrupted };
-        if (std.meta.stringToEnum(NoticeTag, row.title) == .interrupted or
-            std.mem.eql(u8, body, "Interrupted"))
-        {
-            if (body.len == 0 or std.mem.eql(u8, body, "Interrupted")) {
+        const NoticeBody = enum { Interrupted };
+        const body_interrupted = std.meta.stringToEnum(NoticeBody, body) == .Interrupted;
+        if (std.meta.stringToEnum(NoticeTag, row.title) == .interrupted or body_interrupted) {
+            if (body.len == 0 or body_interrupted) {
                 display_body = "Send a message or /resume";
             }
             break :blk "Interrupted";
@@ -1201,7 +1448,8 @@ fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !voi
             const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
             if (line.len > 0) {
-                try lines.put_words_styled(.{ .bytes = line, .plain = body_style }, indent, "", .{}, bg);
+                const st: StyledText = .{ .bytes = line, .plain = body_style };
+                try lines.put_words_styled(st, indent, "", .{}, bg);
             }
             try lines.fill_row(bg);
         }
@@ -1243,7 +1491,11 @@ fn layout_editor_rule(
     const rule_style: Style = .{ .fg = border_color };
     var label_buf: [64]u8 = undefined;
     const label: []const u8 = if (busy and overflow_lines > 0)
-        std.mem.print(&label_buf, "… Working · ↑ {d} more", .{overflow_lines}) catch "… Working"
+        std.mem.print(
+            &label_buf,
+            "… Working · ↑ {d} more",
+            .{overflow_lines},
+        ) catch "… Working"
     else if (busy)
         "… Working"
     else if (overflow_lines > 0)
@@ -1400,8 +1652,9 @@ fn layout_command_popup(
     if (max_rows == 0) return;
     const bg = lines.palette.surface;
     const total = cmd.match_count();
+    const dim_bg: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
     if (total == 0) {
-        try lines.put("  No matching commands", .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.put("  No matching commands", dim_bg, false);
         try lines.fill_row(bg);
         return;
     }
@@ -1427,12 +1680,17 @@ fn layout_command_popup(
         const entry = cmd.matched_entry(@intCast(idx)) orelse continue;
         const chosen = idx == cmd.selected;
         const row_bg = if (chosen) lines.palette.selection else bg;
+        const chosen_style: Style = .{
+            .fg = lines.palette.strong,
+            .bg = row_bg,
+            .mods = .{ .bold = true, .selection = true },
+        };
         const name_style: Style = if (chosen)
-            .{ .fg = lines.palette.strong, .bg = row_bg, .mods = .{ .bold = true, .selection = true } }
+            chosen_style
         else
             .{ .fg = lines.palette.text, .bg = row_bg };
         const desc_style: Style = if (chosen)
-            .{ .fg = lines.palette.strong, .bg = row_bg, .mods = .{ .bold = true, .selection = true } }
+            chosen_style
         else
             .{ .fg = lines.palette.muted, .bg = row_bg, .mods = .{ .dim = true } };
         try lines.put(if (chosen) "> " else "  ", name_style, false);
@@ -1458,7 +1716,7 @@ fn layout_command_popup(
             "  {s} {d}-{d} of {d}  Tab: complete  Enter: run  Esc: close",
             .{ arrows, first + 1, last, total },
         ) catch "";
-        try lines.put(indicator, .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.put(indicator, dim_bg, false);
         try lines.fill_row(bg);
     }
 }
@@ -1560,29 +1818,35 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     const stats = &app.status;
     const full_width = lines.width;
 
-    // --- Footer Line 1: ~/path/to/cwd (branch) · title   chips (mode, sandbox:off, tools:all, running) ---
+    // Footer Line 1: ~/path/to/cwd (branch) · title and right-aligned chips.
     var cwd_buf: [1024]u8 = undefined;
     const cwd_raw = app.cwd_display(&cwd_buf);
     const branch_text = app.branch();
     const title_text = if (app.title_len > 0) app.title() else "";
     const mode_text = app.setting_value(.mode);
-    const is_full_mode = std.mem.eql(u8, mode_text, "full");
+    const is_full_mode = app.is_full_mode();
 
     // Measure right-hand chips so cwd + branch + title never overwrite them.
     var chips_buf: [128]u8 = undefined;
     var cw: Writer = .fixed(&chips_buf);
-    cw.writeAll(mode_text) catch {};
-    if (app.sandbox_off()) cw.writeAll("  sandbox:off") catch {};
-    if (app.tools_mode() == .all) cw.writeAll("  tools:all") catch {};
-    if (app.busy) cw.writeAll("  running") catch {};
+    buf_write(&cw, mode_text);
+    if (app.sandbox_off()) buf_write(&cw, "  sandbox:off");
+    if (app.tools_mode() == .all) buf_write(&cw, "  tools:all");
+    if (app.busy) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
-    const left_cap: u16 = if (full_width > chips_width + 4) full_width - chips_width - 2 else full_width;
+    const left_cap: u16 = if (full_width > chips_width + 4)
+        full_width - chips_width - 2
+    else
+        full_width;
 
     const branch_w: u16 = if (branch_text.len > 0) lines.measure(branch_text) + 3 else 0;
-    const title_w: u16 = if (title_text.len > 0) @min(lines.measure(title_text) + 3, left_cap / 2) else 0;
-    const cwd_budget: u16 = left_cap -| branch_w -| title_w;
+    const title_w: u16 = if (title_text.len > 0)
+        @min(lines.measure(title_text) + 3, left_cap / 2)
+    else
+        0;
+    const cwd_budget: u16 = @max(left_cap -| branch_w -| title_w, @min(left_cap, 12));
     var clipped_cwd_buf: [1024]u8 = undefined;
-    const cwd_text = clip_path_start(cwd_raw, @max(cwd_budget, @min(left_cap, 12)), &clipped_cwd_buf);
+    const cwd_text = clip_path_start(cwd_raw, cwd_budget, &clipped_cwd_buf);
 
     lines.width = left_cap;
     try lines.put(cwd_text, .{ .fg = lines.palette.strong, .bg = bg }, false);
@@ -1592,7 +1856,8 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         try lines.put(")", .{ .fg = lines.palette.accent, .bg = bg }, false);
     }
     if (title_text.len > 0 and lines.column + 4 < left_cap) {
-        try lines.put(" · ", .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        const dot_s: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
+        try lines.put(" · ", dot_s, false);
         try lines.put(title_text, .{ .fg = lines.palette.muted, .bg = bg }, false);
     }
     lines.width = full_width;
@@ -1615,13 +1880,14 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
             try lines.put("tools:all", .{ .fg = lines.palette.warning, .bg = bg }, false);
         }
         if (app.busy) {
+            const run_s: Style = .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } };
             try lines.put("  ", .{ .bg = bg }, false);
-            try lines.put("running", .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+            try lines.put("running", run_s, false);
         }
     }
     try lines.fill_row(bg);
 
-    // --- Footer Line 2: ↑in ↓out Rcache  $cost  pct%/window  wk 26%    (provider) model · effort ---
+    // Footer Line 2: tokens, cost, context %, usage meter, and (provider) model · effort.
     const sep: []const u8 = if (full_width >= 48) "  " else " ";
     var need_sep = false;
 
@@ -1630,15 +1896,15 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         var out_buf: [usage_format.TEXT_MAX]u8 = undefined;
         var tok_buf: [96]u8 = undefined;
         var tw: Writer = .fixed(&tok_buf);
-        tw.print("↑{s} ↓{s}", .{
+        buf_print(&tw, "↑{s} ↓{s}", .{
             usage_format.tokens(&in_buf, @intCast(@max(0, stats.input))),
             usage_format.tokens(&out_buf, @intCast(@max(0, stats.output))),
-        }) catch {};
+        });
         if (stats.cache_read > 0) {
             var cache_buf: [usage_format.TEXT_MAX]u8 = undefined;
-            tw.print(" R{s}", .{
+            buf_print(&tw, " R{s}", .{
                 usage_format.tokens(&cache_buf, @intCast(@max(0, stats.cache_read))),
-            }) catch {};
+            });
         }
         try lines.put(tw.buffered(), .{ .fg = lines.palette.muted, .bg = bg }, false);
         need_sep = true;
@@ -1692,9 +1958,9 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     const provider = app.provider_name();
     const model = stats.model_chip_name();
     const effort = app.setting_value(.effort);
-    if (provider.len > 0) rw.print("({s}) ", .{provider}) catch {};
-    rw.writeAll(if (model.len > 0) model else "model ?") catch {};
-    rw.print(" · {s}", .{effort}) catch {};
+    if (provider.len > 0) buf_print(&rw, "({s}) ", .{provider});
+    buf_write(&rw, if (model.len > 0) model else "model ?");
+    buf_print(&rw, " · {s}", .{effort});
     const right_text = rw.buffered();
     const right_w = lines.measure(right_text);
     if (lines.column + right_w + 2 <= full_width) {
@@ -1753,7 +2019,8 @@ pub fn draw(
     var status = Lines.init(arena, width, method, depth, pal);
     const workflow_available = app.workflow_text().len > 0;
     if (workflow_available) {
-        try status.put(app.workflow_text(), .{ .fg = pal.muted, .bg = pal.surface, .mods = .{ .dim = true } }, false);
+        const wf_s: Style = .{ .fg = pal.muted, .bg = pal.surface, .mods = .{ .dim = true } };
+        try status.put(app.workflow_text(), wf_s, false);
         try status.fill_row(pal.surface);
     }
     try footer_two_line(&status, app);

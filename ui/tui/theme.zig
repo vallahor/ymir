@@ -12,7 +12,7 @@ const Color = cells.Color;
 const Style = cells.Style;
 const Writer = std.Io.Writer;
 
-/// Danger percentage mixed over muted text for failed tool output bodies (user decision 2026-12-02).
+/// Danger percentage mixed over muted text for failed tool output bodies (decision 2026-12-02).
 pub const DANGER_TEXT_PERCENT: u8 = 40;
 
 pub const Preset = enum(u8) {
@@ -253,7 +253,12 @@ pub fn palette(preset: Preset) Palette {
 
 /// Resolve `raw_target` for `depth` via `diff.resolve` and emit SGR bytes only when it differs
 /// from `current`. Returns the new resolved active style.
-pub fn write_sgr(w: *Writer, current: Style, raw_target: Style, depth: diff.Depth) Writer.Error!Style {
+pub fn write_sgr(
+    w: *Writer,
+    current: Style,
+    raw_target: Style,
+    depth: diff.Depth,
+) Writer.Error!Style {
     const target = diff.resolve(raw_target, depth);
     if (target.eql(current)) return current;
     if (target.eql(.{})) {

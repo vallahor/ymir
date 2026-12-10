@@ -309,22 +309,34 @@ const GRID_80 =
     "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
     "✓ bash zig build test\n" ++
     "✗ edit\n" ++
-    "── Notice ─────────────────────────────────────────────────────────────────────\n" ++
+    "── Notice " ++
+    "───────────────────────" ++
+    "───────────────────────" ++
+    "───────────────────────\n" ++
     "  All done\n";
 
 const GRID_120 =
-    "▎ hello The chat leaves its last column free and keeps each word on the same line when the word fits on the next line.\n" ++
+    "▎ hello The chat leaves its last column free and keeps each word on the same " ++
+    "line when the word fits on the next line.\n" ++
     "\n" ++
-    "Bold and code. This reply has several words so the screen space stops a timeline at a space and starts again under the\n" ++
+    "Bold and code. This reply has several words so the screen space stops a " ++
+    "timeline at a space and starts again under the\n" ++
     "label.\n" ++
-    "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n" ++
+    "123456789012345678901234567890123456789012345678901234567890" ++
+    "12345678901234567890123456789012345678901234567890123456789\n" ++
     "0end\n" ++
     "  zig\n" ++
     "  const x = 1;\n" ++
-    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" ++
+    "abcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
     "✓ bash zig build test\n" ++
     "✗ edit\n" ++
-    "── Notice ─────────────────────────────────────────────────────────────────────────────────────────────────────────────\n" ++
+    "── Notice " ++
+    "──────────────────────" ++
+    "──────────────────────" ++
+    "──────────────────────" ++
+    "──────────────────────" ++
+    "─────────────────────\n" ++
     "  All done\n";
 
 const Request = struct {
@@ -410,7 +422,7 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer_line2_left: []co
     }
     try testing.expectEqualStrings(expected_top.written(), actual_top.written());
 
-    // Verify two-line footer: Line 1 has cwd + title + mode, Line 2 has cost/ctx + (provider) model · effort.
+    // Verify two-line footer: Line 1 has cwd/title/mode, Line 2 has cost/ctx + model.
     const f1 = shown_lines.items[rows - 2];
     const f2 = shown_lines.items[rows - 1];
     try testing.expect(std.mem.find(u8, f1, "Demo") != null);
@@ -1663,7 +1675,10 @@ fn vt_expect_fg_rgb(terminal: *vt.Terminal, x: u16, y: u16, r: u8, g: u8, b: u8)
             try testing.expectEqual(b, rgb.b);
         },
         else => |other| {
-            std.debug.print("expected fg rgb({d},{d},{d}) at ({d},{d}), got {any}\n", .{ r, g, b, x, y, other });
+            std.debug.print(
+                "expected fg rgb({d},{d},{d}) at ({d},{d}), got {any}\n",
+                .{ r, g, b, x, y, other },
+            );
             return error.TestExpectedEqual;
         },
     }
@@ -1678,9 +1693,46 @@ fn vt_expect_bg_rgb(terminal: *vt.Terminal, x: u16, y: u16, r: u8, g: u8, b: u8)
             try testing.expectEqual(b, rgb.b);
         },
         else => |other| {
-            std.debug.print("expected bg rgb({d},{d},{d}) at ({d},{d}), got {any}\n", .{ r, g, b, x, y, other });
+            std.debug.print(
+                "expected bg rgb({d},{d},{d}) at ({d},{d}), got {any}\n",
+                .{ r, g, b, x, y, other },
+            );
             return error.TestExpectedEqual;
         },
+    }
+}
+
+fn vt_count_ascii(terminal: *vt.Terminal, needle: []const u8) usize {
+    const pages = &terminal.screens.active.pages;
+    var hits: usize = 0;
+    for (0..terminal.rows) |row_idx| {
+        const y: u16 = @intCast(row_idx);
+        var col: usize = 0;
+        while (col + needle.len <= terminal.cols) : (col += 1) {
+            var matched = true;
+            for (needle, 0..) |ch, i| {
+                const got = pages.getCell(.{ .active = .{ .x = @intCast(col + i), .y = y } }).?;
+                if (got.cell.content.codepoint.data != ch) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) hits += 1;
+        }
+    }
+    return hits;
+}
+
+fn vt_expect_no_inverse(terminal: *vt.Terminal, max_row: u16) !void {
+    const pages = &terminal.screens.active.pages;
+    const rows = @min(max_row, terminal.rows);
+    for (0..rows) |row_idx| {
+        const y: u16 = @intCast(row_idx);
+        for (0..terminal.cols) |col_idx| {
+            const x: u16 = @intCast(col_idx);
+            const style = pages.getCell(.{ .active = .{ .x = x, .y = y } }).?.style();
+            try testing.expect(!style.flags.inverse);
+        }
     }
 }
 
@@ -1735,8 +1787,18 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         try handshake_u1(peer, arena);
-        try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_t\",\"title\":\"Theme\",\"status\":\"idle\"}}");
-        try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_t", "Theme"));
+        try exchange(
+            peer,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"s_u2_t\",\"title\":\"Theme\",\"status\":\"idle\"}}",
+        );
+        try exchange(
+            peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, "s_u2_t", "Theme"),
+        );
         try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_t", "Theme"));
         const settings_req = try request(peer, arena, .@"settings/read");
         const keys = settings_req.params.object.get("keys").?.array.items;
@@ -1756,14 +1818,18 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
         );
         try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
 
-        // Expect horizontal rule character ─ (U+2500) framing the prompt box in Targino border_focus (#715569).
+        // Expect ─ (U+2500) framing the prompt box in Targino border_focus (#715569).
         try wait_for_text_event(&screen, &stream, &pty, &tui, "────");
-        const rule_pos = vt_find_codepoint(&screen.terminal, 0x2500) orelse return error.MissingBorder;
+        const rule_pos = vt_find_codepoint(&screen.terminal, 0x2500) orelse
+            return error.MissingBorder;
         try vt_expect_fg_rgb(&screen.terminal, rule_pos.x, rule_pos.y, 0x71, 0x55, 0x69);
 
         // Emit status.updated busy=true -> top border embeds busy indicator.
-        try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
-            "\"session\":\"s_u2_t\",\"seq\":2,\"type\":\"status.updated\",\"data\":{\"busy\":true}}}\n");
+        try send(
+            peer,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_u2_t\"," ++
+                "\"seq\":2,\"type\":\"status.updated\",\"data\":{\"busy\":true}}}\n",
+        );
         try wait_for_text_event(&screen, &stream, &pty, &tui, "Working");
 
         try write_all(pty.master, "/quit\r");
@@ -1803,9 +1869,24 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         try handshake_u1(peer, arena);
-        try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_nc\",\"title\":\"NoColor\",\"status\":\"idle\"}}");
-        try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_nc", "NoColor"));
-        try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_nc", "NoColor"));
+        try exchange(
+            peer,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"s_u2_nc\",\"title\":\"NoColor\",\"status\":\"idle\"}}",
+        );
+        try exchange(
+            peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, "s_u2_nc", "NoColor"),
+        );
+        try exchange(
+            peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, "s_u2_nc", "NoColor"),
+        );
         try exchange(
             peer,
             arena,
@@ -1822,7 +1903,8 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
         try vt_expect_no_rgb(&screen.terminal);
 
         // Hint line keeps dim (faint) attribute even with NO_COLOR=1.
-        const hint_pos = vt_find_ascii(&screen.terminal, "/ commands") orelse return error.MissingHint;
+        const hint_pos = vt_find_ascii(&screen.terminal, "/ commands") orelse
+            return error.MissingHint;
         try testing.expect(vt_cell_style(&screen.terminal, hint_pos.x, hint_pos.y).flags.faint);
 
         try write_all(pty.master, "/quit\r");
@@ -1831,7 +1913,7 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
     }
 }
 
-test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced highlights, and ruled notices" {
+test "tui u2 blocks: 120x40 user card, markdown, inline code, fenced highlights, notices" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
@@ -1866,34 +1948,36 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try handshake_u1(peer, arena);
-    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_b\",\"title\":\"Blocks\",\"status\":\"idle\"}}");
+    try exchange(
+        peer,
+        arena,
+        .@"session/create",
+        "{\"session\":{\"id\":\"s_u2_b\",\"title\":\"Blocks\",\"status\":\"idle\"}}",
+    );
 
-    // Agent markdown text:
-    // "# Plan\nSee `build.zig` and [docs](https://example.com).\n- [x] Done\n- [ ] Todo\n> Note line\n| Step | State |\n|---|---|\n| Check | ok |\n```zig\nconst msg = \"hi\";\n```"
-    // Byte offsets in that text:
-    // "# Plan\n" = 7
-    // "See `build.zig` and [docs](https://example.com).\n" = 49 -> 56
-    // "- [x] Done\n" = 11 -> 67
-    // "- [ ] Todo\n" = 11 -> 78
-    // "> Note line\n" = 12 -> 90
-    // "| Step | State |\n" = 17 -> 107
-    // "|---|---|\n" = 10 -> 117
-    // "| Check | ok |\n" = 15 -> 132
-    // "```zig\n" = 7 -> 139
-    // "const" starts at 139, len 5 (role 1 = keyword -> #a1495c)
-    // " msg = " = 7 -> 151
-    // "\"hi\"" starts at 151, len 4 (role 8 = string -> #b16d8a)
+    // Byte offsets in the agent markdown text below:
+    // "# Plan\n" (7) + "See `build.zig` and [docs](https://example.com).\n" (49) -> 56
+    // "- [x] Done\n" (11) -> 67, "- [ ] Todo\n" (11) -> 78, "> Note line\n" (12) -> 90
+    // table lines (17+10+15=42) -> 132, "```zig\n" (7) -> 139
+    // "const" at 139 len 5 (role 1 = keyword #a1495c); "\"hi\"" at 151 len 4 (role 8 = string).
     const snap =
-        \\{"last_seq":5,"snapshot":{"snapshot_seq":5,
-        \\ "session":{"id":"s_u2_b","title":"Blocks","status":"idle","last_seq":5},"items":[
-        \\ {"id":"u1","kind":"user_message","status":"completed","data":{"text":"Check the build"}},
-        \\ {"id":"a1","kind":"agent_message","status":"completed","data":{
-        \\  "text":"# Plan\nSee `build.zig` and [docs](https://example.com).\n- [x] Done\n- [ ] Todo\n> Note line\n| Step | State |\n|---|---|\n| Check | ok |\n```zig\nconst msg = \"hi\";\n```",
-        \\  "x-ymir/highlight":[{"field":"text","spans":[[139,5,1],[151,4,8]]}]}},
-        \\ {"id":"n1","kind":"notice","status":"completed","data":{"level":"warning","code":"interrupted","text":"Interrupted"}},
-        \\ {"id":"n2","kind":"notice","status":"completed","data":{"level":"error","text":"Provider failed"}},
-        \\ {"id":"n3","kind":"notice","status":"completed","data":{"level":"info","text":"Saved state"}}]}}
-    ;
+        "{\"last_seq\":5,\"snapshot\":{\"snapshot_seq\":5," ++
+        "\"session\":{\"id\":\"s_u2_b\",\"title\":\"Blocks\",\"status\":\"idle\"," ++
+        "\"last_seq\":5}," ++
+        "\"items\":[" ++
+        "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{\"text\":\"Check the build\"}}," ++
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\",\"data\":{" ++
+        "\"text\":\"# Plan\\nSee `build.zig` and [docs](https://example.com).\\n" ++
+        "- [x] Done\\n- [ ] Todo\\n> Note line\\n| Step | State |\\n|---|---|\\n" ++
+        "| Check | ok |\\n```zig\\nconst msg = \\\"hi\\\";\\n```\"," ++
+        "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[139,5,1],[151,4,8]]}]}}," ++
+        "{\"id\":\"n1\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"warning\",\"code\":\"interrupted\",\"text\":\"Interrupted\"}}," ++
+        "{\"id\":\"n2\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"error\",\"text\":\"Provider failed\"}}," ++
+        "{\"id\":\"n3\",\"kind\":\"notice\",\"status\":\"completed\"," ++
+        "\"data\":{\"level\":\"info\",\"text\":\"Saved state\"}}]}}";
     try exchange(peer, arena, .@"session/subscribe", snap);
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_b", "Blocks"));
     try exchange(
@@ -1914,21 +1998,28 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     const bar_pos = vt_find_codepoint(&screen.terminal, 0x258E) orelse return error.MissingUserBar;
     try vt_expect_fg_rgb(&screen.terminal, bar_pos.x, bar_pos.y, 0x99, 0x54, 0x64);
     try vt_expect_bg_rgb(&screen.terminal, bar_pos.x, bar_pos.y, 0x19, 0x13, 0x19);
-    const user_pos = vt_find_ascii(&screen.terminal, "Check the build") orelse return error.MissingUserText;
+    const user_pos = vt_find_ascii(&screen.terminal, "Check the build") orelse
+        return error.MissingUserText;
     try vt_expect_bg_rgb(&screen.terminal, user_pos.x, user_pos.y, 0x19, 0x13, 0x19);
 
-    // 2. Assistant prose keeps terminal default background; inline code has !inverse and amber fg RGB.
+    // 2. Assistant prose starts at col 0 (no hanging indent), default bg, zero inverse SGR.
+    try vt_expect_no_inverse(&screen.terminal, 34);
     const see_pos = vt_find_ascii(&screen.terminal, "See ") orelse return error.MissingProse;
-    try testing.expect(vt_cell_style(&screen.terminal, see_pos.x, see_pos.y).bg_color.value() == .none);
-    const code_pos = vt_find_ascii(&screen.terminal, "build.zig") orelse return error.MissingInlineCode;
+    try testing.expectEqual(@as(u16, 0), see_pos.x);
+    const see_style = vt_cell_style(&screen.terminal, see_pos.x, see_pos.y);
+    try testing.expect(see_style.bg_color.value() == .none);
+    const code_pos = vt_find_ascii(&screen.terminal, "build.zig") orelse
+        return error.MissingInlineCode;
     const code_style = vt_cell_style(&screen.terminal, code_pos.x, code_pos.y);
     try testing.expect(!code_style.flags.inverse);
     try vt_expect_fg_rgb(&screen.terminal, code_pos.x, code_pos.y, 0xc5, 0x8d, 0x5d);
 
-    // 3. Markdown structures: heading, task list checkboxes, quote bar, table, underlined OSC 8 link.
+    // 3. Markdown structures: heading, task list at col 0, quote, table, OSC 8 link.
     const head_pos = vt_find_ascii(&screen.terminal, "Plan") orelse return error.MissingHeading;
+    try testing.expectEqual(@as(u16, 0), head_pos.x);
     try testing.expect(vt_cell_style(&screen.terminal, head_pos.x, head_pos.y).flags.bold);
-    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2611) != null); // ☑
+    const done_pos = vt_find_codepoint(&screen.terminal, 0x2611) orelse return error.MissingDone;
+    try testing.expectEqual(@as(u16, 0), done_pos.x);
     try testing.expect(vt_find_codepoint(&screen.terminal, 0x2610) != null); // ☐
     try testing.expect(vt_find_ascii(&screen.terminal, "Note line") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "Check") != null);
@@ -1936,7 +2027,8 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     const link_style = vt_cell_style(&screen.terminal, link_pos.x, link_pos.y);
     try testing.expect(link_style.flags.underline != .none);
     try vt_expect_fg_rgb(&screen.terminal, link_pos.x, link_pos.y, 0x99, 0x54, 0x64);
-    const link_cell = screen.terminal.screens.active.pages.getCell(.{ .active = .{ .x = link_pos.x, .y = link_pos.y } }).?;
+    const link_pages = &screen.terminal.screens.active.pages;
+    const link_cell = link_pages.getCell(.{ .active = .{ .x = link_pos.x, .y = link_pos.y } }).?;
     try testing.expect(link_cell.cell.hyperlink);
 
     // 4. Fenced code block on #191319 surface with HighlightRole RGB spans.
@@ -1947,13 +2039,16 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     try vt_expect_bg_rgb(&screen.terminal, str_pos.x, str_pos.y, 0x19, 0x13, 0x19);
     try vt_expect_fg_rgb(&screen.terminal, str_pos.x, str_pos.y, 0xb1, 0x6d, 0x8a);
 
-    // 5. Notices: warning ruled box (#af7c55) + hint, error ruled box (#d98592 / danger_text), info box.
-    const warn_pos = vt_find_ascii(&screen.terminal, "Interrupted") orelse return error.MissingWarnNotice;
+    // 5. Notices: warning (#af7c55) + hint, error (#d98592 / danger_text), info box.
+    const warn_pos = vt_find_ascii(&screen.terminal, "Interrupted") orelse
+        return error.MissingWarnNotice;
     try vt_expect_fg_rgb(&screen.terminal, warn_pos.x, warn_pos.y, 0xaf, 0x7c, 0x55);
     try testing.expect(vt_find_ascii(&screen.terminal, "Send a message or /resume") != null);
     const err_title = vt_find_ascii(&screen.terminal, "Error") orelse return error.MissingErrTitle;
     try vt_expect_fg_rgb(&screen.terminal, err_title.x, err_title.y, 0xd9, 0x85, 0x92);
-    const err_body = vt_find_ascii(&screen.terminal, "Provider failed") orelse return error.MissingErrBody;
+    const err_body = vt_find_ascii(&screen.terminal, "Provider failed") orelse
+        return error.MissingErrBody;
+    try testing.expectEqual(@as(u16, 2), err_body.x);
     try vt_expect_fg_rgb(&screen.terminal, err_body.x, err_body.y, 162, 120, 123);
 
     try write_all(pty.master, "/quit\r");
@@ -1961,7 +2056,7 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
 }
 
-test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unified diff, command exit, and Ctrl+O" {
+test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ctrl+O" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
@@ -1996,41 +2091,49 @@ test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unifi
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try handshake_u1(peer, arena);
-    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_tools\",\"title\":\"Tools\",\"status\":\"idle\"}}");
+    try exchange(
+        peer,
+        arena,
+        .@"session/create",
+        "{\"session\":{\"id\":\"s_u2_tools\",\"title\":\"Tools\",\"status\":\"idle\"}}",
+    );
 
-    // Lua code offsets:
-    // "local" at [0,5] role 1 (.keyword = #a1495c)
-    // "\"src/a.zig\"" at [20,11] role 8 (.string = #b16d8a)
-    //
-    // Read output offsets:
-    // "pub" at [0,3] role 1 (.keyword = #a1495c)
-    //
-    // Patch text:
-    // "@@ -10,2 +10,2 @@\n" = 18 bytes
-    // "-const old_val = 1;\n" -> "const" at 19, len 5 (role 1); total 20 -> 38
-    // "+const new_val = 2;\n" -> "const" at 39, len 5 (role 1); "2" at 55, len 1 (role 10 = number #d16d8a)
+    // Lua: "local" [0,5] role 1 (#a1495c), "\"src/a.zig\"" [20,11] role 8 (#b16d8a).
+    // Read: "pub" [0,3] role 1 (#a1495c).
+    // Patch: "const" at 19 & 39 (role 1), "2" at 55 (role 10 = number #d16d8a).
     const snap =
-        \\{"last_seq":7,"snapshot":{"snapshot_seq":7,
-        \\ "session":{"id":"s_u2_tools","title":"Tools","status":"idle","last_seq":7},"items":[
-        \\ {"id":"cm1","kind":"tool_call","status":"completed","data":{
-        \\  "tool":"codemode","duration_ms":142,
-        \\  "args":{"code":"local a = read{path=\"src/a.zig\"}\nlocal b = edit{path=\"src/a.zig\"}\nlocal c = run{cmd=\"zig build\"}\nlocal d = \"line4\"\nlocal e = \"line5\"\nlocal f = \"line6\""},
-        \\  "x-ymir/highlight":[{"field":"args.code","spans":[[0,5,1],[20,11,8]]}]}},
-        \\ {"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"read","parent":"cm1","duration_ms":12,"args":{"path":"src/a.zig"}}},
-        \\ {"id":"c2","kind":"tool_call","status":"completed","data":{"tool":"edit","parent":"cm1","duration_ms":18,"args":{"path":"src/a.zig"}}},
-        \\ {"id":"c3","kind":"tool_call","status":"failed","data":{"tool":"bash","parent":"cm1","duration_ms":85,"args":{"command":"zig build"},"error":"compile failed"}},
-        \\ {"id":"rd1","kind":"tool_call","status":"completed","data":{
-        \\  "tool":"read","duration_ms":8,"args":{"path":"src/lib.zig"},
-        \\  "output":"pub const r_line1 = 1;\nr_line2\nr_line3\nr_line4\nr_line5\nr_line6\nr_line7\nr_line8",
-        \\  "x-ymir/highlight":[{"field":"output","spans":[[0,3,1]]}]}},
-        \\ {"id":"ed1","kind":"tool_call","status":"completed","data":{
-        \\  "tool":"edit","duration_ms":21,"args":{"path":"src/app.zig"},
-        \\  "result":{"patch":"@@ -10,2 +10,2 @@\n-const old_val = 1;\n+const new_val = 2;\n return ok;\n"},
-        \\  "x-ymir/highlight":[{"field":"result.patch","spans":[[19,5,1],[39,5,1],[55,1,10]]}]}},
-        \\ {"id":"cmd1","kind":"command","status":"failed","data":{
-        \\  "command":"zig test","exit":2,
-        \\  "output":"err1\nerr2\nerr3\nerr4\nerr5\nerr6\nerr7\nerr8"}}]}}
-    ;
+        "{\"last_seq\":7,\"snapshot\":{\"snapshot_seq\":7," ++
+        "\"session\":{\"id\":\"s_u2_tools\",\"title\":\"Tools\",\"status\":\"idle\"," ++
+        "\"last_seq\":7},\"items\":[" ++
+        "{\"id\":\"cm1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"codemode\",\"duration_ms\":142," ++
+        "\"args\":{\"code\":\"local a = read{path=\\\"src/a.zig\\\"}\\n" ++
+        "local b = edit{path=\\\"src/a.zig\\\"}\\nlocal c = run{cmd=\\\"zig build\\\"}\\n" ++
+        "local d = \\\"line4\\\"\\nlocal e = \\\"line5\\\"\\nlocal f = \\\"line6\\\"\"}," ++
+        "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1],[20,11,8]]}]}}," ++
+        "{\"id\":\"c1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"read\",\"parent\":\"cm1\",\"duration_ms\":12," ++
+        "\"args\":{\"path\":\"src/a.zig\"}}}," ++
+        "{\"id\":\"c2\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"edit\",\"parent\":\"cm1\",\"duration_ms\":18," ++
+        "\"args\":{\"path\":\"src/a.zig\"}}}," ++
+        "{\"id\":\"c3\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{" ++
+        "\"tool\":\"bash\",\"parent\":\"cm1\",\"duration_ms\":85," ++
+        "\"args\":{\"command\":\"zig build\"},\"error\":\"compile failed\"}}," ++
+        "{\"id\":\"rd1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"read\",\"duration_ms\":8,\"args\":{\"path\":\"src/lib.zig\"}," ++
+        "\"output\":\"pub const r_line1 = 1;\\nr_line2\\nr_line3\\nr_line4\\n" ++
+        "r_line5\\nr_line6\\nr_line7\\nr_line8\"," ++
+        "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":[[0,3,1]]}]}}," ++
+        "{\"id\":\"ed1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"edit\",\"duration_ms\":21,\"args\":{\"path\":\"src/app.zig\"}," ++
+        "\"result\":{\"patch\":\"@@ -10,2 +10,2 @@\\n-const old_val = 1;\\n" ++
+        "+const new_val = 2;\\n return ok;\\n\"}," ++
+        "\"x-ymir/highlight\":[{\"field\":\"result.patch\"," ++
+        "\"spans\":[[19,5,1],[39,5,1],[55,1,10]]}]}}," ++
+        "{\"id\":\"cmd1\",\"kind\":\"command\",\"status\":\"failed\",\"data\":{" ++
+        "\"command\":\"zig test\",\"exit\":2," ++
+        "\"output\":\"err1\\nerr2\\nerr3\\nerr4\\nerr5\\nerr6\\nerr7\\nerr8\"}}]}}";
     try exchange(peer, arena, .@"session/subscribe", snap);
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_tools", "Tools"));
     try exchange(
@@ -2047,8 +2150,9 @@ test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unifi
 
     // Wait for the command tail at the bottom of the transcript to render.
     try wait_for_text_event(&screen, &stream, &pty, &tui, "err8");
+    try vt_expect_no_inverse(&screen.terminal, 34);
 
-    // 1. Codemode card: header with 3 calls + 142ms, highlighted Lua collapsed to 4 lines, nested tree children.
+    // 1. Codemode card: 3 calls + 142ms, 4-line collapsed Lua, nested tree children.
     try testing.expect(vt_find_ascii(&screen.terminal, "codemode") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "3 calls") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "142ms") != null);
@@ -2071,18 +2175,20 @@ test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unifi
 
     // 3. Edit unified diff: line numbers (#493441), remove bg (#2e151b) + patch_code fg (#a1495c),
     //    add bg (#14221d) + patch_code fg (#a1495c).
-    const old_pos = vt_find_ascii(&screen.terminal, "const old_val") orelse return error.MissingDiffOld;
+    const old_pos = vt_find_ascii(&screen.terminal, "const old_val") orelse
+        return error.MissingDiffOld;
     try vt_expect_bg_rgb(&screen.terminal, old_pos.x, old_pos.y, 0x2e, 0x15, 0x1b);
     try vt_expect_fg_rgb(&screen.terminal, old_pos.x, old_pos.y, 0xa1, 0x49, 0x5c);
-    const new_pos = vt_find_ascii(&screen.terminal, "const new_val") orelse return error.MissingDiffNew;
+    const new_pos = vt_find_ascii(&screen.terminal, "const new_val") orelse
+        return error.MissingDiffNew;
     try vt_expect_bg_rgb(&screen.terminal, new_pos.x, new_pos.y, 0x14, 0x22, 0x1d);
     try vt_expect_fg_rgb(&screen.terminal, new_pos.x, new_pos.y, 0xa1, 0x49, 0x5c);
-    // Line number 10 in gutter on the removed diff row uses #493441; gutter - uses #9d2640, + uses #1a563f.
+    // Gutter line number 10 (#493441), - (#9d2640), + (#1a563f).
     try vt_expect_fg_rgb(&screen.terminal, 4, old_pos.y, 0x49, 0x34, 0x41);
     try vt_expect_fg_rgb(&screen.terminal, old_pos.x - 2, old_pos.y, 0x9d, 0x26, 0x40);
     try vt_expect_fg_rgb(&screen.terminal, new_pos.x - 2, new_pos.y, 0x1a, 0x56, 0x3f);
 
-    // 4. Failed command: exit 2 badge + ✗ in danger (#d98592), output tail (last 6 lines) in danger_text.
+    // 4. Failed command: exit 2 + ✗ in danger (#d98592), 6-line tail in danger_text.
     const exit_pos = vt_find_ascii(&screen.terminal, "exit 2") orelse return error.MissingExitBadge;
     try vt_expect_fg_rgb(&screen.terminal, exit_pos.x, exit_pos.y, 0xd9, 0x85, 0x92);
     try testing.expect(vt_find_ascii(&screen.terminal, "err3") != null);
@@ -2096,6 +2202,95 @@ test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unifi
     try testing.expect(vt_find_ascii(&screen.terminal, "r_line8") != null);
     try write_all(pty.master, "\x0f");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "err1");
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+test "tui u2 tools: 80x24 single-child codemode dedup and failed codemode error" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_env(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+        &.{"COLORTERM=truecolor"},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u1(peer, arena);
+    try exchange(
+        peer,
+        arena,
+        .@"session/create",
+        "{\"session\":{\"id\":\"s_u2_t80\",\"title\":\"Tools80\",\"status\":\"idle\"}}",
+    );
+    const snap =
+        "{\"last_seq\":3,\"snapshot\":{\"snapshot_seq\":3," ++
+        "\"session\":{\"id\":\"s_u2_t80\",\"title\":\"Tools80\",\"status\":\"idle\"," ++
+        "\"last_seq\":3},\"items\":[" ++
+        "{\"id\":\"cm_one\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"codemode\",\"duration_ms\":15," ++
+        "\"args\":{\"code\":\"local a=run({cmd=\\\"asdf current\\\"})\"}}}," ++
+        "{\"id\":\"c_only\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{" ++
+        "\"tool\":\"bash\",\"parent\":\"cm_one\",\"duration_ms\":10," ++
+        "\"args\":{\"command\":\"asdf current\"}}}," ++
+        "{\"id\":\"cm_err\",\"kind\":\"tool_call\",\"status\":\"failed\",\"data\":{" ++
+        "\"tool\":\"codemode\",\"duration_ms\":9," ++
+        "\"args\":{\"code\":\"bad()\"}," ++
+        "\"error\":\"attempt to call nil\\nstack 2\\nstack 3\\nstack 4\\n" ++
+        "stack 5\\nstack 6\\nstack 7\\nstack 8\"}}]}}";
+    try exchange(peer, arena, .@"session/subscribe", snap);
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_t80", "Tools80"));
+    try exchange(
+        peer,
+        arena,
+        .@"settings/read",
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+            "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+    );
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "attempt to call nil");
+    try vt_expect_no_inverse(&screen.terminal, 18);
+
+    // Single-child codemode groups child under the card without repeating the command text.
+    try testing.expectEqual(@as(usize, 1), vt_count_ascii(&screen.terminal, "asdf current"));
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null); // └─
+
+    // Failed codemode displays the first line of the error in danger_text (#a2787b).
+    const err_pos = vt_find_ascii(&screen.terminal, "attempt to call nil") orelse
+        return error.MissingCodemodeErr;
+    try vt_expect_fg_rgb(&screen.terminal, err_pos.x, err_pos.y, 162, 120, 123);
+    const x_pos = vt_find_codepoint(&screen.terminal, 0x2717) orelse return error.MissingX;
+    try vt_expect_fg_rgb(&screen.terminal, x_pos.x, x_pos.y, 0xd9, 0x85, 0x92);
 
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
@@ -2120,7 +2315,7 @@ fn handshake_u2_footer(peer: std.Io.net.Stream, arena: std.mem.Allocator) !void 
     try testing.expectEqualStrings(notification, &initialized);
 }
 
-test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, tokens, cost, sub, and usage" {
+test "tui u2 footer: 120x40 and 80x24 two-line footer, vcs branch, cost, sub, usage" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
@@ -2160,13 +2355,24 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try handshake_u2_footer(peer, arena);
-    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\"}}");
-    try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_f", "Footer"));
+    try exchange(
+        peer,
+        arena,
+        .@"session/create",
+        "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\"}}",
+    );
+    try exchange(
+        peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, "s_u2_f", "Footer"),
+    );
     try exchange(
         peer,
         arena,
         .@"session/read",
-        "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\"," ++
+            "\"last_seq\":1}," ++
             "\"settings\":[{\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-6\"}," ++
             "{\"key\":\"thinking\",\"value\":\"high\"},{\"key\":\"mode\",\"value\":\"auto\"}]," ++
             "\"stats\":{\"input\":12500,\"output\":1400,\"cache_read\":8000," ++
@@ -2179,7 +2385,8 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
         .@"settings/read",
         "{\"settings\":[{\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-6\"}," ++
             "{\"key\":\"thinking\",\"value\":\"high\"},{\"key\":\"mode\",\"value\":\"auto\"}," ++
-            "{\"key\":\"tools_mode\",\"value\":\"codemode\"},{\"key\":\"theme\",\"value\":\"targino\"}]}",
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+            "{\"key\":\"theme\",\"value\":\"targino\"}]}",
     );
     try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
     try exchange(peer, arena, .@"vcs/status", "{\"kind\":\"git\",\"branch\":\"feat/u2\"}");
@@ -2196,11 +2403,12 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
     // Line 1: ~/proj (feat/u2) + auto chip on #191319 footer surface.
     const cwd_pos = vt_find_ascii(&screen.terminal, "~/proj") orelse return error.MissingCwd;
     try vt_expect_bg_rgb(&screen.terminal, cwd_pos.x, cwd_pos.y, 0x19, 0x13, 0x19);
-    const branch_pos = vt_find_ascii(&screen.terminal, "(feat/u2)") orelse return error.MissingBranch;
+    const branch_pos = vt_find_ascii(&screen.terminal, "(feat/u2)") orelse
+        return error.MissingBranch;
     try vt_expect_fg_rgb(&screen.terminal, branch_pos.x, branch_pos.y, 0x99, 0x54, 0x64);
     try vt_expect_bg_rgb(&screen.terminal, branch_pos.x, branch_pos.y, 0x19, 0x13, 0x19);
 
-    // Line 2: tokens, $0.13 cost, 75%/1.0M warning (#af7c55), wk 26%, and (anthropic) claude-opus-4-6 · high.
+    // Line 2: tokens, $0.13, 75%/1.0M warning (#af7c55), wk 26%, (provider) model · effort.
     try testing.expect(vt_find_ascii(&screen.terminal, "12.5K") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "1.4K") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "R8.0K") != null);
@@ -2210,9 +2418,12 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
     try vt_expect_bg_rgb(&screen.terminal, ctx_pos.x, ctx_pos.y, 0x19, 0x13, 0x19);
     try testing.expect(vt_find_ascii(&screen.terminal, "(anthropic) claude-opus-4-6") != null);
 
-    // Turn completed triggers session/stats + vcs/status refresh: test >90% danger color + (sub) cost (never $?).
-    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
-        "\"session\":\"s_u2_f\",\"seq\":2,\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n");
+    // Turn completed refreshes session/stats + vcs/status: >90% danger + (sub) cost (never $?).
+    try send(
+        peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_u2_f\"," ++
+            "\"seq\":2,\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n",
+    );
     try exchange(
         peer,
         arena,
@@ -2224,14 +2435,15 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
     try wait_for_text_event(&screen, &stream, &pty, &tui, "(sub)");
     try testing.expect(vt_find_ascii(&screen.terminal, "$?") == null);
     try testing.expect(vt_find_ascii(&screen.terminal, "(main)") != null);
-    const danger_ctx = vt_find_ascii(&screen.terminal, "92%/1.0M") orelse return error.MissingDangerCtx;
+    const danger_ctx = vt_find_ascii(&screen.terminal, "92%/1.0M") orelse
+        return error.MissingDangerCtx;
     try vt_expect_fg_rgb(&screen.terminal, danger_ctx.x, danger_ctx.y, 0xd9, 0x85, 0x92);
 
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
 
-    // Part 2: 80x24 with theme = "terminal" uses plain ANSI-16 palette (no RGB fills) and $0.00 before first turn.
+    // Part 2: 80x24 theme = "terminal" uses plain ANSI-16 (no RGB) and $0.00 before first turn.
     {
         var pty80: Pty = undefined;
         try pty80.open(80, 24);
@@ -2257,25 +2469,48 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, toke
         defer peer80.close(io);
 
         try handshake_u2_footer(peer80, arena);
-        try exchange(peer80, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_term\",\"title\":\"Term\",\"status\":\"idle\"}}");
-        try exchange(peer80, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_term", "Term"));
-        try exchange(peer80, arena, .@"session/read", try empty_read_json(arena, "s_u2_term", "Term"));
+        try exchange(
+            peer80,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"s_u2_term\",\"title\":\"Term\",\"status\":\"idle\"}}",
+        );
+        try exchange(
+            peer80,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, "s_u2_term", "Term"),
+        );
+        try exchange(
+            peer80,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, "s_u2_term", "Term"),
+        );
         try exchange(
             peer80,
             arena,
             .@"settings/read",
             "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
-                "{\"key\":\"thinking\",\"value\":\"medium\"},{\"key\":\"mode\",\"value\":\"ask\"}," ++
-                "{\"key\":\"tools_mode\",\"value\":\"codemode\"},{\"key\":\"theme\",\"value\":\"terminal\"}]}",
+                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+                "{\"key\":\"theme\",\"value\":\"terminal\"}]}",
         );
         try exchange(peer80, arena, .@"commands/list", U1_COMMANDS_LIST);
         try exchange(peer80, arena, .@"vcs/status", "{\"kind\":\"git\",\"branch\":\"main\"}");
-        try exchange(peer80, arena, .@"x-ymir/usage", "{\"value\":{\"version\":1,\"state\":\"fresh\",\"windows\":[]}}");
+        try exchange(
+            peer80,
+            arena,
+            .@"x-ymir/usage",
+            "{\"value\":{\"version\":1,\"state\":\"fresh\",\"windows\":[]}}",
+        );
 
         try wait_for_text_event(&screen80, &stream80, &pty80, &tui80, "(main)");
         try testing.expect(vt_find_ascii(&screen80.terminal, "$0.00") != null);
         try testing.expect(vt_find_ascii(&screen80.terminal, "$?") == null);
-        const b80 = vt_find_ascii(&screen80.terminal, "(main)") orelse return error.MissingTermBranch;
+        const b80 = vt_find_ascii(&screen80.terminal, "(main)") orelse
+            return error.MissingTermBranch;
         // Terminal theme keeps default bg and ANSI-16 palette index (never truecolor RGB).
         const b80_style = vt_cell_style(&screen80.terminal, b80.x, b80.y);
         try testing.expect(b80_style.bg_color.value() == .none);
