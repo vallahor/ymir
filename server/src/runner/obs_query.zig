@@ -1328,6 +1328,7 @@ fn execute_procs(
         0,
         scan_truncated,
         .{
+            .row_source = .not_files,
             .where = req.where,
             .select = req.select,
             .group = req.group,
@@ -1481,6 +1482,7 @@ fn execute_diagnostics(
         0,
         scan_truncated,
         .{
+            .row_source = .not_files,
             .where = req.where,
             .select = req.select,
             .group = req.group,

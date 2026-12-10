@@ -1544,6 +1544,7 @@ fn finish_pipeline(
         0,
         truncated,
         .{
+            .row_source = .not_files,
             .where = req.where,
             .select = req.select,
             .group = req.group,

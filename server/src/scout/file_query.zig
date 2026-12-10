@@ -132,7 +132,11 @@ pub const QueryRequest = struct {
     grouped_output: ?bool = null,
 };
 
+/// Where the rows of a table come from; only rows read from files name a file count.
+pub const RowSource = enum { files, not_files };
+
 pub const PipelineSpec = struct {
+    row_source: RowSource = .files,
     where: ?JsonValue = null,
     select: []const []const u8 = &.{},
     group: []const []const u8 = &.{},
@@ -2040,6 +2044,7 @@ pub fn run_pipeline(
         .{
             .inline_bytes_max = bounds.effective_inline_bytes(),
             .body_bytes_max = bounds.effective_body_bytes(),
+            .row_source = pipe.row_source,
         },
     );
 
@@ -2538,6 +2543,7 @@ pub const RenderOptions = struct {
     inline_bytes_max: usize = 0,
     body_bytes_max: usize = 0,
     qid: []const u8 = "",
+    row_source: RowSource = .files,
 };
 
 pub const RenderResult = struct {
@@ -2605,10 +2611,11 @@ pub fn render_toon_bounded(
     const w = &aw.writer;
 
     // sum: summary line
-    w.print(
-        "summary: {d} {s} rows in {d} files",
-        .{ total, table_label, files_scanned },
-    ) catch return error.OutOfMemory;
+    w.print("summary: {d} {s} rows", .{ total, table_label }) catch return error.OutOfMemory;
+    switch (opts.row_source) {
+        .files => w.print(" in {d} files", .{files_scanned}) catch return error.OutOfMemory,
+        .not_files => {},
+    }
     if (truncated) w.writeAll(" (truncated)") catch return error.OutOfMemory;
     w.writeByte('\n') catch return error.OutOfMemory;
 

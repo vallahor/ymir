@@ -1664,3 +1664,22 @@ test "query dispatch: with outside db= fails and names its one use" {
     try testing.expect(batch.failed);
     try testing.expect(std.mem.find(u8, batch.text, "with holds SQL CTEs") != null);
 }
+test "query dispatch: git and obs headers name no file count" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const commits = try fx.coord.query(arena, "{\"from\":\"commits\",\"limit\":1}");
+    try testing.expect(!commits.failed);
+    try testing.expect(std.mem.startsWith(u8, commits.text, "summary: "));
+    try testing.expect(std.mem.find(u8, commits.text, " rows in ") == null);
+    const procs = try fx.coord.query(arena, "{\"from\":\"procs\"}");
+    try testing.expect(!procs.failed);
+    try testing.expect(std.mem.startsWith(u8, procs.text, "summary: 0 procs rows"));
+    try testing.expect(std.mem.find(u8, procs.text, " rows in ") == null);
+
+    // A file-based table keeps its count.
+    const json = try fx.coord.query(arena, "{\"from\":\"json\",\"path\":\"config/settings.json\"}");
+    try testing.expect(std.mem.find(u8, json.text, " json rows in 1 files") != null);
+}
