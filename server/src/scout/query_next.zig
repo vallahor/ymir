@@ -283,6 +283,10 @@ pub const Fault = union(enum) {
     unknown_column: struct { column: ColumnFault, valid: []const []const u8 },
     /// The table reads files and the query names none; the fix adds `path="."`.
     missing_path,
+    /// A `where` operator that the rows do not know; the fix uses the close name, or drops it.
+    unknown_operator: struct { column: []const u8, op: []const u8 },
+    /// An argument of the wrong shape; the fix drops it.
+    bad_arg: []const u8,
 };
 
 /// The error text for `fault` on `obj`: `what` names the fault, and the Next step is `obj`
@@ -305,7 +309,106 @@ pub fn fault_error(
                 try render_call(arena, fixed),
             });
         },
+        .unknown_operator => |bad| {
+            const fixed = try fix_operator(arena, obj, bad.column, bad.op, close_column(
+                bad.op,
+                file_query.WhereOp.ALL_NAMES,
+            ));
+            return std.fmt.allocPrint(arena, "Error: {s}\nNext step: {s}", .{
+                what,
+                try render_call(arena, fixed),
+            });
+        },
+        .bad_arg => |key| {
+            const fixed = try rename_arg(arena, obj, key, null);
+            return std.fmt.allocPrint(arena, "Error: {s}\nNext step: {s}", .{
+                what,
+                try render_call(arena, fixed),
+            });
+        },
     }
+}
+
+/// A copy of `obj` where the operator `op` of `where[column]` becomes `replacement`, or goes
+/// away when `replacement` is null. An empty condition and an empty `where` go away.
+pub fn fix_operator(
+    arena: Allocator,
+    obj: ObjectMap,
+    column: []const u8,
+    op: []const u8,
+    replacement: ?[]const u8,
+) Allocator.Error!ObjectMap {
+    const where = obj.get("where") orelse return obj.clone(arena);
+    if (where != .object) return obj.clone(arena);
+    const condition = where.object.get(column) orelse return obj.clone(arena);
+    if (condition != .object) return obj.clone(arena);
+    const fixed_condition = try rename_arg(arena, condition.object, op, replacement);
+    const fixed_where = if (fixed_condition.count() == 0)
+        try rename_arg(arena, where.object, column, null)
+    else
+        try with_arg(arena, where.object, column, .{ .object = fixed_condition });
+    if (fixed_where.count() == 0) return rename_arg(arena, obj, "where", null);
+    return with_arg(arena, obj, "where", .{ .object = fixed_where });
+}
+
+/// The error for a `from` that names no table of `label`, or no `from`: it names the valid
+/// tables, and its Next step is `obj` with `from` set to the close name or to `fallback`.
+pub fn unknown_source_error(
+    arena: Allocator,
+    label: []const u8,
+    obj: ObjectMap,
+    valid: []const []const u8,
+    fallback: []const u8,
+) Allocator.Error![]const u8 {
+    const from = obj.get("from");
+    const name: ?[]const u8 = if (from) |v| (if (v == .string) v.string else null) else null;
+    const close = if (name) |n| file_query.suggest_closest_name(n, valid) else "";
+    const target = if (close.len > 0) close else fallback;
+    const fixed = try with_arg(arena, obj, "from", .{ .string = target });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (from == null) {
+        w.print("Error: {s}: missing \"from\" table; valid tables: ", .{label}) catch
+            return error.OutOfMemory;
+    } else if (name == null) {
+        w.print("Error: {s}: \"from\" must be a string; valid tables: ", .{label}) catch
+            return error.OutOfMemory;
+    } else if (close.len > 0) {
+        w.print("Error: {s}: unknown table \"{s}\"; did you mean \"{s}\"?", .{
+            label,
+            name.?,
+            close,
+        }) catch return error.OutOfMemory;
+    } else {
+        w.print("Error: {s}: unknown table \"{s}\"; valid tables: ", .{ label, name.? }) catch
+            return error.OutOfMemory;
+    }
+    if (close.len == 0) {
+        for (valid, 0..) |table, index| {
+            if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+            w.writeAll(table) catch return error.OutOfMemory;
+        }
+    }
+    w.print("\nNext step: {s}", .{try render_call(arena, fixed)}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+/// A copy of `obj` without the argument `key` (a qid, or a bad `from`); with no `from` left,
+/// `from` comes first and names `from_default`.
+pub fn without_source(
+    arena: Allocator,
+    obj: ObjectMap,
+    key: []const u8,
+    from_default: []const u8,
+) Allocator.Error!ObjectMap {
+    const rest = try rename_arg(arena, obj, key, null);
+    if (rest.get("from") != null) return rest;
+    var out: ObjectMap = .empty;
+    try out.put(arena, "from", .{ .string = from_default });
+    var it = rest.iterator();
+    while (it.next()) |entry| try out.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    return out;
 }
 
 /// `obj` with the string argument `key` replaced by its close valid name, or removed; null

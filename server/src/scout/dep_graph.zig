@@ -13,6 +13,7 @@ const ts = @import("../syntax/ts.zig");
 const line_finder = @import("line_finder.zig");
 const Stop = @import("../search/stop.zig");
 const file_query = @import("file_query.zig");
+const query_next = @import("query_next.zig");
 
 pub const CellValue = file_query.CellValue;
 pub const Row = file_query.Row;
@@ -70,32 +71,16 @@ pub fn execute_json(
         );
     }
     const obj = request.object;
-    const from_val = obj.get("from") orelse
-        return file_query.fail_result(
-            "Error: dep_graph: missing \"from\" table.\n" ++
-                "Next step: query{from=\"imports\", path=\".\"}",
-        );
-    if (from_val != .string) {
-        return file_query.fail_result(
-            "Error: dep_graph: \"from\" must be a string.\n" ++
-                "Next step: query{from=\"imports\", path=\".\"}",
-        );
-    }
-    const table = std.meta.stringToEnum(GraphTable, from_val.string) orelse {
-        const sug = file_query.suggest_closest_name(from_val.string, GraphTable.ALL_NAMES);
-        if (sug.len > 0) {
-            return file_query.fail_result(try std.fmt.allocPrint(
-                arena,
-                "Error: dep_graph: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
-                    "Next step: query{{from=\"{s}\", path=\".\"}}",
-                .{ from_val.string, sug, sug },
-            ));
-        }
-        return file_query.fail_result(try std.fmt.allocPrint(
+    const table = blk: {
+        if (obj.get("from")) |from_val| if (from_val == .string) {
+            if (std.meta.stringToEnum(GraphTable, from_val.string)) |known| break :blk known;
+        };
+        return file_query.fail_result(try query_next.unknown_source_error(
             arena,
-            "Error: dep_graph: unknown table \"{s}\". Valid tables: imports, callers.\n" ++
-                "Next step: query{{from=\"imports\", path=\".\"}}",
-            .{from_val.string},
+            "dep_graph",
+            obj,
+            GraphTable.ALL_NAMES,
+            "imports",
         ));
     };
 

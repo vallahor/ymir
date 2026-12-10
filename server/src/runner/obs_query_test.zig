@@ -686,6 +686,23 @@ test "obs_query: error-as-prompt for unknown table and missing logs path" {
     try testing.expect(std.mem.find(u8, res_no_path.error_text, "requires \"path\"") != null);
 }
 
+test "query: obs and ymir errors keep the model's own args: obs unknown table" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const req = try parse_json(arena,
+        \\{"from":"log","path":"build.log","limit":5}
+    );
+    const res = try obs_query.execute_json(testing.io, arena, .{}, req, obs_query.DEFAULT_BOUNDS);
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings(
+        "Error: obs_query: unknown table \"log\"; did you mean \"logs\"?\n" ++
+            "Next step: query{from=\"logs\", path=\"build.log\", limit=5}",
+        res.error_text,
+    );
+}
+
 test "obs_query: logs recursive ** glob matches nested subdirectories" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

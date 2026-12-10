@@ -1745,3 +1745,70 @@ test "query: unknown where column on an empty source fails with the column list"
     ));
     try testing.expect(std.mem.endsWith(u8, diff.text, "\nNext step: query{from=\"diff\"}"));
 }
+
+test "query: obs and ymir errors keep the model's own args in Next step" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // A typo in a where operator: the close operator, the rest of the query kept.
+    try write_file(fx.tmp.dir, "logs/build.log", "error: boom\ninfo: ok\n");
+    const op = try fx.coord.query(
+        arena,
+        "{\"from\":\"logs\",\"path\":\"logs/build.log\"," ++
+            "\"where\":{\"msg\":{\"contain\":\"error:\"}},\"limit\":5}",
+    );
+    try testing.expect(op.failed);
+    try testing.expectEqualStrings(
+        "Error: query: unknown operator \"contain\" on \"msg\" in where on logs; valid " ++
+            "operators: eq, ne, in, one_of, any_of, not_in, contains, starts_with, ends_with, " ++
+            "gt, gte, lt, lte\nNext step: query{from=\"logs\", path=\"logs/build.log\", " ++
+            "where={msg={contains=\"error:\"}}, limit=5}",
+        op.text,
+    );
+
+    // A bad agg or where shape: the same query without it.
+    const agg = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\"," ++
+            "\"agg\":{\"n\":{\"avg\":\"depth\"}},\"limit\":3}",
+    );
+    try testing.expect(agg.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        agg.text,
+        "\nNext step: query{from=\"json\", path=\"config/settings.json\", limit=3}",
+    ));
+    const where = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\",\"where\":\"key=port\"}",
+    );
+    try testing.expect(where.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        where.text,
+        "\nNext step: query{from=\"json\", path=\"config/settings.json\"}",
+    ));
+
+    // An unknown qid: the same query without it.
+    const qid = try fx.coord.query(arena, "{\"continue\":\"q99-zz\",\"limit\":5}");
+    try testing.expect(qid.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        qid.text,
+        "\nNext step: query{from=\"runs\", limit=5}",
+    ));
+
+    // A bad partial flag: the same query without it.
+    const partial = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"partial\":\"yes\",\"limit\":2}",
+    );
+    try testing.expect(partial.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        partial.text,
+        "\nNext step: query{from=\"runs\", limit=2}",
+    ));
+}
