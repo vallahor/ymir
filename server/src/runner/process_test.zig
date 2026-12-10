@@ -74,10 +74,10 @@ fn read_subagent_output(file: std.Io.File, needle: []const u8) ![]const u8 {
     return error.NoMatchingSubagentLine;
 }
 
-fn test_git_bare(arena: std.mem.Allocator, root: []const u8, env: *std.process.Environ.Map) !void {
-    const result = try std.process.run(arena, std.testing.io, .{
-        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare", "--template=", root },
-        .environ_map = env,
+fn test_git_bare(arena: std.mem.Allocator, root: []const u8, home: []const u8) !void {
+    const result = try safe_root.run_git(arena, std.testing.io, .{
+        .args = &.{ "init", "-q", "--bare", "--template=", root },
+        .home = home,
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
@@ -335,16 +335,17 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
     var url: [64]u8 = undefined;
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("HOME", try arena.print("{s}/home", .{root}));
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("YMIR_STATE_DIR", try arena.print("{s}/state", .{root}));
-    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
-    try env.put("YMIR_MODEL", "fake/m");
-    try env.put("YMIR_TRUST_ROOTS", root);
-    try env.put(SUBAGENTS_DIR_ENV, try arena.print("{s}/.ymir/local", .{root}));
+    const subagents_dir = try arena.print("{s}/.ymir/local", .{root});
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = "YMIR_TRUST_ROOTS", .value = root },
+        .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
+    };
     const id = "yw_recovery";
     const args: []const []const u8 = &.{
         try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
@@ -380,14 +381,13 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);
     try subagent_db.run_put(db, arena, actor.get(0), id, null);
 
-    const options: std.process.SpawnOptions = .{
+    const options: safe_root.IsolatedSpawnOptions = .{
         .argv = args,
-        .environ_map = &env,
         .cwd = .{ .path = checkout },
         .stdin = .ignore,
         .stdout = .pipe,
     };
-    var first = try std.process.spawn(io, options);
+    var first = try safe_root.spawn_isolated(gpa, io, env_cfg, options);
     defer first.kill(io);
     // The tool line's call also holds the command: wait for its output.
     const output = try read_subagent_output(first.stdout.?, "\"output\":\"  first\\nlast line");
@@ -402,7 +402,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     try actor.receive(.{ .exited = .{ .run = 0, .tool = tool } }, 1_001, &effects);
     try testing.expectEqual(2, actor.get(0).attempts);
     try subagent_db.run_put(db, arena, actor.get(0), id, null);
-    var next = try std.process.spawn(io, options);
+    var next = try safe_root.spawn_isolated(gpa, io, env_cfg, options);
     defer next.kill(io);
     const resumed = try read_subagent_output(next.stdout.?, "\"type\":\"end\"");
     defer gpa.free(resumed);
@@ -444,9 +444,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
         @memcpy(&case_args, args);
         case_args[6] = case_id;
         case_args[10] = try arena.print("{s}/{s}.db", .{ root, case_id });
-        const child = try std.process.run(arena, io, .{
+        const child = try safe_root.run_isolated(arena, io, env_cfg, .{
             .argv = &case_args,
-            .environ_map = &env,
             .cwd = .{ .path = checkout },
             .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
         });
@@ -472,8 +471,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     try testing.expectEqualStrings("user", brief.role);
     try testing.expectEqualStrings("Run the command.", brief.content);
     try testing.expectEqualStrings("user", notice.role);
-    const head = try std.process.run(arena, io, .{
-        .argv = &.{ "git", "-C", checkout, "rev-parse", "--short", "HEAD" },
+    const head = try safe_root.run_git(arena, io, .{
+        .args = &.{ "-C", checkout, "rev-parse", "--short", "HEAD" },
         .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(3), .clock = .awake }) },
     });
     try testing.expect(head.term.success());
@@ -625,22 +624,25 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
     const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(checkout).?;
     try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    var iso = try safe_root.IsolatedRoot.create_private(gpa, io);
+    defer iso.deinit(gpa, io);
+    const cwd = std.Io.Dir.cwd();
     // The hidden path: a dot entry of the home, outside the project, that only its owner
     // can read.
-    try tmp.dir.createDir(io, "home", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
-    try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
-    const hidden = try tmp.dir.realPathFileAlloc(io, "home/.tok", arena);
-    try tmp.dir.createDirPath(io, "home/.ssh");
-    const floor = try arena.print("{s}/.ssh/id_rsa", .{std.fs.path.dirname(hidden).?});
+    const hidden = try arena.print("{s}/.tok", .{iso.home});
+    try cwd.writeFile(io, .{ .sub_path = hidden, .data = "tok_value" });
+    try cwd.setFilePermissions(io, hidden, .fromMode(0o600), .{});
+    try cwd.createDirPath(io, try arena.print("{s}/.ssh", .{iso.home}));
+    const floor = try arena.print("{s}/.ssh/id_rsa", .{iso.home});
     // With msg: the state folder opens. Without: its planner.db is a folder, so the
     // coordination tools (msg among them) do not open.
-    for ([_][]const u8{ "repo/state", "repo/plain" }) |state| {
-        try tmp.dir.createDir(io, state, .default_dir);
-        const settings = try arena.print("{s}/settings.json", .{state});
-        try tmp.dir.writeFile(io, .{ .sub_path = settings, .data = "{\"sandbox\":\"off\"}" });
+    for ([_][]const u8{ "state", "plain" }) |state| {
+        const dir = try arena.print("{s}/{s}", .{ iso.root, state });
+        try cwd.createDir(io, dir, .default_dir);
+        const settings = try arena.print("{s}/settings.json", .{dir});
+        try cwd.writeFile(io, .{ .sub_path = settings, .data = "{\"sandbox\":\"off\"}" });
     }
-    try tmp.dir.createDir(io, "repo/plain/planner.db", .default_dir);
+    try cwd.createDir(io, try arena.print("{s}/plain/planner.db", .{iso.root}), .default_dir);
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, try arena.printSentinel(
         "{s}/.ymir/local/project.db",
@@ -677,16 +679,8 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
         .{ .id = "yw_grant_msg", .state = "state", .has_msg = true },
         .{ .id = "yw_grant_plain", .state = "plain", .has_msg = false },
     };
+    const subagents_dir = try arena.print("{s}/.ymir/local", .{root});
     for (cases) |case| {
-        var env: std.process.Environ.Map = .init(gpa);
-        defer env.deinit();
-        try env.put("HOME", std.fs.path.dirname(hidden).?);
-        try env.put("PATH", "/usr/bin:/bin");
-        try env.put("YMIR_STATE_DIR", try arena.print("{s}/{s}", .{ root, case.state }));
-        try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
-        try env.put("YMIR_MODEL", "fake/m");
-        try env.put("YMIR_TRUST_ROOTS", root);
-        try env.put(SUBAGENTS_DIR_ENV, try arena.print("{s}/.ymir/local", .{root}));
         const row: SubagentRun = .{
             .id = case.id,
             .parent = "sup:s_test",
@@ -694,7 +688,18 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
             .worktree = false,
         };
         try subagent_db.run_put(db, arena, &row, case.id, null);
-        const child = try std.process.run(arena, io, .{
+        const child = try safe_root.run_isolated(arena, io, .{
+            .root = iso.root,
+            .home = iso.home,
+            .tmp = iso.tmp,
+            .state_dir = try arena.print("{s}/{s}", .{ iso.root, case.state }),
+            .extra_env = &.{
+                .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+                .{ .name = "YMIR_MODEL", .value = "fake/m" },
+                .{ .name = "YMIR_TRUST_ROOTS", .value = root },
+                .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
+            },
+        }, .{
             .argv = &.{
                 try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
                 "--run",
@@ -708,7 +713,6 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
                 "--session-db",
                 try arena.print("{s}/{s}.db", .{ root, case.id }),
             },
-            .environ_map = &env,
             .cwd = .{ .path = checkout },
             .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
         });
@@ -741,7 +745,7 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
             "no tool and no script reads or writes it.", .{ floor, floor });
         try testing.expect(std.mem.find(u8, result.content, refused) != null);
     }
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "home/.ssh/id_rsa", .{}));
+    try testing.expectError(error.FileNotFound, cwd.statFile(io, floor, .{}));
     const allowed = try tmp.dir.readFileAlloc(io, "repo/wt/allowed.txt", arena, .limited(64));
     try testing.expectEqualStrings("subagent", allowed);
 }
@@ -833,15 +837,19 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
     const db_path = try paths.project_file(arena, .native, root, .project_db);
     const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
 
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("TMPDIR", temp);
-    try env.put("YMIR_MODEL", "fake/m");
-    try env.put("YMIR_TRUST_ROOTS", root);
-    try env.put(paths.STATE_ENV, state);
-    try env.put(SUBAGENTS_DIR_ENV, try paths.project_file(arena, .native, root, .state));
+    const subagents_dir = try paths.project_file(arena, .native, root, .state);
+    var env_cfg: safe_root.IsolatedEnv = .{
+        .root = fixture,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+        .project = root,
+        .extra_env = &.{
+            .{ .name = "YMIR_MODEL", .value = "fake/m" },
+            .{ .name = "YMIR_TRUST_ROOTS", .value = root },
+            .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
+        },
+    };
 
     if (case == .scheduled or case == .hosted_failure) {
         try dir.createDirPath(io, std.fs.path.dirname(db_path) orelse return error.NoDirectory);
@@ -853,11 +861,11 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
         defer host.deinit();
         var owner_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
         const owner = lifeline.self(io) orelse return error.NoOwner;
-        try env.put(lifeline.OWNER_ENV, owner.write(&owner_buffer));
+        env_cfg.synthetic_owner = owner.write(&owner_buffer);
         if (case == .scheduled) {
             const holder = try host.start("yw_holder", "sup:s_other");
-            try test_claim_subagent(arena, binary, root, &env, holder, CLAIM_SCRIPT, "true");
-            try test_claim_subagent(arena, binary, root, &env, try host.start(
+            try test_claim_subagent(arena, binary, root, env_cfg, holder, CLAIM_SCRIPT, "true");
+            try test_claim_subagent(arena, binary, root, env_cfg, try host.start(
                 "yw_claim",
                 "sup:s_other",
             ), SCHEDULED_CLAIM_SCRIPT, "true|false|" ++
@@ -865,11 +873,11 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
         } else {
             // A live scheduler does not use the runner's planner connection.
             try dir.createDir(io, try arena.print("{s}/planner.db", .{state}), .default_dir);
-            try test_claim_session(arena, binary, root, &env, db_path_z, case);
+            try test_claim_session(arena, binary, root, env_cfg, db_path_z, case);
         }
     } else {
         try testing.expectError(error.FileNotFound, dir.access(io, db_path, .{}));
-        try test_claim_session(arena, binary, root, &env, db_path_z, case);
+        try test_claim_session(arena, binary, root, env_cfg, db_path_z, case);
     }
 }
 
@@ -927,7 +935,7 @@ fn test_claim_session(
     arena: std.mem.Allocator,
     binary: []const u8,
     root: []const u8,
-    env: *std.process.Environ.Map,
+    env_cfg: safe_root.IsolatedEnv,
     db_path: [:0]const u8,
     case: HeadlessClaimCase,
 ) !void {
@@ -944,7 +952,7 @@ fn test_claim_session(
     } else root;
     try driver.start(&.{
         binary, "--run", "--root", standalone_root, "--session", "s_claim", "--backend", "ymir",
-    }, root, env, script);
+    }, root, env_cfg, script);
     defer driver.deinit();
     try driver.read("\"method\":\"runner/ready\"");
     if (case == .missing_alias) try std.Io.Dir.cwd().deleteFile(io, standalone_root);
@@ -978,7 +986,7 @@ fn test_claim_session(
         var host: ClaimTestScheduler = undefined;
         try host.init(db);
         defer host.deinit();
-        try test_claim_subagent(arena, binary, root, env, try host.start(
+        try test_claim_subagent(arena, binary, root, env_cfg, try host.start(
             "yw_claim",
             "sup:s_other",
         ), SCHEDULED_CLAIM_SCRIPT, "true|false|" ++
@@ -1002,7 +1010,7 @@ fn test_claim_subagent(
     arena: std.mem.Allocator,
     binary: []const u8,
     root: []const u8,
-    env: *std.process.Environ.Map,
+    env_cfg: safe_root.IsolatedEnv,
     id: []const u8,
     script: []const u8,
     expected: []const u8,
@@ -1012,7 +1020,7 @@ fn test_claim_subagent(
     try driver.start(&.{
         binary,         "--run", "--subagent", "--session", id, "--cwd", root,
         "--session-db", db_path, "--model",    "fake/m",
-    }, root, env, script);
+    }, root, env_cfg, script);
     defer driver.deinit();
     try driver.read("\"type\":\"end\"");
     try driver.expect_result(arena, expected);
@@ -1032,7 +1040,7 @@ const ClaimTestRunner = struct {
         driver: *ClaimTestRunner,
         args: []const []const u8,
         root: []const u8,
-        env: *std.process.Environ.Map,
+        env_cfg: safe_root.IsolatedEnv,
         script: []const u8,
     ) !void {
         driver.replies = .{
@@ -1044,10 +1052,16 @@ const ClaimTestRunner = struct {
         driver.serving = try io.concurrent(fake.Server.serve, .{ &driver.provider, io, gpa });
         errdefer driver.serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
         var url: [64]u8 = undefined;
-        try env.put("YMIR_PROVIDER_FAKE_URL", driver.provider.url(&url));
-        driver.child = try std.process.spawn(io, .{
+        var extras: [8]safe_root.EnvPair = undefined;
+        @memcpy(extras[0..env_cfg.extra_env.len], env_cfg.extra_env);
+        extras[env_cfg.extra_env.len] = .{
+            .name = "YMIR_PROVIDER_FAKE_URL",
+            .value = driver.provider.url(&url),
+        };
+        var cfg = env_cfg;
+        cfg.extra_env = extras[0 .. env_cfg.extra_env.len + 1];
+        driver.child = try safe_root.spawn_isolated(gpa, io, cfg, .{
             .argv = args,
-            .environ_map = env,
             .cwd = .{ .path = root },
             .stdin = .pipe,
             .stdout = .pipe,
@@ -1128,14 +1142,13 @@ test "runner process: --run exits 0 when its fifo stdin ends" {
     defer stdin_file.close(io);
     var writer: ?std.Io.File = try opening.await(io);
     defer if (writer) |file| file.close(io);
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("YMIR_STATE_DIR", state);
-    try env.put("TMPDIR", temp);
-    try env.put("YMIR_TRUST_ROOTS", root);
-    var child = try std.process.spawn(io, .{
+    var child = try safe_root.spawn_isolated(gpa, io, .{
+        .root = root,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+        .extra_env = &.{.{ .name = "YMIR_TRUST_ROOTS", .value = root }},
+    }, .{
         .argv = &.{
             try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
             "--run",
@@ -1144,7 +1157,6 @@ test "runner process: --run exits 0 when its fifo stdin ends" {
             "--session",
             "s_fifo",
         },
-        .environ_map = &env,
         .cwd = .{ .path = root },
         .stdin = .{ .file = stdin_file },
         .stdout = .pipe,
@@ -1233,23 +1245,23 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
     var url: [64]u8 = undefined;
-    try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("TMPDIR", temp);
-    try env.put("YMIR_STATE_DIR", state);
-    try env.put("YMIR_MODEL", "fake/m");
-    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
-    try env.put("YMIR_TRUST_ROOTS", root);
-    var child = try std.process.spawn(io, .{
+    var child = try safe_root.spawn_isolated(gpa, io, .{
+        .root = root,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+        .extra_env = &.{
+            .{ .name = "YMIR_MODEL", .value = "fake/m" },
+            .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+            .{ .name = "YMIR_TRUST_ROOTS", .value = root },
+        },
+    }, .{
         .argv = &.{
             "/usr/bin/sandbox-exec",                   "-p",        profile,
             try dir.realPathFileAlloc(io, exe, arena), "--run",     "--root",
             root,                                      "--session", "s_seatbelt",
         },
-        .environ_map = &env,
         .cwd = .{ .path = root },
         .stdin = .pipe,
         .stdout = .pipe,
@@ -1288,23 +1300,18 @@ test "runner process: a bare project root is refused before any state is made" {
     const arena = memory.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "bare.git", "home", "state", "tmp" }) |name|
-        try tmp.dir.createDir(io, name, .default_dir);
+    var iso = try safe_root.IsolatedRoot.create(std.testing.allocator, io);
+    defer iso.deinit(std.testing.allocator, io);
+    try tmp.dir.createDir(io, "bare.git", .default_dir);
     const root = try tmp.dir.realPathFileAlloc(io, "bare.git", arena);
     const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", try tmp.dir.realPathFileAlloc(io, "home", arena));
-    try env.put("YMIR_STATE_DIR", try tmp.dir.realPathFileAlloc(io, "state", arena));
-    try env.put("TMPDIR", try tmp.dir.realPathFileAlloc(io, "tmp", arena));
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try test_git_bare(arena, root, &env);
+    try test_git_bare(arena, root, iso.home);
     const output_bytes_max = 4096;
-    const call = try std.process.run(arena, io, .{
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }};
+    const call = try safe_root.run_isolated(arena, io, env_cfg, .{
         .argv = &.{ binary, "--run", "--root", root, "--session", "s_1", "--cwd", root },
         .cwd = .{ .path = root },
-        .environ_map = &env,
         .stdout_limit = .limited(output_bytes_max),
         .stderr_limit = .limited(output_bytes_max),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
@@ -1320,8 +1327,8 @@ test "runner process: a bare project root is refused before any state is made" {
         call.stderr,
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "bare.git/.ymir", .{}));
-    for ([_][]const u8{ "home", "state", "tmp" }) |name| {
-        var dir = try tmp.dir.openDir(io, name, .{ .iterate = true });
+    for ([_][]const u8{ iso.home, iso.state_dir, iso.tmp }) |dir_path| {
+        var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
         defer dir.close(io);
         var entries = dir.iterate();
         try std.testing.expectEqual(null, try entries.next(io));

@@ -94,6 +94,8 @@ pub const IsolatedEnv = struct {
     path: []const u8 = DEFAULT_PATH,
     /// Value for `YMIR_PROC_HARNESS`; null or empty defaults to this process's PID (or `"1"`).
     harness: ?[]const u8 = null,
+    /// Explicit synthetic `YMIR_PROC_OWNER` for lifeline unit tests (never inherited from parent).
+    synthetic_owner: ?[]const u8 = null,
     /// Additional environment entries (forbidden/isolation keys are rejected).
     extra_env: []const EnvPair = &.{},
 };
@@ -262,6 +264,9 @@ pub fn build_isolated_env(
     else
         default_harness_value(&pid_buf);
     try env.put(HARNESS_ENV, harness_val);
+    if (config.synthetic_owner) |owner| {
+        if (owner.len > 0) try env.put(OWNER_ENV, owner);
+    }
     if (comptime state_paths.Os.native == .windows) {
         try env.put("USERPROFILE", config.home);
         try env.put("LOCALAPPDATA", config.home);
@@ -407,13 +412,17 @@ pub const IsolatedRoot = struct {
         const sep: u8 = state_paths.Os.native.separator();
         const home = try gpa.print("{s}{c}h", .{ root, sep });
         errdefer gpa.free(home);
-        const tmp = try gpa.print("{s}{c}t", .{ root, sep });
+        // Nest `tmp` one level deeper (`t/T`) so macOS sandbox profiles granting `dirname(TMPDIR)`
+        // never widen writes onto `root`, `home`, or `state_dir`.
+        const tmp_parent = try gpa.print("{s}{c}t", .{ root, sep });
+        defer gpa.free(tmp_parent);
+        const tmp = try gpa.print("{s}{c}T", .{ tmp_parent, sep });
         errdefer gpa.free(tmp);
         const state_dir = try gpa.print("{s}{c}s", .{ root, sep });
         errdefer gpa.free(state_dir);
         const perms: Io.File.Permissions =
             if (comptime state_paths.Os.native == .windows) .default_dir else .fromMode(0o700);
-        for ([_][]const u8{ home, tmp, state_dir }) |dir| {
+        for ([_][]const u8{ home, tmp_parent, tmp, state_dir }) |dir| {
             Io.Dir.createDirAbsolute(io, dir, perms) catch return error.CannotCreateRoot;
         }
         return .{

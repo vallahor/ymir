@@ -4316,12 +4316,11 @@ fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
     var memory: [1 << 16]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&memory);
     var argv: [12][]const u8 = undefined;
-    argv[0] = "git";
-    argv[1] = "-C";
-    argv[2] = root;
-    @memcpy(argv[3..][0..args.len], args);
-    const result = try std.process.run(fixed.allocator(), io, .{
-        .argv = argv[0 .. 3 + args.len],
+    argv[0] = "-C";
+    argv[1] = root;
+    @memcpy(argv[2..][0..args.len], args);
+    const result = try @import("safe_root").run_git(fixed.allocator(), io, .{
+        .args = argv[0 .. 2 + args.len],
         .stdout_limit = .limited(1 << 12),
         .stderr_limit = .limited(1 << 12),
         .timeout = @import("../subagent/prep.zig").git_deadline(io),
@@ -5232,9 +5231,9 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;

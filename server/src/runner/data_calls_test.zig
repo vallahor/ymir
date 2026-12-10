@@ -706,7 +706,6 @@ test "user request: model drop/reject verifies quoted user message id against se
 fn lane_git(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
-        "git",
         "-C",
         cwd,
         "-c",
@@ -717,7 +716,7 @@ fn lane_git(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]cons
         "commit.gpgsign=false",
     });
     try argv.appendSlice(arena, args);
-    const out = try std.process.run(arena, testing.io, .{ .argv = argv.items });
+    const out = try @import("safe_root").run_git(arena, testing.io, .{ .args = argv.items });
     if (!out.term.success()) return error.GitFailed;
     return std.mem.trimEnd(u8, out.stdout, "\r\n");
 }

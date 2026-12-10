@@ -870,7 +870,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer isolated.deinit(init.gpa, io);
     var extra_env: [1]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
-    if (init.environ_map.get("ZIG_GLOBAL_CACHE_DIR")) |dir| {
+    const zig_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+        if (try common.user_cache_dir(arena, init.environ_map)) |cache| {
+            break :blk try common.join(arena, &.{ cache, "zig" });
+        }
+        break :blk null;
+    };
+    if (zig_cache) |dir| {
         extra_env[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = dir };
         extra_len += 1;
     }

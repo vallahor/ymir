@@ -148,24 +148,15 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     const lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
     const big = try std.fs.path.join(arena, &.{ fixture.project(), "big.txt" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = big, .data = lines });
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", fixture.root());
-    try env.put("TMPDIR", fixture.root());
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
     const git: []const []const []const u8 = &.{
         &.{ "add", "line.txt", "big.txt" },
         &.{ "-c", "user.email=user@example.org", "-c", "user.name=User", "commit", "-m", "Base" },
     };
     for (git) |args| {
-        const argv = try std.mem.concat(arena, []const u8, &.{
-            &.{"/usr/bin/git"},
-            args,
-        });
-        const run = try std.process.run(arena, io, .{
-            .argv = argv,
+        const run = try safe_root.run_git(arena, io, .{
+            .args = args,
             .cwd = .{ .path = fixture.project() },
-            .environ_map = &env,
+            .home = fixture.root(),
             .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
         });
         try testing.expect(run.term.success());
@@ -197,10 +188,10 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try testing.expect(std.mem.find(u8, found.files[0].patch, "-before\n+after\n") != null);
     // Git detects a moved and edited file as a rename (-M): the client lists it.
     const moved = try std.fs.path.join(arena, &.{ fixture.project(), "moved big.txt" });
-    const move = try std.process.run(arena, io, .{
-        .argv = &.{ "/usr/bin/git", "mv", "big.txt", "moved big.txt" },
+    const move = try safe_root.run_git(arena, io, .{
+        .args = &.{ "mv", "big.txt", "moved big.txt" },
         .cwd = .{ .path = fixture.project() },
-        .environ_map = &env,
+        .home = fixture.root(),
         .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
     });
     try testing.expect(move.term.success());

@@ -81,12 +81,8 @@ const Rig = struct {
 };
 
 fn git_run(io: Io, gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.append(gpa, "git");
-    try argv.appendSlice(gpa, args);
-    const out = try std.process.run(gpa, io, .{
-        .argv = argv.items,
+    const out = try @import("safe_root").run_git(gpa, io, .{
+        .args = args,
         .cwd = .{ .path = cwd },
     });
     defer gpa.free(out.stdout);
@@ -102,8 +98,8 @@ fn git_branch_exists(
 ) !bool {
     const ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{branch_name});
     defer gpa.free(ref);
-    const out = try std.process.run(gpa, io, .{
-        .argv = &.{ "git", "rev-parse", "--verify", "--quiet", ref },
+    const out = try @import("safe_root").run_git(gpa, io, .{
+        .args = &.{ "rev-parse", "--verify", "--quiet", ref },
         .cwd = .{ .path = cwd },
     });
     defer gpa.free(out.stdout);

@@ -4867,10 +4867,10 @@ fn run_git_fixture(
     args: []const []const u8,
 ) !void {
     var argv: [12][]const u8 = undefined;
-    argv[0..3].* = .{ "git", "-C", cwd };
-    @memcpy(argv[3..][0..args.len], args);
-    const res = try std.process.run(arena, io, .{
-        .argv = argv[0 .. 3 + args.len],
+    argv[0..2].* = .{ "-C", cwd };
+    @memcpy(argv[2..][0..args.len], args);
+    const res = try @import("safe_root").run_git(arena, io, .{
+        .args = argv[0 .. 2 + args.len],
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });
@@ -5160,8 +5160,8 @@ test "disk and remove: trailing-space symlink component is resolved once by the 
 
     // Listed worktree whose real name ends in a space, with a symlink `wt_ok ` -> `../wt `.
     const wt_space_arg = "../wt ";
-    const add_wt = try std.process.run(arena, io, .{
-        .argv = &.{ "git", "-C", dirs.repo, "worktree", "add", "-b", "wt-space", wt_space_arg },
+    const add_wt = try @import("safe_root").run_git(arena, io, .{
+        .args = &.{ "-C", dirs.repo, "worktree", "add", "-b", "wt-space", wt_space_arg },
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, add_wt.term);
     try tmp.dir.createDirPath(io, "wt /.zig-cache");

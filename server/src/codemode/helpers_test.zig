@@ -3075,18 +3075,16 @@ fn git_env(arena: Allocator, root: []const u8) Allocator.Error!std.process.Envir
 
 /// No inherited Git directory, config, hooks, author, or user home.
 fn private_shell(arena: Allocator, root: []const u8, command: []const u8) !Result {
-    const r = try std.process.run(arena, testing.io, .{
-        .argv = &.{
-            "/usr/bin/env",
-            "-i",
-            "PATH=/usr/bin:/bin",
-            "GIT_CONFIG_NOSYSTEM=1",
-            "LC_ALL=C",
-            try arena.print("HOME={s}", .{root}),
-            "/bin/sh",
-            "-c",
-            command,
-        },
+    const safe_root = @import("safe_root");
+    var iso = try safe_root.IsolatedRoot.create(testing.allocator, testing.io);
+    defer iso.deinit(testing.allocator, testing.io);
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{
+        .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" },
+        .{ .name = "LC_ALL", .value = "C" },
+    };
+    const r = try safe_root.run_isolated(arena, testing.io, env_cfg, .{
+        .argv = &.{ "/bin/sh", "-c", command },
         .cwd = .{ .path = root },
         .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
     });
@@ -4947,30 +4945,48 @@ const ShellFixtureCatalog = struct {
             "";
         // Put this build's zig folder first on PATH: a zig shim on PATH (e.g. asdf) fails
         // silently when the gate overrides HOME to a private directory.
-        var env_map = testing.environ.createMap(self.arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                self.result = .{ .text = @errorName(err), .failed = true };
-                return @fromBackingInt(1);
-            },
+        const safe_root = @import("safe_root");
+        var iso = safe_root.IsolatedRoot.create(testing.allocator, testing.io) catch |err| {
+            self.result = .{ .text = @errorName(err), .failed = true };
+            return @fromBackingInt(1);
         };
-        _ = env_map.swapRemove("ZIG_LOCAL_CACHE_DIR");
-        _ = env_map.swapRemove("ZIG_PROGRESS");
+        defer iso.deinit(testing.allocator, testing.io);
+        var path_val: []const u8 = safe_root.DEFAULT_PATH;
+        var extra_buf: [2]safe_root.EnvPair = undefined;
+        var extra_len: usize = 0;
+        if (testing.environ.createMap(self.arena)) |parent_env| {
+            if (parent_env.get("PATH")) |p| path_val = p;
+            const zig_cache = parent_env.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+                if (parent_env.get("XDG_CACHE_HOME")) |xdg| {
+                    if (xdg.len > 0) break :blk try std.fs.path.join(self.arena, &.{ xdg, "zig" });
+                }
+                if (parent_env.get("HOME")) |h| {
+                    if (h.len > 0) {
+                        break :blk try std.fs.path.join(self.arena, &.{ h, ".cache", "zig" });
+                    }
+                }
+                break :blk null;
+            };
+            if (zig_cache) |dir| {
+                extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = dir };
+                extra_len += 1;
+            }
+        } else |err| std.log.debug("shell fixture env: {t}", .{err});
         if (std.fs.path.dirname(@import("build_options").zig_exe)) |zig_dir| {
             if (zig_dir.len > 0) {
-                const old_path = env_map.get("PATH") orelse "";
                 const sep = [_]u8{std.fs.path.delimiter};
-                const next_path = if (old_path.len > 0)
-                    try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ zig_dir, sep, old_path })
+                path_val = if (path_val.len > 0)
+                    try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ zig_dir, sep, path_val })
                 else
                     zig_dir;
-                try env_map.put("PATH", next_path);
             }
         }
-        const proc = std.process.run(self.arena, testing.io, .{
+        var env_cfg = iso.env();
+        env_cfg.path = path_val;
+        env_cfg.extra_env = extra_buf[0..extra_len];
+        const proc = safe_root.run_isolated(self.arena, testing.io, env_cfg, .{
             .argv = &.{ "/bin/sh", "-c", command },
             .cwd = .{ .path = self.cwd },
-            .environ_map = &env_map,
             .stdout_limit = .limited(256 * 1024),
             .stderr_limit = .limited(256 * 1024),
         }) catch |err| switch (err) {
@@ -5010,11 +5026,8 @@ const ShellFixtureCatalog = struct {
 };
 
 fn fixture_git(arena: Allocator, cwd: []const u8, args: []const []const u8) !void {
-    const argv = try arena.alloc([]const u8, args.len + 1);
-    argv[0] = "git";
-    @memcpy(argv[1..], args);
-    const out = try std.process.run(arena, testing.io, .{
-        .argv = argv,
+    const out = try @import("safe_root").run_git(arena, testing.io, .{
+        .args = args,
         .cwd = .{ .path = cwd },
     });
     if (!out.term.success()) return error.GitFailed;
