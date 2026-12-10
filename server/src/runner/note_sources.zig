@@ -34,9 +34,6 @@ pub const Focus = struct {
     clock: Clock,
     io: std.Io,
     cwd: []const u8,
-    /// The `focus` paths of `<cwd>/.ymir/notes.json` join the note; false: the working tree is
-    /// not trusted, so none.
-    notes: bool = true,
     /// The drift lines for the host: the agent's thread writes them, the runner's loop sends.
     drift: DriftLines = .{},
 };
@@ -417,10 +414,7 @@ fn focus_note(
     calls: []const notes.Call,
 ) Allocator.Error![]const u8 {
     const focus = if (from(context).focus) |*focus| focus else return "";
-    const always = if (focus.notes)
-        try project_notes.load_focus(arena, focus.io, focus.cwd)
-    else
-        &.{};
+    const always = try project_notes.load_focus(arena, focus.io, focus.cwd);
     var drifts: std.ArrayList(FocusState.Drift) = .empty;
     const line = try focus.state.note(
         arena,

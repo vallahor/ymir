@@ -1216,52 +1216,6 @@ test "policy gate: mode ask omits rule line; what picks command, path, or argume
     try testing.expectEqualStrings("not json", try what_of(arena, "not json"));
 }
 
-test "policy gate: untrusted local settings narrows: deny applies, allow does not" {
-    var clock: FakeClock = .{ .wall = 5 };
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const settings_files = @import("../settings/files.zig");
-    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local");
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "repo/.ymir/local/settings.json",
-        .data = "{\"mode\":\"ask\",\"policy\":{\"rules\":[{\"deny\":\"exec rm *\"}," ++
-            "{\"allow\":\"exec curl *\"}]}}",
-    });
-    const loaded = try settings_files.load(
-        arena,
-        testing.io,
-        tmp.dir,
-        .{ .local = "repo/.ymir/local/settings.json" },
-        .untrusted,
-    );
-    const policy = try load_settings(
-        testing.allocator,
-        &loaded.stack,
-        .{ .workspace = "/p", .project = "/p" },
-        null,
-        .main,
-        null,
-    );
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
-    defer gate.deinit();
-    // The narrower mode applies too.
-    try testing.expectEqual(layers.Mode.ask, gate.policy.mode);
-    const seam = gate.agent_gate();
-    try testing.expect(seam.check(.{
-        .id = "c1",
-        .name = "bash",
-        .args = "{\"command\":\"rm -rf x\"}",
-    }) == .deny);
-    try testing.expect(seam.check(.{
-        .id = "c2",
-        .name = "bash",
-        .args = "{\"command\":\"curl example.com\"}",
-    }) == .ask);
-}
-
 test "policy gate: a subagent's ask is a deny" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(

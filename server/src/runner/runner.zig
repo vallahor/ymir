@@ -62,7 +62,6 @@ const Continuation = @import("continuation.zig");
 const oracle_module = @import("../subagent/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
-const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Procs = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
@@ -112,7 +111,6 @@ out: *std.Io.Writer,
 agent: Agent,
 grants: agent_module.GrantSink,
 policy: agent_module.PolicySink,
-trust: agent_module.TrustSink,
 reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
 subagent: bool = false,
@@ -138,13 +136,7 @@ settings_files: files.Files,
 state_db_named: bool,
 /// Copies of `Options.checks_files`, in `settings_arena`.
 checks_files: []const []const u8 = &.{},
-/// The invocation grant, reported in session/read while this runner lives.
-invocation_root: ?[]const u8 = null,
-/// `Options.untrusted_root`, in `settings_arena`.
-untrusted_root: ?[]const u8 = null,
 settings_arena: std.heap.ArenaAllocator,
-/// `Options.trust_hosts`, in `settings_arena`.
-trust_hosts: ?[]const []const u8 = null,
 settings_rev: i64 = 0,
 /// The settings in force. A reload or a write builds a whole new set in a new arena and
 /// swaps it in, so every reader (a turn too) sees the old set or the new one, never a mix.
@@ -444,9 +436,6 @@ const FIND_RETRY_AFTER_MS: i64 = 500;
 const SKILL_COMMAND = "/ymir-skill ";
 /// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
 const SKILL_OFF_COMMAND = "/ymir-skill-off ";
-/// `/ymir-trust` as a whole `turn/start` text: the user trusts the session's working tree
-/// (settings/trust.zig). No turn and no user item; the reply has item "".
-const TRUST_COMMAND = "/ymir-trust";
 /// The app's Continue: the held mail starts its turn, as the mail watch would have.
 const CONTINUE_COMMAND = "/ymir-continue";
 /// The app's Compress (`/ymir-vault fold`: an app before 11/13): the fold now when idle,
@@ -552,8 +541,6 @@ pub const Options = struct {
     grants: agent_module.GrantSink = .none,
     /// Where each new set of settings in force goes (the policy gate); none: the policy stays.
     policy: agent_module.PolicySink = .none,
-    /// Where `/ymir-trust` goes after the store recorded the tree; none: no file loads more.
-    trust: agent_module.TrustSink = .none,
     /// Where reload_settings{} reads the skills and the MCP servers again; none: neither.
     reload: agent_module.ReloadSink = .none,
     /// session.db in another place than the session folder (a subagent run's); null: the
@@ -605,13 +592,6 @@ pub const Options = struct {
     state_root: []const u8 = "",
     /// Serves the subagent approvals this session holds; null: none.
     approvals: ?approval_module.Server = null,
-    /// The working-tree root when the tree is not trusted (settings/trust.zig): the shared
-    /// settings file only narrows and commands/list lists no skills of the tree. Null: trusted.
-    untrusted_root: ?[]const u8 = null,
-    invocation_root: ?[]const u8 = null,
-    /// The `net_allow` hosts of the shared settings file that the user accepted with the
-    /// trust; null: every host. Not read while the tree is untrusted.
-    trust_hosts: ?[]const []const u8 = null,
     /// YMIR_STATE_DB names the user's ymir.db (`names_state_db`); false: settings/write
     /// refuses the global scope.
     state_db_named: bool = true,
@@ -883,7 +863,6 @@ pub fn open(
         .price_source = options.price_source,
         .grants = options.grants,
         .policy = options.policy,
-        .trust = options.trust,
         .reload = options.reload,
         .backend_sink = options.backend_sink,
         .subagent = options.subagent,
@@ -924,14 +903,6 @@ pub fn open(
             try runner.settings_arena.allocator().dupe(u8, from);
         runner.checks_files = checks_files;
     }
-    if (options.invocation_root) |tree|
-        runner.invocation_root = try runner.settings_arena.allocator().dupe(u8, tree);
-    if (options.untrusted_root) |tree|
-        runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
-    if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(
-        runner.settings_arena.allocator(),
-        hosts,
-    );
     {
         var read_arena: std.heap.ArenaAllocator = .init(gpa);
         defer read_arena.deinit();
@@ -1118,15 +1089,6 @@ fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{O
     const File = struct { id: []const u8 = "" };
     const file = codec.decode(File, arena, text, null) catch return gpa.dupe(u8, "");
     return gpa.dupe(u8, file.id);
-}
-
-fn dupe_all(
-    arena: std.mem.Allocator,
-    from: []const []const u8,
-) error{OutOfMemory}![]const []const u8 {
-    const out = try arena.alloc([]const u8, from.len);
-    for (out, from) |*to, text| to.* = try arena.dupe(u8, text);
-    return out;
 }
 
 fn copy_files(arena: std.mem.Allocator, from: files.Files) error{OutOfMemory}!files.Files {
@@ -1772,11 +1734,7 @@ pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
         "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":",
     );
     try codec.write_string(runner.out, runner.session_id);
-    try runner.out.print(",\"last_seq\":{d},\"trusted\":{},\"hosts\":", .{
-        runner.writer.last_seq, runner.untrusted_root == null,
-    });
-    try trust_module.write_hosts(runner.out, runner.trust_hosts);
-    try runner.out.writeAll("}}\n");
+    try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
 }
 
 // Events
@@ -4703,17 +4661,10 @@ fn model_settings(
     try codec.write_string(w, runner.session_id);
     const thinking = layers.thinking_in_force(&runner.settings.stack, runner.run_thinking);
     try w.print(
-        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\",\"workspaceTrust\":{{\"root\":",
+        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\"," ++
+            "\"workspaceTrust\":{{\"root\":\"\",\"trusted\":true}}}}",
         .{ thinking.level, thinking.source },
     );
-    try codec.write_string(w, runner.untrusted_root orelse runner.invocation_root orelse "");
-    try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
-    const pending = try runner.pending_hosts(arena);
-    if (pending.len > 0) {
-        try w.writeAll(",\"x-ymir/hosts_pending\":");
-        try codec.encode(w, pending);
-    }
-    try w.writeAll("}}");
     return .{ .model = model.written(), .state = state.written() };
 }
 
@@ -5737,9 +5688,6 @@ fn turn_start(
         if (std.mem.startsWith(u8, input.text, SKILL_OFF_COMMAND)) {
             return runner.skill_command(arena, message, true, input.text[SKILL_OFF_COMMAND.len..]);
         }
-        if (std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), TRUST_COMMAND)) {
-            return runner.trust_command(arena, message);
-        }
         if (std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), RELOAD_COMMAND)) {
             return runner.reload_command(arena, message);
         }
@@ -6036,131 +5984,6 @@ fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
         ),
         .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
     }, null);
-}
-
-/// `/ymir-trust`, idle only: the trust store records the session's working tree with the
-/// hosts of its shared settings file. The shared settings file then applies whole,
-/// commands/list lists the tree's skills and the next request has its instruction files
-/// (the trust sink). A trusted tree with no pending hosts changes nothing. The sandbox's
-/// host list is built at the session start: new hosts reach the shell from the next one.
-fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const handled: protocol.TurnStartResult = .{
-        .item = "",
-        .queued = false,
-        .seq = runner.writer.last_seq,
-    };
-    const was_untrusted = runner.untrusted_root != null;
-    if (!was_untrusted and
-        (try runner.pending_hosts(arena)).len == 0) return runner.reply(message.id, handled);
-    if (runner.busy() or runner.user_command != null) return runner.reply_kind(
-        message.id,
-        .conflict,
-        "busy: trust the working tree when the agent is idle",
-    );
-    if (runner.state_root.len == 0) return runner.reply_kind(
-        message.id,
-        .unsupported,
-        "workspace trust: the session has no state folder",
-    );
-    const store_path = try std.fs.path.join(
-        arena,
-        &.{ runner.state_root, trust_module.STORE_FILE },
-    );
-    const folder = runner.untrusted_root orelse runner.root;
-    const recorded = trust_module.trust(
-        arena,
-        runner.io,
-        store_path,
-        folder,
-        runner.clock.wall_ms() * std.time.ns_per_ms,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |other| return runner.reply_kind(message.id, .internal, try arena.print(
-            "workspace trust: the store did not record the tree: {t}",
-            .{other},
-        )),
-    };
-    const trusted: agent_module.TrustSink.Trusted = if (was_untrusted)
-        try runner.trust.trusted()
-    else
-        .{ .loaded = .{ .hosts = recorded.hosts } };
-    const loaded = switch (trusted) {
-        .loaded => |ready| ready,
-        // The launch folder's tree is not the recorded one and has no trust yet: the session
-        // stays untrusted and names that tree, which the next /ymir-trust records.
-        .untrusted => |tree| {
-            runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
-            return runner.reply(message.id, handled);
-        },
-    };
-    runner.untrusted_root = null;
-    // The session's effective hosts, not those of the tree that this call recorded.
-    runner.trust_hosts = if (loaded.hosts) |hosts|
-        try dupe_all(runner.settings_arena.allocator(), hosts)
-    else
-        null;
-    const checks_files = loaded.checks_files;
-    // Also when the tree was trusted already: the accepted hosts can be new.
-    try runner.out.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":",
-    );
-    try trust_module.write_hosts(runner.out, runner.trust_hosts);
-    try runner.out.writeAll("}}\n");
-    if (checks_files.len > 0) {
-        const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
-        for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(
-            u8,
-            from,
-        );
-        runner.checks_files = kept;
-    }
-    // The shared settings file applies whole from now on; a bad file keeps the set in force.
-    switch (try runner.reload_checked(arena)) {
-        // The files are the same, the set in force is not: a new revision.
-        .changed => |changed| if (!changed.any) {
-            runner.settings_rev += 1;
-        },
-        .refused => |text| _ = try runner.publish(
-            .@"status.updated",
-            null,
-            null,
-            null,
-            protocol.StatusUpdatedData{
-                .busy = false,
-                .status_line = text,
-                .@"x-ymir/status_key" = "settings",
-                .@"x-ymir/level" = .warning,
-            },
-            null,
-        ),
-    }
-    try runner.reply(message.id, handled);
-}
-
-/// The `net_allow` hosts of the shared settings file that do not apply for want of the
-/// trust: all of them in an untrusted tree, else those not accepted with the trust.
-fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []const u8 {
-    const text = runner.settings.raw.values.get(.project_shared).get("net_allow") orelse
-        return &.{};
-    const hosts = std.json.parseFromSliceLeaky(
-        []const []const u8,
-        arena,
-        text,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return &.{},
-    };
-    const read = hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
-    if (runner.untrusted_root != null) return read;
-    const accepted = runner.trust_hosts orelse return &.{};
-    var pending: std.ArrayList([]const u8) = .empty;
-    for (read) |host| {
-        for (accepted) |known| {
-            if (std.mem.eql(u8, known, host)) break;
-        } else try pending.append(arena, host);
-    }
-    return pending.items;
 }
 
 // File undo
@@ -8823,7 +8646,6 @@ fn build_settings(
         arena,
         try raw.copy(arena),
         runner.settings_files,
-        runner.shared_trust(),
     );
     const texts = try languages_module.texts_of(arena, &loaded.stack);
     if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
@@ -9096,14 +8918,9 @@ const Reloaded = union(enum) {
 
 /// Reads and checks every layer, then puts the new set in force at once, or keeps the
 /// whole set in force when a file does not parse or a value is refused.
-/// The trust that narrows the shared settings file.
-fn shared_trust(runner: *const Runner) layers.Tree {
-    return if (runner.untrusted_root == null) .{ .trusted = runner.trust_hosts } else .untrusted;
-}
-
 fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
     const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
-    const checked = try files.build(arena, raw, runner.settings_files, runner.shared_trust());
+    const checked = try files.build(arena, raw, runner.settings_files);
     if (checked.bad.len > 0) {
         var text: std.Io.Writer.Allocating = .init(arena);
         try text.writer.writeAll("settings not reloaded, the settings in force stay: ");
@@ -9196,8 +9013,7 @@ fn reload_summary(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
             }
         },
     }
-    const work = if (runner.untrusted_root == null) runner.work else "";
-    const skills = try runner.reload.skills(work);
+    const skills = try runner.reload.skills(runner.work);
     try w.print("\nskills: {d} (before: {d})", .{ skills.after, skills.before });
     const checks = try checks_config.load(arena, runner.io, runner.checks_files);
     if (checks.problems.len > 0) try w.print("\n{s}", .{checks.problems});
@@ -9370,7 +9186,6 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         for (members.items) |member| {
             if (!wanted(params.keys, member.key)) continue;
             // The create-only key is never a setting: a layer file that holds it is refused.
-            if (std.meta.stringToEnum(table.CreateKey, member.key) != null) continue;
             try out.append(
                 arena,
                 .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
@@ -10254,16 +10069,11 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         .description = "ymir's own agent: the security mode is enforced here",
         .source = "extension",
     }, .{
-        .name = TRUST_COMMAND[1..],
-        .description = "trust this working tree: load its AGENTS.md, skills and checks",
-        .source = "extension",
-    }, .{
         .name = RELOAD_COMMAND[1..],
         .description = "read settings, skills, checks, plugins and MCP servers again",
         .source = "extension",
     } };
-    const work = if (runner.untrusted_root == null) runner.work else "";
-    const skills = try skills_module.list(arena, runner.io, work, runner.home);
+    const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
     if (runner.skills) |context| context.mark_loaded(skills);
     try runner.reply(
         message.id,
@@ -10333,11 +10143,10 @@ fn store_settings(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
-                const work = if (runner.untrusted_root == null) runner.work else "";
                 const discovered = skills_module.list(
                     arena,
                     runner.io,
-                    work,
+                    runner.work,
                     runner.home,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,

@@ -78,7 +78,6 @@ memory: std.heap.ArenaAllocator,
 mutex: Io.Mutex = .init,
 user_file: [PATH_BYTES_MAX]u8 = undefined,
 user_file_len: u16 = 0,
-trusted: bool = true,
 stamps: ?[2]Stamp = null,
 data: Data = .{},
 reported: bool = false,
@@ -96,12 +95,11 @@ pub fn deinit(roots: *LibraryRoots) void {
     roots.* = undefined;
 }
 
-pub fn configure(roots: *LibraryRoots, user_file: []const u8, trusted: bool) void {
+pub fn configure(roots: *LibraryRoots, user_file: []const u8) void {
     const io = roots.options.io;
     roots.mutex.lockUncancelable(io);
     defer roots.mutex.unlock(io);
     roots.set_file_locked(user_file);
-    roots.trusted = trusted;
 }
 
 pub fn set_file(roots: *LibraryRoots, user_file: []const u8) void {
@@ -117,13 +115,6 @@ fn set_file_locked(roots: *LibraryRoots, user_file: []const u8) void {
     if (std.mem.findScalar(u8, user_file, 0) != null) return;
     @memcpy(roots.user_file[0..user_file.len], user_file);
     roots.user_file_len = @intCast(user_file.len);
-}
-
-pub fn trust(roots: *LibraryRoots) void {
-    const io = roots.options.io;
-    roots.mutex.lockUncancelable(io);
-    defer roots.mutex.unlock(io);
-    roots.trusted = true;
 }
 
 pub const Parts = struct { name: []const u8, relative: []const u8 };
@@ -358,7 +349,7 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         try std.fs.path.join(arena, &.{ options.home, CONFIG_FILE })
     else
         "";
-    const project = if (roots.trusted and options.project_file_at_start)
+    const project = if (options.project_file_at_start)
         try std.fs.path.join(arena, &.{ options.cwd, CONFIG_FILE })
     else
         "";

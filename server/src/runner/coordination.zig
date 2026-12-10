@@ -147,8 +147,6 @@ pub const Options = struct {
     session_db: []const u8 = "",
     /// Global settings file path for cross-session lock checks; null: none.
     global_settings: ?[]const u8 = null,
-    /// Trust state of the project working tree.
-    tree: settings_layers.Tree = .{ .trusted = null },
     /// Append the deterministic handoff packet after a resume note when true.
     handoff_on_resume: bool = false,
 };
@@ -205,7 +203,6 @@ pub fn open(
             .session_db = options.session_db,
             .root = options.root,
             .global_settings = options.global_settings,
-            .tree = options.tree,
             .io = io,
             .peer_resolver = .{
                 .context = coordination,
@@ -12202,7 +12199,6 @@ const subagent_module = @import("../subagent/subagent.zig");
 const PathResolveError = std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError;
 
 const PathRefusal = union(enum) {
-    untrusted,
     outside: []const u8,
     unresolvable: struct {
         path: []const u8,
@@ -12224,7 +12220,6 @@ const PathRefusal = union(enum) {
 
     fn format(refusal: PathRefusal, arena: Allocator) Allocator.Error![]const u8 {
         return switch (refusal) {
-            .untrusted => "workflow.run: untrusted working tree: cannot read program file",
             .outside => |path| arena.print(
                 "workflow.run: path must be a readable file inside the workspace: {s}",
                 .{path},
@@ -12312,9 +12307,6 @@ fn read_workflow_file(
     arena: Allocator,
     path_str: []const u8,
 ) Allocator.Error!WorkflowFile {
-    if (coordination.coordinator.tree == .untrusted) {
-        return .{ .err = .untrusted };
-    }
     const workspace = if (coordination.coordinator.caller.cwd.len > 0)
         coordination.coordinator.caller.cwd
     else
@@ -12522,10 +12514,6 @@ pub fn workflow_call(
             } else if (name_opt) |name_val| {
                 if (name_val != .string or name_val.string.len == 0) return .{
                     .text = try arena.print("{s}: name must be a non-empty string", .{fn_name}),
-                    .failed = true,
-                };
-                if (coordination.coordinator.tree == .untrusted) return .{
-                    .text = try PathRefusal.format(.untrusted, arena),
                     .failed = true,
                 };
                 const path_res = try project_workflows.resolve_project_workflow_path(
@@ -14888,7 +14876,6 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
     try env.put("YMIR_STATE_DIR", try arena.print("{s}/state", .{root}));
     try env.put("YMIR_SUBAGENTS_DIR", try arena.print("{s}/.ymir/local", .{root}));
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
-    try env.put("YMIR_TRUST_ROOTS", root);
     const init = try std.process.run(arena, io, .{
         .argv = &.{ "git", "init", "-q", "--template=" },
         .cwd = .{ .path = root },
@@ -21127,18 +21114,6 @@ test "runner coordination: workflow.run W2 refuses invalid path, cap, policy, tr
         r_deny.text,
     );
 
-    // 5. Untrusted tree refuses (golden).
-    coordination.coordinator.tree = .untrusted;
-    const r_untrusted = try coordination.workflow_call(
-        arena,
-        "{\"action\":\"run\",\"path\":\"ok.lua\"}",
-    );
-    try testing.expect(r_untrusted.failed);
-    try testing.expectEqualStrings(
-        "workflow.run: untrusted working tree: cannot read program file",
-        r_untrusted.text,
-    );
-
     // None of the refusals created a run row.
     const runs = try db_module.run_load_all(coordination.db, arena);
     try testing.expectEqual(@as(usize, 0), runs.len);
@@ -22003,12 +21978,6 @@ test "runner coordination: workflow.start loads named project workflows and refu
     );
     try testing.expect(r_missing.failed);
     try testing.expect(std.mem.find(u8, r_missing.text, ".ymir/workflows/") != null);
-
-    // 7. Rejects untrusted tree.
-    main.coordinator.tree = .untrusted;
-    const r_untrusted = try main.workflow_call(arena, "{\"action\":\"start\",\"name\":\"ship\"}");
-    try testing.expect(r_untrusted.failed);
-    try testing.expect(std.mem.find(u8, r_untrusted.text, "untrusted") != null);
 }
 
 test "runner coordination: workflow.start idempotency, revision pin, and cap" {

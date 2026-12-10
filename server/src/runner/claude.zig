@@ -154,8 +154,7 @@ pub fn permission_mode_of(mode: policy_layers.Mode, bypass_off: bool) Permission
 }
 
 /// The argv of the claude child, in Claude's flag order. `exe`: the program; `settings`: the
-/// settings file (empty: none); `bypass_off`: the settings disable the bypass mode;
-/// `tree_trusted`: false reads only the user's settings and no MCP config of the tree.
+/// settings file (empty: none); `bypass_off`: the settings disable the bypass mode.
 pub fn claude_argv(
     buffer: *[ARGV_MAX][]const u8,
     exe: []const u8,
@@ -164,7 +163,6 @@ pub fn claude_argv(
     mode: ?PermissionMode,
     model: []const u8,
     resume_id: []const u8,
-    tree_trusted: bool,
 ) []const []const u8 {
     var list: std.ArrayList([]const u8) = .initBuffer(buffer);
     list.appendSliceAssumeCapacity(&.{
@@ -179,10 +177,6 @@ pub fn claude_argv(
         "--permission-prompt-tool",
         "stdio",
     });
-    // An untrusted tree's project and local Claude settings (their hooks run commands), its
-    // CLAUDE.md and its .mcp.json do not load.
-    if (!tree_trusted)
-        list.appendSliceAssumeCapacity(&.{ "--setting-sources", "user", "--strict-mcp-config" });
     if (settings.len > 0) list.appendSliceAssumeCapacity(&.{ "--settings", settings });
     if (!bypass_off) list.appendAssumeCapacity("--allow-dangerously-skip-permissions");
     if (mode) |value| list.appendSliceAssumeCapacity(&.{ "--permission-mode", @tagName(value) });
@@ -703,9 +697,6 @@ pub const ClaudeAgent = struct {
     settings: []u8 = &.{},
     bypass_off: bool = false,
     mode: ?PermissionMode = null,
-    /// The session's working tree is trusted: the child reads all of Claude's setting sources.
-    /// False: only the user's (`trust_tree` ends it).
-    tree_trusted: bool = true,
     model: std.ArrayList(u8) = .empty,
     /// The model of Claude's last init line: the one it runs when `model` is empty.
     init_model: std.ArrayList(u8) = .empty,
@@ -819,14 +810,6 @@ pub const ClaudeAgent = struct {
     pub fn open(claude: *ClaudeAgent) error{OutOfMemory}!void {
         if (claude.live or claude.start_failure != null) return;
         claude.start_failure = try claude.start_child();
-    }
-
-    /// The working tree became trusted (`/ymir-trust`, idle only): the idle child ends, so the
-    /// next start (the next turn's open) reads all of Claude's setting sources and resumes
-    /// Claude's session.
-    pub fn trust_tree(claude: *ClaudeAgent) void {
-        claude.tree_trusted = true;
-        claude.close();
     }
 
     /// Ends the child when no turn runs: the session moved to another backend.
@@ -1584,7 +1567,6 @@ pub const ClaudeAgent = struct {
             claude.mode,
             claude.model.items,
             claude.session_id.items,
-            claude.tree_trusted,
         );
         const spawn: stdio.Spawn = .{
             .argv = argv,

@@ -896,8 +896,6 @@ pub const Place = struct {
     root: []const u8 = "",
     /// Global settings file path; null: no global file is read.
     global_settings: ?[]const u8 = null,
-    /// Trust state of the project working tree.
-    tree: settings_layers.Tree = .{ .trusted = null },
     /// Host-backed cross-project resolution and discovery; null in standalone unit tests.
     peer_resolver: ?peer.Resolver = null,
     /// Registered project id of the caller's own project, when known.
@@ -2403,7 +2401,6 @@ pub fn check_peer_read(
                 .session = "",
                 .local = local,
                 .global = place.global_settings,
-                .tree = place.tree,
             },
             .read,
         );
@@ -2426,7 +2423,6 @@ pub fn check_peer_read(
             .session = target_session,
             .local = local,
             .global = place.global_settings,
-            .tree = place.tree,
         },
         .read,
     );
@@ -3412,7 +3408,6 @@ pub fn run_with_options(
                         .session = resolved.session,
                         .local = target_local,
                         .global = place.global_settings,
-                        .tree = if (same_project) place.tree else .{ .trusted = null },
                     };
                     const decision = peer.peer_access(
                         io,
@@ -3560,7 +3555,6 @@ pub fn run_with_options(
             .session = "",
             .local = target_local,
             .global = place.global_settings,
-            .tree = if (same_project) place.tree else .{ .trusted = null },
         };
         if (!same_project) {
             const decision = peer.peer_access(

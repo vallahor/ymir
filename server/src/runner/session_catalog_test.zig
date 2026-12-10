@@ -5957,7 +5957,6 @@ test "reference: settings file refreshes the prepared catalog for each role" {
                 io,
                 project.fixture.dir,
                 .{ .global = name },
-                .untrusted,
             );
             const preferred = try settings_layers.codemode_preferred(arena, &loaded.stack);
             try testing.expectEqual(enabled, preferred);

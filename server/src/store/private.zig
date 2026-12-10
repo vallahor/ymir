@@ -1,4 +1,4 @@
-//! The user's private files: the consent stores (`<state>/trust.db`, `mcp.db`, `plugins.db`)
+//! The user's private files: the consent stores (`<state>/mcp.db`, `plugins.db`)
 //! and the plugin packages. Before SQLite opens a store, the file and its folder must be the
 //! user's and not links, and nobody else may write them. On POSIX a store is made with mode
 //! 0600 and refused with any group or other access; on Windows the same holds through the
@@ -16,7 +16,6 @@ const IS_LINUX = builtin.os.tag == .linux;
 
 /// The consent stores.
 pub const Consent = enum {
-    trust,
     mcp,
     plugins,
 
@@ -211,7 +210,7 @@ test "store private: each consent store is made for the user alone and opens aga
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var refusal: store.Refusal = .{};
-    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+    for ([_]Consent{ .mcp, .plugins }) |consent| {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = try temp_path(&buffer, &tmp, @tagName(consent));
         var db = try open_consent(consent, path, &refusal);
@@ -228,7 +227,7 @@ test "store private (Windows): each new consent store passes the owner and DACL 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var refusal: store.Refusal = .{};
-    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+    for ([_]Consent{ .mcp, .plugins }) |consent| {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = try temp_path(&buffer, &tmp, @tagName(consent));
         var db = try open_consent(consent, path, &refusal);
@@ -264,7 +263,7 @@ test "store private (Windows): read-only open checks existing stores and does no
         error.FileNotFound,
         open_consent_read_only(.plugins, nested, &refusal),
     );
-    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+    for ([_]Consent{ .mcp, .plugins }) |consent| {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = try temp_path(&buffer, &tmp, @tagName(consent));
         var db = try open_consent(consent, path, &refusal);
@@ -296,7 +295,7 @@ test "store private: a link, or a file open to others, is refused" {
     try testing.expect(fd >= 0);
     _ = std.c.close(fd);
     _ = std.c.chmod(open_path, 0o644);
-    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+    for ([_]Consent{ .mcp, .plugins }) |consent| {
         try testing.expectError(error.Unsafe, open_consent(consent, open_path, &refusal));
     }
     var link_buffer: [std.fs.max_path_bytes]u8 = undefined;

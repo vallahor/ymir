@@ -82,8 +82,6 @@ const StubStarter = struct {
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
     session_len: usize = 0,
-    /// Whether the last start carried an invocation trust grant.
-    granted: std.atomic.Value(bool) = .init(false),
 
     exit_status: ?host.Exit = null,
     child_gate: ?c.fd_t = null,
@@ -121,7 +119,6 @@ const StubStarter = struct {
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
         self.session_len = length;
-        self.granted.store(request.invocation_root != null, .release);
         self.mu.lockUncancelable(testing.io);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
@@ -862,7 +859,6 @@ test "host context/compact saves a completed fold before the reply" {
         .env = &.{
             try arena.print("HOME={s}", .{home}),
             try arena.print("TMPDIR={s}", .{temp}),
-            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
             try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
             try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
             "YMIR_PROVIDER_FAKE_MODELS=m",
@@ -993,7 +989,6 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
             try arena.print("HOME={s}", .{home}),
             try arena.print("TMPDIR={s}", .{temp}),
             try arena.print("YMIR_STATE_DIR={s}", .{state}),
-            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
             try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
             try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
             "YMIR_PROVIDER_FAKE_MODELS=m",
@@ -1101,7 +1096,6 @@ test "host read: an image read's item result names the file; a binary read's res
             try arena.print("HOME={s}", .{home}),
             try arena.print("TMPDIR={s}", .{temp}),
             try arena.print("YMIR_STATE_DIR={s}", .{state}),
-            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
             try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
             try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
             "YMIR_PROVIDER_FAKE_MODELS=m",
@@ -1507,7 +1501,6 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     const base_env: []const []const u8 = &.{
         try arena.print("HOME={s}", .{home}),
         try arena.print("TMPDIR={s}", .{temp}),
-        try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
         try arena.print("YMIR_RUN_STATS={s}", .{stats_path}),
         try arena.print("YMIR_PROVIDER_LOOPBACK_URL={s}", .{endpoint}),
         try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{endpoint}),
@@ -1902,12 +1895,10 @@ test "host: pre-session project settings and catalog before create" {
     const global = try arena.print("{s}/settings.json", .{state});
     const shared = try paths.project_file(arena, .native, root, .shared_settings);
     const local = try paths.project_file(arena, .native, root, .local_settings);
-    const isolated_trust = try arena.print("YMIR_TRUST_ROOTS={s}", .{root});
     const env: []const []const u8 = &.{
         try arena.print("HOME={s}", .{home}),
         try arena.print("TMPDIR={s}", .{temp}),
         try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
-        isolated_trust,
         "PATH=/usr/bin:/bin",
         "YMIR_PROVIDER_FIXTURE_URL=http://127.0.0.1:1",
         "YMIR_PROVIDER_FIXTURE_MODELS=draft,other",
@@ -1929,7 +1920,6 @@ test "host: pre-session project settings and catalog before create" {
         .build = "test",
         .state_root = state,
         .settings_file = global,
-        .trust_roots = .{ .list = root },
         .subagent_env = env,
         .ready = Ready.on_ready,
         .ready_context = &ready,
@@ -1976,15 +1966,8 @@ test "host: pre-session project settings and catalog before create" {
 
     try cwd.writeFile(io, .{ .sub_path = shared, .data = "{\"mode\":\"ask\"}" });
     try cwd.writeFile(io, .{ .sub_path = local, .data = "{\"keep\":true}" });
-    const wider = try arena.print(
-        "{{\"session\":\"\",\"project\":\"{s}\",\"scope\":\"project\"," ++
-            "\"values\":{{\"mode\":\"auto\"}}}}",
-        .{&resolved.id},
-    );
-    const refused = try send_request(&client, &line, 4, "settings/write", wider);
-    try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
-    const still_shared = try send_request(&client, &line, 5, "settings/read", read);
-    try expect_setting(arena, still_shared, "mode", "\"ask\"", .project_shared);
+    const from_shared = try send_request(&client, &line, 5, "settings/read", read);
+    try expect_setting(arena, from_shared, "mode", "\"ask\"", .project_shared);
     const saved = try send_request(&client, &line, 6, "settings/write", save);
     try testing.expectEqualStrings("{\"rev\":0,\"seq\":0}", try result_of(saved));
     const stored = try cwd.readFileAlloc(io, local, arena, .limited(1024));
@@ -2105,69 +2088,6 @@ test "host: pre-session project settings and catalog before create" {
     try expect_setting(arena, unchanged, "thinking", "\"high\"", .session);
 }
 
-test "workspace trust: a --trust host reads shared settings before a session as its runner does" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    const safe_root = @import("safe_root");
-    var storage: std.heap.ArenaAllocator = .init(gpa);
-    defer storage.deinit();
-    const arena = storage.allocator();
-    const root = try safe_root.create(arena, io, null);
-    const cwd: std.Io.Dir = .cwd();
-    defer cwd.deleteTree(io, root) catch |err|
-        std.log.warn("direct trust test: remove {s}: {t}", .{ root, err });
-    const listen_dir = try arena.print("{s}/l", .{root});
-    const state = try arena.print("{s}/s", .{root});
-    try safe_root.init_git(gpa, io, root, root);
-    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
-        listen_dir, state,
-    } });
-    try cwd.createDirPath(io, state);
-    var resolved = try project.resolve(gpa, io, root, true);
-    defer resolved.deinit(gpa);
-    const shared = try paths.project_file(arena, .native, root, .shared_settings);
-    try cwd.createDirPath(io, std.fs.path.dirname(shared) orelse return error.NoFolder);
-    try cwd.writeFile(io, .{ .sub_path = shared, .data = "{\"thinking\":\"high\"}" });
-    var stub: StubStarter = .{};
-    var ready: Ready = .{};
-    var clock: SystemClock = .init(io);
-    var code: u8 = 99;
-    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
-        .listen_dir = listen_dir,
-        .projects = &.{.{ .id = &resolved.id, .root = root }},
-        .starter = stub.starter(),
-        .clock = clock.clock(),
-        .build = "test",
-        .state_root = state,
-        .invocation_root = root,
-        .ready = Ready.on_ready,
-        .ready_context = &ready,
-        .pool_threads = 1,
-    }, &code });
-    defer {
-        host.request_stop();
-        thread.join();
-    }
-    try ready.wait(testing.io);
-    const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
-    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
-    defer host.fd_module.close(client.fd);
-    var line: [1024]u8 = undefined;
-    _ = try result_of(
-        try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}"),
-    );
-    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    const read = try arena.print(
-        "{{\"session\":\"\",\"project\":\"{s}\",\"keys\":[\"thinking\"]}}",
-        .{&resolved.id},
-    );
-    // The runner of this host's sessions takes the grant, so the tree's file applies whole.
-    const reply = try send_request(&client, &line, 2, "settings/read", read);
-    try expect_setting(arena, reply, "thinking", "\"high\"", .project_shared);
-}
-
 /// A host with one project, a Git tree, and no grant of its own; its runners are stubs.
 const GrantHost = struct {
     root: []const u8,
@@ -2223,38 +2143,6 @@ const GrantHost = struct {
         std.Io.Dir.cwd().deleteTree(testing.io, grant.root) catch |err|
             std.log.warn("grant host: remove {s}: {t}", .{ grant.root, err });
     }
-
-    /// A client after the handshake at `level`.
-    fn connect(grant: *GrantHost, level: []const u8) !LineIn {
-        var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
-        errdefer host.fd_module.close(client.fd);
-        var line: [256]u8 = undefined;
-        const init = try std.mem.print(
-            &line,
-            "{{\"protocol_version\":1,\"level\":\"{s}\"}}",
-            .{level},
-        );
-        var request: [512]u8 = undefined;
-        _ = try result_of(try send_request(&client, &request, 1, "initialize", init));
-        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-        return client;
-    }
-
-    /// session/create params, with the create key for the project root when `key`.
-    fn create_params(grant: *GrantHost, arena: std.mem.Allocator, key: bool) ![]const u8 {
-        if (!key) return arena.print("{{\"project\":\"{s}\"}}", .{grant.project});
-        return arena.print(
-            "{{\"project\":\"{s}\",\"settings\":{{\"x-ymir/invocation-trust-root\":\"{s}\"}}}}",
-            .{ grant.project, grant.root },
-        );
-    }
-
-    /// Waits for start number `count`; returns the runner's end of its wire.
-    fn started(grant: *GrantHost, count: u32) !LineIn {
-        try grant.stub.wait_starts(testing.io, count);
-        try testing.expectEqual(count, grant.stub.starts.load(.acquire));
-        return .{ .fd = grant.stub.runner_fd.load(.acquire) };
-    }
 };
 
 // no reference test: host initialize tests have no client build or wire fields.
@@ -2285,101 +2173,6 @@ test "wire: clients can list sessions without matching fingerprints" {
             try result_of(try send_request(&client, &line, 2, "project/sessions", list_params)),
         );
     }
-}
-
-test "workspace trust: a granted session ends with its creating connection; a reopen is untrusted" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer storage.deinit();
-    const arena = storage.allocator();
-    var grant: GrantHost = undefined;
-    try grant.start(arena);
-    defer grant.stop();
-    var line: [1024]u8 = undefined;
-    const keyed = try grant.create_params(arena, true);
-
-    // A lost create reply: the connection ends before the client reads it.
-    var lost = try grant.connect("drive");
-    try write_request(&lost, &line, 2, "session/create", keyed);
-    const first = try grant.started(1);
-    defer host.fd_module.close(first.fd);
-    try testing.expect(grant.stub.granted.load(.acquire));
-    host.fd_module.close(lost.fd);
-    try testing.expect(runner_closed(first.fd));
-
-    // An error before the unsubscribe: the subscribed connection ends with no session/close.
-    var failed = try grant.connect("drive");
-    const created = try send_request(&failed, &line, 2, "session/create", keyed);
-    const session = (try codec.decode(
-        protocol.SessionIdResult,
-        arena,
-        try result_of(created),
-        null,
-    )).session;
-    const second = try grant.started(2);
-    defer host.fd_module.close(second.fd);
-    const subscribe = try arena.print("{{\"session\":\"{s}\",\"snapshot\":\"none\"}}", .{session});
-    try write_request(&failed, &line, 3, "session/subscribe", subscribe);
-    host.fd_module.close(failed.fd);
-    try testing.expect(runner_closed(second.fd));
-
-    // A killed print process: the kernel closes its socket.
-    var killed = try grant.connect("drive");
-    _ = try result_of(try send_request(&killed, &line, 2, "session/create", keyed));
-    const third = try grant.started(3);
-    defer host.fd_module.close(third.fd);
-    host.fd_module.close(killed.fd);
-    try testing.expect(runner_closed(third.fd));
-
-    // A session that no grant made does not belong to its connection.
-    var plain_client = try grant.connect("drive");
-    const plain_params = try grant.create_params(arena, false);
-    const plain_created = try send_request(&plain_client, &line, 2, "session/create", plain_params);
-    const plain_session = (try codec.decode(
-        protocol.SessionIdResult,
-        arena,
-        try result_of(plain_created),
-        null,
-    )).session;
-    var plain = try grant.started(4);
-    defer host.fd_module.close(plain.fd);
-    try testing.expect(!grant.stub.granted.load(.acquire));
-    host.fd_module.close(plain_client.fd);
-    // A request from another connection still reaches the same runner (starts stays 4).
-    var probe = try grant.connect("drive");
-    defer host.fd_module.close(probe.fd);
-    const probe_params = try arena.print("{{\"session\":\"{s}\"}}", .{plain_session});
-    try write_request(&probe, &line, 2, "session/read", probe_params);
-    const forwarded = try plain.expect("\"method\":\"session/read\"");
-    const fid_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
-    var fid_end = fid_start;
-    while (fid_end < forwarded.len and forwarded[fid_end] >= '0' and
-        forwarded[fid_end] <= '9') fid_end += 1;
-    var ack_buf: [128]u8 = undefined;
-    try plain.send(try std.mem.print(
-        &ack_buf,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
-        .{forwarded[fid_start..fid_end]},
-    ));
-    _ = try probe.expect("\"id\":2,");
-    try testing.expectEqual(@as(u32, 4), grant.stub.starts.load(.acquire));
-
-    // A reopen of a granted session starts a runner without the grant. The stub runner made
-    // no session.db: the test makes the one a runner makes.
-    const db = try session_module.db_path(arena, grant.root, session);
-    var writer = try session_module.Writer.open(testing.allocator, testing.io, db, session, 1);
-    writer.close();
-    var other = try grant.connect("drive");
-    defer host.fd_module.close(other.fd);
-    const input = try arena.print(
-        "{{\"session\":\"{s}\",\"input\":{{\"text\":\"again\"}}}}",
-        .{session},
-    );
-    try write_request(&other, &line, 2, "turn/start", input);
-    const reopened = try grant.started(5);
-    defer host.fd_module.close(reopened.fd);
-    try testing.expect(!grant.stub.granted.load(.acquire));
 }
 
 fn expect_setting(
@@ -5480,21 +5273,8 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         }
     }
 
-    // 6. x-ymir/worktree/create refuses untrusted repos, and succeeds once trusted.
+    // 6. x-ymir/worktree/create creates a new worktree and branch.
     {
-        const denied = try send_request(
-            &client,
-            &buffer,
-            12,
-            "x-ymir/worktree/create",
-            try arena.print("{{\"project\":\"{s}\",\"branch\":\"feat/gui\"}}", .{resolved.id}),
-        );
-        try testing.expect(std.mem.find(u8, denied, "\"kind\":\"forbidden\"") != null);
-
-        const trust_module = @import("../settings/trust.zig");
-        const trust_store = try paths.join(arena, .native, &.{ state_root, trust_module.STORE_FILE });
-        _ = try trust_module.trust(arena, io, trust_store, root, 1_000_000_000);
-
         const created_raw = try result_of(try send_request(
             &client,
             &buffer,
@@ -6383,7 +6163,6 @@ test "host: settings/read merges session layers without starting a runner" {
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
         .settings_file = global_settings,
-        .invocation_root = root,
         .projects = &.{.{ .id = "p", .root = root }},
         .starter = stub.starter(),
         .clock = system_clock.clock(),
@@ -6405,7 +6184,7 @@ test "host: settings/read merges session layers without starting a runner" {
     _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
 
-    // 1. Merged read (no scope, no keys): verifies precedence, chain, and untrusted refusal.
+    // 1. Merged read (no scope, no keys): verifies precedence, chain, and invalid-value refusal.
     const r_all = try send_request(&client, &line, 2, "settings/read", "{\"session\":\"s_set\"}");
     const all = try codec.decode(protocol.SettingsReadResult, arena, try result_of(r_all), null);
     const m = find_setting(all.settings, "model") orelse return error.MissingModel;

@@ -1416,16 +1416,6 @@ fn root_session_of(project: *Project, run: *const Run) ?[]const u8 {
     return null;
 }
 
-/// A subagent inherits workspace trust only from the live session at the head of its chain.
-/// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
-fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
-    const session = root_session_of(project, run) orelse return null;
-    const slot = host.runners.runner_of(h, session) orelse return null;
-    const runner = &h.runners[slot];
-    if (runner.project != project.index or !runner.workspace_trusted) return null;
-    return runner.trust_hosts;
-}
-
 /// The environment entry whose command replaces `<exe> --run --subagent` (tests): its value split
 /// on spaces.
 const AGENT_ENV = "YMIR_SUBAGENT_AGENT";
@@ -1496,17 +1486,11 @@ fn start_options(
     const state_dir = h.config.state_dir;
     for (h.config.subagent_env) |entry| {
         if (std.mem.startsWith(u8, entry, "YMIR_SUBAGENT=") or
-            std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
-            std.mem.startsWith(u8, entry, "YMIR_TRUST_HOSTS=") or
             std.mem.startsWith(u8, entry, "YMIR_SUBAGENTS_DIR=") or
             std.mem.startsWith(u8, entry, ROOT_SESSION_ENV ++ "=")) continue;
         if (state_dir.len > 0 and std.mem.startsWith(u8, entry, paths.STATE_ENV ++ "=")) continue;
         try env.append(arena, entry);
     }
-    if (session_granted(h, project, run)) |hosts| {
-        try env.append(arena, "YMIR_TRUST=1");
-        if (hosts.len > 0) try env.append(arena, try arena.print("YMIR_TRUST_HOSTS={s}", .{hosts}));
-    } else try env.append(arena, "YMIR_TRUST=0");
     if (state_dir.len > 0) {
         try env.append(arena, try arena.print("{s}={s}", .{ paths.STATE_ENV, state_dir }));
     }

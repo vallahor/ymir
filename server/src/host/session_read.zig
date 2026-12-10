@@ -11,7 +11,6 @@ const protocol = @import("../wire/protocol.zig");
 const files = @import("../settings/files.zig");
 const layers = @import("../settings/layers.zig");
 const table = @import("../settings/table.zig");
-const trust = @import("../settings/trust.zig");
 const session_module = @import("../session/session.zig");
 const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -71,34 +70,6 @@ pub fn serve_settings(
         host.reply_error(h, ref, id, .internal, "session settings failed");
 }
 
-const SessionTrust = struct {
-    answer: trust.Answer,
-    invocation_root: ?[]const u8 = null,
-};
-
-fn session_trust(h: *host.Host, arena: std.mem.Allocator, root: []const u8) !SessionTrust {
-    if (h.config.invocation_root) |grant_root| {
-        if (host.runners.matching_root(h, root, root, grant_root)) |matched| {
-            return .{
-                .answer = .{ .trusted = true, .root = matched, .hosts = null },
-                .invocation_root = matched,
-            };
-        }
-    }
-    if (h.config.state_root.len == 0) {
-        return .{ .answer = .{ .trusted = false, .root = root, .hosts = &.{} } };
-    }
-    const answer = try trust.effective(
-        arena,
-        h.io,
-        h.config.state_root,
-        h.config.home,
-        root,
-        h.config.trust_roots,
-    );
-    return .{ .answer = answer };
-}
-
 fn session_settings_files(
     h: *host.Host,
     arena: std.mem.Allocator,
@@ -127,8 +98,7 @@ fn read_settings(
         return host.reply_error(h, ref, id, .invalid_params, "invalid settings/read params");
     const root = h.projects.items[project_index].root;
     const file_paths = try session_settings_files(h, arena, root, session);
-    const resolved_trust = try session_trust(h, arena, root);
-    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths);
     var out: std.ArrayList(protocol.SettingValue) = .empty;
     if (params.scope) |scope| {
         var members: std.ArrayList(layers.Member) = .empty;
@@ -156,7 +126,6 @@ fn read_settings(
         }.less);
         for (members.items) |member| {
             if (!wanted(params.keys, member.key)) continue;
-            if (std.meta.stringToEnum(table.CreateKey, member.key) != null) continue;
             try out.append(
                 arena,
                 .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
@@ -316,40 +285,11 @@ fn resolve_model(
     return .{};
 }
 
-fn pending_hosts(
-    arena: std.mem.Allocator,
-    loaded: *const files.Loaded,
-    answer: trust.Answer,
-) ![]const []const u8 {
-    const text = loaded.raw.values.get(.project_shared).get("net_allow") orelse return &.{};
-    const hosts = std.json.parseFromSliceLeaky(
-        []const []const u8,
-        arena,
-        text,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return &.{},
-    };
-    const read = hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
-    if (!answer.trusted) return read;
-    const accepted = answer.hosts orelse return &.{};
-    var pending: std.ArrayList([]const u8) = .empty;
-    for (read) |name| {
-        for (accepted) |known| {
-            if (std.mem.eql(u8, known, name)) break;
-        } else try pending.append(arena, name);
-    }
-    return pending.items;
-}
-
 fn model_settings(
     arena: std.mem.Allocator,
     session: []const u8,
-    root: []const u8,
     resolved: ResolvedModel,
     loaded: *const files.Loaded,
-    resolved_trust: SessionTrust,
     oracle_report: ?[]const u8,
 ) !struct { model: []const u8, state: []const u8 } {
     var model_buf: std.Io.Writer.Allocating = .init(arena);
@@ -379,21 +319,10 @@ fn model_settings(
     try codec.write_string(w, session);
     const thinking = layers.thinking_in_force(&loaded.stack, null);
     try w.print(
-        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\",\"workspaceTrust\":{{\"root\":",
+        ",\"thinkingLevel\":\"{t}\",\"thinkingSource\":\"{t}\"," ++
+            "\"workspaceTrust\":{{\"root\":\"\",\"trusted\":true}}}}",
         .{ thinking.level, thinking.source },
     );
-    const trust_root: []const u8 = if (!resolved_trust.answer.trusted)
-        (if (resolved_trust.answer.root.len > 0) resolved_trust.answer.root else root)
-    else
-        (resolved_trust.invocation_root orelse "");
-    try codec.write_string(w, trust_root);
-    try w.print(",\"trusted\":{}", .{resolved_trust.answer.trusted});
-    const pending = try pending_hosts(arena, loaded, resolved_trust.answer);
-    if (pending.len > 0) {
-        try w.writeAll(",\"x-ymir/hosts_pending\":");
-        try codec.encode(w, pending);
-    }
-    try w.writeAll("}}");
     return .{ .model = model_buf.written(), .state = state_buf.written() };
 }
 
@@ -536,8 +465,7 @@ pub fn read_snapshot_extras(
         .{};
 
     const file_paths = try session_settings_files(h, arena, root, session);
-    const resolved_trust = try session_trust(h, arena, root);
-    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths);
     const resolved = try resolve_model(
         arena,
         &loaded.stack,
@@ -551,10 +479,8 @@ pub fn read_snapshot_extras(
         const values = try model_settings(
             arena,
             session,
-            root,
             resolved,
             &loaded,
-            resolved_trust,
             oracle_report,
         );
         try settings_list.append(arena, .{
@@ -617,8 +543,7 @@ fn read_session(
         .{};
 
     const file_paths = try session_settings_files(h, arena, root, session);
-    const resolved_trust = try session_trust(h, arena, root);
-    const loaded = try files.load(arena, h.io, .cwd(), file_paths, resolved_trust.answer.tree());
+    const loaded = try files.load(arena, h.io, .cwd(), file_paths);
     const resolved = try resolve_model(
         arena,
         &loaded.stack,
@@ -633,10 +558,8 @@ fn read_session(
         const values = try model_settings(
             arena,
             session,
-            root,
             resolved,
             &loaded,
-            resolved_trust,
             oracle_report,
         );
         settings_out[0] = .{

@@ -514,7 +514,7 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
         count(argv, "--permission-mode bypassPermissions") == 1);
 }
 
-test "runner claude: tree trust args: an untrusted tree's child reads only the user's settings and no MCP config; a trusted tree's child reads all" {
+test "runner claude: claude_argv builds flags in Claude's order" {
     var buffer: [claude_module.ARGV_MAX][]const u8 = undefined;
     const common = [_][]const u8{
         "claude",
@@ -528,7 +528,7 @@ test "runner claude: tree trust args: an untrusted tree's child reads only the u
         "--permission-prompt-tool",
         "stdio",
     };
-    const untrusted = claude_module.claude_argv(
+    const args = claude_module.claude_argv(
         &buffer,
         "claude",
         "s.json",
@@ -536,33 +536,11 @@ test "runner claude: tree trust args: an untrusted tree's child reads only the u
         .plan,
         "",
         "",
-        false,
     );
-    const untrusted_want = common ++ [_][]const u8{
-        "--setting-sources",
-        "user",
-        "--strict-mcp-config",
-        "--settings",
-        "s.json",
-        "--permission-mode",
-        "plan",
-    };
-    try testing.expectEqual(untrusted_want.len, untrusted.len);
-    for (untrusted_want, untrusted) |want, got| try testing.expectEqualStrings(want, got);
-    const trusted = claude_module.claude_argv(
-        &buffer,
-        "claude",
-        "s.json",
-        true,
-        .plan,
-        "",
-        "",
-        true,
-    );
-    const trusted_want = common ++
+    const want = common ++
         [_][]const u8{ "--settings", "s.json", "--permission-mode", "plan" };
-    try testing.expectEqual(trusted_want.len, trusted.len);
-    for (trusted_want, trusted) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(want.len, args.len);
+    for (want, args) |w, got| try testing.expectEqualStrings(w, got);
     // Every flag at once fits the buffer.
     const widest = claude_module.claude_argv(
         &buffer,
@@ -572,32 +550,8 @@ test "runner claude: tree trust args: an untrusted tree's child reads only the u
         .plan,
         "opus",
         "id",
-        false,
     );
-    try testing.expectEqual(@as(usize, 22), widest.len);
-}
-
-test "runner claude: trust restart: the trust ends the idle child, and the next child reads all setting sources" {
-    // skip: requires POSIX (not supported on Windows).
-    if (SKIP) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init("FAKE_CLAUDE_MODE=args", null);
-    defer fixture.deinit();
-    fixture.claude.tree_trusted = false;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const before = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
-    try testing.expectEqual(@as(usize, 1), count(
-        before,
-        "--setting-sources user --strict-mcp-config",
-    ));
-    try testing.expect(fixture.claude.live);
-    fixture.claude.trust_tree();
-    try testing.expect(!fixture.claude.live);
-    const after = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
-    try testing.expectEqual(@as(usize, 0), count(after, "--setting-sources"));
-    try testing.expectEqual(@as(usize, 0), count(after, "--strict-mcp-config"));
-    try testing.expectEqual(@as(usize, 2), starts(&fixture));
+    try testing.expectEqual(@as(usize, 19), widest.len);
 }
 
 const ROUTE_MANIFEST =

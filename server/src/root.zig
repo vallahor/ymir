@@ -65,7 +65,6 @@ pub const settings = struct {
     pub const files = @import("settings/files.zig");
     pub const languages = @import("settings/languages.zig");
     pub const doc = @import("settings/doc.zig");
-    pub const trust = @import("settings/trust.zig");
     /// The JSON5 reader of the config files that the user writes.
     pub const json5 = @import("settings/json5.zig");
 };
@@ -334,7 +333,6 @@ test {
     _ = settings.files;
     _ = settings.languages;
     _ = settings.doc;
-    _ = settings.trust;
     _ = settings.json5;
     _ = @import("settings/json5_test.zig");
     _ = providers;

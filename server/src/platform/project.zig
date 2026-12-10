@@ -131,6 +131,68 @@ pub fn require_work_tree_or_folder(
     }
 }
 
+pub const TreeRootError = error{ OutOfMemory, NoTreeRoot };
+
+/// The canonical working-tree root of `folder`, in `arena`.
+pub fn tree_root(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) TreeRootError![]const u8 {
+    const dir = std.Io.Dir.cwd().openDir(io, folder, .{}) catch return error.NoTreeRoot;
+    defer dir.close(io);
+    // Both Git probes and the non-Git fallback refer to this open directory, not the symlink.
+    if ((try git_path(arena, io, dir, "--git-dir")) == null) {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const len = dir.realPath(io, &buffer) catch return error.NoTreeRoot;
+        return paths.display_path(arena, .native, buffer[0..len]) catch return error.NoTreeRoot;
+    }
+    const top = (try git_path(arena, io, dir, "--show-toplevel")) orelse return error.NoTreeRoot;
+    if (!std.fs.path.isAbsolute(top)) return error.NoTreeRoot;
+    const root = paths.real_path(arena, io, top) catch return error.NoTreeRoot;
+    // Git's toplevel can name another folder (`core.worktree`): that tree is not this one.
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.realPath(io, &buffer) catch return error.NoTreeRoot;
+    const opened = paths.display_path(arena, .native, buffer[0..len]) catch return error.NoTreeRoot;
+    if (!holds(root, opened)) return error.NoTreeRoot;
+    return root;
+}
+
+/// Is `path` the folder `root` or a folder below it?
+fn holds(root: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (path.len == root.len) return true;
+    return std.mem.endsWith(u8, root, std.fs.path.sep_str) or std.fs.path.isSep(path[root.len]);
+}
+
+fn git_path(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    option: []const u8,
+) TreeRootError!?[]const u8 {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    // In particular, an inherited GIT_DIR must not choose a different worktree.
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const git = if (builtin.os.tag == .windows) "git.exe" else "/usr/bin/git";
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ git, "rev-parse", option },
+        .cwd = .{ .dir = dir },
+        .environ_map = &env,
+        .stdout_limit = .limited(std.fs.max_path_bytes + 2),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NoTreeRoot,
+    };
+    if (result.term != .exited) return error.NoTreeRoot;
+    if (result.term.exited != 0) return null;
+    // Strip Git's terminator, not whitespace in the directory's own name.
+    return std.mem.cutSuffix(u8, result.stdout, "\n") orelse result.stdout;
+}
+
 pub fn valid_id(id: []const u8) bool {
     if (id.len != ID_LEN) return false;
     for (id) |c| {
@@ -318,8 +380,7 @@ test "project: a bare repository has no project state" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, git.term);
     try testing.expectError(error.NoWorkTree, resolve(arena, io, bare, true));
     try testing.expectError(error.NoWorkTree, resolve(arena, io, bare, false));
-    const trust = @import("../settings/trust.zig");
-    try testing.expectError(error.NoTreeRoot, trust.tree_root(arena, io, bare));
+    try testing.expectError(error.NoTreeRoot, tree_root(arena, io, bare));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "bare.git/.ymir", .{}));
 }
 

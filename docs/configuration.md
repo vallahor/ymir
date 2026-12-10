@@ -17,15 +17,9 @@ A setting comes from the most specific layer that sets it, in this order (the la
    when its environment has `YMIR_STATE_DB` (`{"db":"<state>/ymir.db"}`), which the host gives
    each runner and worker; else `settings/write` refuses the global scope with "no global
    settings here: the runner knows no ymir.db (YMIR_STATE_DB)".
-3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
-   narrows security: `mode`, `sandbox_level`, `sandbox_net` and `sandbox_bash` apply only when
-   they are not wider than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
-   ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
-   Its `net_allow` adds only the hosts that the user accepted when they trusted the working tree.
-   In a working tree that is not trusted, it gives only `mode`, the sandbox keys and `policy`.
-4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git. In a working tree that
-   is not trusted, it narrows as the shared file does, and it also gives `grammar_offer` when it
-   is not wider than the layers below (never < ask).
+3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It may not
+   set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
+4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
 5. **session**: `settings.json` in the session's folder.
 
 The project root is the first folder at or above the working folder that has a `.git` entry (a
@@ -95,19 +89,19 @@ Use a fresh session for each experiment. A settings reload does not change this 
 <!-- settings table: rendered from server/src/settings/table.zig -->
 | Name | Value | Default | Layers | Effect |
 |---|---|---|---|---|
-| `mode` | one of "read-only", "ask", "auto", "full" | `"auto"` | global, project shared, project local, session | The security mode: what asks. read-only denies writes, ask asks for every action that is not a read inside the workspace, auto and full allow all. The shared project file applies it only when it is not wider than the layers below. |
+| `mode` | one of "read-only", "ask", "auto", "full" | `"auto"` | global, project shared, project local, session | The security mode: what asks. read-only denies writes, ask asks for every action that is not a read inside the workspace, auto and full allow all. |
 | `model` | a string "provider/id" | none | global, project shared, project local, session | The model a session runs. |
 | `fallback` | a string "provider/id" | none | global, project shared, project local, session | The model to use when model is not usable here. |
 | `thinking` | one of "adaptive", "off", "low", "medium", "high", "xhigh", "minimal", "max" | `"adaptive"` | global, project shared, project local, session | The thinking level of requests. |
 | `context` | a JSON object | none | global, project shared, project local, session | Context window limits; each layer's object merges field by field into the fold policy. at: the context size in tokens past which the agent summarizes its older steps, at most 85% of the model's window. The environment variable CTX_AT (the bench's) overrides at in a main session. |
 | `tools_mode` | one of "all", "codemode" | `"codemode"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
 | `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |
-| `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on. |
-| `sandbox_level` | one of "off", "floor_state", "floor_secrets", "floor_startup", "open", "standard", "guarded", "locked" | `"standard"` | global, project shared, project local, session | How strict the sandbox is, from the least strict: off (no lock, the floor too), floor_state, floor_secrets and floor_startup (the floor locks one by one), open (the whole floor; writes and network open), standard, guarded (writes in the project only, no tool caches, the network at most the allowlist, a short environment), locked (writes in the scratch folder only, no network). sandbox off turns off the OS sandbox only. The shared project file may only make it stricter. |
-| `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on). |
-| `net_allow` | an array of "host" or "host:port" strings | none | global, project shared, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust. |
-| `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all). |
-| `policy` | an object whose "rules" is an array of objects | none | global, project shared, project local, session | The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed. |
+| `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. |
+| `sandbox_level` | one of "off", "floor_state", "floor_secrets", "floor_startup", "open", "standard", "guarded", "locked" | `"standard"` | global, project shared, project local, session | How strict the sandbox is, from the least strict: off (no lock, the floor too), floor_state, floor_secrets and floor_startup (the floor locks one by one), open (the whole floor; writes and network open), standard, guarded (writes in the project only, no tool caches, the network at most the allowlist, a short environment), locked (writes in the scratch folder only, no network). sandbox off turns off the OS sandbox only. |
+| `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. |
+| `net_allow` | an array of "host" or "host:port" strings | none | global, project shared, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. |
+| `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. |
+| `policy` | an object whose "rules" is an array of objects | none | global, project shared, project local, session | The security policy rules. Every layer keeps its own rules. A bad value fails closed. |
 | `secret_grants` | an array of paths, each absolute or starting with "~/" | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |
 | `policy_grants` | an array of non-empty strings | none | project local, session | Asked actions the user allowed ("<kind> <target>"). The project local and session lists add up. |
 | `env` | a JSON object | none | global, project local | Environment variables for the agent's processes. |
@@ -122,7 +116,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
 | `gate` | any JSON value | none | global, project shared, project local | The gate a subagent's result passes before a merge. |
 | `share_policy` | any JSON value | none | global, project shared, project local | What a shared session may show. |
-| `cross_read` | one of "open", "locked" | `"open"` | global, project shared, project local, session | Whether another session may read this session's or project's conversations, runs, mail and plans (open or locked). The shared project file applies it only when it narrows the layers below. |
+| `cross_read` | one of "open", "locked" | `"open"` | global, project shared, project local, session | Whether another session may read this session's or project's conversations, runs, mail and plans (open or locked). |
 | `summarize_model` | a string "provider/id" | `"anthropic/claude-haiku-5-5"` | global, project shared, project local, session | The cheap model used by subagent.summarize{} and agent.summarize{} when model= is not given. |
 | `verb_models` | an object of start verb or "default" to {model, effort, allowed} | none | global, project shared, project local, session | The model per start verb: model is the verb's default model, effort its effort (low, medium, high, xhigh), allowed the only models a model= override may name. A field the verb does not set comes from default. A layer replaces the object of the layers below whole. |
 | `idle_alarm_min` | an integer from 0 to 4294967295 | `20` | global, project local | Minutes before a subagent sends its parent an idle notice; 0 turns it off. |

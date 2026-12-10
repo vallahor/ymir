@@ -1,5 +1,5 @@
 //! The owner checks of the user's private files on Windows: the consent stores (`mcp.db`,
-//! `plugins.db`, `trust.db`) and the plugin packages. A file the server makes gets the
+//! `plugins.db`, `mcp.db`) and the plugin packages. A file the server makes gets the
 //! protected DACL `D:P(A;;FA;;;<user SID>)`: the user's entry only. A file and its folder are
 //! refused when they are a reparse point, the file has more than one link, or the owner or an
 //! allow entry with a write right is a SID other than the user, SYSTEM (S-1-5-18) or

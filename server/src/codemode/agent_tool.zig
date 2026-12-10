@@ -61,8 +61,6 @@ secrets: ?*secret_mask.Known = null,
 env: ?std.process.Environ.Map = null,
 /// The workspace a run's trace reads; null: the results have no trace.
 workspace: ?trace_module.Workspace = null,
-/// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
-notes: bool = true,
 /// An edit or write of the session's scripts passed: the pass piece's state.
 outcome_changed: std.atomic.Value(bool) = .init(false),
 /// The latest request (owned, at most REQUEST_BYTES_MAX) and whether its first search ran;
@@ -449,7 +447,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .spec = tool.spec_link(),
         .files = tool.files(),
         .root = tool.root(),
-        .notes = tool.notes,
+        .notes = true,
         .outcome_changed = &tool.outcome_changed,
         .session_store = &tool.session_store,
         .explore = &tool.explore,
@@ -570,8 +568,8 @@ fn spec_start(context: *anyopaque, edits: SpecTests.Edits) void {
 }
 
 /// Starts the predicted tests{} as a background bash job: the session's last tests{} runner
-/// command, else the packages of the edited files. Nothing starts with no tests runner (an
-/// untrusted tree has none), no log folder, no git tree, or a policy that does not allow it.
+/// command, else the packages of the edited files. Nothing starts with no tests runner,
+/// no log folder, no git tree, or a policy that does not allow it.
 fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!void {
     const link = tool.spec_link();
     if (!link.on) return;
@@ -778,7 +776,7 @@ fn run_script(
         .env = tool.env,
         .files = tool.files(),
         .root = tool.root(),
-        .notes = tool.notes,
+        .notes = true,
         .outcome_changed = &tool.outcome_changed,
         .session_store = &tool.session_store,
         .store_allocator = tool.gpa,

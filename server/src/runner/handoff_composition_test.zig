@@ -290,7 +290,6 @@ test "subagent_scout: first request uses the receiver checkout" {
     env_cfg.extra_env = &.{
         .{ .name = "CLAUDE_CONFIG_DIR", .value = home },
         .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" },
-        .{ .name = "YMIR_TRUST_ROOTS", .value = parent },
         .{ .name = "YMIR_SUBAGENTS_DIR", .value = subagents_dir },
         .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
         .{ .name = "YMIR_MODEL", .value = "fake/m" },

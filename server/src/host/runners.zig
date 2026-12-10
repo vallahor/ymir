@@ -32,7 +32,6 @@ const session_module = host.session_module;
 const transport = host.transport;
 const fd_module = host.fd_module;
 const TimerId = @import("../loop/timers.zig").TimerId;
-const trust = @import("../settings/trust.zig");
 
 pub const READY_TIMEOUT_NS: u64 = 60 * std.time.ns_per_s;
 pub const IDLE_EXIT_NS: u64 = 10 * std.time.ns_per_min;
@@ -87,13 +86,6 @@ pub const Runner = struct {
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
     record: ?records.groups.Record = null,
-    workspace_trusted: bool = false,
-    /// The client whose session/create granted this session with the create key: the runner
-    /// ends when that connection ends, and a reopen gets no grant.
-    lease: ?Ref = null,
-    /// The `net_allow` hosts that the trust accepted, as the runner sent them: a JSON list, or
-    /// `null` for every host; empty: none. The session's subagents get them.
-    trust_hosts: []u8 = &.{},
     launch: ?Launch = null,
     has_process: bool = false,
     child: process.Child = undefined,
@@ -147,32 +139,7 @@ pub fn runner_for(
     after: AfterLaunch,
 ) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
-    const root = h.projects.items[index].root;
-    const folder = if (cwd.len == 0) root else cwd;
-    const grant = if (h.config.invocation_root) |wanted| matching_root(
-        h,
-        root,
-        folder,
-        wanted,
-    ) else null;
-    return start_session(h, index, session, cwd, grant, after);
-}
-
-pub fn matching_root(
-    h: *Host,
-    project: []const u8,
-    cwd: []const u8,
-    wanted: []const u8,
-) ?[]const u8 {
-    for ([_][]const u8{ cwd, project }) |folder| {
-        const tree = @import("../settings/trust.zig").tree_root(
-            h.arena.allocator(),
-            h.io,
-            folder,
-        ) catch return null;
-        if (!std.mem.eql(u8, wanted, tree)) return null;
-    }
-    return wanted;
+    return start_session(h, index, session, cwd, after);
 }
 
 pub const START_FAILED = "the session runner did not start";
@@ -186,7 +153,6 @@ pub const AfterLaunch = union(enum) {
         client: Ref,
         id: []const u8,
         title: []const u8,
-        leased: bool,
     };
 };
 
@@ -243,7 +209,6 @@ pub fn start_session(
     index: u32,
     session: []const u8,
     cwd: []const u8,
-    grant: ?[]const u8,
     after: AfterLaunch,
 ) ?u32 {
     if (h.stopping) return null;
@@ -256,7 +221,7 @@ pub fn start_session(
         h.gpa.free(session_copy);
         return null;
     };
-    const job = make_launch(h, index, session, cwd, grant, after) catch {
+    const job = make_launch(h, index, session, cwd, after) catch {
         var unused = reader;
         unused.deinit(h.gpa);
         h.gpa.free(session_copy);
@@ -296,7 +261,6 @@ fn make_launch(
     index: u32,
     session: []const u8,
     cwd: []const u8,
-    grant: ?[]const u8,
     after: AfterLaunch,
 ) error{OutOfMemory}!Launch {
     const gpa = std.heap.smp_allocator;
@@ -308,7 +272,6 @@ fn make_launch(
         .root = try arena.dupe(u8, h.projects.items[index].root),
         .session = try arena.dupe(u8, session),
         .cwd = try arena.dupe(u8, cwd),
-        .invocation_root = if (grant) |root| try arena.dupe(u8, root) else null,
     };
     var continuation = after;
     if (continuation == .create) {
@@ -405,8 +368,7 @@ fn finish_launch(h: *Host, slot: u32) void {
 fn launch_allowed(h: *Host, after: AfterLaunch) bool {
     if (h.stopping) return false;
     return switch (after) {
-        .request => true,
-        .create => |create| !create.leased or h.client(create.client) != null,
+        .request, .create => true,
         .fork => |fork| work.fork_launch_allowed(h, fork),
     };
 }
@@ -639,7 +601,6 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
 
 /// The notifications a runner sends to the host.
 const RunnerNote = enum {
-    @"runner/trusted",
     @"runner/ready",
     @"runner/failed",
     @"runner/commands",
@@ -689,17 +650,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     switch (note) {
         .@"runner/ready" => {
             if (entry.ready) return;
-            const params = host.object_members(list, "params", &params_buffer);
-            if (members_module.find(params, "trusted")) |bit| {
-                entry.workspace_trusted = bit.kind == .true;
-            }
-            keep_hosts(h, entry, params);
             runner_ready(h, slot);
-        },
-        .@"runner/trusted" => {
-            if (!entry.ready) return;
-            entry.workspace_trusted = true;
-            keep_hosts(h, entry, host.object_members(list, "params", &params_buffer));
         },
         .@"runner/commands" => {
             const params = host.object_members(list, "params", &params_buffer);
@@ -733,20 +684,6 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
             if (kind) |known| host.session_index.on_event(h, slot, known, line);
         },
     }
-}
-
-/// Keeps the `hosts` member of a runner's trust note for its subagents: a JSON list or null.
-fn keep_hosts(h: *Host, entry: *Runner, params: []const Member) void {
-    h.gpa.free(entry.trust_hosts);
-    entry.trust_hosts = &.{};
-    const hosts = members_module.find(params, "hosts") orelse return;
-    switch (hosts.kind) {
-        .array, .null => {},
-        .object, .string, .number, .true, .false => return,
-    }
-    // The list is bounded in bytes and in count before the host keeps a copy.
-    _ = trust.decode_hosts(h.arena.allocator(), hosts.value) catch return;
-    entry.trust_hosts = h.gpa.dupe(u8, hosts.value) catch &.{};
 }
 
 /// `runner/oracle {seed, generation, row}` of a main session (runner `slot`): the capture of
@@ -1513,7 +1450,6 @@ fn maybe_free(h: *Host, slot: u32) void {
     cancel_timer(h, &entry.exit_timer);
     cancel_timer(h, &entry.reap_timer);
     h.gpa.free(entry.session);
-    h.gpa.free(entry.trust_hosts);
     const gen = entry.gen;
     entry.* = .{ .gen = gen };
 }
@@ -1679,11 +1615,6 @@ pub const ProcessStarter = struct {
         if (self.state.len > 0) {
             argv_buffer[argc] = "--state";
             argv_buffer[argc + 1] = self.state;
-            argc += 2;
-        }
-        if (request.invocation_root) |root| {
-            argv_buffer[argc] = "--invocation-trust-root";
-            argv_buffer[argc + 1] = root;
             argc += 2;
         }
         const env = if (self.state.len > 0)
