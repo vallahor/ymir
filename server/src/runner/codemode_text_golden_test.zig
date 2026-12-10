@@ -1042,7 +1042,6 @@ test "codemode description examples: each published chain runs on the real tools
             ,
             .want = &.{"EXIT 0"},
         },
-        .{ .desc = "procs{match=\"X\"}", .code = "text(procs{match=\"X\"})", .want = &.{"pid"} },
         .{
             .code =
             \\write{path="src/a.c",content="int x = old_name(1);\n"}

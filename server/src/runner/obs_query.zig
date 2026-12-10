@@ -12,6 +12,7 @@ const context_budget = @import("../codemode/context_budget.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const HarnessProcs = @import("../harness/procs.zig");
+const proc_tree = @import("../process/proc_tree.zig");
 const check_items_mod = @import("../codemode/check_items.zig");
 
 pub const CellValue = file_query.CellValue;
@@ -114,6 +115,9 @@ pub const ProcEntry = struct {
     cmd: []const u8 = "",
     job: ?u32 = null,
     owned: bool = false,
+    /// Seconds since the process started; null: unknown.
+    elapsed_s: ?i64 = null,
+    rss_kb: ?u64 = null,
 };
 
 /// Injectable process provider interface for deterministic tests and live session wiring.
@@ -172,6 +176,9 @@ pub const QueryRequest = struct {
     limit: ?u32 = null,
     offset: u32 = 0,
     grouped_output: ?bool = null,
+    /// `procs`: the processes of this user whose command holds this text (`|` separates
+    /// alternatives; "" holds all). Null: the session's jobs and the processes under them.
+    match: ?[]const u8 = null,
 };
 
 /// Executes an observability query from a JSON request object.
@@ -245,6 +252,7 @@ pub fn execute_json(
         .limit = limit,
         .offset = offset,
         .grouped_output = grouped_output,
+        .match = if (obj.get("match")) |v| (if (v == .string) v.string else null) else null,
     }, bounds);
 }
 
@@ -1262,7 +1270,7 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
 // ============================================================================
 
 const PROC_DEFAULT_COLS: []const []const u8 = &.{
-    "pid", "ppid", "pgid", "state", "name", "cmd", "job", "owned",
+    "pid", "ppid", "pgid", "state", "etime", "name", "cmd", "job", "owned",
 };
 
 fn execute_procs(
@@ -1279,14 +1287,15 @@ fn execute_procs(
     else if (ctx.proc_entries.len > 0)
         ctx.proc_entries
     else if (ctx.harness_procs) |hp| blk: {
-        row_source = .harness_jobs;
-        break :blk try collect_harness_procs(hp, arena, fetch_cap);
+        if (req.match == null) row_source = .harness_jobs;
+        break :blk try collect_harness_tree(hp, io, arena, req.match != null, fetch_cap);
     } else &.{};
 
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = false;
 
     for (entries) |entry| {
+        if (req.match) |match| if (!command_holds(entry.cmd, match)) continue;
         if (raw_rows.items.len >= bounds.rows_max) {
             scan_truncated = true;
             break;
@@ -1303,6 +1312,11 @@ fn execute_procs(
         try row.put(arena, "ppid", .{ .int = entry.ppid });
         try row.put(arena, "pgid", if (entry.pgid) |pgid| .{ .int = pgid } else .null);
         try row.put(arena, "state", .{ .string = entry.state });
+        try row.put(arena, "etime", if (entry.elapsed_s) |seconds|
+            .{ .string = try etime_text(arena, seconds) }
+        else
+            .null);
+        try row.put(arena, "rss_kb", if (entry.rss_kb) |kb| .{ .int = @intCast(kb) } else .null);
         try row.put(arena, "name", .{ .string = proc_name });
         try row.put(arena, "cmd", .{ .string = capped_cmd });
         try row.put(arena, "job", if (entry.job) |j| .{ .int = @intCast(j) } else .null);
@@ -1374,6 +1388,85 @@ pub fn collect_harness_procs(
         return out.items[0..max_rows];
     }
     return out.items;
+}
+
+/// The session's job rows with the live processes under the running jobs, each with its job
+/// number; with `all`, every process of this user instead, a job's own tagged with its number.
+pub fn collect_harness_tree(
+    procs: *HarnessProcs,
+    io: Io,
+    arena: Allocator,
+    all: bool,
+    max_rows: usize,
+) Allocator.Error![]const ProcEntry {
+    const jobs = if (all) &.{} else try collect_harness_procs(procs, arena, max_rows);
+    var roots_buffer: [HarnessProcs.SLOTS_MAX]proc_tree.JobRoot = undefined;
+    const roots = procs.job_roots(&roots_buffer);
+    if (roots.len == 0 and !all) return jobs;
+    const processes = try proc_tree.snapshot(io, arena);
+    const tags = try proc_tree.tag_jobs(arena, processes, roots);
+    const now_s = Io.Timestamp.now(io, .real).toSeconds();
+    var out: std.ArrayList(ProcEntry) = .empty;
+    try out.appendSlice(arena, jobs);
+    for (out.items) |*entry| {
+        const pid = entry.pid orelse continue;
+        for (processes) |process| if (process.pid == pid) {
+            entry.elapsed_s = elapsed_of(process, now_s);
+            entry.rss_kb = process.rss_kb;
+            entry.ppid = process.parent;
+        };
+    }
+    for (processes, tags) |process, job| {
+        if (out.items.len >= max_rows) break;
+        if (!all and (job == null or is_root(roots, process.pid))) continue;
+        try out.append(arena, .{
+            .pid = process.pid,
+            .ppid = process.parent,
+            .pgid = process.group,
+            .state = "running",
+            .name = command_basename(process.command),
+            .cmd = process.command,
+            .job = job,
+            .owned = job != null,
+            .elapsed_s = elapsed_of(process, now_s),
+            .rss_kb = process.rss_kb,
+        });
+    }
+    return out.items;
+}
+
+fn is_root(roots: []const proc_tree.JobRoot, pid: i32) bool {
+    for (roots) |root| if (root.pid == pid) return true;
+    return false;
+}
+
+fn elapsed_of(process: proc_tree.Process, now_s: i64) ?i64 {
+    if (process.started_s <= 0) return null;
+    return @max(0, now_s - process.started_s);
+}
+
+/// The text holds one of the `|`-separated parts of `match`; an empty match holds all.
+fn command_holds(command: []const u8, match: []const u8) bool {
+    if (match.len == 0) return true;
+    var parts = std.mem.splitScalar(u8, match, '|');
+    while (parts.next()) |part| {
+        if (part.len != 0 and std.mem.find(u8, command, part) != null) return true;
+    }
+    return false;
+}
+
+/// An elapsed time as ps shows it: [[DD-]HH:]MM:SS.
+fn etime_text(arena: Allocator, elapsed_s: i64) Allocator.Error![]const u8 {
+    const seconds: u64 = @intCast(@max(0, elapsed_s));
+    const days = @divTrunc(seconds, 86_400);
+    const hours = @divTrunc(@mod(seconds, 86_400), 3600);
+    const minutes = @divTrunc(@mod(seconds, 3600), 60);
+    const rest = @mod(seconds, 60);
+    if (days > 0) {
+        return arena.print("{d}-{d:0>2}:{d:0>2}:{d:0>2}", .{ days, hours, minutes, rest });
+    }
+    if (hours > 0) return arena.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ hours, minutes, rest });
+    return arena.print("{d:0>2}:{d:0>2}", .{ minutes, rest });
 }
 
 pub const JobPhase = enum { running, ended };

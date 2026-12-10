@@ -105,9 +105,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "require job. Stop and script/job deadlines remain enforced; no kill/retry. See " ++
         "docs/codemode.md Producer-aware waits." },
     .{ "procs", "procs{match?:string, regex?:boolean} -> {items={{pid, ppid, etime, rss_kb, " ++
-        "command}}, text}: the running processes whose command line holds match (literal; " ++
-        "regex=true: re.find), from ps -eo; the ps call itself is left out. Read only: it " ++
-        "never signals." },
+        "job?, command}}, text}: your running processes whose command line holds match " ++
+        "(literal, | separates alternatives; regex=true: re.find); job is the session's " ++
+        "background job (b1) the process runs under. Read only: it never signals." },
     .{ "disk", "disk{dir?:string, floor?:number} -> {free_gib:integer, cache_kib?:integer, " ++
         "ok:boolean, text:string}: free GiB on the volume of dir (default project root) and " ++
         "bounded .zig-cache size when present; reads stay inside the ls read scope of dir. " ++

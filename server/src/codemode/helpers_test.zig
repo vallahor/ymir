@@ -669,13 +669,6 @@ const RULES = [_]Rule{
     },
     .{
         .name = "bash",
-        .has = "ps -eo",
-        .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 " ++
-            "sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=",
-        .details = "{\"exit\":0}",
-    },
-    .{
-        .name = "bash",
         .has = "make fail",
         .text = "err1\nerr2",
         .details = "{\"exit\":2}",
@@ -1011,6 +1004,12 @@ const Desk = struct {
                 .failed = true,
             };
         }
+        if (helper == .query and std.mem.find(u8, args_json, "\"procs\"") != null) return .{
+            .text = "procs rows",
+            .details_json = "{\"rows\":[{\"pid\":101,\"ppid\":1,\"etime\":\"01:02:03\"," ++
+                "\"rss_kb\":2048,\"job\":null,\"cmd\":\"/usr/bin/ymir --serve\"},{\"pid\":202," ++
+                "\"ppid\":101,\"etime\":\"00:05\",\"rss_kb\":512,\"job\":1,\"cmd\":\"sleep 30\"}]}",
+        };
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -1038,13 +1037,14 @@ fn expect_cases_with(tools: []const Tool, cases: []const Case) !void {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var fake: Fake = .{ .arena = arena, .tools = tools };
+        var desk: Desk = .{ .arena = arena };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
             c.source,
-            .{ .stop = &stop },
+            .{ .stop = &stop, .coordination = desk.coordination() },
         );
         const same_text = std.mem.eql(u8, c.text, result.text);
         const same_calls = if (c.calls) |calls| std.mem.eql(u8, calls, fake.calls.items) else true;
@@ -2234,11 +2234,12 @@ test "codemode helpers: wait_for and procs read a log and the processes" {
         .{
             .source = "local r = procs() return tostring(r)..' | '..#r.items..' " ++
                 "'..r.items[2].rss_kb",
-            .text = "    pid    ppid      elapsed       rss  command\n    101       1     " ++
-                "01:02:03     2048 KB  /usr/bin/ymir --serve\n    202     101        00:05      " ++
-                "512 KB  sleep 30 | 2 512",
-            .calls = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n",
+            .text = "    pid    ppid      elapsed       rss  job  command\n    101       1     " ++
+                "01:02:03     2048 KB  -    /usr/bin/ymir --serve\n    202     101        00:05" ++
+                "      512 KB  b1   sleep 30 | 2 512",
+            .calls = "",
         },
+        .{ .source = "return procs('sleep').items[1].job", .text = "b1" },
         .{ .source = "return #procs('sleep').items", .text = "1" },
         .{ .source = "return procs{match='^/usr', regex=true}.items[1].pid", .text = "101" },
         .{ .source = "return tostring(procs('nothing'))", .text = "no process holds nothing" },
@@ -4607,7 +4608,7 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
         .{
             .source = "return tostring(procs{mtach='worker'}.text)",
             .text = "no process holds worker",
-            .calls = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n",
+            .calls = "",
         },
         // A helper: an unknown field is an error.
         .{

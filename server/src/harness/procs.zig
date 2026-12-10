@@ -1968,6 +1968,27 @@ pub fn jobs_running(procs: *Procs) bool {
     return false;
 }
 
+/// The first process and the number of each background job that runs now. Only a running
+/// job gives its pid: the pid of an ended job may name a new process (rule C5).
+pub fn job_roots(procs: *Procs, out: *[SLOTS_MAX]proc_tree.JobRoot) []const proc_tree.JobRoot {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    var count: usize = 0;
+    for (&procs.slots) |*slot| {
+        if (!slot.job) continue;
+        switch (slot.phase) {
+            .running => {
+                const pid = slot.pid.load(.acquire);
+                if (pid <= 1) continue;
+                out[count] = .{ .pid = pid, .job = slot.job_number };
+                count += 1;
+            },
+            .free, .warming, .warm, .start_pending, .command_pending, .ended, .releasing => {},
+        }
+    }
+    return out[0..count];
+}
+
 /// The numbers of the background jobs that run now, in start order: a turn's end stops them.
 pub fn running_job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
     procs.mutex.lockUncancelable(procs.io);

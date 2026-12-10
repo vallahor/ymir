@@ -445,6 +445,28 @@ test "obs_query: harness job rows show a pid only for a running job" {
     ));
 }
 
+test "obs_query: procs match keeps the commands that hold one of its parts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]obs_query.ProcEntry{
+        .{ .pid = 11, .cmd = "zig build test", .job = 2, .elapsed_s = 3725 },
+        .{ .pid = 12, .cmd = "sleep 30" },
+        .{ .pid = 13, .cmd = "run-battery x", .elapsed_s = 90_061 },
+    };
+    const ctx: obs_query.ObsContext = .{ .proc_entries = &entries };
+    const req = try parse_json(
+        arena,
+        "{\"from\":\"procs\",\"match\":\"zig|run-battery\"," ++
+            "\"select\":[\"pid\",\"etime\",\"job\"]}",
+    );
+    const res = try obs_query.execute_json(testing.io, arena, ctx, req, obs_query.DEFAULT_BOUNDS);
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "11,\"01:02:05\",2") != null);
+    try testing.expect(std.mem.find(u8, res.text, "13,\"1-01:01:01\",null") != null);
+    try testing.expect(std.mem.find(u8, res.text, "12,") == null);
+}
+
 test "obs_query: procs supports deterministic provider, where, select, group, order, limit, TOON" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
