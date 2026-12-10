@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
         );
         module.addImport("ymir_plugin_h", plugin_header);
     }
-    const pty = b.createModule(.{
+    const pty = b.addModule("pty", .{
         .root_source_file = b.path("shared/pty.zig"),
         .target = target,
         .optimize = optimize,
@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
     }
     for (modules) |module| module.addImport("pty", pty);
     // The product version scheme: one parser for build.zig, the server and the clients.
-    const version_module = b.createModule(.{
+    const version_module = b.addModule("ymir_version", .{
         .root_source_file = b.path("shared/Version.zig"),
         .target = target,
         .optimize = optimize,
@@ -170,12 +170,12 @@ pub fn build(b: *std.Build) void {
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
     conformance_server.addOptions("test_options", no_fixture_options);
-    const state_paths = b.createModule(.{
+    const state_paths = b.addModule("state_paths", .{
         .root_source_file = b.path("shared/state_paths.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const safe_root = b.createModule(.{
+    const safe_root = b.addModule("safe_root", .{
         .root_source_file = b.path("shared/safe_root.zig"),
         .target = target,
         .optimize = optimize,
@@ -186,13 +186,13 @@ pub fn build(b: *std.Build) void {
         module.addImport("state_paths", state_paths);
         module.addImport("safe_root", safe_root);
     }
-    const sqlite = b.createModule(.{
+    const sqlite = b.addModule("sqlite", .{
         .root_source_file = b.path("shared/sqlite.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    const state_db = b.createModule(.{
+    const state_db = b.addModule("state_db", .{
         .root_source_file = b.path("shared/store.zig"),
         .target = target,
         .optimize = optimize,
@@ -962,7 +962,7 @@ fn add_ui(
         .target = target,
         .optimize = optimize,
     });
-    const client_test = b.createModule(.{
+    const client_test = b.addModule("ymir_client_test", .{
         .root_source_file = b.path("ui/client/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -1030,14 +1030,15 @@ fn add_ui(
         .state_store_test = test_store,
     };
     const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
-    // Print mode needs the wire client and its settings, but no terminal renderer.
-    const oneshot = b.createModule(.{
+    // Print mode needs the wire client and its start_at preference, but no terminal renderer.
+    const oneshot = b.addModule("oneshot", .{
         .root_source_file = b.path("ui/tui/oneshot.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "ymir_client", .module = client },
-            .{ .name = "state_store", .module = state_store },
+            .{ .name = "state_db", .module = state_db },
+            .{ .name = "state_paths", .module = state_paths },
         },
     });
     server_exe.root_module.addImport("oneshot", oneshot);
@@ -1218,8 +1219,10 @@ fn add_ui(
     const no_fixture_options = b.addOptions();
     no_fixture_options.addOption([]const u8, "restore_fixture", "");
     no_fixture_options.addOption([]const u8, "ymir_tui", "");
-    tui.addImport("state_store", state_store);
-    tui_test.addImport("state_store", ui_modules.state_store_test);
+    tui.addImport("state_db", state_db);
+    tui.addImport("state_paths", state_paths);
+    tui_test.addImport("state_db", state_db);
+    tui_test.addImport("state_paths", state_paths);
     tui.addOptions("test_options", no_fixture_options);
     tui_test.addOptions("test_options", fixture_options);
     b.installArtifact(exe);

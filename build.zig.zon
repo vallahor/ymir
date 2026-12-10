@@ -185,8 +185,13 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "docs/api",
+        "docs/configuration.md",
+        "examples/plugins",
+        "sdk",
         "server",
         "shared",
+        "tools",
         "ui",
     },
 }
