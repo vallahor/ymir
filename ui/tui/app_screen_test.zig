@@ -297,34 +297,35 @@ const FOOTER = "Demo | alpha · medium | ask | ctx 9% | $0.13 | idle";
 const FOOTER_NO_CONTEXT = "Demo | alpha · medium | ask | $0.00 | idle";
 
 const GRID_80 =
-    "You: hello The chat leaves its last column free and keeps each word on the same\n" ++
-    "     line when the word fits on the next line.\n" ++
-    "Assistant: Bold and code. This reply has several words so the screen space\n" ++
-    "           stops a timeline at a space and starts again under the label.\n" ++
-    "           12345678901234567890123456789012345678901234567890123456789012345678\n" ++
-    "           9012345678901234567890123456789012345678901234567890end\n" ++
-    "             const x = 1;\n" ++
+    "▎ hello The chat leaves its last column free and keeps each word on the same\n" ++
+    "▎ line when the word fits on the next line.\n" ++
+    "\n" ++
+    "Bold and code. This reply has several words so the screen space stops a\n" ++
+    "timeline at a space and starts again under the label.\n" ++
+    "1234567890123456789012345678901234567890123456789012345678901234567890123456789\n" ++
+    "01234567890123456789012345678901234567890end\n" ++
+    "  zig\n" ++
+    "  const x = 1;\n" ++
     "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
     "✓ bash zig build test\n" ++
     "✗ edit\n" ++
-    "Notice: All done\n";
+    "── Notice ─────────────────────────────────────────────────────────────────────\n" ++
+    "  All done\n";
 
 const GRID_120 =
-    "You: hello The chat leaves its last column free and keeps each word on the same lin" ++
-    "e when the word fits on the next\n" ++
-    "     line.\n" ++
-    "Assistant: Bold and code. This reply has several words so the screen space stops a " ++
-    "timeline at a space and starts again\n" ++
-    "           under the label.\n" ++
-    "           123456789012345678901234567890123456789012345678901234567890123456789012" ++
-    "345678901234567890123456789012345678\n" ++
-    "           901234567890end\n" ++
-    "             const x = 1;\n" ++
-    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" ++
-    "abcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "▎ hello The chat leaves its last column free and keeps each word on the same line when the word fits on the next line.\n" ++
+    "\n" ++
+    "Bold and code. This reply has several words so the screen space stops a timeline at a space and starts again under the\n" ++
+    "label.\n" ++
+    "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n" ++
+    "0end\n" ++
+    "  zig\n" ++
+    "  const x = 1;\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
     "✓ bash zig build test\n" ++
     "✗ edit\n" ++
-    "Notice: All done\n";
+    "── Notice ─────────────────────────────────────────────────────────────────────────────────────────────────────────────\n" ++
+    "  All done\n";
 
 const Request = struct {
     id: i64,
@@ -379,18 +380,28 @@ fn exchange(
 
 fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !void {
     const gpa = testing.allocator;
-    const shown = try screen.terminal.plainString(gpa);
-    defer gpa.free(shown);
+    const shown_raw = try screen.terminal.plainString(gpa);
+    defer gpa.free(shown_raw);
+    var shown: std.Io.Writer.Allocating = .init(gpa);
+    defer shown.deinit();
+    var line_it = std.mem.splitScalar(u8, shown_raw, '\n');
+    var first_line = true;
+    for (0..rows + 2) |_| {
+        const line = line_it.next() orelse break;
+        if (!first_line) try shown.writer.writeByte('\n');
+        first_line = false;
+        try shown.writer.writeAll(std.mem.trimEnd(u8, line, " "));
+    }
     var expected: std.Io.Writer.Allocating = .init(gpa);
     defer expected.deinit();
     const chat = if (columns == 80) GRID_80 else GRID_120;
     try expected.writer.writeAll(chat);
     try expected.writer.splatByteAll('\n', rows - 5 - std.mem.count(u8, chat, "\n"));
     for (0..columns) |_| try expected.writer.writeAll("─");
-    try expected.writer.writeAll("\n> \n");
+    try expected.writer.writeAll("\n>\n");
     for (0..columns) |_| try expected.writer.writeAll("─");
     try expected.writer.print("\n{s}\n{s}", .{ U1_HINT_LINE, footer });
-    try testing.expectEqualStrings(expected.written(), shown);
+    try testing.expectEqualStrings(expected.written(), shown.written());
 }
 
 const Exercise = enum { keys, usage, none };
@@ -1805,4 +1816,134 @@ test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR st
         try wait_end_event(&screen, &stream, &pty, &tui);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
     }
+}
+
+test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced highlights, and ruled notices" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(120, 40);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 40 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_env(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+        &.{"COLORTERM=truecolor"},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u1(peer, arena);
+    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_b\",\"title\":\"Blocks\",\"status\":\"idle\"}}");
+
+    // Agent markdown text:
+    // "# Plan\nSee `build.zig` and [docs](https://example.com).\n- [x] Done\n- [ ] Todo\n> Note line\n| Step | State |\n|---|---|\n| Check | ok |\n```zig\nconst msg = \"hi\";\n```"
+    // Byte offsets in that text:
+    // "# Plan\n" = 7
+    // "See `build.zig` and [docs](https://example.com).\n" = 49 -> 56
+    // "- [x] Done\n" = 11 -> 67
+    // "- [ ] Todo\n" = 11 -> 78
+    // "> Note line\n" = 12 -> 90
+    // "| Step | State |\n" = 17 -> 107
+    // "|---|---|\n" = 10 -> 117
+    // "| Check | ok |\n" = 15 -> 132
+    // "```zig\n" = 7 -> 139
+    // "const" starts at 139, len 5 (role 1 = keyword -> #a1495c)
+    // " msg = " = 7 -> 151
+    // "\"hi\"" starts at 151, len 4 (role 8 = string -> #b16d8a)
+    const snap =
+        \\{"last_seq":5,"snapshot":{"snapshot_seq":5,
+        \\ "session":{"id":"s_u2_b","title":"Blocks","status":"idle","last_seq":5},"items":[
+        \\ {"id":"u1","kind":"user_message","status":"completed","data":{"text":"Check the build"}},
+        \\ {"id":"a1","kind":"agent_message","status":"completed","data":{
+        \\  "text":"# Plan\nSee `build.zig` and [docs](https://example.com).\n- [x] Done\n- [ ] Todo\n> Note line\n| Step | State |\n|---|---|\n| Check | ok |\n```zig\nconst msg = \"hi\";\n```",
+        \\  "x-ymir/highlight":[{"field":"text","spans":[[139,5,1],[151,4,8]]}]}},
+        \\ {"id":"n1","kind":"notice","status":"completed","data":{"level":"warning","code":"interrupted","text":"Interrupted"}},
+        \\ {"id":"n2","kind":"notice","status":"completed","data":{"level":"error","text":"Provider failed"}},
+        \\ {"id":"n3","kind":"notice","status":"completed","data":{"level":"info","text":"Saved state"}}]}}
+    ;
+    try exchange(peer, arena, .@"session/subscribe", snap);
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_b", "Blocks"));
+    try exchange(
+        peer,
+        arena,
+        .@"settings/read",
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+            "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+    );
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Saved state");
+
+    // 1. User card: #191319 bg + left accent bar ▎ (#995464).
+    const bar_pos = vt_find_codepoint(&screen.terminal, 0x258E) orelse return error.MissingUserBar;
+    try vt_expect_fg_rgb(&screen.terminal, bar_pos.x, bar_pos.y, 0x99, 0x54, 0x64);
+    try vt_expect_bg_rgb(&screen.terminal, bar_pos.x, bar_pos.y, 0x19, 0x13, 0x19);
+    const user_pos = vt_find_ascii(&screen.terminal, "Check the build") orelse return error.MissingUserText;
+    try vt_expect_bg_rgb(&screen.terminal, user_pos.x, user_pos.y, 0x19, 0x13, 0x19);
+
+    // 2. Assistant prose keeps terminal default background; inline code has !inverse and amber fg RGB.
+    const see_pos = vt_find_ascii(&screen.terminal, "See ") orelse return error.MissingProse;
+    try testing.expect(vt_cell_style(&screen.terminal, see_pos.x, see_pos.y).bg_color.value() == .none);
+    const code_pos = vt_find_ascii(&screen.terminal, "build.zig") orelse return error.MissingInlineCode;
+    const code_style = vt_cell_style(&screen.terminal, code_pos.x, code_pos.y);
+    try testing.expect(!code_style.flags.inverse);
+    try vt_expect_fg_rgb(&screen.terminal, code_pos.x, code_pos.y, 0xc5, 0x8d, 0x5d);
+
+    // 3. Markdown structures: heading, task list checkboxes, quote bar, table, underlined OSC 8 link.
+    const head_pos = vt_find_ascii(&screen.terminal, "Plan") orelse return error.MissingHeading;
+    try testing.expect(vt_cell_style(&screen.terminal, head_pos.x, head_pos.y).flags.bold);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2611) != null); // ☑
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2610) != null); // ☐
+    try testing.expect(vt_find_ascii(&screen.terminal, "Note line") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "Check") != null);
+    const link_pos = vt_find_ascii(&screen.terminal, "docs") orelse return error.MissingLink;
+    const link_style = vt_cell_style(&screen.terminal, link_pos.x, link_pos.y);
+    try testing.expect(link_style.flags.underline != .none);
+    try vt_expect_fg_rgb(&screen.terminal, link_pos.x, link_pos.y, 0x99, 0x54, 0x64);
+    const link_cell = screen.terminal.screens.active.pages.getCell(.{ .active = .{ .x = link_pos.x, .y = link_pos.y } }).?;
+    try testing.expect(link_cell.cell.hyperlink);
+
+    // 4. Fenced code block on #191319 surface with HighlightRole RGB spans.
+    const kw_pos = vt_find_ascii(&screen.terminal, "const") orelse return error.MissingFenceKw;
+    try vt_expect_bg_rgb(&screen.terminal, kw_pos.x, kw_pos.y, 0x19, 0x13, 0x19);
+    try vt_expect_fg_rgb(&screen.terminal, kw_pos.x, kw_pos.y, 0xa1, 0x49, 0x5c);
+    const str_pos = vt_find_ascii(&screen.terminal, "\"hi\"") orelse return error.MissingFenceStr;
+    try vt_expect_bg_rgb(&screen.terminal, str_pos.x, str_pos.y, 0x19, 0x13, 0x19);
+    try vt_expect_fg_rgb(&screen.terminal, str_pos.x, str_pos.y, 0xb1, 0x6d, 0x8a);
+
+    // 5. Notices: warning ruled box (#af7c55) + hint, error ruled box (#d98592 / danger_text), info box.
+    const warn_pos = vt_find_ascii(&screen.terminal, "Interrupted") orelse return error.MissingWarnNotice;
+    try vt_expect_fg_rgb(&screen.terminal, warn_pos.x, warn_pos.y, 0xaf, 0x7c, 0x55);
+    try testing.expect(vt_find_ascii(&screen.terminal, "Send a message or /resume") != null);
+    const err_title = vt_find_ascii(&screen.terminal, "Error") orelse return error.MissingErrTitle;
+    try vt_expect_fg_rgb(&screen.terminal, err_title.x, err_title.y, 0xd9, 0x85, 0x92);
+    const err_body = vt_find_ascii(&screen.terminal, "Provider failed") orelse return error.MissingErrBody;
+    try vt_expect_fg_rgb(&screen.terminal, err_body.x, err_body.y, 162, 120, 123);
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
 }

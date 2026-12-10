@@ -3,6 +3,8 @@ const std = @import("std");
 const client_file = @import("ymir_client");
 const markdown = client_file.markdown;
 const timeline = client_file.timeline;
+const wire = client_file.wire;
+const usage_format = client_file.usage_format;
 const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
 const popup = @import("popup.zig");
@@ -40,17 +42,36 @@ const Key = struct {
 };
 const Line = struct { end: u32, key: Key };
 
+const LinkSpan = struct {
+    start: u32,
+    end: u32,
+    url: []const u8,
+};
+
 const StyledText = struct {
     bytes: []const u8,
     plain: Style,
     styles: []const Style = &.{},
+    links: []const LinkSpan = &.{},
+    base_offset: usize = 0,
 
     fn slice(text: StyledText, start: usize, end: usize) StyledText {
         return .{
             .bytes = text.bytes[start..end],
             .plain = text.plain,
             .styles = if (text.styles.len == 0) &.{} else text.styles[start..end],
+            .links = text.links,
+            .base_offset = text.base_offset + start,
         };
+    }
+
+    fn link_at(text: StyledText, local_offset: usize) []const u8 {
+        if (text.links.len == 0) return "";
+        const pos = text.base_offset + local_offset;
+        for (text.links) |span| {
+            if (pos >= span.start and pos < span.end) return span.url;
+        }
+        return "";
     }
 };
 
@@ -59,10 +80,12 @@ const Lines = struct {
     lines: std.ArrayList(Line) = .empty,
     text_bytes: std.ArrayList(u8) = .empty,
     text_styles: std.ArrayList(Style) = .empty,
+    text_links: std.ArrayList(LinkSpan) = .empty,
     method: cells.WidthMethod,
     depth: diff.Depth,
     palette: theme.Palette,
     style: Style = .{},
+    active_link: []const u8 = "",
     width: u16,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
@@ -108,8 +131,20 @@ const Lines = struct {
         lines.style = try theme.write_sgr(&lines.output.writer, lines.style, style, lines.depth);
     }
 
+    fn apply_link(lines: *Lines, url: []const u8) !void {
+        if (std.mem.eql(u8, lines.active_link, url)) return;
+        const w = &lines.output.writer;
+        if (lines.active_link.len > 0) try theme.write_link_close(w);
+        if (url.len > 0) try theme.write_link_open(w, url);
+        lines.active_link = url;
+    }
+
     fn newline(lines: *Lines) !void {
         const w = &lines.output.writer;
+        if (lines.active_link.len > 0) {
+            try theme.write_link_close(w);
+            lines.active_link = "";
+        }
         if (!lines.style.eql(.{})) {
             try w.writeAll(RESET);
             lines.style = .{};
@@ -176,20 +211,36 @@ const Lines = struct {
     }
 
     fn put_run(lines: *Lines, text: StyledText, indent: ?u16) !void {
+        try lines.put_run_with_wrap(text, indent, "", .{}, .default);
+    }
+
+    fn put_run_with_wrap(
+        lines: *Lines,
+        text: StyledText,
+        indent: ?u16,
+        wrap_prefix: []const u8,
+        wrap_prefix_style: Style,
+        wrap_bg: Color,
+    ) !void {
         var segmenter: cells.Segmenter = .{ .text = text.bytes, .method = lines.method };
         for (0..text.bytes.len) |_| {
             const offset = segmenter.position;
             const grapheme = segmenter.next() orelse break;
-            if (grapheme.width > lines.width - (indent orelse 0)) {
+            const effective_indent = indent orelse 0;
+            if (grapheme.width > lines.width -| effective_indent) {
                 if (indent == null) break;
                 continue;
             }
             if (lines.column + grapheme.width > lines.width) {
-                try lines.text_newline(indent orelse break);
+                const target_indent = indent orelse break;
+                try lines.wrap_newline(target_indent, wrap_prefix, wrap_prefix_style, wrap_bg);
             }
             const style = if (text.styles.len == 0) text.plain else text.styles[offset];
+            const url = text.link_at(offset);
+            try lines.apply_link(url);
             try lines.put_grapheme(&grapheme, style);
         }
+        if (lines.active_link.len > 0) try lines.apply_link("");
     }
 
     fn put_grapheme(lines: *Lines, grapheme: *const cells.Grapheme, style: Style) !void {
@@ -207,8 +258,31 @@ const Lines = struct {
 
     fn text_newline(lines: *Lines, indent: u16) !void {
         try lines.newline();
-        try lines.output.writer.splatByteAll(' ', indent);
-        lines.column = indent;
+        if (indent > 0) {
+            try lines.output.writer.splatByteAll(' ', indent);
+            lines.column = indent;
+        }
+    }
+
+    fn wrap_newline(
+        lines: *Lines,
+        indent: u16,
+        prefix: []const u8,
+        prefix_style: Style,
+        bg: Color,
+    ) UsageError!void {
+        try lines.fill_row(bg);
+        if (prefix.len > 0) {
+            var seg: cells.Segmenter = .{ .text = prefix, .method = lines.method };
+            for (0..prefix.len) |_| {
+                const g = seg.next() orelse break;
+                if (lines.column + g.width > lines.width) break;
+                try lines.put_grapheme(&g, prefix_style);
+            }
+        }
+        if (lines.column < indent) {
+            try lines.put_spaces(indent - lines.column, .{ .bg = bg });
+        }
     }
 
     fn measure(lines: *const Lines, text: []const u8) u16 {
@@ -223,6 +297,17 @@ const Lines = struct {
     }
 
     fn put_words(lines: *Lines, text: StyledText, indent: u16) !void {
+        try lines.put_words_styled(text, indent, "", .{}, .default);
+    }
+
+    fn put_words_styled(
+        lines: *Lines,
+        text: StyledText,
+        indent: u16,
+        wrap_prefix: []const u8,
+        wrap_prefix_style: Style,
+        wrap_bg: Color,
+    ) !void {
         std.debug.assert(indent <= lines.width);
         std.debug.assert(text.styles.len == 0 or text.styles.len == text.bytes.len);
         var end: usize = 0;
@@ -234,12 +319,14 @@ const Lines = struct {
             const stop = start + (std.mem.findAny(u8, word, " \t") orelse word.len);
             const word_width = lines.measure(text.bytes[start..stop]);
             const spaces_width = lines.measure(text.bytes[end..start]);
-            if (spaces_width + word_width > lines.width - lines.column) {
-                if (lines.column > indent) try lines.text_newline(indent);
+            if (spaces_width + word_width > lines.width -| lines.column) {
+                if (lines.column > indent) {
+                    try lines.wrap_newline(indent, wrap_prefix, wrap_prefix_style, wrap_bg);
+                }
             } else {
-                try lines.put_run(text.slice(end, start), null);
+                try lines.put_run_with_wrap(text.slice(end, start), null, wrap_prefix, wrap_prefix_style, wrap_bg);
             }
-            try lines.put_run(text.slice(start, stop), indent);
+            try lines.put_run_with_wrap(text.slice(start, stop), indent, wrap_prefix, wrap_prefix_style, wrap_bg);
             end = stop;
         }
     }
@@ -248,6 +335,7 @@ const Lines = struct {
         const arena = lines.output.allocator;
         lines.text_bytes.clearRetainingCapacity();
         lines.text_styles.clearRetainingCapacity();
+        lines.text_links.clearRetainingCapacity();
         var parts = markdown.Inline.init(bytes);
         for (0..bytes.len) |_| {
             const part = parts.next() orelse break;
@@ -255,20 +343,59 @@ const Lines = struct {
                 .bold => .{ .fg = lines.palette.strong, .bg = plain.bg, .mods = .{ .bold = true } },
                 .italic => .{ .fg = plain.fg, .bg = plain.bg, .mods = .{ .italic = true } },
                 .strike => .{ .fg = lines.palette.muted, .bg = plain.bg, .mods = .{ .strike = true } },
-                .code => .{ .fg = lines.palette.inline_code, .bg = plain.bg },
+                .code, .path => .{ .fg = lines.palette.inline_code, .bg = plain.bg },
                 .link => .{ .fg = lines.palette.accent, .bg = plain.bg, .mods = .{ .underline = .single } },
-                .path => .{ .fg = lines.palette.accent, .bg = plain.bg },
                 .text => plain,
             };
             const span = parts.bytes(part);
+            const link_start: u32 = @intCast(lines.text_bytes.items.len);
             try lines.text_bytes.appendSlice(arena, span);
             try lines.text_styles.appendNTimes(arena, style, span.len);
+            if (part.kind == .link) {
+                const url = parts.url(part);
+                if (url.len > 0) {
+                    try lines.text_links.append(arena, .{
+                        .start = link_start,
+                        .end = @intCast(lines.text_bytes.items.len),
+                        .url = url,
+                    });
+                }
+            }
         }
         return .{
             .bytes = lines.text_bytes.items,
             .plain = plain,
             .styles = lines.text_styles.items,
+            .links = lines.text_links.items,
         };
+    }
+
+    fn put_highlighted_slice(
+        lines: *Lines,
+        slice: []const u8,
+        base_offset: u32,
+        spans: []const timeline.CodeSpan,
+        bg: Color,
+        fallback_fg: Color,
+    ) !void {
+        var span_idx = first_span_at(spans, base_offset);
+        var segmenter: cells.Segmenter = .{ .text = slice, .method = lines.method };
+        for (0..slice.len) |_| {
+            const local_off = segmenter.position;
+            const grapheme = segmenter.next() orelse break;
+            if (lines.column + grapheme.width > lines.width) break;
+            const abs_off: u32 = base_offset + @as(u32, @intCast(local_off));
+            while (span_idx < spans.len and spans[span_idx].start + spans[span_idx].len <= abs_off) {
+                span_idx += 1;
+            }
+            const fg = if (span_idx < spans.len and
+                abs_off >= spans[span_idx].start and
+                abs_off < spans[span_idx].start + spans[span_idx].len)
+                lines.palette.code.get(spans[span_idx].role)
+            else
+                fallback_fg;
+            try lines.put_grapheme(&grapheme, .{ .fg = fg, .bg = bg });
+        }
     }
 
     fn put_text(lines: *Lines, text: []const u8, styled: bool, plain: Style, indent: u16) !void {
@@ -280,21 +407,28 @@ const Lines = struct {
             if (!first) try lines.text_newline(indent);
             first = false;
             const bytes = content.bytes(line);
-            if (line.kind == .code) {
-                const code_style = lines.s_code();
-                const padding = @min(2, lines.width -| (indent + 2));
-                if (padding > 0) try lines.put("  "[0..padding], code_style, false);
-                try lines.put_words(.{ .bytes = bytes, .plain = code_style }, indent + padding);
-            } else {
-                const display = if (styled)
-                    try lines.style_text(bytes, plain)
-                else
-                    StyledText{ .bytes = bytes, .plain = plain };
-                try lines.put_words(display, indent);
-            }
+            const display = if (styled)
+                try lines.style_text(bytes, plain)
+            else
+                StyledText{ .bytes = bytes, .plain = plain };
+            try lines.put_words(display, indent);
         }
     }
 };
+
+fn first_span_at(spans: []const timeline.CodeSpan, offset: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = spans.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (spans[mid].start + spans[mid].len <= offset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
 
 exported: ?Key = null,
 session_serial: u32 = 0,
@@ -332,17 +466,13 @@ fn layout_chat(lines: *Lines, app: *const App) !u32 {
 fn draw_row(lines: *Lines, row: timeline.RowView) !void {
     const body = markdown.clip_utf8(row.body, BODY_BYTES_MAX);
     switch (row.kind) {
-        .user_message, .agent_message => {
+        .user_message => {
+            if (body.len == 0) return;
+            try draw_user_card(lines, body);
+        },
+        .agent_message => {
             if (body.len == 0 and row.extra.len == 0) return;
-            const label = if (row.kind == .user_message) "You: " else "Assistant: ";
-            try lines.put(label, lines.s_bold(), true);
-            const indent: u16 = if (label.len + 2 <= lines.width) @intCast(label.len) else 0;
-            try lines.put_text(body, row.kind == .agent_message, lines.s_normal(), indent);
-            if (row.kind == .agent_message and row.extra.len > 0) {
-                try lines.text_newline(indent);
-                const details = markdown.clip_utf8(row.extra, BODY_BYTES_MAX);
-                try lines.put_text(details, false, lines.s_dim(), indent);
-            }
+            try draw_agent_block(lines, body, row.extra, row.body_code);
         },
         .tool_call, .command => {
             const mark: []const u8 = switch (row.state) {
@@ -358,16 +488,230 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
                 try lines.put(" ", lines.s_normal(), false);
                 try lines.put(subject, lines.s_normal(), false);
             }
+            try lines.newline();
         },
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
-            const label = if (row.kind == .request) "Waiting for input: " else "Notice: ";
-            try lines.put(label, lines.s_dim(), true);
-            try lines.put_text(if (body.len > 0) body else row.title, false, lines.s_dim(), 0);
+            try draw_notice_card(lines, row, body);
         },
         else => return,
     }
+}
+
+fn draw_user_card(lines: *Lines, body: []const u8) !void {
+    if (lines.lines.items.len > 0) try lines.newline();
+    const bg = lines.palette.surface;
+    const bar_style: Style = .{ .fg = lines.palette.accent, .bg = bg };
+    const text_style: Style = .{ .fg = lines.palette.strong, .bg = bg };
+    const indent: u16 = if (lines.width > 4) 2 else 0;
+    var src_lines = std.mem.splitScalar(u8, body, '\n');
+    for (0..body.len + 1) |_| {
+        const raw_line = src_lines.next() orelse break;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (indent >= 2) {
+            try lines.put("▎", bar_style, false);
+            try lines.put(" ", .{ .bg = bg }, false);
+        }
+        if (line.len > 0) {
+            try lines.put_words_styled(
+                .{ .bytes = line, .plain = text_style },
+                indent,
+                if (indent >= 2) "▎" else "",
+                bar_style,
+                bg,
+            );
+        }
+        try lines.fill_row(bg);
+    }
     try lines.newline();
+}
+
+fn draw_agent_block(
+    lines: *Lines,
+    body: []const u8,
+    extra: []const u8,
+    body_code: []const timeline.CodeSpan,
+) !void {
+    const prose_style: Style = .{ .fg = lines.palette.text };
+    var content = markdown.Lines.init(body, true);
+    for (0..body.len + 1) |_| {
+        const line = content.next() orelse break;
+        const bytes = content.bytes(line);
+        switch (line.kind) {
+            .fence => {
+                if (content.in_code) {
+                    const lang = std.mem.trim(u8, std.mem.trimStart(u8, bytes, " `"), " \t");
+                    if (lang.len > 0) {
+                        const bg = lines.palette.surface;
+                        try lines.put("  ", .{ .bg = bg }, false);
+                        try lines.put(lang, .{ .fg = lines.palette.faint, .bg = bg, .mods = .{ .dim = true } }, false);
+                        try lines.fill_row(bg);
+                    }
+                }
+            },
+            .code => {
+                const bg = lines.palette.surface;
+                const pad: u16 = @min(2, lines.width -| 2);
+                if (pad > 0) try lines.put_spaces(pad, .{ .bg = bg });
+                try lines.put_highlighted_slice(bytes, line.start, body_code, bg, lines.palette.text);
+                try lines.fill_row(bg);
+            },
+            .heading => {
+                const head = markdown.heading_of(bytes) orelse {
+                    const display = try lines.style_text(bytes, prose_style);
+                    try lines.put_words(display, 0);
+                    try lines.newline();
+                    continue;
+                };
+                const h_style: Style = .{
+                    .fg = if (head.level <= 1) lines.palette.accent else lines.palette.strong,
+                    .mods = .{ .bold = true },
+                };
+                const display = try lines.style_text(head.content, h_style);
+                try lines.put_words(display, 0);
+                try lines.newline();
+            },
+            .rule => {
+                try lines.put_repeat("─", lines.width, .{ .fg = lines.palette.border });
+                try lines.newline();
+            },
+            .list => {
+                const item = markdown.list_item_of(bytes) orelse {
+                    const display = try lines.style_text(bytes, prose_style);
+                    try lines.put_words(display, 0);
+                    try lines.newline();
+                    continue;
+                };
+                const lead: u16 = @intCast(@min(item.indent.len, lines.width / 3));
+                if (lead > 0) try lines.put_spaces(lead, .{});
+                switch (item.task) {
+                    .done => try lines.put("☑ ", .{ .fg = lines.palette.success }, false),
+                    .open => try lines.put("☐ ", .{ .fg = lines.palette.muted }, false),
+                    .none => if (item.ordered()) {
+                        try lines.put(item.marker, .{ .fg = lines.palette.accent }, false);
+                        try lines.put(" ", .{}, false);
+                    } else {
+                        try lines.put("• ", .{ .fg = lines.palette.accent }, false);
+                    },
+                }
+                const hang = @min(lines.column, lines.width -| 1);
+                const display = try lines.style_text(item.content, prose_style);
+                try lines.put_words(display, hang);
+                try lines.newline();
+            },
+            .quote => {
+                const q_prefix = "│ ";
+                const q_style: Style = .{ .fg = lines.palette.muted, .mods = .{ .italic = true } };
+                try lines.put(q_prefix, .{ .fg = lines.palette.muted }, false);
+                const hang = @min(lines.column, lines.width -| 1);
+                const content_bytes = if (bytes.len >= 2) bytes[2..] else "";
+                const display = try lines.style_text(content_bytes, q_style);
+                try lines.put_words_styled(display, hang, "│", .{ .fg = lines.palette.muted }, .default);
+                try lines.newline();
+            },
+            .table_head, .table_body => {
+                const tcells = markdown.table_cells(bytes);
+                const cell_style: Style = if (line.kind == .table_head)
+                    .{ .fg = lines.palette.strong, .mods = .{ .bold = true } }
+                else
+                    prose_style;
+                for (tcells.values[0..tcells.count], 0..) |cell, idx| {
+                    if (idx > 0) try lines.put(" │ ", .{ .fg = lines.palette.border }, false);
+                    const display = try lines.style_text(cell, cell_style);
+                    try lines.put_run(display, null);
+                }
+                try lines.newline();
+                if (line.kind == .table_head) {
+                    const rule_len = @min(lines.width, @as(u16, tcells.count) * 10);
+                    try lines.put_repeat("─", @max(rule_len, @min(lines.width, 16)), .{ .fg = lines.palette.border });
+                    try lines.newline();
+                }
+            },
+            .text => {
+                if (bytes.len > 0) {
+                    const display = try lines.style_text(bytes, prose_style);
+                    try lines.put_words(display, 0);
+                }
+                try lines.newline();
+            },
+        }
+    }
+    if (extra.len > 0) {
+        const details = markdown.clip_utf8(extra, BODY_BYTES_MAX);
+        try lines.put_text(details, false, .{ .fg = lines.palette.danger_text }, 0);
+        try lines.newline();
+    }
+}
+
+fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !void {
+    const bg = lines.palette.surface;
+    const level: wire.NoticeLevel = switch (row.detail) {
+        .notice => |n| n.level,
+        .request => .warning,
+        else => .info,
+    };
+    const accent_color: Color = switch (level) {
+        .warning => lines.palette.warning,
+        .@"error" => lines.palette.danger,
+        .info => lines.palette.accent,
+    };
+    const body_color: Color = switch (level) {
+        .@"error" => lines.palette.danger_text,
+        .warning => lines.palette.text,
+        .info => lines.palette.muted,
+    };
+    const rule_style: Style = .{ .fg = accent_color, .bg = bg };
+    const title_style: Style = .{ .fg = accent_color, .bg = bg, .mods = .{ .bold = true } };
+    const body_style: Style = .{ .fg = body_color, .bg = bg };
+
+    var title_buf: [96]u8 = undefined;
+    var display_body = body;
+    const heading: []const u8 = blk: {
+        if (row.kind == .request) break :blk "Waiting for input";
+        if (row.kind == .compaction) {
+            if (row.detail == .compaction and
+                row.detail.compaction.tokens_before >= 0 and
+                row.detail.compaction.tokens_after >= 0)
+            {
+                var before_buf: [usage_format.TEXT_MAX]u8 = undefined;
+                var after_buf: [usage_format.TEXT_MAX]u8 = undefined;
+                const before_s = usage_format.tokens(&before_buf, @intCast(row.detail.compaction.tokens_before));
+                const after_s = usage_format.tokens(&after_buf, @intCast(row.detail.compaction.tokens_after));
+                break :blk std.mem.print(&title_buf, "Compacted {s} → {s}", .{ before_s, after_s }) catch "Compacted";
+            }
+            break :blk "Compacted";
+        }
+        const NoticeTag = enum { interrupted };
+        if (std.meta.stringToEnum(NoticeTag, row.title) == .interrupted or
+            std.mem.eql(u8, body, "Interrupted"))
+        {
+            if (body.len == 0 or std.mem.eql(u8, body, "Interrupted")) {
+                display_body = "Send a message or /resume";
+            }
+            break :blk "Interrupted";
+        }
+        if (row.title.len > 0) break :blk row.title;
+        break :blk switch (level) {
+            .warning => "Warning",
+            .@"error" => "Error",
+            .info => "Notice",
+        };
+    };
+
+    try lines.put_rule(heading, title_style, rule_style, bg);
+    if (display_body.len > 0) {
+        const indent: u16 = if (lines.width > 4) 2 else 0;
+        var src_lines = std.mem.splitScalar(u8, display_body, '\n');
+        for (0..display_body.len + 1) |_| {
+            const raw_line = src_lines.next() orelse break;
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (indent > 0) try lines.put_spaces(indent, .{ .bg = bg });
+            if (line.len > 0) {
+                try lines.put_words_styled(.{ .bytes = line, .plain = body_style }, indent, "", .{}, bg);
+            }
+            try lines.fill_row(bg);
+        }
+    }
 }
 
 fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
