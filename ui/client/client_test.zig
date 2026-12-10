@@ -559,3 +559,39 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     try testing.expectEqual(@as(?i64, 1), msg.event.seq);
     try testing.expectEqual(@as(?u32, null), client.async_wait_ms());
 }
+
+test "client: spawned ymir-server --host with harness refuses real user state" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const test_options = @import("test_options");
+    // skip: missing test_options.ymir_server build artifact.
+    if (test_options.ymir_server.len == 0) return error.SkipZigTest;
+    const state_paths = @import("state_paths");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
+    const real_home = try state_paths.account_home(gpa);
+    defer gpa.free(real_home);
+    const real_state = try std.fs.path.join(gpa, &.{ real_home, state_paths.STATE_FOLDER });
+    defer gpa.free(real_state);
+
+    const server_bin = try std.Io.Dir.cwd().realPathFileAlloc(io, test_options.ymir_server, gpa);
+    defer gpa.free(server_bin);
+    const res = try safe_root.run_isolated(gpa, io, iso.env(), .{
+        .argv = &.{
+            server_bin,
+            "--host",
+            "--state",
+            real_state,
+            "--project",
+            iso.root,
+        },
+        .cwd = .{ .path = iso.root },
+        .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try testing.expect(!res.term.success());
+    try testing.expect(std.mem.find(u8, res.stderr, "refusing real user state") != null);
+}

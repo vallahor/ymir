@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const client_module = @import("client.zig");
 const wire = @import("wire.zig");
+const state_paths = @import("state_paths");
 
 const Io = std.Io;
 const Client = client_module.Client;
@@ -27,19 +28,54 @@ pub const WaitLineError = error{ Timeout, Closed, LineTooLong, TooManyLines, Con
 
 /// The host socket of the state layout: `STATE/run/host/server.sock`. STATE is YMIR_STATE_DIR,
 /// else `~/.ymir` (macOS, Linux) or `%LOCALAPPDATA%\ymir` (Windows).
-pub fn default_socket_path(buffer: []u8, environ_map: *const std.process.Environ.Map) error{ NoStateFolder, NoSpaceLeft }![]const u8 {
+pub const SocketPathError = error{ NoStateFolder, NoSpaceLeft, RealUserStateInTest };
+
+pub fn default_socket_path(
+    buffer: []u8,
+    environ_map: *const std.process.Environ.Map,
+) SocketPathError![]const u8 {
     const separator: u8 = if (builtin.os.tag == .windows) '\\' else '/';
-    if (environ_map.get(STATE_ENV)) |state| {
-        if (state.len > 0) return std.mem.print(buffer, "{s}{c}run{c}host{c}server.sock", .{ state, separator, separator, separator });
+    var state_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const state_dir: []const u8 = blk: {
+        if (environ_map.get(STATE_ENV)) |state| {
+            if (state.len > 0) break :blk state;
+        }
+        if (builtin.os.tag == .windows) {
+            const local = environ_map.get("LOCALAPPDATA") orelse return error.NoStateFolder;
+            if (local.len == 0) return error.NoStateFolder;
+            break :blk try std.mem.print(&state_buf, "{s}\\ymir", .{local});
+        }
+        const home = environ_map.get("HOME") orelse return error.NoStateFolder;
+        if (home.len == 0) return error.NoStateFolder;
+        break :blk try std.mem.print(&state_buf, "{s}/.ymir", .{home});
+    };
+    const harness_set = environ_map.get(state_paths.HARNESS_ENV) != null or
+        state_paths.has_harness_env();
+    if (state_paths.should_refuse_real_user_state(builtin.is_test, harness_set)) {
+        var scratch: [16 * 1024]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+        state_paths.refuse_real_user_state_for_path(
+            fba.allocator(),
+            .native,
+            state_dir,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => {
+                var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+                defer arena.deinit();
+                state_paths.refuse_real_user_state_for_path(
+                    arena.allocator(),
+                    .native,
+                    state_dir,
+                ) catch return error.RealUserStateInTest;
+            },
+            else => return error.RealUserStateInTest,
+        };
     }
-    if (builtin.os.tag == .windows) {
-        const local = environ_map.get("LOCALAPPDATA") orelse return error.NoStateFolder;
-        if (local.len == 0) return error.NoStateFolder;
-        return std.mem.print(buffer, "{s}\\ymir\\run\\host\\server.sock", .{local});
-    }
-    const home = environ_map.get("HOME") orelse return error.NoStateFolder;
-    if (home.len == 0) return error.NoStateFolder;
-    return std.mem.print(buffer, "{s}/.ymir/run/host/server.sock", .{home});
+    return std.mem.print(
+        buffer,
+        "{s}{c}run{c}host{c}server.sock",
+        .{ state_dir, separator, separator, separator },
+    );
 }
 
 pub const FolderError = error{ NoSuchFolder, NotAFolder, Unreadable };
@@ -452,4 +488,74 @@ test "discover: the default socket path follows the state folder" {
         try environ_map.put(STATE_ENV, "");
         try std.testing.expectEqualStrings("/home/u/.ymir/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
     }
+}
+
+test "discover: default_socket_path refuses real account state under harness" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const real_home = try state_paths.account_home(gpa);
+    defer gpa.free(real_home);
+    const real_state = try std.fs.path.join(gpa, &.{ real_home, state_paths.STATE_FOLDER });
+    defer gpa.free(real_state);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROC_HARNESS", "1");
+    try env.put("HOME", "/tmp/private-home");
+    try env.put(STATE_ENV, real_state);
+
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectError(
+        error.RealUserStateInTest,
+        default_socket_path(&buffer, &env),
+    );
+
+    // Also refused when HOME points to the real account home without YMIR_STATE_DIR.
+    _ = env.swapRemove(STATE_ENV);
+    try env.put("HOME", real_home);
+    try std.testing.expectError(
+        error.RealUserStateInTest,
+        default_socket_path(&buffer, &env),
+    );
+}
+
+test "discover: spawned binary with YMIR_PROC_HARNESS refuses real user state" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const test_options = @import("test_options");
+    // skip: missing test_options.ymir_server build artifact.
+    if (test_options.ymir_server.len == 0) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const real_home = try state_paths.account_home(gpa);
+    defer gpa.free(real_home);
+    const real_state = try std.fs.path.join(gpa, &.{ real_home, state_paths.STATE_FOLDER });
+    defer gpa.free(real_state);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(project);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("HOME", project);
+    try env.put("TMPDIR", project);
+    try env.put(STATE_ENV, real_state);
+    try env.put(state_paths.HARNESS_ENV, "1");
+
+    const server_bin = try std.Io.Dir.cwd().realPathFileAlloc(io, test_options.ymir_server, gpa);
+    defer gpa.free(server_bin);
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{ server_bin, "-p", "hello", project },
+        .cwd = .{ .path = project },
+        .environ_map = &env,
+        .timeout = timeout_of(io, 15_000),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try std.testing.expect(!res.term.success());
+    try std.testing.expect(std.mem.find(u8, res.stderr, "real user state") != null);
 }
