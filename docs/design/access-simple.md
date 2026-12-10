@@ -321,8 +321,9 @@ So `!` and `!!` do the same thing, and the `x-ymir/bypass` flag has no reader le
   action, not the agent's work; the two checks become `.command => false` and no `bash` entry for `.command`.
 - Docs: `docs/security.md:176-179`, `docs/wire.md:595`.
 - Tests: `server/src/runner/runner_test.zig:6178`, `:6305`, `:6436`, `:6552`, `:6768-6818`, `:6874`, `:6901` (the
-  last two keep their forbid case with no flag); `ui/app/host_test.zig:954`, `:962`; `ui/app/link_test.zig:204`;
-  `ui/app/popup_test.zig:2687`; `ui/client/timeline.zig:1777`, `:1796`.
+  last two keep their forbid case with no flag); `ui/app/link_test.zig:204`; `ui/app/popup_test.zig:2687`;
+  `ui/client/timeline.zig:1777`, `:1796`. The real-host test `ui/app/host_test.zig` "app: shell context at a real host
+  in cells" (`shell_context`, `:950`, `:954`, `:956-965`) changes in slice 2, not here (section 5, slice 2).
 
 ## 2. Inventory
 
@@ -503,7 +504,17 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    `log.READ_LIMIT_MAX` and `log.read`; `audit.end_bypass` (`:8584`) and `audit.write_bypass` (`:8627`), the `!!`
    lines, are removed with no replacement (1.13), and `/ymir-access` writes `full_access_on` and `full_access_off`.
    `!` and `!!` lines skip the access check (1.13); in the same commit the two forbids at
-   `server/src/runner/runner.zig:8398-8403` become unconditional, so only the local session owner sends a line. The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
+   `server/src/runner/runner.zig:8398-8403` become unconditional, so only the local session owner sends a line.
+   A user line no longer waits for a card, so slice 2 deletes the two paths that serve that wait and have no caller
+   after it: `server/src/runner/runner.zig:3180-3186` (in `resolve_approval`, the card answer starts or denies the
+   line) and `:8467-8471` (in `command_interrupt`, the interrupt of a line whose card waits).
+   The runner tests that send a `!` line with no author, `server/src/runner/runner_test.zig:6009` (`exec`, used by
+   many tests), `:6656` and `:6829`, get the local author in slice 2, because the forbids now apply to every line.
+   The real-host test `ui/app/host_test.zig` "app: shell context at a real host in cells" changes in slice 2: a `!`
+   line has no request item (`:950`), and the `session/policy_log` check of a `!!` line (`:956-965`, `.user_bypass`
+   at `:962`) goes; `:954` (`x-ymir/bypass` in the item data) stays until slice 4. Note: the GUI leaves the
+   repository (lesson 369, design lane yw_a0fd8415c61bed42); if that cut lands first, `ui/app/host_test.zig` is gone
+   and this edit drops. The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
    `server/src/runner/runner_test.zig:6584-6598`, `server/src/mcp/http.zig:1266` and the `policy_event` reader
    `policy_audit_rows` (`server/src/runner/process.zig:11862`) move to the log or go with the behavior.
    Tests added: lane ask is a deny with the parent line; a lane without the grant has no full access; a lane with a
@@ -517,7 +528,8 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    full access on and off pair. Tests deleted: the caller tests of the old gate's behavior
    (prerun, approval chain, modes, roles, `<security_policy>`, inline code) in the slice 2 test files of the table;
    each is listed by name in the commit. Removed: about 1 500 lines. Check: `access:`, codemode, runner, agent,
-   subagent, host and settings filters.
+   subagent, host and settings filters, and `zig build ui_test -Dfilter="app: shell context at a real host"` (while
+   `ui/app` exists).
 3. **Fences and walks.** Delete the section 2.2 fences; every walker applies 1.6; agy drops
    `--dangerously-skip-permissions`. Tests added: read{}, grep{}, query{}, edit{}, write{}, git and scout on an
    absolute path outside the project succeed; each refuses `~/.ssh/config` with the same line; the walk fixture of
@@ -671,3 +683,11 @@ Seventh review yw_f83ed83cb29187ab:
 | Blocker | Answer |
 |---|---|
 | 1. `x-ymir/bypass` has a second reader: the forbids at `server/src/runner/runner.zig:8398-8403` apply only to `!!`, so after slice 2 a shared client's `!` line would run with no check | decision (main): user lines are for the local session owner only; slice 2 makes both forbids unconditional in the commit that removes the gate check at `:8442`; slice 2 test: a `!` line from a shared client, and one with no author, is forbidden and nothing runs; 1.13 names the loss and the full reader list, with the fold behavior of a user row and the `user_bypass` schema entry (1.13, 5) |
+
+Eighth review yw_ffaea13a5074a0db (the access decision and the reader list hold):
+
+| Blocker or note | Answer |
+|---|---|
+| 1. `ui/app/host_test.zig:954`, `:962` sit in slice 4, but slice 2 removes what the test asserts and its filters do not run it | the edit of "app: shell context at a real host in cells" moves to slice 2 (`:950`, `:956-965`; `:954` stays until slice 4), with its `ui_test` filter; note on the GUI cut (lesson 369, lane yw_a0fd8415c61bed42) (1.13, 5) |
+| Note: `server/src/runner/runner_test.zig:6009`, `:6656`, `:6829` send `!` lines with no author | slice 2 gives them the local author (5) |
+| Note: `server/src/runner/runner.zig:3180-3186` and `:8467-8471` have no caller after slice 2 | slice 2 deletes them (5) |
