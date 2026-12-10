@@ -148,30 +148,6 @@ pub fn run_cleanup_owners(db: Db, arena: std.mem.Allocator) Error![]Run {
     return runs_read(&statement, arena);
 }
 
-/// The ended runs whose end notice a risk review holds: done, not told, with a review that
-/// runs or that ended before the host stopped (it had not released the notice yet). In
-/// creation order, at most `ROWS_MAX`; owned by `gpa`, as the runs of `run_load`.
-pub fn run_load_held(db: Db, gpa: std.mem.Allocator) Error![]Run {
-    var statement = try db.prepare(
-        \\SELECT data FROM run WHERE state = 'done' AND json_extract(data, '$.told') = 0
-        \\ AND json_extract(data, '$.risk_review_state') IN ('pending', 'running', 'done', 'failed')
-        \\ ORDER BY created, id LIMIT ?1
-    );
-    defer statement.finalize();
-    try statement.bind_int(1, ROWS_MAX);
-    return runs_read(&statement, gpa);
-}
-
-/// True when `run_load_held` loads the row of `run` again while it is not told: a restart
-/// then sends its end notice again. The same test as the query's.
-pub fn held_on_load(run: *const Run) bool {
-    if (run.state != .done) return false;
-    return switch (run.risk_review_state) {
-        .pending, .running, .done, .failed => true,
-        .none => false,
-    };
-}
-
 /// Marks the end notice of run `id` as told on its row. The caller writes the notice in the
 /// same transaction: a crash then leaves both or neither, and a restart never sends it twice.
 pub fn run_told_mark(db: Db, id: []const u8) Error!void {

@@ -525,7 +525,7 @@ fn subagent_focus(
         try state.brief(run_row.resume_text);
         try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
     } else if (run_row.anchor.len > 0) {
-        // The anchor the start named (a risk review) replaces the one of its task.
+        // The anchor the start named replaces the one of its task.
         try state.set_anchor(try Focus.anchor_of(arena, run_row.anchor, null));
     } else {
         try state.set_anchor(
@@ -1138,14 +1138,6 @@ pub fn run(
             arena,
             &loaded.stack,
         );
-    }
-    if (coordinated and subagent_run != null) {
-        const risk = try settings_layers.risk_review(arena, &loaded.stack);
-        coordination.risk = .{
-            .on = risk.on,
-            .model = risk.model,
-            .timeout_ms = @as(i64, risk.timeout_minutes) * 60_000,
-        };
     }
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks = try checks_config.load(arena, io, loads.checks_files);
@@ -8875,7 +8867,7 @@ test "runner process: subagent first prompt has start evidence; first search has
     try test_git(arena, root, &.{ "add", "a.zig", "b.txt" });
     const commit = &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fixture" };
     try test_git(arena, root, commit);
-    const git = @import("../subagent/risk_review.zig").git;
+    const git = @import("../subagent/git_exec.zig").git;
     const sha = try git(arena, io, root, &.{ "rev-parse", "HEAD" }) orelse return error.NoHead;
     const named_row: SubagentRun = .{ .id = "yw_named", .task = named_task };
     try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = "not committed\n" });

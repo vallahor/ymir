@@ -157,7 +157,6 @@
     .{ .path = "server/src/subagent/metrics_test.zig", .forbidden_word = 3 },
     .{ .path = "server/src/subagent/pin.zig", .forbidden_word = 2 },
     .{ .path = "server/src/subagent/requests.zig", .forbidden_word = 1 },
-    .{ .path = "server/src/subagent/risk_review.zig", .forbidden_word = 4 },
     .{ .path = "server/src/subagent/scheduler.zig", .forbidden_word = 1 },
     .{ .path = "server/src/subagent/scheduler_test.zig", .forbidden_word = 9 },
     .{ .path = "server/src/subagent/start_git.zig", .forbidden_word = 1 },

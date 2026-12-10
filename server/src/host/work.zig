@@ -516,7 +516,6 @@ pub fn on_pool(h: *Host) void {
                 .subagent_prep => host.subagents.prepared(h, d.slot, token),
                 .subagent_clean => host.subagents.cleaned(h, d.slot, token),
                 .subagent_delete => host.subagents.delete_ready(h, d.slot),
-                .subagent_head => host.subagents.head_read(h, d.slot, token),
                 .model_catalog => host.model_catalog.complete(h),
                 .provider_settings => host.provider_settings.complete(h),
                 .pool_settings => host.pool_settings.complete(h),

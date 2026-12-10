@@ -3931,7 +3931,10 @@ fn prepare_finished_batch(
         .is_error = slot.result.is_error,
         .nested = slot.result.nested,
     };
-    const worktree = if (native.manual_worktree_noted) false else try manual_worktree_in(arena, native.config.parts.cwd, slots);
+    const worktree = if (native.manual_worktree_noted)
+        false
+    else
+        try manual_worktree_in(arena, slots);
     const fold_notice = try native.fold_notice_line(arena, slots, texts);
     const budget = try budget_line(
         arena,
@@ -4033,29 +4036,62 @@ const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefe
     "user-requested Git operations remain allowed; this is advisory only.";
 
 // Check actual calls, including computed nested arguments, not examples in the script text.
-fn manual_worktree_in(arena: Allocator, cwd: []const u8, slots: []const Slot) Allocator.Error!bool {
+fn manual_worktree_in(arena: Allocator, slots: []const Slot) Allocator.Error!bool {
     for (slots) |slot| {
         if (!slot.allowed or slot.refused or slot.result.refused) continue;
         const name = slot.route_name orelse slot.call.name;
         if (catalog.kind_of(name) == .bash) {
-            if (try adds_worktree(arena, cwd, slot.call.args_json)) return true;
+            if (try adds_worktree(arena, slot.call.args_json)) return true;
         }
         for (slot.result.nested) |call| {
             if (call.refused or catalog.kind_of(call.name) != .bash) continue;
-            if (try adds_worktree(arena, cwd, call.args_json)) return true;
+            if (try adds_worktree(arena, call.args_json)) return true;
         }
     }
     return false;
 }
 
-fn adds_worktree(arena: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!bool {
+fn adds_worktree(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
     const Args = @import("../harness/files.zig").Args;
+    const shell_words = @import("../platform/shell_words.zig");
     const command = Args.parse(arena, args_json).string("command") orelse return false;
-    const parsed = try @import("../policy/bash.zig").parse(arena, command, .{ .cwd = cwd });
-    for (parsed.actions) |action| {
-        if (action.kind != .git) continue;
-        const GitAction = enum { @"worktree.add" };
-        if (std.meta.stringToEnum(GitAction, action.target) == .@"worktree.add") return true;
+    const tokens = try shell_words.lex(arena, command);
+    const Prog = enum { git };
+    const GitValueFlag = enum {
+        @"-C",
+        @"-c",
+        @"--git-dir",
+        @"--work-tree",
+        @"--namespace",
+        @"--super-prefix",
+        @"--config-env",
+    };
+    const Sub = enum { worktree };
+    const Verb = enum { add };
+    var i: usize = 0;
+    while (i < tokens.len) {
+        var words: std.ArrayList([]const u8) = .empty;
+        while (i < tokens.len and tokens[i].op != .separator) : (i += 1) {
+            const tok = tokens[i];
+            if (tok.op == .write_redirect or tok.op == .other_redirect) {
+                if (i + 1 < tokens.len and tokens[i + 1].op == .word) i += 1;
+                continue;
+            }
+            if (tok.op == .word) try words.append(arena, tok.word);
+        }
+        if (i < tokens.len) i += 1;
+        var w = words.items;
+        while (w.len > 0 and shell_words.is_assignment(w[0])) w = w[1..];
+        if (w.len == 0) continue;
+        if (std.meta.stringToEnum(Prog, shell_words.basename(w[0])) != .git) continue;
+        var j: usize = 1;
+        while (j < w.len and w[j].len > 0 and w[j][0] == '-') : (j += 1) {
+            if (std.meta.stringToEnum(GitValueFlag, w[j]) != null and j + 1 < w.len) j += 1;
+        }
+        if (j >= w.len or std.meta.stringToEnum(Sub, w[j]) != .worktree) continue;
+        j += 1;
+        while (j < w.len and w[j].len > 0 and w[j][0] == '-') : (j += 1) {}
+        if (j < w.len and std.meta.stringToEnum(Verb, w[j]) == .add) return true;
     }
     return false;
 }

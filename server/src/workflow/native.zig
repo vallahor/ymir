@@ -11,7 +11,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const red_green = @import("../subagent/red_green.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const journal = @import("journal.zig");
@@ -277,22 +277,12 @@ pub fn evaluate_red_green(
 }
 
 /// Typed diff risk classification input supplied by `NativeCallbacks.classify_risk`.
-/// Hosts may return pre-evaluated `reasons` or `diff_files` for `risk_review.reasons`.
 pub const RiskClassification = struct {
     reasons: []const []const u8 = &.{},
-    diff_files: []const risk_review.DiffFile = &.{},
-    limits: risk_review.Limits = .{},
 
     /// Evaluates typed risk reasons; empty slice means the diff is non-risky.
-    pub fn evaluate(
-        self: RiskClassification,
-        arena: Allocator,
-    ) Allocator.Error![]const []const u8 {
-        if (self.reasons.len > 0) return self.reasons;
-        if (self.diff_files.len > 0) {
-            return risk_review.reasons(arena, self.diff_files, self.limits);
-        }
-        return &.{};
+    pub fn evaluate(self: RiskClassification) []const []const u8 {
+        return self.reasons;
     }
 };
 

@@ -5,7 +5,7 @@ const Value = std.json.Value;
 const Io = std.Io;
 const languages = @import("../settings/languages.zig");
 const json5 = @import("../settings/json5.zig");
-const star_match = @import("../policy/rules.zig").star_match;
+const star_match = @import("../platform/glob.zig").star_match;
 
 const CHECKERS_MAX = 512;
 pub const Per = enum { dir, root, file };

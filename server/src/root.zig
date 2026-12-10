@@ -324,6 +324,8 @@ test {
     _ = lsp.tool;
     _ = @import("lsp/lsp_test.zig");
     _ = paths;
+    _ = @import("platform/glob.zig");
+    _ = @import("platform/shell_words.zig");
     _ = project;
     _ = lifeline;
     _ = harden;

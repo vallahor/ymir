@@ -25,7 +25,7 @@ const Db = db_module.Db;
 
 const Runners = Scheduler.Runners;
 const Preparer = Scheduler.Preparer;
-const NoticeHook = Scheduler.NoticeHook;
+
 const UpdateSink = Scheduler.UpdateSink;
 const SAVE_EVERY_MS = Scheduler.SAVE_EVERY_MS;
 const cost_text = Scheduler.cost_text;
@@ -86,12 +86,6 @@ const FakePreparer = struct {
     }
 };
 
-const HoldAll = struct {
-    fn decide(_: *anyopaque, _: *const Run) NoticeHook.Decision {
-        return .hold;
-    }
-};
-
 const Rig = struct {
     t: db_module.TestDb,
     fake_clock: clock_module.FakeClock = .{ .wall = 1_000 },
@@ -108,11 +102,10 @@ const Rig = struct {
         rig.t.deinit();
     }
 
-    fn scheduler(rig: *Rig, notice: ?NoticeHook) Scheduler {
+    fn scheduler(rig: *Rig) Scheduler {
         return .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
             .runners = rig.runners.runners(),
             .preparer = rig.preparer.preparer(),
-            .notice = notice,
         });
     }
 };
@@ -144,7 +137,7 @@ fn expect_idle_mail(db: Db, expected: ?[]const u8) !void {
 test "subagents scheduler idle alarm: waits for the threshold and no running children" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
     // It waits in a tool: a long silence is no stall.
@@ -173,7 +166,7 @@ test "subagents scheduler idle alarm: waits for the threshold and no running chi
 test "subagents scheduler idle alarm: fires at 20 minutes" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
     try s.send(.{ .activity = .{ .run = parent, .tool = true } });
@@ -191,7 +184,7 @@ test "subagents scheduler idle alarm: fires at 20 minutes" {
 test "subagents scheduler idle alarm: activity starts a new period" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
     try s.send(.{ .activity = .{ .run = parent, .tool = true } });
@@ -218,7 +211,7 @@ test "subagents scheduler idle alarm: activity starts a new period" {
 test "subagents scheduler idle alarm: a timer wake starts a new period" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
     const child = try s.start(try new_run("yw_c", "yw_p", false));
@@ -250,7 +243,7 @@ test "subagents scheduler idle alarm: a timer wake starts a new period" {
 test "subagents scheduler idle alarm: zero disables it" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     s.actor.config.idle_alarm_min = 0;
     const parent = try s.start(try new_run("yw_p", "sup:s1", false));
@@ -272,7 +265,7 @@ test "subagents scheduler idle alarm: zero disables it" {
 test "subagents scheduler: a stalled run's parent gets one urgent mail" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const run = try s.start(try new_run("yw_q", "sup:s1", false));
     try s.send(.{ .activity = .{ .run = run, .tool = false } });
@@ -292,7 +285,7 @@ test "subagents scheduler: a stalled run's parent gets one urgent mail" {
 test "subagents scheduler limits: the global limit counts every tree; a change holds at once" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try limits_module.write(rig.t.db, .{ .global = 2, .session = 4 });
     const a1 = try s.start(try new_run("yw_a1", "sup:a", false));
@@ -314,7 +307,7 @@ test "subagents scheduler limits: the global limit counts every tree; a change h
 test "subagents scheduler limits: orchestrators use own budget and never wait on subagent slots" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try limits_module.write(rig.t.db, .{ .global = 2, .session = 2 });
     const w1 = try s.start(try new_run("yw_w1", "sup:a", false));
@@ -345,7 +338,7 @@ test "subagents scheduler limits: orchestrators use own budget and never wait on
 test "subagents scheduler limits: the session limit counts one tree; another session still starts" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try limits_module.write(rig.t.db, .{ .global = 4, .session = 2 });
     const a1 = try s.start(try new_run("yw_a1", "sup:a", false));
@@ -366,7 +359,7 @@ test "subagents scheduler limits: the session limit counts one tree; another ses
 test "subagents scheduler: runs a request; the end notice is mail to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
@@ -417,7 +410,7 @@ fn child_ends_of(db: Db, recipient: []const u8, id: []const u8) !usize {
 test "subagents scheduler: a child of a failed parent reports to the nearest live ancestor" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
@@ -446,7 +439,7 @@ test "subagents scheduler: a child of a failed parent reports to the nearest liv
 test "orchestrator stall A1: scheduler stores child end with its notice" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var scheduler = rig.scheduler(NoticeHook.none);
+    var scheduler = rig.scheduler();
     defer scheduler.deinit();
     const child = try scheduler.start(try new_run("yw_c", "sup:s1", false));
     try scheduler.send(.{ .report = .{
@@ -486,7 +479,7 @@ test "orchestrator stall A1: reviewer end keeps the verdict from the plan" {
     const plan = (try planner.create(db, "/p", "s1", "Parser", "", steps, 10)).ok;
     const entry = try planner.add_entry(db, plan, 1, .review, .changes, "Details", "yw_r", 11);
     try testing.expect(entry == .ok);
-    var scheduler = rig.scheduler(NoticeHook.none);
+    var scheduler = rig.scheduler();
     defer scheduler.deinit();
     scheduler.options.state_root = root;
     var run = try new_run("yw_r", "sup:s1", false);
@@ -503,7 +496,7 @@ test "orchestrator stall A1: reviewer end keeps the verdict from the plan" {
 test "subagents scheduler: the end notice counts a turn per assistant message, not per turn end" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
     // Two model calls in one turn, as a subagent that reads its mail mid-turn.
@@ -522,7 +515,7 @@ test "subagents scheduler: the end notice counts a turn per assistant message, n
 test "subagents scheduler: each message counts the active time of the running runs" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
     // No tick in between: the usage message of a model call counts the time since the start.
@@ -584,7 +577,7 @@ test "subagents scheduler: a failed run's update goes out once; its told write s
 test "subagents scheduler: end notice subtree cost/tokens sum children; own is run's" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
@@ -626,7 +619,7 @@ test "subagents scheduler: end notice subtree cost/tokens sum children; own is r
 test "subagents scheduler: a run's end lets its claims go; the next in line gets them" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -706,7 +699,7 @@ test "subagents scheduler: end notice shows open steps of run plan before answer
 test "subagents scheduler: a drift sets the status; its second level tells the parent once" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const w = try s.start(try new_run("yw_d", "sup:s1", false));
     try s.send(.{ .drift = .{ .run = w, .signal = .idle, .level = 1, .text = "t1." } });
@@ -742,7 +735,7 @@ test "subagents scheduler: a drift sets the status; its second level tells the p
 test "subagents scheduler: a turn without report tells the parent its last text, then its end" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     s.actor.config.enforce_done = false;
     var run = try new_run("yw_w", "sup:s1", false);
@@ -789,7 +782,7 @@ test "subagents scheduler: a turn without report tells the parent its last text,
 test "subagents scheduler: a cancelled run's notice names who cancelled it and its status" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
     try s.send(.{ .cancel = .{ .run = c, .reason = "cancelled by sup:s1" } });
@@ -812,7 +805,7 @@ test "subagents scheduler: start with unwritten row fails with cause start; no l
     // expected here: only errors go to the test output.
     testing.log_level = .err;
     defer testing.log_level = .warn;
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     // The run table is gone: the admission's row write fails after the actor took the run.
     try rig.t.db.exec("DROP TABLE run");
@@ -834,7 +827,7 @@ test "subagents scheduler: start with unwritten row fails with cause start; no l
 test "subagents scheduler: provider 429 ends run with error parent sees; no quota gate" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     // A start needs no confirm at any quota percentage: quota is data only.
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
@@ -876,7 +869,7 @@ test "subagents scheduler: provider 429 ends run with error parent sees; no quot
 test "subagents scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
@@ -933,7 +926,7 @@ test "subagents scheduler: turn end with failed row writes still ends run and te
     // lost) are expected here: only errors go to the test output.
     testing.log_level = .err;
     defer testing.log_level = .warn;
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
@@ -964,7 +957,7 @@ fn row_state(db: Db, id: []const u8) !run_module.State {
 test "subagents scheduler: a row write that fails keeps the change; a later tick writes it again" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     // The warning of the unsaved run is expected here: only errors go to the test output.
     testing.log_level = .err;
@@ -993,7 +986,7 @@ test "subagents scheduler: a row write that fails keeps the change; a later tick
 test "subagents scheduler: spawn flushes deferred save and refuses an unpersisted run" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     testing.log_level = .err;
     defer testing.log_level = .warn;
@@ -1171,7 +1164,7 @@ fn row_writes(db: Db) !i64 {
 test "subagents scheduler: usage inside the save interval writes the run row once, after it" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
     try count_row_writes(rig.t.db);
@@ -1194,25 +1187,29 @@ test "subagents scheduler: usage inside the save interval writes the run row onc
     try testing.expectEqual(@as(i64, 1), try row_writes(rig.t.db));
 }
 
-/// A notice hook that reads the row of the run whose end notice is about to go.
+/// A ring callback that reads the row of the run as its end notice wakes the parent.
 const RowAtNotice = struct {
     db: Db,
+    id: []const u8,
     state: ?run_module.State = null,
     input: i64 = 0,
 
-    fn decide(context: *anyopaque, run: *const Run) NoticeHook.Decision {
+    fn ring(context: *anyopaque, _: []const u8) void {
         const seen: *RowAtNotice = @ptrCast(@alignCast(context));
-        seen.state = row_state(seen.db, run.id) catch null;
-        seen.input = row_input(seen.db, run.id) catch -1;
-        return .send;
+        seen.state = row_state(seen.db, seen.id) catch null;
+        seen.input = row_input(seen.db, seen.id) catch -1;
     }
 };
 
 test "subagents scheduler: a change of state is on the row before its end notice goes" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var seen: RowAtNotice = .{ .db = rig.t.db };
-    var s = rig.scheduler(.{ .context = &seen, .decide_fn = RowAtNotice.decide });
+    var seen: RowAtNotice = .{ .db = rig.t.db, .id = "yw_c" };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .ring = .{ .context = &seen, .ring_fn = RowAtNotice.ring },
+    });
     defer s.deinit();
     const c = try s.start(try new_run("yw_c", "sup:s1", false));
     // The usage waits for its interval; the end inside it does not.
@@ -1235,7 +1232,7 @@ fn row_answer(db: Db, id: []const u8) ![]u8 {
 test "subagents scheduler: failed answer write retries on later tick and indexes search" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     // The warnings of the unsaved answer and row are expected here: only errors go to the test
     // output.
@@ -1310,7 +1307,7 @@ test "subagents scheduler: the close writes a waiting answer with its row once m
     // The warning of the unsaved answer is expected here: only errors go to the test output.
     testing.log_level = .err;
     defer testing.log_level = .warn;
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     var closed = false;
     defer if (!closed) s.deinit();
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
@@ -1341,7 +1338,7 @@ fn lost_row(db: Db, id: []const u8, state: run_module.State) !void {
 test "subagents scheduler: resume a failed subagent from its row after restart" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const source: Run = .{
         .id = "yw_failed",
@@ -1387,7 +1384,7 @@ fn adopted_events(db: Db) !i64 {
 test "subagents scheduler: tick adopts unowned live rows; running row dies as crash" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try lost_row(rig.t.db, "yw_r", .running);
     try lost_row(rig.t.db, "yw_q", .queued);
@@ -1439,7 +1436,7 @@ test "subagents scheduler: tick adopts unowned live rows; running row dies as cr
 test "subagents scheduler: recover live rows with blank defaults" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var scheduler = rig.scheduler(NoticeHook.none);
+    var scheduler = rig.scheduler();
     defer scheduler.deinit();
     // Insert the stored JSON directly. The current writer uses names for these defaults.
     try rig.t.db.exec(
@@ -1481,7 +1478,7 @@ test "subagents scheduler: recover live rows with blank defaults" {
 test "subagents scheduler: recovered host loss tells the parent why the process is gone" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try lost_row(rig.t.db, "yw_r", .running);
     try testing.expectEqual(@as(u32, 1), try s.recover());
@@ -1503,7 +1500,7 @@ test "subagents scheduler: recovered host loss tells the parent why the process 
 test "subagents scheduler: the parent and monitor hear only the crash that stays down" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const index = try s.start(try new_run("yw_crash", "sup:s1", false));
     try db_module.link_add(rig.t.db, "yw_monitor", "yw_crash", .monitor);
@@ -1542,7 +1539,7 @@ test "subagents scheduler: the parent and monitor hear only the crash that stays
 test "subagents scheduler: a monitor gets the down notice; there is no other end text" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try db_module.link_add(rig.t.db, "yw_m", "yw_w", .monitor);
@@ -1565,29 +1562,11 @@ test "subagents scheduler: a monitor gets the down notice; there is no other end
     try testing.expectEqual(@as(i64, 0), old.column_int(0));
 }
 
-test "subagents scheduler: the hook holds an end notice until release" {
-    var rig = try Rig.init();
-    defer rig.deinit();
-    var hold_context: u8 = 0;
-    var s = rig.scheduler(.{ .context = &hold_context, .decide_fn = HoldAll.decide });
-    defer s.deinit();
-    const p = try s.start(try new_run("yw_p", "sup:s1", false));
-    const c = try s.start(try new_run("yw_c", "yw_p", false));
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "x" } } });
-    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
-    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_p"));
-    try testing.expect(try s.release(c));
-    try testing.expect(!try s.release(c));
-    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
-    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
-}
-
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'
 test "typed wait scheduler: a full inbox cannot block a match or the deadline" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const now = s.clock.wall_ms();
     const matched = try s.start(try new_run("yw_match", "sup:s1", false));
@@ -1620,7 +1599,7 @@ test "typed wait scheduler: a full inbox cannot block a match or the deadline" {
 test "subagents scheduler: a mail row wakes a sleeping run; worktrees are prepared first" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const a = try s.start(try new_run("yw_a", "sup:s1", false));
     try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .wait = .{ .kind = .message } } } });
@@ -1646,7 +1625,7 @@ test "subagents scheduler: a mail row wakes a sleeping run; worktrees are prepar
 test "subagents scheduler: a pause ends the process; the run sleeps through ticks until a resume" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const a = try s.start(try new_run("yw_a", "sup:s1", false));
     try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
@@ -1668,7 +1647,7 @@ test "subagents scheduler: cancel and reload after a restart" {
     var rig = try Rig.init();
     defer rig.deinit();
     {
-        var s = rig.scheduler(NoticeHook.none);
+        var s = rig.scheduler();
         defer s.deinit();
         const a = try s.start(try new_run("yw_a", "sup:s1", false));
         const b = try s.start(try new_run("yw_b", "sup:s1", false));
@@ -1681,7 +1660,7 @@ test "subagents scheduler: cancel and reload after a restart" {
         } });
         _ = c;
     }
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     try testing.expectEqual(@as(u32, 2), try s.recover());
     const b = s.actor.find("yw_b").?;
@@ -1702,7 +1681,7 @@ test {
 test "subagents scheduler: a long call with no progress gets one urgent mail with the evidence" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     s.actor.config.idle_alarm_min = 0;
     const FixedCpu = struct {
@@ -1952,7 +1931,7 @@ test "subagents scheduler: subscription cost estimate lands on run row and end n
             "\"cache_read\":0.3,\"cache_write\":3.75}}",
     });
     var db_pricer: prices.DbPricer = .{ .db = ymir_db, .gpa = testing.allocator };
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     s.options.pricer = db_pricer.pricer();
 
@@ -2089,7 +2068,7 @@ test "subagent model change: known provider id is not refused when a slot shares
         });
     }
 
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     s.options.state_root = root;
     const w = try s.start(try new_run("yw_m1", "sup:s1", false));
@@ -2131,7 +2110,7 @@ test "subagent model change: known provider id is not refused when a slot shares
 test "subagents scheduler: auto-sleeping parent wakes on first child end mail or incoming mail" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
 
     var p_run = try new_run("yw_p", "sup:s1", false);
@@ -2179,7 +2158,7 @@ test "subagents scheduler: auto-sleeping parent wakes on first child end mail or
 test "subagents scheduler: patch_workflow accepts matching journaled cleanup step" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
 
     const old_code =
@@ -2228,7 +2207,7 @@ test "subagents scheduler: patch_workflow accepts matching journaled cleanup ste
 test "subagents scheduler: patch_workflow refuses diverging journaled cleanup step" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
 
     const old_code =
@@ -2277,7 +2256,7 @@ test "subagents scheduler: patch_workflow refuses diverging journaled cleanup st
 test "S8 C11: default config nudges once with deliver_hint then fails EndCause.no_report" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     // Default Actor.Config has enforce_done = true.
     try testing.expect(s.actor.config.enforce_done);
@@ -2325,7 +2304,7 @@ test "S8 C11: default config nudges once with deliver_hint then fails EndCause.n
 test "S8 C13: parent auto-sleeps with live children and wakes per child" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2433,7 +2412,7 @@ fn send_workflow_start(
 test "subagents scheduler: workflow idempotency_key deduplicates live and done runs" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2543,7 +2522,7 @@ test "subagents scheduler: workflow source_revision pinned refuses drift and lat
     var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
         .runners = rig.runners.runners(),
         .preparer = rig.preparer.preparer(),
-        .notice = NoticeHook.none,
+
         .revision_resolver = fake_rev.resolver(),
     });
     defer s.deinit();
@@ -2637,7 +2616,7 @@ test "subagents scheduler: workflow source_revision pinned refuses drift and lat
 test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 KiB" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2697,7 +2676,7 @@ test "subagents scheduler: workflow tell formats TOON and caps parent mail at 4 
 test "subagents scheduler: start_workflow cleans up workflow_run_meta when admit_gated fails" {
     var rig = try Rig.init();
     defer rig.deinit();
-    var s = rig.scheduler(NoticeHook.none);
+    var s = rig.scheduler();
     defer s.deinit();
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -2761,7 +2740,7 @@ test "subagents scheduler: inline workflow idempotency returns persisted done af
 
     // First scheduler runs an inline_local workflow to completion and persists it to project.db.
     {
-        var s1 = rig.scheduler(NoticeHook.none);
+        var s1 = rig.scheduler();
         defer s1.deinit();
 
         var run: Run = .{
@@ -2794,7 +2773,7 @@ test "subagents scheduler: inline workflow idempotency returns persisted done af
     // Fresh recovered scheduler does not hold terminal runs in memory; repeated inline start
     // with the same idempotency_key must fall back to project.db and return .done.
     {
-        var s2 = rig.scheduler(NoticeHook.none);
+        var s2 = rig.scheduler();
         defer s2.deinit();
         _ = try s2.recover();
         try testing.expect(s2.actor.find("yw_inline_persisted") == null);
