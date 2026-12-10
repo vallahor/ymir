@@ -23,7 +23,7 @@ preview build internals.
   it) before writing Zig.
 - Load `ymir-ui` only for changes to drawn GUI pixels or TUI cells, including captures.
 - Load `engineering-checks` for lane coordination, integration, extraction, tests, and gates.
-- Use `openai-chatgpt/gpt-6.2-astra` at high effort for critical reviews, including supervision.
+- Use `claude-subscription/claude-fable-5-2` at high effort for critical reviews, including supervision.
 - Consult the main checkout's `docs/lessons/decisions/` and `lessons{}` for recorded user choices
   before picking a backend, default, or wording.
 

@@ -22,7 +22,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - **Skills:** load `zig-lang` (`.agents/skills/zig-lang/SKILL.md`) before writing Zig; load
   `ymir-ui` only for drawn GUI pixels or TUI cells; load `engineering-checks` for lane
   coordination, integration, extraction, tests, and gates.
-- **Critical reviews:** use `openai-chatgpt/gpt-6.2-astra` at high effort, including supervision.
+- **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
 - **Single Zig Lua evaluator:** codemode, user scripts, and user plugins share one native Zig Lua
