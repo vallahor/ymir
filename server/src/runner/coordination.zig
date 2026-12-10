@@ -7847,13 +7847,6 @@ test "runner coordination: ask_user takes the reference questions" {
     var stop: std.atomic.Value(bool) = .init(false);
     const options: codemode.Options = .{ .stop = &stop };
     const cases = [_]struct { source: []const u8, text: []const u8 }{
-        // The schema the model reads: the kinds of a question.
-        .{
-            .source = "for _, t in ipairs(TOOL_CATALOG) do if t.name == 'ask_user' then " ++
-                "return table.concat(t.schema.properties.questions.items.properties.kind.enum," ++
-                "' ') end end",
-            .text = "choice confirm number rank text",
-        },
         // No options and no kind: the user's own text answers it. This run has no card.
         .{
             .source = "return select(2, pcall(ask_user, {questions={{question='Name?'}}}))",

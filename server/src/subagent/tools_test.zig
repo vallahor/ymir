@@ -725,9 +725,8 @@ test "subagents tools: agent.oracle takes consult arguments and refuses with con
     try rig.init();
     defer rig.deinit();
     // The consult tool is no longer in the catalog a script reads: agent.oracle calls it.
-    const listed = try rig.go("for _, t in ipairs(TOOL_CATALOG) do if t.name == 'consult' then " ++
-        "return 'listed' end end return 'unlisted'");
-    try testing.expectEqualStrings("unlisted", listed.text);
+    const consult = tool_named("consult") orelse return error.TestUnexpectedResult;
+    try testing.expect(!consult.listed);
     // A missing question is an empty one.
     const no_question = try rig.go("return select(2, pcall(agent.oracle, {handoff=\"x\"}))");
     try testing.expectEqualStrings("consult: the question is empty", no_question.text);
@@ -2562,76 +2561,35 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const got = try rig.go(
-        \\local want = {ask_user=1, decisions=1, msg=1, claim=1, plan=1, consult=1,
-        \\  start=1, start_subagent=1, wait=1, query=1}
-        \\local all, rows = {}, {}
-        \\for _, n in ipairs(ALL_TOOLS) do if want[n] then all[#all + 1] = n end end
-        \\for _, t in ipairs(TOOL_CATALOG) do
-        \\  if want[t.name] then
-        \\    rows[#rows + 1] = t.name .. ' ' .. tostring(t.strict) .. ' ' .. tostring(t.fields)
-        \\  end
-        \\end
-        \\local kinds = {}
-        \\for _, n in ipairs({'start', 'query', 'start_subagent', 'wait'}) do
-        \\  kinds[#kinds + 1] = n .. '=' .. type(tools[n])
-        \\end
-        \\return table.concat(all, ' ') .. '\n' .. table.concat(rows, ',') .. '\n' ..
-        \\  table.concat(kinds, ' ')
-    );
+    // consult is unlisted: scripts reach it only as agent.oracle{}.
+    for ([_][]const u8{ "ask_user", "decisions", "msg", "claim", "plan" }) |name| {
+        const tool = tool_named(name) orelse return error.TestUnexpectedResult;
+        try testing.expect(tool.listed);
+    }
+    const consult = tool_named("consult") orelse return error.TestUnexpectedResult;
+    try testing.expect(!consult.listed);
+    // start and start_subagent are removed: subagent.* starts runs.
+    const got = try rig.go("return type(start) .. ' ' .. type(query) .. ' ' .. " ++
+        "type(start_subagent) .. ' ' .. type(wait)");
+    try testing.expectEqualStrings("nil function nil function", got.text);
+    const calls = try rig.go("return select(2, pcall(query, {}))");
     try testing.expectEqualStrings(
-        // consult is unlisted: scripts reach it only as agent.oracle{}.
-        "ask_user decisions msg claim plan\n" ++
-            "ask_user false false,decisions true false,msg true false," ++
-            "claim true false,plan true false\n" ++
-            "start=nil query=function start_subagent=nil " ++
-            "wait=function",
-        got.text,
-    );
-    // An unlisted tool is a nil field; the helper of query still reaches its tool. start and
-    // start_subagent are removed: subagent.* starts runs.
-    const calls = try rig.go("local o = {} for _, n in ipairs({'start', " ++
-        "'query', 'start_subagent'}) do local ok, e = pcall(function() return tools[n]{} end) " ++
-        "o[#o + 1] = n .. ': ' .. tostring(e) end return table.concat(o, '\\n')");
-    try testing.expectEqualStrings(
-        "start: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
-            "query: query: from is required (entity/table/qid, or continue=/recall=/queries=); " ++
+        "query: from is required (entity/table/qid, or continue=/recall=/queries=); " ++
             "fields: from, db, path, paths, files, glob, lang, where, select, group, agg, " ++
             "having, order, limit, offset, count, format, by, value, slice, full, with, " ++
             "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, " ++
             "contains, " ++
             "literal, captures, of, project, partial, rev, range, base, staged, window, " ++
-            "symbol, from_line, to_line, callee, tail, to, pipe\n" ++
-            "start_subagent: [string \"codemode\"]:1: attempt to call a nil value (field '?')",
+            "symbol, from_line, to_line, callee, tail, to, pipe",
         calls.text,
     );
 }
 
-test "coordination tools: nested TOOL_CATALOG entry of plan, subagent, msg, claim is direct" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const got = try rig.go(
-        \\local out = {}
-        \\for _, t in ipairs(TOOL_CATALOG) do
-        \\  if t.name == 'plan' or t.name == 'msg' or t.name == 'claim' then
-        \\    out[#out + 1] = t.name .. ' ' .. tostring(t.nested) .. ' ' .. t.description
-        \\  end
-        \\end
-        \\return table.concat(out, '\n')
-    );
-    var want: std.ArrayList(u8) = .empty;
-    defer want.deinit(testing.allocator);
-    var seen: u32 = 0;
-    // TOOL_CATALOG keeps the reference order.
+test "coordination tools: plan, msg and claim are direct calls from a script" {
     for ([_][]const u8{ "msg", "claim", "plan" }) |name| {
         const tool = tool_named(name) orelse return error.TestUnexpectedResult;
-        if (seen > 0) try want.append(testing.allocator, '\n');
-        try want.print(testing.allocator, "{s} true {s}", .{ tool.name, tool.description });
-        seen += 1;
+        try testing.expect(tool.nested_refusal == null);
     }
-    try testing.expectEqual(3, seen);
-    try testing.expectEqualStrings(want.items, got.text);
 }
 
 test "subagents tools: coord is a listed tool with the reference description and schema" {

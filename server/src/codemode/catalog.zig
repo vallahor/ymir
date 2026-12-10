@@ -156,7 +156,7 @@ pub const Tool = struct {
     /// Why codemode does not call this tool from a script (null: it may).
     nested_refusal: ?[]const u8 = null,
     /// False: only a helper of the same name calls the tool; a script does not see it
-    /// (as a global, ALL_TOOLS, TOOL_CATALOG).
+    /// as a global.
     listed: bool = true,
 };
 

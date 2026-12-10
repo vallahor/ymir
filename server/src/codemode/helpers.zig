@@ -814,7 +814,6 @@ pub fn setup(
     helper_bash: HelperBash,
     amend: ?Amend,
     outcome_note: ?OutcomeNote,
-    with_catalog: bool,
     checks: checks_config.Config,
     log_dir: []const u8,
     spec: ?SpecTests.Link,
@@ -911,7 +910,6 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, entry[0], f);
     }
-    try catalog_globals(ev, catalog_tools, with_catalog);
 }
 
 /// A kept run goes on in a later call (codemode resume): the helpers' context takes that call's
@@ -1034,53 +1032,6 @@ fn lua_workflow_action(
     }
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
     return lib.ret1(ev, decoded);
-}
-
-/// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
-const StrictTool = enum { msg, plan, claim, read_link, decisions };
-
-/// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
-/// `with_catalog`: the script names it): one table per listed catalog tool, {name, description,
-/// schema, nested, reason, strict, fields}, its schema decoded once for the run.
-fn catalog_globals(
-    ev: *Eval,
-    catalog_tools: []const catalog_module.Tool,
-    with_catalog: bool,
-) LuaFailure!void {
-    const all = try new_list(ev);
-    var n: i64 = 0;
-    for (catalog_tools) |t| {
-        if (!t.listed) continue;
-        if (t.nested_refusal != null) continue;
-        n += 1;
-        try set_at(ev, all, n, try value.str_copy(&ev.o, ev.arena, t.name));
-    }
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ALL_TOOLS", value.table_value(all));
-    if (!with_catalog) return;
-    const list = try new_list(ev);
-    var count: i64 = 0;
-    for (catalog_tools) |t| {
-        if (!t.listed) continue;
-        count += 1;
-        const row = try new_table(ev);
-        try put_text(ev, row, "name", t.name);
-        try put_text(ev, row, "description", t.description);
-        const schema_json = try value.str_copy(&ev.o, ev.arena, t.schema_json);
-        const schema = switch (try json.decode_text(ev, schema_json, schema_json.n)) {
-            .ok => |v| v,
-            .err => NIL,
-        };
-        try put(ev, row, "schema", schema);
-        try put(ev, row, "nested", bool_value(t.nested_refusal == null));
-        try put_text(ev, row, "reason", t.nested_refusal orelse "");
-        const strict = std.meta.stringToEnum(StrictTool, t.name) != null;
-        try put(ev, row, "strict", bool_value(strict));
-        // A native file tool checks its fields before the call; scout checks its own.
-        const native = @import("../harness/catalog.zig").kind_of(t.name) != null;
-        try put(ev, row, "fields", bool_value(native));
-        try set_at(ev, list, count, value.table_value(row));
-    }
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
 
 /// A path argument as an error shows it: the text, or "nil" or the type of a value that is

@@ -768,18 +768,6 @@ test "ledger worktree hint: only executed creation is noted once" {
 // reference: src/agent_core/tool_catalog_test.odin:253
 const REFERENCE_CATALOG_CALL =
     "\n" ++
-    "local admitted={}; for _,name in ipairs(ALL_TOOLS) do admitted[name]=true end\n" ++
-    "assert(admitted.read and admitted.edit and admitted.lsp)\n" ++
-    "assert(admitted.check or excluded.check)\n" ++
-    "local excluded={}; for _,d in ipairs(TOOL_CATALOG) do if not d.nested then exclu" ++
-    "ded[d.name]=d.reason end end\n" ++
-    "assert(excluded.codemode and not excluded.decide and not excluded.read_link and " ++
-    "not excluded.msg and not excluded.checkpoint and not excluded.rewind and not exc" ++
-    "luded.ask_user)\n" ++
-    "for _,name in ipairs({'codemode'}) do\n" ++
-    "  local ok,why=pcall(tools[name],{}); assert(not ok and string.find(why,excluded" ++
-    "[name],1,true))\n" ++
-    "end\n" ++
     "local raw=read{path='input.txt'}\n" ++
     "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
     "string,',1,true) then found=true end end\n" ++

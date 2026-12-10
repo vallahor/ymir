@@ -601,25 +601,9 @@ test "codemode: a write in text form keeps its patch and number in the guide's r
     try testing.expectEqualStrings("", nested[0].patch);
 }
 
-test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {
+test "codemode: signature names a listed tool; an unknown tool raises the discovery text" {
     const Want = struct { source: []const u8, text: []const u8 };
     const cases = [_]Want{
-        // ALL_TOOLS: the tools a script may call, in catalog order (plan is a direct call only).
-        .{ .source = "return table.concat(ALL_TOOLS, ',')", .text = "read,write,bash,find" },
-        // TOOL_CATALOG: one table per catalog tool, the schema decoded.
-        .{
-            .source = "return #TOOL_CATALOG..' '..TOOL_CATALOG[1].name..' " ++
-                "'..tostring(TOOL_CATALOG[1].nested)..' ['..TOOL_CATALOG[1].reason..'] " ++
-                "'..type(TOOL_CATALOG[1].schema)",
-            .text = "5 read true [] table",
-        },
-        .{
-            .source = "local c = TOOL_CATALOG[5] return c.name..' '..tostring(c.nested)..' " ++
-                "'..c.reason..' '..c.description..'|'..tostring(c.strict)..' '..tostring(c.fields)",
-            .text = "plan false plan is a direct call only |true false",
-        },
-        // _G reaches it too.
-        .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",

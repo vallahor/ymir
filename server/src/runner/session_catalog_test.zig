@@ -1280,33 +1280,6 @@ test "codemode reference: unknown helper fields" {
     try reference_success(result, "unknown fields refused");
 }
 
-// reference: src/agent_core/tool_catalog_test.odin:15-69; tool_catalog.odin:45,146-162
-test "ledger nested bash catalog bytes" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.start();
-    defer project.session.deinit();
-    const base = "Run bash -c in the project; capped output, timeout in seconds " ++
-        "(default 120). background=true returns a job id at once; job=ID gives its state " ++
-        "and output tail (status_only=true requires job and omits output reads/fields; " ++
-        "kill=true still cancels), wait=N waits up to N s for its end, kill=true ends it. " ++
-        "Jobs end with the session or a stop.";
-    const suffix = " One command or project script; chains of grep, sed, cat, ls or git " ++
-        "(;, &&, |) belong in codemode.";
-    const script = "for _, tool in ipairs(TOOL_CATALOG) do " ++
-        "if tool.name == 'bash' then return tool.description end end; error('missing bash')";
-    const on = try project.run("catalog-on", script, true);
-    try testing.expect(!on.is_error);
-    try testing.expectEqualStrings(base ++ suffix, on.text);
-
-    try project.session.describe(.{ .form = .main, .preferred = true });
-    project.session.set_preferred(false);
-    const off = try project.run("catalog-off", script, true);
-    try testing.expect(!off.is_error);
-    try testing.expectEqualStrings(base, off.text);
-}
-
 // reference: src/agent_core/tool_catalog_test.odin:174
 test "codemode reference: native tool fields" {
     var project: ReferenceProject = undefined;
@@ -1340,21 +1313,6 @@ test "codemode reference: native tool fields" {
     try reference_success(result, "native fields checked");
     try testing.expectEqualStrings("delta\n", try project.read("a.txt"));
     try testing.expectEqualStrings("beta", try project.read("b.txt"));
-    const arena = project.memory.allocator();
-    const exposed = try project.run("native-fields", "return json.encode(TOOL_CATALOG)", true);
-    try testing.expect(!exposed.is_error);
-    const items = try std.json.parseFromSliceLeaky(std.json.Value, arena, exposed.text, .{});
-    try testing.expect(items == .array);
-    try testing.expect(items.array.items.len > 0);
-    for (items.array.items) |item| {
-        try testing.expect(item == .object);
-        const name = item.object.get("name") orelse return error.MissingName;
-        const checked = item.object.get("fields") orelse return error.MissingFields;
-        try testing.expect(name == .string);
-        try testing.expect(checked == .bool);
-        const kind = harness_catalog.kind_of(name.string);
-        try testing.expectEqual(kind != null, checked.bool);
-    }
 }
 
 // reference: src/agent_core/codemode_navigation_test.odin:167

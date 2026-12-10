@@ -638,8 +638,6 @@ const Runner = struct {
     stored_bytes: usize = 0,
     /// The calls of the recent plain results whose data fields the script may read.
     recent: recent_text.Recent = .{},
-    /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
-    catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
     trace: ?Trace = null,
     /// Why the run stopped; null: it did not stop. host_stop ends the run once it is set.
@@ -1227,7 +1225,7 @@ fn prerun_refusal(
     return check.check(check.context, arena, known.items, check.parent_id);
 }
 
-/// The tool order of ALL_TOOLS and TOOL_CATALOG, as the model reads it.
+/// The tool order a script sees, as the model reads it.
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
     .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
@@ -1373,7 +1371,6 @@ fn run_parsed(
         .catalog = catalog,
         .options = run_opts,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
-        .catalog_global = names_catalog(source),
         .trace = trace_of(options),
         .clock = .start(run_opts),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
@@ -1506,7 +1503,6 @@ fn resume_run(
         .catalog = catalog,
         .options = options,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
-        .catalog_global = names_catalog(ready.source),
         .trace = trace_of(options),
         .clock = .start(options),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
@@ -1719,16 +1715,6 @@ fn trace_of(options: Options) ?Trace {
     if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
     return .{ .files_io = files };
-}
-
-/// The source names TOOL_CATALOG, or _G that can reach it. A streamed run does not know its whole
-/// source and always decodes the catalog.
-fn names_catalog(source: []const u8) bool {
-    return std.mem.find(u8, source, "TOOL_CATALOG") != null or std.mem.find(
-        u8,
-        source,
-        "_G",
-    ) != null;
 }
 
 /// True while a policy layer is set: a streamed statement with an effect past a read waits for
@@ -2644,7 +2630,6 @@ fn setup(ev: *Eval) LuaFailure!void {
         call_helper_bash,
         amend_record,
         outcome_note,
-        runner.catalog_global,
         runner.options.checks,
         runner.options.log_dir,
         runner.options.spec,

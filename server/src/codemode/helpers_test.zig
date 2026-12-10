@@ -2625,8 +2625,8 @@ test "codemode helpers: an empty mail wait keeps its effect row" {
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
-            .source = "text(pcall(wait, {timeout = 1})) text(type(TOOL_CATALOG))",
-            .text = "true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+            .source = "text(pcall(wait, {timeout = 1}))",
+            .text = "true\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
                 "  1,wait,ok,-\nnet: no file changed\nverified: none in this run",
         },
     };
