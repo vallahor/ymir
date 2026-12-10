@@ -319,9 +319,11 @@ fn execute_logs(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     if (req.path.len == 0 and req.files.len == 0) {
-        return file_query.fail_result(
+        var result = file_query.fail_result(
             "obs_query: \"logs\" requires \"path\" (or \"paths\") within the workspace",
         );
+        result.fault = .missing_path;
+        return result;
     }
     const root_dir = ctx.root_dir orelse {
         return file_query.fail_result("obs_query: \"logs\" requires a confined root directory");

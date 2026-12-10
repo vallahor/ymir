@@ -53,6 +53,7 @@ const query_session = @import("query_session.zig");
 const query_sql = @import("query_sql.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const file_query = @import("../scout/file_query.zig");
+const query_next = @import("../scout/query_next.zig");
 const dep_graph = @import("../scout/dep_graph.zig");
 const git_query = @import("../scout/git_query.zig");
 const obs_query = @import("obs_query.zig");
@@ -2502,34 +2503,6 @@ const VirtualArgKey = enum {
     };
 };
 
-fn virtual_arg_key_example(key: VirtualArgKey) []const u8 {
-    return switch (key) {
-        .from => "\"files\"",
-        .path => "\".\"",
-        .paths, .files => "{\".\"}",
-        .where => "{path={contains=\"src\"}}",
-        .select => "{\"path\"}",
-        .group => "{\"path\"}",
-        .agg => "{n={count=\"*\"}}",
-        .order => "\"path\"",
-        .limit => "20",
-        .offset => "0",
-        .grouped => "true",
-        .@"continue", .recall => "r.qid",
-        .to, .pipe => "\"imports\"",
-        .callee => "\"main\"",
-        .rev => "\"HEAD\"",
-        .range => "\"main..HEAD\"",
-        .base => "\"main\"",
-        .staged => "true",
-        .symbol => "\"main\"",
-        .from_line => "1",
-        .to_line => "50",
-        .window => "100",
-        .tail => "20",
-    };
-}
-
 fn validate_virtual_keys(
     arena: Allocator,
     obj: std.json.ObjectMap,
@@ -2541,31 +2514,41 @@ fn validate_virtual_keys(
         if (std.meta.stringToEnum(VirtualArgKey, key) == null) {
             const sug = file_query.suggest_closest_name(key, VirtualArgKey.ALL_NAMES);
             const tbl = if (from_name.len > 0) from_name else "files";
-            const q_tbl = try file_query.quote_lua_string(arena, tbl);
+            const next = try query_next.render_call(
+                arena,
+                try query_next.rename_arg(arena, obj, key, if (sug.len > 0) sug else null),
+            );
             if (sug.len > 0) {
-                const ex = if (std.meta.stringToEnum(VirtualArgKey, sug)) |vk|
-                    virtual_arg_key_example(vk)
-                else
-                    "20";
                 return try arena.print(
                     "Error: query: unknown field '{s}'; did you mean '{s}'?\n" ++
-                        "Next step: query{{from={s}, {s}={s}}}",
-                    .{ key, sug, q_tbl, sug, ex },
+                        "Next step: {s}",
+                    .{ key, sug, next },
                 );
             }
             return try arena.print(
                 "Error: query: unknown field '{s}' on '{s}'.\n" ++
-                    "Next step: query{{from={s}, limit=20}}",
-                .{ key, tbl, q_tbl },
+                    "Next step: {s}",
+                .{ key, tbl, next },
             );
         }
     }
     return null;
 }
 
-fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+/// `key` is the argument of `obj` that named the table (`from`, `to` or `pipe`); the Next
+/// step is `obj` with that argument fixed.
+fn unknown_table_error(
+    arena: Allocator,
+    name: []const u8,
+    obj: std.json.ObjectMap,
+    key: []const u8,
+) Allocator.Error![]const u8 {
     const sug = file_query.suggest_closest_name(name, &ALL_UNIFIED_TABLES);
     if (sug.len > 0) {
+        const next = try query_next.render_call(
+            arena,
+            try query_next.with_arg(arena, obj, key, .{ .string = sug }),
+        );
         return arena.print(
             "Error: query: unknown table '{s}'; did you mean '{s}'?\n" ++
                 "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
@@ -2574,8 +2557,8 @@ fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]con
                 "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
                 "callers), Git (commits, diff, hunks, blame, status, branches, " ++
                 "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
-                "Next step: query{{from=\"{s}\", limit=20}}",
-            .{ name, sug, sug },
+                "Next step: {s}",
+            .{ name, sug, next },
         );
     }
     return arena.print(
@@ -2748,7 +2731,7 @@ fn classify_query(
             }
             if (query_sql.is_ymir_entity(fv.string)) return .{ .backend = .sql };
             if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
-            return .{ .err = try unknown_table_error(arena, fv.string) };
+            return .{ .err = try unknown_table_error(arena, fv.string, obj, "from") };
         }
     }
     if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
@@ -3243,7 +3226,8 @@ fn resolve_pipeline(
         _ = rewritten.swapRemove("pipe");
         try rewritten.put(arena, "from", .{ .string = target });
         const target_backend = classify_entity(target, rewritten) orelse {
-            return .{ .err = try unknown_table_error(arena, target) };
+            const to_key = if (raw_obj.get("to") != null) "to" else "pipe";
+            return .{ .err = try unknown_table_error(arena, target, raw_obj, to_key) };
         };
         try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
         return .{ .rewritten = rewritten };
@@ -3494,6 +3478,17 @@ fn run_virtual_query(
     };
 
     if (qres.failed) {
+        if (qres.fault) |fault| {
+            // A `continue` query holds only the paging arguments; fix the stored query then.
+            const own = if (raw_obj.get("continue") == null) raw_obj else effective_obj;
+            return .{ .failed = true, .text = try query_next.fault_error(
+                arena,
+                if (from_hint.len > 0) from_hint else "files",
+                own,
+                qres.error_text,
+                fault,
+            ) };
+        }
         const raw_err = if (qres.error_text.len > 0)
             qres.error_text
         else

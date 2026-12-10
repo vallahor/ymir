@@ -833,6 +833,8 @@ pub const Format = enum {
     summary,
 };
 
+pub const FORMAT_NAMES: []const []const u8 = &std.meta.fieldNames(Format).*;
+
 pub const IssueKind = enum {
     unknown_field,
     unknown_column,
@@ -1289,6 +1291,15 @@ pub fn suggest_closest(
         }
     }
     return best;
+}
+
+/// The field names of the entity `from_name`; null when it is not an entity.
+pub fn field_names_of(arena: Allocator, from_name: []const u8) Allocator.Error!?[]const []const u8 {
+    const from = std.meta.stringToEnum(From, from_name) orelse return null;
+    const entity = entities.get(from);
+    const names = try arena.alloc([]const u8, entity.fields.len);
+    for (entity.fields, 0..) |col, idx| names[idx] = @tagName(col.name);
+    return names;
 }
 
 fn entity_field_names(builder: *Builder) Allocator.Error![]const []const u8 {

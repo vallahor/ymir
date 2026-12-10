@@ -15,6 +15,7 @@ const peer = @import("../policy/peer.zig");
 const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const file_query = @import("../scout/file_query.zig");
+const query_next = @import("../scout/query_next.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 
 const Allocator = std.mem.Allocator;
@@ -298,14 +299,10 @@ pub fn normalize_top_aliases(
                     "query: conflicting alias '{s}' (already specified '{s}')",
                     .{ key, target },
                 );
-                const next = switch (alias) {
-                    .table => "query{from=\"runs\", limit=20}",
-                    .filter => "query{from=\"runs\", where={state=\"done\"}}",
-                    .fields, .cols, .columns => "query{from=\"runs\", select={\"id\", \"state\"}}",
-                    .sort, .order_by => "query{from=\"runs\", order=\"-created\"}",
-                    .max, .take => "query{from=\"runs\", limit=20}",
-                    .skip => "query{from=\"runs\", offset=0, limit=20}",
-                };
+                const next = try query_next.render_call(
+                    arena,
+                    try query_next.rename_arg(arena, raw, key, null),
+                );
                 return .{ .err = try format_error_prompt(arena, what, next) };
             }
             try out.put(arena, target, val);
@@ -326,32 +323,6 @@ fn format_error_prompt(
     next_step: []const u8,
 ) Allocator.Error![]const u8 {
     return arena.print("Error: {s}\nNext step: {s}", .{ what, next_step });
-}
-
-fn arg_key_example(key: ArgKey) []const u8 {
-    return switch (key) {
-        .db => "\"project\"",
-        .from => "\"runs\"",
-        .where => "{state=\"done\"}",
-        .select => "{\"id\"}",
-        .group => "{\"state\"}",
-        .agg => "{n={count=\"*\"}}",
-        .having => "{n={gt=0}}",
-        .order => "\"-created\"",
-        .limit => "20",
-        .offset => "0",
-        .format => "\"table\"",
-        .slice => "\"head\"",
-        .full => "false",
-        .with => "{}",
-        .@"continue" => "r.qid",
-        .queries => "{a={from=\"runs\", limit=10}}",
-        .of => "\"runs\"",
-        .count => "true",
-        .by => "\"state\"",
-        .project => "\"project\"",
-        .partial => "true",
-    };
 }
 
 fn lua_table_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
@@ -564,11 +535,6 @@ fn run_single(
         },
     } else false;
 
-    const hint_from = if (raw_obj.get("from")) |fv|
-        (if (fv == .string and fv.string.len > 0) fv.string else "runs")
-    else
-        "runs";
-
     // Validate top-level keys against ArgKey; collect unknown keys when partial=true.
     var initial_issues: std.ArrayList(Query.Issue) = .empty;
     const all_arg_names = comptime blk: {
@@ -585,14 +551,10 @@ fn run_single(
             else
                 try arena.print("query: unknown field '{s}'", .{key});
             if (!partial_flag) {
-                const q_from = try file_query.quote_lua_string(arena, hint_from);
-                const next = if (dym.len > 0) blk: {
-                    const ex = if (std.meta.stringToEnum(ArgKey, dym)) |ak|
-                        arg_key_example(ak)
-                    else
-                        "20";
-                    break :blk try arena.print("query{{from={s}, {s}={s}}}", .{ q_from, dym, ex });
-                } else try arena.print("query{{from={s}, limit=20}}", .{q_from});
+                const next = try query_next.render_call(
+                    arena,
+                    try query_next.rename_arg(arena, raw_obj, key, if (dym.len > 0) dym else null),
+                );
                 return .{ .failed = true, .text = try format_error_prompt(arena, msg, next) };
             }
             try initial_issues.append(arena, .{
@@ -785,7 +747,8 @@ fn run_single(
             }
         }
         if (res.failed and !std.mem.startsWith(u8, res.text, "Error: ")) {
-            res.text = try wrap_ymir_error_prompt(arena, from_name, res.text);
+            const own = if (raw_obj.get("continue") == null) raw_obj else effective_obj;
+            res.text = try wrap_ymir_error_prompt(arena, from_name, own, res.text);
         }
         break :blk res;
     } else blk: {
@@ -2533,11 +2496,47 @@ fn check_partial_select(
     return .usable;
 }
 
+/// The model's query with the column that `err_text` names as unknown fixed, or null when
+/// the error is not about one of its columns.
+fn ymir_column_next(
+    arena: Allocator,
+    from_name: []const u8,
+    obj: std.json.ObjectMap,
+    err_text: []const u8,
+) Allocator.Error!?[]const u8 {
+    const fields = try Query.field_names_of(arena, from_name) orelse return null;
+    var order_extra: std.ArrayList([]const u8) = .empty;
+    try order_extra.appendSlice(arena, try query_next.agg_names(arena, obj.get("agg")));
+    const fault = query_next.find_unknown_column(
+        obj,
+        fields,
+        &.{ "any", "not" },
+        order_extra.items,
+        true,
+    ) orelse return null;
+    const named = try arena.print("unknown field {s} in ", .{fault.name});
+    if (std.mem.find(u8, err_text, named) == null) return null;
+    return try query_next.render_call(arena, try query_next.fix_column(
+        arena,
+        obj,
+        fault.clause,
+        fault.name,
+        query_next.close_column(fault.name, fields),
+    ));
+}
+
 fn wrap_ymir_error_prompt(
     arena: Allocator,
     from_name: []const u8,
+    obj: std.json.ObjectMap,
     err_text: []const u8,
 ) Allocator.Error![]const u8 {
+    if (try ymir_column_next(arena, from_name, obj, err_text)) |next| {
+        return format_error_prompt(arena, err_text, next);
+    }
+    if (try query_next.fix_enum_arg(arena, obj, "format", Query.FORMAT_NAMES)) |fixed| {
+        return format_error_prompt(arena, err_text, try query_next.render_call(arena, fixed));
+    }
     const all_from = comptime blk: {
         const fields = @typeInfo(YmirEntity).@"enum".field_names;
         var arr: [fields.len][]const u8 = undefined;
@@ -2549,7 +2548,10 @@ fn wrap_ymir_error_prompt(
     else
         "";
     const next = if (sug_from.len > 0)
-        try arena.print("query{{from=\"{s}\", limit=20}}", .{sug_from})
+        try query_next.render_call(
+            arena,
+            try query_next.with_arg(arena, obj, "from", .{ .string = sug_from }),
+        )
     else if (from_name.len > 0 and std.meta.stringToEnum(YmirEntity, from_name) != null)
         try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name})
     else

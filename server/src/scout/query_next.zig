@@ -1,0 +1,382 @@
+//! Builds the `Next step:` call of a `query{}` error from the model's own arguments, so the
+//! model sees its query again with only the wrong part changed.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+const file_query = @import("file_query.zig");
+
+/// Nested tables deeper than this render as `{}`; query arguments are at most 4 deep.
+const DEPTH_MAX: u32 = 8;
+
+/// The clauses that name a column.
+pub const Clause = enum { where, order, group, select };
+
+/// Renders `query{k=v, ...}` from `obj`, in the model's key order.
+pub fn render_call(arena: Allocator, obj: ObjectMap) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.writeAll("query") catch return error.OutOfMemory;
+    try write_table(arena, w, obj, 0);
+    return out.written();
+}
+
+fn write_table(arena: Allocator, w: *std.Io.Writer, obj: ObjectMap, depth: u32) Allocator.Error!void {
+    if (depth >= DEPTH_MAX) {
+        w.writeAll("{}") catch return error.OutOfMemory;
+        return;
+    }
+    w.writeByte('{') catch return error.OutOfMemory;
+    var first = true;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        if (!first) w.writeAll(", ") catch return error.OutOfMemory;
+        first = false;
+        try write_key(arena, w, entry.key_ptr.*);
+        w.writeByte('=') catch return error.OutOfMemory;
+        try write_value(arena, w, entry.value_ptr.*, depth + 1);
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+}
+
+fn write_key(arena: Allocator, w: *std.Io.Writer, key: []const u8) Allocator.Error!void {
+    if (is_identifier(key)) {
+        w.writeAll(key) catch return error.OutOfMemory;
+        return;
+    }
+    w.print("[{s}]", .{try file_query.quote_lua_string(arena, key)}) catch
+        return error.OutOfMemory;
+}
+
+fn is_identifier(key: []const u8) bool {
+    if (key.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) return false;
+    for (key[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn write_value(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    value: Value,
+    depth: u32,
+) Allocator.Error!void {
+    switch (value) {
+        .null => w.writeAll("nil") catch return error.OutOfMemory,
+        .bool => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+        .integer => |n| w.print("{d}", .{n}) catch return error.OutOfMemory,
+        .float => |f| w.print("{d}", .{f}) catch return error.OutOfMemory,
+        .number_string => |s| w.writeAll(s) catch return error.OutOfMemory,
+        .string => |s| w.writeAll(try file_query.quote_lua_string(arena, s)) catch
+            return error.OutOfMemory,
+        .array => |arr| {
+            if (depth >= DEPTH_MAX) {
+                w.writeAll("{}") catch return error.OutOfMemory;
+                return;
+            }
+            w.writeByte('{') catch return error.OutOfMemory;
+            for (arr.items, 0..) |item, index| {
+                if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                try write_value(arena, w, item, depth + 1);
+            }
+            w.writeByte('}') catch return error.OutOfMemory;
+        },
+        .object => |map| try write_table(arena, w, map, depth),
+    }
+}
+
+/// A copy of `obj` with `key` set to `value`; an existing key keeps its place.
+pub fn with_arg(
+    arena: Allocator,
+    obj: ObjectMap,
+    key: []const u8,
+    value: Value,
+) Allocator.Error!ObjectMap {
+    var out = try obj.clone(arena);
+    try out.put(arena, key, value);
+    return out;
+}
+
+/// A copy of `obj` where the key `old` becomes `new` in the same place, or goes away when
+/// `new` is null.
+pub fn rename_arg(
+    arena: Allocator,
+    obj: ObjectMap,
+    old: []const u8,
+    new: ?[]const u8,
+) Allocator.Error!ObjectMap {
+    var out: ObjectMap = .empty;
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, old)) {
+            const name = new orelse continue;
+            if (obj.get(name) != null) continue;
+            try out.put(arena, name, entry.value_ptr.*);
+        } else {
+            try out.put(arena, key, entry.value_ptr.*);
+        }
+    }
+    return out;
+}
+
+const OrderDirection = enum { asc, desc };
+
+/// The column that an `order` item names: `-x`, `+x`, `x desc` and `x ASC` name `x`. The
+/// result is a slice of `item`.
+pub fn order_column(item: []const u8) []const u8 {
+    const s = std.mem.trim(u8, item, " \t");
+    if (s.len == 0) return s;
+    if (s[0] == '-' or s[0] == '+') return std.mem.trim(u8, s[1..], " \t");
+    const space = std.mem.findLastAny(u8, s, " \t") orelse return s;
+    const tail = s[space + 1 ..];
+    var lower: [4]u8 = undefined;
+    if (tail.len > lower.len) return s;
+    for (tail, lower[0..tail.len]) |c, *l| l.* = std.ascii.toLower(c);
+    if (std.meta.stringToEnum(OrderDirection, lower[0..tail.len]) == null) return s;
+    return std.mem.trimEnd(u8, s[0..space], " \t");
+}
+
+/// A copy of `obj` where column `name` in `clause` becomes `replacement`, or goes away when
+/// `replacement` is null. An empty clause goes away.
+pub fn fix_column(
+    arena: Allocator,
+    obj: ObjectMap,
+    clause: Clause,
+    name: []const u8,
+    replacement: ?[]const u8,
+) Allocator.Error!ObjectMap {
+    const key = @tagName(clause);
+    const value = obj.get(key) orelse return obj.clone(arena);
+    const fixed: ?Value = switch (clause) {
+        .where => blk: {
+            if (value != .object) break :blk value;
+            const where = try rename_arg(arena, value.object, name, replacement);
+            break :blk if (where.count() == 0) null else .{ .object = where };
+        },
+        .order, .group, .select => blk: {
+            switch (value) {
+                .string => |s| {
+                    const item = try fix_list_item(arena, clause, s, name, replacement);
+                    break :blk if (item) |text| .{ .string = text } else null;
+                },
+                .array => |arr| {
+                    var items: std.json.Array = .init(arena);
+                    for (arr.items) |entry| {
+                        if (entry != .string) {
+                            try items.append(entry);
+                            continue;
+                        }
+                        const item = try fix_list_item(arena, clause, entry.string, name, replacement);
+                        if (item) |text| try items.append(.{ .string = text });
+                    }
+                    break :blk if (items.items.len == 0) null else .{ .array = items };
+                },
+                else => break :blk value,
+            }
+        },
+    };
+    if (fixed) |v| return with_arg(arena, obj, key, v);
+    return rename_arg(arena, obj, key, null);
+}
+
+fn fix_list_item(
+    arena: Allocator,
+    clause: Clause,
+    item: []const u8,
+    name: []const u8,
+    replacement: ?[]const u8,
+) Allocator.Error!?[]const u8 {
+    const column = if (clause == .order) order_column(item) else std.mem.trim(u8, item, " \t");
+    if (!std.mem.eql(u8, column, name)) return item;
+    const new = replacement orelse return null;
+    const start = @intFromPtr(column.ptr) - @intFromPtr(item.ptr);
+    return try std.mem.concat(arena, u8, &.{ item[0..start], new, item[start + column.len ..] });
+}
+
+/// A column that a clause names and the source does not have.
+pub const ColumnFault = struct {
+    clause: Clause,
+    name: []const u8,
+};
+
+/// Column limits of the fault search: a query names few columns.
+const NAMES_MAX: usize = 64;
+
+/// The first column in `where`, `group` or `order` that is not in `valid`. `where_logic`
+/// lists the `where` keys that are not columns; `order_extra` lists the names that only
+/// `order` may use (the outputs of `group` and `agg`). `select` is not checked: an unknown
+/// `select` column stays a note. With `dotted_is_relation`, a dotted name is a relation path
+/// that the source checks itself.
+pub fn find_unknown_column(
+    obj: ObjectMap,
+    valid: []const []const u8,
+    where_logic: []const []const u8,
+    order_extra: []const []const u8,
+    dotted_is_relation: bool,
+) ?ColumnFault {
+    if (obj.get("where")) |where| if (where == .object) {
+        var it = where.object.iterator();
+        var seen: usize = 0;
+        while (it.next()) |entry| : (seen += 1) {
+            if (seen >= NAMES_MAX) break;
+            const key = entry.key_ptr.*;
+            if (contains(where_logic, key) or contains(valid, key)) continue;
+            if (dotted_is_relation and std.mem.findScalar(u8, key, '.') != null) continue;
+            return .{ .clause = .where, .name = key };
+        }
+    };
+    for ([_]Clause{ .group, .order }) |clause| {
+        const value = obj.get(@tagName(clause)) orelse continue;
+        const items: []const Value = switch (value) {
+            .string => (&value)[0..1],
+            .array => |arr| arr.items[0..@min(arr.items.len, NAMES_MAX)],
+            else => continue,
+        };
+        for (items) |item| {
+            if (item != .string) continue;
+            const name = if (clause == .order)
+                order_column(item.string)
+            else
+                std.mem.trim(u8, item.string, " \t");
+            if (name.len == 0 or contains(valid, name)) continue;
+            if (dotted_is_relation and std.mem.findScalar(u8, name, '.') != null) continue;
+            if (clause == .order and contains(order_extra, name)) continue;
+            return .{ .clause = clause, .name = name };
+        }
+    }
+    return null;
+}
+
+fn contains(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, needle)) return true;
+    return false;
+}
+
+/// The keys of an `agg` object: the output columns that `order` may name.
+pub fn agg_names(arena: Allocator, agg: ?Value) Allocator.Error![]const []const u8 {
+    const value = agg orelse return &.{};
+    if (value != .object) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = value.object.iterator();
+    while (it.next()) |entry| try out.append(arena, entry.key_ptr.*);
+    return out.items;
+}
+
+/// A fault in the model's query that the caller can fix in the model's own arguments.
+pub const Fault = union(enum) {
+    /// A `where`, `group` or `order` column that the rows do not have.
+    unknown_column: struct { column: ColumnFault, valid: []const []const u8 },
+    /// The table reads files and the query names none; the fix adds `path="."`.
+    missing_path,
+};
+
+/// The error text for `fault` on `obj`: `what` names the fault, and the Next step is `obj`
+/// with only the faulty part fixed.
+pub fn fault_error(
+    arena: Allocator,
+    table: []const u8,
+    obj: ObjectMap,
+    what: []const u8,
+    fault: Fault,
+) Allocator.Error![]const u8 {
+    switch (fault) {
+        .unknown_column => |unknown| {
+            return unknown_column_error(arena, table, obj, unknown.column, unknown.valid);
+        },
+        .missing_path => {
+            const fixed = try with_arg(arena, obj, "path", .{ .string = "." });
+            return std.fmt.allocPrint(arena, "Error: {s}\nNext step: {s}", .{
+                what,
+                try render_call(arena, fixed),
+            });
+        },
+    }
+}
+
+/// `obj` with the string argument `key` replaced by its close valid name, or removed; null
+/// when `key` is absent or already valid.
+pub fn fix_enum_arg(
+    arena: Allocator,
+    obj: ObjectMap,
+    key: []const u8,
+    valid: []const []const u8,
+) Allocator.Error!?ObjectMap {
+    const value = obj.get(key) orelse return null;
+    if (value == .string and contains(valid, value.string)) return null;
+    const name = if (value == .string) value.string else "";
+    if (close_column(name, valid)) |close| {
+        return try with_arg(arena, obj, key, .{ .string = close });
+    }
+    return try rename_arg(arena, obj, key, null);
+}
+
+/// A column name that only a typo separates from `name`: one edit, or two in a name of
+/// `TWO_EDITS_LEN_MIN` bytes or more. A weaker match is a guess, so the column is removed.
+pub fn close_column(name: []const u8, valid: []const []const u8) ?[]const u8 {
+    const close = file_query.suggest_closest_name(name, valid);
+    if (close.len == 0) return null;
+    const distance = file_query.edit_distance_ci(name, close);
+    if (distance <= 1) return close;
+    if (distance == 2 and name.len >= TWO_EDITS_LEN_MIN) return close;
+    return null;
+}
+
+const TWO_EDITS_LEN_MIN = 6;
+
+/// The error for `fault`: it names the valid columns, and its Next step is `obj` with the
+/// column replaced by a close name or removed.
+pub fn unknown_column_error(
+    arena: Allocator,
+    table: []const u8,
+    obj: ObjectMap,
+    fault: ColumnFault,
+    valid: []const []const u8,
+) Allocator.Error![]const u8 {
+    const fixed = try fix_column(arena, obj, fault.clause, fault.name, close_column(
+        fault.name,
+        valid,
+    ));
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("Error: query: unknown column \"{s}\" in {t} on {s}; valid columns: ", .{
+        fault.name,
+        fault.clause,
+        table,
+    }) catch return error.OutOfMemory;
+    for (valid, 0..) |name, index| {
+        if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(name) catch return error.OutOfMemory;
+    }
+    w.print("\nNext step: {s}", .{try render_call(arena, fixed)}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+test "query_next: render_call keeps the model's arguments and order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"files\",\"where\":{\"mtime\":{\"gt\":1},\"ext\":\"zig\"}," ++
+            "\"order\":[\"-mtime\",\"path\"],\"format\":\"rows\",\"limit\":3}",
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        "query{from=\"files\", where={mtime={gt=1}, ext=\"zig\"}, order={\"-mtime\", " ++
+            "\"path\"}, format=\"rows\", limit=3}",
+        try render_call(arena, parsed.object),
+    );
+    const no_where = try fix_column(arena, parsed.object, .where, "mtime", null);
+    const no_order = try fix_column(arena, no_where, .order, "mtime", "bytes");
+    try std.testing.expectEqualStrings(
+        "query{from=\"files\", where={ext=\"zig\"}, order={\"-bytes\", \"path\"}, " ++
+            "format=\"rows\", limit=3}",
+        try render_call(arena, no_order),
+    );
+}

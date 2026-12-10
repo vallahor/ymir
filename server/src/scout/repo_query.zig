@@ -18,6 +18,7 @@ const Searcher = @import("../search/backends.zig");
 const fff = @import("../search/fff.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const model_text = @import("../harness/model_text.zig");
+const query_next = @import("query_next.zig");
 
 pub const RepoEntity = universal.RepoEntity;
 
@@ -130,6 +131,8 @@ pub const IssueKind = enum {
     unknown_operator,
     unknown_agg,
     ast_query_error,
+    /// A column name that the query read as its clear alias (`size` as `bytes`).
+    column_alias,
 };
 
 pub const Issue = struct {
@@ -824,13 +827,14 @@ const QueryOutcome = struct {
 fn execute_single(
     scout: *Scout,
     arena: Allocator,
-    request: JsonValue,
+    request_in: JsonValue,
     cache: *ScanCache,
     batch_rows: *const std.StringHashMapUnmanaged([]Row),
     start_file_index: usize,
     opts: RunOptions,
 ) Allocator.Error!QueryOutcome {
-    const obj = request.object;
+    var request = request_in;
+    var obj = request.object;
     var issues: std.ArrayList(Issue) = .empty;
 
     // Validate top-level keys (record non-fatal issues with did_you_mean for mistyped keys).
@@ -938,6 +942,25 @@ fn execute_single(
         known_columns = entity_columns(entity);
         // Validate `where` / `select` column names and AST-only fields for non-AST entities.
         if (entity != .ast) {
+            switch (try resolve_column_aliases(arena, obj, known_columns, &issues)) {
+                .ok => |fixed| {
+                    obj = fixed;
+                    request = .{ .object = obj };
+                },
+                .fault => |fault| return .{
+                    .entity_name = from_name,
+                    .request = request,
+                    .issues = issues.items,
+                    .failed = true,
+                    .error_text = try query_next.unknown_column_error(
+                        arena,
+                        from_name,
+                        obj,
+                        fault,
+                        known_columns,
+                    ),
+                },
+            }
             try validate_entity_fields(arena, obj, known_columns, &issues);
             if (obj.get("pattern") != null) {
                 try issues.append(arena, .{
@@ -2884,7 +2907,8 @@ fn maybe_slice(val: CellValue, full_text: bool, limits: QueryLimits) CellValue {
 
 fn render_outcome_issues(bw: *std.Io.Writer, issues: []const Issue) Allocator.Error!void {
     for (issues) |iss| {
-        bw.print("note: ignored {s}", .{iss.message}) catch return error.OutOfMemory;
+        const verb = if (iss.kind == .column_alias) "" else "ignored ";
+        bw.print("note: {s}{s}", .{ verb, iss.message }) catch return error.OutOfMemory;
         if (iss.did_you_mean.len > 0) {
             bw.writeAll(" (did you mean: ") catch return error.OutOfMemory;
             for (iss.did_you_mean, 0..) |s, idx| {
@@ -3430,6 +3454,59 @@ fn entity_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
+/// Clear alias names of columns: the query reads the key as the value when the entity has
+/// the value and not the key.
+const COLUMN_ALIASES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "size", "bytes" },
+});
+
+/// Each `where`, `group` and `order` column passes, or gets one rewrite per clear alias.
+const ALIAS_ROUNDS_MAX: u32 = 8;
+
+const ColumnCheck = union(enum) {
+    ok: std.json.ObjectMap,
+    fault: query_next.ColumnFault,
+};
+
+/// Rewrites clear column aliases in `where`, `group` and `order` with a note, and returns
+/// the first column that is neither known nor an alias.
+fn resolve_column_aliases(
+    arena: Allocator,
+    obj_in: std.json.ObjectMap,
+    known: []const []const u8,
+    issues: *std.ArrayList(Issue),
+) Allocator.Error!ColumnCheck {
+    const where_logic = comptime std.meta.fieldNames(WhereLogic);
+    var order_extra: std.ArrayList([]const u8) = .empty;
+    try order_extra.append(arena, "count");
+    try order_extra.appendSlice(arena, try query_next.agg_names(arena, obj_in.get("agg")));
+    var obj = obj_in;
+    var rounds: u32 = 0;
+    while (query_next.find_unknown_column(
+        obj,
+        known,
+        where_logic,
+        order_extra.items,
+        false,
+    )) |fault| {
+        rounds += 1;
+        const target = COLUMN_ALIASES.get(fault.name) orelse return .{ .fault = fault };
+        if (!contains_str(known, target) or rounds > ALIAS_ROUNDS_MAX) {
+            return .{ .fault = fault };
+        }
+        obj = try query_next.fix_column(arena, obj, fault.clause, fault.name, target);
+        try issues.append(arena, .{
+            .kind = .column_alias,
+            .message = try std.fmt.allocPrint(arena, "{t} column \"{s}\" read as \"{s}\"", .{
+                fault.clause,
+                fault.name,
+                target,
+            }),
+        });
+    }
+    return .{ .ok = obj };
+}
+
 fn validate_entity_fields(
     arena: Allocator,
     obj: std.json.ObjectMap,
@@ -3527,6 +3604,8 @@ fn format_issue_error(
             "query{{from=\"{s}\", select={{\"{s}\"}}, limit=20}}",
             .{ target, if (sug.len > 0) sug else "name" },
         ) catch return error.OutOfMemory,
+        .column_alias => w.print("query{{from=\"{s}\", limit=20}}", .{target}) catch
+            return error.OutOfMemory,
         .ast_query_error => w.writeAll(
             "query{from=\"ast\", path=\".\", match=\"(function_declaration) @fn\"}",
         ) catch return error.OutOfMemory,

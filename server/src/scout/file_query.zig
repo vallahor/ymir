@@ -13,6 +13,7 @@ const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const db_read = @import("../runner/db_read.zig");
 const repo_query = @import("repo_query.zig");
+const query_next = @import("query_next.zig");
 
 pub const CellValue = repo_query.CellValue;
 pub const Row = repo_query.Row;
@@ -153,6 +154,8 @@ pub const QueryResult = struct {
     truncated: bool = false,
     failed: bool = false,
     error_text: []const u8 = "",
+    /// A fault that the caller fixes in the model's own query for the Next step.
+    fault: ?query_next.Fault = null,
 };
 
 pub const DiscoveredFile = struct {
@@ -1896,6 +1899,34 @@ pub fn run_pipeline(
     pipe: PipelineSpec,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    // 0. Columns: with rows to read, a `where`, `group` or `order` column that no row has
+    // fails instead of matching nothing.
+    if (raw_rows.len > 0) {
+        const valid = try row_columns(arena, default_columns, raw_rows);
+        var clauses: std.json.ObjectMap = .empty;
+        if (pipe.where) |w| try clauses.put(arena, "where", w);
+        try clauses.put(arena, "group", try string_array(arena, pipe.group));
+        try clauses.put(arena, "order", try string_array(arena, pipe.order));
+        var order_extra: std.ArrayList([]const u8) = .empty;
+        try order_extra.append(arena, "count");
+        try order_extra.appendSlice(arena, try query_next.agg_names(arena, pipe.agg));
+        if (query_next.find_unknown_column(
+            clauses,
+            valid,
+            &.{},
+            order_extra.items,
+            false,
+        )) |fault| {
+            var result = fail_result(try std.fmt.allocPrint(
+                arena,
+                "query: unknown column \"{s}\" in {t} on {s}",
+                .{ fault.name, fault.clause, table_label },
+            ));
+            result.fault = .{ .unknown_column = .{ .column = fault, .valid = valid } };
+            return result;
+        }
+    }
+
     // 1. Filter (`where`)
     var filtered: std.ArrayList(Row) = .empty;
     if (pipe.where) |w| {
@@ -2021,6 +2052,27 @@ pub fn run_pipeline(
         .files_scanned = files_scanned,
         .truncated = scan_truncated or end < total or rendered.trimmed,
     };
+}
+
+/// The default columns, then each other key that a row has, in first-seen order.
+fn row_columns(
+    arena: Allocator,
+    default_columns: []const []const u8,
+    rows: []const Row,
+) Allocator.Error![]const []const u8 {
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (default_columns) |name| try names.put(arena, name, {});
+    for (rows) |row| {
+        var it = row.iterator();
+        while (it.next()) |entry| try names.put(arena, entry.key_ptr.*, {});
+    }
+    return names.keys();
+}
+
+fn string_array(arena: Allocator, items: []const []const u8) Allocator.Error!JsonValue {
+    var array: std.json.Array = try .initCapacity(arena, items.len);
+    for (items) |item| array.appendAssumeCapacity(.{ .string = item });
+    return .{ .array = array };
 }
 
 const WhereError = error{UnknownOperator};
@@ -2826,7 +2878,7 @@ pub fn suggest_closest_name(input: []const u8, candidates: []const []const u8) [
     return best;
 }
 
-fn edit_distance_ci(a: []const u8, b: []const u8) usize {
+pub fn edit_distance_ci(a: []const u8, b: []const u8) usize {
     var prev: [65]usize = undefined;
     var curr: [65]usize = undefined;
     for (0..b.len + 1) |j| prev[j] = j;

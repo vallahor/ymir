@@ -1478,3 +1478,130 @@ test "query dispatch: empirical shorthands (agg, ast, ext dot, nested key)" {
     try testing.expect(!nested.failed);
     try testing.expect(std.mem.find(u8, nested.text, "port") != null);
 }
+
+test "query dispatch: unknown where/order/group column fails with valid columns and fixed query" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // A clear alias runs the corrected query and says so.
+    const size = try fx.coord.query(arena, "{\"from\":\"files\",\"where\":{\"size\":{\"gt\":100}}}");
+    try testing.expect(!size.failed);
+    try testing.expect(std.mem.find(u8, size.text, "src/app.zig") != null);
+    try testing.expect(std.mem.find(u8, size.text, "note: where column \"size\" read as \"bytes\"") !=
+        null);
+
+    // No alias: Error with the valid columns; Next step is the model's query without it.
+    const mtime = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"mtime\":{\"gt\":1}},\"format\":\"rows\"}",
+    );
+    try testing.expect(mtime.failed);
+    try testing.expectEqualStrings(
+        "Error: query: unknown column \"mtime\" in where on files; valid columns: path, lang, " ++
+            "bytes, lines, ext, frecency\nNext step: query{from=\"files\", format=\"rows\"}",
+        mtime.text,
+    );
+
+    // A close name replaces the wrong one in order and group.
+    const order = try fx.coord.query(arena, "{\"from\":\"files\",\"order\":[\"-byts\"],\"limit\":2}");
+    try testing.expect(order.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        order.text,
+        "\nNext step: query{from=\"files\", order={\"-bytes\"}, limit=2}",
+    ));
+    const group = try fx.coord.query(arena, "{\"from\":\"files\",\"group\":[\"nope\"]}");
+    try testing.expect(group.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        group.text,
+        "Error: query: unknown column \"nope\" in group on files; valid columns: path,",
+    ));
+    try testing.expect(std.mem.endsWith(u8, group.text, "\nNext step: query{from=\"files\"}"));
+
+    // An unknown select column stays a note.
+    const select = try fx.coord.query(arena, "{\"from\":\"files\",\"select\":[\"path\",\"nope\"]}");
+    try testing.expect(!select.failed);
+    try testing.expect(std.mem.find(u8, select.text, "note: ignored unknown_column \"nope\"") !=
+        null);
+
+    // Structured file tables follow the same rule.
+    const json_where = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\",\"where\":{\"nope\":1}}",
+    );
+    try testing.expect(json_where.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        json_where.text,
+        "Error: query: unknown column \"nope\" in where on json; valid columns: ",
+    ));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        json_where.text,
+        "\nNext step: query{from=\"json\", path=\"config/settings.json\"}",
+    ));
+}
+
+test "query dispatch: Error Next step repeats the model's own query" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const table = try fx.coord.query(arena, "{\"from\":\"runz\",\"format\":\"rows\",\"limit\":3}");
+    try testing.expect(table.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        table.text,
+        "\nNext step: query{from=\"runs\", format=\"rows\", limit=3}",
+    ));
+
+    const sql_column = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"nope\":1},\"format\":\"rows\"}",
+    );
+    try testing.expect(sql_column.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        sql_column.text,
+        "\nNext step: query{from=\"runs\", format=\"rows\"}",
+    ));
+
+    const sql_field = try fx.coord.query(arena, "{\"from\":\"runs\",\"limt\":5,\"format\":\"rows\"}");
+    try testing.expect(sql_field.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        sql_field.text,
+        "\nNext step: query{from=\"runs\", limit=5, format=\"rows\"}",
+    ));
+
+    const format = try fx.coord.query(arena, "{\"from\":\"runs\",\"format\":\"json\",\"limit\":2}");
+    try testing.expect(format.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        format.text,
+        "\nNext step: query{from=\"runs\", limit=2}",
+    ));
+
+    const logs = try fx.coord.query(arena, "{\"from\":\"logs\",\"where\":{\"level\":\"error\"}}");
+    try testing.expect(logs.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        logs.text,
+        "\nNext step: query{from=\"logs\", where={level=\"error\"}, path=\".\"}",
+    ));
+
+    const virtual_field = try fx.coord.query(
+        arena,
+        "{\"from\":\"json\",\"path\":\"config/settings.json\",\"limt\":5}",
+    );
+    try testing.expect(virtual_field.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        virtual_field.text,
+        "\nNext step: query{from=\"json\", path=\"config/settings.json\", limit=5}",
+    ));
+}
