@@ -765,7 +765,7 @@ fn app_screen(
 /// Rebuild & reload's folder: YMIR_SRC, else the checkout this binary was built from
 /// (src/gui/app_rebuild.odin:42, dev_init). The command works when it holds build.zig.
 fn set_rebuild_source(app: *App, io: std.Io, environ: *const std.process.Environ.Map) void {
-    const from_environ = environ.get("YMIR_SRC") orelse "";
+    const from_environ = environ.get("YMIR_GUI_SRC") orelse environ.get("YMIR_SRC") orelse "";
     const folder = if (from_environ.len > 0)
         from_environ
     else

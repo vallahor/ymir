@@ -415,6 +415,81 @@ pub fn build(b: *std.Build) void {
     check_windows.setCwd(b.path("."));
     check_windows.has_side_effects = true;
     b.step("check_windows", "Type check ymir-gui for Windows").dependOn(&check_windows.step);
+    // Restart: build ReleaseFast ymir-gui and relaunch against the running ymir-server.
+    const restart_mod = b.createModule(.{
+        .root_source_file = b.path("tools/gate/restart.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ymir_client", .module = ymir_host.module("ymir_client") },
+        },
+    });
+    const restart_exe = b.addExecutable(.{ .name = "restart", .root_module = restart_mod });
+    const restart_run = b.addRunArtifact(restart_exe);
+    restart_run.setCwd(b.path("."));
+    restart_run.has_side_effects = true;
+    restart_run.addArgs(&.{ "--zig", b.graph.zig_exe });
+    if (b.option([]const u8, "restart_out", "Restart: output folder (default cache/ymir-gate)")) |dir| {
+        restart_run.addArgs(&.{ "--out", dir });
+    }
+    const restart_jobs = b.option(u16, "restart_jobs", "Restart: -jN for the build (default 2)") orelse 2;
+    restart_run.addArgs(&.{ "--jobs", b.fmt("{d}", .{restart_jobs}) });
+    if (b.option([]const u8, "state", "Restart: YMIR_STATE_DIR override")) |dir| {
+        restart_run.addArgs(&.{ "--state", dir });
+    }
+    if (b.option(bool, "build_only", "Restart: build and update gui-current without relaunching") orelse false) {
+        restart_run.addArg("--build-only");
+    }
+    if (b.option(bool, "rebuild", "Restart: force rebuild even when gui-release-SHA exists") orelse false) {
+        restart_run.addArg("--rebuild");
+    }
+    restart_run.addPassthruArgs();
+    b.step("restart", "Build ReleaseFast ymir-gui and relaunch against the running server (REV after --)")
+        .dependOn(&restart_run.step);
+    const restart_tests = b.addTest(.{ .root_module = restart_mod, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(restart_tests).step);
+    check.dependOn(&b.addTest(.{ .root_module = restart_mod }).step);
+    check.dependOn(&b.addExecutable(.{ .name = "check-restart", .root_module = restart_mod }).step);
+
+    // Release: standalone ymir-gui zip (requires ymir installed).
+    const release_mod = b.createModule(.{
+        .root_source_file = b.path("tools/release/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "zip_pack", .module = ymir_host.module("zip_pack") },
+            .{ .name = "Version", .module = ymir_host.module("ymir_version") },
+        },
+    });
+    const release_exe = b.addExecutable(.{ .name = "release", .root_module = release_mod });
+    const release_tests = b.addTest(.{ .root_module = release_mod, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(release_tests).step);
+    check.dependOn(&b.addTest(.{ .root_module = release_mod }).step);
+    check.dependOn(&b.addExecutable(.{ .name = "check-release", .root_module = release_mod }).step);
+    const release_channel = b.option([]const u8, "release_channel", "Release: channel (stable or nightly)");
+    const release_out = b.option([]const u8, "release_out", "Release: output folder (default zig-out/release)");
+    const release_jobs = b.option(u16, "release_jobs", "Release: -jN for the nested zig build");
+    const release_debug = b.option(bool, "release_debug", "Release: build Debug (check only)") orelse false;
+    const target_system = b.fmt("{t}-{t}", .{ target.result.os.tag, target.result.cpu.arch });
+    const ReleaseKind = enum { release, release_dry };
+    for ([_]struct { ReleaseKind, []const u8 }{
+        .{ .release, "Build standalone ymir-gui release folder and zip" },
+        .{ .release_dry, "Print ymir-gui release plan and check its inputs" },
+    }) |entry| {
+        const kind, const desc = entry;
+        const rel_run = b.addRunArtifact(release_exe);
+        rel_run.setCwd(b.path("."));
+        rel_run.has_side_effects = true;
+        rel_run.addArgs(&.{ "--zig", b.graph.zig_exe, "--target", target_system });
+        if (kind == .release_dry) rel_run.addArg("--dry");
+        if (!std.mem.eql(u8, version, "dev")) rel_run.addArgs(&.{ "--version", version });
+        if (release_channel) |ch| rel_run.addArgs(&.{ "--channel", ch });
+        if (release_debug) rel_run.addArg("--debug");
+        if (release_out) |dir| rel_run.addArgs(&.{ "--out", dir });
+        if (release_jobs) |j| rel_run.addArgs(&.{ "--jobs", b.fmt("{d}", .{j}) });
+        b.step(@tagName(kind), desc).dependOn(&rel_run.step);
+    }
 
     // Steps requiring native or Windows SDL link
     const gui_step = b.step("gui", "Build and install ymir-gui");
