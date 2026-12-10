@@ -94,9 +94,9 @@ pub fn main(os_init: std.process.Init) !u8 {
     const rest = args[2..];
     const providers = ymir_server.providers.cli;
     switch (command.?) {
-        .script => return ymir_server.script.run(init, rest, null, out, err),
-        .@"fake-provider" => return providers.fake_provider(init, rest, null, out, err),
-        .@"provider-check" => return providers.provider_check(init, rest, null, out, err),
+        .script => return ymir_server.script.run(init, rest, out, err),
+        .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
+        .@"provider-check" => return providers.provider_check(init, rest, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .pool => return ymir_server.cli.pool.run(init, rest, out, err),

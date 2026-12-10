@@ -182,13 +182,6 @@ const Flag = enum {
     @"--state",
 };
 
-pub fn valid_args(args: []const []const u8) ?Args {
-    const parsed = parse_args(args) orelse return null;
-    return if (Runner.valid_session_id(
-        parsed.session.?,
-    ) and parsed.backend != .invalid) parsed else null;
-}
-
 fn parse_args(args: []const []const u8) ?Args {
     var parsed: Args = .{};
     var index: usize = 0;

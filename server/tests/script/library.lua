@@ -23,7 +23,7 @@ local probes = {
     ["provider-check"] = { "--help" }, ["plugin-check"] = { "--help" },
     plugin = { "--help" }, mcp = { "--help" }, ["--mcp-stdio"] = {}, antigravity = { "--help" }, ["--run"] = { "--help" },
     ["--host"] = { "--help" }, ["net-relay"] = { "--help" }, update = { "--help" }, pool = { "--help" }, vault = { "--help" },
-    ["--trust"] = {}, ["--trust-save"] = {}, ["--version"] = {}, ["-p"] = { "x", "-h" },
+    ["--version"] = {}, ["-p"] = { "x", "-h" },
 }
 local listed = 0
 for word in help.stdout:gmatch("ymir%-server (%S+)") do
