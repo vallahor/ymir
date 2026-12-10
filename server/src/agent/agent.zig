@@ -190,7 +190,7 @@ keeper_failed_max_id: i64 = 0,
 last_keeper_outcome: ?keeper.Outcome = null,
 /// The tools mode of the last request's tool set (task thread): its answer's direct calls
 /// are refused in `codemode`.
-sent_tools_mode: tools_module.Mode = .all,
+sent_tools_mode: tools_module.Mode = .codemode,
 /// The checkpoint and the rewind the last batch asked for (rewind.zig).
 rewind: rewind_module.State = .{},
 /// The previous request's one direct call, for the chain hint.
@@ -538,7 +538,7 @@ pub const Config = struct {
     /// A copy of a busy main session that answers its subagents' calls for it.
     oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
-    tools_mode: tools_module.Mode = .all,
+    tools_mode: tools_module.Mode = .codemode,
     /// The folders of the stream rules, in their order (`rules.zig`). Empty: no rules.
     rules_dirs: []const []const u8 = &.{},
 };
@@ -737,6 +737,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .effort = .init(config.effort_escalate),
         .thinking_level = .init(config.thinking),
         .tools_mode = .init(config.tools_mode),
+        .sent_tools_mode = config.tools_mode,
         .fold_at = .init(config.fold_at),
         .fold_keep = .init(config.fold_keep),
         .fold_notice = .init(config.fold_notice),
@@ -6015,9 +6016,9 @@ const OutputFixture = struct {
             .outcome = .empty,
             .session = "s_test",
             .parts = .{ .cwd = root, .date = "" },
+            .tools_mode = .all,
         });
         project.native.tools = project.session.tools();
-        project.native.set_tools_mode(.all);
     }
 
     fn deinit(project: *OutputFixture) void {
@@ -6651,10 +6652,10 @@ test "reference: a sibling edit runs before codemode and the read" {
         .model = "m",
         .session = "s_test",
         .parts = .{ .cwd = root, .date = "" },
+        .tools_mode = .all,
     });
     defer native.deinit();
     native.tools = tools.tools();
-    native.set_tools_mode(.all);
     const calls = [_]types.Block{
         .{ .tool_call = .{
             .id = "e1",

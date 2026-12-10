@@ -371,8 +371,8 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !vo
     defer expected.deinit();
     const chat = if (columns == 80) GRID_80 else GRID_120;
     try expected.writer.writeAll(chat);
-    try expected.writer.splatByteAll('\n', rows - 2 - std.mem.count(u8, chat, "\n"));
-    try expected.writer.print("> \n{s}", .{footer});
+    try expected.writer.splatByteAll('\n', rows - 3 - std.mem.count(u8, chat, "\n"));
+    try expected.writer.print("> \n{s}\n{s}", .{ U1_HINT_LINE, footer });
     try testing.expectEqualStrings(expected.written(), shown);
 }
 
@@ -1312,4 +1312,262 @@ test "tui session: starting in HOME is refused with a hint" {
     defer gpa.free(shown);
     try testing.expect(std.mem.find(u8, shown, "home") != null);
     try testing.expect(std.mem.find(u8, shown, "project folder") != null);
+}
+
+const U1_INIT_METHODS = SESSION_INIT_METHODS ++ ",\"commands/list\",\"skills/set\"";
+const U1_HINT_LINE =
+    "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
+const U1_COMMANDS_LIST =
+    \\{"commands":[
+    \\  {"name":"ymir-mode","description":"switch security mode","source":"extension"},
+    \\  {"name":"ymir-trust","description":"trust this working tree","source":"extension"},
+    \\  {"name":"reload_settings","description":"read settings and skills again",
+    \\   "source":"extension"},
+    \\  {"name":"extra-one","description":"first extra server command","source":"extension"},
+    \\  {"name":"extra-two","description":"second extra server command","source":"extension"}
+    \\],"skills":[
+    \\  {"name":"zig-lang","description":"Zig 0.17.1 rules and APIs","on":false}
+    \\]}
+;
+
+fn handshake_u1(peer: std.Io.net.Stream, arena: std.mem.Allocator) !void {
+    const init_reply =
+        "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
+        "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
+        "\"host\":{\"id\":\"h\",\"projects\":[]}," ++
+        "\"capabilities\":{\"methods\":[" ++ U1_INIT_METHODS ++ "]}}";
+    try exchange(peer, arena, .initialize, init_reply);
+    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
+    var initialized: [notification.len]u8 = undefined;
+    try readable(peer.socket.handle);
+    var reader = peer.reader(testing.io, &.{});
+    try reader.interface.readSliceAll(&initialized);
+    try testing.expectEqualStrings(notification, &initialized);
+}
+
+fn wait_for_text_absent_event(
+    screen: *Screen,
+    stream: *Stream,
+    pty: *const Pty,
+    tui: *Tui,
+    needle: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    const deadline_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() + TIMEOUT_MS;
+    for (0..POLLS_MAX * 2) |_| {
+        screen.pump(pty.master, stream);
+        const text = try screen.terminal.plainString(gpa);
+        defer gpa.free(text);
+        if (std.mem.find(u8, text, needle) == null) return;
+        if (tui.poll_end()) {
+            std.debug.print("ymir-tui ended: {any}\n{s}\n", .{ tui.term(), text });
+            return error.TuiEnded;
+        }
+        const remaining = deadline_ms - std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+        if (remaining <= 0) {
+            std.debug.print("still on the screen: {s}\n{s}\n", .{ needle, text });
+            return error.TextStillSeen;
+        }
+        var pfd = [1]c.pollfd{.{ .fd = pty.master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, @intCast(@min(remaining, 100)));
+    }
+    return error.TextStillSeen;
+}
+
+test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_args(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u1(peer, arena);
+
+    const created = "{\"session\":{\"id\":\"s_u1\",\"title\":\"U1\",\"status\":\"idle\"}}";
+    try exchange(peer, arena, .@"session/create", created);
+    try exchange(
+        peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, "s_u1", "U1"),
+    );
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u1", "U1"));
+
+    // Verify settings/read requests tools_mode and respond with tools_mode = "all".
+    const settings_req = try request(peer, arena, .@"settings/read");
+    const keys = settings_req.params.object.get("keys").?.array.items;
+    var asked_tools_mode = false;
+    for (keys) |item| {
+        if (std.mem.eql(u8, item.string, "tools_mode")) asked_tools_mode = true;
+    }
+    try testing.expect(asked_tools_mode);
+    try respond(
+        peer,
+        settings_req.id,
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"all\"}]}",
+    );
+
+    // Hydrate server commands + skills via commands/list.
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    // Idle screen shows both the persistent key hint line and tools:all badge.
+    try wait_for_text_event(&screen, &stream, &pty, &tui, U1_HINT_LINE);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "tools:all");
+
+    // Typing / opens the fuzzy popup with built-ins, server commands, and scroll indicator.
+    try write_all(pty.master, "/");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 12");
+
+    // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
+    try write_all(pty.master, "he");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
+    try write_all(pty.master, "\r");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Keymap");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Editor");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Navigation");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
+
+    // Scroll down to verify Session group, then Esc closes overlay.
+    try write_all(pty.master, "\x1b[6~");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Session");
+    try write_all(pty.master, "\x1b");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, U1_HINT_LINE);
+
+    // '?' on empty prompt opens keymap overlay; 'q' closes it.
+    try write_all(pty.master, "?");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Keymap");
+    try write_all(pty.master, "q");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
+
+    // Tab completes selected command into editor; Esc dismisses popup.
+    try write_all(pty.master, "/relo\t");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "> /reload_settings");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "read settings and skills again");
+    // Clear editor (16 backspaces) and verify live settings.updated clears tools:all badge.
+    try write_all(pty.master, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
+    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s_u1\",\"seq\":2,\"type\":\"settings.updated\"," ++
+        "\"data\":{\"key\":\"tools_mode\",\"value\":\"codemode\",\"scope\":\"session\"}}}\n");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "tools:all");
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+test "tui u1: 120x40 / fuzzy popup, skill entry, and ? keymap overlay" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(120, 40);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 40 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_args(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u1(peer, arena);
+
+    const created = "{\"session\":{\"id\":\"s_u1_wide\",\"title\":\"Wide\",\"status\":\"idle\"}}";
+    try exchange(peer, arena, .@"session/create", created);
+    try exchange(
+        peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, "s_u1_wide", "Wide"),
+    );
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u1_wide", "Wide"));
+    try exchange(
+        peer,
+        arena,
+        .@"settings/read",
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}]}",
+    );
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    // Default codemode hides tools:all badge; hint line is shown on idle.
+    try wait_for_text_event(&screen, &stream, &pty, &tui, U1_HINT_LINE);
+    {
+        const idle_text = try screen.terminal.plainString(gpa);
+        defer gpa.free(idle_text);
+        try testing.expect(std.mem.find(u8, idle_text, "tools:all") == null);
+    }
+
+    // Typing /zig fuzzy-matches /skill:zig-lang with its description; Esc dismisses popup.
+    try write_all(pty.master, "/zig");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "/skill:zig-lang");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Zig 0.17.1 rules and APIs");
+    try write_all(pty.master, "\x1b");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Zig 0.17.1 rules and APIs");
+
+    // Clear /zig, press ? on empty prompt -> all 4 keymap groups fit on 120x40.
+    try write_all(pty.master, "\x7f\x7f\x7f\x7f?");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Editor");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Navigation");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Session");
+    try write_all(pty.master, "\x1b");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
 }

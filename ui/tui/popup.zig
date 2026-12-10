@@ -1,4 +1,4 @@
-//! Interactive popup overlays for the terminal client (resume session picker).
+//! Interactive popup overlays for the terminal client (resume picker, slash commands, help).
 
 const std = @import("std");
 const client_file = @import("ymir_client");
@@ -551,4 +551,531 @@ test "tui session: resume picker hides 0-turn and child sessions, filters, renam
     // Esc without an open session returns .exit; with a session returns .close.
     const exit_action = picker.handle_key(.{ .code = .escape }, "", false, 10);
     try testing.expectEqual(ResumePicker.Action.exit, exit_action);
+}
+
+/// Inline fuzzy-filtered slash command popup hydrated from `commands/list` plus working built-ins.
+pub const CommandPopup = struct {
+    pub const ENTRIES_MAX: u32 = 512;
+    pub const VISIBLE_ROWS_MAX: u16 = 8;
+    pub const QUERY_BYTES_MAX: u32 = 128;
+
+    pub const Source = enum(u8) {
+        builtin,
+        server,
+        skill,
+    };
+
+    pub const Entry = struct {
+        name: []const u8,
+        description: []const u8,
+        source: Source,
+        skill_name: []const u8 = "",
+        skill_on: bool = false,
+    };
+
+    pub const Match = struct {
+        index: u32,
+        score: i32,
+    };
+
+    /// Working built-in TUI commands; later slices register their own entries here.
+    pub const BUILTINS = [_]Entry{
+        .{
+            .name = "/help",
+            .description = "Show key bindings and commands",
+            .source = .builtin,
+        },
+        .{
+            .name = "/resume",
+            .description = "Browse and resume a previous session",
+            .source = .builtin,
+        },
+        .{
+            .name = "/new",
+            .description = "Start a new session",
+            .source = .builtin,
+        },
+        .{
+            .name = "/settings",
+            .description = "Change model, effort, and access mode",
+            .source = .builtin,
+        },
+        .{
+            .name = "/compact",
+            .description = "Compact conversation context",
+            .source = .builtin,
+        },
+        .{
+            .name = "/quit",
+            .description = "Exit ymir-tui",
+            .source = .builtin,
+        },
+    };
+
+    arena: std.heap.ArenaAllocator,
+    remote: std.ArrayList(Entry) = .empty,
+    matches: std.ArrayList(Match) = .empty,
+    open: bool = false,
+    dismissed: bool = false,
+    selected: u32 = 0,
+    scroll: u32 = 0,
+    query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
+    query_len: u16 = 0,
+
+    pub fn init(gpa: Allocator) CommandPopup {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(popup: *CommandPopup) void {
+        const gpa = popup.arena.child_allocator;
+        popup.matches.deinit(gpa);
+        popup.remote.deinit(gpa);
+        popup.arena.deinit();
+        popup.* = undefined;
+    }
+
+    pub fn clear_remote(popup: *CommandPopup) void {
+        popup.remote.clearRetainingCapacity();
+        popup.matches.clearRetainingCapacity();
+        _ = popup.arena.reset(.retain_capacity);
+        popup.open = false;
+        popup.dismissed = false;
+        popup.selected = 0;
+        popup.scroll = 0;
+        popup.query_len = 0;
+    }
+
+    pub fn total_count(popup: *const CommandPopup) u32 {
+        return @intCast(BUILTINS.len + popup.remote.items.len);
+    }
+
+    pub fn entry_at(popup: *const CommandPopup, index: u32) *const Entry {
+        if (index < BUILTINS.len) return &BUILTINS[index];
+        return &popup.remote.items[index - BUILTINS.len];
+    }
+
+    fn contains_name(popup: *const CommandPopup, name: []const u8) bool {
+        for (BUILTINS) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
+        }
+        for (popup.remote.items) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn set_remote(popup: *CommandPopup, listed: wire.CommandsListResult) Allocator.Error!void {
+        popup.remote.clearRetainingCapacity();
+        _ = popup.arena.reset(.retain_capacity);
+        const a = popup.arena.allocator();
+        const gpa = popup.arena.child_allocator;
+
+        for (listed.commands) |cmd| {
+            if (popup.total_count() >= ENTRIES_MAX) break;
+            const raw = std.mem.trimStart(u8, std.mem.trim(u8, cmd.name, " \t"), "/");
+            if (raw.len == 0) continue;
+            const name = try std.fmt.allocPrint(a, "/{s}", .{raw});
+            if (popup.contains_name(name)) continue;
+            try popup.remote.append(gpa, .{
+                .name = name,
+                .description = try a.dupe(u8, cmd.description),
+                .source = .server,
+            });
+        }
+        for (listed.skills) |sk| {
+            if (popup.total_count() >= ENTRIES_MAX) break;
+            const raw = std.mem.trim(u8, sk.name, " \t");
+            if (raw.len == 0) continue;
+            const name = try std.fmt.allocPrint(a, "/skill:{s}", .{raw});
+            if (popup.contains_name(name)) continue;
+            try popup.remote.append(gpa, .{
+                .name = name,
+                .description = try a.dupe(u8, sk.description),
+                .source = .skill,
+                .skill_name = try a.dupe(u8, raw),
+                .skill_on = sk.on,
+            });
+        }
+        if (popup.open) try popup.rebuild_matches(popup.query());
+    }
+
+    pub fn skill_on(popup: *const CommandPopup, name: []const u8) ?bool {
+        for (popup.remote.items) |entry| {
+            if (entry.source == .skill and std.mem.eql(u8, entry.skill_name, name)) {
+                return entry.skill_on;
+            }
+        }
+        return null;
+    }
+
+    pub fn set_skill_on(popup: *CommandPopup, name: []const u8, on: bool) void {
+        for (popup.remote.items) |*entry| {
+            if (entry.source == .skill and std.mem.eql(u8, entry.skill_name, name)) {
+                entry.skill_on = on;
+                return;
+            }
+        }
+    }
+
+    pub fn query(popup: *const CommandPopup) []const u8 {
+        return popup.query_bytes[0..popup.query_len];
+    }
+
+    pub fn sync_editor(popup: *CommandPopup, editor_text: []const u8) Allocator.Error!void {
+        const is_command_prefix = editor_text.len > 0 and
+            editor_text[0] == '/' and
+            std.mem.findAny(u8, editor_text, " \t\r\n") == null;
+        if (!is_command_prefix) {
+            popup.open = false;
+            popup.dismissed = false;
+            popup.query_len = 0;
+            popup.selected = 0;
+            popup.scroll = 0;
+            return;
+        }
+        if (popup.dismissed) {
+            popup.open = false;
+            return;
+        }
+        const q = editor_text[1..];
+        const capped_len: u16 = @intCast(@min(q.len, popup.query_bytes.len));
+        const capped = q[0..capped_len];
+        const changed = !popup.open or !std.mem.eql(u8, capped, popup.query());
+        popup.open = true;
+        if (changed) {
+            @memcpy(popup.query_bytes[0..capped_len], capped);
+            popup.query_len = capped_len;
+            try popup.rebuild_matches(popup.query());
+        }
+    }
+
+    pub fn close(popup: *CommandPopup) void {
+        popup.open = false;
+        popup.dismissed = false;
+    }
+
+    pub fn dismiss(popup: *CommandPopup) void {
+        popup.open = false;
+        popup.dismissed = true;
+    }
+
+    fn rebuild_matches(popup: *CommandPopup, q: []const u8) Allocator.Error!void {
+        const gpa = popup.arena.child_allocator;
+        popup.matches.clearRetainingCapacity();
+        const total = popup.total_count();
+        for (0..total) |idx| {
+            const entry = popup.entry_at(@intCast(idx));
+            if (fuzzy_score(entry, q)) |score| {
+                try popup.matches.append(gpa, .{
+                    .index = @intCast(idx),
+                    .score = score,
+                });
+            }
+        }
+        std.mem.sort(Match, popup.matches.items, {}, struct {
+            fn less_than(_: void, a: Match, b: Match) bool {
+                if (a.score != b.score) return a.score > b.score;
+                return a.index < b.index;
+            }
+        }.less_than);
+        popup.selected = 0;
+        popup.scroll = 0;
+    }
+
+    pub fn match_count(popup: *const CommandPopup) u32 {
+        return @intCast(popup.matches.items.len);
+    }
+
+    pub fn matched_entry(popup: *const CommandPopup, match_idx: u32) ?*const Entry {
+        if (match_idx >= popup.matches.items.len) return null;
+        return popup.entry_at(popup.matches.items[match_idx].index);
+    }
+
+    pub fn selected_entry(popup: *const CommandPopup) ?*const Entry {
+        return popup.matched_entry(popup.selected);
+    }
+
+    pub fn move_up(popup: *CommandPopup) void {
+        popup.selected -|= 1;
+        popup.adjust_scroll(VISIBLE_ROWS_MAX);
+    }
+
+    pub fn move_down(popup: *CommandPopup) void {
+        const count = popup.match_count();
+        if (count == 0) return;
+        popup.selected = @min(popup.selected + 1, count - 1);
+        popup.adjust_scroll(VISIBLE_ROWS_MAX);
+    }
+
+    pub fn adjust_scroll(popup: *CommandPopup, visible_rows: u16) void {
+        const count = popup.match_count();
+        if (count == 0 or visible_rows == 0) {
+            popup.selected = 0;
+            popup.scroll = 0;
+            return;
+        }
+        if (popup.selected >= count) popup.selected = count - 1;
+        if (popup.selected < popup.scroll) {
+            popup.scroll = popup.selected;
+        } else if (popup.selected >= popup.scroll + visible_rows) {
+            popup.scroll = popup.selected - visible_rows + 1;
+        }
+        const max_scroll = count -| visible_rows;
+        if (popup.scroll > max_scroll) popup.scroll = max_scroll;
+    }
+
+    /// ASCII case-insensitive fuzzy ranker over command name (preferred) and description.
+    pub fn fuzzy_score(entry: *const Entry, q: []const u8) ?i32 {
+        if (q.len == 0) return 0;
+        const candidate = if (entry.name.len > 0 and entry.name[0] == '/')
+            entry.name[1..]
+        else
+            entry.name;
+        const len_penalty: i32 = @intCast(@min(candidate.len, 256));
+        if (std.ascii.eqlIgnoreCase(candidate, q)) return 10_000;
+        if (starts_with_ascii_ci(candidate, q)) return 5_000 - len_penalty;
+        if (find_ascii_ci(candidate, q)) |pos| {
+            return 3_000 - @as(i32, @intCast(@min(pos, 200))) * 10 - len_penalty;
+        }
+        if (subsequence_score(candidate, q)) |sub| return sub;
+        if (find_ascii_ci(entry.description, q)) |pos| {
+            return 500 - @as(i32, @intCast(@min(pos, 400)));
+        }
+        return null;
+    }
+};
+
+fn starts_with_ascii_ci(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+fn find_ascii_ci(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |start| {
+        if (std.ascii.eqlIgnoreCase(haystack[start..][0..needle.len], needle)) return start;
+    }
+    return null;
+}
+
+fn is_word_separator(ch: u8) bool {
+    return ch == '-' or ch == '_' or ch == ':' or ch == '/';
+}
+
+fn subsequence_score(candidate: []const u8, query: []const u8) ?i32 {
+    var score: i32 = 1_000 - @as(i32, @intCast(@min(candidate.len, 256)));
+    var q_idx: usize = 0;
+    var prev_match: ?usize = null;
+    for (candidate, 0..) |ch, c_idx| {
+        if (q_idx >= query.len) break;
+        if (std.ascii.toLower(ch) == std.ascii.toLower(query[q_idx])) {
+            if (c_idx == 0) score += 25;
+            if (c_idx > 0 and is_word_separator(candidate[c_idx - 1])) score += 20;
+            if (prev_match) |prev| {
+                if (c_idx == prev + 1) {
+                    score += 15;
+                } else {
+                    score -= @as(i32, @intCast(@min(c_idx - prev - 1, 50))) * 2;
+                }
+            }
+            prev_match = c_idx;
+            q_idx += 1;
+        }
+    }
+    if (q_idx != query.len) return null;
+    return score;
+}
+
+/// Scrollable keymap overlay opened via `/help` or `?` on an empty prompt.
+pub const HelpOverlay = struct {
+    pub const Group = enum(u8) {
+        editor,
+        navigation,
+        overlays,
+        session,
+
+        pub fn title(group: Group) []const u8 {
+            return switch (group) {
+                .editor => "Editor",
+                .navigation => "Navigation",
+                .overlays => "Overlays",
+                .session => "Session",
+            };
+        }
+    };
+
+    pub const Binding = struct {
+        group: Group,
+        keys: []const u8,
+        description: []const u8,
+    };
+
+    pub const Action = enum(u8) {
+        none,
+        close,
+    };
+
+    pub const BINDINGS = [_]Binding{
+        .{ .group = .editor, .keys = "Enter", .description = "Send prompt or run command" },
+        .{ .group = .editor, .keys = "Shift+Enter / Alt+Enter", .description = "Insert newline" },
+        .{ .group = .editor, .keys = "Left / Right", .description = "Move cursor" },
+        .{ .group = .editor, .keys = "Home / End", .description = "Move to line start / end" },
+        .{ .group = .editor, .keys = "Backspace / Delete", .description = "Erase character" },
+        .{ .group = .editor, .keys = "Up / Down", .description = "Recall previous / next prompt" },
+        .{ .group = .navigation, .keys = "PageUp / PageDown", .description = "Scroll transcript" },
+        .{
+            .group = .navigation,
+            .keys = "Esc",
+            .description = "Interrupt running turn or close overlay",
+        },
+        .{
+            .group = .overlays,
+            .keys = "/",
+            .description = "Open slash command popup (Tab complete, Enter run)",
+        },
+        .{
+            .group = .overlays,
+            .keys = "? or /help",
+            .description = "Open this keymap help overlay",
+        },
+        .{
+            .group = .overlays,
+            .keys = "/settings",
+            .description = "Change model, effort, and access mode",
+        },
+        .{
+            .group = .overlays,
+            .keys = "/resume",
+            .description = "Browse and resume a previous session",
+        },
+        .{ .group = .overlays, .keys = "F3", .description = "Toggle provider usage panel" },
+        .{ .group = .session, .keys = "/new", .description = "Start a new session" },
+        .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
+        .{ .group = .session, .keys = "/quit", .description = "Exit ymir-tui" },
+        .{ .group = .session, .keys = "Ctrl+C", .description = "Exit ymir-tui" },
+    };
+
+    open: bool = false,
+    scroll: u32 = 0,
+
+    pub fn show(overlay: *HelpOverlay) void {
+        overlay.open = true;
+        overlay.scroll = 0;
+    }
+
+    pub fn close(overlay: *HelpOverlay) void {
+        overlay.open = false;
+        overlay.scroll = 0;
+    }
+
+    pub fn total_lines() u32 {
+        // 4 group headers + 3 blank separators between groups + all bindings.
+        const group_count = std.enums.values(Group).len;
+        return @intCast(group_count + (group_count - 1) + BINDINGS.len);
+    }
+
+    pub fn handle_key(overlay: *HelpOverlay, key: event.Key, page_rows: u32) Action {
+        const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
+        const page = @max(1, page_rows);
+        const max_scroll = total_lines() -| page;
+        switch (key.code) {
+            .escape => {
+                overlay.close();
+                return .close;
+            },
+            .up => overlay.scroll -|= 1,
+            .down => overlay.scroll = @min(overlay.scroll + 1, max_scroll),
+            .page_up => overlay.scroll -|= page,
+            .page_down => overlay.scroll = @min(overlay.scroll +| page, max_scroll),
+            .home => overlay.scroll = 0,
+            .end => overlay.scroll = max_scroll,
+            .codepoint => {
+                if (!plain) return .none;
+                switch (key.codepoint) {
+                    'q', 'Q' => {
+                        overlay.close();
+                        return .close;
+                    },
+                    'k' => overlay.scroll -|= 1,
+                    'j' => overlay.scroll = @min(overlay.scroll + 1, max_scroll),
+                    else => {},
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+};
+
+test "tui u1: command popup merges builtins, server commands, skills, and fuzzy ranks" {
+    var cmd = CommandPopup.init(testing.allocator);
+    defer cmd.deinit();
+
+    try cmd.set_remote(.{
+        .commands = &.{
+            .{ .name = "reload_settings", .description = "reload config", .source = "extension" },
+            .{ .name = "/ymir-trust", .description = "trust working tree", .source = "extension" },
+            .{ .name = "help", .description = "duplicate ignored", .source = "extension" },
+        },
+        .skills = &.{
+            .{ .name = "zig-lang", .description = "Zig 0.17.1 guidance", .on = false },
+        },
+    });
+    // 6 builtins + 2 unique server commands + 1 skill = 9 total.
+    try testing.expectEqual(@as(u32, 9), cmd.total_count());
+
+    try cmd.sync_editor("/");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(@as(u32, 9), cmd.match_count());
+    try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
+
+    // Move down past visible window (8 rows) scrolls window smoothly.
+    for (0..8) |_| cmd.move_down();
+    try testing.expectEqual(@as(u32, 8), cmd.selected);
+    try testing.expectEqual(@as(u32, 1), cmd.scroll);
+    try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
+
+    // Fuzzy query "he" ranks /help first.
+    try cmd.sync_editor("/he");
+    try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
+
+    // Fuzzy query "zig" matches /skill:zig-lang.
+    try cmd.sync_editor("/zig");
+    try testing.expectEqual(@as(u32, 1), cmd.match_count());
+    try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
+
+    // Dismiss stays closed until editor stops starting with '/'.
+    cmd.dismiss();
+    try testing.expect(!cmd.open);
+    try cmd.sync_editor("/zigl");
+    try testing.expect(!cmd.open);
+    try cmd.sync_editor("");
+    try cmd.sync_editor("/");
+    try testing.expect(cmd.open);
+}
+
+test "tui u1: help overlay scrolls and closes on Esc or q" {
+    var help: HelpOverlay = .{};
+    help.show();
+    try testing.expect(help.open);
+    try testing.expectEqual(@as(u32, 0), help.scroll);
+
+    try testing.expectEqual(HelpOverlay.Action.none, help.handle_key(.{ .code = .down }, 10));
+    try testing.expectEqual(@as(u32, 1), help.scroll);
+    try testing.expectEqual(HelpOverlay.Action.none, help.handle_key(.{ .code = .page_down }, 10));
+    try testing.expectEqual(@as(u32, 11), help.scroll);
+    try testing.expectEqual(HelpOverlay.Action.none, help.handle_key(.{ .code = .home }, 10));
+    try testing.expectEqual(@as(u32, 0), help.scroll);
+
+    try testing.expectEqual(
+        HelpOverlay.Action.close,
+        help.handle_key(.{ .code = .codepoint, .codepoint = 'q' }, 10),
+    );
+    try testing.expect(!help.open);
+
+    help.show();
+    try testing.expectEqual(HelpOverlay.Action.close, help.handle_key(.{ .code = .escape }, 10));
+    try testing.expect(!help.open);
 }
