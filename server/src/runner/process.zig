@@ -2241,6 +2241,7 @@ fn subagent_turn_with_control(
                 .step_limit => .step_limit,
                 .other => null,
             },
+            .progress = runner.last_failure_progress,
         },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },

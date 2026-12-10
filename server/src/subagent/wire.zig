@@ -176,6 +176,8 @@ pub const End = struct {
     provider_end: ?ProviderEnd = null,
     /// Typed end cause from the runner when not a provider failure (e.g. `step_limit`).
     end_cause: ?run_module.EndCause = null,
+    /// A step limit: the turn committed or changed files.
+    progress: bool = false,
     /// Set exactly when `status` is `wait`.
     wait: ?Wait = null,
 
@@ -209,6 +211,7 @@ pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
     if (end.end_cause) |end_cause| {
         try out.print(",\"end_cause\":\"{t}\"", .{end_cause});
     }
+    if (end.progress) try out.writeAll(",\"progress\":true");
     try write_count(out, end.usage);
     try out.writeAll("}\n");
 }
@@ -318,6 +321,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
         usage: run_module.Usage = .{},
         provider_end: ?ProviderEnd = null,
         end_cause: ?run_module.EndCause = null,
+        progress: bool = false,
         wait: ?Wait = null,
     };
     var found: ?End = null;
@@ -342,6 +346,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
             .usage = parsed.usage,
             .provider_end = parsed.provider_end,
             .end_cause = parsed.end_cause,
+            .progress = parsed.progress,
             .wait = if (status == .wait) parsed.wait else null,
         };
     }
@@ -408,6 +413,27 @@ test "subagents wire: a failed end carries a typed end_cause" {
     try testing.expectEqual(Status.failed, end.status);
     try testing.expectEqual(run_module.EndCause.step_limit, end.end_cause.?);
     try testing.expectEqual(run_module.EndCause.step_limit, end.cause());
+    try testing.expect(!end.progress);
+}
+
+test "subagents wire: a step limit end carries the turn's progress" {
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_end(&buffer.writer, .{
+        .status = .failed,
+        .text = "the turn reached its step limit",
+        .end_cause = .step_limit,
+        .progress = true,
+    });
+    const want = "{\"type\":\"end\",\"status\":\"failed\",\"text\":\"the turn " ++
+        "reached its step limit\",\"end_cause\":\"step_limit\",\"progress\":true,\"usage\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try testing.expectEqualStrings(want, buffer.written());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const end = find_end(arena.allocator(), buffer.written()) orelse return error.MissingEnd;
+    try testing.expectEqual(run_module.EndCause.step_limit, end.cause());
+    try testing.expect(end.progress);
 }
 
 test "subagents wire: a wait end carries its kind, argument and time limit" {

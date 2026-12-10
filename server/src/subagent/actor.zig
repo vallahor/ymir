@@ -65,7 +65,7 @@ pub const SESSION_PREFIX = "sup:";
 const RETRY_TEXT = "You were interrupted (your process stopped). " ++
     "Go on with the task from where you were; do not redo finished steps.";
 
-/// The prompt for an orchestrator that continues automatically after reaching the step limit.
+/// The prompt for a run that continues automatically after reaching the step limit.
 pub const STEP_LIMIT_RESUME_TEXT = "[ymir step limit] Your previous turn reached its step " ++
     "limit. Continue from where you left off; do not redo finished work.";
 
@@ -154,7 +154,8 @@ pub const Config = struct {
 pub const TurnEnd = union(enum) {
     /// The agent ended its turn; the payload is its last text.
     done: []const u8,
-    failed: struct { cause: EndCause, @"error": []const u8 = "" },
+    /// `progress`: a step limit came after commits or file changes in the turn.
+    failed: struct { cause: EndCause, @"error": []const u8 = "", progress: bool = false },
     /// The turn ended in a wait: the process ends, the run sleeps.
     wait: struct { kind: WaitKind, arg: []const u8 = "", until_ms: i64 = 0 },
 };
@@ -480,7 +481,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         // fixing its cause. Do not retry into a checkout whose ownership failed.
                         try actor.end(p.run, .failed, .start, text, now_ms, out);
                     } else {
-                        try actor.fail(p.run, .start, text, now_ms, out);
+                        try actor.fail(p.run, .start, text, false, now_ms, out);
                     }
                 },
             }
@@ -1031,7 +1032,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             }
             try actor.end(index, .done, .done, "", now_ms, out);
         },
-        .failed => |f| try actor.fail(index, f.cause, f.@"error", now_ms, out),
+        .failed => |f| try actor.fail(index, f.cause, f.@"error", f.progress, now_ms, out),
         .wait => |w| {
             run.retries = .{};
             actor.entries.items[index].wait_mail_fingerprint = null;
@@ -1227,16 +1228,19 @@ fn trim_tool_output(output: []const u8) []const u8 {
 }
 
 /// A failure that will resume gives up its slot, but does not tell its parent or clean up.
+/// A step limit resumes an orchestrator once; it resumes another run once, and only after
+/// `progress` (commits or file changes in the turn).
 fn fail(
     actor: *Actor,
     index: u32,
     cause: EndCause,
     message: []const u8,
+    progress: bool,
     now_ms: i64,
     out: *Effects,
 ) Error!void {
     const run = actor.get(index);
-    if (cause == .step_limit and run.is_orchestrator() and !run.released) {
+    if (cause == .step_limit and (run.is_orchestrator() or progress) and !run.released) {
         const count = &run.retries.counts[@backingInt(EndCause.step_limit)];
         if (count.* == 0) {
             try actor.note_set(run, .failed, cause, message, .{});
@@ -2717,7 +2721,7 @@ test "subagents actor: an explicit cancel still cascades to children" {
 test "subagents actor: orchestrator continues once at step limit; a second in a row fails" {
     var f = Fixture.init(.{ .nudge_report = false });
     defer f.deinit();
-    // A regular subagent fails at once on step_limit with no automatic resume.
+    // A regular subagent with no progress fails at once on step_limit with no automatic resume.
     const w = try f.admit("yw_w", "sup:s1", .{});
     f.actor.get(w).role = .subagent;
     try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
@@ -2770,6 +2774,38 @@ test "subagents actor: orchestrator continues once at step limit; a second in a 
     try testing.expectEqual(State.failed, f.state(o));
     try testing.expectEqual(EndCause.step_limit, f.actor.get(o).cause);
     try testing.expect(f.has(.{ .end_notice = o }));
+}
+
+test "subagents actor: a subagent with progress continues once at step limit; none fails" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const w = try f.admit("yw_w", "sup:s1", .{});
+    f.actor.get(w).role = .subagent;
+    // Commits or file changes in the turn: the run resumes with the handoff note.
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+        .progress = true,
+    } } } });
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expect(f.has(.{ .spawn = w }));
+    try testing.expect(!f.has(.{ .end_notice = w }));
+    try testing.expectEqual(@as(u32, 1), f.actor.get(w).restarts);
+    const slot = @backingInt(EndCause.step_limit);
+    try testing.expectEqual(@as(u8, 1), f.actor.get(w).retries.counts[slot]);
+    try testing.expectEqualStrings(STEP_LIMIT_RESUME_TEXT, f.actor.get(w).resume_text);
+    try testing.expect(!f.actor.get(w).resume_task);
+    try testing.expect(std.mem.find(u8, f.actor.get(w).note, "step_limit") != null);
+
+    // A second step limit with no progress fails as step_limit.
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(w));
+    try testing.expectEqual(EndCause.step_limit, f.actor.get(w).cause);
+    try testing.expect(f.has(.{ .end_notice = w }));
+    try testing.expectEqual(@as(u32, 1), f.actor.get(w).restarts);
 }
 
 test "subagents actor: parent ending turn without report while children live auto-sleeps" {

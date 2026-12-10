@@ -113,6 +113,8 @@ pub const FailureKind = enum {
 pub const Failure = struct {
     text: []const u8,
     kind: FailureKind = .other,
+    /// A step limit: the turn committed or changed files.
+    progress: bool = false,
     provider_end: ?@import("../providers/transport.zig").Ended = null,
 };
 

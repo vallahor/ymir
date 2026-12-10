@@ -1623,6 +1623,72 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
 }
 
+test "agent step limit: the budget line shows at fixed steps with the minutes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const minute = std.time.ns_per_min;
+    try testing.expectEqualStrings(
+        "[ymir budget] step 64 of 256 in this turn, 3 min elapsed",
+        try Native.budget_line(arena, 64, 3 * minute + minute / 2),
+    );
+    try testing.expectEqualStrings(
+        "[ymir budget] step 240 of 256 in this turn, 41 min elapsed. Commit your work and " ++
+            "write what is left.",
+        try Native.budget_line(arena, 240, 41 * minute),
+    );
+    var shown: u32 = 0;
+    for (0..Native.STEPS_MAX + 1) |step| {
+        if ((try Native.budget_line(arena, @intCast(step), 0)).len > 0) shown += 1;
+    }
+    try testing.expectEqual(@as(u32, 8), shown);
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 0, 0));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 216, 0));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 233, 0));
+}
+
+test "agent core: step limit: the last result shows the step budget at fixed steps" {
+    // A recorded tool call answers each request, also the ones that hold a tool result.
+    var call: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer call.deinit();
+    try fake.write_script(&call.writer, .{ .tool = "ls" }, false);
+    const replies: [Native.STEPS_MAX]fake.Reply = @splat(.{ .recorded = call.written() });
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "list the files again and again" });
+    try pull(&h.native, &out, null);
+    try testing.expect(
+        std.mem.endsWith(u8, out.written(), "\nfailure the turn reached its step limit\n"),
+    );
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 1 + 2 * Native.STEPS_MAX), messages.len);
+    var shown: u32 = 0;
+    for (1..Native.STEPS_MAX + 1) |step| {
+        const text = messages[2 * step].blocks[0].tool_result.parts[0].text;
+        const line = std.mem.find(u8, text, "[ymir budget]") orelse continue;
+        shown += 1;
+        var want_buffer: [160]u8 = undefined;
+        const want = try std.mem.print(
+            &want_buffer,
+            "[ymir budget] step {d} of 256 in this turn, 0 min elapsed{s}",
+            .{ step, if (step == 240) ". Commit your work and write what is left." else "" },
+        );
+        try testing.expectEqualStrings(want, text[line..]);
+        const marked = step == 64 or step == 128 or step == 192 or step == 224 or
+            step == 232 or step == 240 or step == 248 or step == 256;
+        try testing.expect(marked);
+    }
+    try testing.expectEqual(@as(u32, 8), shown);
+    try h.finish();
+}
+
 const PayloadView = struct {
     known: bool,
     why: enum { cold, new, keep, tools, user, model, rewrite },

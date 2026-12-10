@@ -80,6 +80,7 @@ pub const UsageCallEvent = usage_ledger.CallEvent;
 const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
+const tree_print = @import("tree_print.zig");
 const notice_nonce = @import("notice.zig");
 const read_image_module = @import("read_image.zig");
 const explore = @import("../harness/explore.zig");
@@ -164,6 +165,10 @@ keepwarm: Keepwarm = .{},
 guide: Guide,
 /// The advisory for a manual worktree is sent once per session.
 manual_worktree_noted: bool = false,
+/// The model request of the running turn, from 1; 0: no turn runs.
+turn_step: u32 = 0,
+/// The start of the running turn on the monotonic clock.
+turn_start_ns: u64 = 0,
 effort: effort_escalate.State,
 fallback_used: bool = false,
 prewalk_used: bool = false,
@@ -280,6 +285,16 @@ answer_note_len: u32 = 0,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
+/// From this step of a turn, every `BUDGET_EVERY_LATE` steps show the step budget.
+const BUDGET_LATE_FROM: u32 = 224;
+const BUDGET_EVERY_LATE: u32 = 8;
+/// The step whose budget line also asks the model to commit and write what is left.
+const BUDGET_WRAP_STEP: u32 = 240;
+comptime {
+    assert(STEPS_MAX % 64 == 0);
+    assert(BUDGET_LATE_FROM < BUDGET_WRAP_STEP and BUDGET_WRAP_STEP < STEPS_MAX);
+    assert(BUDGET_WRAP_STEP % BUDGET_EVERY_LATE == 0);
+}
 /// The most steers and notices waiting for the next request.
 pub const STEERS_MAX: u32 = 64;
 const BOUNDARY_WAIT_MS_MAX = 1000;
@@ -576,6 +591,8 @@ const Item = struct {
     user_mode: protocol.TurnMode = .steer,
     mention_original_bytes: i64 = 0,
     failure_kind: seam.FailureKind = .other,
+    /// A step limit failure: the turn committed or changed files.
+    failure_progress: bool = false,
     provider_end: ?transport.Ended = null,
     /// The level of a `.note`.
     note_level: Login.Level = .info,
@@ -660,6 +677,7 @@ const Item = struct {
             .failure => .{ .failure = .{
                 .text = item.a,
                 .kind = item.failure_kind,
+                .progress = item.failure_progress,
                 .provider_end = item.provider_end,
             } },
             .done => .done,
@@ -1630,12 +1648,21 @@ const TurnResult = enum { completed, ended };
 
 fn turn(native: *Native) TurnError!TurnResult {
     defer native.opens_tool_message = false;
+    defer native.turn_step = 0;
     var step: u32 = 0;
     var empty_continuations: u8 = 0;
     var reminder: ?Continuation = null;
     try native.rules.load(native.gpa, native.io, native.config.rules_dirs);
     native.rules.run_start();
+    native.turn_start_ns = native.clock.monotonic_ns();
+    // A subagent's step limit tells whether the turn committed or changed files.
+    const tree = native.turn_tree();
+    const print_before: ?tree_print.Print = if (tree) |t|
+        try t.take(native.gpa, .{})
+    else
+        null;
     while (step < STEPS_MAX) : (step += 1) {
+        native.turn_step = step + 1;
         if (native.stopped()) return .ended;
         try native.take_steers();
         _ = try native.take_orchestrator_steers();
@@ -1699,13 +1726,40 @@ fn turn(native: *Native) TurnError!TurnResult {
             },
         }
     }
+    const progress = if (print_before) |before|
+        (try tree.?.take(native.gpa, before)).hash != before.hash
+    else
+        false;
     try native.push(.{
         .kind = .failure,
         .a = try native.gpa.dupe(u8, "the turn reached its step limit"),
         .failure_kind = .step_limit,
+        .failure_progress = progress,
     });
     native.wake.call();
     return .ended;
+}
+
+/// The work tree of a subagent's turn (it has a wait tool and a folder); null: none.
+fn turn_tree(native: *const Native) ?tree_print.Tree {
+    if (native.config.turn_wait == null or native.config.parts.cwd.len == 0) return null;
+    return .{ .io = native.io, .cwd = native.config.parts.cwd, .git_env = native.config.git_env };
+}
+
+/// The step budget line on the last result of the batch of request `step` of the turn: at
+/// steps 64, 128 and 192, then each 8 steps from 224. Empty at the other steps.
+pub fn budget_line(arena: Allocator, step: u32, elapsed_ns: u64) Allocator.Error![]const u8 {
+    assert(step <= STEPS_MAX);
+    const early = step > 0 and step < BUDGET_LATE_FROM and step % 64 == 0;
+    const late = step >= BUDGET_LATE_FROM and step % BUDGET_EVERY_LATE == 0;
+    if (!early and !late) return "";
+    const minutes = elapsed_ns / std.time.ns_per_min;
+    return arena.print("[ymir budget] step {d} of {d} in this turn, {d} min elapsed{s}", .{
+        step,
+        STEPS_MAX,
+        minutes,
+        if (step == BUDGET_WRAP_STEP) ". Commit your work and write what is left." else "",
+    });
 }
 
 /// A wait call of the batch ends the turn unless a user message came meanwhile; then the
@@ -3878,10 +3932,16 @@ fn prepare_finished_batch(
     };
     const worktree = if (native.manual_worktree_noted) false else try manual_worktree_in(arena, native.config.parts.cwd, slots);
     const fold_notice = try native.fold_notice_line(arena, slots, texts);
+    const budget = try budget_line(
+        arena,
+        native.turn_step,
+        native.clock.monotonic_ns() -| native.turn_start_ns,
+    );
     const guidance = try notes_module.join(arena, &.{
         if (worktree) MANUAL_WORKTREE_HINT else "",
         guide_line,
         fold_notice,
+        budget,
     });
     const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guidance);
     // A result holds text in the form of a ymir notice: the notice heads of the batch's
