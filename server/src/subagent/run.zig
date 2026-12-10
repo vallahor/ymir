@@ -352,6 +352,14 @@ pub const WaitKind = enum {
     pub const jsonParse = RowTagAliasParser(WaitKind, .none, &LEGACY).parse;
 };
 
+/// Why a run was paused (`wait_kind == .paused`). Old rows without this field decode as `manual`.
+pub const PauseCause = enum {
+    manual,
+    host_restart,
+
+    pub const jsonParse = RowTagParser(PauseCause, .manual).parse;
+};
+
 /// Token counts and the provider-reported USD of one model call, or a sum of calls.
 pub const Usage = struct {
     input: i64 = 0,
@@ -1053,6 +1061,8 @@ pub const Run = struct {
     released: bool = false,
     restart: Restart = .transient,
     wait_kind: WaitKind = .none,
+    /// Why the run was paused (`wait_kind == .paused`).
+    pause_cause: PauseCause = .manual,
     /// The sender, the call's mail id, the subagent id, or the typed wait targets.
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.

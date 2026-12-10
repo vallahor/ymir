@@ -543,6 +543,7 @@ fn handle(
                 .pause => try scheduler.send(.{ .pause = .{
                     .run = index,
                     .reason = request.text,
+                    .cause = .manual,
                 } }),
                 .@"resume" => scheduler.send(.{ .@"resume" = .{
                     .run = index,

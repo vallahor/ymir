@@ -7030,3 +7030,124 @@ test "host: subscribe 1-shot snapshot includes settings and tree_cost without st
 
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 }
+
+test "host subagents: stop pauses running runs and keeps manual pauses" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const subagents = host.subagents;
+    const db_module = @import("../subagent/db.zig");
+    const run_module = @import("../subagent/run.zig");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
+    var loop = try host.Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var pool = try host.Pool.init(gpa, io, &loop, host.token(.pool_signal, 0, 0, 0), .{
+        .threads = 1,
+        .jobs_max = 4,
+    });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const table = try gpa.alloc(subagents.Project, 1);
+    defer gpa.free(table);
+    subagents.init_table(table);
+    var procs: [4]subagents.Proc = @splat(.{});
+    var stub: StubStarter = .{};
+    var h: host.Host = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = .{
+            .listen_dir = "",
+            .starter = stub.starter(),
+            .build = "",
+            .clock = clock.clock(),
+        },
+        .subagents = table,
+        .subagent_procs = &procs,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.arena.deinit();
+    defer h.out.deinit();
+    defer h.projects.deinit(gpa);
+    defer subagents.stop(&h);
+    defer pool.deinit();
+    try h.projects.append(gpa, .{ .root = root, .id = "id0" });
+    try testing.expect(subagents.open(&h, 0, .create));
+    const run_a: run_module.Run = .{
+        .id = "yw_stop_run",
+        .parent = "sup:s1",
+        .cwd = root,
+        .task = "keep going",
+        .worktree = false,
+    };
+    const run_m: run_module.Run = .{
+        .id = "yw_stop_manual",
+        .parent = "sup:s1",
+        .cwd = root,
+        .task = "stay paused",
+        .worktree = false,
+    };
+    const idx_a = try table[0].scheduler.start(try run_a.clone(gpa));
+    const idx_m = try table[0].scheduler.start(try run_m.clone(gpa));
+    try testing.expectEqual(run_module.State.running, table[0].scheduler.actor.get(idx_a).state);
+    try table[0].scheduler.send(.{ .pause = .{ .run = idx_m, .reason = "user pause" } });
+    try testing.expectEqual(run_module.State.sleeping, table[0].scheduler.actor.get(idx_m).state);
+
+    h.stopping = true;
+    subagents.stop(&h);
+
+    const db = subagents.open_project_db(gpa, io, root, false) orelse return error.TestMissingDb;
+    defer {
+        var owned = db;
+        owned.close();
+    }
+    var got_a = (try db_module.run_get(db, gpa, "yw_stop_run")) orelse return error.TestMissingRun;
+    defer got_a.deinit(gpa);
+    try testing.expectEqual(run_module.State.sleeping, got_a.state);
+    try testing.expectEqual(run_module.WaitKind.paused, got_a.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.host_restart, got_a.pause_cause);
+    var got_m = (try db_module.run_get(db, gpa, "yw_stop_manual")) orelse
+        return error.TestMissingRun;
+    defer got_m.deinit(gpa);
+    try testing.expectEqual(run_module.State.sleeping, got_m.state);
+    try testing.expectEqual(run_module.WaitKind.paused, got_m.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, got_m.pause_cause);
+
+    // Reopening a scheduler recovers: host_restart resumes to running, manual pause stays paused.
+    const Scheduler = @import("../subagent/scheduler.zig");
+    const FakeRunners = struct {
+        spawned: u32 = 0,
+        fn spawn_fn(ctx: *anyopaque, _: *const run_module.Run) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.spawned += 1;
+        }
+        fn kill_fn(_: *anyopaque, _: *const run_module.Run) void {}
+        const VTABLE: Scheduler.Runners.VTable = .{ .spawn = spawn_fn, .kill = kill_fn };
+    };
+    const FakePreparer = struct {
+        fn begin_fn(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
+    };
+    var runners: FakeRunners = .{};
+    var preparer: FakePreparer = .{};
+    var recovered: Scheduler = .init(gpa, db, clock.clock(), .{
+        .runners = .{ .context = &runners, .vtable = &FakeRunners.VTABLE },
+        .preparer = .{ .context = &preparer, .begin_fn = FakePreparer.begin_fn },
+    });
+    defer recovered.deinit();
+    try testing.expectEqual(@as(u32, 2), try recovered.recover());
+    try testing.expectEqual(@as(u32, 1), runners.spawned);
+    const rec_a = recovered.actor.get(recovered.actor.find("yw_stop_run").?);
+    try testing.expectEqual(run_module.State.running, rec_a.state);
+    try testing.expectEqual(run_module.WaitKind.none, rec_a.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, rec_a.pause_cause);
+    try testing.expectEqual(@as(u32, 2), rec_a.attempts);
+    const rec_m = recovered.actor.get(recovered.actor.find("yw_stop_manual").?);
+    try testing.expectEqual(run_module.State.sleeping, rec_m.state);
+    try testing.expectEqual(run_module.WaitKind.paused, rec_m.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, rec_m.pause_cause);
+}

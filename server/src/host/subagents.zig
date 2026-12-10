@@ -167,8 +167,13 @@ pub fn start(h: *Host) void {
 }
 
 /// Closes every open project and the bell. Call it after the pool has no preparation left.
-/// A running subagent runner is killed. Its row stays for the next scheduler.
+/// Running subagent runs pause with `.host_restart` so the next host resumes them; their
+/// processes are killed and their rows stay for the next scheduler.
 pub fn stop(h: *Host) void {
+    for (h.subagents) |*project| {
+        if (!project.open) continue;
+        project.scheduler.pause_for_host_stop();
+    }
     for (h.subagent_procs) |*proc| proc_free(h, proc);
     for (h.subagents) |*project| close(h, project);
     if (h.bell) |*bell| {
@@ -775,7 +780,7 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
-    if (session.len == 0) return;
+    if (h.stopping or session.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1226,7 +1231,7 @@ fn act(
     const run = scheduler.actor.get(index);
     switch (action) {
         .cancel => try cancel_run(scheduler, index),
-        .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
+        .pause => try scheduler.send(.{ .pause = .{ .run = index, .cause = .manual } }),
         // A person resumes any run (reference: src/subagent_host/scheduler.odin:488, :528): an
         // ended one goes on with no text, which the actor makes its retry text; a live one
         // that is not paused does not change.
