@@ -104,9 +104,10 @@ pub const DiagSeverity = enum(u8) {
 
 /// Single process row produced by live harness inspection or an injectable test provider.
 pub const ProcEntry = struct {
-    pid: i64,
+    /// Null when no live process owns the entry: an ended job's pid may name a new process.
+    pid: ?i64,
     ppid: i64 = 0,
-    pgid: i64 = 0,
+    pgid: ?i64 = 0,
     state: []const u8 = "",
     name: []const u8 = "",
     cmd: []const u8 = "",
@@ -1284,14 +1285,15 @@ fn execute_procs(
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
     const fetch_cap = bounds.rows_max +| 1;
+    var row_source: file_query.RowSource = .not_files;
     const entries: []const ProcEntry = if (ctx.proc_provider) |provider|
         try provider.list_fn(provider.ctx, io, arena, fetch_cap)
     else if (ctx.proc_entries.len > 0)
         ctx.proc_entries
-    else if (ctx.harness_procs) |hp|
-        try collect_harness_procs(hp, arena, fetch_cap)
-    else
-        &.{};
+    else if (ctx.harness_procs) |hp| blk: {
+        row_source = .harness_jobs;
+        break :blk try collect_harness_procs(hp, arena, fetch_cap);
+    } else &.{};
 
     var raw_rows: std.ArrayList(Row) = .empty;
     var scan_truncated = false;
@@ -1309,9 +1311,9 @@ fn execute_procs(
             command_basename(capped_cmd);
 
         var row: Row = .empty;
-        try row.put(arena, "pid", .{ .int = entry.pid });
+        try row.put(arena, "pid", if (entry.pid) |pid| .{ .int = pid } else .null);
         try row.put(arena, "ppid", .{ .int = entry.ppid });
-        try row.put(arena, "pgid", .{ .int = entry.pgid });
+        try row.put(arena, "pgid", if (entry.pgid) |pgid| .{ .int = pgid } else .null);
         try row.put(arena, "state", .{ .string = entry.state });
         try row.put(arena, "name", .{ .string = proc_name });
         try row.put(arena, "cmd", .{ .string = capped_cmd });
@@ -1328,7 +1330,7 @@ fn execute_procs(
         0,
         scan_truncated,
         .{
-            .row_source = .not_files,
+            .row_source = row_source,
             .where = req.where,
             .select = req.select,
             .group = req.group,
@@ -1356,37 +1358,21 @@ pub fn collect_harness_procs(
 
         for (&procs.slots) |*slot| {
             if (!slot.job or slot.phase == .free or slot.phase == .releasing) continue;
-            const pid_val = slot.pid.load(.acquire);
             const cmd_slice = if (slot.command_start <= slot.command.items.len)
                 slot.command.items[slot.command_start..]
             else
                 slot.command.items;
-            const cmd_copy = try arena.dupe(u8, cmd_slice);
-            const state_str: []const u8 = if (slot.phase != .ended) "running" else "exited";
-            try out.append(arena, .{
-                .pid = @intCast(pid_val),
-                .ppid = 0,
-                .pgid = @intCast(pid_val),
-                .state = state_str,
-                .name = command_basename(cmd_copy),
-                .cmd = cmd_copy,
-                .job = slot.job_number,
-                .owned = true,
-            });
+            try out.append(arena, slot_entry(
+                if (slot.phase == .ended) .ended else .running,
+                slot.pid.load(.acquire),
+                slot.job_number,
+                try arena.dupe(u8, cmd_slice),
+            ));
         }
 
         for (procs.records) |record| {
             if (record.number == 0) continue;
-            try out.append(arena, .{
-                .pid = 0,
-                .ppid = 0,
-                .pgid = 0,
-                .state = "exited",
-                .name = "",
-                .cmd = "",
-                .job = record.number,
-                .owned = true,
-            });
+            try out.append(arena, record_entry(record.number));
         }
     }
 
@@ -1400,6 +1386,42 @@ pub fn collect_harness_procs(
         return out.items[0..max_rows];
     }
     return out.items;
+}
+
+pub const JobPhase = enum { running, ended };
+
+/// The row of a job in its slot. Only a running job with a started shell shows its pid: the
+/// pid of an ended job may name a new process (rule C5).
+pub fn slot_entry(phase: JobPhase, pid: i32, job: u32, cmd: []const u8) ProcEntry {
+    const live_pid: ?i64 = switch (phase) {
+        .running => if (pid > 0) pid else null,
+        .ended => null,
+    };
+    return .{
+        .pid = live_pid,
+        .ppid = 0,
+        .pgid = live_pid,
+        .state = switch (phase) {
+            .running => "running",
+            .ended => "exited",
+        },
+        .name = command_basename(cmd),
+        .cmd = cmd,
+        .job = job,
+        .owned = true,
+    };
+}
+
+/// The row of an ended job that only its record keeps: no process, so no pid.
+pub fn record_entry(job: u32) ProcEntry {
+    return .{
+        .pid = null,
+        .ppid = 0,
+        .pgid = null,
+        .state = "exited",
+        .job = job,
+        .owned = true,
+    };
 }
 
 fn command_basename(cmd: []const u8) []const u8 {

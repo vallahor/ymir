@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const obs_query = @import("obs_query.zig");
 const check_items = @import("../codemode/check_items.zig");
+const file_query = @import("../scout/file_query.zig");
 
 fn parse_json(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, text, .{});
@@ -396,6 +397,37 @@ const FakeProcs = struct {
         return self.entries[0..@min(self.entries.len, max_rows)];
     }
 };
+
+test "obs_query: harness job rows show a pid only for a running job" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const running = obs_query.slot_entry(.running, 4242, 1, "zig build check");
+    try testing.expectEqual(@as(?i64, 4242), running.pid);
+    try testing.expectEqualStrings("zig", running.name);
+    try testing.expectEqual(@as(?i64, null), obs_query.slot_entry(.running, 0, 2, "x").pid);
+    const ended = obs_query.slot_entry(.ended, 4243, 3, "zig build");
+    try testing.expectEqual(@as(?i64, null), ended.pid);
+    try testing.expectEqualStrings("exited", ended.state);
+    try testing.expectEqual(@as(?i64, null), obs_query.record_entry(4).pid);
+
+    const entries = [_]obs_query.ProcEntry{ running, ended, obs_query.record_entry(4) };
+    const ctx: obs_query.ObsContext = .{ .proc_entries = &entries };
+    const req = try parse_json(arena, "{\"from\":\"procs\",\"select\":[\"job\",\"pid\",\"state\"]}");
+    const res = try obs_query.execute_json(testing.io, arena, ctx, req, obs_query.DEFAULT_BOUNDS);
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, ",0,") == null);
+    try testing.expect(std.mem.find(u8, res.text, "1,4242,running") != null);
+
+    // Rows from the harness name their scope in the summary line.
+    const header = try file_query.render_toon_bounded(arena, "procs", &.{}, &.{"job"}, 0, 20, 0, false, false, null, .{ .row_source = .harness_jobs });
+    try testing.expect(std.mem.startsWith(
+        u8,
+        header.text,
+        "summary: 0 procs rows of the jobs of this session\n",
+    ));
+}
 
 test "obs_query: procs supports deterministic provider, where, select, group, order, limit, TOON" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
