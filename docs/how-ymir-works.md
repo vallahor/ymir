@@ -321,6 +321,9 @@ body, occurrences, references and definition (`server/src/scout/packet.zig:Op`).
 earlier query with `from`. The result packet holds at most 24 KiB (`server/src/scout/query.zig:PACKET_BYTES_MAX`);
 the hits past their share page with a continuation call that the model can run.
 
+**Query.** `query{}` is one typed call over the repository, files, git, the store and the harness; the reference is
+[architecture/query.md](architecture/query.md).
+
 The definitions and references come from a finder interface (`server/src/scout/finder.zig:Finder`). The finder today
 is a line-based scanner per language (`server/src/scout/line_finder.zig`). A finder that reads a syntax tree can take
 its place behind the same interface.

@@ -74,6 +74,13 @@ pub const DOCS = [_]Doc{
         },
     },
     .{
+        .path = "docs/architecture/query.md",
+        .headings = &.{
+            "What query is", "Sources",             "Arguments and operators", "Recovery",
+            "Index truth",   "How to add a source", "Open items",
+        },
+    },
+    .{
         .path = "docs/security.md",
         .headings = &.{
             "Policy",                      "Rules",            "Layers and the floor",
