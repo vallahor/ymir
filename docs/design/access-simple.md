@@ -1,6 +1,6 @@
 # Access: free by default
 
-Status: design, 2026-12-10, fifth version. Review yw_95f7715394ef677c (5 blockers), re-review
+Status: design, 2026-12-10, sixth version (fifth review yw_abe40eb7a325a038, 2 blockers, also answered). Review yw_95f7715394ef677c (5 blockers), re-review
 yw_01a0cf39c2469581 (4 blockers), third review yw_4ec3b6d0f1325424 (2 blockers) and fourth review
 yw_f1d9c57ef3bf4fd6 (4 blockers) are answered; section 9 maps each
 blocker to its answer. No code changes yet.
@@ -233,7 +233,7 @@ server, not per tree.
 | agy guards of decision 12-04: allow `codemode`, deny every other tool; stop the child on the first native tool | `server/src/backend/session.zig:1465-1472`, `server/src/backend/products.zig:224-226` | kept as they are |
 | Claude permission JSON (deny and ask lists, `disableBypassPermissionsMode`) | `server/src/runner/claude_settings.zig:40-84` | built from the access module: (a) and (d) as deny entries, (b) and the user's asks as ask entries (slice 2) |
 | Claude permission prompt (`can_use_tool` over `--permission-prompt-tool stdio`) | `server/src/runner/claude.zig:1326` | answered by the access module for the tool input's paths and command words (slice 2) |
-| Claude untrusted sources (`--setting-sources user`, `--strict-mcp-config`) | `server/src/runner/claude.zig:182-185` | kept, keyed by the confirmation of 1.9 (slice 6) |
+| Claude untrusted sources (`--setting-sources user`, `--strict-mcp-config`) | `server/src/runner/claude.zig:182-185` | kept, keyed by the confirmation of 1.9 (slice 5) |
 
 **agy.** Decision 12-04 (`server/src/backend/products.zig:224-226`,
 [antigravity-permissions-review.md](antigravity-permissions-review.md)) makes agy a model proxy: ymir runs every
@@ -270,11 +270,27 @@ grep -r ~: a walk over ~ reads its secrets; name a folder below it
 The goldens in `server/src/codemode/testdata/codemode_text/golden.jsonl` change in the same commit as the text.
 The `<security_policy>` block in the system text goes; the refusal lines explain themselves.
 
+### 1.12 Access log
+
+One small log, `server/src/access/log.zig`, one table `access_event` in the session database, for critical-set
+events only:
+
+| Event | When |
+|---|---|
+| `ask` | the module asks the user ((b) or a user `ask` line), with its answer when it comes |
+| `egress` | a credential egress card (1.2 (e)) and its answer |
+| `full_access_on`, `full_access_off` | the user flips the switch (1.4) |
+
+The event kind is an enum; the answer is an enum (once, session, deny, none). A refusal of (a), (c) or (d) is not
+logged: it is in the tool result. The `session/policy_log` wire method reads this log. The `policy_event` rows for
+every refusal and the `user_bypass` rows of the `!!` lines go: full access on and off are the rows that replace
+them. Everything else in `server/src/policy/audit.zig` goes with the folder.
+
 ## 2. Inventory
 
 DELETE: goes away. COPY: a slice copies the named part into the access module, `server/src/shell/` or a caller;
-the original stays, because `server/src/policy` stays compiled with its 205 tests until slice 5 (and
-`server/src/sandbox/profile.zig:993` calls `bash.real_path` until slice 4), and goes with the folder in slice 5.
+the original stays, because `server/src/policy` stays compiled with its 205 tests (and
+`server/src/sandbox/profile.zig:993` calls `bash.real_path`) until slice 4, and goes with the folder in slice 4.
 No part of policy moves out of the folder. CHANGE: stays, rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
 
 ### 2.1 server/src/policy (21 071 lines, 202 tests) and the portability files (460 lines, 3 tests)
@@ -285,23 +301,23 @@ No part of policy moves out of the folder. CHANGE: stays, rewired. KEEP: stays. 
 | `rules.zig` | 482 | 7 | glob and word matcher, `star_match`, `glob_match`, `env_file` | COPY, slice 1 (it imports `action.zig`, copied with it) |
 | `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY, slice 1, to `server/src/shell/tokens.zig` (run{} scan; also used by `server/src/agent/guide_phase.zig:16`) |
 | `peer.zig` | 446 | 1 | cross-session admission (`cross_read`) | COPY, slice 1, the whole file: `server/src/host/peer.zig` and `server/src/runner/db_read.zig` use most of it, and it imports nothing from policy (KEEP the behavior: decision 12-05) |
-| `audit.zig` | 615 | 6 | `policy_event` rows; `write_credential_egress` | COPY, slice 1: `Decision` (`:17`), `Answer` (`:19`), `answer_text` (`:22`), `CredentialEgressAudit` (`:96-109`), `CredentialAuditError` (`:111`), `write_credential_egress` (`:116-183`), `read_log` and the `redact` helper they call (1.2 (e)) |
+| `audit.zig` | 615 | 6 | `policy_event` and `user_bypass` rows; `write_credential_egress` | Not copied as is. Slice 1 writes the access log of 1.12 (about 150 lines) and copies into it `Answer` (`:19`), `answer_text` (`:22`), `READ_LIMIT_MAX` (`:15`), the egress row (`CredentialEgressAudit` `:96-109`, `CredentialAuditError` `:111`, `write_credential_egress` `:116-183`) and the `redact` helper; `read_log` (`:259-295`) becomes `log.read` on the one table. `Decision`, `write`, `write_answer` (as is), `write_bypass`, `end_bypass` and the rest go in slice 4 |
 | `approval.zig` | 2 043 | 14 | the subagent approval chain; the credential egress card | COPY, slice 1: `wire_placement` (`:1083-1090`), `CredentialEgressRequest` (`:1093-1111`), `CredentialApprovalOutcome`, `CredentialApprovalError`, `CREDENTIAL_APPROVAL_DECISIONS`, `credential_wire_request` and `settle_credential_egress` (`:1113-1254`) (1.2 (e)) |
 | `root.zig` | 47 | 0 | exports | DELETE |
 | `check.zig` | 2 289 | 0 | the one check, path locks, secret table, PowerShell scan | DELETE |
 | `check_test.zig` | 2 653 | 40 | tests of check.zig | DELETE |
-| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths`, read-only lists | COPY, slice 2: the two word lists `READ_ONLY_PROGRAMS` (`:74-79`) and `READ_ONLY_GIT` (`:82-86`), 13 lines, into `server/src/agent/guide_phase.zig` (callers `:479` and `:472`); `read_only_denial` and `ReadOnlyDenial` are not carried; the rest goes in slice 5 |
+| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths`, read-only lists | COPY, slice 2: the two word lists `READ_ONLY_PROGRAMS` (`:74-79`) and `READ_ONLY_GIT` (`:82-86`), 13 lines, into `server/src/agent/guide_phase.zig` (callers `:479` and `:472`); `read_only_denial` and `ReadOnlyDenial` are not carried; the rest goes in slice 4 |
 | `gate.zig` | 1 700 | 0 | the gate, `search_excludes` | DELETE (a gate of about 200 lines in the access module) |
 | `gate_test.zig` | 1 959 | 43 | tests of gate.zig | DELETE |
 | `policy_test.zig` | 1 337 | 37 | layers, floor, rules | DELETE |
 | `prerun.zig` | 1 635 | 19 | the script pre-run check | DELETE |
-| `bash.zig` | 1 814 | 10 | the bash intent parse; real path | COPY, slice 2, to `server/src/shell/words.zig` (about 60 lines): `basename` (`:780-784`), `is_assignment` (`:786-793`), `real_path` (`:1487-1520`) with what it uses, `link_target` (`:1523-1526`), `LINK_HOPS_MAX` (`:1483`), `PATH_STEPS_MAX` (`:1485`) and `Error` (`:48`). `Program` is not carried: after the split no caller outside policy needs it. `parse` (`:141-185`, it needs the whole intent parser) is replaced per caller (below); the rest goes in slice 5 |
+| `bash.zig` | 1 814 | 10 | the bash intent parse; real path | COPY, slice 2, to `server/src/shell/words.zig` (about 60 lines): `basename` (`:780-784`), `is_assignment` (`:786-793`), `real_path` (`:1487-1520`) with what it uses, `link_target` (`:1523-1526`), `LINK_HOPS_MAX` (`:1483`), `PATH_STEPS_MAX` (`:1485`) and `Error` (`:48`). `Program` is not carried: after the split no caller outside policy needs it. `parse` (`:141-185`, it needs the whole intent parser) is replaced per caller (below); the rest goes in slice 4 |
 | `inline_code.zig` | 1 154 | 12 | inline interpreter code refusal | DELETE |
 | `section.zig` | 457 | 12 | `<security_policy>` text | DELETE |
 | `shell_flow.zig`, `shell_header.zig` | 456 | 0 | shell input flow | DELETE |
 | `server/src/policy_portability_test.zig`, `policy_portability_observe.zig` | 460 | 3 | portability | DELETE |
 
-All 21 531 lines and 205 tests go in slice 5. Copied before that: about 1 430 lines into the access module (action
+All 21 531 lines and 205 tests go in slice 4. Copied before that: about 1 430 lines into the access module (action
 182, rules 482, peer 446, the egress parts of audit and approval about 320), about 620 into `server/src/shell/`
 (560 tokens, 60 words) and 13 into `guide_phase.zig`.
 
@@ -375,14 +391,16 @@ See the table in 1.10.
 41 files outside the folder import it: the run{} harness (`server/src/harness/bash.zig`,
 `server/src/harness/procs.zig`), the backend child and descriptor, lsp, MCP stdio, tool installs, checks, the runner
 and `server/src/vault/egress.zig` (it uses the host allowlist parse of `net.zig`). `server/src/sandbox/profile.zig:14`
-imports `server/src/policy/bash.zig`, so the sandbox goes before the policy folder (slice 4 before slice 5).
+imports `server/src/policy/bash.zig`, and policy imports sandbox (`server/src/policy/layers.zig:16`, `:165`, `:881`;
+`server/src/policy/check.zig:11`, `:354`; `server/src/policy/gate.zig:20`, `:1680`; policy tests use
+`server/src/sandbox/profile.zig` and `guard.zig`). So both folders go in one slice (slice 4).
 
 ## 3. Line counts
 
 | Area | Now | Removed | Added | After |
 |---|---|---|---|---|
 | server/src/policy and portability | 21 531 | 21 531 | 0 | 0 |
-| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 730 (~1 430 copied, ~700 new code, ~600 new tests) | ~2 730 |
+| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 880 (~1 430 copied, ~850 new code with the access log, ~600 new tests) | ~2 880 |
 | server/src/shell (new: tokens and words, copied from policy) | 0 | 0 | ~620 | ~620 |
 | `guide_phase.zig` and `agent.zig` (two copied lists, one token split; `action_is_read_only` and the early pass removed, about 33 lines) | n/a | ~33 | ~28 | n/a |
 | server/src/sandbox (recommended: delete) | 7 702 | 7 702 | 0 | 0 |
@@ -408,7 +426,7 @@ the loss in sections 1.8 and 1.10; the user confirms it before slice 4.
 
 ## 5. Slices
 
-Order: 1, 2, 3, 4, 5, 6, 7. Each slice is green alone: red tests first, then `zig build check`, the named
+Order: 1, 2, 3, 4, 5, 6. Each slice is green alone: red tests first, then `zig build check`, the named
 `-Dfilter` tests, `zig build diff_lint -Dbase=<base>` and `zig fmt` on the changed files. A test of removed
 behavior goes in the slice that removes the behavior; no test guards a removed name. The lsp cut (lesson 367) is
 its own lane; it should land before slice 2. If it has not, slice 2 points `server/src/lsp/config.zig:12` at the
@@ -419,8 +437,7 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
 | Slice | Importers it points at the access module or frees of policy |
 |---|---|
 | 2 | `server/src/agent/agent.zig`, `agent_test.zig`, `fold_file.zig`, `fold_outline.zig`, `fold_regions.zig`, `guide_phase.zig`; `server/src/checks/config.zig:8` and `server/src/codemode/checks_config.zig:145` (`star_match`); `server/src/harness/library_roots.zig:8` (`glob_match`); `server/src/lsp/config.zig:12` (if still there); `server/src/codemode/capability.zig`, `codemode.zig`, `codemode_test.zig`, `helpers_test.zig`, `stream.zig` and `server/src/settings/table.zig:6` (`Mode` goes); `server/src/harness/files.zig`, `files_test.zig`; `server/src/host/peer.zig:11` and `server/src/runner/db_read.zig:5` (`cross_read`, kept, from the access copy); `server/src/mcp/http.zig:19`, `:520` (the egress entry, 1.2 (e)); `server/src/runner/agent.zig`, `claude.zig`, `claude_settings.zig`, `claude_settings_test.zig`, `claude_test.zig`, `codemode_text_golden_test.zig`, `coordination.zig`, `data_calls_test.zig`, `finds.zig`, `handoff_composition_test.zig`, `process.zig`, `query_sql.zig`, `runner.zig`, `runner_test.zig`, `session_catalog.zig`, `session_catalog_test.zig`; `server/src/scout/inventory_server.zig`; `server/src/subagent/link.zig:12`, `query.zig`, `requests.zig:17`, `run.zig`, `tools.zig`, `tools_test.zig` |
-| 4 | `server/src/sandbox/profile.zig:14` (deleted), `server/src/backend/child.zig:32`, `:425` and `server/src/runner/claude_catalog.zig:13`, `:198` (`floor_paths`, deleted with the hide lists) |
-| 5 | `server/src/root.zig:92`, `server/src/policy_portability_observe.zig` (deleted with the folder) |
+| 4 | `server/src/sandbox/profile.zig:14` (deleted), `server/src/backend/child.zig:32`, `:425` and `server/src/runner/claude_catalog.zig:13`, `:198` (`floor_paths`, deleted with the hide lists), `server/src/root.zig:92`, `server/src/policy_portability_observe.zig` (deleted with the folder) |
 
 1. **Access module, no callers.** New `server/src/access/`: the secret table with paths, name patterns and
    identities, (b), (c), (d) with the host config row and file, the rule list, the run{} scan, `check_path` and
@@ -432,21 +449,30 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    (`git push`, `rm -rf ./build`); rule order and any deny; full access lifts (b), (c) and asks, not (a), (d) or
    (e); a grant opens one path only; (d) refuses a write to `access.json` under full access; a file that differs
    from the applied row is not applied until confirmed, and Deny writes the row back; the scan finds redirects,
-   here-docs and `grep -r ~`; `rg_globs` of a fixture home.
+   here-docs and `grep -r ~`; `rg_globs` of a fixture home; the access log writes and reads each event kind of 1.12.
    Removed: 0. Check: `zig build test -Dfilter="access:"`.
 2. **The gate switch.** Every slice 2 importer in the table above calls the access module or
    `server/src/shell/`, not `server/src/policy`. The parts of `bash.zig` and `layers.zig` marked "COPY, slice 2"
-   in 2.1 are copied (the originals stay until slice 5), and their callers get the replacements of 2.1 (tests:
+   in 2.1 are copied (the originals stay until slice 4), and their callers get the replacements of 2.1 (tests:
    `shell_may_mutate_cwd` and `adds_worktree` keep their current cases; the export destination resolves a link).
    The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main card; a lane's ask is a deny. `/ymir-access`, grants and rules go to the host. The `rules`, `secret_grants` and
    `policy_grants` keys leave the settings table; the `sandbox` key stays until slice 4, because
    `server/src/sandbox/admission.zig:76` reads it: until then `/ymir-access full` also writes `sandbox` off, as
    `/ymir-sandbox off` does now.
+   The `server/src/runner/runner.zig` audit callers move to the access log (1.12): `audit.write_answer` (`:3161`,
+   the answer to a card) to `log.answer`; `audit.Answer` and `audit.answer_text` (`:3817`, `:5663-5667`) to the
+   log's answer enum; `audit.READ_LIMIT_MAX` and `audit.read_log` (`:5539-5540`, `session/policy_log`) to
+   `log.READ_LIMIT_MAX` and `log.read`; `audit.end_bypass` (`:8584`) and `audit.write_bypass` (`:8627`), the `!!`
+   lines, are removed, and `/ymir-access` writes `full_access_on` and `full_access_off`. `server/src/mcp/http.zig:520`
+   writes the `egress` event. The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
+   `server/src/runner/runner_test.zig:6584-6598`, `server/src/mcp/http.zig:1266` and the `policy_event` reader
+   `policy_audit_rows` (`server/src/runner/process.zig:11862`) move to the log or go with the behavior.
    Tests added: lane ask is a deny with the parent line; a lane without the grant has no full access; a lane with a
    parent grant has it; a grant card's Allow opens one path; a user Allow in one session reaches a second session's
    runner with no card there; run{} of `cat ~/.ssh/id` is refused; run{} writing `access.json` is refused under full
    access; a project `rules` key is ignored with a notice; Claude's settings JSON lists the floor; cross-session
-   reads keep `cross_read`; the egress card still shows. Tests deleted: the caller tests of the old gate's behavior
+   reads keep `cross_read`; the egress card still shows; `session/policy_log` returns an ask with its answer and a
+   full access on and off pair. Tests deleted: the caller tests of the old gate's behavior
    (prerun, approval chain, modes, roles, `<security_policy>`, inline code) in the slice 2 test files of the table;
    each is listed by name in the commit. Removed: about 1 500 lines. Check: `access:`, codemode, runner, agent,
    subagent, host and settings filters.
@@ -458,25 +484,25 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    `server/src/codemode/file_helpers_test.zig`, the link test of `server/src/runner/symbols.zig`, the out-of-project
    case of `server/src/subagent/tools_test.zig`. Removed: about 600 lines. Check: codemode, scout, runner and backend
    filters.
-4. **Delete sandbox.** After the user confirms 1.8, 1.10 and the change to decision 12-05. The allowlist parse moves
-   to the vault; the model proxy and Claude hide lists go; the start refusal at `server/src/backend/child.zig:803`
-   goes; the `sandbox` key leaves the settings table. Tests added: run{} runs unwrapped; the model proxy starts with
-   no OS profile. Tests deleted: the 82 in the folder and the sandbox tests of `server/src/backend/child.zig`,
-   `server/src/harness/procs_test.zig`, `server/src/runner/runner_test.zig`. Removed: 7 702 plus about 1 500 lines
-   of wiring. Check: `zig build check`, runner and backend filters.
-5. **Delete policy.** A search proves that no file imports `server/src/policy` but the slice 5 rows. Delete the
-   folder and the portability files. Tests deleted: the 205 in those files. Removed: 21 531 lines. Check:
-   `zig build check`, `zig build verify_table -Dbase=<base>`.
-6. **Trust to one confirmation.** The `starts_process` field and the card of 1.9; delete the trust store,
+4. **Delete sandbox and policy.** One slice, because each folder imports the other (2.5). After the user confirms
+   1.8, 1.10 and the change to decision 12-05. A search proves that no file outside the two folders imports them but
+   the slice 4 rows. The allowlist parse moves to the vault; the model proxy and Claude hide lists go; the start
+   refusal at `server/src/backend/child.zig:803` goes; the `sandbox` key leaves the settings table; both folders and
+   the portability files are deleted. Tests added: run{} runs unwrapped; the model proxy starts with no OS profile.
+   Tests deleted: the 82 in `server/src/sandbox`, the 205 in `server/src/policy` and the portability files, and the
+   sandbox tests of `server/src/backend/child.zig`, `server/src/harness/procs_test.zig`,
+   `server/src/runner/runner_test.zig`. Removed: 7 702 + 21 531 lines plus about 1 500 lines of wiring. Check:
+   `zig build check`, `zig build verify_table -Dbase=<base>`, runner and backend filters.
+5. **Trust to one confirmation.** The `starts_process` field and the card of 1.9; delete the trust store,
    `/ymir-trust` and `--trust-save`. Tests added: a project `checks` entry runs nothing before the confirmation and
    runs after it; a project hook in Claude's project settings does not load before it; the confirmation is stored
    in (d) and a repository's own file cannot add it. Tests deleted: the 21 in `server/src/settings/trust.zig` and
    the trust cases of `server/src/settings/files.zig`. Removed: about 1 800 lines. Check: settings and runner
    filters.
-7. **Docs.** [how-ymir-works.md](../how-ymir-works.md#6-policy) section 6 rewritten as "Access"; the security doc;
+6. **Docs.** [how-ymir-works.md](../how-ymir-works.md#6-policy) section 6 rewritten as "Access"; the security doc;
    the settings table. Check: `zig build doc_check`.
 
-Slice 6 is independent after slice 2. Shared files (`server/src/runner/runner.zig`,
+Slice 5 is independent after slice 2. Shared files (`server/src/runner/runner.zig`,
 `server/src/runner/session_catalog.zig`, `server/src/settings/table.zig`) need care in parallel lanes.
 
 ## 6. The full-access lane yw_4cdc496f04713cc1
@@ -525,7 +551,7 @@ deleted again in slice 3. Close it with a pointer to this design.
 6. No walker returns a path that `check_path` denies, by path or by identity; the walk fixture (with the hard
    link) passes for each backend.
 7. Every project key that starts a process has `starts_process`; the confirmation is stored only in (d).
-8. Each slice is green alone; each policy importer is named in one slice; no test names a removed symbol; deleted
+8. Each slice is green alone; sandbox and policy go in one slice; each policy importer is named in one slice; no test names a removed symbol; deleted
    tests are listed per commit.
 9. The refusal texts follow the model text reference; the goldens change in the same commit.
 
@@ -578,7 +604,15 @@ bodies use was searched in `server/src`; uses outside the copied set:
 | `rules.zig` | none: its one import, `action.zig`, is copied with it; callers `server/src/checks/config.zig:8`, `server/src/codemode/checks_config.zig:145`, `server/src/harness/library_roots.zig:8`, `server/src/lsp/config.zig:12` point at the copy in slice 2 |
 | `shell_tokens.zig` | none (imports only std); caller `server/src/agent/guide_phase.zig:16` points at the copy |
 | `peer.zig` | none in policy (imports `settings/table.zig`, `settings/layers.zig`, `settings/files.zig`, `agent/secret_mask.zig`, `wire/protocol.zig`, `codemode/catalog.zig`); callers `server/src/host/peer.zig:11`, `server/src/runner/db_read.zig:5` |
-| `audit.zig` egress part | uses `store/sqlite.zig` and `vault`; `audit.read_log` is also used by the test at `server/src/mcp/http.zig:1266` (copied, as named in 2.1); no other use |
+| `audit.zig` (access log) | copied: `Answer`, `answer_text`, `READ_LIMIT_MAX`, `CredentialEgressAudit`, `CredentialAuditError`, `write_credential_egress`, `redact`; rewritten: `read_log` as `log.read`, `write_answer` as `log.answer`. Uses outside policy, each with its target in slice 2: `server/src/runner/runner.zig:50` (import), `:3161` `write_answer`, `:3817` `Answer`, `:5539` `READ_LIMIT_MAX`, `:5540` `read_log`, `:5663-5667` `answer_text`, `:8584` `end_bypass` (removed), `:8627` `write_bypass` (removed); `server/src/mcp/http.zig:19`, `:520`, `:1266`; `server/src/codemode/codemode_test.zig:2547`, `:2656`; `server/src/runner/runner_test.zig:6584`, `:6587`, `:6598`. The `policy_event` reader `server/src/runner/process.zig:11862` reads the table directly and moves with the log. No other use |
 | `approval.zig` egress part | uses `vault`, `wire/protocol.zig` and the copied audit part; its one caller is `server/src/policy/gate.zig:697-705`, which the access gate replaces; no use outside policy |
 | `bash.zig` words | `basename`: `server/src/agent/guide_phase.zig:600`, `:664`, `:754`, `:760` (and `:534`, deleted with `action_is_read_only`); `is_assignment`: `:596`; `real_path`: `server/src/runner/runner.zig:6268`, and `server/src/sandbox/profile.zig:993` (keeps the original until slice 4); `link_target`, `LINK_HOPS_MAX`, `PATH_STEPS_MAX`: none outside `bash.zig`; `Program.of`: `guide_phase.zig:535` only, deleted with `action_is_read_only` |
-| `layers.zig` lists | `READ_ONLY_PROGRAMS`: `guide_phase.zig:479`; `READ_ONLY_GIT`: `guide_phase.zig:472` (and the comment at `:460`); inside policy `layers.zig:614-615`, which stays until slice 5 |
+| `layers.zig` lists | `READ_ONLY_PROGRAMS`: `guide_phase.zig:479`; `READ_ONLY_GIT`: `guide_phase.zig:472` (and the comment at `:460`); inside policy `layers.zig:614-615`, which stays until slice 4 |
+
+Fifth review yw_abe40eb7a325a038 (the slice numbers in the earlier review tables above follow the old seven-slice
+list; section 5 is current):
+
+| Blocker | Answer |
+|---|---|
+| 1. Slice 4 is not green alone: policy imports sandbox | the sandbox and policy deletes merge into one slice 4; trust is slice 5, docs slice 6; test lists and section 8 updated (2.5, 5, 8) |
+| 2. The `audit.zig` closure row is false | one small access log for critical-set events only (ask and answer, credential egress, full access on and off, which replace the `user_bypass` rows); `session/policy_log` reads it; each `server/src/runner/runner.zig` caller and its target named in slice 2; the copied symbols and every outside use in the closure list (1.12, 2.1, 5, 9) |
