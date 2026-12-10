@@ -10,6 +10,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
+- `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
 - `docs/development.md`: full coding, handoff, review, build, gate, and worktree/cache reference.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
 - `docs/gate.md`: `zig build gate`, `zig build restart`, and `zig build stop` steps.

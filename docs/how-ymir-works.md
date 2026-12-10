@@ -324,6 +324,10 @@ the hits past their share page with a continuation call that the model can run.
 **Query.** `query{}` is one typed call over the repository, files, git, the store and the harness; the reference is
 [architecture/query.md](architecture/query.md).
 
+**Model text.** The text that a model reads for a tool result is fx2: TOON 4.4 plus named conventions
+(`server/src/harness/model_text.zig`). The formats per kind, the rule that selects them and their measured effects
+are in [architecture/model-text.md](architecture/model-text.md).
+
 The definitions and references come from a finder interface (`server/src/scout/finder.zig:Finder`). The finder today
 is a line-based scanner per language (`server/src/scout/line_finder.zig`). A finder that reads a syntax tree can take
 its place behind the same interface.

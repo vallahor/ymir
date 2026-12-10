@@ -81,6 +81,13 @@ pub const DOCS = [_]Doc{
         },
     },
     .{
+        .path = "docs/architecture/model-text.md",
+        .headings = &.{
+            "The rule", "The selection rule", "Measured effects",
+            "Per kind", "Gaps",               "Not proven",
+        },
+    },
+    .{
         .path = "docs/security.md",
         .headings = &.{
             "Policy",                      "Rules",            "Layers and the floor",
