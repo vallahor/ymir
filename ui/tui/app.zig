@@ -6,6 +6,7 @@ const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
+const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
 const Timeline = client_file.timeline.Timeline;
@@ -200,6 +201,7 @@ help_overlay: popup.HelpOverlay = .{},
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
+theme_preset: theme.Preset = .targino,
 
 pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u8) App {
     return .{
@@ -373,9 +375,17 @@ fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.open(client, arena, created.session.id);
 }
 
+fn apply_setting(app: *App, value: wire.SettingValue) void {
+    app.status.set_setting(value);
+    const ExtraKey = enum { theme };
+    if (std.meta.stringToEnum(ExtraKey, value.key) == .theme) {
+        if (value.value == .string) app.theme_preset = theme.Preset.parse(value.value.string);
+    }
+}
+
 fn take_settings(app: *App, values: []const wire.SettingValue) void {
     for (values[0..@min(values.len, 256)]) |value| {
-        app.status.set_setting(value);
+        app.apply_setting(value);
     }
 }
 
@@ -456,7 +466,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            app.status.set_setting(.{
+            app.apply_setting(.{
                 .key = data.key,
                 .value = data.value,
                 .scope = data.scope.layer(),
@@ -808,7 +818,7 @@ fn resume_input(
 fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
-        .keys = &.{ "thinking", "mode", "tools_mode" },
+        .keys = &.{ "thinking", "mode", "tools_mode", "theme" },
     });
     app.take_settings(read.settings);
 }

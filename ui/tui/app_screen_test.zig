@@ -55,6 +55,19 @@ const Tui = struct {
         hangup: Hangup,
         extra_args: []const [:0]const u8,
     ) !Tui {
+        return start_env(pty, root, project_path, cwd_path, state_dir, hangup, extra_args, &.{});
+    }
+
+    fn start_env(
+        pty: *const Pty,
+        root: []const u8,
+        project_path: []const u8,
+        cwd_path: []const u8,
+        state_dir: []const u8,
+        hangup: Hangup,
+        extra_args: []const [:0]const u8,
+        extra_env: []const [:0]const u8,
+    ) !Tui {
         const tui_path = test_options.ymir_tui;
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
@@ -84,6 +97,7 @@ const Tui = struct {
             .paths = paths,
         });
         std.debug.assert(extra_args.len <= 8);
+        std.debug.assert(extra_env.len <= 8);
         var argv: [10:null]?[*:0]const u8 = @splat(null);
         argv[0] = program.ptr;
         for (extra_args, 0..) |arg, idx| argv[idx + 1] = arg.ptr;
@@ -93,14 +107,14 @@ const Tui = struct {
             ymir_client.fixture.HARNESS_ENV,
             ymir_client.fixture.self_pid(),
         }, 0);
-        const envp = [_:null]?[*:0]const u8{
-            home.ptr,
-            state.ptr,
-            tmp.ptr,
-            harness.ptr,
-            "PATH=/usr/bin:/bin",
-            "TERM=xterm-256color",
-        };
+        var envp: [15:null]?[*:0]const u8 = @splat(null);
+        envp[0] = home.ptr;
+        envp[1] = state.ptr;
+        envp[2] = tmp.ptr;
+        envp[3] = harness.ptr;
+        envp[4] = "PATH=/usr/bin:/bin";
+        envp[5] = "TERM=xterm-256color";
+        for (extra_env, 0..) |entry, idx| envp[6 + idx] = entry.ptr;
         const terminal = pty.path();
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
@@ -371,8 +385,11 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !vo
     defer expected.deinit();
     const chat = if (columns == 80) GRID_80 else GRID_120;
     try expected.writer.writeAll(chat);
-    try expected.writer.splatByteAll('\n', rows - 3 - std.mem.count(u8, chat, "\n"));
-    try expected.writer.print("> \n{s}\n{s}", .{ U1_HINT_LINE, footer });
+    try expected.writer.splatByteAll('\n', rows - 5 - std.mem.count(u8, chat, "\n"));
+    for (0..columns) |_| try expected.writer.writeAll("─");
+    try expected.writer.writeAll("\n> \n");
+    for (0..columns) |_| try expected.writer.writeAll("─");
+    try expected.writer.print("\n{s}\n{s}", .{ U1_HINT_LINE, footer });
     try testing.expectEqualStrings(expected.written(), shown);
 }
 
@@ -1570,4 +1587,222 @@ test "tui u1: 120x40 / fuzzy popup, skill entry, and ? keymap overlay" {
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+const CellPos = struct { x: u16, y: u16 };
+
+fn vt_cell_style(terminal: *vt.Terminal, x: u16, y: u16) vt.Style {
+    const pages = &terminal.screens.active.pages;
+    return pages.getCell(.{ .active = .{ .x = x, .y = y } }).?.style();
+}
+
+fn vt_find_ascii(terminal: *vt.Terminal, needle: []const u8) ?CellPos {
+    const pages = &terminal.screens.active.pages;
+    for (0..terminal.rows) |row_idx| {
+        const y: u16 = @intCast(row_idx);
+        var col: usize = 0;
+        while (col + needle.len <= terminal.cols) : (col += 1) {
+            var matched = true;
+            for (needle, 0..) |ch, i| {
+                const got = pages.getCell(.{ .active = .{ .x = @intCast(col + i), .y = y } }).?;
+                const cp = got.cell.content.codepoint.data;
+                if (cp != ch) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return .{ .x = @intCast(col), .y = y };
+        }
+    }
+    return null;
+}
+
+fn vt_find_codepoint(terminal: *vt.Terminal, cp: u21) ?CellPos {
+    const pages = &terminal.screens.active.pages;
+    for (0..terminal.rows) |row_idx| {
+        const y: u16 = @intCast(row_idx);
+        for (0..terminal.cols) |col_idx| {
+            const x: u16 = @intCast(col_idx);
+            const got = pages.getCell(.{ .active = .{ .x = x, .y = y } }).?;
+            if (got.cell.content.codepoint.data == cp) return .{ .x = x, .y = y };
+        }
+    }
+    return null;
+}
+
+fn vt_expect_fg_rgb(terminal: *vt.Terminal, x: u16, y: u16, r: u8, g: u8, b: u8) !void {
+    const style = vt_cell_style(terminal, x, y);
+    switch (style.fg_color.value()) {
+        .rgb => |rgb| {
+            try testing.expectEqual(r, rgb.r);
+            try testing.expectEqual(g, rgb.g);
+            try testing.expectEqual(b, rgb.b);
+        },
+        else => |other| {
+            std.debug.print("expected fg rgb({d},{d},{d}) at ({d},{d}), got {any}\n", .{ r, g, b, x, y, other });
+            return error.TestExpectedEqual;
+        },
+    }
+}
+
+fn vt_expect_bg_rgb(terminal: *vt.Terminal, x: u16, y: u16, r: u8, g: u8, b: u8) !void {
+    const style = vt_cell_style(terminal, x, y);
+    switch (style.bg_color.value()) {
+        .rgb => |rgb| {
+            try testing.expectEqual(r, rgb.r);
+            try testing.expectEqual(g, rgb.g);
+            try testing.expectEqual(b, rgb.b);
+        },
+        else => |other| {
+            std.debug.print("expected bg rgb({d},{d},{d}) at ({d},{d}), got {any}\n", .{ r, g, b, x, y, other });
+            return error.TestExpectedEqual;
+        },
+    }
+}
+
+fn vt_expect_no_rgb(terminal: *vt.Terminal) !void {
+    const pages = &terminal.screens.active.pages;
+    for (0..terminal.rows) |row_idx| {
+        const y: u16 = @intCast(row_idx);
+        for (0..terminal.cols) |col_idx| {
+            const x: u16 = @intCast(col_idx);
+            const style = pages.getCell(.{ .active = .{ .x = x, .y = y } }).?.style();
+            try testing.expect(style.fg_color.value() == .none);
+            try testing.expect(style.bg_color.value() == .none);
+        }
+    }
+}
+
+test "tui u2 theme: 80x24 framed editor borders, busy indicator, and NO_COLOR stripping" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    // Part 1: truecolor Targino framed editor borders + busy status in top rule.
+    {
+        var h = try TestHarness.init();
+        defer h.deinit();
+
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_env(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{},
+            &.{"COLORTERM=truecolor"},
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_u1(peer, arena);
+        try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_t\",\"title\":\"Theme\",\"status\":\"idle\"}}");
+        try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_t", "Theme"));
+        try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_t", "Theme"));
+        const settings_req = try request(peer, arena, .@"settings/read");
+        const keys = settings_req.params.object.get("keys").?.array.items;
+        var asked_theme = false;
+        for (keys) |item| {
+            if (std.mem.eql(u8, item.string, "theme")) asked_theme = true;
+        }
+        try testing.expect(asked_theme);
+        try respond(
+            peer,
+            settings_req.id,
+            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+                "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+        );
+        try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+        // Expect horizontal rule character ─ (U+2500) framing the prompt box in Targino border_focus (#715569).
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "────");
+        const rule_pos = vt_find_codepoint(&screen.terminal, 0x2500) orelse return error.MissingBorder;
+        try vt_expect_fg_rgb(&screen.terminal, rule_pos.x, rule_pos.y, 0x71, 0x55, 0x69);
+
+        // Emit status.updated busy=true -> top border embeds busy indicator.
+        try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+            "\"session\":\"s_u2_t\",\"seq\":2,\"type\":\"status.updated\",\"data\":{\"busy\":true}}}\n");
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "Working");
+
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+
+    // Part 2: NO_COLOR=1 strips all RGB/palette colors while keeping bold/dim structure.
+    {
+        var h = try TestHarness.init();
+        defer h.deinit();
+
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_env(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{},
+            &.{ "COLORTERM=truecolor", "NO_COLOR=1" },
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_u1(peer, arena);
+        try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_nc\",\"title\":\"NoColor\",\"status\":\"idle\"}}");
+        try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_nc", "NoColor"));
+        try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_nc", "NoColor"));
+        try exchange(
+            peer,
+            arena,
+            .@"settings/read",
+            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+                "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+        );
+        try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "────");
+        try vt_expect_no_rgb(&screen.terminal);
+
+        // Hint line keeps dim (faint) attribute even with NO_COLOR=1.
+        const hint_pos = vt_find_ascii(&screen.terminal, "/ commands") orelse return error.MissingHint;
+        try testing.expect(vt_cell_style(&screen.terminal, hint_pos.x, hint_pos.y).flags.faint);
+
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
 }

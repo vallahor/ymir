@@ -7,9 +7,13 @@ const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
 const popup = @import("popup.zig");
 const cells = @import("cells.zig");
+const diff = @import("diff.zig");
+const theme = @import("theme.zig");
 const tty = @import("tty.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const Color = cells.Color;
+const Style = cells.Style;
 const Screen = @This();
 
 const BODY_BYTES_MAX = 64 << 10;
@@ -23,22 +27,6 @@ const CLEAR = "\x1b[0m\x1b[2J";
 const RESET = "\x1b[0m";
 const SYNC_START = "\x1b[?2026h\x1b[?25l";
 const SYNC_END = "\x1b[?2026l";
-
-const Style = enum {
-    normal,
-    bold,
-    dim,
-    code,
-
-    fn sequence(style: Style) []const u8 {
-        return switch (style) {
-            .normal => RESET,
-            .bold => "\x1b[1m",
-            .dim => "\x1b[2m",
-            .code => "\x1b[7m",
-        };
-    }
-};
 
 const Position = struct { x: u16, y: u32 };
 const Key = struct {
@@ -72,13 +60,43 @@ const Lines = struct {
     text_bytes: std.ArrayList(u8) = .empty,
     text_styles: std.ArrayList(Style) = .empty,
     method: cells.WidthMethod,
-    style: Style = .normal,
+    depth: diff.Depth,
+    palette: theme.Palette,
+    style: Style = .{},
     width: u16,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
 
-    fn init(arena: Allocator, width: u16, method: cells.WidthMethod) Lines {
-        return .{ .output = .init(arena), .width = width, .method = method };
+    fn init(
+        arena: Allocator,
+        width: u16,
+        method: cells.WidthMethod,
+        depth: diff.Depth,
+        palette: theme.Palette,
+    ) Lines {
+        return .{
+            .output = .init(arena),
+            .width = width,
+            .method = method,
+            .depth = depth,
+            .palette = palette,
+        };
+    }
+
+    fn s_normal(lines: *const Lines) Style {
+        return .{ .fg = lines.palette.text };
+    }
+
+    fn s_bold(lines: *const Lines) Style {
+        return .{ .fg = lines.palette.strong, .mods = .{ .bold = true } };
+    }
+
+    fn s_dim(lines: *const Lines) Style {
+        return .{ .fg = lines.palette.muted, .mods = .{ .dim = true } };
+    }
+
+    fn s_code(lines: *const Lines) Style {
+        return .{ .fg = lines.palette.inline_code };
     }
 
     fn row_text(lines: *const Lines, index: usize) []const u8 {
@@ -86,16 +104,67 @@ const Lines = struct {
         return lines.output.writer.buffer[start..lines.lines.items[index].end];
     }
 
+    fn apply_style(lines: *Lines, style: Style) !void {
+        lines.style = try theme.write_sgr(&lines.output.writer, lines.style, style, lines.depth);
+    }
+
     fn newline(lines: *Lines) !void {
         const w = &lines.output.writer;
-        if (lines.style != .normal) try w.writeAll(RESET);
+        if (!lines.style.eql(.{})) {
+            try w.writeAll(RESET);
+            lines.style = .{};
+        }
         try lines.lines.append(lines.output.allocator, .{
             .end = @intCast(w.end),
             .key = lines.key,
         });
         lines.key.part += 1;
         lines.column = 0;
-        lines.style = .normal;
+    }
+
+    fn fill_row(lines: *Lines, bg: Color) !void {
+        if (bg.kind != .default and lines.column < lines.width) {
+            try lines.put_spaces(lines.width - lines.column, .{ .bg = bg });
+        }
+        try lines.newline();
+    }
+
+    fn put_spaces(lines: *Lines, count: u16, style: Style) !void {
+        const limit = @min(count, lines.width -| lines.column);
+        if (limit == 0) return;
+        try lines.apply_style(style);
+        try lines.output.writer.splatByteAll(' ', limit);
+        lines.column += limit;
+    }
+
+    fn put_repeat(lines: *Lines, glyph: []const u8, count: u16, style: Style) !void {
+        const limit = @min(count, lines.width -| lines.column);
+        if (limit == 0) return;
+        try lines.apply_style(style);
+        for (0..limit) |_| try lines.output.writer.writeAll(glyph);
+        lines.column += limit;
+    }
+
+    fn put_rule(
+        lines: *Lines,
+        label: []const u8,
+        label_style: Style,
+        rule_style: Style,
+        bg: Color,
+    ) !void {
+        if (label.len == 0 or lines.width < 6) {
+            try lines.put_repeat("─", lines.width -| lines.column, rule_style);
+        } else {
+            const lead: u16 = @min(2, lines.width -| lines.column);
+            try lines.put_repeat("─", lead, rule_style);
+            try lines.put(" ", .{ .bg = bg }, false);
+            try lines.put(label, label_style, false);
+            if (lines.column < lines.width) {
+                try lines.put(" ", .{ .bg = bg }, false);
+                try lines.put_repeat("─", lines.width -| lines.column, rule_style);
+            }
+        }
+        try lines.fill_row(bg);
     }
 
     fn position(lines: *const Lines) Position {
@@ -125,11 +194,7 @@ const Lines = struct {
 
     fn put_grapheme(lines: *Lines, grapheme: *const cells.Grapheme, style: Style) !void {
         const w = &lines.output.writer;
-        if (lines.style != style) {
-            if (lines.style != .normal and style != .normal) try w.writeAll(RESET);
-            try w.writeAll(style.sequence());
-            lines.style = style;
-        }
+        try lines.apply_style(style);
         if (grapheme.too_long) {
             try w.splatByteAll(' ', grapheme.width);
         } else if (lines.method == .explicit and grapheme.first >= 0x80) {
@@ -187,9 +252,13 @@ const Lines = struct {
         for (0..bytes.len) |_| {
             const part = parts.next() orelse break;
             const style: Style = switch (part.kind) {
-                .bold => .bold,
-                .code => .code,
-                else => plain,
+                .bold => .{ .fg = lines.palette.strong, .bg = plain.bg, .mods = .{ .bold = true } },
+                .italic => .{ .fg = plain.fg, .bg = plain.bg, .mods = .{ .italic = true } },
+                .strike => .{ .fg = lines.palette.muted, .bg = plain.bg, .mods = .{ .strike = true } },
+                .code => .{ .fg = lines.palette.inline_code, .bg = plain.bg },
+                .link => .{ .fg = lines.palette.accent, .bg = plain.bg, .mods = .{ .underline = .single } },
+                .path => .{ .fg = lines.palette.accent, .bg = plain.bg },
+                .text => plain,
             };
             const span = parts.bytes(part);
             try lines.text_bytes.appendSlice(arena, span);
@@ -212,9 +281,10 @@ const Lines = struct {
             first = false;
             const bytes = content.bytes(line);
             if (line.kind == .code) {
+                const code_style = lines.s_code();
                 const padding = @min(2, lines.width -| (indent + 2));
-                if (padding > 0) try lines.put("  "[0..padding], .code, false);
-                try lines.put_words(.{ .bytes = bytes, .plain = .code }, indent + padding);
+                if (padding > 0) try lines.put("  "[0..padding], code_style, false);
+                try lines.put_words(.{ .bytes = bytes, .plain = code_style }, indent + padding);
             } else {
                 const display = if (styled)
                     try lines.style_text(bytes, plain)
@@ -253,7 +323,7 @@ fn layout_chat(lines: *Lines, app: *const App) !u32 {
     }
     if (app.notice().len > 0) {
         lines.key = .{ .item = count, .part = 0 };
-        try lines.put(app.notice(), .dim, false);
+        try lines.put(app.notice(), lines.s_dim(), false);
         try lines.newline();
     }
     return stable_end;
@@ -265,13 +335,13 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
         .user_message, .agent_message => {
             if (body.len == 0 and row.extra.len == 0) return;
             const label = if (row.kind == .user_message) "You: " else "Assistant: ";
-            try lines.put(label, .bold, true);
+            try lines.put(label, lines.s_bold(), true);
             const indent: u16 = if (label.len + 2 <= lines.width) @intCast(label.len) else 0;
-            try lines.put_text(body, row.kind == .agent_message, .normal, indent);
+            try lines.put_text(body, row.kind == .agent_message, lines.s_normal(), indent);
             if (row.kind == .agent_message and row.extra.len > 0) {
                 try lines.text_newline(indent);
                 const details = markdown.clip_utf8(row.extra, BODY_BYTES_MAX);
-                try lines.put_text(details, false, .dim, indent);
+                try lines.put_text(details, false, lines.s_dim(), indent);
             }
         },
         .tool_call, .command => {
@@ -280,20 +350,20 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
                 .failed => "✗ ",
                 .pending, .running => "… ",
             };
-            try lines.put(mark, .bold, false);
-            try lines.put(row.title, .normal, false);
+            try lines.put(mark, lines.s_bold(), false);
+            try lines.put(row.title, lines.s_normal(), false);
             const end = std.mem.findAny(u8, row.subject, "\r\n") orelse row.subject.len;
             const subject = row.subject[0..end];
             if (subject.len > 0 and lines.column + 1 < lines.width) {
-                try lines.put(" ", .normal, false);
-                try lines.put(subject, .normal, false);
+                try lines.put(" ", lines.s_normal(), false);
+                try lines.put(subject, lines.s_normal(), false);
             }
         },
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
             const label = if (row.kind == .request) "Waiting for input: " else "Notice: ";
-            try lines.put(label, .dim, true);
-            try lines.put_text(if (body.len > 0) body else row.title, false, .dim, 0);
+            try lines.put(label, lines.s_dim(), true);
+            try lines.put_text(if (body.len > 0) body else row.title, false, lines.s_dim(), 0);
         },
         else => return,
     }
@@ -301,7 +371,7 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
 }
 
 fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
-    try lines.put("> ", .bold, false);
+    try lines.put("> ", .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }, false);
     var cursor: Position = .{ .x = 0, .y = 0 };
     var offset: usize = 0;
     var parts = std.mem.splitScalar(u8, editor.text(), '\n');
@@ -310,19 +380,43 @@ fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
         if (index > 0) try lines.newline();
         if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
             const cut = editor.cursor - offset;
-            try lines.put(part[0..cut], .normal, true);
+            try lines.put(part[0..cut], lines.s_normal(), true);
             cursor = lines.position();
             if (cursor.x == lines.width) {
                 cursor.x = 0;
                 cursor.y += 1;
             }
-            try lines.put(part[cut..], .normal, true);
-        } else try lines.put(part, .normal, true);
+            try lines.put(part[cut..], lines.s_normal(), true);
+        } else try lines.put(part, lines.s_normal(), true);
         offset += part.len + 1;
     }
     try lines.newline();
     if (cursor.y == lines.lines.items.len) try lines.newline();
     return cursor;
+}
+
+fn layout_editor_rule(
+    lines: *Lines,
+    focused: bool,
+    busy: bool,
+    overflow_lines: usize,
+) !void {
+    const border_color = if (focused) lines.palette.border_focus else lines.palette.border;
+    const rule_style: Style = .{ .fg = border_color };
+    var label_buf: [64]u8 = undefined;
+    const label: []const u8 = if (busy and overflow_lines > 0)
+        std.mem.print(&label_buf, "… Working · ↑ {d} more", .{overflow_lines}) catch "… Working"
+    else if (busy)
+        "… Working"
+    else if (overflow_lines > 0)
+        std.mem.print(&label_buf, "↑ {d} more", .{overflow_lines}) catch ""
+    else
+        "";
+    const label_style: Style = if (busy)
+        .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
+    else
+        .{ .fg = lines.palette.muted, .mods = .{ .dim = true } };
+    try lines.put_rule(label, label_style, rule_style, .default);
 }
 
 fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height: u16) !void {
@@ -331,14 +425,14 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
         .effort => "Effort",
         .mode => "Access mode",
     };
-    try lines.put("Settings / ", .bold, false);
-    try lines.put(label, .bold, false);
+    try lines.put("Settings / ", lines.s_bold(), false);
+    try lines.put(label, lines.s_bold(), false);
     try lines.newline();
-    try lines.put("Tab: field  Up/Down: choice  Enter: apply  Esc: close", .dim, false);
+    try lines.put("Tab: field  Up/Down: choice  Enter: apply  Esc: close", lines.s_dim(), false);
     try lines.newline();
     const count = app.choice_count(setting);
     if (count == 0) {
-        try lines.put("No choices", .dim, false);
+        try lines.put("No choices", lines.s_dim(), false);
         try lines.newline();
         return;
     }
@@ -347,7 +441,7 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
     for (first..@min(count, first + page)) |index| {
         var buffer: [256]u8 = undefined;
         const chosen = index == app.choice;
-        const style: Style = if (chosen) .bold else .normal;
+        const style: Style = if (chosen) lines.s_bold() else lines.s_normal();
         try lines.put(if (chosen) "> " else "  ", style, false);
         try lines.put(app.choice_value(&buffer, setting, @intCast(index)), style, false);
         try lines.newline();
@@ -358,25 +452,17 @@ fn put_right_aligned(lines: *Lines, text: []const u8, width: u16, style: Style) 
     const used = lines.measure(text);
     if (used < width) {
         const pad = width - used;
-        const limit = @min(pad, lines.width -| lines.column);
-        if (limit > 0) {
-            if (lines.style != .normal) {
-                try lines.output.writer.writeAll(RESET);
-                lines.style = .normal;
-            }
-            try lines.output.writer.splatByteAll(' ', limit);
-            lines.column += limit;
-        }
+        try lines.put_spaces(pad, .{ .bg = style.bg });
     }
     try lines.put(text, style, false);
 }
 
 fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
     const picker = &app.resume_picker;
-    try lines.put("Sessions", .bold, false);
+    try lines.put("Sessions", lines.s_bold(), false);
     if (picker.filter().len > 0) {
-        try lines.put("  /", .dim, false);
-        try lines.put(picker.filter(), .normal, false);
+        try lines.put("  /", lines.s_dim(), false);
+        try lines.put(picker.filter(), lines.s_normal(), false);
     }
     try lines.newline();
 
@@ -386,18 +472,18 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
                 "Enter: open  n: new  Ctrl+R: rename  Ctrl+D: trash  Esc: quit"
             else
                 "Enter: open  Ctrl+R: rename  Ctrl+D: trash  Esc: close";
-            try lines.put(hint, .dim, false);
+            try lines.put(hint, lines.s_dim(), false);
         },
         .rename => {
-            try lines.put("Rename: ", .bold, false);
-            try lines.put(picker.rename_text(), .normal, false);
-            try lines.put("  (Enter: save, Esc: cancel)", .dim, false);
+            try lines.put("Rename: ", lines.s_bold(), false);
+            try lines.put(picker.rename_text(), lines.s_normal(), false);
+            try lines.put("  (Enter: save, Esc: cancel)", lines.s_dim(), false);
         },
         .confirm_trash => {
             const target = if (picker.selected_entry()) |entry| entry.display_title() else "";
-            try lines.put("Trash \"", .bold, false);
-            try lines.put(target, .bold, false);
-            try lines.put("\"? (y/n)", .bold, false);
+            try lines.put("Trash \"", lines.s_bold(), false);
+            try lines.put(target, lines.s_bold(), false);
+            try lines.put("\"? (y/n)", lines.s_bold(), false);
         },
     }
     try lines.newline();
@@ -408,7 +494,7 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
     const count = picker.visible_count();
     if (count == 0) {
         const empty_msg = if (picker.filter().len > 0) "No matching sessions" else "No sessions";
-        try lines.put(empty_msg, .dim, false);
+        try lines.put(empty_msg, lines.s_dim(), false);
         try lines.newline();
     } else if (page > 0) {
         const first = picker.selected -| (page -| 1);
@@ -421,8 +507,8 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
         for (first..@min(count, first + page)) |index| {
             const entry = picker.visible_entry(@intCast(index)) orelse continue;
             const chosen = index == picker.selected;
-            const style: Style = if (chosen) .bold else .normal;
-            const meta_style: Style = if (chosen) .bold else .dim;
+            const style: Style = if (chosen) lines.s_bold() else lines.s_normal();
+            const meta_style: Style = if (chosen) lines.s_bold() else lines.s_dim();
             var age_buf: [16]u8 = undefined;
             var size_buf: [16]u8 = undefined;
             const age = popup.format_age(entry.last_active, now_s, &age_buf);
@@ -439,17 +525,12 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
                 }
                 try lines.put(entry.display_title(), style, false);
                 if (lines.column < left_width) {
-                    if (lines.style != .normal) {
-                        try lines.output.writer.writeAll(RESET);
-                        lines.style = .normal;
-                    }
-                    try lines.output.writer.splatByteAll(' ', left_width - lines.column);
-                    lines.column = left_width;
+                    try lines.put_spaces(left_width - lines.column, .{});
                 }
                 lines.width = full_width;
-                try lines.put(" | ", .dim, false);
+                try lines.put(" | ", lines.s_dim(), false);
                 try put_right_aligned(lines, age, age_col, meta_style);
-                try lines.put(" | ", .dim, false);
+                try lines.put(" | ", lines.s_dim(), false);
                 try put_right_aligned(lines, size, size_col, meta_style);
             } else {
                 try lines.put(if (chosen) "> " else "  ", style, false);
@@ -459,16 +540,16 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
                     try lines.put("lock ", meta_style, false);
                 }
                 try lines.put(entry.display_title(), style, false);
-                try lines.put(" | ", .dim, false);
+                try lines.put(" | ", lines.s_dim(), false);
                 try lines.put(age, meta_style, false);
-                try lines.put(" | ", .dim, false);
+                try lines.put(" | ", lines.s_dim(), false);
                 try lines.put(size, meta_style, false);
             }
             try lines.newline();
         }
     }
     if (app.notice().len > 0) {
-        try lines.put(app.notice(), .dim, false);
+        try lines.put(app.notice(), lines.s_dim(), false);
         try lines.newline();
     }
 }
@@ -479,10 +560,11 @@ fn layout_command_popup(
     max_rows: u16,
 ) !void {
     if (max_rows == 0) return;
+    const bg = lines.palette.surface;
     const total = cmd.match_count();
     if (total == 0) {
-        try lines.put("  No matching commands", .dim, false);
-        try lines.newline();
+        try lines.put("  No matching commands", .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.fill_row(bg);
         return;
     }
     const max_items: u16 = @min(popup.CommandPopup.VISIBLE_ROWS_MAX, max_rows);
@@ -506,25 +588,24 @@ fn layout_command_popup(
     for (first..last) |idx| {
         const entry = cmd.matched_entry(@intCast(idx)) orelse continue;
         const chosen = idx == cmd.selected;
-        const name_style: Style = if (chosen) .bold else .normal;
-        const desc_style: Style = if (chosen) .bold else .dim;
+        const row_bg = if (chosen) lines.palette.selection else bg;
+        const name_style: Style = if (chosen)
+            .{ .fg = lines.palette.strong, .bg = row_bg, .mods = .{ .bold = true, .selection = true } }
+        else
+            .{ .fg = lines.palette.text, .bg = row_bg };
+        const desc_style: Style = if (chosen)
+            .{ .fg = lines.palette.strong, .bg = row_bg, .mods = .{ .bold = true, .selection = true } }
+        else
+            .{ .fg = lines.palette.muted, .bg = row_bg, .mods = .{ .dim = true } };
         try lines.put(if (chosen) "> " else "  ", name_style, false);
         try lines.put(entry.name, name_style, false);
         if (entry.description.len > 0 and lines.column + 2 < lines.width) {
             const target = @min(2 + name_col, lines.width -| 1);
             const pad: u16 = if (lines.column < target) target - lines.column else 2;
-            const spaces = @min(pad, lines.width -| lines.column);
-            if (spaces > 0) {
-                if (lines.style != .normal) {
-                    try lines.output.writer.writeAll(RESET);
-                    lines.style = .normal;
-                }
-                try lines.output.writer.splatByteAll(' ', spaces);
-                lines.column += spaces;
-            }
+            try lines.put_spaces(pad, .{ .bg = row_bg });
             try lines.put(entry.description, desc_style, false);
         }
-        try lines.newline();
+        try lines.fill_row(row_bg);
     }
     if (has_scroll) {
         var indicator_buf: [96]u8 = undefined;
@@ -539,8 +620,8 @@ fn layout_command_popup(
             "  {s} {d}-{d} of {d}  Tab: complete  Enter: run  Esc: close",
             .{ arrows, first + 1, last, total },
         ) catch "";
-        try lines.put(indicator, .dim, false);
-        try lines.newline();
+        try lines.put(indicator, .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.fill_row(bg);
     }
 }
 
@@ -553,7 +634,7 @@ fn layout_help(lines: *Lines, app: *App, height: u16) !void {
     const first = app.help_overlay.scroll;
     const last = @min(total, first + page);
 
-    try lines.put("Keymap & Commands", .bold, false);
+    try lines.put("Keymap & Commands", lines.s_bold(), false);
     if (total > page and page > 0) {
         var range_buf: [32]u8 = undefined;
         const range = std.mem.print(
@@ -561,10 +642,10 @@ fn layout_help(lines: *Lines, app: *App, height: u16) !void {
             "  ({d}-{d}/{d})",
             .{ first + 1, last, total },
         ) catch "";
-        try lines.put(range, .dim, false);
+        try lines.put(range, lines.s_dim(), false);
     }
     try lines.newline();
-    try lines.put("Up/Down/PgUp/PgDn: scroll  Esc or q: close", .dim, false);
+    try lines.put("Up/Down/PgUp/PgDn: scroll  Esc or q: close", lines.s_dim(), false);
     try lines.newline();
 
     if (page == 0) return;
@@ -578,28 +659,20 @@ fn layout_help(lines: *Lines, app: *App, height: u16) !void {
             line_idx += 1;
         }
         if (line_idx >= first and line_idx < last) {
-            try lines.put(group.title(), .bold, false);
+            try lines.put(group.title(), lines.s_bold(), false);
             try lines.newline();
         }
         line_idx += 1;
         for (popup.HelpOverlay.BINDINGS) |binding| {
             if (binding.group != group) continue;
             if (line_idx >= first and line_idx < last) {
-                try lines.put("  ", .normal, false);
-                try lines.put(binding.keys, .bold, false);
+                try lines.put("  ", lines.s_normal(), false);
+                try lines.put(binding.keys, lines.s_bold(), false);
                 if (lines.column + 2 < lines.width) {
                     const target = @min(2 + key_col, lines.width -| 1);
                     const pad: u16 = if (lines.column < target) target - lines.column else 2;
-                    const spaces = @min(pad, lines.width -| lines.column);
-                    if (spaces > 0) {
-                        if (lines.style != .normal) {
-                            try lines.output.writer.writeAll(RESET);
-                            lines.style = .normal;
-                        }
-                        try lines.output.writer.splatByteAll(' ', spaces);
-                        lines.column += spaces;
-                    }
-                    try lines.put(binding.description, .normal, false);
+                    try lines.put_spaces(pad, .{});
+                    try lines.put(binding.description, lines.s_normal(), false);
                 }
                 try lines.newline();
             }
@@ -612,17 +685,17 @@ const UsageError = std.mem.Allocator.Error || Writer.Error;
 
 fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    try usage_line(lines, usage.title(&buffer), .bold);
-    try usage_line(lines, "Esc: close", .dim);
-    if (usage.age(&buffer)) |text| try usage_line(lines, text, .dim);
-    if (usage.notice(&buffer)) |text| try usage_line(lines, text, .dim);
-    if (usage.website()) |url| try usage_line(lines, url, .normal);
+    try usage_line(lines, usage.title(&buffer), lines.s_bold());
+    try usage_line(lines, "Esc: close", lines.s_dim());
+    if (usage.age(&buffer)) |text| try usage_line(lines, text, lines.s_dim());
+    if (usage.notice(&buffer)) |text| try usage_line(lines, text, lines.s_dim());
+    if (usage.website()) |url| try usage_line(lines, url, lines.s_normal());
     if (usage.snapshot) |*snapshot| {
         for (snapshot.rows()) |*row| {
-            try usage_line(lines, ProviderUsage.row_title(row), .bold);
-            try usage_line(lines, ProviderUsage.detail(row, &buffer), .normal);
-            if (usage.pace(row)) |text| try usage_line(lines, text, .dim);
-            if (usage.reset(row, &buffer)) |text| try usage_line(lines, text, .dim);
+            try usage_line(lines, ProviderUsage.row_title(row), lines.s_bold());
+            try usage_line(lines, ProviderUsage.detail(row, &buffer), lines.s_normal());
+            if (usage.pace(row)) |text| try usage_line(lines, text, lines.s_dim());
+            if (usage.reset(row, &buffer)) |text| try usage_line(lines, text, lines.s_dim());
         }
     }
 }
@@ -637,17 +710,17 @@ fn usage_footer(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
     if (usage.snapshot) |*snapshot| {
         if (snapshot.count > 0) {
             const line = usage.compact(&snapshot.rows()[0], &buffer);
-            const style: Style = if (snapshot.state == .stale) .dim else .normal;
+            const style: Style = if (snapshot.state == .stale) lines.s_dim() else lines.s_normal();
             if (line.label.len != 0) {
                 try lines.put(line.label, style, false);
                 try lines.put(" ", style, false);
             }
             try lines.put(line.value, style, false);
-            try lines.put(" | ", .dim, false);
+            try lines.put(" | ", lines.s_dim(), false);
         }
     }
     const hint = if (usage.website() != null) "F3: ChatGPT usage" else "F3: usage";
-    try lines.put(hint, .dim, false);
+    try lines.put(hint, lines.s_dim(), false);
     try lines.newline();
 }
 
@@ -681,15 +754,15 @@ fn footer(lines: *Lines, app: *const App) !void {
     const names_width = width -| @as(u16, @intCast(tail.len - 1));
     if (names_width > 4) {
         lines.width = @max(1, names_width / 2);
-        try lines.put(app.title(), .dim, false);
+        try lines.put(app.title(), lines.s_dim(), false);
         lines.width = names_width - 3;
-        try lines.put(" | ", .dim, false);
+        try lines.put(" | ", lines.s_dim(), false);
         const model = stats.model_chip_name();
         lines.width = names_width;
-        try lines.put(if (model.len > 0) model else "model ?", .dim, false);
+        try lines.put(if (model.len > 0) model else "model ?", lines.s_dim(), false);
     }
     lines.width = width;
-    try lines.put(tail, .dim, false);
+    try lines.put(tail, lines.s_dim(), false);
     try lines.newline();
 }
 
@@ -731,19 +804,21 @@ pub fn draw(
     app: *App,
     size: tty.CellSize,
     method: cells.WidthMethod,
+    depth: diff.Depth,
     now_s: i64,
 ) !void {
     const width = @max(1, @min(size.columns, cells.COLS_MAX));
     const height = @max(1, @min(size.rows, cells.ROWS_MAX));
-    var chat = Lines.init(arena, width - 1, method);
-    var prompt = Lines.init(arena, width, method);
-    var status = Lines.init(arena, width, method);
+    const pal = theme.palette(app.theme_preset);
+    var chat = Lines.init(arena, width - 1, method, depth, pal);
+    var prompt = Lines.init(arena, width, method, depth, pal);
+    var status = Lines.init(arena, width, method, depth, pal);
     try footer(&status, app);
     const usage_available = app.status.usage.available();
     if (usage_available) try usage_footer(&status, &app.status.usage);
     const workflow_available = app.workflow_text().len > 0;
     if (workflow_available) {
-        try status.put(app.workflow_text(), .dim, false);
+        try status.put(app.workflow_text(), status.s_dim(), false);
         try status.newline();
     }
     const cursor = try layout_prompt(&prompt, &app.editor);
@@ -755,8 +830,10 @@ pub fn draw(
     const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
     const prompt_start = @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows);
     const hint_rows: u16 = @intFromBool(text_rows > prompt_rows);
-    const area_above_prompt = text_rows - prompt_rows - hint_rows;
-    var cmd_lines = Lines.init(arena, width, method);
+    const frame_rows: u16 = if (text_rows >= prompt_rows + hint_rows + 2) 2 else 0;
+    const top_rule_rows: u16 = frame_rows / 2;
+    const area_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows;
+    var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_rows: u16 = 0;
     if (app.command_popup.open and area_above_prompt > 0 and app.setting == null and
         !app.status.usage.shown and !app.resume_picker.open and !app.help_overlay.open)
@@ -765,8 +842,10 @@ pub fn draw(
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     }
     const chat_rows = area_above_prompt - popup_rows;
-    const prompt_row = chat_rows + popup_rows;
-    const hint_row = prompt_row + prompt_rows;
+    const frame_top_row = chat_rows + popup_rows;
+    const prompt_row = frame_top_row + top_rule_rows;
+    const frame_bottom_row = prompt_row + prompt_rows;
+    const hint_row = frame_bottom_row + top_rule_rows;
     app.page_rows = @max(1, chat_rows);
 
     try terminal.write(SYNC_START);
@@ -792,7 +871,7 @@ pub fn draw(
     } else if (app.setting) |setting| {
         try layout_settings(&chat, app, setting, text_rows);
         if (app.notice().len > 0) {
-            try chat.put(app.notice(), .dim, false);
+            try chat.put(app.notice(), chat.s_dim(), false);
             try chat.newline();
         }
         try terminal.write(CLEAR);
@@ -811,10 +890,20 @@ pub fn draw(
         if (popup_rows > 0) {
             try draw_lines(terminal, &cmd_lines, 0, popup_rows, chat_rows);
         }
+        if (frame_rows == 2) {
+            const focused = !app.command_popup.open;
+            const overflow = prompt.lines.items.len -| PROMPT_ROWS_MAX;
+            var top_rule = Lines.init(arena, width, method, depth, pal);
+            try layout_editor_rule(&top_rule, focused, app.busy, overflow);
+            try draw_lines(terminal, &top_rule, 0, 1, frame_top_row);
+            var bottom_rule = Lines.init(arena, width, method, depth, pal);
+            try layout_editor_rule(&bottom_rule, focused, false, 0);
+            try draw_lines(terminal, &bottom_rule, 0, 1, frame_bottom_row);
+        }
         try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
         if (hint_rows > 0) {
-            var hint = Lines.init(arena, width, method);
-            try hint.put(KEY_HINT_LINE, .dim, false);
+            var hint = Lines.init(arena, width, method, depth, pal);
+            try hint.put(KEY_HINT_LINE, hint.s_dim(), false);
             try hint.newline();
             try draw_lines(terminal, &hint, 0, 1, hint_row);
         }

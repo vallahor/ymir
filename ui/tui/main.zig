@@ -173,8 +173,18 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     };
     _ = arena_state.reset(.retain_capacity);
 
+    const env_depth = tui.diff.depth_from_environment(
+        init.environ_map.get("NO_COLOR"),
+        init.environ_map.get("COLORTERM"),
+        init.environ_map.get("TERM"),
+        init.environ_map.get("TERM_PROGRAM"),
+    );
+    const depth = if (init.environ_map.get(tui.diff.DEPTH_SETTING)) |setting|
+        tui.diff.depth_from_setting(setting) orelse env_depth
+    else
+        env_depth;
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, 1, 1, .{});
+    try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
     defer renderer.deinit();
     try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false, .focus = false });
     try open_log(io, socket_path);
@@ -272,7 +282,7 @@ fn app_loop(
             try screen.draw(arena, terminal, app, .{
                 .columns = renderer.front.cols,
                 .rows = renderer.front.rows,
-            }, renderer.options.method, @divFloor(clock.unix_ms, 1000));
+            }, renderer.options.method, renderer.options.depth, @divFloor(clock.unix_ms, 1000));
             renderer.clear_next = false;
         }
         var handles: [1]u32 = undefined;
