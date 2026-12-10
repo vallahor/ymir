@@ -3608,7 +3608,8 @@ fn with_without_db_error(
         if (db != .null) return null;
     }
     const from = if (obj.get("from")) |f| (if (f == .string) f.string else "") else "";
-    const next = try query_next.render_call(arena, try query_next.rename_arg(arena, obj, "with", null));
+    const without_with = try query_next.rename_arg(arena, obj, "with", null);
+    const next = try query_next.render_call(arena, without_with);
     return try arena.print(
         "Error: query: with holds SQL CTEs for db= queries only " ++
             "(with={{name={{from=..., ...}}}}); from={s} does not take it\nNext step: {s}",
@@ -3684,7 +3685,11 @@ fn run_split_batch(
     jw.print("}},\"count\":{d},\"failed\":{},\"text\":{f}}}", .{
         index, any_failed, std.json.fmt(out_text.written(), .{}),
     }) catch return error.OutOfMemory;
-    return .{ .text = out_text.written(), .details_json = out_json.written(), .failed = any_failed };
+    return .{
+        .text = out_text.written(),
+        .details_json = out_json.written(),
+        .failed = any_failed,
+    };
 }
 
 pub fn query_with(

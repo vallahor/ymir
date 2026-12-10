@@ -1486,10 +1486,14 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     const arena = fx.arena_state.allocator();
 
     // A clear alias runs the corrected query and says so.
-    const size = try fx.coord.query(arena, "{\"from\":\"files\",\"where\":{\"size\":{\"gt\":100}}}");
+    const size = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"size\":{\"gt\":100}}}",
+    );
     try testing.expect(!size.failed);
     try testing.expect(std.mem.find(u8, size.text, "src/app.zig") != null);
-    try testing.expect(std.mem.find(u8, size.text, "note: where column \"size\" read as \"bytes\"") !=
+    const size_note = "note: where column \"size\" read as \"bytes\"";
+    try testing.expect(std.mem.find(u8, size.text, size_note) !=
         null);
 
     // No alias: Error with the valid columns; Next step is the model's query without it.
@@ -1505,7 +1509,10 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     );
 
     // A close name replaces the wrong one in order and group.
-    const order = try fx.coord.query(arena, "{\"from\":\"files\",\"order\":[\"-byts\"],\"limit\":2}");
+    const order = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"order\":[\"-byts\"],\"limit\":2}",
+    );
     try testing.expect(order.failed);
     try testing.expect(std.mem.endsWith(
         u8,
@@ -1570,7 +1577,10 @@ test "query dispatch: Error Next step repeats the model's own query" {
         "\nNext step: query{from=\"runs\", format=\"rows\"}",
     ));
 
-    const sql_field = try fx.coord.query(arena, "{\"from\":\"runs\",\"limt\":5,\"format\":\"rows\"}");
+    const sql_field = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"limt\":5,\"format\":\"rows\"}",
+    );
     try testing.expect(sql_field.failed);
     try testing.expect(std.mem.endsWith(
         u8,
@@ -1634,8 +1644,8 @@ test "query dispatch: queries batch runs virtual entries as own queries keyed by
             "\"b\":{\"from\":\"files\",\"where\":{\"path\":\"src/app.zig\"}}}}",
     );
     try testing.expect(bad.failed);
-    try testing.expect(std.mem.find(u8, bad.text, "=== a ===\nerror: Error: query: unknown column " ++
-        "\"mtime\"") != null);
+    const bad_head = "=== a ===\nerror: Error: query: unknown column \"mtime\"";
+    try testing.expect(std.mem.find(u8, bad.text, bad_head) != null);
     try testing.expect(std.mem.find(u8, bad.text, "=== b ===\nsummary: files (1 row") != null);
 }
 test "query dispatch: with outside db= fails and names its one use" {
@@ -1644,7 +1654,10 @@ test "query dispatch: with outside db= fails and names its one use" {
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
 
-    const files = try fx.coord.query(arena, "{\"from\":\"files\",\"with\":[\"callers\"],\"limit\":2}");
+    const files = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"with\":[\"callers\"],\"limit\":2}",
+    );
     try testing.expect(files.failed);
     try testing.expectEqualStrings(
         "Error: query: with holds SQL CTEs for db= queries only " ++
@@ -1653,7 +1666,10 @@ test "query dispatch: with outside db= fails and names its one use" {
         files.text,
     );
 
-    const runs = try fx.coord.query(arena, "{\"from\":\"runs\",\"with\":{\"x\":{\"from\":\"run\"}}}");
+    const runs = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"with\":{\"x\":{\"from\":\"run\"}}}",
+    );
     try testing.expect(runs.failed);
     try testing.expect(std.mem.endsWith(u8, runs.text, "\nNext step: query{from=\"runs\"}"));
 

@@ -21,7 +21,12 @@ pub fn render_call(arena: Allocator, obj: ObjectMap) Allocator.Error![]const u8 
     return out.written();
 }
 
-fn write_table(arena: Allocator, w: *std.Io.Writer, obj: ObjectMap, depth: u32) Allocator.Error!void {
+fn write_table(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    obj: ObjectMap,
+    depth: u32,
+) Allocator.Error!void {
     if (depth >= DEPTH_MAX) {
         w.writeAll("{}") catch return error.OutOfMemory;
         return;
@@ -170,7 +175,13 @@ pub fn fix_column(
                             try items.append(entry);
                             continue;
                         }
-                        const item = try fix_list_item(arena, clause, entry.string, name, replacement);
+                        const item = try fix_list_item(
+                            arena,
+                            clause,
+                            entry.string,
+                            name,
+                            replacement,
+                        );
                         if (item) |text| try items.append(.{ .string = text });
                     }
                     break :blk if (items.items.len == 0) null else .{ .array = items };
