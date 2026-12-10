@@ -16,6 +16,7 @@ pub const Error = client_file.timeline.Error || client_file.client.Error || erro
 pub const PROMPT_BYTES_MAX = 64 << 10;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
+const TOOLS_MODE = status_file.setting_index("tools_mode").?;
 const MODE_NAMES = status_file.SETTINGS[MODE].values;
 const EFFORT_NAMES = status_file.SETTINGS[EFFORT].values;
 const MODELS_MAX = 4096;
@@ -99,8 +100,10 @@ pub fn parse_launch(args: []const []const u8) LaunchError!Launch {
     return result;
 }
 
-const Command = enum { settings, new, resume_session, quit, compact };
+pub const ToolsMode = enum(u8) { all, codemode };
+const Command = enum { help, settings, new, resume_session, quit, compact };
 const commands: std.StaticStringMap(Command) = .initComptime(.{
+    .{ "/help", .help },
     .{ "/settings", .settings },
     .{ "/new", .new },
     .{ "/resume", .resume_session },
@@ -131,6 +134,15 @@ pub const Editor = struct {
         @memcpy(editor.bytes[editor.cursor..][0..size], bytes);
         editor.cursor += size;
         editor.len += size;
+        return true;
+    }
+
+    fn replace(editor: *Editor, bytes: []const u8) bool {
+        if (bytes.len > editor.bytes.len) return false;
+        const size: u32 = @intCast(bytes.len);
+        @memcpy(editor.bytes[0..size], bytes);
+        editor.len = size;
+        editor.cursor = size;
         return true;
     }
 
@@ -183,6 +195,8 @@ recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
 resume_picker: popup.ResumePicker,
+command_popup: popup.CommandPopup,
+help_overlay: popup.HelpOverlay = .{},
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
@@ -192,12 +206,14 @@ pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u
         .timeline = .init(gpa),
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
+        .command_popup = .init(gpa),
         .project = project,
         .folder = folder,
     };
 }
 
 pub fn deinit(app: *App) void {
+    app.command_popup.deinit();
     app.resume_picker.deinit();
     app.models_arena.deinit();
     app.timeline.deinit();
@@ -218,6 +234,11 @@ pub fn notice(app: *const App) []const u8 {
 
 pub fn workflow_text(app: *const App) []const u8 {
     return app.workflow_bytes[0..app.workflow_len];
+}
+
+pub fn tools_mode(app: *const App) ToolsMode {
+    const name = app.status.value_name(TOOLS_MODE) orelse return .codemode;
+    return std.meta.stringToEnum(ToolsMode, name) orelse .codemode;
 }
 
 pub fn update_subagent(app: *App, info: wire.SubagentInfo) void {
@@ -330,6 +351,8 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.draft = .{};
         app.setting = null;
         app.resume_picker.close();
+        app.help_overlay.close();
+        app.command_popup.clear_remote();
         app.status.usage.select(.quota);
         app.status.clear();
     }
@@ -342,6 +365,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.take_settings(read.settings);
     }
     if (client.serves(.@"settings/read")) try app.read_settings(client, arena);
+    if (client.serves(.@"commands/list")) try app.read_commands(client, arena);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -457,24 +481,44 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
     if (trimmed.len == 0) return false;
     if (commands.get(trimmed)) |command| {
         switch (command) {
+            .help => app.open_help(),
             .quit => return true,
             .new => try app.create(client, arena),
             .resume_session => try app.open_resume(client, arena),
             .settings => try app.open_settings(client, arena),
             .compact => try app.compact(client, arena),
         }
+    } else if (std.mem.startsWith(u8, trimmed, "/skill:") and client.serves(.@"skills/set")) {
+        const skill_name = std.mem.trim(u8, trimmed["/skill:".len..], " \t");
+        if (skill_name.len > 0) {
+            if (app.session_len == 0) try app.create(client, arena);
+            const next_on = !(app.command_popup.skill_on(skill_name) orelse false);
+            _ = try client.call(arena, .@"skills/set", .{
+                .session = app.session(),
+                .name = skill_name,
+                .on = next_on,
+            });
+            app.command_popup.set_skill_on(skill_name, next_on);
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            const msg = std.mem.print(&note, "Skill {s}: {s}", .{
+                skill_name,
+                if (next_on) "on" else "off",
+            }) catch "Skill updated";
+            app.set_notice(msg);
+        }
     } else {
         if (app.session_len == 0) try app.create(client, arena);
-        _ = try client.call(arena, .@"turn/start", .{
+        const started = try client.call(arena, .@"turn/start", .{
             .session = app.session(),
             .input = .{ .text = prompt },
             .mode = .queue,
         });
-        app.busy = true;
+        if (started.item.len > 0 or started.queued) app.busy = true;
     }
     app.editor = .{};
     app.recall_index = null;
     app.page_offset = 0;
+    try app.command_popup.sync_editor("");
     return false;
 }
 
@@ -537,14 +581,20 @@ pub fn input(
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
-            if (app.setting == null and !app.status.usage.shown and !app.resume_picker.open)
+            if (app.setting == null and !app.status.usage.shown and
+                !app.resume_picker.open and !app.help_overlay.open)
+            {
                 app.insert(events.text(paste.text));
+                try app.command_popup.sync_editor(app.editor.text());
+            }
             return false;
         },
         else => return false,
     };
     const usage = &app.status.usage;
-    if (key.code == .f3 and app.setting == null and !app.resume_picker.open and usage.available()) {
+    if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
+        !app.help_overlay.open and usage.available())
+    {
         if (key.action == .press) usage.shown = !usage.shown;
         return false;
     }
@@ -552,16 +602,59 @@ pub fn input(
         if (key.code == .escape) usage.shown = false;
         return false;
     }
+    if (app.help_overlay.open) {
+        _ = app.help_overlay.handle_key(key, app.page_rows);
+        return false;
+    }
     if (app.resume_picker.open) {
         return app.resume_input(client, arena, key, events);
     }
-    if (key.code == .escape) {
-        if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
-        app.setting = null;
+    if (app.setting) |setting| {
+        if (key.code == .escape) {
+            app.setting = null;
+            return false;
+        }
+        try app.settings_input(client, arena, setting, key);
         return false;
     }
-    if (app.setting) |setting| {
-        try app.settings_input(client, arena, setting, key);
+    if (app.command_popup.open) {
+        switch (key.code) {
+            .escape => {
+                app.command_popup.dismiss();
+                return false;
+            },
+            .up => {
+                app.command_popup.move_up();
+                return false;
+            },
+            .down => {
+                app.command_popup.move_down();
+                return false;
+            },
+            .tab => {
+                if (app.command_popup.selected_entry()) |entry| {
+                    _ = app.editor.replace(entry.name);
+                    app.command_popup.dismiss();
+                }
+                return false;
+            },
+            .enter => if (!key.mods.shift and !key.mods.alt) {
+                if (app.command_popup.selected_entry()) |entry| {
+                    _ = app.editor.replace(entry.name);
+                    app.command_popup.dismiss();
+                    return app.submit(client, arena);
+                }
+            },
+            else => {},
+        }
+    }
+    if (key.code == .escape) {
+        if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        return false;
+    }
+    const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
+    if (app.editor.len == 0 and plain and key.code == .codepoint and key.codepoint == '?') {
+        app.open_help();
         return false;
     }
     const editor = &app.editor;
@@ -588,12 +681,23 @@ pub fn input(
         .page_down => app.page_offset -|= app.page_rows,
         else => {},
     }
+    try app.command_popup.sync_editor(app.editor.text());
     return false;
+}
+
+fn open_help(app: *App) void {
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.resume_picker.close();
+    app.command_popup.close();
+    app.help_overlay.show();
 }
 
 fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     app.setting = null;
     app.status.usage.shown = false;
+    app.help_overlay.close();
+    app.command_popup.close();
     app.resume_picker.reset_open();
     if (!client.serves(.@"project/sessions")) {
         app.set_notice("This host does not support /resume");
@@ -704,12 +808,19 @@ fn resume_input(
 fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
-        .keys = &.{ "thinking", "mode" },
+        .keys = &.{ "thinking", "mode", "tools_mode" },
     });
     app.take_settings(read.settings);
 }
 
+fn read_commands(app: *App, client: *Client, arena: Allocator) Error!void {
+    const listed = try client.call(arena, .@"commands/list", .{ .session = app.session() });
+    try app.command_popup.set_remote(listed);
+}
+
 fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.help_overlay.close();
+    app.command_popup.close();
     if (app.session_len == 0) try app.create(client, arena);
     try app.read_settings(client, arena);
     app.models = &.{};

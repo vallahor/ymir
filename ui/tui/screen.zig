@@ -17,6 +17,8 @@ const CHAT_BYTES_MAX = 2 << 20;
 const CHAT_ITEMS_MAX = 4096;
 const SCROLLBACK_LINES_MAX = 2048;
 const PROMPT_ROWS_MAX = 8;
+pub const KEY_HINT_LINE =
+    "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
 const CLEAR = "\x1b[0m\x1b[2J";
 const RESET = "\x1b[0m";
 const SYNC_START = "\x1b[?2026h\x1b[?25l";
@@ -471,6 +473,141 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
     }
 }
 
+fn layout_command_popup(
+    lines: *Lines,
+    cmd: *popup.CommandPopup,
+    max_rows: u16,
+) !void {
+    if (max_rows == 0) return;
+    const total = cmd.match_count();
+    if (total == 0) {
+        try lines.put("  No matching commands", .dim, false);
+        try lines.newline();
+        return;
+    }
+    const max_items: u16 = @min(popup.CommandPopup.VISIBLE_ROWS_MAX, max_rows);
+    const has_scroll = total > max_items and max_rows > 1;
+    const visible: u16 = if (has_scroll)
+        @min(popup.CommandPopup.VISIBLE_ROWS_MAX, max_rows - 1)
+    else
+        @intCast(@min(total, max_items));
+    cmd.adjust_scroll(visible);
+    const first = cmd.scroll;
+    const last = @min(total, first + visible);
+
+    var name_col: u16 = 12;
+    for (first..last) |idx| {
+        const entry = cmd.matched_entry(@intCast(idx)) orelse continue;
+        const measured = lines.measure(entry.name);
+        if (measured + 2 > name_col) name_col = measured + 2;
+    }
+    name_col = @min(name_col, @max(12, lines.width / 2));
+
+    for (first..last) |idx| {
+        const entry = cmd.matched_entry(@intCast(idx)) orelse continue;
+        const chosen = idx == cmd.selected;
+        const name_style: Style = if (chosen) .bold else .normal;
+        const desc_style: Style = if (chosen) .bold else .dim;
+        try lines.put(if (chosen) "> " else "  ", name_style, false);
+        try lines.put(entry.name, name_style, false);
+        if (entry.description.len > 0 and lines.column + 2 < lines.width) {
+            const target = @min(2 + name_col, lines.width -| 1);
+            const pad: u16 = if (lines.column < target) target - lines.column else 2;
+            const spaces = @min(pad, lines.width -| lines.column);
+            if (spaces > 0) {
+                if (lines.style != .normal) {
+                    try lines.output.writer.writeAll(RESET);
+                    lines.style = .normal;
+                }
+                try lines.output.writer.splatByteAll(' ', spaces);
+                lines.column += spaces;
+            }
+            try lines.put(entry.description, desc_style, false);
+        }
+        try lines.newline();
+    }
+    if (has_scroll) {
+        var indicator_buf: [96]u8 = undefined;
+        const arrows: []const u8 = if (first > 0 and last < total)
+            "↑↓"
+        else if (first > 0)
+            "↑"
+        else
+            "↓";
+        const indicator = std.mem.print(
+            &indicator_buf,
+            "  {s} {d}-{d} of {d}  Tab: complete  Enter: run  Esc: close",
+            .{ arrows, first + 1, last, total },
+        ) catch "";
+        try lines.put(indicator, .dim, false);
+        try lines.newline();
+    }
+}
+
+fn layout_help(lines: *Lines, app: *App, height: u16) !void {
+    const page: u16 = height -| 2;
+    app.page_rows = @max(1, page);
+    const total = popup.HelpOverlay.total_lines();
+    const max_scroll = total -| app.page_rows;
+    if (app.help_overlay.scroll > max_scroll) app.help_overlay.scroll = max_scroll;
+    const first = app.help_overlay.scroll;
+    const last = @min(total, first + page);
+
+    try lines.put("Keymap & Commands", .bold, false);
+    if (total > page and page > 0) {
+        var range_buf: [32]u8 = undefined;
+        const range = std.mem.print(
+            &range_buf,
+            "  ({d}-{d}/{d})",
+            .{ first + 1, last, total },
+        ) catch "";
+        try lines.put(range, .dim, false);
+    }
+    try lines.newline();
+    try lines.put("Up/Down/PgUp/PgDn: scroll  Esc or q: close", .dim, false);
+    try lines.newline();
+
+    if (page == 0) return;
+
+    const key_col: u16 = @min(26, @max(12, lines.width / 2));
+    var line_idx: u32 = 0;
+    const groups = std.enums.values(popup.HelpOverlay.Group);
+    for (groups, 0..) |group, g_idx| {
+        if (g_idx > 0) {
+            if (line_idx >= first and line_idx < last) try lines.newline();
+            line_idx += 1;
+        }
+        if (line_idx >= first and line_idx < last) {
+            try lines.put(group.title(), .bold, false);
+            try lines.newline();
+        }
+        line_idx += 1;
+        for (popup.HelpOverlay.BINDINGS) |binding| {
+            if (binding.group != group) continue;
+            if (line_idx >= first and line_idx < last) {
+                try lines.put("  ", .normal, false);
+                try lines.put(binding.keys, .bold, false);
+                if (lines.column + 2 < lines.width) {
+                    const target = @min(2 + key_col, lines.width -| 1);
+                    const pad: u16 = if (lines.column < target) target - lines.column else 2;
+                    const spaces = @min(pad, lines.width -| lines.column);
+                    if (spaces > 0) {
+                        if (lines.style != .normal) {
+                            try lines.output.writer.writeAll(RESET);
+                            lines.style = .normal;
+                        }
+                        try lines.output.writer.splatByteAll(' ', spaces);
+                        lines.column += spaces;
+                    }
+                    try lines.put(binding.description, .normal, false);
+                }
+                try lines.newline();
+            }
+            line_idx += 1;
+        }
+    }
+}
+
 const UsageError = std.mem.Allocator.Error || Writer.Error;
 
 fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
@@ -526,10 +663,18 @@ fn footer(lines: *Lines, app: *const App) !void {
         std.mem.print(&cost_buffer, "${d:.2}", .{value}) catch "$?"
     else
         "$?";
+    const tools_chip: []const u8 = switch (app.tools_mode()) {
+        .all => " | tools:all",
+        .codemode => "",
+    };
     // Keep the right-hand stats visible even if a generated title or model name is long.
-    var tail_buffer: [100]u8 = undefined;
-    const tail = try std.mem.print(&tail_buffer, " · {s} | {s}{s} | {s} | {s}", .{
-        app.setting_value(.effort),          app.setting_value(.mode), context, cost,
+    var tail_buffer: [128]u8 = undefined;
+    const tail = try std.mem.print(&tail_buffer, " · {s} | {s}{s}{s} | {s} | {s}", .{
+        app.setting_value(.effort),
+        app.setting_value(.mode),
+        tools_chip,
+        context,
+        cost,
         if (app.busy) "running" else "idle",
     });
     const width = lines.width;
@@ -609,7 +754,19 @@ pub fn draw(
     const text_rows = height - status_rows;
     const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
     const prompt_start = @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows);
-    const chat_rows = text_rows - prompt_rows;
+    const hint_rows: u16 = @intFromBool(text_rows > prompt_rows);
+    const area_above_prompt = text_rows - prompt_rows - hint_rows;
+    var cmd_lines = Lines.init(arena, width, method);
+    var popup_rows: u16 = 0;
+    if (app.command_popup.open and area_above_prompt > 0 and app.setting == null and
+        !app.status.usage.shown and !app.resume_picker.open and !app.help_overlay.open)
+    {
+        try layout_command_popup(&cmd_lines, &app.command_popup, area_above_prompt);
+        popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
+    }
+    const chat_rows = area_above_prompt - popup_rows;
+    const prompt_row = chat_rows + popup_rows;
+    const hint_row = prompt_row + prompt_rows;
     app.page_rows = @max(1, chat_rows);
 
     try terminal.write(SYNC_START);
@@ -620,6 +777,11 @@ pub fn draw(
     if (app.status.usage.shown) {
         chat.width = width;
         try layout_usage(&chat, &app.status.usage);
+        try terminal.write(CLEAR);
+        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.help_overlay.open) {
+        chat.width = width;
+        try layout_help(&chat, app, text_rows);
         try terminal.write(CLEAR);
         try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.resume_picker.open) {
@@ -638,19 +800,30 @@ pub fn draw(
     } else {
         const stable_end = try layout_chat(&chat, app);
         const count = chat.lines.items.len;
-        const tail_start = count -| chat_rows;
-        try screen.spool(terminal, &chat, height, tail_start, stable_end);
+        if (popup_rows == 0) {
+            try screen.spool(terminal, &chat, height, count -| area_above_prompt, stable_end);
+        }
         try terminal.write(CLEAR);
+        const tail_start = count -| chat_rows;
         app.page_offset = @intCast(@min(app.page_offset, tail_start));
         const end = count - app.page_offset;
         try draw_lines(terminal, &chat, end -| chat_rows, end, 0);
-        try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, chat_rows);
+        if (popup_rows > 0) {
+            try draw_lines(terminal, &cmd_lines, 0, popup_rows, chat_rows);
+        }
+        try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
+        if (hint_rows > 0) {
+            var hint = Lines.init(arena, width, method);
+            try hint.put(KEY_HINT_LINE, .dim, false);
+            try hint.newline();
+            try draw_lines(terminal, &hint, 0, 1, hint_row);
+        }
     }
     try draw_lines(terminal, &status, 0, status_rows, text_rows);
     const show_cursor = app.setting == null and !app.status.usage.shown and
-        !app.resume_picker.open and prompt_rows > 0;
+        !app.resume_picker.open and !app.help_overlay.open and prompt_rows > 0;
     if (show_cursor) {
-        try at(terminal, @intCast(chat_rows + cursor.y - prompt_start), cursor.x);
+        try at(terminal, @intCast(prompt_row + cursor.y - prompt_start), cursor.x);
         try terminal.write("\x1b[?25h");
     }
     try terminal.write(SYNC_END);

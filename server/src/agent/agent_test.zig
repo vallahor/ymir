@@ -443,6 +443,7 @@ const GuideProject = struct {
         native.guide.pieces = GUIDE_PIECES;
         native.tools = project.catalog.tools();
         native.gate = project.gate.agent_gate();
+        native.set_tools_mode(.all);
         var output: std.Io.Writer.Allocating = .init(gpa);
         defer output.deinit();
         try native.agent().prompt(.{ .text = "go" });
@@ -552,6 +553,7 @@ test "ledger guide: refused calls keep the changed phase" {
     native.guide.pieces = GUIDE_PIECES;
     native.tools = project.catalog.tools();
     native.gate = project.gate.agent_gate();
+    native.set_tools_mode(.all);
     var output: std.Io.Writer.Allocating = .init(arena);
     const phases = [_]guide_phase.Phase{ .changed, .changed, .changed, .changed, .failed };
     const errors = [_]bool{ false, true, true, true, true };
@@ -675,6 +677,7 @@ test "ledger native refusals: direct and computed Lua calls agree" {
         native.config.parts.cwd = root;
         native.tools = project.catalog.tools();
         native.gate = project.gate.agent_gate();
+        native.set_tools_mode(.all);
         var output: std.Io.Writer.Allocating = .init(arena);
         for ([_][]const u8{ "direct", "lua-denied" }) |id| {
             try native.agent().prompt(.{ .text = "go" });
@@ -741,6 +744,7 @@ test "ledger worktree hint: only executed creation is noted once" {
         );
         native.tools = project.catalog.tools();
         native.gate = project.gate.agent_gate();
+        native.set_tools_mode(.all);
         var output: std.Io.Writer.Allocating = .init(arena);
         for (calls.items, 0..) |call, number| {
             try native.agent().prompt(.{ .text = "go" });
@@ -2668,6 +2672,7 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     h.native.hooks = t.hooks();
+    h.native.set_tools_mode(.all);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
@@ -2710,6 +2715,7 @@ test "agent core: a cancel in a mixed answer keeps one result per call in answer
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     h.native.hooks = t.hooks();
+    h.native.set_tools_mode(.all);
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
     try t.blocked_two_event.waitTimeout(
@@ -5075,6 +5081,37 @@ test "tool_renamed: a direct call by an old name runs nothing and names the new 
             " now; call " ++ pair[1] ++ "{...} in codemode";
         try testing.expectEqualStrings(refusal ++ "\n" ++ NO_CHANGE_GUIDE, result.parts[0].text);
         try h.finish();
+    }
+}
+
+test "agent core: tools mode defaults to codemode and offers codemode alone without overrides" {
+    const default_config: Native.Config = .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "",
+        .parts = undefined,
+    };
+    try testing.expectEqual(tools_module.Mode.codemode, default_config.tools_mode);
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "ok" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    try testing.expectEqual(tools_module.Mode.codemode, h.native.sent_tools_mode);
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "hello" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 1), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"codemode\"") != null);
+    for ([_][]const u8{ "bash", "read", "edit" }) |name| {
+        var buffer: [32]u8 = undefined;
+        const field = try std.mem.print(&buffer, "\"name\":\"{s}\"", .{name});
+        try testing.expect(std.mem.find(u8, bodies[0], field) == null);
     }
 }
 
