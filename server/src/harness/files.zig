@@ -12,6 +12,7 @@ const cap = @import("cap.zig");
 const pike = @import("../regex/pike.zig");
 const grep_syntax = @import("../regex/grep_syntax.zig");
 const unicode_print = @import("../lua/support/unicode_print.zig");
+const glob_util = @import("../platform/glob.zig");
 const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const Finder = @import("../scout/finder.zig");
@@ -4900,10 +4901,10 @@ fn empty_glob_hint(
 /// A glob without `/` matches the file's name at any depth; one with `/` the whole relative
 /// path.
 fn glob_matches(glob: []const u8, relative: []const u8) bool {
-    if (std.mem.findScalar(u8, glob, '/') != null) return rules.glob_match(glob, relative);
+    if (std.mem.findScalar(u8, glob, '/') != null) return glob_util.glob_match(glob, relative);
     const slash = std.mem.findScalarLast(u8, relative, '/');
     const name = if (slash) |at| relative[at + 1 ..] else relative;
-    return rules.glob_match(glob, name);
+    return glob_util.glob_match(glob, name);
 }
 
 /// A find pattern or a grep glob keeps the file at `relative`: a plain glob when it matches, a

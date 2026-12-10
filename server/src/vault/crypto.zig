@@ -6,7 +6,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const types = @import("types.zig");
-const platform_secrets = @import("../platform/secrets.zig");
 
 pub const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 pub const KEY_LEN: usize = Aes256Gcm.key_length;
@@ -175,24 +174,22 @@ pub fn open(
     return secret;
 }
 
-/// Verifies that a directory stat is owner-only (`mode & 0o077 == 0`) on POSIX, matching
-/// `server/src/platform/secrets.zig:private`.
+/// Verifies that a directory stat is owner-only (`mode & 0o077 == 0`) on POSIX.
 pub fn check_private_dir_stat(stat: Io.File.Stat) PermissionError!void {
     if (stat.kind != .directory) return error.NotDir;
     if (IS_WINDOWS) return;
     const mode: u32 = @intCast(@backingInt(stat.permissions));
     if ((mode & 0o077) != 0) return error.InsecurePermissions;
-    assert(platform_secrets.private(stat));
+    assert((mode & 0o077) == 0);
 }
 
-/// Verifies that a regular file stat has no group or other bits (`mode & 0o077 == 0`) on POSIX;
-/// strictly implies `server/src/platform/secrets.zig:private`.
+/// Verifies that a regular file stat has no group or other bits (`mode & 0o077 == 0`) on POSIX.
 pub fn check_private_file_stat(stat: Io.File.Stat) PermissionError!void {
     if (stat.kind != .file) return error.InvalidFileKind;
     if (IS_WINDOWS) return;
     const mode: u32 = @intCast(@backingInt(stat.permissions));
     if ((mode & 0o077) != 0) return error.InsecurePermissions;
-    assert(platform_secrets.private(stat));
+    assert((mode & 0o077) == 0);
 }
 
 /// Verifies that an opened handle matches its pre-open `lstat` kind and POSIX inode so a

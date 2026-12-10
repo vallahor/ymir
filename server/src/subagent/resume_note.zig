@@ -12,7 +12,7 @@ const Io = std.Io;
 const Writer = std.Io.Writer;
 const run_module = @import("run.zig");
 const git_facts = @import("git_facts.zig");
-const risk_review = @import("risk_review.zig");
+const git_exec = @import("git_exec.zig");
 const transcript = @import("../agent/transcript.zig");
 
 const Run = run_module.Run;
@@ -155,19 +155,19 @@ pub fn worktree_read(
     if (branch.len > 0 and base.len > 0) {
         const range = try arena.print("{s}..HEAD", .{base});
         const count_args = [_][]const u8{ "rev-list", "--count", range };
-        if (try risk_review.git(arena, io, cwd, &count_args)) |raw| {
+        if (try git_exec.git(arena, io, cwd, &count_args)) |raw| {
             const ahead = std.mem.trim(u8, raw, " \t\r\n");
             info.ahead_text = ahead;
             info.ahead = std.fmt.parseInt(u32, ahead, 10) catch info.ahead;
             if (!std.mem.eql(u8, ahead, "0")) {
                 const log_args = [_][]const u8{ "log", "-1", "--format=%h %s" };
-                const last = try risk_review.git(arena, io, cwd, &log_args) orelse "";
+                const last = try git_exec.git(arena, io, cwd, &log_args) orelse "";
                 info.head_line = std.mem.trim(u8, last, " \t\r\n");
             }
         }
     }
     if (uncommitted_max > 0 and (facts.dirty orelse 0) > 0) {
-        if (try risk_review.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
+        if (try git_exec.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
             var paths: std.ArrayList([]const u8) = .empty;
             var lines = std.mem.tokenizeAny(u8, status, "\r\n");
             while (lines.next()) |line| {
@@ -509,7 +509,7 @@ test "resume note: the end, plan step, commits ahead, uncommitted files, last to
         \\"arguments":{"path":"a"}}]}
         ,
     } };
-    const head_line = std.mem.trimEnd(u8, (try risk_review.git(arena, io, tree, &.{
+    const head_line = std.mem.trimEnd(u8, (try git_exec.git(arena, io, tree, &.{
         "log", "-1", "--format=%h %s",
     })).?, "\n");
     const want = try arena.print(

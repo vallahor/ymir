@@ -6,7 +6,7 @@ const Io = std.Io;
 const checks_config = @import("checks_config.zig");
 const check_config = @import("../checks/config.zig");
 const test_report = @import("test_report.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+const git_exec = @import("../subagent/git_exec.zig");
 const failure_lines = @import("../harness/failure_lines.zig");
 const build_gate = @import("../harness/build_gate.zig");
 
@@ -340,12 +340,12 @@ pub fn changed_files(
     var out: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
-    if (try risk_review.git(arena, io, root, &.{
+    if (try git_exec.git(arena, io, root, &.{
         "diff", "--name-only", "-z", "--diff-filter=ACMR", "--no-renames", "--no-ext-diff", fork,
     })) |diff_out| {
         try collect_nul_paths(arena, io, root, diff_out, &seen, &out);
     }
-    if (try risk_review.git(arena, io, root, &.{
+    if (try git_exec.git(arena, io, root, &.{
         "ls-files", "--others", "--exclude-standard", "-z",
     })) |untracked| {
         try collect_nul_paths(arena, io, root, untracked, &seen, &out);
@@ -391,7 +391,7 @@ fn merge_base_of(
     ref: []const u8,
 ) Allocator.Error!?[]const u8 {
     const args = [_][]const u8{ "merge-base", "--", ref, "HEAD" };
-    const out = (try risk_review.git(arena, io, root, &args)) orelse return null;
+    const out = (try git_exec.git(arena, io, root, &args)) orelse return null;
     const sha = std.mem.trim(u8, out, SPACE);
     return if (sha.len > 0) sha else null;
 }
@@ -403,20 +403,20 @@ fn rev_parse(
     ref: []const u8,
 ) Allocator.Error!?[]const u8 {
     const args = [_][]const u8{ "rev-parse", "--verify", "--quiet", ref };
-    const out = (try risk_review.git(arena, io, root, &args)) orelse return null;
+    const out = (try git_exec.git(arena, io, root, &args)) orelse return null;
     const sha = std.mem.trim(u8, out, SPACE);
     return if (sha.len > 0) sha else null;
 }
 
 fn linked_main_head(arena: Allocator, io: Io, root: []const u8) Allocator.Error!?[]const u8 {
-    const own = (try risk_review.git(arena, io, root, &.{
+    const own = (try git_exec.git(arena, io, root, &.{
         "rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD",
     })) orelse return null;
     var lines = std.mem.tokenizeAny(u8, own, "\r\n");
     const common = lines.next() orelse return null;
     const own_branch = lines.next() orelse "";
     const git_dir = try arena.print("--git-dir={s}", .{common});
-    const main_out = (try risk_review.git(arena, io, root, &.{
+    const main_out = (try git_exec.git(arena, io, root, &.{
         git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD",
     })) orelse return null;
     var main_lines = std.mem.tokenizeAny(u8, main_out, "\r\n");

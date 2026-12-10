@@ -15,7 +15,7 @@ const value = @import("../lua/value.zig");
 const lib = @import("../lua/lib.zig");
 const forge = @import("../subagent/forge_github.zig");
 const forge_ref = @import("../subagent/forge_ref.zig");
-const git_exec = @import("../subagent/risk_review.zig").git;
+const git_exec = @import("../subagent/git_exec.zig").git;
 
 const Eval = eval.Eval;
 const Value = value.Value;

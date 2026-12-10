@@ -288,9 +288,6 @@ pub const Key = enum(u8) {
     gate,
     share_policy,
     cross_read,
-    review_risky,
-    review_model,
-    review_timeout,
     summarize_model,
     verb_models,
     idle_alarm_min,
@@ -520,22 +517,6 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .effect = "Whether another session may read this session's or project's " ++
                 "conversations, runs, mail and plans (open or locked). The shared project " ++
                 "file applies it only when it narrows the layers below.",
-        },
-        .review_risky = .{
-            .kind = .choice,
-            .choices = &OFF_ON,
-            .default = "\"off\"",
-            .layers = ALL,
-            .effect = "A risky diff in a subagent's report gets an independent review.",
-        },
-        .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; " ++
-            "unset: the next model of the subagent's provider after its own in the agent's " ++
-            "model list, else the subagent's own model (the notice says so)." },
-        .review_timeout = .{
-            .kind = .positive_integer,
-            .default = "15",
-            .layers = ALL,
-            .effect = "Minutes before a review counts as failed.",
         },
         .summarize_model = .{
             .kind = .model,

@@ -11,9 +11,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const helpers = @import("../codemode/helpers.zig");
-const policy_bash = @import("../policy/bash.zig");
-const policy_layers = @import("../policy/layers.zig");
-const shell_tokens = @import("../policy/shell_tokens.zig");
+const shell_words = @import("../platform/shell_words.zig");
 
 pub const Phase = enum {
     none,
@@ -457,44 +455,117 @@ pub const State = struct {
     }
 };
 
-/// Extra read-only git sub-commands beyond policy_layers.READ_ONLY_GIT.
-const ExtraReadOnlyGit = enum {
+/// Read-only single-verb git subcommands.
+const ReadOnlyGit = enum {
+    status,
+    diff,
+    log,
+    show,
+    blame,
+    @"rev-parse",
+    @"ls-files",
+    grep,
+    describe,
+    shortlog,
+    @"for-each-ref",
     @"merge-base",
     @"rev-list",
-    @"for-each-ref",
     @"cat-file",
     @"check-ignore",
-    @"worktree.list",
-    @"remote.show",
 };
 
-fn is_read_only_git_sub(sub: []const u8) bool {
-    for (policy_layers.READ_ONLY_GIT) |word| {
-        if (eql(word, sub)) return true;
-    }
-    return std.meta.stringToEnum(ExtraReadOnlyGit, sub) != null;
-}
+/// Two-word or list-only git subcommands that can be read-only depending on their verb/flags.
+const CompoundGit = enum { branch, tag, stash, worktree, remote };
+const StashReadVerb = enum { list, show };
+const WorktreeReadVerb = enum { list };
+const RemoteReadVerb = enum { show };
+
+/// Programs that only read.
+const ReadOnlyProgram = enum {
+    ls,
+    cat,
+    head,
+    tail,
+    grep,
+    rg,
+    find,
+    wc,
+    stat,
+    file,
+    pwd,
+    echo,
+    which,
+    diff,
+    tree,
+    du,
+    df,
+    sort,
+    uniq,
+    cut,
+    tr,
+    realpath,
+    @"test",
+    true,
+    date,
+    basename,
+    dirname,
+    env,
+    less,
+    more,
+    jq,
+    uname,
+    whoami,
+};
 
 fn is_read_only_program(name: []const u8) bool {
-    for (policy_layers.READ_ONLY_PROGRAMS) |word| {
-        if (eql(word, name)) return true;
-    }
-    return false;
+    return std.meta.stringToEnum(ReadOnlyProgram, name) != null;
 }
 
 const GitValueFlag = enum { @"-C", @"-c", @"--git-dir", @"--work-tree" };
 
-/// First git sub-command in `args`, skipping leading options such as `-C dir` or `-c k=v`.
-fn git_subcommand(args: []const []const u8) ?[]const u8 {
+/// True when the git invocation `args` (after `git`) is read-only.
+fn git_is_read_only(args: []const []const u8) bool {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (arg.len == 0 or arg[0] != '-') return arg;
+        if (arg.len == 0 or arg[0] != '-') break;
         if (std.meta.stringToEnum(GitValueFlag, arg) != null and i + 1 < args.len) {
             i += 1;
         }
     }
-    return null;
+    if (i >= args.len) return true;
+    const sub = args[i];
+    if (std.meta.stringToEnum(ReadOnlyGit, sub) != null) return true;
+    const rest = args[i + 1 ..];
+    const compound = std.meta.stringToEnum(CompoundGit, sub) orelse return false;
+    return switch (compound) {
+        .stash => rest.len > 0 and std.meta.stringToEnum(StashReadVerb, rest[0]) != null,
+        .worktree => rest.len > 0 and std.meta.stringToEnum(WorktreeReadVerb, rest[0]) != null,
+        .remote => rest.len == 0 or
+            std.meta.stringToEnum(RemoteReadVerb, rest[0]) != null or
+            (rest[0].len > 0 and rest[0][0] == '-'),
+        .branch, .tag => blk: {
+            const RefMutFlag = enum {
+                @"-d",
+                @"-D",
+                @"-m",
+                @"-M",
+                @"-f",
+                @"--delete",
+                @"--move",
+                @"-a",
+                @"-s",
+            };
+            for (rest) |arg| {
+                if (arg.len == 0) continue;
+                if (arg[0] != '-') break :blk false;
+                if (std.meta.stringToEnum(RefMutFlag, arg)) |flag| {
+                    if (compound == .tag or flag != .@"-a") break :blk false;
+                }
+            }
+            break :blk true;
+        },
+    };
 }
 
 /// Target of `git -C <dir>` if present before the sub-command.
@@ -525,54 +596,6 @@ fn is_abs_outside(dir: []const u8, cwd: []const u8) bool {
     return true;
 }
 
-fn action_is_read_only(act: policy_layers.Action) bool {
-    if (policy_layers.read_only_denial(act) == null) return true;
-    switch (act.kind) {
-        .git => return is_read_only_git_sub(act.target),
-        .exec => {
-            var words = std.mem.tokenizeScalar(u8, act.target, ' ');
-            const prog = policy_bash.basename(words.next() orelse return true);
-            if (policy_bash.Program.of(prog) != .git) return false;
-            var args_buf: [32][]const u8 = undefined;
-            var n: usize = 0;
-            while (words.next()) |w| {
-                if (n < args_buf.len) {
-                    args_buf[n] = w;
-                    n += 1;
-                }
-            }
-            const sub = git_subcommand(args_buf[0..n]) orelse return true;
-            return is_read_only_git_sub(sub);
-        },
-        else => return false,
-    }
-}
-
-fn is_separator(op: shell_tokens.Op) bool {
-    return switch (op) {
-        .newline,
-        .semicolon,
-        .and_and,
-        .or_or,
-        .pipe,
-        .pipe_all,
-        .background,
-        .open,
-        .close,
-        .group_open,
-        .group_close,
-        => true,
-        else => false,
-    };
-}
-
-fn is_write_redirect(op: shell_tokens.Op) bool {
-    return switch (op) {
-        .write, .append, .clobber, .write_all, .append_all, .read_write => true,
-        else => false,
-    };
-}
-
 const Wrapper = enum {
     time,
     env,
@@ -593,11 +616,11 @@ const RunnerVerb = enum { run, exec };
 fn strip_wrappers(words: []const []const u8) []const []const u8 {
     var w = words;
     while (w.len > 0) {
-        if (policy_bash.is_assignment(w[0])) {
+        if (shell_words.is_assignment(w[0])) {
             w = w[1..];
             continue;
         }
-        const kind = std.meta.stringToEnum(Wrapper, policy_bash.basename(w[0])) orelse break;
+        const kind = std.meta.stringToEnum(Wrapper, shell_words.basename(w[0])) orelse break;
         switch (kind) {
             .time, .env, .command, .exec, .nice, .npx => w = w[1..],
             .timeout, .gtimeout => {
@@ -620,30 +643,15 @@ fn shell_may_mutate_cwd(
     cwd: []const u8,
 ) error{OutOfMemory}!bool {
     if (command.len == 0) return true;
-    const parsed = try policy_bash.parse(arena, command, .{ .cwd = cwd });
-    if (parsed.hard_lock == null and parsed.unseen == null and parsed.actions.len > 0) {
-        var all_ro = true;
-        for (parsed.actions) |act| {
-            if (!action_is_read_only(act)) {
-                all_ro = false;
-                break;
-            }
-        }
-        if (all_ro) return false;
-    }
-    if (cwd.len == 0) return true;
-    const tokens = shell_tokens.lex(arena, command) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FlowLimit => return true,
-    };
+    const tokens = try shell_words.lex(arena, command);
     var in_other_dir = false;
     var i: usize = 0;
     while (i < tokens.len) {
         var words: std.ArrayList([]const u8) = .empty;
-        while (i < tokens.len and !is_separator(tokens[i].op)) : (i += 1) {
+        while (i < tokens.len and tokens[i].op != .separator) : (i += 1) {
             const tok = tokens[i];
-            if (tok.substitution != .none) return true;
-            if (is_write_redirect(tok.op)) {
+            if (tok.has_substitution) return true;
+            if (tok.op == .write_redirect) {
                 if (i + 1 < tokens.len and tokens[i + 1].op == .word) {
                     const target = tokens[i + 1].word;
                     if (!is_abs_outside(target, cwd) and (!in_other_dir or
@@ -655,13 +663,17 @@ fn shell_may_mutate_cwd(
                 } else return true;
                 continue;
             }
+            if (tok.op == .other_redirect) {
+                if (i + 1 < tokens.len and tokens[i + 1].op == .word) i += 1;
+                continue;
+            }
             if (tok.op == .word) try words.append(arena, tok.word);
         }
         if (i < tokens.len) i += 1;
         const w = strip_wrappers(words.items);
         if (w.len == 0) continue;
         const SpecialProg = enum { cd, git };
-        const prog = policy_bash.basename(w[0]);
+        const prog = shell_words.basename(w[0]);
         if (std.meta.stringToEnum(SpecialProg, prog)) |special| switch (special) {
             .cd => {
                 in_other_dir = w.len > 1 and is_abs_outside(w[1], cwd);
@@ -673,8 +685,7 @@ fn shell_may_mutate_cwd(
                 } else if (in_other_dir) {
                     continue;
                 }
-                const sub = git_subcommand(w[1..]) orelse continue;
-                if (!is_read_only_git_sub(sub)) return true;
+                if (!git_is_read_only(w[1..])) return true;
                 continue;
             },
         };
@@ -751,13 +762,13 @@ const VerifySub = enum {
 
 fn segment_is_verify(raw_words: []const []const u8) bool {
     var w = strip_wrappers(raw_words);
-    if (w.len > 1 and std.meta.stringToEnum(ShellBin, policy_bash.basename(w[0])) != null and
+    if (w.len > 1 and std.meta.stringToEnum(ShellBin, shell_words.basename(w[0])) != null and
         w[1].len > 0 and w[1][0] != '-')
     {
         w = w[1..];
     }
     if (w.len == 0) return false;
-    const base = policy_bash.basename(w[0]);
+    const base = shell_words.basename(w[0]);
     if (std.meta.stringToEnum(SingleVerify, base) != null) return true;
     if (std.mem.endsWith(u8, base, "test.sh") or std.mem.endsWith(u8, base, "build.sh") or
         std.mem.endsWith(u8, base, "check.sh") or std.mem.endsWith(u8, base, "lint.sh") or
@@ -806,14 +817,11 @@ fn segment_is_verify(raw_words: []const []const u8) bool {
 
 /// True when `command` runs a known check, build, or test command.
 fn is_verify_command(arena: Allocator, command: []const u8) error{OutOfMemory}!bool {
-    const tokens = shell_tokens.lex(arena, command) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FlowLimit => return false,
-    };
+    const tokens = try shell_words.lex(arena, command);
     var i: usize = 0;
     while (i < tokens.len) {
         var words: std.ArrayList([]const u8) = .empty;
-        while (i < tokens.len and !is_separator(tokens[i].op)) : (i += 1) {
+        while (i < tokens.len and tokens[i].op != .separator) : (i += 1) {
             if (tokens[i].op == .word) try words.append(arena, tokens[i].word);
         }
         if (i < tokens.len) i += 1;
@@ -1491,6 +1499,24 @@ test "guide phase: ops of edits, shell commands and checks" {
     const gate = try op_of(arena, "/p", "gate", "{}", true);
     try testing.expect(gate.kind == .verify and gate.declared and gate.failed);
     try testing.expectEqualStrings("gate{}", gate.call);
+    // Heredoc body lines are data, not commands: neither a failed verify nor a cwd mutation.
+    const heredoc_fail = try op_of(
+        arena,
+        "/p",
+        "bash",
+        "{\"command\":\"cat <<EOF\\nmake test\\nEOF\"}",
+        true,
+    );
+    try testing.expectEqual(OpKind.other, heredoc_fail.kind);
+    try testing.expect(!heredoc_fail.shell);
+    const heredoc_tabs = try op_of(
+        arena,
+        "/p",
+        "bash",
+        "{\"command\":\"cat <<-EOF\\n\\tplain text\\n\\tEOF\"}",
+        false,
+    );
+    try testing.expect(!heredoc_tabs.shell);
 }
 
 test "guide phase: the first location is a file under the folder" {

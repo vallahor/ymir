@@ -766,10 +766,6 @@ pub const SummarizeFacts = struct {
     commits: []const SummarizeCommit = &.{},
 };
 
-/// The state of a run's risk review (`risk_review.zig`): pending at done{}, running once the
-/// host started the reviewer, then done (the verdict) or failed ("review failed: <why>").
-pub const RiskReview = enum { none, pending, running, done, failed };
-
 /// One table lookup from a request or row field to an enum; unknown text is an error.
 pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
     return std.meta.stringToEnum(E, text) orelse error.UnknownName;
@@ -944,8 +940,8 @@ pub const Run = struct {
     name: []const u8 = "",
     cwd: []const u8 = "",
     task: []const u8 = "",
-    /// The task in one line that its focus notes and folds restate, when the start names one
-    /// (a risk review); empty: the runner takes its task's first line or its plan step.
+    /// The task in one line that its focus notes and folds restate, when the start names one;
+    /// empty: the runner takes its task's first line or its plan step.
     anchor: []const u8 = "",
     lessons: []const u8 = "",
     scout_seed: []const u8 = "",
@@ -1093,9 +1089,7 @@ pub const Run = struct {
     report: Report = .none,
     /// The end notice was sent to the parent (or held and then sent).
     told: bool = false,
-    risk_review_state: RiskReview = .none,
-    /// The risk review of the current report (`risk_review.Review` as JSON); empty: none.
-    risk_review: []const u8 = "",
+
     /// The git facts of the checkout at the current report (`git_facts.GitFacts` as JSON);
     /// empty: none.
     report_git: []const u8 = "",

@@ -9,7 +9,6 @@ const db_module = @import("db.zig");
 const Bell = @import("bell.zig");
 const Scheduler = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
-const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
 const red_green = @import("red_green.zig");
 const actor_module = @import("actor.zig");
@@ -96,8 +95,6 @@ pub const Request = struct {
     how: ?run_module.CleanupHow = null,
     /// report: the status the sender's done{} gave.
     status: ?run_module.Report = null,
-    /// report: the pending risk review (`risk_review.Review` as JSON); empty: none.
-    review: []const u8 = "",
     /// report: the git facts of the sender's checkout; null: none were read.
     git: ?git_facts.GitFacts = null,
     red_green: ?red_green.Report = null,
@@ -535,8 +532,6 @@ fn handle(
                     if (guard.tip.len > 0) {
                         try scheduler.actor.get(index).set(scheduler.gpa, "wt_tip", guard.tip);
                     }
-                    // A done run's held end notice goes at once: its waiters are released.
-                    _ = try risk_review.cancel(scheduler, arena, index);
                     const reason = if (guard.reason.len != 0)
                         guard.reason
                     else if (request.text.len != 0)
@@ -658,7 +653,6 @@ fn handle(
             try scheduler.send(.{ .report = .{
                 .run = index,
                 .status = status,
-                .review = request.review,
                 .git = git,
                 .red_green = if (request.red_green) |report|
                     try std.json.Stringify.valueAlloc(arena, report, .{})
