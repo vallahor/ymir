@@ -5382,7 +5382,7 @@ test "runner: model/list carries efforts, origin and catalogs" {
     ));
 }
 
-test "runner: model/list lists the agent's models; commands/list lists the mode and undo commands and the project's skills" {
+test "runner: model/list lists models; commands/list lists mode, reload and project skills" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
@@ -5414,11 +5414,6 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     try testing.expectEqual(@as(usize, 1), count(
         commands,
         "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\"",
-    ));
-    // The runner serves /ymir-undo itself, so the client offers it.
-    try testing.expectEqual(@as(usize, 1), count(
-        commands,
-        "},{\"name\":\"ymir-undo\",\"description\":\"put back the files the last turn changed",
     ));
     // The runner serves /reload_settings itself too.
     const reload = "},{\"name\":\"reload_settings\"," ++
@@ -7791,81 +7786,12 @@ fn entry_count(path: []const u8) !u32 {
     return n;
 }
 
-// File undo: `files/history`, `files/undo` and `/ymir-undo`.
-
-const Undo = @import("../agent/file_undo.zig");
-const paths_module = @import("../platform/paths.zig");
-
-/// A runner whose session takes snapshots of the fixture's folder, a repository of its own.
-const UndoSetup = struct {
-    env: std.process.Environ.Map,
-    file_system: paths_module.FileSystemProbe = .{ .io = testing.io },
-    undo: Undo,
-    runner: Runner,
-
-    /// Null: no git; the test is skipped.
-    fn init(setup: *UndoSetup, fixture: *Fixture) !void {
-        const version = std.process.run(
-            testing.allocator,
-            testing.io,
-            .{ .argv = &.{ "git", "--version" } },
-        ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
-        testing.allocator.free(version.stdout);
-        testing.allocator.free(version.stderr);
-        try fixture.tmp.dir.createDir(testing.io, ".git", .default_dir);
-        setup.env = try testing.environ.createMap(testing.allocator);
-        errdefer setup.env.deinit();
-        setup.file_system = .{ .io = testing.io };
-        const agent: Undo.Agent = .{
-            .subagent = false,
-            .oracle = false,
-            .cwd = fixture.root,
-            .home = null,
-            .snapshots = null,
-        };
-        setup.undo = try .init(
-            testing.allocator,
-            testing.io,
-            agent,
-            setup.file_system.probe(),
-            "s_1",
-            &setup.env,
-        );
-        errdefer setup.undo.deinit();
-        var options = fixture.options(fixture.root, null);
-        options.undo = &setup.undo;
-        setup.runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
-    }
-
-    fn deinit(setup: *UndoSetup) void {
-        setup.runner.close();
-        setup.undo.deinit();
-        setup.env.deinit();
-    }
-
-    /// One turn that writes `path` with `data` in one batch.
-    fn turn(setup: *UndoSetup, fixture: *Fixture, path: []const u8, data: []const u8) !void {
-        const calls = [_]@import("../agent/tools.zig").Call{.{
-            .id = "c1",
-            .name = "edit",
-            .args_json = "{}",
-        }};
-        const hooks = setup.undo.hooks();
-        hooks.vtable.before_writes(hooks.context, &calls);
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
-        hooks.vtable.after_writes(hooks.context, &calls);
-        hooks.vtable.turn_end(hooks.context);
-    }
-};
+// File undo: `files/history`, `files/undo` and `/ymir-undo` report snapshots off.
 
 /// The reply of one request line; the output it made is freed.
 fn undo_line(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     try runner.handle_line(line);
     return fixture.take();
-}
-
-fn file_text(fixture: *Fixture, path: []const u8, buffer: []u8) ![]u8 {
-    return fixture.tmp.dir.readFile(testing.io, path, buffer);
 }
 
 test "runner: files/history and files/undo with snapshots off: on false, unsupported file_undo" {
@@ -7880,10 +7806,17 @@ test "runner: files/history and files/undo with snapshots off: on false, unsuppo
         history,
         "\"id\":1,\"result\":{\"on\":false,\"entries\":[]}",
     ));
+    const bad = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":" ++
+        "\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(
+        bad,
+        "\"kind\":\"invalid_params\",\"path\":\"limit\"",
+    ));
     const undo = try undo_line(
         fixture,
         &runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
     );
     defer testing.allocator.free(undo);
     try testing.expectEqual(@as(usize, 1), count(
@@ -7893,274 +7826,14 @@ test "runner: files/history and files/undo with snapshots off: on false, unsuppo
     try testing.expectEqual(@as(usize, 1), count(undo, "\"kind\":\"unsupported\""));
     try testing.expectEqual(@as(usize, 1), count(undo, "\"capability\":\"file_undo\""));
     try testing.expectEqual(@as(usize, 0), count(undo, "\"type\":"));
-}
-
-test "runner: files/undo puts the last turn back, writes the note and replies with its seq" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    const seq_before = setup.runner.last_seq();
-    const reply = try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    );
-    defer testing.allocator.free(reply);
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    try testing.expectEqual(seq_before + 1, setup.runner.last_seq());
-    const result = try testing.allocator.print("\"id\":1,\"result\":{{\"restored\":[\"a.txt\"]," ++
-        "\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
-    defer testing.allocator.free(result);
-    try testing.expectEqual(@as(usize, 1), count(reply, result));
-    // The note: a completed notice item that other clients see, code notify, no author.
-    try testing.expectEqual(@as(usize, 1), count(reply, "\"type\":\"item.completed\""));
-    try testing.expectEqual(@as(usize, 1), count(reply, "\"data\":" ++
-        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"notify\"}"));
-    try testing.expectEqual(@as(usize, 0), count(reply, "\"author\":"));
-}
-
-test "runner: files/history lists the undo first, then the turn, with id, at and each change" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "b.txt", "new\n");
-    testing.allocator.free(try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1," ++
-        "\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}"));
-    const history = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"metho" ++
-        "d\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
-    defer testing.allocator.free(history);
-    try testing.expectEqual(@as(usize, 1), count(
-        history,
-        "\"result\":{\"on\":true,\"entries\":[{\"id\":\"",
-    ));
-    try testing.expectEqual(@as(usize, 1), count(history, "\"kind\":\"turn\",\"at\":"));
-    try testing.expectEqual(@as(usize, 1), count(
-        history,
-        "\"files\":[{\"path\":\"b.txt\",\"change\":\"A\",\"uncertain\":false}]",
-    ));
-    testing.allocator.free(try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    ));
-    const after = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method" ++
-        "\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
-    defer testing.allocator.free(after);
-    const undo_at = std.mem.find(u8, after, "\"kind\":\"undo\"").?;
-    try testing.expect(std.mem.find(u8, after, "\"kind\":\"turn\"") == null);
-    try testing.expect(undo_at > 0);
-    // limit: 1 at least.
-    const bad = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":" ++
-        "\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
-    defer testing.allocator.free(bad);
-    try testing.expectEqual(@as(usize, 1), count(
-        bad,
-        "\"kind\":\"invalid_params\",\"path\":\"limit\"",
-    ));
-}
-
-test "runner: files/undo with nothing to undo and redo with no undo are not_found" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    const none = try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    );
-    defer testing.allocator.free(none);
-    try testing.expectEqual(@as(usize, 1), count(
-        none,
-        "\"message\":\"no turn to undo\",\"data\":{\"kind\":\"not_found\"}",
-    ));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\"" ++
-        ":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
-    defer testing.allocator.free(redo);
-    try testing.expectEqual(@as(usize, 1), count(
-        redo,
-        "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}",
-    ));
-    try testing.expectEqual(@as(usize, 0), count(redo, "\"type\":"));
-}
-
-test "runner: redo puts the undone turn back; redo with files and a certain name are invalid_params files" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    const certain = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"metho" ++
-        "d\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"files\":[\"a.txt\"]}}");
-    defer testing.allocator.free(certain);
-    try testing.expectEqual(@as(usize, 1), count(certain, "\"message\":\"not an uncertain file " ++
-        "of the last turn: a.txt\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-    testing.allocator.free(try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    ));
-    try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    const with_files = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"me" ++
-        "thod\":\"files/undo\",\"params\":" ++
-        "{\"session\":\"s_1\",\"redo\":true,\"files\":[\"a.txt\"]}}");
-    defer testing.allocator.free(with_files);
-    try testing.expectEqual(@as(usize, 1), count(with_files, "\"message\":\"redo takes no file " ++
-        "names\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
-    try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\"" ++
-        ":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
-    defer testing.allocator.free(redo);
-    try testing.expectEqual(@as(usize, 1), count(
-        redo,
-        "\"id\":4,\"result\":{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Undo undone. ",
-    ));
-    try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-}
-
-test "runner: files/undo stops on a file changed outside unless forced" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "outside\n" });
-    const seq_before = setup.runner.last_seq();
-    const stopped = try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    );
-    defer testing.allocator.free(stopped);
-    try testing.expectEqual(@as(usize, 1), count(
-        stopped,
-        "\"data\":{\"kind\":\"conflict\",\"reason\":\"changed_outside\",\"files\":[\"a.txt\"]}",
-    ));
-    try testing.expectEqual(@as(usize, 1), count(
-        stopped,
-        "Files not restored: changed outside ymir after its last write: a.txt.",
-    ));
-    try testing.expectEqual(seq_before, setup.runner.last_seq());
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("outside\n", try file_text(fixture, "a.txt", &buffer));
-    const forced = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
-        "\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"force\":true}}");
-    defer testing.allocator.free(forced);
-    try testing.expectEqual(@as(usize, 1), count(
-        forced,
-        "\"id\":2,\"result\":{\"restored\":[\"a.txt\"]",
-    ));
-    try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-}
-
-test "runner: files/undo while a turn runs is conflict busy" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    try setup.runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"para" ++
-        "ms\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
-    try testing.expect(setup.runner.busy());
-    testing.allocator.free(try fixture.take());
-    const busy = try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    );
-    defer testing.allocator.free(busy);
-    try testing.expectEqual(@as(usize, 1), count(busy, "\"message\":\"a turn is running; undo " ++
-        "after it ends\",\"data\":{\"kind\":\"conflict\",\"reason\":\"busy\"}"));
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-    try run_turn(&setup.runner);
-}
-
-test "runner: files/undo with a broken store is internal and restores nothing" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    try fixture.tmp.dir.deleteTree(testing.io, ".ymir/local/snapshots/git/objects");
-    const failed = try undo_line(
-        fixture,
-        &setup.runner,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
-    );
-    defer testing.allocator.free(failed);
-    try testing.expectEqual(@as(usize, 1), count(failed, "\"message\":\"Files not restored: git "));
-    try testing.expectEqual(@as(usize, 1), count(failed, "\"data\":{\"kind\":\"internal\"}"));
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-}
-
-test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no turn" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    var setup: UndoSetup = undefined;
-    try setup.init(fixture);
-    defer setup.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
-    try setup.turn(fixture, "a.txt", "2\n");
-    const undone = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method" ++
+    const slash = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method" ++
         "\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo\"}}}");
-    defer testing.allocator.free(undone);
-    try testing.expect(!setup.runner.busy());
-    try testing.expectEqual(@as(usize, 1), count(
-        undone,
-        "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
-    ));
-    try testing.expectEqual(@as(usize, 0), count(undone, "\"type\":\"turn.started\""));
-    try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"notify\""));
-    try testing.expectEqual(@as(usize, 0), count(undone, "\"author\":"));
-    var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    // The words: redo with a path is refused; force and redo together redo.
-    const named = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
-        "\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
-        "{\"text\":\"/ymir-undo redo a.txt\"}}}");
-    defer testing.allocator.free(named);
-    try testing.expectEqual(@as(usize, 1), count(
-        named,
-        "\"message\":\"redo takes no file names\"",
-    ));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\"" ++
-        ":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
-        "{\"text\":\"/ymir-undo force redo\"}}}");
-    defer testing.allocator.free(redo);
-    try testing.expectEqual(@as(usize, 1), count(redo, "\"id\":3,\"result\":{\"item\":\"\""));
-    try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-    // An error: nothing to redo.
-    const none = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\"" ++
-        ":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
-        "{\"text\":\"/ymir-undo redo\"}}}");
-    defer testing.allocator.free(none);
-    try testing.expectEqual(@as(usize, 1), count(
-        none,
-        "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}",
-    ));
+    defer testing.allocator.free(slash);
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(@as(usize, 1), count(slash, "\"kind\":\"unsupported\""));
+    try testing.expectEqual(@as(usize, 1), count(slash, "\"capability\":\"file_undo\""));
+    try testing.expectEqual(@as(usize, 0), count(slash, "\"type\":\"turn.started\""));
 }
-
 test "runner: ask_user's card is a request/dialog select; its answer goes to the waiting call, a stop closes it" {
     const ask_card = @import("ask_card.zig");
     const fixture = try Fixture.init();

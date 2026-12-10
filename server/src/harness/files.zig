@@ -108,6 +108,16 @@ pub const Search = struct {
 
 const PolicyGate = @import("../policy/gate.zig");
 
+/// Notified after `write` or `edit` commits new bytes to disk.
+pub const WriteObserver = struct {
+    context: *anyopaque,
+    record_fn: *const fn (context: *anyopaque, full_path: []const u8, content: []const u8) void,
+
+    pub fn record(observer: WriteObserver, full_path: []const u8, content: []const u8) void {
+        observer.record_fn(observer.context, full_path, content);
+    }
+};
+
 pub const Context = struct {
     file_lease: @import("file_cache.zig").Lease = .none,
     io: Io,
@@ -149,6 +159,8 @@ pub const Context = struct {
     write_target: ?WriteTarget = null,
     /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
     bound_mode: write_target.BoundMode = .optional,
+    /// Notified after `write` or `edit` commits new bytes to disk; null: unobserved.
+    write_observer: ?WriteObserver = null,
 };
 
 /// The arguments of one call: a JSON object.
@@ -1370,6 +1382,7 @@ pub fn write(
         active.target.leaf,
         content,
     ) catch |err| return file_error(arena, shown_path, err);
+    if (context.write_observer) |observer| observer.record(full, content);
     const lines = std.mem.count(
         u8,
         content,
@@ -1671,6 +1684,7 @@ fn edit_batch(
     );
     active.target.write_atomic(context.io, content) catch |err|
         return file_error(arena, shown_path, err);
+    if (context.write_observer) |observer| observer.record(full, content);
     const count = replacements.items.len;
     var text: std.ArrayList(u8) = .empty;
     try text.print(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1)
