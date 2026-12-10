@@ -1,14 +1,15 @@
 # Access: free by default
 
-Status: design, 2026-12-10, second version after review yw_95f7715394ef677c (5 blockers; section 9 maps each to its
-answer). No code changes yet.
+Status: design, 2026-12-10, third version. Review yw_95f7715394ef677c (5 blockers) and re-review
+yw_01a0cf39c2469581 (4 blockers) are answered; section 9 maps each blocker to its answer. No code changes yet.
 
-User decisions (12-10, lesson 363):
+User decisions (12-10, lessons 363 and 367):
 
 - Remove the OS sandbox and about 99 % of the policy code. Keep only the basics: configurable, and active only for
   critical things.
 - Default: free. No read or write confinement in any tool, no per-tool path checks, no trust gate, no approval
   flows except for the critical set. Keep it simple.
+- `server/src/lsp` is deleted by its own cut (lesson 367); MCP stays.
 
 The market puts an OS sandbox only around the shell, or runs local agents with no sandbox, allow all by default and
 an ask on `.env`. Rejected: route the native tools (read, grep, query, edit) through a sandboxed shell. That loses
@@ -18,8 +19,8 @@ native speed and structured output and costs one process per call.
 
 ### 1.1 Default: free
 
-read, grep, query, edit, write, lsp, git, scout and `run{}` reach any path that the user's account reaches. No tool
-has its own path check, root fence, mode, role lock or workspace trust check. The only check is the access module,
+read, grep, query, edit, write, git, scout and `run{}` reach any path that the user's account reaches. No tool has
+its own path check, root fence, mode, role lock or workspace trust check. The only check is the access module,
 `server/src/access/` (new; below "the access module"). Every tool call and every walk asks it.
 
 ### 1.2 The critical set (on by default, one module)
@@ -30,6 +31,7 @@ has its own path check, root fence, mode, role lock or workspace trust check. Th
 | (b) Destructive actions | ask | yes | yes (`allow` line) |
 | (c) ymir state | deny write | yes | yes (`allow` line) |
 | (d) Access config | deny write | **no** | **no** |
+| (e) Credential egress | card, as today | no | form decided in the vault design |
 
 **(a) Secret floor.** One table. The match is case insensitive, on the given path after a lexical clean (`~`, `.`,
 `..`) and on the real path (links resolved). For a new file the real parent plus the name is matched. A path that
@@ -41,16 +43,16 @@ does not resolve (link loop, too deep) is denied.
   `.claude/.credentials.json`, `.codex/auth.json`.
 - ymir: `~/.ymir/credentials*`, `~/.ymir/env*`, `~/.ymir/*.env`, the vault files and the auth store in the state
   folder.
-- Any folder: `.env*` that is not a sample (`.example`, `.sample`, `.template`, `.dist`), as
-  `server/src/policy/rules.zig:env_file` does now.
+- Any folder (name patterns): `.env*` that is not a sample (`.example`, `.sample`, `.template`, `.dist`), as
+  `server/src/policy/rules.zig:env_file` does now; `.netrc`, `.npmrc`, `.pypirc` and `.git-credentials` by name.
 - Detected by mode: a path in a dot entry of the home that only its owner can read
   (`server/src/platform/secrets.zig:private_of`). This covers only paths under the home's dot entries
   (`server/src/platform/secrets.zig:99`): it catches a key under a name the table misses, not a link or a copy
   elsewhere.
-- Detected by identity: at session start the module records the device and inode of each regular file under the
-  table entries (bounded, as the secrets scan is now) and checks the opened handle's device and inode before it
-  returns bytes. This catches a hard link to a key anywhere. A key made after the scan is caught by its path; a hard
-  link to it is caught after the next scan (a change of a floor folder's time starts one).
+- Detected by identity: at host start the module records the device and inode of each regular file under the
+  table's home entries (bounded, as the secrets scan is now) and checks the opened handle's device and inode before
+  it returns bytes. This catches a hard link to a key anywhere. A key made after the scan is caught by its path; a
+  hard link to it is caught after the next scan (a change of a floor folder's time starts one).
 - Commands: `security find-*-password` and `security dump-keychain`.
 
 **(b) Destructive actions (ask).** Short on purpose:
@@ -64,14 +66,22 @@ does not resolve (link loop, too deep) is denied.
 
 **(c) ymir state (deny write).** The session and project databases and the settings files other than (d).
 
-**(d) Access config (deny write, never lifted).** The full-access switch, the rule list, the secret grants and the
-per-repository process confirmations (section 1.9). They live in one user-scope file, `<state>/access.json`, and
-nowhere else: `rules`, `secret_grants`, `policy_grants` and `sandbox` leave `settings.json`. Section 1.8 says how a
+**(d) Access config (deny write, never lifted).** The rule list, the secret grants and the per-repository process
+confirmations (section 1.9). The host owns them: it keeps the applied values in memory and in one row of the host
+state database, and mirrors them to one user-scope file, `<state>/access.json`, that the user can read and edit.
+Runners never open the file. `rules`, `secret_grants`, `policy_grants` leave `settings.json` in slice 2; `sandbox`
+leaves it in slice 4. The full-access switch is not in (d): it is session memory (1.4). Section 1.8 says how a
 change takes effect.
+
+**(e) Credential egress (card).** A vault credential sent to a host (today `server/src/mcp/http.zig:520`,
+`audit.write_credential_egress`, and the card of `server/src/policy/approval.zig:1189`) stays in the critical set.
+Its form (card, audit row, what full access does) is decided in `docs/design/vault-lean.md` (lane
+yw_b57e49569cab235c). Until then slice 2 points `server/src/mcp/http.zig` at one egress entry of the access module
+that keeps today's card and audit row.
 
 ### 1.3 Configurable: one rule list
 
-One ordered list in `<state>/access.json`, user scope only:
+One ordered list in (d), user scope only, shown in `<state>/access.json`:
 
 ```json
 { "rules": [
@@ -89,12 +99,14 @@ One ordered list in `<state>/access.json`, user scope only:
 
 ### 1.4 Full access
 
-One switch per session or run: `/ymir-sandbox off` today, renamed `/ymir-access full|default` (the old command stays
-as an alias for one release). Only the user flips it; an agent call that turns it on is refused, as
-`server/src/runner/runner.zig:5958` refuses an agent's `off` now. The header shows `full access`. A lane gets it
-only when its parent has it and the start grants it explicitly.
+One switch per session: `/ymir-sandbox off` today, renamed `/ymir-access full|default` (the old command stays as an
+alias for one release). It lives only in the host's memory for that session; no file holds it, and it ends with the
+session or a host restart. The host sends it to the session's runner at start and on each change. Only the user
+flips it; an agent call that turns it on is refused, as `server/src/runner/runner.zig:5958` refuses an agent's
+`off` now. The header shows `full access`. A lane gets it only when its parent has it and the start grants it
+explicitly.
 
-Full access lifts (b), (c) and the user's `ask` lines. It keeps (a), (d) and the user's `deny` lines.
+Full access lifts (b), (c) and the user's `ask` lines. It keeps (a), (d), (e) and the user's `deny` lines.
 
 Should full access also lift the secret floor? **Recommendation: no.** The floor is the only part that guards
 against an exfiltration that the user cannot undo, and no normal coding task needs a key file. A user who needs one
@@ -116,23 +128,26 @@ effort, stated in the UI and the docs:
 
 ### 1.6 Walks
 
-One rule: **a walk never enters a floor folder.** One place: `access.walk_excludes(root)` in the access module gives
-the real paths of the floor entries under `root` (empty for a root under no floor entry, which is the common case:
-a project). Every walker takes its excludes from this call and from no other list:
+One rule: **no walker returns a path that the access module denies.** One place: `access.check_path(path, .read)`,
+the same call every tool makes. The floor has folders, single files, name patterns (`.env*` anywhere, `.netrc`,
+`.npmrc`), mode-detected entries and grants, so a folder list alone is not enough. Each walker applies the rule so:
 
-| Walker | How it applies the excludes |
+| Walker | How |
 |---|---|
-| `server/src/codemode/unified_grep.zig` builtin walk | skips an excluded folder before it opens it |
-| fff index (`try_fff_discover`, `server/src/codemode/unified_grep.zig:628`) | the index root's excludes; a hit under one is dropped before the read |
-| rg backend | one `--glob '!<path>/**'` per exclude |
-| `server/src/scout/file_query.zig:718` walk_directory, `server/src/scout/repo_query.zig`, `server/src/scout/tree.zig` | skip, as the builtin walk |
-| `server/src/runner/symbols.zig`, `server/src/harness/read_defs.zig` | skip |
-| lsp workspace symbols | a hit under an exclude is dropped; the language server's own reads are outside ymir (best effort, as run{}) |
+| builtin walk (`server/src/codemode/unified_grep.zig`, `server/src/scout/file_query.zig:718` walk_directory, `server/src/scout/repo_query.zig`, `server/src/scout/tree.zig`, `server/src/runner/symbols.zig`, `server/src/harness/read_defs.zig`) | asks `check_path` per entry before it opens it; a denied folder is not entered, a denied file is not read |
+| rg | a prefilter from `access.rg_globs(root)`: one `--glob '!<name>'` per name pattern (with the samples allowed again) and one `--glob '!<path>/**'` per floor folder under the root; then each hit path asks `check_path` before its lines return |
+| fff (`try_fff_discover`, `server/src/codemode/unified_grep.zig:628`) | each hit path asks `check_path` before its lines return |
+| query `files` and other listings | each row path asks `check_path` |
 
-This replaces today's refusal of a search from a folder that holds the home (`server/src/policy/check.zig:2118`)
-and `server/src/policy/gate.zig:search_excludes`. Test: a fixture home with `.ssh/id_test` and `src/a.txt`, both
-holding the word `needle`; grep (builtin, fff, rg), query `files`, scout and the symbol walk from the fixture home
-find `src/a.txt` and never `.ssh/id_test`.
+rg and fff open files themselves: the prefilter keeps rg from most floor files, and the per-hit check keeps any
+floor bytes from reaching the model. Today `server/src/policy/gate.zig:504-515` (search_excludes) returns null when
+it cannot build a list, and `server/src/harness/files.zig:4187-4207` then skips rg and fff (lesson 73 item 3). With
+the per-hit check rg and fff are always safe to use, so that fallback goes. This replaces the refusal of a search
+from a folder that holds the home (`server/src/policy/check.zig:2118`).
+
+Test (slice 3): a fixture home with `.ssh/id_test`, `.env`, `.netrc`, `.env.example` and `src/a.txt`, each holding
+the word `needle`. grep (builtin, fff, rg), query `files`, scout and the symbol walk from the fixture home return
+`src/a.txt` and `.env.example`, and never `.ssh/id_test`, `.env` or `.netrc`.
 
 ### 1.7 Asks
 
@@ -143,28 +158,34 @@ repeats the action or asks the user. The subagent approval table goes.
 ### 1.8 Self-escalation
 
 With no OS sandbox, `run{}` writes any file the user can write. Today the switch, the grants and the rules live in
-settings files that the server reads again on a change: `server/src/sandbox/admission.zig:19-23` and `:56-79` read
-`sandbox` again on each command; `server/src/runner/runner.zig:5965` writes the switch and
-`server/src/runner/runner.zig:3338-3379` the grants into session or project files. An agent could write those files
-and give itself full access or a grant.
+settings files that the server reads again on a change (`server/src/sandbox/admission.zig:19-23`, `:56-79`;
+`server/src/runner/runner.zig:5965`, `:3338-3379`). An agent could write those files and give itself full access
+or a grant.
 
-The fix, in three parts:
+The process model: one host, one runner per active session on one end of a socket pair
+(`server/src/host/runners.zig:1-4`). So the host, not a runner, owns (d):
 
-1. **Never lifted.** (d) covers `<state>/access.json` for every tool and the run{} scan, also under full access.
-2. **No silent reload.** The module reads `access.json` once at start. After that a change takes effect only through
-   a user wire call (`/ymir-access`, a grant card's Allow, a settings write of the access keys from a drive client
-   with a user author) which writes the file and the module's memory together. A change on disk that the module did
-   not write is not applied: the module shows one card, "access settings changed on disk: apply?", and applies the
-   file only on the user's Allow. A file that does not parse keeps the values in memory.
-3. **Lanes.** A lane's access comes from its parent at start; a lane cannot write `access.json` (d) or call the user
-   wire methods.
+1. **Never lifted.** (d) covers `<state>/access.json` and its database row for every tool and the run{} scan, also
+   under full access.
+2. **One owner.** The host reads the applied values from its database row at start. Runners never open
+   `access.json`: they get the values over the socket pair at start and get each change as an event. A user wire
+   call (`/ymir-access`, a grant card's Allow, a rule edit from a drive client with a user author) goes to the host,
+   which updates its memory, the row and the file together and sends the event to every runner. No runner sees a
+   disk change as its own.
+3. **Disk changes.** When the host finds `access.json` different from the applied row (a watch while it runs, a
+   compare at start), it keeps the applied values and shows one card to the drive clients: "access settings changed
+   outside ymir: apply?". The first answer wins (as for any card of the host). Lanes have no drive client and never
+   see it. Allow applies the file; Deny writes the applied values back to the file. A file that does not parse keeps
+   the applied values.
+4. **Lanes.** A lane's full access comes from its parent at start; a lane cannot write (d) or call the user wire
+   methods.
 
 **The limit.** A local client of the server socket counts as the session's user
 (`server/src/host/host.zig:2001`: a local drive client may call the admin methods). Code that runs in `run{}` with
-the user's rights can connect to that socket, or edit `access.json` with a path that the word scan does not see,
-and answer "apply" by the same route. No check inside the server process is a boundary against such code: only an
-OS sandbox, a separate OS user or a container is. This design stops the model's tools and the visible run{} words;
-it does not stop a program written to escape. The docs state this.
+the user's rights can connect to that socket, write the database row or the file with a path the word scan does not
+see, and answer the card by the same route. No check inside the server is a boundary against such code: only an OS
+sandbox, a separate OS user or a container is. This design stops the model's tools and the visible run{} words; it
+does not stop a program written to escape. The docs state this.
 
 ### 1.9 Project keys that start a process
 
@@ -174,7 +195,7 @@ gate, a cloned repository could start a process on open through these routes:
 
 | Route | Where |
 |---|---|
-| `languages` (language servers, formatters) | `server/src/settings/table.zig:568` |
+| `languages` (formatters; language servers until the lsp cut) | `server/src/settings/table.zig:568` |
 | `checks`, `gate` (check commands) | `server/src/settings/table.zig:504`, `:505` |
 | `env` (for example `PATH`, `LD_PRELOAD` of every child) | `server/src/settings/table.zig:436` |
 | `roots_file` and `.ymir/roots.d` (library roots, run by bash) | `server/src/settings/table.zig:447`, `server/src/runner/process.zig:5210` |
@@ -187,31 +208,42 @@ gate, a cloned repository could start a process on open through these routes:
 The simplest rule: **a project or local key that starts a process is read only after one user confirmation per
 repository.** The table marks these keys with one field (`starts_process`); the routes without a key (Claude
 sources, workflow files, project MCP servers) ask the same confirmation. The confirmation is a card at the first use
-("this repository's settings start programs: allow?"), stored per canonical repository root in `access.json` (d),
-so a repository cannot confirm itself. Every other project key applies with no confirmation. This replaces the
-trust store, `/ymir-trust` and `--trust-save` with one list and one card. The MCP per-server trust bit stays, as it
-is per server, not per tree.
+("this repository's settings start programs: allow?"), stored per canonical repository root in (d), so a
+repository cannot confirm itself. Every other project key applies with no confirmation. This replaces the trust
+store, `/ymir-trust` and `--trust-save` with one list and one card. The MCP per-server trust bit stays, as it is per
+server, not per tree.
 
 ### 1.10 External agent CLIs
 
-Today the external agents get their limits from the OS sandbox and from Claude's own permission settings:
-
 | Lever | Where | After |
 |---|---|---|
-| Model proxy profile: hides the project, the state and the floor folders from the proxy process | `server/src/backend/child.zig:425-454` (model_proxy_profile) | gone with the sandbox |
-| Claude hide list from the floor | `server/src/runner/claude_catalog.zig:198-219` | gone with the sandbox |
-| agy argv `--dangerously-skip-permissions` | `server/src/backend/products.zig:179` | drop the flag; agy's permission requests go to the access module |
-| Claude permission JSON (deny and ask lists from the policy layers, `disableBypassPermissionsMode`) | `server/src/runner/claude_settings.zig:40-84` | built from the access module: (a) and (d) as deny entries, (b) and the user's asks as ask entries |
-| Claude permission prompt (`can_use_tool` over `--permission-prompt-tool stdio`) | `server/src/runner/claude.zig:1326` | answered by the access module for the tool input's paths and command words |
-| Claude untrusted sources (`--setting-sources user`, `--strict-mcp-config`) | `server/src/runner/claude.zig:182-185` | kept, keyed by the confirmation of section 1.9 |
+| Model proxy profile: hides the project, the state and the floor folders from the proxy process | `server/src/backend/child.zig:425-454` (model_proxy_profile) | gone with the sandbox (slice 4) |
+| A model proxy refuses to start without a working sandbox | `server/src/backend/child.zig:803` | removed (slice 4) |
+| Claude hide list from the floor | `server/src/runner/claude_catalog.zig:198-219` | gone with the sandbox (slice 4) |
+| agy argv `--dangerously-skip-permissions` | `server/src/backend/products.zig:179` | dropped (slice 3) |
+| agy guards of decision 12-04: allow `codemode`, deny every other tool; stop the child on the first native tool | `server/src/backend/session.zig:1465-1472`, `server/src/backend/products.zig:224-226` | kept as they are |
+| Claude permission JSON (deny and ask lists, `disableBypassPermissionsMode`) | `server/src/runner/claude_settings.zig:40-84` | built from the access module: (a) and (d) as deny entries, (b) and the user's asks as ask entries (slice 2) |
+| Claude permission prompt (`can_use_tool` over `--permission-prompt-tool stdio`) | `server/src/runner/claude.zig:1326` | answered by the access module for the tool input's paths and command words (slice 2) |
+| Claude untrusted sources (`--setting-sources user`, `--strict-mcp-config`) | `server/src/runner/claude.zig:182-185` | kept, keyed by the confirmation of 1.9 (slice 6) |
 
-What is lost, plainly: the OS no longer hides the floor folders from the external CLIs and the model proxy. Their
-file tools meet the access module through their permission requests; their shell tools meet only the word scan, as
-ymir's own run{} does. Decision 12-05 ([agy is a proxy](../lessons/decisions/agy-is-a-proxy-its-sandbox-equals-ymir-s-own.md))
-asks that agy get no more access than ymir's own runs. This holds: ymir's run{} also loses the OS sandbox, and both
-meet the same table. It no longer holds in the stronger sense that the OS enforced it. If agy cannot route its file
-reads through permission requests (to check in slice 3), agy runs only under full access, with a notice; the design
-keeps no OS profile for it alone. The user confirms this change to decision 12-05 before slice 6.
+**agy.** Decision 12-04 (`server/src/backend/products.zig:224-226`,
+[antigravity-permissions-review.md](antigravity-permissions-review.md)) makes agy a model proxy: ymir runs every
+tool through codemode. Its guards stay: `on_permission` allows only `codemode` and denies every other tool
+(`server/src/backend/session.zig:1465-1472`), and the session stops the child on the first native tool. The flag
+goes: the trace in [antigravity-permissions-review.md](antigravity-permissions-review.md) (lines 152-157, agy
+1.5.24, runs under `.ymir/local/runs/yw_6ec0dd9bd009df7c/agy-trace-*`) shows that without it agy asks before the
+codemode call and before a native `read_file` outside its workspace, so those asks reach the deny. It does not ask
+before a native `read_file` inside its workspace (the session folder); there the stop on the first native tool is
+the guard, as today.
+
+What is lost, plainly: the OS no longer hides the floor folders from the external CLIs and the model proxy. For
+agy, a native read inside its workspace can run before the stop; the workspace is the session folder, not a floor
+folder. Claude's file tools meet the access module through its permission JSON and `can_use_tool`; its shell tool
+meets only the word scan, as ymir's own run{} does. Decision 12-05
+([agy is a proxy](../lessons/decisions/agy-is-a-proxy-its-sandbox-equals-ymir-s-own.md)) asks that agy get no more
+access than ymir's own runs. This holds: ymir's run{} also loses the OS sandbox, and both meet the same table. It no
+longer holds in the stronger sense that the OS enforced it. The user confirms this change to decision 12-05 before
+slice 4.
 
 ### 1.11 Model-facing text
 
@@ -231,34 +263,34 @@ The `<security_policy>` block in the system text goes; the refusal lines explain
 
 ## 2. Inventory
 
-DELETE: goes away. COPY: slice 1 copies it into the access module; the original goes when its last importer does.
-CHANGE: stays, rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
+DELETE: goes away. COPY: slice 1 copies it into the access module; the original goes in slice 5. CHANGE: stays,
+rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
 
 ### 2.1 server/src/policy (21 071 lines, 202 tests) and the portability files (460 lines, 3 tests)
 
 | File | Lines | Tests | Guards | Mark |
 |---|---|---|---|---|
-| `action.zig` | 182 | 1 | action kinds | COPY (trimmed: read, write, exec, git), then DELETE |
-| `rules.zig` | 482 | 7 | glob and word matcher, `env_file` | COPY, then DELETE |
-| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY, then DELETE |
+| `action.zig` | 182 | 1 | action kinds | COPY (trimmed: read, write, exec, git) |
+| `rules.zig` | 482 | 7 | glob and word matcher, `star_match`, `glob_match`, `env_file` | COPY |
+| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY (run{} scan) |
+| `peer.zig` | 446 | 1 | cross-session admission (`cross_read`) | COPY the admission part (KEEP the behavior: decision 12-05, sessions read each other by default, a lock per project or session) |
+| `audit.zig` | 615 | 6 | `policy_event` rows; `write_credential_egress` | COPY the credential egress row only (1.2 (e)) |
+| `approval.zig` | 2 043 | 14 | the subagent approval chain; the credential egress card (`:1189`) | COPY the egress card only (1.2 (e)) |
 | `root.zig` | 47 | 0 | exports | DELETE |
 | `check.zig` | 2 289 | 0 | the one check, path locks, secret table, PowerShell scan | DELETE |
 | `check_test.zig` | 2 653 | 40 | tests of check.zig | DELETE |
 | `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths` | DELETE |
-| `gate.zig` | 1 700 | 0 | the gate | DELETE (a gate of about 200 lines in the access module) |
+| `gate.zig` | 1 700 | 0 | the gate, `search_excludes` | DELETE (a gate of about 200 lines in the access module) |
 | `gate_test.zig` | 1 959 | 43 | tests of gate.zig | DELETE |
 | `policy_test.zig` | 1 337 | 37 | layers, floor, rules | DELETE |
 | `prerun.zig` | 1 635 | 19 | the script pre-run check | DELETE |
-| `approval.zig` | 2 043 | 14 | the subagent approval chain | DELETE |
-| `audit.zig` | 615 | 6 | `policy_event` rows | DELETE (the card events in the session log stay) |
 | `bash.zig` | 1 814 | 10 | the bash intent parse | DELETE |
 | `inline_code.zig` | 1 154 | 12 | inline interpreter code refusal | DELETE |
 | `section.zig` | 457 | 12 | `<security_policy>` text | DELETE |
-| `peer.zig` | 446 | 1 | cross-session admission | DELETE |
 | `shell_flow.zig`, `shell_header.zig` | 456 | 0 | shell input flow | DELETE |
 | `server/src/policy_portability_test.zig`, `policy_portability_observe.zig` | 460 | 3 | portability | DELETE |
 
-All 21 531 lines and 205 tests go; the access module holds the 1 224 copied lines and 8 copied tests.
+All 21 531 lines and 205 tests go in slice 5; the access module holds about 1 600 copied lines.
 
 ### 2.2 Per-tool fences and walks outside policy
 
@@ -267,33 +299,27 @@ All 21 531 lines and 205 tests go; the access module holds the 1 224 copied line
 | `server/src/codemode/file_helpers.zig:604` outside | absolute, `..` or drive paths | DELETE |
 | `server/src/codemode/unified_edit.zig:995`, `:1094` | edit outside the project | DELETE |
 | `server/src/codemode/unified_read.zig:379`-`:407` | read{} relative to the root only | DELETE the fence |
-| `server/src/codemode/unified_grep.zig:361`-`:380` | grep{} root only | DELETE the fence; walk excludes from the module |
+| `server/src/codemode/unified_grep.zig:361`-`:380` | grep{} root only | DELETE the fence; per-entry and per-hit checks (1.6) |
+| `server/src/harness/files.zig:4187-4207` | rg and fff only with an exclude list | CHANGE: always, with per-hit checks |
 | `server/src/codemode/capability.zig:54` check, `:112` hidden, `:136` write | codemode io effects | CHANGE: call the module |
 | `server/src/codemode/capability.zig:148` env_secret | `os.getenv` of credential names | KEEP |
 | `server/src/subagent/start_scout.zig:778` outside_refusal, `:824` inside, `:834` outside | scout paths outside its roots | DELETE |
 | `server/src/runner/query_session.zig:387`, `:430` | `.unconfined` refusal | DELETE the refusal; keep the clean form |
 | `server/src/runner/coordination.zig:2912`, `:2986`, `:3096`; `server/src/runner/query_sql.zig:2637`, `:2662` | callers of the above | DELETE the refusal branches |
-| `server/src/lsp/client.zig:2999` | workspace symbols outside the project left out | CHANGE: walk excludes only |
-| `server/src/runner/symbols.zig:423` | symbols do not follow a link out | CHANGE: walk excludes |
-| `server/src/harness/read_defs.zig:1711` | defs folder outside the project | CHANGE: walk excludes |
-| `server/src/scout/file_query.zig:718`, `server/src/scout/repo_query.zig`, `server/src/scout/tree.zig` | root-relative walks | CHANGE: walk excludes |
+| `server/src/runner/symbols.zig:423` | symbols do not follow a link out | CHANGE: per-entry check |
+| `server/src/harness/read_defs.zig:1711` | defs folder outside the project | CHANGE: per-entry check |
+| `server/src/scout/file_query.zig:718`, `server/src/scout/repo_query.zig`, `server/src/scout/tree.zig` | root-relative walks | CHANGE: per-entry check |
 | `server/src/harness/files.zig:2580`, `:5549`; `server/src/agent/fold_file.zig:38` | file loads ask the gate | CHANGE: call the module |
 | `server/src/search/confine.zig` | safe open: no FIFO, link checks | KEEP the safe open; drop its use as a root fence |
-| `server/src/runner/runner.zig:5941` sandbox_command | the switch | CHANGE: `/ymir-access`, writes `access.json` |
+| `server/src/runner/runner.zig:5941` sandbox_command | the switch | CHANGE: `/ymir-access`, sent to the host |
 | `server/src/runner/runner.zig:5981` sandbox_level_command | levels | DELETE |
-| `server/src/runner/runner.zig:3341` store_secret_grant | grants into settings files | CHANGE: grants into `access.json` |
-| `server/src/lsp/client.zig:2590`, `server/src/agent/focus.zig:693`, `server/src/runner/runner.zig:8063`, `server/src/workflow/project_workflows.zig:179` | root choice, focus signal, lane worktree place, workflow source | KEEP (not fences) |
+| `server/src/runner/runner.zig:3341` store_secret_grant | grants into settings files | CHANGE: a host call |
+| `server/src/lsp/client.zig:2999`, `:2590` | workspace symbols outside the project; root choice | DELETE with the lsp cut (lesson 367) |
+| `server/src/agent/focus.zig:693`, `server/src/runner/runner.zig:8063`, `server/src/workflow/project_workflows.zig:179` | focus signal, lane worktree place, workflow source | KEEP (not fences) |
 
 ### 2.3 External agents
 
-| Place | Guards | Mark |
-|---|---|---|
-| `server/src/backend/child.zig:401-497` model_proxy_profile | OS hide list of the model proxy | DELETE (slice 6) |
-| `server/src/runner/claude_catalog.zig:190-219` | OS hide list of Claude | DELETE (slice 6) |
-| `server/src/backend/products.zig:179` | agy runs with `--dangerously-skip-permissions` | CHANGE: drop the flag (slice 3) |
-| `server/src/runner/claude_settings.zig:44` build | Claude deny and ask lists from the layers | CHANGE: from the module (slice 2) |
-| `server/src/runner/claude.zig:1319` control_request | Claude `can_use_tool` answered by the policy | CHANGE: the module answers (slice 2) |
-| `server/src/runner/claude.zig:182-185` | untrusted Claude sources | CHANGE: keyed by the 1.9 confirmation (slice 5) |
+See the table in 1.10.
 
 ### 2.4 Trust gate
 
@@ -320,20 +346,21 @@ All 21 531 lines and 205 tests go; the access module holds the 1 224 copied line
 
 41 files outside the folder import it: the run{} harness (`server/src/harness/bash.zig`,
 `server/src/harness/procs.zig`), the backend child and descriptor, lsp, MCP stdio, tool installs, checks, the runner
-and `server/src/vault/egress.zig` (it uses the host allowlist parse of `net.zig`).
+and `server/src/vault/egress.zig` (it uses the host allowlist parse of `net.zig`). `server/src/sandbox/profile.zig:14`
+imports `server/src/policy/bash.zig`, so the sandbox goes before the policy folder (slice 4 before slice 5).
 
 ## 3. Line counts
 
 | Area | Now | Removed | Added | After |
 |---|---|---|---|---|
 | server/src/policy and portability | 21 531 | 21 531 | 0 | 0 |
-| server/src/access (new: table, rules, run{} scan, walks, gate, config file, tests) | 0 | 0 | ~2 500 (1 224 copied, ~700 new code, ~550 new tests) | ~2 500 |
+| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 900 (~1 600 copied, ~700 new code, ~600 new tests) | ~2 900 |
 | server/src/sandbox (recommended: delete) | 7 702 | 7 702 | 0 | 0 |
 | settings/trust and its branches | ~1 870 | ~1 870 | ~120 | ~120 |
-| per-tool fences, external agents and caller wiring (49 policy and 41 sandbox importers) | n/a | ~3 000 to 5 000 (estimate) | ~400 | n/a |
+| per-tool fences, external agents and caller wiring (49 policy and 41 sandbox importers) | n/a | ~3 000 to 5 000 (estimate) | ~500 | n/a |
 
-Old access code: about 31.1k lines; after: about 2.6k plus caller wiring, about 92 % less. Each slice reports its
-real `git diff --stat`.
+Old access code: about 31.1k lines; after: about 3k plus caller wiring, about 90 % less. Each slice reports its real
+`git diff --stat`.
 
 ## 4. Sandbox for run{}: keep as opt-in, or delete
 
@@ -345,64 +372,79 @@ real `git diff --stat`.
 | What it gives | run{} writes held to the workspace; a host allowlist for run{}; the model proxy and Claude run with the floor hidden; a real boundary against code in run{} (section 1.8 limit) | none of these; section 1.10 states the loss for external agents |
 
 **Recommendation: delete `server/src/sandbox` entirely.** With the default off, few users turn it on, but every
-change to run{}, the backend child, lsp or MCP must keep both paths green on two OSes. A user who needs a real
-boundary runs ymir in a container, a VM or as a separate OS user, which covers every tool and costs ymir no code.
-The cost is the loss in sections 1.8 and 1.10; the user confirms it before slice 6.
+change to run{}, the backend child or MCP must keep both paths green on two OSes. A user who needs a real boundary
+runs ymir in a container, a VM or as a separate OS user, which covers every tool and costs ymir no code. The cost is
+the loss in sections 1.8 and 1.10; the user confirms it before slice 4.
 
 ## 5. Slices
 
-Each slice is green alone: red tests first, then `zig build check`, the named `-Dfilter` tests,
-`zig build diff_lint -Dbase=<base>` and `zig fmt` on the changed files. A test of removed behavior goes in the
-slice that removes the behavior; no test guards a removed name.
+Order: 1, 2, 3, 4, 5, 6, 7. Each slice is green alone: red tests first, then `zig build check`, the named
+`-Dfilter` tests, `zig build diff_lint -Dbase=<base>` and `zig fmt` on the changed files. A test of removed
+behavior goes in the slice that removes the behavior; no test guards a removed name. The lsp cut (lesson 367) is
+its own lane; it should land before slice 2. If it has not, slice 2 points `server/src/lsp/config.zig:12` at the
+access copy of `star_match` (one line) and the lsp rows of 2.2 go with the lsp cut.
 
-1. **Access module, no callers.** New `server/src/access/`: the secret table with paths and identities, (b), (c),
-   (d), the rule list and `access.json`, the run{} scan, `walk_excludes`, full access. It copies `rules.zig`,
-   `action.zig` and `shell_tokens.zig` and moves no file, so every importer still builds.
-   Tests (about 40): link, `..`, case, symlinked home, new file in a linked folder, link loop, hard link outside the
-   home (identity), `.env.example`; each (b) item and its near miss (`git push`, `rm -rf ./build`); rule order and
-   any deny; full access lifts (b), (c) and asks, not (a) or (d); a grant opens one path only; (d) refuses a write to
-   `access.json` under full access; a disk change of `access.json` is not applied until confirmed; the scan finds
-   redirects, here-docs and `grep -r ~`; `walk_excludes` of a fixture home.
+Each of the 49 files that import `server/src/policy` at base is named in one slice:
+
+| Slice | Importers it points at the access module or frees of policy |
+|---|---|
+| 2 | `server/src/agent/agent.zig`, `agent_test.zig`, `fold_file.zig`, `fold_outline.zig`, `fold_regions.zig`, `guide_phase.zig`; `server/src/checks/config.zig:8` and `server/src/codemode/checks_config.zig:145` (`star_match`); `server/src/harness/library_roots.zig:8` (`glob_match`); `server/src/lsp/config.zig:12` (if still there); `server/src/codemode/capability.zig`, `codemode.zig`, `codemode_test.zig`, `helpers_test.zig`, `stream.zig` and `server/src/settings/table.zig:6` (`Mode` goes); `server/src/harness/files.zig`, `files_test.zig`; `server/src/host/peer.zig:11` and `server/src/runner/db_read.zig:5` (`cross_read`, kept, from the access copy); `server/src/mcp/http.zig:19`, `:520` (the egress entry, 1.2 (e)); `server/src/runner/agent.zig`, `claude.zig`, `claude_settings.zig`, `claude_settings_test.zig`, `claude_test.zig`, `codemode_text_golden_test.zig`, `coordination.zig`, `data_calls_test.zig`, `finds.zig`, `handoff_composition_test.zig`, `process.zig`, `query_sql.zig`, `runner.zig`, `runner_test.zig`, `session_catalog.zig`, `session_catalog_test.zig`; `server/src/scout/inventory_server.zig`; `server/src/subagent/link.zig:12`, `query.zig`, `requests.zig:17`, `run.zig`, `tools.zig`, `tools_test.zig` |
+| 4 | `server/src/sandbox/profile.zig:14` (deleted), `server/src/backend/child.zig:32`, `:425` and `server/src/runner/claude_catalog.zig:13`, `:198` (`floor_paths`, deleted with the hide lists) |
+| 5 | `server/src/root.zig:92`, `server/src/policy_portability_observe.zig` (deleted with the folder) |
+
+1. **Access module, no callers.** New `server/src/access/`: the secret table with paths, name patterns and
+   identities, (b), (c), (d) with the host config row and file, the rule list, the run{} scan, `check_path` and
+   `rg_globs`, the full-access value, the peer admission and the egress entry. It copies `rules.zig`, `action.zig`,
+   `shell_tokens.zig` and the parts of `peer.zig`, `audit.zig` and `approval.zig` named in 2.1, and moves no file,
+   so every importer still builds.
+   Tests (about 45): link, `..`, case, symlinked home, new file in a linked folder, link loop, hard link outside the
+   home (identity), `.env`, `.netrc` and `.env.example` in any folder; each (b) item and its near miss
+   (`git push`, `rm -rf ./build`); rule order and any deny; full access lifts (b), (c) and asks, not (a), (d) or
+   (e); a grant opens one path only; (d) refuses a write to `access.json` under full access; a file that differs
+   from the applied row is not applied until confirmed, and Deny writes the row back; the scan finds redirects,
+   here-docs and `grep -r ~`; `rg_globs` of a fixture home.
    Removed: 0. Check: `zig build test -Dfilter="access:"`.
-2. **The gate switch.** The agent gate, the codemode pre-run and io, harness file loads, the fold, run{}, Claude's
-   permission JSON and `can_use_tool` call the module, not `server/src/policy/check.zig`. Asks: the main card; a
-   lane's ask is a deny. Lane full access comes from the parent's grant at start. `/ymir-access`, grants and rules
-   write `access.json`; the `rules`, `secret_grants`, `policy_grants` and `sandbox` keys leave the settings table.
+2. **The gate switch.** Every slice 2 importer in the table above calls the access module, not
+   `server/src/policy`. The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main
+   card; a lane's ask is a deny. `/ymir-access`, grants and rules go to the host. The `rules`, `secret_grants` and
+   `policy_grants` keys leave the settings table; the `sandbox` key stays until slice 4, because
+   `server/src/sandbox/admission.zig:76` reads it: until then `/ymir-access full` also writes `sandbox` off, as
+   `/ymir-sandbox off` does now.
    Tests added: lane ask is a deny with the parent line; a lane without the grant has no full access; a lane with a
-   parent grant has it; a grant card's Allow opens one path; run{} of `cat ~/.ssh/id` is refused; run{} writing
-   `access.json` is refused under full access; a project `rules` key is ignored with a notice; Claude's settings JSON
-   lists the floor. Tests deleted: the caller tests of the old gate's behavior (prerun, approval chain, modes,
-   roles, `<security_policy>`, inline code) in `server/src/agent/agent_test.zig`, `server/src/runner/runner_test.zig`,
-   `server/src/runner/process.zig`, `server/src/codemode/codemode_test.zig`, `server/src/settings/layers.zig`,
-   `server/src/subagent/tools_test.zig`, `server/src/runner/claude_settings_test.zig`; each is listed by name in the
-   commit. Removed: about 1 500 lines of wiring and tests. Check: `access:`, codemode, runner, agent and settings
+   parent grant has it; a grant card's Allow opens one path; a user Allow in one session reaches a second session's
+   runner with no card there; run{} of `cat ~/.ssh/id` is refused; run{} writing `access.json` is refused under full
+   access; a project `rules` key is ignored with a notice; Claude's settings JSON lists the floor; cross-session
+   reads keep `cross_read`; the egress card still shows. Tests deleted: the caller tests of the old gate's behavior
+   (prerun, approval chain, modes, roles, `<security_policy>`, inline code) in the slice 2 test files of the table;
+   each is listed by name in the commit. Removed: about 1 500 lines. Check: `access:`, codemode, runner, agent,
+   subagent, host and settings filters.
+3. **Fences and walks.** Delete the section 2.2 fences; every walker applies 1.6; agy drops
+   `--dangerously-skip-permissions`. Tests added: read{}, grep{}, query{}, edit{}, write{}, git and scout on an
+   absolute path outside the project succeed; each refuses `~/.ssh/config` with the same line; the walk fixture of
+   1.6 for builtin, fff, rg, query, scout and symbols; agy's argv has no skip flag. Tests deleted:
+   `server/src/codemode/unified_read.zig` "confinement rejection", the outside cases of
+   `server/src/codemode/file_helpers_test.zig`, the link test of `server/src/runner/symbols.zig`, the out-of-project
+   case of `server/src/subagent/tools_test.zig`. Removed: about 600 lines. Check: codemode, scout, runner and backend
    filters.
-3. **Fences and walks.** Delete the section 2.2 fences; every walker takes `walk_excludes`; agy drops
-   `--dangerously-skip-permissions` and its permission requests go to the module (or agy needs full access, 1.10).
-   Tests added: read{}, grep{}, query{}, edit{}, write{}, lsp, git and scout on an absolute path outside the project
-   succeed; each refuses `~/.ssh/config` with the same line; the walk fixture of 1.6 for builtin, fff, rg, query,
-   scout and symbols. Tests deleted: `server/src/codemode/unified_read.zig` "confinement rejection",
-   the outside cases of `server/src/codemode/file_helpers_test.zig`, the outside count of
-   `server/src/lsp/lsp_test.zig`, the link test of `server/src/runner/symbols.zig`, the out-of-project case of
-   `server/src/subagent/tools_test.zig`. Removed: about 600 lines. Check: codemode, scout, lsp, runner filters.
-4. **Delete policy.** After slices 2 and 3 no file imports `server/src/policy`; a search proves it. Delete the
+4. **Delete sandbox.** After the user confirms 1.8, 1.10 and the change to decision 12-05. The allowlist parse moves
+   to the vault; the model proxy and Claude hide lists go; the start refusal at `server/src/backend/child.zig:803`
+   goes; the `sandbox` key leaves the settings table. Tests added: run{} runs unwrapped; the model proxy starts with
+   no OS profile. Tests deleted: the 82 in the folder and the sandbox tests of `server/src/backend/child.zig`,
+   `server/src/harness/procs_test.zig`, `server/src/runner/runner_test.zig`. Removed: 7 702 plus about 1 500 lines
+   of wiring. Check: `zig build check`, runner and backend filters.
+5. **Delete policy.** A search proves that no file imports `server/src/policy` but the slice 5 rows. Delete the
    folder and the portability files. Tests deleted: the 205 in those files. Removed: 21 531 lines. Check:
    `zig build check`, `zig build verify_table -Dbase=<base>`.
-5. **Trust to one confirmation.** The `starts_process` field and the card of 1.9; delete the trust store,
-   `/ymir-trust` and `--trust-save`. Tests added: a project `languages` entry starts no server before the
-   confirmation and starts it after; a project hook in Claude's project settings does not load before it; the
-   confirmation is stored in `access.json` and a repository's own file cannot add it. Tests deleted: the 21 in
-   `server/src/settings/trust.zig` and the trust cases of `server/src/settings/files.zig`. Removed: about 1 800 lines.
-   Check: settings and runner filters.
-6. **Delete sandbox.** After the user confirms 1.8, 1.10 and the change to decision 12-05. The allowlist parse moves
-   to the vault; the model proxy and Claude hide lists go. Tests added: run{} runs unwrapped; the model proxy starts
-   with no OS profile. Tests deleted: the 82 in the folder and the sandbox tests of `server/src/backend/child.zig`,
-   `server/src/harness/procs_test.zig`, `server/src/runner/runner_test.zig`. Removed: 7 702 plus about 1 500 lines of
-   wiring. Check: `zig build check`, runner and backend filters.
+6. **Trust to one confirmation.** The `starts_process` field and the card of 1.9; delete the trust store,
+   `/ymir-trust` and `--trust-save`. Tests added: a project `checks` entry runs nothing before the confirmation and
+   runs after it; a project hook in Claude's project settings does not load before it; the confirmation is stored
+   in (d) and a repository's own file cannot add it. Tests deleted: the 21 in `server/src/settings/trust.zig` and
+   the trust cases of `server/src/settings/files.zig`. Removed: about 1 800 lines. Check: settings and runner
+   filters.
 7. **Docs.** [how-ymir-works.md](../how-ymir-works.md#6-policy) section 6 rewritten as "Access"; the security doc;
    the settings table. Check: `zig build doc_check`.
 
-Slices 4, 5 and 6 are independent after slice 3; shared files (`server/src/runner/runner.zig`,
+Slice 6 is independent after slice 2. Shared files (`server/src/runner/runner.zig`,
 `server/src/runner/session_catalog.zig`, `server/src/settings/table.zig`) need care in parallel lanes.
 
 ## 6. The full-access lane yw_4cdc496f04713cc1
@@ -413,7 +455,7 @@ grep and edit reach outside the root, and each outside path meets the hidden-pat
 
 In the new model reads and writes are free in every session, so `confined` has no meaning left. Keep:
 
-- the idea of one access value per session, set only by the user: slice 1 owns it as the full-access switch;
+- the idea of one access value per session, set only by the user: slice 2 owns it as the full-access switch;
 - its tests of outside reads and edits: they move into slice 3.
 
 **Recommendation:** do not merge the lane. Its plumbing into `unified_read`, `unified_grep` and `unified_edit` is
@@ -423,11 +465,11 @@ deleted again in slice 3. Close it with a pointer to this design.
 
 - **Secret reach.** A file that the table, the mode detection and the identity set miss is readable, and the model
   can send it out through run{}, `http{}` or an MCP tool.
-- **Code in run{}.** No OS sandbox: a program in run{} can read keys, edit `access.json` or drive the server socket
-  (section 1.8). The word scan is best effort.
+- **Code in run{}.** No OS sandbox: a program in run{} can read keys, write (d) or drive the server socket (section
+  1.8). The word scan is best effort.
 - **External agents.** No OS hiding for the model proxy and Claude (section 1.10).
 - **One place, one bug.** A fault in the access module opens every tool. Slice 1 covers each path form; slice 3
-  runs each tool against the same table.
+  runs each tool and walker against the same table.
 - **Check to open race.** A link changed after the check must not redirect the open: the safe open of
   `server/src/search/confine.zig` plus the identity check on the opened handle.
 - **Names on macOS and Windows.** Case-insensitive file systems, Windows short names (`PROGRA~1`), junctions,
@@ -443,21 +485,34 @@ deleted again in slice 3. Close it with a pointer to this design.
 
 1. One module decides access; a search for path checks outside `server/src/access/` finds only KEEP rows.
 2. One secret table; the Claude permission JSON, the run{} scan and the walks read it.
-3. The slice 1 tests cover link, `..`, case, symlinked home, new file in a linked folder, link loop, hard link and
-   full access.
+3. The slice 1 tests cover link, `..`, case, symlinked home, new file in a linked folder, link loop, hard link, name
+   patterns and full access.
 4. Full access lifts (b), (c) and user asks only; nothing lifts (d); only a user grant of one path lifts (a).
-5. No disk change of `access.json` takes effect without a user wire call or a confirmation.
-6. Every walker takes `walk_excludes`; the walk fixture passes for each backend.
-7. Every project key that starts a process has `starts_process`; the confirmation is stored only in `access.json`.
-8. Each slice is green alone; no test names a removed symbol; deleted tests are listed per commit.
+5. Only the host reads or writes (d); runners get it over the socket pair; a disk change applies only after the
+   host's card; the full-access switch is in session memory only.
+6. No walker returns a path that `check_path` denies; the walk fixture passes for each backend.
+7. Every project key that starts a process has `starts_process`; the confirmation is stored only in (d).
+8. Each slice is green alone; each policy importer is named in one slice; no test names a removed symbol; deleted
+   tests are listed per commit.
 9. The refusal texts follow the model text reference; the goldens change in the same commit.
 
-## 9. Review yw_95f7715394ef677c: blockers and answers
+## 9. Reviews: blockers and answers
+
+Review yw_95f7715394ef677c:
 
 | Blocker | Answer |
 |---|---|
-| 1. Self-escalation through settings files re-read on change | (d) access config, never lifted; one file; no silent reload; the socket limit stated (1.2, 1.8) |
-| 2. External agent levers missing; agy skips permissions; decision 12-05 | rows in 2.3; slice work in slices 2, 3, 5, 6; the loss and the 12-05 change stated (1.10) |
-| 3. Hard-link claim false; wide walks | the mode detection scoped to home dot entries; an identity set for hard links; one walk rule and one place with a test; run{} ancestor words best effort (1.2, 1.5, 1.6) |
+| 1. Self-escalation through settings files read again on change | (d) access config, never lifted; owned by the host; the socket limit stated (1.2, 1.8) |
+| 2. External agent levers missing; agy skips permissions; decision 12-05 | the table in 1.10; the loss and the 12-05 change stated |
+| 3. Hard-link claim false; wide walks | mode detection scoped to home dot entries; an identity set for hard links; one walk rule with a test; run{} ancestor words best effort (1.2, 1.5, 1.6) |
 | 4. Untrusted tree drops all non-security keys; process keys not listed | every route listed; one `starts_process` rule and one confirmation per repository (1.9) |
-| 5. Slice order | slice 1 copies, moves nothing; the gate switch before the fences; per-tool tests with the fences; caller tests with the slice that removes the behavior; the project rules test when the list goes live (slice 2); new tests for lane ask, lane full access, grant, state lock, config lock and the run{} scan (5) |
+| 5. Slice order | slice 1 copies and moves nothing; per-tool tests with the fences; caller tests with the slice that removes the behavior; new tests for lane ask, lane full access, grant, state lock, config lock and the run{} scan (5) |
+
+Re-review yw_01a0cf39c2469581:
+
+| Blocker | Answer |
+|---|---|
+| 1. (d) does not fit one runner per session; read once at start is a silent load; switch per session vs user file | the host owns (d) in memory, a database row and the mirror file; runners get it over the socket pair and never read the file; a disk change shows one host card, first answer wins, lanes never see it; the switch lives in session memory only (1.2, 1.4, 1.8, 8.5) |
+| 2. agy: permission requests to the module and the full-access fallback are wrong | both dropped; the 12-04 guards stay (allow codemode, deny others, stop on the first native tool); the flag goes with the trace cited; slice 4 removes the start refusal at `server/src/backend/child.zig:803` (1.10) |
+| 3. Walk excludes are folders only | one rule, no walker returns a denied path: per-entry checks for the builtin walk, rg globs for names and folders as a prefilter, a per-hit check for rg and fff; the fixture has `.env`, `.netrc` and `.env.example` (1.6) |
+| 4. Slice 4 not green alone | order sandbox before policy; each of the 49 importers named in one slice; the `sandbox` key leaves in slice 4; cross-session admission kept (decision 12-05) from an access copy; the credential egress card stays in the critical set, its form deferred to `docs/design/vault-lean.md`; the lsp cut goes before slice 2 or slice 2 repoints its one import (5) |
