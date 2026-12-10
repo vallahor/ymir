@@ -20,7 +20,6 @@ const types = @import("types.zig");
 const store = @import("store.zig");
 const redact = @import("redact.zig");
 const handles = @import("handles.zig");
-const sandbox_net = @import("../sandbox/net.zig");
 
 /// Maximum length of a sanitized `Accept-Encoding` header value (`"gzip, deflate, identity"`).
 pub const ACCEPT_ENCODING_BYTES_MAX: usize = 32;
@@ -348,12 +347,41 @@ pub fn ip_addresses_equal(a: Io.net.IpAddress, b: Io.net.IpAddress) bool {
     }
 }
 
+fn is_internal4(b: [4]u8) bool {
+    if (b[0] == 0 or b[0] == 10 or b[0] == 127) return true;
+    if (b[0] == 169 and b[1] == 254) return true;
+    if (b[0] == 172 and (b[1] & 0xf0) == 16) return true;
+    if (b[0] == 192 and b[1] == 168) return true;
+    if (b[0] == 100 and (b[1] & 0xc0) == 64) return true;
+    if (b[0] >= 224) return true;
+    return false;
+}
+
+/// Core internal IP classifier: loopback, RFC1918 private, link-local, unique-local, CGNAT,
+/// unspecified, multicast, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+fn is_internal(address: Io.net.IpAddress) bool {
+    switch (address) {
+        .ip4 => |ip4| return is_internal4(ip4.bytes),
+        .ip6 => |ip6| {
+            const b = ip6.bytes;
+            // IPv4-mapped ::ffff:a.b.c.d.
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+                return is_internal4(b[12..16].*);
+            }
+            if (std.mem.allEqual(u8, b[0..15], 0) and (b[15] == 0 or b[15] == 1)) return true;
+            if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) return true; // fe80::/10
+            if ((b[0] & 0xfe) == 0xfc) return true; // fc00::/7
+            if (b[0] == 0xff) return true; // multicast
+            return false;
+        },
+    }
+}
+
 /// Returns true if `addr` is loopback, private, link-local, unique-local, CGNAT, unspecified,
 /// multicast, IPv4-mapped/compatible internal IPv6, NAT64-wrapped internal IPv4, or cloud
-/// metadata (`169.254.169.254`, `fd00:ec2::254`). Delegates core classification to
-/// `server/src/sandbox/net.zig`.
+/// metadata (`169.254.169.254`, `fd00:ec2::254`).
 pub fn is_internal_ip(addr: Io.net.IpAddress) bool {
-    if (sandbox_net.is_internal(addr)) return true;
+    if (is_internal(addr)) return true;
     switch (addr) {
         .ip4 => |ip4| {
             const b = ip4.bytes;
@@ -1809,8 +1837,33 @@ test "vault egress: strict ports, extended internal IPs, literal-IP pinning, q=0
         const parsed = parse_ip_literal(ip_str) orelse return error.TestUnexpectedResult;
         try testing.expect(is_internal_ip(parsed));
     }
-    // Public IP remains allowed.
-    try testing.expect(!is_internal_ip(public_ip()));
+    // Core loopback, RFC1918, link-local, CGNAT, multicast, and IPv6 internal ranges.
+    const core_internal_ips = [_][]const u8{
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "100.64.0.1",
+        "224.0.0.1",
+        "::1",
+        "::",
+        "fe80::1",
+        "fd00::1",
+        "::ffff:127.0.0.1",
+        "ff02::1",
+    };
+    for (core_internal_ips) |ip_str| {
+        const parsed = parse_ip_literal(ip_str) orelse return error.TestUnexpectedResult;
+        try testing.expect(is_internal_ip(parsed));
+    }
+    // Public IPs remain allowed (including just outside RFC1918 and CGNAT).
+    for ([_][]const u8{ "93.184.216.34", "172.32.0.1", "100.128.0.1", "2606:4700::1111" }) |ip_str| {
+        const parsed = parse_ip_literal(ip_str) orelse return error.TestUnexpectedResult;
+        try testing.expect(!is_internal_ip(parsed));
+    }
 
     // 5. Literal-IP target pinning: resolved_ips must match the exact literal IP.
     const literal_pub_rule: types.HostRule = .{ .host = "93.184.216.34", .port = 443 };

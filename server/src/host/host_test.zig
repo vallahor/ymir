@@ -1410,7 +1410,7 @@ fn expect_subagent_model(input: SubagentModelInput) SubagentModelError!void {
     } });
     for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
     if (input == .one_shot) {
-        const git = @import("../subagent/risk_review.zig").git;
+        const git = @import("../subagent/git_exec.zig").git;
         const config = try git(arena, io, root, &.{ "config", "core.hooksPath", "/dev/null" });
         try testing.expect(config != null);
         const commit = try git(arena, io, root, &.{

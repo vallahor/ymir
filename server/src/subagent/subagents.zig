@@ -11,6 +11,7 @@ pub const planner = @import("planner.zig");
 pub const backlog = @import("backlog.zig");
 pub const commitments = @import("commitments.zig");
 pub const risk_review = @import("risk_review.zig");
+pub const git_exec = @import("git_exec.zig");
 pub const git_facts = @import("git_facts.zig");
 pub const result = @import("result.zig");
 pub const changes = @import("changes.zig");

@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const action = @import("action.zig");
+const glob_util = @import("../platform/glob.zig");
 const Kind = action.Kind;
 const Decision = action.Decision;
 const Layer = action.Layer;
@@ -175,14 +176,8 @@ pub const Glob = struct {
 };
 
 /// How a path matcher compares letters.
-const Case = enum { exact, any };
-
-fn same_byte(comptime case: Case, a: u8, b: u8) bool {
-    return switch (case) {
-        .exact => a == b,
-        .any => std.ascii.toLower(a) == std.ascii.toLower(b),
-    };
-}
+const Case = glob_util.Case;
+const same_byte = glob_util.same_byte;
 
 /// `"exec git push *"` -> exec, `"git push *"`. Null: no kind word, or no pattern.
 pub fn parse_target(text: []const u8) ?Target {
@@ -203,57 +198,8 @@ pub fn write_text(w: *std.Io.Writer, rule: *const Rule) std.Io.Writer.Error!void
     });
 }
 
-/// `*` is any text (also none); every other byte is itself. The classic one-backtrack loop:
-/// a later star replaces an earlier one, so the work is at most `pattern.len * text.len`.
-pub fn star_match(pattern: []const u8, text: []const u8) bool {
-    return star_match_case(.exact, pattern, text);
-}
-
-fn star_match_case(comptime case: Case, pattern: []const u8, text: []const u8) bool {
-    var p: usize = 0;
-    var t: usize = 0;
-    var star: ?usize = null;
-    var mark: usize = 0;
-    const steps_max = (pattern.len + 1) * (text.len + 1) + 1;
-    var steps: usize = 0;
-    while (t < text.len) : (steps += 1) {
-        assert(p <= pattern.len);
-        if (steps > steps_max) return false;
-        if (p < pattern.len and pattern[p] == '*') {
-            star = p;
-            p += 1;
-            mark = t;
-        } else if (p < pattern.len and same_byte(case, pattern[p], text[t])) {
-            p += 1;
-            t += 1;
-        } else if (star) |at| {
-            assert(at < pattern.len);
-            assert(mark <= t);
-            p = at + 1;
-            mark += 1;
-            t = mark;
-        } else return false;
-    }
-    while (p < pattern.len and pattern[p] == '*') p += 1;
-    return p == pattern.len;
-}
-
-/// `a|b*|c` against one word.
-pub fn alternatives_match(pattern: []const u8, text: []const u8) bool {
-    return alternatives_match_case(.exact, pattern, text);
-}
-
-fn alternatives_match_case(comptime case: Case, pattern: []const u8, text: []const u8) bool {
-    var start: usize = 0;
-    var at: usize = 0;
-    while (at <= pattern.len) : (at += 1) {
-        if (at < pattern.len and pattern[at] != '|') continue;
-        assert(start <= at);
-        if (star_match_case(case, pattern[start..at], text)) return true;
-        start = at + 1;
-    }
-    return false;
-}
+pub const star_match = glob_util.star_match;
+pub const alternatives_match = glob_util.alternatives_match;
 
 /// Exec: word by word, a final `*` matches the rest (also no rest).
 pub fn exec_match(pattern: []const u8, target: []const u8) bool {
@@ -286,73 +232,9 @@ pub fn words_match(pattern: []const u8, target: []const u8) bool {
     return true;
 }
 
-fn is_separator(byte: u8) bool {
-    return byte == '/' or byte == '\\';
-}
-
-/// The end of the segment that starts at `start`: the next separator, or the text's end.
-fn segment_end(text: []const u8, start: usize) usize {
-    assert(start <= text.len);
-    var end = start;
-    while (end < text.len and !is_separator(text[end])) end += 1;
-    assert(end <= text.len);
-    return end;
-}
-
-/// A path glob against a path, segment by segment: `**` is any count of segments (also
-/// none), `*` any text inside one segment, `a|b` alternatives inside one segment. `/` and `\`
-/// both separate, so one pattern serves Windows paths. One backtrack point, as in
-/// `star_match`, at segment level.
-pub fn glob_match(pattern: []const u8, path: []const u8) bool {
-    return glob_match_case(.exact, pattern, path);
-}
-
-fn glob_match_case(comptime case: Case, pattern: []const u8, path: []const u8) bool {
-    var p: usize = 0;
-    var s: usize = 0;
-    var star_p: ?usize = null;
-    var star_s: usize = 0;
-    const steps_max = (pattern.len + 2) * (path.len + 2);
-    var steps: usize = 0;
-    while (s <= path.len) : (steps += 1) {
-        if (steps > steps_max) return false;
-        if (p <= pattern.len) {
-            const p_end = segment_end(pattern, p);
-            const segment = pattern[p..p_end];
-            if (std.mem.eql(u8, segment, "**")) {
-                // A final `**` takes every remaining segment.
-                if (p_end == pattern.len) return true;
-                p = p_end + 1;
-                star_p = p;
-                star_s = s;
-                continue;
-            }
-            const s_end = segment_end(path, s);
-            if (alternatives_match_case(case, segment, path[s..s_end])) {
-                p = p_end + 1;
-                s = s_end + 1;
-                continue;
-            }
-        }
-        if (star_p) |at| {
-            assert(at <= pattern.len);
-            assert(star_s <= s);
-            star_s = segment_end(path, star_s) + 1;
-            s = star_s;
-            p = at;
-            continue;
-        }
-        return false;
-    }
-    // The path is used up: the rest of the pattern may only be `**` segments.
-    while (p <= pattern.len) : (steps += 1) {
-        if (steps > steps_max) return false;
-        const p_end = segment_end(pattern, p);
-        if (!std.mem.eql(u8, pattern[p..p_end], "**")) return false;
-        p = p_end + 1;
-    }
-    return true;
-}
+const is_separator = glob_util.is_separator;
+pub const glob_match = glob_util.glob_match;
+const glob_match_case = glob_util.glob_match_case;
 
 /// A `.env*` file that is not a sample (`.example`, `.sample`, `.template`, `.dist`), in any
 /// case.

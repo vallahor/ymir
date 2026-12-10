@@ -38,9 +38,7 @@ pub const REPORT_MAX = 2000;
 const DIFF_LINES_MAX = 10_000;
 /// Paths shown per reason kind; the rest are counted.
 const SHOWN_MAX = 3;
-const GIT_OUTPUT_MAX = 1 << 20;
-const GIT_TIMEOUT_MS = 10_000;
-const GIT_ARGS_MAX = 8;
+pub const git = @import("git_exec.zig").git;
 /// Head reads at once of one project's held reviews; more reviews wait for a free read.
 pub const HEAD_READS_MAX = 4;
 /// Bytes of a git object name: a SHA-256 name has 64 hex digits.
@@ -520,38 +518,6 @@ fn head_read_run(context: *anyopaque) void {
 fn trimmed(text: ?[]const u8) ?[]const u8 {
     const value = std.mem.trim(u8, text orelse return null, " \t\r\n");
     return if (value.len == 0) null else value;
-}
-
-/// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
-pub fn git(
-    arena: Allocator,
-    io: Io,
-    cwd: []const u8,
-    args: []const []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    var argv: [GIT_ARGS_MAX + 3][]const u8 = undefined;
-    assert(args.len <= GIT_ARGS_MAX);
-    argv[0..3].* = .{ "git", "-C", cwd };
-    @memcpy(argv[3..][0..args.len], args);
-    const timeout: Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(GIT_TIMEOUT_MS),
-        .clock = .awake,
-    } };
-    const result = std.process.run(arena, io, .{
-        .argv = argv[0 .. 3 + args.len],
-        .stdout_limit = .limited(GIT_OUTPUT_MAX),
-        .stderr_limit = .limited(GIT_OUTPUT_MAX),
-        .timeout = timeout.toDeadline(io),
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => {
-            // Keep the request: the task's next cancelation point sees it too.
-            io.recancel();
-            return null;
-        },
-        else => return null,
-    };
-    return if (result.term.success()) result.stdout else null;
 }
 
 /// The length of the first `max` bytes of `text`, cut back to the start of a character.

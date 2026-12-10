@@ -1,13 +1,13 @@
 //! The git facts of a subagent's checkout at done{}: its HEAD, its branch, the base (the branch
 //! of the repository's main checkout), the commits ahead of and behind the base, and the count
 //! of uncommitted files. They go with the result line and the run row. Each
-//! read is one git command with the timeout and the output limit of `risk_review.git`; a fact
+//! read is one git command with the timeout and the output limit of `git_exec.git`; a fact
 //! that git does not give stays unknown (null), and the done{} goes on without it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const risk_review = @import("risk_review.zig");
+const git_exec = @import("git_exec.zig");
 
 /// Bytes of a branch name kept; a longer name is not kept.
 pub const NAME_MAX = 256;
@@ -68,7 +68,7 @@ pub fn read_with_base(
     const own_args = [_][]const u8{
         "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD",
     };
-    const own = (try risk_review.git(arena, io, cwd, &own_args)) orelse return null;
+    const own = (try git_exec.git(arena, io, cwd, &own_args)) orelse return null;
     var own_lines = std.mem.tokenizeAny(u8, own, "\r\n");
     const common = own_lines.next() orelse return null;
     const head = own_lines.next() orelse return null;
@@ -83,7 +83,7 @@ pub fn read_with_base(
         } else {
             const range = try arena.print("{s}...HEAD", .{base_commit});
             const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
-            if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
+            if (try git_exec.git(arena, io, cwd, &count_args)) |counts| {
                 var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
                 facts.behind = count_of(fields.next());
                 facts.ahead = count_of(fields.next());
@@ -96,7 +96,7 @@ pub fn read_with_base(
     } else {
         const git_dir = try arena.print("--git-dir={s}", .{common});
         const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
-        if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
+        if (try git_exec.git(arena, io, cwd, &main_args)) |main| {
             var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
             const base_head = main_lines.next() orelse "";
             facts.base = name_of(main_lines.next());
@@ -105,7 +105,7 @@ pub fn read_with_base(
                 diff_base = base_head;
                 const range = try arena.print("{s}...HEAD", .{base_head});
                 const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
-                if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
+                if (try git_exec.git(arena, io, cwd, &count_args)) |counts| {
                     var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
                     facts.behind = count_of(fields.next());
                     facts.ahead = count_of(fields.next());
@@ -118,7 +118,7 @@ pub fn read_with_base(
         }
     }
     var untracked: std.ArrayList([]const u8) = .empty;
-    if (try risk_review.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
+    if (try git_exec.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
         // The output is at most the git output limit: the count is bounded by it.
         var lines = std.mem.tokenizeAny(u8, status, "\r\n");
         var dirty: u32 = 0;
@@ -139,9 +139,9 @@ pub fn read_with_base(
     }
     var file_list: std.ArrayList([]const u8) = .empty;
     const numstat = if (diff_base.len > 0)
-        try risk_review.git(arena, io, cwd, &.{ "diff", "--numstat", diff_base })
+        try git_exec.git(arena, io, cwd, &.{ "diff", "--numstat", diff_base })
     else
-        try risk_review.git(arena, io, cwd, &.{ "diff", "--numstat" });
+        try git_exec.git(arena, io, cwd, &.{ "diff", "--numstat" });
     if (numstat) |stats| {
         var add: u32 = 0;
         var del: u32 = 0;
@@ -229,7 +229,7 @@ fn commits_in_order(
     reverse: bool,
 ) error{OutOfMemory}![]const Commit {
     if (cwd.len == 0 or max == 0) return &.{};
-    const branch_out = (try risk_review.git(
+    const branch_out = (try git_exec.git(
         arena,
         io,
         cwd,
@@ -244,7 +244,7 @@ fn commits_in_order(
         &.{ "log", "--reverse", "--format=%H\x1f%ct\x1f%s", limit_arg, range }
     else
         &.{ "log", "--format=%H\x1f%ct\x1f%s", limit_arg, range };
-    const out = (try risk_review.git(arena, io, cwd, argv)) orelse return &.{};
+    const out = (try git_exec.git(arena, io, cwd, argv)) orelse return &.{};
     var commits: std.ArrayList(Commit) = .empty;
     var lines = std.mem.tokenizeAny(u8, out, "\r\n");
     while (lines.next()) |line| {

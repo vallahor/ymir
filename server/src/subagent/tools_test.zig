@@ -2506,7 +2506,7 @@ test "subagents tools: start defaults to a managed tree only in a checkout with 
     const root = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
     rig.coordinator.io = io;
     rig.coordinator.caller.cwd = root;
-    const git = @import("risk_review.zig").git;
+    const git = @import("git_exec.zig").git;
     if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
@@ -3038,7 +3038,7 @@ test "reviewer start: no worktree and cwd follows target tree" {
     const root = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
     rig.coordinator.io = io;
     rig.coordinator.caller.cwd = root;
-    const git = @import("risk_review.zig").git;
+    const git = @import("git_exec.zig").git;
     if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
@@ -3270,7 +3270,7 @@ test "reviewer start: workflow reviews earlier workflow run across worktrees and
     );
     const wt_c1 = try std.fs.path.join(arena, &.{ proj, ".ymir", "local", "worktrees", "yw_c1" });
 
-    const git = @import("risk_review.zig").git;
+    const git = @import("git_exec.zig").git;
     if (try git(arena, io, proj, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
@@ -3465,7 +3465,7 @@ test "reviewer start: workflow of= refuses cross-session, subagent, escape, and 
     );
     const forged = try std.fs.path.join(arena, &.{ base, "forged" });
 
-    const git = @import("risk_review.zig").git;
+    const git = @import("git_exec.zig").git;
     try testing.expect(try git(arena, io, proj, &.{ "init", "-q", "-b", "seed" }) != null);
     try testing.expect(try git(arena, io, proj, &.{
         "-c",     "user.name=test", "-c",            "user.email=t@t",

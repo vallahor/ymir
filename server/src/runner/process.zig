@@ -8875,7 +8875,7 @@ test "runner process: subagent first prompt has start evidence; first search has
     try test_git(arena, root, &.{ "add", "a.zig", "b.txt" });
     const commit = &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fixture" };
     try test_git(arena, root, commit);
-    const git = @import("../subagent/risk_review.zig").git;
+    const git = @import("../subagent/git_exec.zig").git;
     const sha = try git(arena, io, root, &.{ "rev-parse", "HEAD" }) orelse return error.NoHead;
     const named_row: SubagentRun = .{ .id = "yw_named", .task = named_task };
     try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = "not committed\n" });

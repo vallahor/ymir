@@ -2,7 +2,7 @@
 const std = @import("std");
 const store = @import("../store/store.zig");
 const git_facts = @import("git_facts.zig");
-const git = @import("risk_review.zig").git;
+const git = @import("git_exec.zig").git;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const SPACE = " \t\r\n\x0b\x0c";
