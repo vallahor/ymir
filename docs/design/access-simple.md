@@ -1,7 +1,8 @@
 # Access: free by default
 
-Status: design, 2026-12-10, fourth version. Review yw_95f7715394ef677c (5 blockers), re-review
-yw_01a0cf39c2469581 (4 blockers) and third review yw_4ec3b6d0f1325424 (2 blockers) are answered; section 9 maps each
+Status: design, 2026-12-10, fifth version. Review yw_95f7715394ef677c (5 blockers), re-review
+yw_01a0cf39c2469581 (4 blockers), third review yw_4ec3b6d0f1325424 (2 blockers) and fourth review
+yw_f1d9c57ef3bf4fd6 (4 blockers) are answered; section 9 maps each
 blocker to its answer. No code changes yet.
 
 User decisions (12-10, lessons 363 and 367):
@@ -143,6 +144,9 @@ the same call every tool makes. It matches the path forms and the identity (devi
 | fff (`try_fff_discover`, `server/src/codemode/unified_grep.zig:628`) | each hit path asks `check_path` before its lines return |
 | query `files` and other listings | each row path asks `check_path` |
 
+Cost of the identity check: one `stat` per walk entry, and one per distinct hit file per search, kept in a
+per-search cache keyed by path; never one per hit line. A grep with 2 000 hit lines in 40 files costs 40 stats.
+
 rg and fff open files themselves: the prefilter keeps rg from most floor files, and the per-hit check (path and
 identity) keeps any floor bytes from reaching the model, also through a hard link inside the tree. Today `server/src/policy/gate.zig:504-515` (search_excludes) returns null when
 it cannot build a list, and `server/src/harness/files.zig:4187-4207` then skips rg and fff (lesson 73 item 3). With
@@ -268,48 +272,53 @@ The `<security_policy>` block in the system text goes; the refusal lines explain
 
 ## 2. Inventory
 
-DELETE: goes away. COPY: slice 1 copies it into the access module or `server/src/shell/`; the original goes in
-slice 5. MOVE: slice 2 moves the named part to a home outside policy for a caller that is not about access. CHANGE:
-stays, rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
+DELETE: goes away. COPY: a slice copies the named part into the access module, `server/src/shell/` or a caller;
+the original stays, because `server/src/policy` stays compiled with its 205 tests until slice 5 (and
+`server/src/sandbox/profile.zig:993` calls `bash.real_path` until slice 4), and goes with the folder in slice 5.
+No part of policy moves out of the folder. CHANGE: stays, rewired. KEEP: stays. Lines and tests at base 683dbe269; tests are `test "..."` blocks.
 
 ### 2.1 server/src/policy (21 071 lines, 202 tests) and the portability files (460 lines, 3 tests)
 
 | File | Lines | Tests | Guards | Mark |
 |---|---|---|---|---|
-| `action.zig` | 182 | 1 | action kinds | COPY (trimmed: read, write, exec, git) |
-| `rules.zig` | 482 | 7 | glob and word matcher, `star_match`, `glob_match`, `env_file` | COPY |
-| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY to `server/src/shell/tokens.zig` (run{} scan; also used by `server/src/agent/guide_phase.zig:16`) |
-| `peer.zig` | 446 | 1 | cross-session admission (`cross_read`) | COPY the admission part (KEEP the behavior: decision 12-05, sessions read each other by default, a lock per project or session) |
-| `audit.zig` | 615 | 6 | `policy_event` rows; `write_credential_egress` | COPY the credential egress row only (1.2 (e)) |
-| `approval.zig` | 2 043 | 14 | the subagent approval chain; the credential egress card (`:1189`) | COPY the egress card only (1.2 (e)) |
+| `action.zig` | 182 | 1 | action kinds | COPY, slice 1 (trimmed: read, write, exec, git) |
+| `rules.zig` | 482 | 7 | glob and word matcher, `star_match`, `glob_match`, `env_file` | COPY, slice 1 (it imports `action.zig`, copied with it) |
+| `shell_tokens.zig` | 560 | 0 | command words, redirects, here-docs | COPY, slice 1, to `server/src/shell/tokens.zig` (run{} scan; also used by `server/src/agent/guide_phase.zig:16`) |
+| `peer.zig` | 446 | 1 | cross-session admission (`cross_read`) | COPY, slice 1, the whole file: `server/src/host/peer.zig` and `server/src/runner/db_read.zig` use most of it, and it imports nothing from policy (KEEP the behavior: decision 12-05) |
+| `audit.zig` | 615 | 6 | `policy_event` rows; `write_credential_egress` | COPY, slice 1: `Decision` (`:17`), `Answer` (`:19`), `answer_text` (`:22`), `CredentialEgressAudit` (`:96-109`), `CredentialAuditError` (`:111`), `write_credential_egress` (`:116-183`), `read_log` and the `redact` helper they call (1.2 (e)) |
+| `approval.zig` | 2 043 | 14 | the subagent approval chain; the credential egress card | COPY, slice 1: `wire_placement` (`:1083-1090`), `CredentialEgressRequest` (`:1093-1111`), `CredentialApprovalOutcome`, `CredentialApprovalError`, `CREDENTIAL_APPROVAL_DECISIONS`, `credential_wire_request` and `settle_credential_egress` (`:1113-1254`) (1.2 (e)) |
 | `root.zig` | 47 | 0 | exports | DELETE |
 | `check.zig` | 2 289 | 0 | the one check, path locks, secret table, PowerShell scan | DELETE |
 | `check_test.zig` | 2 653 | 40 | tests of check.zig | DELETE |
-| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths`, `read_only_denial` | MOVE `read_only_denial` (`:583-612`, 30 lines) and its read-only git set (about 10 lines) into `server/src/agent/guide_phase.zig`, its only caller outside policy (`:528-529`); DELETE the rest |
+| `layers.zig` | 1 242 | 0 | floor, layers, modes, roles, `floor_paths`, read-only lists | COPY, slice 2: the two word lists `READ_ONLY_PROGRAMS` (`:74-79`) and `READ_ONLY_GIT` (`:82-86`), 13 lines, into `server/src/agent/guide_phase.zig` (callers `:479` and `:472`); `read_only_denial` and `ReadOnlyDenial` are not carried; the rest goes in slice 5 |
 | `gate.zig` | 1 700 | 0 | the gate, `search_excludes` | DELETE (a gate of about 200 lines in the access module) |
 | `gate_test.zig` | 1 959 | 43 | tests of gate.zig | DELETE |
 | `policy_test.zig` | 1 337 | 37 | layers, floor, rules | DELETE |
 | `prerun.zig` | 1 635 | 19 | the script pre-run check | DELETE |
-| `bash.zig` | 1 814 | 10 | the bash intent parse; program names; real path | MOVE `Program` (`:637-741`, 105 lines), `basename` (`:780-784`), `is_assignment` (`:786-793`) and `real_path` (`:1487-1520`, 34 lines) to `server/src/shell/words.zig` (about 155 lines); replace `parse` (`:141-185`, it needs the whole intent parser) per caller (below); DELETE the rest |
+| `bash.zig` | 1 814 | 10 | the bash intent parse; real path | COPY, slice 2, to `server/src/shell/words.zig` (about 60 lines): `basename` (`:780-784`), `is_assignment` (`:786-793`), `real_path` (`:1487-1520`) with what it uses, `link_target` (`:1523-1526`), `LINK_HOPS_MAX` (`:1483`), `PATH_STEPS_MAX` (`:1485`) and `Error` (`:48`). `Program` is not carried: after the split no caller outside policy needs it. `parse` (`:141-185`, it needs the whole intent parser) is replaced per caller (below); the rest goes in slice 5 |
 | `inline_code.zig` | 1 154 | 12 | inline interpreter code refusal | DELETE |
 | `section.zig` | 457 | 12 | `<security_policy>` text | DELETE |
 | `shell_flow.zig`, `shell_header.zig` | 456 | 0 | shell input flow | DELETE |
 | `server/src/policy_portability_test.zig`, `policy_portability_observe.zig` | 460 | 3 | portability | DELETE |
 
-All 21 531 lines and 205 tests go in slice 5. Copied or moved before that: about 1 040 lines into the access
-module, about 715 into `server/src/shell/` (560 tokens, 155 words) and about 40 into `guide_phase.zig`.
+All 21 531 lines and 205 tests go in slice 5. Copied before that: about 1 430 lines into the access module (action
+182, rules 482, peer 446, the egress parts of audit and approval about 320), about 620 into `server/src/shell/`
+(560 tokens, 60 words) and 13 into `guide_phase.zig`.
 
 The callers of `bash.zig` and `layers.zig` that are not about access, and their replacement (slice 2):
 
 | Caller | Uses | Replacement |
 |---|---|---|
-| `server/src/agent/guide_phase.zig:623` `shell_may_mutate_cwd` | `bash.parse`, then "all actions read only" | split the command with `server/src/shell/tokens.zig`; a command is read only when its program (`Program.of`) is in the read-only set of the moved `read_only_denial` or is git with a read-only subcommand (`is_read_only_git_sub`, already in the file); about 30 lines |
-| `server/src/agent/guide_phase.zig:528-529`, `:534-535`, `:596`, `:600`, `:664`, `:754`, `:760` | `layers.Action`, `read_only_denial`, `basename`, `Program.of`, `is_assignment` | the moved functions; `Action` becomes the access copy of `action.zig` |
-| `server/src/agent/agent.zig:4053` `adds_worktree` | `bash.parse`, then a `git worktree.add` action | split with `server/src/shell/tokens.zig`; true when a command's program is git and its words are `worktree add`; about 15 lines |
+| `server/src/agent/guide_phase.zig:623-633` `shell_may_mutate_cwd` | an early pass: `bash.parse`, then "all actions read only" through `action_is_read_only` (`:528-549`) | delete the early pass and `action_is_read_only`. The token pass that follows (`:635-684`, already on `shell_tokens.lex`) decides alone: per command it uses `is_read_only_program` (`:478`) and `is_read_only_git_sub` (`:471`), and it treats a write redirect to a path inside the folder (`:646-655`) and any substitution (`:645`) as not read only. No new code |
+| `server/src/agent/guide_phase.zig:472`, `:479` | `layers.READ_ONLY_GIT`, `layers.READ_ONLY_PROGRAMS` | the two copied lists in the same file (the comment at `:460` follows) |
+| `server/src/agent/guide_phase.zig:596`, `:600`, `:664`, `:754`, `:760` | `bash.is_assignment`, `bash.basename` | `server/src/shell/words.zig` |
+| `server/src/agent/guide_phase.zig:16` | `shell_tokens` | `server/src/shell/tokens.zig` |
+| `server/src/agent/agent.zig:4053` `adds_worktree` | `bash.parse`, then a `git worktree.add` action | split with `server/src/shell/tokens.zig`; true when a command's program (`words.basename`) is `git` and its subcommand words are `worktree add`; about 15 lines |
 | `server/src/runner/runner.zig:6267-6268` export destination | `bash.real_path` | `server/src/shell/words.zig:real_path` |
 
 `server/src/agent/guide_phase.zig` is a candidate in the bloat cut (its heuristic layers). If that cut lands first,
-the move shrinks to what `agent.zig` and `runner.zig` still use: `real_path` and the token split.
+the copy shrinks to what `agent.zig` and `runner.zig` still use: `basename`, `real_path` with its helpers, and the
+token split.
 
 ### 2.2 Per-tool fences and walks outside policy
 
@@ -373,14 +382,14 @@ imports `server/src/policy/bash.zig`, so the sandbox goes before the policy fold
 | Area | Now | Removed | Added | After |
 |---|---|---|---|---|
 | server/src/policy and portability | 21 531 | 21 531 | 0 | 0 |
-| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 350 (~1 040 copied, ~700 new code, ~600 new tests) | ~2 350 |
-| server/src/shell (new: tokens and words, copied or moved from policy) | 0 | 0 | ~715 | ~715 |
-| `guide_phase.zig` and `agent.zig` (moved `read_only_denial`, two token splits) | n/a | 0 | ~85 | n/a |
+| server/src/access (new: table, rules, run{} scan, walks, gate, host config, peer admission, egress card, tests) | 0 | 0 | ~2 730 (~1 430 copied, ~700 new code, ~600 new tests) | ~2 730 |
+| server/src/shell (new: tokens and words, copied from policy) | 0 | 0 | ~620 | ~620 |
+| `guide_phase.zig` and `agent.zig` (two copied lists, one token split; `action_is_read_only` and the early pass removed, about 33 lines) | n/a | ~33 | ~28 | n/a |
 | server/src/sandbox (recommended: delete) | 7 702 | 7 702 | 0 | 0 |
 | settings/trust and its branches | ~1 870 | ~1 870 | ~120 | ~120 |
 | per-tool fences, external agents and caller wiring (49 policy and 41 sandbox importers) | n/a | ~3 000 to 5 000 (estimate) | ~500 | n/a |
 
-Old access code: about 31.1k lines; after: about 3.3k plus caller wiring, about 89 % less. Each slice reports its real
+Old access code: about 31.1k lines; after: about 3.5k plus caller wiring, about 89 % less. Each slice reports its real
 `git diff --stat`.
 
 ## 4. Sandbox for run{}: keep as opt-in, or delete
@@ -426,10 +435,10 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    here-docs and `grep -r ~`; `rg_globs` of a fixture home.
    Removed: 0. Check: `zig build test -Dfilter="access:"`.
 2. **The gate switch.** Every slice 2 importer in the table above calls the access module or
-   `server/src/shell/`, not `server/src/policy`. The parts of `bash.zig` and `layers.zig` marked MOVE in 2.1 move,
-   and their callers get the replacements of 2.1 (tests: `shell_may_mutate_cwd` and `adds_worktree` keep their
-   current cases; the export destination resolves a link). The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main
-   card; a lane's ask is a deny. `/ymir-access`, grants and rules go to the host. The `rules`, `secret_grants` and
+   `server/src/shell/`, not `server/src/policy`. The parts of `bash.zig` and `layers.zig` marked "COPY, slice 2"
+   in 2.1 are copied (the originals stay until slice 5), and their callers get the replacements of 2.1 (tests:
+   `shell_may_mutate_cwd` and `adds_worktree` keep their current cases; the export destination resolves a link).
+   The host owns (d) and the full-access value and sends them to runners (1.8); asks: the main card; a lane's ask is a deny. `/ymir-access`, grants and rules go to the host. The `rules`, `secret_grants` and
    `policy_grants` keys leave the settings table; the `sandbox` key stays until slice 4, because
    `server/src/sandbox/admission.zig:76` reads it: until then `/ymir-access full` also writes `sandbox` off, as
    `/ymir-sandbox off` does now.
@@ -547,3 +556,29 @@ Third review yw_4ec3b6d0f1325424:
 |---|---|
 | 1. `bash.zig` and `layers.zig` marked DELETE while callers outside access use parts of them | `Program`, `basename`, `is_assignment` and `real_path` move to `server/src/shell/words.zig`; `read_only_denial` moves to `guide_phase.zig`; `parse` is replaced per caller by a token split; counts corrected in 2.1 and 3; the move shrinks if the bloat cut of `guide_phase.zig` lands first (2.1, slice 2) |
 | 2. The per-hit check is by path only, so a hard link inside the tree passes rg and fff | `check_path` stats every path, walk entry and hit and matches device and inode; the fixture has a hard link to a floor file (1.2 (a), 1.6) |
+
+The fourth review replaces the answer to blocker 1 above: nothing moves; parts are copied, and `Program` and
+`read_only_denial` are not carried.
+
+Fourth review yw_f1d9c57ef3bf4fd6:
+
+| Blocker | Answer |
+|---|---|
+| 1. The read-only word lists are not named | `READ_ONLY_PROGRAMS` (`layers.zig:74-79`) and `READ_ONLY_GIT` (`:82-86`) are copied into `guide_phase.zig`; callers `:472`, `:479` in the caller table (2.1) |
+| 2. MOVE in slice 2 breaks policy, which stays compiled until slice 5 | every MOVE is now a COPY; the originals go with the folder in slice 5; `server/src/sandbox/profile.zig:993` keeps `bash.real_path` until slice 4 (2.1, slice 2) |
+| 3. `guide_phase.zig` has no `Action` after the split; `Program` has no ls, grep or rg | `read_only_denial`, `ReadOnlyDenial` and `Program` are not carried; `action_is_read_only` (`:528-549`) and the early pass (`:623-633`) go; the existing token pass uses `is_read_only_program` (`:478`) and `is_read_only_git_sub` (`:471`) and treats a write redirect and a substitution as not read only (2.1) |
+| 4. Cost of the identity check | one stat per walk entry and one per distinct hit file per search, cached per search, never per hit line (1.6) |
+
+Closure check (run on this tree for this version). For each COPY row, each symbol it names and each symbol those
+bodies use was searched in `server/src`; uses outside the copied set:
+
+| COPY row | Uses left outside the copied set |
+|---|---|
+| `action.zig` | none (imports only std) |
+| `rules.zig` | none: its one import, `action.zig`, is copied with it; callers `server/src/checks/config.zig:8`, `server/src/codemode/checks_config.zig:145`, `server/src/harness/library_roots.zig:8`, `server/src/lsp/config.zig:12` point at the copy in slice 2 |
+| `shell_tokens.zig` | none (imports only std); caller `server/src/agent/guide_phase.zig:16` points at the copy |
+| `peer.zig` | none in policy (imports `settings/table.zig`, `settings/layers.zig`, `settings/files.zig`, `agent/secret_mask.zig`, `wire/protocol.zig`, `codemode/catalog.zig`); callers `server/src/host/peer.zig:11`, `server/src/runner/db_read.zig:5` |
+| `audit.zig` egress part | uses `store/sqlite.zig` and `vault`; `audit.read_log` is also used by the test at `server/src/mcp/http.zig:1266` (copied, as named in 2.1); no other use |
+| `approval.zig` egress part | uses `vault`, `wire/protocol.zig` and the copied audit part; its one caller is `server/src/policy/gate.zig:697-705`, which the access gate replaces; no use outside policy |
+| `bash.zig` words | `basename`: `server/src/agent/guide_phase.zig:600`, `:664`, `:754`, `:760` (and `:534`, deleted with `action_is_read_only`); `is_assignment`: `:596`; `real_path`: `server/src/runner/runner.zig:6268`, and `server/src/sandbox/profile.zig:993` (keeps the original until slice 4); `link_target`, `LINK_HOPS_MAX`, `PATH_STEPS_MAX`: none outside `bash.zig`; `Program.of`: `guide_phase.zig:535` only, deleted with `action_is_read_only` |
+| `layers.zig` lists | `READ_ONLY_PROGRAMS`: `guide_phase.zig:479`; `READ_ONLY_GIT`: `guide_phase.zig:472` (and the comment at `:460`); inside policy `layers.zig:614-615`, which stays until slice 5 |
