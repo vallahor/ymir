@@ -415,6 +415,19 @@ pub fn restore_each(
     return .{ .restored = done.restored, .conflicts = done.conflicts, .now = now };
 }
 
+/// Puts each path of `backs` back to its own base against an already-taken work-tree state `now`
+/// (used for rollback on a failed write). Callers that already filtered conflicts use this helper
+/// to avoid taking a second snapshot of the work tree.
+pub fn restore_backs(
+    store: *Store,
+    arena: Allocator,
+    backs: []const Back,
+    now: TreeId,
+) Error!Restored {
+    if (backs.len == 0) return .{ .restored = &.{}, .conflicts = &.{} };
+    return store.put_back(arena, backs, now, now, true);
+}
+
 fn put_back(
     store: *Store,
     arena: Allocator,

@@ -1315,6 +1315,8 @@ pub fn run(
         .snapshots = init.environ_map.get("YMIR_SNAPSHOTS"),
     }, file_system.probe(), session_id, init.environ_map);
     defer undo.deinit();
+    session_tools.harness.context.write_observer = undo.write_observer();
+    defer session_tools.harness.context.write_observer = null;
     // Models joins the native task before this source and its focus state are freed.
     // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with

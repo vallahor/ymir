@@ -6421,7 +6421,7 @@ test "agent core: rewind with files puts back the files the exploration changed 
         .{ .recorded = one_call(
             "r3",
             "rewind",
-            "{\\\"report\\\":\\\"it did not work\\\",\\\"files\\\":true}",
+            "{\\\"report\\\":\\\"it did not work\\\",\\\"files\\\":true,\\\"force\\\":true}",
         ) },
         .{ .script = .{ .text = "done" } },
     };

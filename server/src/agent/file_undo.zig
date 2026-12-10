@@ -12,8 +12,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const tools = @import("tools.zig");
 const paths = @import("../platform/paths.zig");
+const harness_files = @import("../harness/files.zig");
 const Store = @import("snapshot_store.zig");
 const rewind = @import("rewind.zig");
+
+pub const ContentHash = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+const HASH_CHUNK_BYTES: usize = 16 * 1024;
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -24,6 +28,10 @@ mutex: std.Io.Mutex = .init,
 last_group_ns: u64 = 0,
 /// The state of the last checkpoint: a rewind with files goes back to it.
 checkpoint_tree: ?TreeId = null,
+/// Content hashes of files ymir itself wrote since the last checkpoint, keyed by store-root-
+/// relative path (`/` separators, owned by `gpa`). Cleared on each checkpoint; restored paths
+/// leave on rewind. Empty when no checkpoint is active.
+written: std.StringHashMapUnmanaged(ContentHash) = .empty,
 taken: u32 = 0,
 failures: u32 = 0,
 failure_logged: bool = false,
@@ -98,12 +106,41 @@ pub fn init(
 }
 
 pub fn deinit(undo: *Undo) void {
+    undo.clear_written();
+    undo.written.deinit(undo.gpa);
     if (undo.store) |*store| store.deinit();
     undo.* = undefined;
 }
 
 pub fn hooks(undo: *Undo) tools.Hooks {
     return .{ .context = undo, .vtable = &hooks_vtable };
+}
+
+pub fn write_observer(undo: *Undo) harness_files.WriteObserver {
+    return .{ .context = undo, .record_fn = observe_write };
+}
+
+/// Records the content hash of a file ymir itself wrote, scoped to the active checkpoint.
+/// No-op when snapshots are off, no checkpoint is active, or `full_path` is outside the store
+/// root. Computes SHA-256 in memory with no git work.
+pub fn record_write(undo: *Undo, full_path: []const u8, content: []const u8) void {
+    if (undo.store == null) return;
+    undo.mutex.lockUncancelable(undo.io);
+    defer undo.mutex.unlock(undo.io);
+    if (undo.checkpoint_tree == null) return;
+    const store = &undo.store.?;
+    const rel = relative_to_root(undo.gpa, store.root, full_path) catch return orelse return;
+    const digest = hash_bytes(content);
+    const entry = undo.written.getOrPut(undo.gpa, rel) catch {
+        undo.gpa.free(rel);
+        return;
+    };
+    if (entry.found_existing) {
+        undo.gpa.free(rel);
+    } else {
+        entry.key_ptr.* = rel;
+    }
+    entry.value_ptr.* = digest;
 }
 
 /// This session takes checkpoint snapshots.
@@ -124,8 +161,22 @@ fn from(context: *anyopaque) *Undo {
     return @ptrCast(@alignCast(context));
 }
 
+fn observe_write(context: *anyopaque, full_path: []const u8, content: []const u8) void {
+    from(context).record_write(full_path, content);
+}
+
 fn no_calls(_: *anyopaque, _: []const tools.Call) void {}
 fn no_end(_: *anyopaque) void {}
+
+fn clear_written(undo: *Undo) void {
+    var keys = undo.written.keyIterator();
+    while (keys.next()) |key| undo.gpa.free(key.*);
+    undo.written.clearRetainingCapacity();
+}
+
+fn remove_written(undo: *Undo, rel_path: []const u8) void {
+    if (undo.written.fetchRemove(rel_path)) |entry| undo.gpa.free(entry.key);
+}
 
 /// A checkpoint: the state now, pinned in a group of its own, is the one a rewind with
 /// files goes back to. A failed snapshot leaves no checkpoint state.
@@ -135,6 +186,7 @@ fn checkpoint(context: *anyopaque) void {
     undo.mutex.lockUncancelable(undo.io);
     defer undo.mutex.unlock(undo.io);
     undo.checkpoint_tree = null;
+    undo.clear_written();
     var scratch: std.heap.ArenaAllocator = .init(undo.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -146,7 +198,9 @@ fn checkpoint(context: *anyopaque) void {
 }
 
 /// A rewind with files: each path that changed since the checkpoint goes back to its
-/// state then. Returns the line for the rewind's note, in `arena`.
+/// state then. Unless `force`, a changed path whose current hash differs from the last hash
+/// ymir recorded (or that ymir never wrote since the checkpoint) is refused and left intact.
+/// Returns the line for the rewind's note, in `arena`.
 fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 {
     const undo = from(context);
     if (undo.store == null) return rewind.FILES_OFF;
@@ -154,14 +208,75 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
     defer undo.mutex.unlock(undo.io);
     const base = undo.checkpoint_tree orelse return CHECKPOINT_NONE;
     const store = &undo.store.?;
-    const result = store.restore(arena, base, null, force) catch |err| switch (err) {
+    if (force) {
+        const result = store.restore(arena, base, null, true) catch |err| switch (err) {
+            error.OutOfMemory => return "Files not restored: out of memory",
+            else => return arena.print(
+                "Files not restored: {s}",
+                .{store.why()},
+            ) catch "Files not restored",
+        };
+        undo.clear_written();
+        return report(arena, result.restored, &.{}) catch "Files restored.";
+    }
+    const now = store.take(arena) catch |err| switch (err) {
         error.OutOfMemory => return "Files not restored: out of memory",
         else => return arena.print(
             "Files not restored: {s}",
             .{store.why()},
         ) catch "Files not restored",
     };
-    return report(arena, result.restored) catch "Files restored.";
+    const changes = store.diff(arena, base, now) catch |err| switch (err) {
+        error.OutOfMemory => return "Files not restored: out of memory",
+        else => return arena.print(
+            "Files not restored: {s}",
+            .{store.why()},
+        ) catch "Files not restored",
+    };
+    if (changes.len == 0) return "Files: nothing to restore.";
+    var safe_backs: std.ArrayList(Store.Back) = .empty;
+    var refused: std.ArrayList([]const u8) = .empty;
+    for (changes) |change| {
+        const safe = switch (change.status) {
+            .deleted => false,
+            .added, .modified => blk: {
+                const expected = undo.written.get(change.path) orelse break :blk false;
+                const current = (hash_disk_file(
+                    undo.io,
+                    arena,
+                    store.root,
+                    change.path,
+                ) catch return "Files not restored: out of memory") orelse break :blk false;
+                break :blk std.mem.eql(u8, &expected, &current);
+            },
+        };
+        if (safe) {
+            safe_backs.append(arena, .{
+                .path = change.path,
+                .base = base,
+                .status = change.status,
+            }) catch return "Files not restored: out of memory";
+        } else {
+            refused.append(arena, change.path) catch return "Files not restored: out of memory";
+        }
+    }
+    std.mem.sort([]const u8, refused.items, {}, path_less);
+    var restored: []const []const u8 = &.{};
+    if (safe_backs.items.len > 0) {
+        const result = store.restore_backs(arena, safe_backs.items, now) catch |err| switch (err) {
+            error.OutOfMemory => return "Files not restored: out of memory",
+            else => return arena.print(
+                "Files not restored: {s}",
+                .{store.why()},
+            ) catch "Files not restored",
+        };
+        restored = result.restored;
+        for (restored) |path| undo.remove_written(path);
+    }
+    return report(arena, restored, refused.items) catch if (refused.items.len > 0)
+        "Files not restored (changed outside ymir); rewind with force=true overrides."
+    else
+        "Files restored.";
 }
 
 /// After the turn's end went out: the store's prune, once per agent, when due. A stop (the
@@ -217,12 +332,95 @@ fn next_group_ns(undo: *const Undo, newest_ns: u64) u64 {
     return if (now > floor) now else floor + 1;
 }
 
+fn hash_bytes(bytes: []const u8) ContentHash {
+    var out: ContentHash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+/// Hashes the regular file at `<root>/<rel_path>` without following a symlink leaf.
+/// Returns null when the file is missing, unreadable, a symlink, not regular, or too large.
+fn hash_disk_file(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    rel_path: []const u8,
+) error{OutOfMemory}!?ContentHash {
+    const full = try std.fs.path.join(arena, &.{ root, rel_path });
+    const file = std.Io.Dir.cwd().openFile(io, full, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+    }) catch return null;
+    defer file.close(io);
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or stat.size > harness_files.FILE_BYTES_MAX) return null;
+    var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var reader_buffer: [HASH_CHUNK_BYTES]u8 = undefined;
+    var reader = file.readerStreaming(io, &reader_buffer);
+    var chunk: [HASH_CHUNK_BYTES]u8 = undefined;
+    var total: u64 = 0;
+    const chunks_max = harness_files.FILE_BYTES_MAX / HASH_CHUNK_BYTES + 1;
+    for (0..chunks_max) |_| {
+        const count = reader.interface.readSliceShort(&chunk) catch return null;
+        if (count == 0) return hasher.finalResult();
+        total += count;
+        if (total > harness_files.FILE_BYTES_MAX) return null;
+        hasher.update(chunk[0..count]);
+    }
+    return null;
+}
+
+/// Relativizes an absolute normal-form `full_path` under `root` to git's `/` form; null
+/// when `full_path` is not strictly inside `root`.
+fn relative_to_root(
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    full_path: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (!paths.is_inside(.native, full_path, root)) return null;
+    if (full_path.len <= root.len) return null;
+    var start = root.len;
+    if (root.len > 0 and !std.fs.path.isSep(root[root.len - 1])) {
+        if (!std.fs.path.isSep(full_path[start])) return null;
+        start += 1;
+    }
+    while (start < full_path.len and std.fs.path.isSep(full_path[start])) : (start += 1) {}
+    if (start >= full_path.len) return null;
+    const rel = try gpa.dupe(u8, full_path[start..]);
+    for (rel) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+    return rel;
+}
+
+fn path_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 /// The report of a restore.
-fn report(arena: std.mem.Allocator, restored: []const []const u8) error{OutOfMemory}![]const u8 {
-    if (restored.len == 0) return "Files: nothing to restore.";
+fn report(
+    arena: std.mem.Allocator,
+    restored: []const []const u8,
+    refused: []const []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (restored.len == 0 and refused.len == 0) return "Files: nothing to restore.";
+    if (refused.len == 0) {
+        return arena.print(
+            "Files restored ({d}): {s}",
+            .{ restored.len, try std.mem.join(arena, ", ", restored) },
+        );
+    }
+    const refused_names = try std.mem.join(arena, ", ", refused);
+    if (restored.len == 0) {
+        return arena.print(
+            "Files not restored (changed outside ymir): {s}. rewind with force=true overrides.",
+            .{refused_names},
+        );
+    }
     return arena.print(
-        "Files restored ({d}): {s}",
-        .{ restored.len, try std.mem.join(arena, ", ", restored) },
+        "Files restored ({d}): {s}. Refused (changed outside ymir): {s}. " ++
+            "rewind with force=true overrides.",
+        .{ restored.len, try std.mem.join(arena, ", ", restored), refused_names },
     );
 }
 
@@ -419,8 +617,24 @@ test "file undo: writing batches and codemode skip snapshots; checkpoint and rew
     try testing.expect(!f.exists(".ymir"));
     checkpoint_now(&undo);
     try testing.expectEqual(@as(u32, 1), undo.taken);
-    try f.put("a.txt", "2\n");
-    try f.put("b.txt", "new\n");
+    const ctx: harness_files.Context = .{
+        .io = testing.io,
+        .root = f.root,
+        .write_observer = undo.write_observer(),
+    };
+    const edit_a = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"a.txt\",\"old\":\"1\\n\",\"new\":\"2\\n\"}",
+    );
+    try testing.expect(!(try harness_files.edit(f.arena(), &ctx, edit_a, false)).failed);
+    try testing.expect(!(try harness_files.write(
+        f.arena(),
+        &ctx,
+        harness_files.Args.parse(f.arena(), "{\"path\":\"b.txt\",\"content\":\"new\\n\"}"),
+        false,
+    )).failed);
+    // Recording write hashes takes no extra snapshots.
+    try testing.expectEqual(@as(u32, 1), undo.taken);
     try testing.expectEqualStrings(
         "Files restored (2): a.txt, b.txt",
         rewind_now(&undo, f.arena(), false),
@@ -542,12 +756,27 @@ test "file undo: a rewind with files puts back what changed since the checkpoint
     defer f.deinit();
     var undo = try f.undo(f.agent());
     defer undo.deinit();
+    const ctx: harness_files.Context = .{
+        .io = testing.io,
+        .root = f.root,
+        .write_observer = undo.write_observer(),
+    };
     try f.put("a.txt", "1\n");
     try f.put("b.txt", "1\n");
     try f.put("a.txt", "2\n");
     checkpoint_now(&undo);
-    try f.put("a.txt", "3\n");
-    try f.put("c.txt", "new\n");
+    const edit_args = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"a.txt\",\"old\":\"2\\n\",\"new\":\"3\\n\"}",
+    );
+    const edited = try harness_files.edit(f.arena(), &ctx, edit_args, false);
+    try testing.expect(!edited.failed);
+    const write_args = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"c.txt\",\"content\":\"new\\n\"}",
+    );
+    const created = try harness_files.write(f.arena(), &ctx, write_args, false);
+    try testing.expect(!created.failed);
     try testing.expectEqualStrings(
         "Files restored (2): a.txt, c.txt",
         rewind_now(&undo, f.arena(), false),
@@ -555,8 +784,13 @@ test "file undo: a rewind with files puts back what changed since the checkpoint
     try testing.expectEqualStrings("2\n", try f.get("a.txt"));
     try testing.expectEqualStrings("1\n", try f.get("b.txt"));
     try testing.expect(!f.exists("c.txt"));
-    // A second rewind restores new changes since the checkpoint, then nothing when clean.
-    try f.put("b.txt", "2\n");
+    // A second rewind restores new ymir changes since the checkpoint, then nothing when clean.
+    const edit_b = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"b.txt\",\"old\":\"1\\n\",\"new\":\"2\\n\"}",
+    );
+    const edited_b = try harness_files.edit(f.arena(), &ctx, edit_b, false);
+    try testing.expect(!edited_b.failed);
     try testing.expectEqualStrings(
         "Files restored (1): b.txt",
         rewind_now(&undo, f.arena(), false),
@@ -582,4 +816,126 @@ test "file undo: a rewind with files and no checkpoint, or with snapshots off, r
     defer off.deinit();
     checkpoint_now(&off);
     try testing.expectEqualStrings(rewind.FILES_OFF, rewind_now(&off, f.arena(), false));
+}
+
+test "file undo: outside edit after checkpoint is refused unless force=true" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try f.put("a.txt", "before\n");
+    checkpoint_now(&undo);
+    // Edit made outside ymir after the checkpoint (not recorded by edit/write).
+    try f.put("a.txt", "outside edit\n");
+    const refused = rewind_now(&undo, f.arena(), false);
+    try testing.expect(std.mem.find(u8, refused, "a.txt") != null);
+    try testing.expect(std.mem.find(u8, refused, "force=true") != null);
+    try testing.expectEqualStrings("outside edit\n", try f.get("a.txt"));
+    const forced = rewind_now(&undo, f.arena(), true);
+    try testing.expectEqualStrings("Files restored (1): a.txt", forced);
+    try testing.expectEqualStrings("before\n", try f.get("a.txt"));
+}
+
+test "file undo: force=false restores ymir edits while refusing outside edits and post-ymir edits" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    const ctx: harness_files.Context = .{
+        .io = testing.io,
+        .root = f.root,
+        .write_observer = undo.write_observer(),
+    };
+    try f.put("ymir.txt", "base-ymir\n");
+    try f.put("both.txt", "base-both\n");
+    try f.put("user.txt", "base-user\n");
+    // Writes before a checkpoint record nothing and take no snapshots.
+    const pre_args = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"ymir.txt\",\"content\":\"base-ymir\\n\"}",
+    );
+    try testing.expect(!(try harness_files.write(f.arena(), &ctx, pre_args, false)).failed);
+    try testing.expectEqual(@as(usize, 0), undo.written.count());
+    try testing.expectEqual(@as(u32, 0), undo.taken);
+
+    checkpoint_now(&undo);
+    // Only ymir edits ymir.txt.
+    const edit_ymir = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"ymir.txt\",\"old\":\"base-ymir\\n\",\"new\":\"ymir-only\\n\"}",
+    );
+    try testing.expect(!(try harness_files.edit(f.arena(), &ctx, edit_ymir, false)).failed);
+    // Ymir edits both.txt, then an outside edit modifies it further.
+    const edit_both = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"both.txt\",\"old\":\"base-both\\n\",\"new\":\"ymir-step\\n\"}",
+    );
+    try testing.expect(!(try harness_files.edit(f.arena(), &ctx, edit_both, false)).failed);
+    try f.put("both.txt", "outside-after-ymir\n");
+    // Outside edits user.txt without ymir ever writing it.
+    try f.put("user.txt", "outside-only\n");
+
+    const mixed = rewind_now(&undo, f.arena(), false);
+    try testing.expectEqualStrings(
+        "Files restored (1): ymir.txt. Refused (changed outside ymir): both.txt, user.txt. " ++
+            "rewind with force=true overrides.",
+        mixed,
+    );
+    // ymir.txt went back; outside edits stay intact.
+    try testing.expectEqualStrings("base-ymir\n", try f.get("ymir.txt"));
+    try testing.expectEqualStrings("outside-after-ymir\n", try f.get("both.txt"));
+    try testing.expectEqualStrings("outside-only\n", try f.get("user.txt"));
+
+    // force=true overrides and puts the remaining outside edits back.
+    const forced = rewind_now(&undo, f.arena(), true);
+    try testing.expectEqualStrings("Files restored (2): both.txt, user.txt", forced);
+    try testing.expectEqualStrings("base-both\n", try f.get("both.txt"));
+    try testing.expectEqualStrings("base-user\n", try f.get("user.txt"));
+}
+
+test "file undo: new checkpoint clears recorded writes; subdir matches root" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "pkg/sub");
+    try f.put("pkg/sub/a.txt", "v1\n");
+    const sub_root = try std.fs.path.join(f.arena(), &.{ f.root, "pkg", "sub" });
+    var sub_agent = f.agent();
+    sub_agent.cwd = sub_root;
+    var undo = try f.undo(sub_agent);
+    defer undo.deinit();
+    const ctx: harness_files.Context = .{
+        .io = testing.io,
+        .root = sub_root,
+        .write_observer = undo.write_observer(),
+    };
+    checkpoint_now(&undo);
+    const edit_sub = harness_files.Args.parse(
+        f.arena(),
+        "{\"path\":\"a.txt\",\"old\":\"v1\\n\",\"new\":\"v2\\n\"}",
+    );
+    try testing.expect(!(try harness_files.edit(f.arena(), &ctx, edit_sub, false)).failed);
+    // A second checkpoint clears the write hashes recorded for the first checkpoint.
+    checkpoint_now(&undo);
+    try testing.expectEqual(@as(usize, 0), undo.written.count());
+    try f.put("pkg/sub/a.txt", "outside-after-cp2\n");
+    const refused = rewind_now(&undo, f.arena(), false);
+    try testing.expect(std.mem.find(u8, refused, "pkg/sub/a.txt") != null);
+    try testing.expect(std.mem.find(u8, refused, "force=true") != null);
+    try testing.expectEqualStrings("outside-after-cp2\n", try f.get("pkg/sub/a.txt"));
+
+    // Writing through the subdirectory context after cp2 is tracked relative to store root.
+    try testing.expect(!(try harness_files.write(
+        f.arena(),
+        &ctx,
+        harness_files.Args.parse(f.arena(), "{\"path\":\"a.txt\",\"content\":\"v3\\n\"}"),
+        false,
+    )).failed);
+    try testing.expectEqualStrings(
+        "Files restored (1): pkg/sub/a.txt",
+        rewind_now(&undo, f.arena(), false),
+    );
+    try testing.expectEqualStrings("v2\n", try f.get("pkg/sub/a.txt"));
 }
