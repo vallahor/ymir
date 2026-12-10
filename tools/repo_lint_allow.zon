@@ -144,7 +144,6 @@
     .{ .path = "server/src/settings/files.zig", .forbidden_word = 5 },
     .{ .path = "server/src/settings/layers.zig", .forbidden_word = 5 },
     .{ .path = "server/src/settings/table.zig", .forbidden_word = 1 },
-    .{ .path = "server/src/settings/trust.zig", .forbidden_word = 1 },
     .{ .path = "server/src/store/store.zig", .forbidden_word = 7 },
     .{ .path = "server/src/store/ymir_db.zig", .forbidden_word = 1 },
     .{ .path = "server/src/subagent/actor.zig", .forbidden_word = 9 },

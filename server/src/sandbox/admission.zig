@@ -27,11 +27,6 @@ pub const Setting = struct {
     files: files.Files,
     stamps: files.Stamps,
     level_now: Level,
-    /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
-    /// sets it from the runner's thread.
-    tree_trusted: std.atomic.Value(bool),
-    /// The trust that `level_now` was read with: a new trust reads the files again.
-    read_trusted: bool,
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
 
@@ -52,14 +47,12 @@ pub const Setting = struct {
     pub fn level(setting: *Setting) Level {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
-        const trusted = setting.tree_trusted.load(.acquire);
         const now = files.stamps_of(
             setting.io,
             std.Io.Dir.cwd(),
             setting.files,
         ) catch return setting.level_now;
-        if (trusted == setting.read_trusted and
-            files.stamps_equal(&now, &setting.stamps)) return setting.level_now;
+        if (files.stamps_equal(&now, &setting.stamps)) return setting.level_now;
         var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
         defer scratch.deinit();
         const loaded = files.load(
@@ -67,11 +60,9 @@ pub const Setting = struct {
             setting.io,
             std.Io.Dir.cwd(),
             setting.files,
-            if (trusted) .{ .trusted = &.{} } else .untrusted,
         ) catch return setting.level_now;
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
-        setting.read_trusted = trusted;
         if (loaded.bad.len > 0) return setting.level_now;
         setting.level_now = settings_layers.sandbox_os_level_of(
             scratch.allocator(),

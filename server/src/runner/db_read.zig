@@ -86,7 +86,7 @@ const QUERY_ROWS_DEFAULT = 200;
 
 /// Where db{} finds the project's db notes and the files they name.
 pub const Notes = struct {
-    /// The folder of `.ymir/notes.json`; "": the tree is not trusted, no notes.
+    /// The folder of `.ymir/notes.json`; "": no notes.
     root: []const u8 = "",
     project_path: []const u8 = "",
     planner_path: []const u8 = "",
@@ -349,7 +349,6 @@ fn admit_session_with_project(
             },
             .ok => {
                 const caller_root = Query.peer_root(place);
-                const same_project = peer.roots_equal(caller_root, resolved.root);
                 const target_local = try std.fs.path.join(
                     arena,
                     &.{ resolved.root, ".ymir", "local" },
@@ -359,7 +358,6 @@ fn admit_session_with_project(
                     .session = resolved.session,
                     .local = target_local,
                     .global = place.global_settings,
-                    .tree = if (same_project) place.tree else .{ .trusted = null },
                 };
                 const decision = peer.peer_access(
                     io,
@@ -457,7 +455,6 @@ fn admit_cross_project(
         .session = "",
         .local = target_local,
         .global = place.global_settings,
-        .tree = if (same_project) place.tree else .{ .trusted = null },
     };
     if (!same_project) {
         const decision = peer.peer_access(
@@ -3406,7 +3403,7 @@ test "peer: S1-4 cross_read locks at session, project local, and global with ses
     try testing.expect(!q_open.failed);
 }
 
-test "peer: S1-5 shared project file only narrows cross_read" {
+test "peer: S1-5 shared project file overrides global cross_read" {
     var f: PeerFixture = undefined;
     try f.init();
     defer f.deinit();
@@ -3414,16 +3411,11 @@ test "peer: S1-5 shared project file only narrows cross_read" {
     const place = f.place_as("sup:s_one", "s_one", f.s_one_path);
     const stop: std.atomic.Value(bool) = .init(false);
 
-    // Shared open under global locked: stays locked by global.
+    // Shared open overrides global locked.
     try f.write_file("global/settings.json", "{\"cross_read\":\"locked\"}");
     try f.write_file("repo/.ymir/settings.json", "{\"cross_read\":\"open\"}");
     const t1 = try transcript(place, testing.io, arena, "{\"id\":\"s_two\"}", &stop, null, .{});
-    try testing.expect(t1.failed);
-    try testing.expectEqualStrings(
-        "transcript: that session is locked by its global settings (cross_read); " ++
-            "another session cannot read it",
-        t1.text,
-    );
+    try testing.expect(!t1.failed);
 
     // Shared locked with no global lock: locked by project shared.
     try f.remove_file("global/settings.json");

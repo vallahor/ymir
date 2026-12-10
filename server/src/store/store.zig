@@ -349,16 +349,16 @@ test "store: a file with objects but no version is refused as older" {
 test "store: a consent table with other columns is refused unchanged" {
     var dir: TestDir = .init();
     defer dir.deinit();
-    const path = dir.path("trust.db");
+    const path = dir.path("mcp.db");
     {
         var db = try Db.open(path, .read_write_create);
         defer db.close();
-        try db.exec("CREATE TABLE trusted_root (root TEXT PRIMARY KEY) WITHOUT ROWID");
+        try db.exec("CREATE TABLE mcp_config (root TEXT PRIMARY KEY) WITHOUT ROWID");
     }
     const before = try file_digest(path);
     var refusal: Refusal = .{};
-    try testing.expectError(error.ObjectMismatch, open(.trust, path, .read_write, &refusal));
-    try testing.expectEqualStrings("trusted_root", refusal.object);
+    try testing.expectError(error.ObjectMismatch, open(.mcp, path, .read_write, &refusal));
+    try testing.expectEqualStrings("mcp_config", refusal.object);
     try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
 }
 

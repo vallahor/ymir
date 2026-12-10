@@ -341,7 +341,7 @@ test "library roots: a language marker runs its built-in resolver" {
     try fixture.put("project/example.odin", "// marker\n");
     // A new config stamp triggers discovery again with the marker present.
     try fixture.put("project/.ymir/roots.json", "{}");
-    roots.configure("", true);
+    roots.configure("");
     const listed = fixture.call(.ls, "{\"path\":\":\"}");
     try testing.expect(!listed.failed);
     const folder = try @import("../platform/paths.zig").real_path(
@@ -462,7 +462,7 @@ test "library roots: refusals name the rule and a file problem shows once" {
     try testing.expect(std.mem.find(u8, once.text, "problem") == null);
 }
 
-test "library roots: the configured user file can change and project trust controls its file" {
+test "library roots: the configured user file can change and project roots load" {
     var fixture: Fixture = undefined;
     try fixture.init(false);
     defer fixture.deinit();
@@ -470,10 +470,8 @@ test "library roots: the configured user file can change and project trust contr
     try fixture.put("settings/roots.json", "{\"roots\":{\"mine\":\"../lib\"}}");
     try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"here\":\"../lib\"}}");
     const roots = &fixture.harness.library_roots;
-    roots.configure(try fixture.path("settings/roots.json"), false);
+    roots.configure(try fixture.path("settings/roots.json"));
     try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
-    try testing.expect(fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
-    roots.trust();
     try testing.expect(!fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
     roots.set_file("");
     try testing.expect(fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
@@ -508,7 +506,7 @@ test "library roots: a changed roots.d file must pass the handle check again" {
     const roots = &fixture.harness.library_roots;
     roots.options.roots_folder = try fixture.path("project/.ymir/roots.d");
     roots.options.roots_folder_target = roots.options.roots_folder;
-    roots.configure(try fixture.path(file), true);
+    roots.configure(try fixture.path(file));
     try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
 
     const kept = "roots file problem: .ymir/roots.d/mine.json: not a regular file with one " ++
@@ -548,7 +546,7 @@ test "library roots: a roots file swapped with the same size and mtime is checke
     const roots = &fixture.harness.library_roots;
     roots.options.roots_folder = try fixture.path("project/.ymir/roots.d");
     roots.options.roots_folder_target = roots.options.roots_folder;
-    roots.configure(try fixture.path(file), true);
+    roots.configure(try fixture.path(file));
     try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
     const before = try dir.statFile(io, file, .{});
     const same_time: Io.Dir.SetTimestampsOptions = .{

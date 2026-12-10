@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 const paths = @import("../platform/paths.zig");
-const trust = @import("../settings/trust.zig");
+const project_module = @import("../platform/project.zig");
 const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
 const private = @import("../store/private.zig");
@@ -117,7 +117,7 @@ fn place_of(
     environ: *const std.process.Environ.Map,
     project: []const u8,
 ) (PlaceError || error{OutOfMemory})!Place {
-    const root = trust.tree_root(arena, io, project) catch |err| switch (err) {
+    const root = project_module.tree_root(arena, io, project) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoTreeRoot => return error.RootUnavailable,
     };
@@ -438,7 +438,7 @@ test "mcp cli: each action writes its row and the session loader reads it" {
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("HOME", home);
     try environ.put(paths.STATE_ENV, state);
-    const root = try trust.tree_root(arena, testing.io, project);
+    const root = try project_module.tree_root(arena, testing.io, project);
     const stdio_input =
         \\{"transport":"stdio","command":"/usr/bin/env","args":["x"],"env":{"HOME":"HOME"}}
     ;

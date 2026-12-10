@@ -9,7 +9,6 @@ const safe_root = @import("safe_root");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const files = @import("../settings/files.zig");
-const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const lifeline = @import("../platform/lifeline.zig");
@@ -153,8 +152,6 @@ test "runner process: the sandbox switch reads the settings files again after ea
         .files = .{ .session = try std.fs.path.join(arena, &.{ base, "settings.json" }) },
         .stamps = .initFill(.{}),
         .level_now = .standard,
-        .tree_trusted = .init(true),
-        .read_trusted = true,
     };
     // No file: the switch in force holds.
     try testing.expect(setting.on());
@@ -165,31 +162,6 @@ test "runner process: the sandbox switch reads the settings files again after ea
     try testing.expect(!setting.on());
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"on\"}" });
     try testing.expect(setting.on());
-}
-
-test "runner process: untrusted tree skips local sandbox off until trusted" {
-    const testing = std.testing;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var setting: SandboxSetting = .{
-        .gpa = testing.allocator,
-        .io = io,
-        .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }) },
-        .stamps = .initFill(.{}),
-        .level_now = .standard,
-        .tree_trusted = .init(false),
-        .read_trusted = false,
-    };
-    try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"sandbox\":\"off\"}" });
-    try testing.expect(setting.on());
-    // The trust reads the same file again: it applies whole now.
-    setting.tree_trusted.store(true, .release);
-    try testing.expect(!setting.on());
 }
 
 test "runner process: first request gets git; resumed gets interrupted output" {
@@ -343,7 +315,6 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     env_cfg.extra_env = &.{
         .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
         .{ .name = "YMIR_MODEL", .value = "fake/m" },
-        .{ .name = "YMIR_TRUST_ROOTS", .value = root },
         .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
     };
     const id = "yw_recovery";
@@ -696,7 +667,6 @@ test "runner process: a subagent gets the grant note of a hidden path only when 
             .extra_env = &.{
                 .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
                 .{ .name = "YMIR_MODEL", .value = "fake/m" },
-                .{ .name = "YMIR_TRUST_ROOTS", .value = root },
                 .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
             },
         }, .{
@@ -846,7 +816,6 @@ fn test_headless_claim(case: HeadlessClaimCase) !void {
         .project = root,
         .extra_env = &.{
             .{ .name = "YMIR_MODEL", .value = "fake/m" },
-            .{ .name = "YMIR_TRUST_ROOTS", .value = root },
             .{ .name = SUBAGENTS_DIR_ENV, .value = subagents_dir },
         },
     };
@@ -1147,7 +1116,6 @@ test "runner process: --run exits 0 when its fifo stdin ends" {
         .home = home,
         .tmp = temp,
         .state_dir = state,
-        .extra_env = &.{.{ .name = "YMIR_TRUST_ROOTS", .value = root }},
     }, .{
         .argv = &.{
             try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
@@ -1254,7 +1222,6 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
         .extra_env = &.{
             .{ .name = "YMIR_MODEL", .value = "fake/m" },
             .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
-            .{ .name = "YMIR_TRUST_ROOTS", .value = root },
         },
     }, .{
         .argv = &.{

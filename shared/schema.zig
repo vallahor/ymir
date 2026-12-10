@@ -23,8 +23,7 @@ pub const Kind = enum {
     planner,
     /// `<state>/host.db`: made with the schema, no code reads or writes it.
     host,
-    /// `<state>/trust.db`, `<state>/mcp.db`, `<state>/plugins.db`: consent, no version.
-    trust,
+    /// `<state>/mcp.db`, `<state>/plugins.db`: consent, no version.
     mcp,
     plugins,
     /// `<state>/ymir.db`: global values by key, the sessions' prompt queues, the answer log,
@@ -48,7 +47,6 @@ pub fn of(kind: Kind) Schema {
         .run_session => .{ .objects = &run_session, .version = 0, .versioned = false },
         .planner => .{ .objects = &planner, .version = 3, .versioned = true },
         .host => .{ .objects = &host, .version = 1, .versioned = true },
-        .trust => .{ .objects = &trust, .version = 0, .versioned = false },
         .mcp => .{ .objects = &mcp, .version = 0, .versioned = false },
         .plugins => .{ .objects = &plugins, .version = 0, .versioned = false },
         .ymir => .{ .objects = &ymir, .version = 5, .versioned = true },
@@ -456,19 +454,6 @@ const host = [_]Object{
     },
     .{ .name = "listener", .sql =
     \\CREATE TABLE listener (name TEXT PRIMARY KEY, config TEXT NOT NULL, updated INTEGER NOT NULL)
-    },
-};
-
-const trust = [_]Object{
-    .{ .name = "trust_meta", .sql =
-    \\CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID
-    },
-    .{ .name = "trusted_root", .sql =
-    \\CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID
-    },
-    // The `net_allow` hosts of a trusted root's shared settings file that the user accepted.
-    .{ .name = "trusted_host", .sql =
-    \\CREATE TABLE trusted_host (root TEXT NOT NULL, host TEXT NOT NULL, PRIMARY KEY (root, host)) WITHOUT ROWID
     },
 };
 

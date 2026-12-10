@@ -12,7 +12,6 @@ const codec = @import("../wire/codec.zig");
 const paths = @import("../platform/paths.zig");
 const store = @import("../store/store.zig");
 const session_module = @import("../session/session.zig");
-const trust_module = @import("../settings/trust.zig");
 const subagent_info = @import("../subagent/info.zig");
 const run_module = @import("../subagent/run.zig");
 
@@ -313,34 +312,6 @@ pub fn serve_worktree_create(
         return host.reply_error(h, ref, id, .not_found, "no such project");
     };
     const root = h.projects.items[project_index].root;
-
-    // Never run Git in an untrusted working tree.
-    const trusted = blk: {
-        if (h.config.invocation_root) |wanted| {
-            if (runners.matching_root(h, root, root, wanted) != null) break :blk true;
-        }
-        if (h.config.state_root.len == 0) break :blk false;
-        const answer = trust_module.effective(
-            arena,
-            h.io,
-            h.config.state_root,
-            h.config.home,
-            root,
-            h.config.trust_roots,
-        ) catch {
-            return host.reply_error(h, ref, id, .internal, "out of memory");
-        };
-        break :blk answer.trusted;
-    };
-    if (!trusted) {
-        return host.reply_error(
-            h,
-            ref,
-            id,
-            .forbidden,
-            "Trust the working tree before creating a worktree.",
-        );
-    }
 
     const list_out = run_git(arena, h.io, root, &.{ "worktree", "list", "--porcelain" }) catch {
         return host.reply_error(h, ref, id, .internal, "git worktree list failed");

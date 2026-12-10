@@ -7,7 +7,6 @@ const protocol = @import("../wire/protocol.zig");
 const files = @import("../settings/files.zig");
 const layers = @import("../settings/layers.zig");
 const table = @import("../settings/table.zig");
-const trust = @import("../settings/trust.zig");
 const member_of = host.members_module.find;
 
 pub fn serve(
@@ -56,7 +55,6 @@ fn read_idle_alarm(h: *host.Host, root: []const u8) !u32 {
         h.io,
         .cwd(),
         try settings_files(h, root),
-        try project_tree(h, root),
     );
     return layers.idle_alarm_min(arena, &loaded.stack);
 }
@@ -78,7 +76,6 @@ fn read_retention_days(h: *host.Host, root: []const u8) !u32 {
         h.io,
         .cwd(),
         try settings_files(h, root),
-        try project_tree(h, root),
     );
     return layers.retention_days(arena, &loaded.stack);
 }
@@ -90,20 +87,6 @@ pub fn settings_files(h: *host.Host, root: []const u8) host.paths.Error!files.Fi
         .shared = try host.paths.project_file(arena, .native, root, .shared_settings),
         .local = try host.paths.project_file(arena, .native, root, .local_settings),
     };
-}
-
-/// The trust that a new session of this host gets at the project root: a host started with
-/// `--trust DIR` grants each session it creates in that tree, so the read before a session
-/// takes the same grant; else the store and the process roots decide.
-fn project_tree(h: *host.Host, root: []const u8) !layers.Tree {
-    if (h.config.invocation_root) |wanted| {
-        if (host.runners.matching_root(h, root, root, wanted) != null) return .{ .trusted = null };
-    }
-    if (h.config.state_root.len == 0) return .untrusted;
-    const arena = h.arena.allocator();
-    const roots = h.config.trust_roots;
-    const home = h.config.home;
-    return (try trust.effective(arena, h.io, h.config.state_root, home, root, roots)).tree();
 }
 
 fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []const u8) !void {
@@ -124,7 +107,6 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
         h.io,
         .cwd(),
         try settings_files(h, root),
-        try project_tree(h, root),
     );
     var settings: [std.enums.values(ProjectKey).len]protocol.SettingValue = undefined;
     var count: u32 = 0;
@@ -206,8 +188,6 @@ fn write(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []
     } else &single;
     var pairs: [std.enums.values(WriteKey).len]files.Pair = undefined;
     var count: u32 = 0;
-    const tree = try project_tree(h, root);
-    var mode: ?[]const u8 = null;
     for (members) |member| {
         const key = std.meta.stringToEnum(WriteKey, member.key) orelse
             return host.reply_error(h, ref, id, .setting_scope, "write mode, model, or thinking");
@@ -215,19 +195,9 @@ fn write(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []
             error.OutOfMemory => return error.OutOfMemory,
             error.BadValue => return host.reply_error(h, ref, id, .invalid_params, "bad value"),
         };
-        switch (key) {
-            .mode => mode = value,
-            .model, .thinking => if (value != null and tree == .untrusted) {
-                return host.reply_error(h, ref, id, .conflict, "trust the project first");
-            },
-        }
         // The settings parser keeps one entry per key.
         pairs[count] = .{ .key = @tagName(key), .value = value };
         count += 1;
-    }
-    if (mode) |value| {
-        if (try mode_refusal(h, root, tree, value)) |why|
-            return host.reply_error(h, ref, id, .conflict, why);
     }
     const local = local_settings_dir(h.io, root) catch
         return host.reply_error(h, ref, id, .internal, "cannot open project local folder");
@@ -248,22 +218,6 @@ fn local_settings_dir(io: std.Io, root: []const u8) !std.Io.Dir {
     const config = try project.openDir(io, host.paths.STATE_FOLDER, .{ .follow_symlinks = false });
     defer config.close(io);
     return config.openDir(io, "local", .{ .follow_symlinks = false });
-}
-
-fn mode_refusal(
-    h: *host.Host,
-    root: []const u8,
-    tree: layers.Tree,
-    value: []const u8,
-) !?[]const u8 {
-    var paths = try settings_files(h, root);
-    paths.local = null;
-    const arena = h.arena.allocator();
-    const loaded = try files.load(arena, h.io, .cwd(), paths, tree);
-    if (loaded.broken.contains(.project_shared)) return "fix shared settings first";
-    if (!try layers.project_mode_allowed(arena, &loaded.stack, tree, value))
-        return "mode would widen project policy";
-    return null;
 }
 
 fn setting_text(arena: std.mem.Allocator, key: WriteKey, text: []const u8) !?[]const u8 {

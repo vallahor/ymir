@@ -13,7 +13,7 @@ pub const Layer = enum(u8) {
     default,
     /// The user's file: `~/.ymir/settings.json` (or `<state>/settings.json`).
     global,
-    /// The repository's file, `<root>/.ymir/settings.json`: it only narrows security.
+    /// The repository's file, `<root>/.ymir/settings.json`.
     project_shared,
     /// The project's local file, `<root>/.ymir/local/settings.json`.
     project,
@@ -129,10 +129,7 @@ pub const Setting = struct {
 };
 
 const ALL: Layers = .initMany(&.{ .global, .project_shared, .project, .session });
-/// The shared project file may not set these either (shared narrowing).
 const NO_SESSION: Layers = .initMany(&.{ .global, .project });
-/// The shared project file too, in a trusted working tree only (`layers.shared_narrow`).
-const NO_SESSION_TRUSTED: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_TOO: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_ONLY: Layers = .initMany(&.{.project});
 const PROJECT_AND_SESSION: Layers = .initMany(&.{ .project, .session });
@@ -334,8 +331,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "The security mode: what asks. read-only denies writes, ask asks for " ++
                 "every action that is not a read inside the workspace, auto and full allow " ++
-                "all. The shared project file applies it only when it is not wider than the " ++
-                "layers below.",
+                "all.",
         },
         .model = .{ .kind = .model, .layers = ALL, .effect = "The model a session runs." },
         .fallback = .{
@@ -377,8 +373,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .choices = &SANDBOX_VALUES,
             .default = "\"on\"",
             .layers = ALL,
-            .effect = "The OS sandbox around the agent's shells, in every mode. The shared " ++
-                "project file may only set it to on.",
+            .effect = "The OS sandbox around the agent's shells, in every mode.",
         },
         .sandbox_level = .{
             .kind = .choice,
@@ -390,8 +385,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "by one), open (the whole floor; writes and network open), standard, guarded " ++
                 "(writes in the project only, no tool caches, the network at most the " ++
                 "allowlist, a short environment), locked (writes in the scratch folder only, " ++
-                "no network). sandbox off turns off the OS sandbox only. The shared project " ++
-                "file may only make it stricter.",
+                "no network). sandbox off turns off the OS sandbox only.",
         },
         .sandbox_net = .{
             .kind = .choice,
@@ -399,26 +393,21 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "\"allowlist\"",
             .layers = ALL,
             .effect = "The network of sandboxed shells: off, localhost only, the hosts of " ++
-                "net_allow, or open. The shared project file may only narrow it (off < " ++
-                "localhost < allowlist < on).",
+                "net_allow, or open.",
         },
-        .net_allow = .{ .kind = .hosts, .layers = NO_SESSION_TRUSTED, .effect = "The hosts " ++
+        .net_allow = .{ .kind = .hosts, .layers = PROJECT_TOO, .effect = "The hosts " ++
             "sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches " ++
-            "every subdomain; no port means ports 80 and 443; :* means every port. The shared " ++
-            "project file adds hosts only in a trusted working tree, and only those the user " ++
-            "accepted with the trust." },
+            "every subdomain; no port means ports 80 and 443; :* means every port." },
         .sandbox_bash = .{
             .kind = .choice,
             .choices = &SANDBOX_BASH_VALUES,
             .default = "\"all\"",
             .layers = ALL,
             .effect = "In ask mode, which sandboxed bash calls run without a card: none, " ++
-                "read-only commands, or all. The shared project file may only narrow it (ask " ++
-                "< read < all).",
+                "read-only commands, or all.",
         },
         .policy = .{ .kind = .policy, .layers = ALL, .effect = "The security policy rules. " ++
-            "Every layer keeps its own rules; the shared project file gives only its deny and " ++
-            "ask rules. A bad value fails closed." },
+            "Every layer keeps its own rules. A bad value fails closed." },
         .secret_grants = .{
             .kind = .paths,
             .layers = PROJECT_AND_SESSION,
@@ -515,8 +504,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "\"open\"",
             .layers = ALL,
             .effect = "Whether another session may read this session's or project's " ++
-                "conversations, runs, mail and plans (open or locked). The shared project " ++
-                "file applies it only when it narrows the layers below.",
+                "conversations, runs, mail and plans (open or locked).",
         },
         .summarize_model = .{
             .kind = .model,
@@ -724,10 +712,7 @@ pub fn is_ignored(name: []const u8) bool {
 }
 
 /// The layers that may set `name`: the table's, or every layer for an unknown key.
-pub const CreateKey = enum { @"x-ymir/invocation-trust-root" };
-
 pub fn layers_of(name: []const u8) Layers {
-    if (std.meta.stringToEnum(CreateKey, name) != null) return .{};
     if (find(name)) |setting| return setting.layers;
     return ALL;
 }

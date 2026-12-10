@@ -119,19 +119,17 @@ pub fn parse_fake(
     return .{ .port = port, .delay_ms = delay_ms, .replies = replies };
 }
 
-/// Serves the fake provider. `parsed`: the options already parsed from `args`, so each replay
-/// file is read once; null: parse them here.
+/// Serves the fake provider.
 pub fn fake_provider(
     init: std.process.Init,
     args: []const []const u8,
-    parsed_args: ?FakeArgs,
     out: *Writer,
     err: *Writer,
 ) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    const parsed = parsed_args orelse (try parse_fake(
+    const parsed = (try parse_fake(
         arena,
         io,
         args,
@@ -186,12 +184,9 @@ pub fn valid_check_args(args: []const []const u8) bool {
     return args.len == 1 or (args.len == 3 and std.mem.eql(u8, args[1], "--model"));
 }
 
-/// `text`: the descriptor file's bytes when the caller already read them with this bound; null
-/// reads the file here.
 pub fn provider_check(
     init: std.process.Init,
     args: []const []const u8,
-    text_read: ?[]const u8,
     out: *Writer,
     err: *Writer,
 ) !u8 {
@@ -203,7 +198,7 @@ pub fn provider_check(
         return EXIT_USAGE;
     }
     const model = if (args.len == 3) args[2] else "model-under-check";
-    const text = text_read orelse std.Io.Dir.cwd().readFileAlloc(
+    const text = std.Io.Dir.cwd().readFileAlloc(
         io,
         args[0],
         arena,

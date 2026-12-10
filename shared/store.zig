@@ -90,7 +90,7 @@ pub fn open_with_timeout(
     refusal.* = .{ .known = s.version };
     // A consent store is never opened through a symbolic link in its path.
     const open_mode: sqlite.OpenMode = switch (kind) {
-        .trust, .mcp, .plugins => if (mode == .read_only)
+        .mcp, .plugins => if (mode == .read_only)
             .read_only_no_follow
         else
             .read_write_create_no_follow,

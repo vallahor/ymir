@@ -34,8 +34,6 @@ pub const Target = struct {
     local: []const u8 = "",
     /// Global settings file path; null skips the global layer.
     global: ?[]const u8 = null,
-    /// Trust state of the target working tree.
-    tree: layers.Tree = .{ .trusted = null },
 };
 
 pub const Decision = union(enum) {
@@ -167,7 +165,7 @@ pub fn peer_access(
     }
 
     const target_files = try files_of(arena, target);
-    const loaded = try files.load(arena, io, std.Io.Dir.cwd(), target_files, target.tree);
+    const loaded = try files.load(arena, io, std.Io.Dir.cwd(), target_files);
 
     // Rule 4: any broken settings file fails closed.
     for (LOCK_ORDER) |layer| {
@@ -270,7 +268,6 @@ pub fn load_target_secrets(
         io,
         std.Io.Dir.cwd(),
         target_files,
-        .{ .trusted = null },
     );
     const setting = try layers.merge(arena, &loaded.stack, @tagName(table.Key.secrets));
     const json = setting.value orelse return known;
@@ -371,7 +368,7 @@ pub fn project_locked_refusal(
 
 const testing = std.testing;
 
-test "peer: peer_access layer precedence, narrowing, corrupt files and own tree" {
+test "peer: peer_access layer precedence, corrupt files and own tree" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -411,7 +408,7 @@ test "peer: peer_access layer precedence, narrowing, corrupt files and own tree"
         try peer_access(io, arena, sibling, target, .read),
     );
 
-    // Global locked + shared open stays locked by global.
+    // Shared open overrides global locked.
     try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
     try tmp.dir.writeFile(io, .{
         .sub_path = "global/settings.json",
@@ -421,12 +418,17 @@ test "peer: peer_access layer precedence, narrowing, corrupt files and own tree"
         .sub_path = "repo/.ymir/settings.json",
         .data = "{\"cross_read\":\"open\"}",
     });
+    try testing.expectEqual(Decision.allow, try peer_access(io, arena, caller, target, .read));
+
+    // Shared locked locks over default; session open overrides shared locked.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
     try testing.expectEqual(
-        Decision{ .locked = .global },
+        Decision{ .locked = .project_shared },
         try peer_access(io, arena, caller, target, .read),
     );
-
-    // Session open overrides global locked.
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
         .data = "{\"cross_read\":\"open\"}",

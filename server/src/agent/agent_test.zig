@@ -1298,7 +1298,6 @@ test "running subagent steer reaches the next provider request" {
             .clock = clock.clock(),
             .io = io,
             .cwd = "/p",
-            .notes = false,
         },
     };
     defer sources.deinit();
@@ -8426,7 +8425,6 @@ test "agent core: a fold reads the latest live focus anchor" {
             .clock = clock.clock(),
             .io = testing.io,
             .cwd = "/p",
-            .notes = false,
         },
     };
     defer sources.deinit();

@@ -133,7 +133,6 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    // The trust store of /ymir-trust needs a state folder that no other user can write to.
     const private_state = try safe_root.create_private_state_root(gpa, io);
     defer {
         std.Io.Dir.cwd().deleteTree(io, private_state) catch |err|
@@ -172,13 +171,6 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
         .path = "line.txt",
         .against = "HEAD",
     };
-    // Read-only Git diff works even before trust (safe config overrides prevent repo helpers).
-    const clean_untrusted = try client.call(arena, .@"vcs/diff", params);
-    try testing.expectEqualStrings("", clean_untrusted.diff);
-    _ = try client.call(arena, .@"turn/start", .{
-        .session = session,
-        .input = .{ .text = "/ymir-trust" },
-    });
     const clean = try client.call(arena, .@"vcs/diff", params);
     try testing.expectEqualStrings("", clean.diff);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "after\n" });
