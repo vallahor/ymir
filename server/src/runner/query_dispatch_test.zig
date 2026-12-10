@@ -1815,3 +1815,84 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
         "\nNext step: query{from=\"runs\", limit=2}",
     ));
 }
+
+test "query: runs ended gt -7d compares in ms" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // One run ended a day ago and one 30 days ago, in ms as the store writes them.
+    try fx.coord.db.exec(
+        \\INSERT INTO run(id, name, state, parent, session, created, ended, plan, step,
+        \\  data, answer, cost_reported, cost_estimate) VALUES
+        \\  ('yw_d3', 'recent_run', 'done', 'sup:s_disp', 's_disp', 300,
+        \\   CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 86400000, '1', 3,
+        \\   '{"task":"Gamma task","role":"subagent"}', 'ok', 0, 0),
+        \\  ('yw_d4', 'old_run', 'done', 'sup:s_disp', 's_disp', 400,
+        \\   CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 2592000000, '1', 4,
+        \\   '{"task":"Delta task","role":"subagent"}', 'ok', 0, 0);
+    );
+    const runs = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"ended\":{\"gt\":\"-7d\"}},\"select\":[\"id\"]}",
+    );
+    try testing.expect(!runs.failed);
+    try testing.expect(std.mem.find(u8, runs.text, "yw_d3") != null);
+    try testing.expect(std.mem.find(u8, runs.text, "yw_d4") == null);
+    try testing.expect(std.mem.find(u8, runs.text, "yw_d1") == null);
+
+    // A date is midnight UTC of that day.
+    const dated = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"ended\":{\"lt\":\"1970-01-02\"}},\"select\":[\"id\"]}",
+    );
+    try testing.expect(!dated.failed);
+    try testing.expect(std.mem.find(u8, dated.text, "yw_d1") != null);
+    try testing.expect(std.mem.find(u8, dated.text, "yw_d3") == null);
+
+    // Git dates are in seconds: a commit of now is newer than 7 days.
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Initial commit" });
+    const commits = try fx.coord.query(
+        arena,
+        "{\"from\":\"commits\",\"where\":{\"date\":{\"gt\":\"-7d\"}}}",
+    );
+    try testing.expect(!commits.failed);
+    try testing.expect(std.mem.find(u8, commits.text, "Initial commit") != null);
+}
+
+test "query: a bad relative time names the valid forms" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const runs = try fx.coord.query(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"ended\":{\"gt\":\"-1 day\"}},\"limit\":5}",
+    );
+    try testing.expect(runs.failed);
+    try testing.expectEqualStrings(
+        "Error: query: \"-1 day\" is not a time; use \"-1d\", \"-90m\", \"-30s\" or " ++
+            "\"2026-12-01\".\nNext step: query{from=\"runs\", where={ended={gt=\"-1d\"}}, " ++
+            "limit=5}",
+        runs.text,
+    );
+
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    const commits = try fx.coord.query(
+        arena,
+        "{\"from\":\"commits\",\"where\":{\"date\":{\"gt\":\"yesterday\"}},\"limit\":3}",
+    );
+    try testing.expect(commits.failed);
+    try testing.expectEqualStrings(
+        "Error: query: \"yesterday\" is not a time; use \"-1d\", \"-90m\", \"-30s\" or " ++
+            "\"2026-12-01\".\nNext step: query{from=\"commits\", where={date={gt=\"-1d\"}}, " ++
+            "limit=3}",
+        commits.text,
+    );
+}

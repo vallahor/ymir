@@ -54,6 +54,7 @@ const query_sql = @import("query_sql.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const file_query = @import("../scout/file_query.zig");
 const query_next = @import("../scout/query_next.zig");
+const query_time = @import("../scout/query_time.zig");
 const dep_graph = @import("../scout/dep_graph.zig");
 const git_query = @import("../scout/git_query.zig");
 const obs_query = @import("obs_query.zig");
@@ -3426,6 +3427,14 @@ fn run_virtual_query(
         "";
     if (try validate_virtual_keys(arena, effective_obj, from_hint)) |key_err| {
         return .{ .failed = true, .text = key_err };
+    }
+    {
+        const own = if (raw_obj.get("continue") == null) raw_obj else effective_obj;
+        const now_ms = std.Io.Timestamp.now(coordination.io, .real).toMilliseconds();
+        switch (try query_time.resolve_query(arena, from_hint, effective_obj, own, now_ms)) {
+            .ok => |resolved| effective_obj = resolved,
+            .err => |text| return .{ .failed = true, .text = text },
+        }
     }
 
     const budget = context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);

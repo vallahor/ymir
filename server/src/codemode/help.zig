@@ -287,6 +287,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "suffix. Ymir column aliases: mail (from->sender, to->recipient, created_at->at), " ++
         "runs (head->branch, summary->answer, created_at->created), plans/lessons/steps/" ++
         "decisions/entries/messages/events (created_at/updated_at).\n" ++
+        "- Times: runs created/ended and mail at (ms), commits/blame/symbol_history date " ++
+        "(s) take \"-7d\", \"-90m\", \"-30s\" (before now) or \"2026-12-01\" (00:00 UTC).\n" ++
         "Handles, Pipelines & Handoffs (qid):\n" ++
         "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
         "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++
