@@ -295,16 +295,34 @@ Decision (main): a line that the user types (`!cmd` and `!!cmd`, `command/exec`)
 action. It runs with no access check, as in the user's own terminal: no secret floor, no (b) ask, no state lock, no
 rule list. Its output still passes `secret_mask` before it enters the model context (`keep_command_context`,
 `server/src/runner/runner.zig:8594`); slice 2 checks that path and adds the mask there if it is missing. It writes
-no `access_event` row. Only a local client with a user author may send it, as for `!!` now
-(`server/src/runner/runner_test.zig:6874`, `:6901`): a shared client or no author gets `forbidden`.
+no `access_event` row.
+
+Decision (main): user lines (`!` and `!!`) are for the local session owner only. Today the two forbids at
+`server/src/runner/runner.zig:8398-8403` (no author; a client that is not local) apply only when `x-ymir/bypass` is
+true, and a shared client's `!` line runs under `runner.gate.check` (`:8442`) and the sandbox. Slice 2 makes the two
+forbids unconditional in the same commit that removes the gate check at `:8442`, so no commit lets a shared client
+run a line with no check. The loss: a shared client can no longer send `!` lines (it could before, under the policy
+and the sandbox). The tests `server/src/runner/runner_test.zig:6874` and `:6901` (`!!` from a shared client, `!!`
+with no author) stay and gain the `!` case.
 
 So `!` and `!!` do the same thing, and the `x-ymir/bypass` flag has no reader left once the sandbox goes (until slice
-4 it selects the plain child, `server/src/runner/runner.zig:8550`). Slice 4 removes it; its readers:
-`server/src/runner/runner.zig:788`, `:8395`, `:8418`, `:8429`, `:8492`, `:8529`, `:8550`, `:8572-8586`, `:8616-8634`;
-`server/src/wire/protocol.zig:383-384`, `:1818-1819`; `ui/app/composer.zig:53` (the composer reads `!!` as `!` for
-one release), `ui/app/link.zig:2331`, `ui/client/timeline.zig:877`, `ui/client/wire.zig:646-651`, `:2126`;
-`docs/security.md:176-179`, `docs/wire.md:595`; tests `server/src/runner/runner_test.zig:6178`, `:6305`, `:6436`,
-`:6552`, `:6768-6818`, `ui/app/host_test.zig:954`, `ui/app/link_test.zig:204`, `ui/client/timeline.zig:1777`.
+4 it selects the plain child, `server/src/runner/runner.zig:8550`). Slice 4 removes it. Its readers:
+
+- Server: `server/src/runner/runner.zig:788`, `:8395`, `:8398-8403` (made unconditional in slice 2), `:8418`,
+  `:8428`, `:8429`, `:8431-8437` (the early start; every line takes it once the gate check goes), `:8480`, `:8492`,
+  `:8529`, `:8550`, `:8572-8586`, `:8616-8634`; `server/src/wire/protocol.zig:383-384`, `:1818-1819`; the
+  `user_bypass` table of `shared/schema.zig:528-533` (re-exported by `server/src/store/schema.zig:7`; old session
+  files keep the table, and nothing reads it).
+- Clients: `ui/app/composer.zig:53-54`, `:1247`, `:1258`, `:1853`, `:1858` (the composer reads `!!` as `!` for one
+  release, and the danger label goes); `ui/app/link.zig:2331`; `ui/client/timeline.zig:186`, `:877`;
+  `ui/client/wire.zig:646-651`, `:2126`, and `:547` (the `user_bypass` value of the `session/policy_log` decision,
+  which follows 1.12); `ui/app/turn_fold.zig:247`, `:389`. The fold keeps the present `!!` behavior for every user
+  line: a user line is not a work item and is not counted as `bash` in a fold summary, because it is the user's
+  action, not the agent's work; the two checks become `.command => false` and no `bash` entry for `.command`.
+- Docs: `docs/security.md:176-179`, `docs/wire.md:595`.
+- Tests: `server/src/runner/runner_test.zig:6178`, `:6305`, `:6436`, `:6552`, `:6768-6818`, `:6874`, `:6901` (the
+  last two keep their forbid case with no flag); `ui/app/host_test.zig:954`, `:962`; `ui/app/link_test.zig:204`;
+  `ui/app/popup_test.zig:2687`; `ui/client/timeline.zig:1777`, `:1796`.
 
 ## 2. Inventory
 
@@ -484,7 +502,8 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    log's answer enum; `audit.READ_LIMIT_MAX` and `audit.read_log` (`:5539-5540`, `session/policy_log`) to
    `log.READ_LIMIT_MAX` and `log.read`; `audit.end_bypass` (`:8584`) and `audit.write_bypass` (`:8627`), the `!!`
    lines, are removed with no replacement (1.13), and `/ymir-access` writes `full_access_on` and `full_access_off`.
-   `!` and `!!` lines skip the access check (1.13). The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
+   `!` and `!!` lines skip the access check (1.13); in the same commit the two forbids at
+   `server/src/runner/runner.zig:8398-8403` become unconditional, so only the local session owner sends a line. The test callers `server/src/codemode/codemode_test.zig:2547`, `:2656`,
    `server/src/runner/runner_test.zig:6584-6598`, `server/src/mcp/http.zig:1266` and the `policy_event` reader
    `policy_audit_rows` (`server/src/runner/process.zig:11862`) move to the log or go with the behavior.
    Tests added: lane ask is a deny with the parent line; a lane without the grant has no full access; a lane with a
@@ -492,7 +511,8 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    runner with no card there; run{} of `cat ~/.ssh/id` is refused; run{} writing `access.json` is refused under full
    access; a project `rules` key is ignored with a notice; Claude's settings JSON lists the floor; cross-session
    reads keep `cross_read`; a user `!!cat ~/.ssh/id_test` line from a local client runs and its output is masked,
-   while an agent run{} with the same command is denied, and neither writes an `access_event` row;
+   while an agent run{} with the same command is denied, and neither writes an `access_event` row; a `!` line
+   from a shared client, and one with no author, is forbidden and nothing runs;
    `session/policy_log` returns an ask with its answer and a
    full access on and off pair. Tests deleted: the caller tests of the old gate's behavior
    (prerun, approval chain, modes, roles, `<security_policy>`, inline code) in the slice 2 test files of the table;
@@ -510,7 +530,7 @@ Each of the 49 files that import `server/src/policy` at base is named in one sli
    1.8, 1.10 and the change to decision 12-05. A search proves that no file outside the two folders imports them but
    the slice 4 rows. `server/src/sandbox/net.zig` is deleted whole; the model proxy and Claude hide lists go; the start
    refusal at `server/src/backend/child.zig:803` goes; the `sandbox` key leaves the settings table; both folders and
-   the portability files are deleted; the `x-ymir/bypass` flag and its readers (1.13) go. Tests added: run{} runs unwrapped; the model proxy starts with no OS profile.
+   the portability files are deleted; the `x-ymir/bypass` flag, the `user_bypass` schema entry and their readers (1.13) go. Tests added: run{} runs unwrapped; the model proxy starts with no OS profile.
    Tests deleted: the 82 in `server/src/sandbox`, the 205 in `server/src/policy` and the portability files, and the
    sandbox tests of `server/src/backend/child.zig`, `server/src/harness/procs_test.zig`,
    `server/src/runner/runner_test.zig`. Removed: 7 702 + 21 531 lines plus about 1 500 lines of wiring. Check:
@@ -645,3 +665,9 @@ Sixth review yw_c0673aa29d667827 (answer 1 of the fifth review holds):
 |---|---|
 | 1. The doc does not decide what `!!` does; full access on and off do not replace the `user_bypass` rows | decision (main): a line the user types (`!` and `!!`) is a user action; it runs with no access check, its output still passes `secret_mask` before the model context, and it writes no `access_event` row; the `x-ymir/bypass` flag and its named readers go in slice 4; test: a user `!!` line that reads a floor path runs, and an agent run{} with the same command is denied (1.12, 1.13, 5) |
 | Vault edits of `docs/design/vault-lean.md` section 6.4 | decision (main): no card for (e), the host list typed at `ymir-server vault set` is the approval; the (e) row and paragraph, the slice 1 copies from `audit.zig` and `approval.zig`, the slice 1 (e) test, the slice 2 `server/src/mcp/http.zig` importer and test, and the slice 4 `net.zig` sentence are changed (1.2, 1.12, 2.1, 2.5, 3, 4, 5) |
+
+Seventh review yw_f83ed83cb29187ab:
+
+| Blocker | Answer |
+|---|---|
+| 1. `x-ymir/bypass` has a second reader: the forbids at `server/src/runner/runner.zig:8398-8403` apply only to `!!`, so after slice 2 a shared client's `!` line would run with no check | decision (main): user lines are for the local session owner only; slice 2 makes both forbids unconditional in the commit that removes the gate check at `:8442`; slice 2 test: a `!` line from a shared client, and one with no author, is forbidden and nothing runs; 1.13 names the loss and the full reader list, with the fold behavior of a user row and the `user_bypass` schema entry (1.13, 5) |
