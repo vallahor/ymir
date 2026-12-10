@@ -3019,6 +3019,9 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
         is_ast_query_error(msg) or
         has(code, "query{") or has(code, "query(");
     if (!is_query_ctx) return null;
+    // The error already repeats the model's query with the fault fixed; a second, generic
+    // Next step would contradict it.
+    if (has(msg, "\nNext step: query{")) return null;
 
     // 1. Expired / unknown qid handle.
     if (has(msg, "unknown query handle") or has(msg, "unknown qid") or
@@ -3247,6 +3250,14 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
         );
     }
     return null;
+}
+
+test "codemode hint: a query error with its own fixed query gets no second Next step" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const msg = "Error: query: unknown column \"mtime\" in where on files; valid columns: " ++
+        "path, bytes\nNext step: query{from=\"files\", format=\"rows\"}";
+    try testing.expectEqual(null, try query_hint(arena_state.allocator(), "query{}", msg));
 }
 
 test "codemode hint: unified query recovery hints" {
