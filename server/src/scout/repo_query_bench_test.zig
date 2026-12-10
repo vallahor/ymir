@@ -59,6 +59,7 @@ const LegacyBaseline = struct {
 const LineFilter = enum {
     has_quote,
     has_icon_ident,
+    has_tui_ident,
     has_fence,
     has_pair_sep,
 };
@@ -68,6 +69,8 @@ fn line_matches(line: []const u8, filter: LineFilter) bool {
         .has_quote => std.mem.findScalar(u8, line, '"') != null,
         .has_icon_ident => std.mem.find(u8, line, "IconButton") != null or
             std.mem.find(u8, line, "IconSize") != null,
+        .has_tui_ident => std.mem.find(u8, line, "init") != null or
+            std.mem.find(u8, line, "deinit") != null,
         .has_fence => std.mem.find(u8, line, "```") != null,
         .has_pair_sep => std.mem.findScalar(u8, line, '=') != null or
             std.mem.findScalar(u8, line, ':') != null,
@@ -750,19 +753,19 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
     const repo = maybe_repo orelse return;
     defer repo.deinit();
 
-    // Pattern 1: Literal strings in ui/ymui/
+    // Pattern 1: Literal strings in ui/tui/
     {
         const legacy = try measure_legacy_dir(
             arena,
             repo.root_dir,
-            "ui/ymui",
+            "ui/tui",
             &.{".zig"},
             .has_quote,
         );
         const req =
             \\{
             \\  "from": "strings",
-            \\  "path": "ui/ymui",
+            \\  "path": "ui/tui",
             \\  "select": ["path", "line", "value", "enclosing"],
             \\  "limit": 64
             \\}
@@ -780,7 +783,7 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
         try emit_metric(.{
-            .pattern = "P1:strings(ui/ymui/)",
+            .pattern = "P1:strings(ui/tui/)",
             .scope = "repo",
             .latency_ms = ms,
             .query_calls = 1,
@@ -798,31 +801,31 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         });
     }
 
-    // Pattern 2: Defs + calls for IconButton / IconSize in ui/ymui/
+    // Pattern 2: Defs + calls for init / deinit in ui/tui/
     {
         const legacy = try measure_legacy_dir(
             arena,
             repo.root_dir,
-            "ui/ymui",
+            "ui/tui",
             &.{".zig"},
-            .has_icon_ident,
+            .has_tui_ident,
         );
         const legacy_calls = 2 + legacy.matched_files;
         const req =
             \\{
-            \\  "path": "ui/ymui",
+            \\  "path": "ui/tui",
             \\  "queries": [
             \\    {
             \\      "id": "defs",
             \\      "from": "symbols",
-            \\      "where": {"name": {"in": ["IconButton", "IconSize"]}},
+            \\      "where": {"name": {"in": ["init", "deinit"]}},
             \\      "select": ["path", "line", "name", "kind"]
             \\    },
             \\    {
             \\      "id": "calls",
             \\      "from": "calls",
             \\      "where": {
-            \\        "callee": {"any": [{"contains": "IconButton"}, {"contains": "IconSize"}]}
+            \\        "callee": {"any": [{"contains": "init"}, {"contains": "deinit"}]}
             \\      },
             \\      "select": ["path", "line", "callee", "enclosing"],
             \\      "limit": 64
@@ -841,13 +844,13 @@ test "repo_query bench: real repo patterns 1-4 impact measurement" {
         try std.testing.expect(st.row_count > 0);
         try std.testing.expect(try subquery_count(arena, r.details_json, "defs") > 0);
         try std.testing.expect(try subquery_count(arena, r.details_json, "calls") > 0);
-        try std.testing.expect(std.mem.find(u8, r.details_json, "IconButton") != null);
-        try std.testing.expect(std.mem.find(u8, r.details_json, "IconSize") != null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "init") != null);
+        try std.testing.expect(std.mem.find(u8, r.details_json, "deinit") != null);
         try std.testing.expect(st.qid.len > 0);
         try std.testing.expect(r.text.len < legacy.total_bytes());
 
         try emit_metric(.{
-            .pattern = "P2:defs+calls(IconButton,IconSize)",
+            .pattern = "P2:defs+calls(init,deinit)",
             .scope = "repo",
             .latency_ms = ms,
             .query_calls = 1,

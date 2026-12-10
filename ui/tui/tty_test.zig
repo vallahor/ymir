@@ -9,7 +9,7 @@ const posix = std.posix;
 const c = std.c;
 const test_options = @import("test_options");
 const renderer = @import("renderer.zig");
-const Wake = @import("ymui").renderer.Wake;
+const Wake = @import("renderer.zig").Wake;
 
 extern "c" fn posix_openpt(flags: c_int) c_int;
 extern "c" fn grantpt(fd: c_int) c_int;

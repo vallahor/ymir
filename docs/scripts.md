@@ -236,18 +236,14 @@ shell either.
 |---|---|---|
 | `tools/gate/conformance.zig` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
 | `tools/gate/doc_check.zig` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
-| `tools/gate/smoke.zig` | checks the one-shot, TUI and GUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The program removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
+| `tools/gate/smoke.zig` | checks the one-shot and TUI clients with a local fake provider in a private Git project and a private non-Git project. From a non-checkout export, supply a new empty directory made with `/usr/bin/mktemp -d /tmp/yh.XXXXXXXX` as `YMIR_SMOKE_ROOT`. The program removes only its own child. | `YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) zig build smoke` |
 | `tools/release/main.zig` | makes the release archives of ymir for macOS, Linux and Windows on aarch64 and x86_64, each with and without the fff library, and one `SHA256SUMS` (docs/release.md) | `zig build release`, `zig build release_dry`, `zig build release_all` |
 | `tools/gate/gate.zig` | runs the gate of a revision in a shared clone with its own home and temporary folder, and writes one log per step and a summary (docs/gate.md) | `zig build gate -- REV` |
-| `tools/gate/restart.zig` | builds `main` (or REV) with ReleaseFast and the GUI into DIR/release-SHA when missing, points DIR/current at it, and stops/restarts the host and GUI across macOS, Linux and Windows (docs/gate.md) | `zig build restart`, `zig build restart -Dbuild_only`, `zig build stop` |
+| `tools/gate/restart.zig` | builds `main` (or REV) with ReleaseFast into DIR/release-SHA when missing, points DIR/current at it, and stops/restarts the host across macOS, Linux and Windows (docs/gate.md) | `zig build restart`, `zig build restart -Dbuild_only`, `zig build stop` |
 | `tools/plugin_check.zig` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md); the doc check runs it on the C example | `zig build plugin_check -- DIR` |
-| `tools/gui_pacing_probe.zig` | runs the native frame pacing probe in a private root under `YMIR_SCRATCH` and prints its receipt (docs/metrics/gui-window) | `zig build gui_pacing_probe -Dgui` |
-| `tools/gui_scroll_probe.zig` | runs the native window scroll probe in a private root under `YMIR_SCRATCH`, captures its window before and after a wheel scroll and counts the changed timeline pixels (macOS; docs/metrics/gui-window) | `zig build gui_scroll_probe -Dgui` |
 | `tools/p0_driver.zig` | the P1 process driver: request plus reply, an 8-client fan-out and a 960 KiB settings write and read through a host's socket, in a checked private root (docs/metrics/p0.md) | `zig build p0_driver -Doptimize=ReleaseFast` |
-| `tools/gui_idle.zig` | the idle check of the app window in a checked private root: no build and no present for 5 or 60 s, then one input frame after a 1 px resize (macOS; docs/metrics/gui-window) | `zig build gui_idle -Dgui [-- 5\|60 [STDERR_FILE]]` |
 | `tools/bench_arm.zig` | makes the Zig server arm dir of the bench runner: a shared clone of the app checkout, its build and this server built ReleaseFast with the app's build id; `--clean DIR` removes such a dir | `zig build bench_arm -- APP_TREE DIR` |
 | `tools/codemode_bench.zig` | runs the chunks of `tools/codemode_bench_chunks.lua` on this build's server (`script`) and on BASE_BIN (`lua`), paired and timed per process, and prints the medians, the speedup and the 95 % bootstrap upper limit of the slowdown; above 5 % is a regression | `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]` |
-| `tools/gate/headless_check.zig` | runs the GUI headless fixture scripts in a checked private root | `zig build headless_check -Dgui` |
 | `tools/hostlink_probe.zig` | drives a binary's session host through real turns with a fake provider in a private root | `zig build hostlink_probe -- BIN [CASE...]` |
 | `tools/backend_conformance.zig` | opt-in live probe of the installed Claude Code and agy backends | `zig build backend_conformance -- [--claude-only\|--agy-only] [--keep-tmp]` |
 
@@ -267,9 +263,9 @@ No Lua tool remains in `tools/` or in any `build.zig` step; only `tools/codemode
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | deleted as dead |
 | codemode_bench | by hand | 2026-11-21 | moved: `tools/codemode_bench.zig`; the chunks stay as data in `tools/codemode_bench_chunks.lua` |
-| gui_idle | docs/metrics/gui-window/README.md | 2026-11-23 | moved: `tools/gui_idle.zig` |
-| gui_pacing_probe | docs/metrics/gui-window/README.md; ui/gui/window_pacing_probe.zig | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
-| gui_scroll_probe | docs/metrics/gui-window (README.md, fixture-gates.md); ui/gui/window_scroll_probe.zig | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
+| gui_idle | moved to `../ymir-gui` | 2026-11-23 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
+| gui_pacing_probe | moved to `../ymir-gui` | 2026-11-22 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
+| gui_scroll_probe | moved to `../ymir-gui` | 2026-11-22 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
 | hostlink_probe | docs/metrics/p9.md | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | deleted as dead |

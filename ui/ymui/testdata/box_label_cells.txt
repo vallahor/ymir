@@ -1,4 +1,0 @@
-frame cell 20x5
-rectangle 0,0 6x3 color=surface radius=round
-text 1,1 4x1 role=ui color=text "save"
-border 0,0 6x3 color=border kind=thin radius=round width=1,1,1,1

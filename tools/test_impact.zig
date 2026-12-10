@@ -1,7 +1,7 @@
 //! Test roots for a lane. The full gate does not use this selector.
 const std = @import("std");
 
-pub const Root = enum { server, app, ymui, gui, tools };
+pub const Root = enum { server, client, tui, tools };
 pub const Roots = std.EnumSet(Root);
 
 const DIFF_BYTES_MAX = 1_000_000; // std.Build.run's stdout limit.
@@ -22,30 +22,21 @@ pub fn from_diff(paths: []const u8) error{ EmptyDiff, BadDiff, DiffTooLarge }!Ro
 pub fn path_roots(path: []const u8) Roots {
     const exact = std.StaticStringMap(Roots).initComptime(.{
         .{ "docs/configuration.md", Roots.initMany(&.{ .server, .tools }) },
-        .{ "server/tests/gui_state.zig", Roots.initOne(.gui) },
         .{ "server/src/zip_pack.zig", Roots.full }, // release tool
-        .{ "server/src/search/confine.zig", Roots.full }, // GUI project paths
-        .{ "ui/ymui/kit/owners.zig", Roots.full }, // UI lint tool
         .{ "tools/test_impact.zig", Roots.full },
-        .{ "tools/threaded_patch.zig", Roots.full },
-        .{ "ui/gui/draft_images.zig", Roots.full }, // shared state_store module
-        .{ "ui/gui/persistence.zig", Roots.full },
-        .{ "ui/gui/storage_scan.zig", Roots.full },
     });
     if (exact.get(path)) |roots| return roots;
     for ([_][]const u8{
-        "server/src/wire/", "server/src/settings/", "server/src/store/", "ui/gui/state",
-        "ui/tui/oneshot",   "ui/client/",
+        "server/src/wire/", "server/src/settings/", "server/src/store/",
+        "ui/tui/oneshot",
     }) |prefix| if (std.mem.startsWith(u8, path, prefix)) return .full;
     if (std.mem.find(u8, std.fs.path.basename(path), "wire") != null) return .full;
     for ([_]struct { []const u8, Roots }{
         .{ "server/src/", .initOne(.server) },
         .{ "server/tests/", .initOne(.server) },
-        .{ "ui/gui/", .initOne(.gui) },
         .{ "tools/", .initOne(.tools) },
-        .{ "ui/app/", .initMany(&.{ .app, .gui }) },
-        .{ "ui/tui/", .initOne(.app) },
-        .{ "ui/ymui/", .initMany(&.{ .ymui, .app, .gui }) },
+        .{ "ui/client/", .initMany(&.{ .client, .tui, .tools }) },
+        .{ "ui/tui/", .initOne(.tui) },
     }) |rule| if (std.mem.startsWith(u8, path, rule[0])) return rule[1];
     return .full;
 }
@@ -79,16 +70,18 @@ fn revision(b: *std.Build, ref: []const u8) []const u8 {
 /// The binary's root file, not an input path. New full-gate binaries must get a lane.
 fn binary_root(path: []const u8) Root {
     const exact = std.StaticStringMap(Root).initComptime(.{
-        .{ "server/src/root.zig", .server }, .{ "server/tests/gui_state.zig", .gui },
-        .{ "shared/io_threaded.zig", .gui }, .{ "shared/pty.zig", .server },
-        .{ "shared/safe_root.zig", .tools }, .{ "shared/Version.zig", .tools },
+        .{ "server/src/root.zig", .server },
+        .{ "shared/pty.zig", .server },
+        .{ "shared/safe_root.zig", .tools },
+        .{ "shared/Version.zig", .tools },
     });
     if (exact.get(path)) |root| return root;
     for ([_]struct { []const u8, Root }{
-        .{ "tools/", .tools },   .{ "ui/app/", .app }, .{ "ui/tui/", .app },
-        .{ "ui/client/", .app }, .{ "ui/gui/", .gui }, .{ "ui/ymui/", .ymui },
+        .{ "tools/", .tools },
+        .{ "ui/client/", .client },
+        .{ "ui/tui/", .tui },
     }) |rule| if (std.mem.startsWith(u8, path, rule[0])) return rule[1];
-    std.process.fatal("assign test binary {s} to a lane", .{path});
+    std.process.fatal("test_impact: unknown test root {s}", .{path});
 }
 
 /// Root selection changes dependencies, not the full gate's addTest or fixture options.
@@ -234,9 +227,9 @@ fn expect_roots(paths: []const u8, expected: Roots) !void {
     try std.testing.expectEqual(expected, try from_diff(paths));
 }
 
-test "test impact: server and GUI changes omit unrelated roots" {
+test "test impact: server and TUI changes omit unrelated roots" {
     try expect_roots("server/src/runner/process.zig\x00", .initOne(.server));
-    try expect_roots("ui/gui/font.zig\x00", .initOne(.gui));
+    try expect_roots("ui/tui/screen.zig\x00", .initOne(.tui));
 }
 
 test "test impact: embedded configuration selects the server and doc tools" {
@@ -244,8 +237,8 @@ test "test impact: embedded configuration selects the server and doc tools" {
 }
 
 test "test impact: rename includes the deleted and added paths without quoting" {
-    try expect_roots("server/src/old\nname.zig\x00ui/gui/new name.zig\x00", .initMany(&.{
-        .server, .gui,
+    try expect_roots("server/src/old\nname.zig\x00ui/tui/new name.zig\x00", .initMany(&.{
+        .server, .tui,
     }));
 }
 
@@ -258,15 +251,12 @@ test "test impact: unknown, shared and wire changes broaden the union" {
         "server/src/wire/event.zig\x00",
         "ui/client/wire.zig\x00",
         "tools/test_impact.zig\x00",
-        "ui/gui/state_store.zig\x00",
-        "server/src/search/confine.zig\x00",
     }) |path| try expect_roots(path, .full);
-    try expect_roots("ui/gui/font.zig\x00unknown\x00", .full);
-    try expect_roots("ui/app/app.zig\x00", .initMany(&.{ .app, .gui }));
-    try expect_roots("ui/ymui/root.zig\x00", .initMany(&.{ .app, .ymui, .gui }));
+    try expect_roots("ui/tui/screen.zig\x00unknown\x00", .full);
+    try expect_roots("ui/client/client.zig\x00", .initMany(&.{ .client, .tui, .tools }));
 }
 
 test "test impact: empty and truncated diffs cannot give a green lane" {
     try std.testing.expectError(error.EmptyDiff, from_diff(""));
-    try std.testing.expectError(error.BadDiff, from_diff("ui/gui/font.zig"));
+    try std.testing.expectError(error.BadDiff, from_diff("ui/tui/screen.zig"));
 }

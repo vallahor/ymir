@@ -22,7 +22,7 @@ Last update: 2026-11-23.
   candidate 1× pixel at (1402,74) and the 2× pixel at (1743,161) have the same ink, ground
   and final RGB (114,118,139). Counting both recovers the top row but widens the 2× label
   to 112 pixels. Keep the original check and records. A future fix needs pre-blend coverage
-  or an equivalent reference measurement, not a looser RGB cutoff. See `docs/gui-gaps.md`.
+  or an equivalent reference measurement, not a looser RGB cutoff. Tracked in `../ymir-gui`.
 - **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
 - **`x-ymir/lua_display`** (L). A decision skips it.
 - **Settings palette UX** (S). A choice closes the palette. The better match comes first, a command or a

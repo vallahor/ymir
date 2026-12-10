@@ -3,8 +3,8 @@
 //! licence of each package built into the binaries. It reads no file and runs nothing.
 //!
 //! A release folder `ymir-VERSION-OS-ARCH` (docs/install.md "The release folder") holds
-//! ymir-server, ymir-tui (not on Windows yet), ymir (the print client on POSIX, the GUI with
-//! -Dgui), libfff_c.* and its licence, LICENSE, THIRD_PARTY.md, licenses/ and SHA256SUMS.
+//! ymir-server, ymir-tui (not on Windows yet), ymir (the print client on POSIX), libfff_c.*
+//! and its licence, LICENSE, THIRD_PARTY.md, licenses/ and SHA256SUMS.
 //! The variant without the fff library ends in `-nofff`: `ymir-server update --install` takes
 //! only `ymir-VERSION-OS-ARCH.zip`, the variant with it.
 const std = @import("std");
@@ -58,40 +58,33 @@ pub const SYSTEMS = [_]System{
 };
 
 /// The binaries that link a package.
-pub const Binaries = packed struct(u3) {
+pub const Binaries = packed struct(u2) {
     server: bool = false,
     tui: bool = false,
-    gui: bool = false,
 };
 
 /// One release: its system and its variant.
 pub const Release = struct {
     system: System,
-    /// ymir is the GUI (-Dgui); without it, the print client on POSIX and none on Windows.
-    gui: bool,
     /// The variant with the fff library.
     fff: bool,
-    /// A tester release with a Debug GUI: the name ends in `-debug`.
-    gui_debug: bool = false,
 
-    /// The binaries of the release that licences count: ymir counts only as the GUI.
+    /// The binaries of the release that licences count.
     pub fn ships(release: Release) Binaries {
-        return .{ .server = true, .tui = release.system.os != .windows, .gui = release.gui };
+        return .{ .server = true, .tui = release.system.os != .windows };
     }
 
-    /// `ymir-VERSION-OS-ARCH`, then `-nofff` for the variant without fff and `-debug` for a
-    /// Debug GUI.
+    /// `ymir-VERSION-OS-ARCH`, then `-nofff` for the variant without fff.
     pub fn name(
         release: Release,
         arena: std.mem.Allocator,
         version: []const u8,
     ) std.mem.Allocator.Error![]u8 {
-        return arena.print("ymir-{s}-{t}-{t}{s}{s}", .{
+        return arena.print("ymir-{s}-{t}-{t}{s}", .{
             version,
             release.system.os,
             release.system.arch,
             if (release.fff) "" else "-nofff",
-            if (release.gui_debug) "-debug" else "",
         });
     }
 
@@ -171,8 +164,7 @@ pub const Licence = struct {
             licence.windows orelse licence.into
         else
             licence.into;
-        return (links.server and ships.server) or (links.tui and ships.tui) or
-            (links.gui and ships.gui);
+        return (links.server and ships.server) or (links.tui and ships.tui);
     }
 
     /// The release file: licenses/NAME-LICENSE and the extension of the source file.
@@ -196,8 +188,6 @@ pub const Licence = struct {
 };
 
 const SERVER: Binaries = .{ .server = true };
-const CLIENTS: Binaries = .{ .tui = true, .gui = true };
-const GUI: Binaries = .{ .gui = true };
 const TERMINAL: Binaries = .{ .server = true, .tui = true };
 
 pub const LICENSES = [_]Licence{
@@ -302,18 +292,14 @@ pub const LICENSES = [_]Licence{
     .{ .name = "stb_image", .repo = "server/vendor/stb/LICENSE", .into = SERVER },
     // macOS links the system library instead; the amalgamation goes into the other targets.
     .{ .name = "SQLite", .package = "sqlite", .public_domain = true, .into = SERVER },
-    // Both clients link clay: a GUI release ships its licence also on Windows, where no
-    // ymir-tui ships.
-    .{ .name = "clay", .package = "clay", .file = "LICENSE.md", .into = CLIENTS },
     // ghostty-vt: the TUI's terminal and the script library's pty.spawn in the server, not on
-    // Windows. The Windows GUI links Ghostty's wuffs package. `covers`: Ghostty's own package
-    // folders, under the same licence.
+    // Windows. `covers`: Ghostty's own package folders, under the same licence.
     .{
         .name = "ghostty",
         .package = "ghostty",
         .file = "LICENSE",
         .into = TERMINAL,
-        .windows = GUI,
+        .windows = .{},
         .covers = &.{"ghostty/wuffs"},
     },
     .{
@@ -339,35 +325,14 @@ pub const LICENSES = [_]Licence{
         .into = TERMINAL,
         .windows = .{},
     },
-    // The image decoders of ghostty-vt's Kitty graphics and of the Windows GUI: MIT or
-    // Apache-2.0; the release takes MIT.
+    // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
     .{
         .name = "wuffs",
         .package = "ghostty/wuffs/wuffs",
         .file = "LICENSE-MIT",
         .into = TERMINAL,
-        .windows = GUI,
+        .windows = .{},
     },
-    .{ .name = "SDL", .package = "sdl", .file = "LICENSE.txt", .into = GUI },
-    .{ .name = "stb_truetype", .package = "stb", .file = "LICENSE", .into = GUI },
-    // The Windows GUI links a patched Io/Threaded.zig of Zig's std (shared/io_threaded.zig).
-    .{ .name = "zig", .repo = "licenses/zig-LICENSE", .into = .{}, .windows = GUI },
-    .{
-        .name = "SourceSans3",
-        .package = "font_sans",
-        .repo = "ui/gui/fonts/SourceSans3-LICENSE.md",
-        .into = GUI,
-    },
-    .{
-        .name = "SourceCodePro",
-        .package = "font_mono",
-        .repo = "ui/gui/fonts/SourceCodePro-LICENSE.md",
-        .into = GUI,
-    },
-    .{ .name = "lucide", .repo = "ui/gui/icons/LICENSE", .into = GUI },
-    .{ .name = "JetBrains-icons", .repo = "ui/gui/icons/LICENSE-jetbrains-icons", .into = GUI },
-    .{ .name = "octicons", .repo = "ui/gui/icons/LICENSE-octicons", .into = GUI },
-} ++ theme_licences() ++ [_]Licence{
     // fff, the file search library beside ymir-server: MIT. The npm package of each system holds
     // only the library and package.json ("license": "MIT"); the copy is the fff repository's
     // LICENSE.
@@ -383,27 +348,6 @@ pub const LICENSES = [_]Licence{
         },
     },
 };
-
-/// The colors of the theme presets (ui/ymui/themes.zig): licenses/NAME-LICENSE.
-pub const THEMES = [_][]const u8{
-    "catppuccin-palette",         "rose-pine-neovim", "nord",
-    "dracula-visual-studio-code", "kanagawa-nvim",    "everforest",
-    "onedark-vim",                "solarized",        "github-nvim-theme",
-    "tokyonight-nvim",            "gruvbox",          "alduin",
-    "asciinema",                  "aurora",           "ayu",
-    "fahrenheit",                 "flexoki",          "harper",
-    "hybrid",                     "jellybeans",       "macos-classic",
-    "mellifluous",                "molokai",          "spaceduck",
-    "twilight",
-};
-
-fn theme_licences() [THEMES.len]Licence {
-    var result: [THEMES.len]Licence = undefined;
-    for (THEMES, &result) |theme, *licence| {
-        licence.* = .{ .name = theme, .repo = "licenses/" ++ theme ++ "-LICENSE", .into = CLIENTS };
-    }
-    return result;
-}
 
 /// The dependencies that no binary links, each with the reason. Every dependency of
 /// build.zig.zon, and of each package that LICENSES names, is in LICENSES or here: the dry check
@@ -438,7 +382,6 @@ pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{
         "ghostty/apple_sdk",         "ghostty/android_ndk",
         "ghostty/iterm2_themes",
     } },
-    .{ "the Linux headers of SDL's build", &.{"sdl/sdl_linux_deps"} },
 };
 
 pub const Dependency = enum { not_linked, linked, unknown };
@@ -471,12 +414,9 @@ pub fn files(arena: std.mem.Allocator, release: Release) std.mem.Allocator.Error
         .dest = try arena.print("ymir-server{s}", .{exe}),
         .source = .{ .built = .server },
     });
-    if (!windows) try list.append(arena, .{ .dest = "ymir-tui", .source = .{ .built = .tui } });
-    if (!windows or release.gui) {
-        try list.append(arena, .{
-            .dest = try arena.print("ymir{s}", .{exe}),
-            .source = .{ .built = .ymir },
-        });
+    if (!windows) {
+        try list.append(arena, .{ .dest = "ymir-tui", .source = .{ .built = .tui } });
+        try list.append(arena, .{ .dest = "ymir", .source = .{ .built = .ymir } });
     }
     if (release.fff) {
         try list.append(arena, .{ .dest = fff_name(release.system.os), .source = .fff });
@@ -583,7 +523,6 @@ test "release plan: the macOS folder has the binaries, fff and the server and TU
     const arena = arena_state.allocator();
     const release: Release = .{
         .system = .{ .os = .macos, .arch = .aarch64 },
-        .gui = false,
         .fff = true,
     };
     try testing.expectEqualStrings(
@@ -600,13 +539,13 @@ test "release plan: the macOS folder has the binaries, fff and the server and TU
     var names: std.ArrayList([]const u8) = .empty;
     for (list) |file| try names.append(arena, file.dest);
     const all = try std.mem.join(arena, "\n", names.items);
-    // No GUI licence without -Dgui; the TUI's terminal and the themes ship; SQLite has no file.
+    // The server and TUI terminal licences ship; SQLite has no file.
     try testing.expect(std.mem.find(u8, all, "licenses/SDL") == null);
     try testing.expect(std.mem.find(u8, all, "licenses/zig-LICENSE") == null);
     try testing.expect(std.mem.find(u8, all, "SQLite") == null);
     try testing.expect(std.mem.find(u8, all, "licenses/ghostty-LICENSE\n") != null);
     try testing.expect(std.mem.find(u8, all, "licenses/tree-sitter-lua-LICENSE.md\n") != null);
-    try testing.expect(std.mem.endsWith(u8, all, "licenses/twilight-LICENSE"));
+    try testing.expect(std.mem.endsWith(u8, all, "licenses/wuffs-LICENSE"));
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
@@ -616,8 +555,8 @@ test "release plan: the -nofff variant has no library and no library licence, an
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const system: System = .{ .os = .linux, .arch = .x86_64 };
-    const with: Release = .{ .system = system, .gui = false, .fff = true };
-    const without: Release = .{ .system = system, .gui = false, .fff = false };
+    const with: Release = .{ .system = system, .fff = true };
+    const without: Release = .{ .system = system, .fff = false };
     try testing.expectEqualStrings(
         "ymir-V-linux-x86_64-nofff",
         try without.name(arena, "V"),
@@ -634,34 +573,28 @@ test "release plan: the -nofff variant has no library and no library licence, an
 
 // no reference test: build tool moved from tools/release.lua; proof:
 // .ymir/local/runs/yw_c98b5339d2124914/files-lua-fff.txt and files-zig-fff.txt
-test "release plan: Windows ships the GUI and its licences, and no TUI or terminal licence" {
+test "release plan: Windows ships the server and fff, and no TUI or terminal licence" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const release: Release = .{
         .system = .{ .os = .windows, .arch = .aarch64 },
-        .gui = true,
         .fff = true,
-        .gui_debug = true,
     };
     try testing.expectEqualStrings(
-        "ymir-V-windows-aarch64-debug",
+        "ymir-V-windows-aarch64",
         try release.name(arena, "V"),
     );
     const list = try files(arena, release);
     try expect_dests(&.{
-        "ymir-server.exe", "ymir.exe",   "libfff_c.dll", "libfff_c-LICENSE", "LICENSE",
+        "ymir-server.exe", "libfff_c.dll", "libfff_c-LICENSE", "LICENSE",
         "THIRD_PARTY.md",  "TESTERS.md",
-    }, list[0..7]);
+    }, list[0..6]);
     var names: std.ArrayList([]const u8) = .empty;
     for (list) |file| try names.append(arena, file.dest);
     const all = try std.mem.join(arena, "\n", names.items);
-    for ([_][]const u8{
-        "licenses/SDL-LICENSE.txt\n", "licenses/stb_truetype-LICENSE\n",
-        "licenses/zig-LICENSE\n",     "licenses/ghostty-LICENSE\n",
-        "licenses/wuffs-LICENSE\n",   "licenses/clay-LICENSE.md\n",
-    }) |dest| try testing.expect(std.mem.find(u8, all, dest) != null);
     try testing.expect(std.mem.find(u8, all, "uucode") == null);
+    try testing.expect(std.mem.find(u8, all, "ghostty") == null);
     try testing.expect(std.mem.find(u8, all, "ymir-tui") == null);
 }
 
@@ -671,7 +604,7 @@ test "release plan: each dependency is linked, not linked or unknown" {
     try testing.expectEqual(Dependency.linked, dependency_kind("ghostty/uucode"));
     try testing.expectEqual(Dependency.linked, dependency_kind("ghostty/wuffs"));
     try testing.expectEqual(Dependency.linked, dependency_kind("fff_win32_x64"));
-    try testing.expectEqual(Dependency.not_linked, dependency_kind("sdl/sdl_linux_deps"));
+    try testing.expectEqual(Dependency.not_linked, dependency_kind("ghostty/oniguruma"));
     try testing.expectEqual(Dependency.unknown, dependency_kind("ghostty/unknown"));
 }
 

@@ -1,5 +1,0 @@
-editing|Code editor|Tags input|Design|Review
-navigation|People and navigation|Workspace|Release|Publish|★
-arrangement|Carousel|Tile grid|Notes|Layout feedback
-dates|Date and time|Mon, 23 Nov 2026|Trip dates and times|Calendar|Nov|Dec
-fields|One-time code|Type or paste six digits|Color

@@ -10,8 +10,6 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Strip debug information from the binaries");
     const base = b.option([]const u8, "base", "test_impact: compare BASE...HEAD (e.g. main)");
     const selected = if (base) |ref| impact.changed_roots(b, ref) else impact.Roots.empty;
-    const gui_option = b.option(bool, "gui", "Build ymir with SDL3 and its fonts");
-    const gui_enabled = (gui_option orelse false) or selected.contains(.gui);
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
     // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
@@ -111,18 +109,12 @@ pub fn build(b: *std.Build) void {
     const server_test = b.createModule(server_options);
     server_options.optimize = .ReleaseSafe;
     const conformance_server = b.createModule(server_options);
-    const native_subscription = b.createModule(.{
-        .root_source_file = b.path("shared/native_subscription.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const modules = [_]*std.Build.Module{ server, server_test, conformance_server };
     for (modules) |module| {
         if (target.result.os.tag == .macos) {
             module.linkFramework("IOKit", .{});
             module.linkFramework("CoreFoundation", .{});
         }
-        module.addImport("native_subscription", native_subscription);
         module.addOptions("build_options", options);
         // The settings doc test compares docs/configuration.md with the settings table.
         module.addAnonymousImport(
@@ -202,7 +194,7 @@ pub fn build(b: *std.Build) void {
     link_sqlite(b, &.{sqlite}, target);
     for (modules) |module| module.addImport("sqlite", sqlite);
     link_tree_sitter(b, &modules, target);
-    const stb_png = link_stb_png(b, &modules, target, optimize);
+    _ = link_stb_png(b, &modules, target, optimize);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
         .name = "custom_wire_native",
@@ -344,13 +336,6 @@ pub fn build(b: *std.Build) void {
     plugin_check.has_side_effects = true;
     b.step("plugin_check", "Check a plugin package (DIR and its options after --)")
         .dependOn(&plugin_check.step);
-    // `zig build icon_glyphs`: add custom and Geist geometric glyphs to the icon font, in place.
-    const icon_glyphs = b.addRunArtifact(tool_exe(b, "icon_glyphs"));
-    icon_glyphs.setCwd(b.path("."));
-    icon_glyphs.addArg("ui/gui/icons/lucide.ttf");
-    icon_glyphs.has_side_effects = true;
-    b.step("icon_glyphs", "Add custom and Geist role glyphs to ui/gui/icons/lucide.ttf")
-        .dependOn(&icon_glyphs.step);
     // `zig build p0_driver -Doptimize=ReleaseFast`: the P1 process driver on this build's
     // server, which also runs the fake provider (docs/metrics/p0.md).
     const p0_driver = b.addRunArtifact(tool_exe(b, "p0_driver"));
@@ -417,9 +402,6 @@ pub fn build(b: *std.Build) void {
     }
     const gate_jobs = b.option(u16, "gate_jobs", "Gate: -jN of each build (default 2)") orelse 2;
     gate.addArgs(&.{ "--jobs", b.fmt("{d}", .{gate_jobs}) });
-    const gate_case_jobs = b.option(u16, "gate_case_jobs", "Gate: the headless scripts at a " ++
-        "time (default: 2 x gate_jobs)");
-    if (gate_case_jobs) |n| gate.addArgs(&.{ "--case-jobs", b.fmt("{d}", .{n}) });
     const gate_tag = b.option(bool, "gate_tag", "Gate: tag REV green/SHA when every default " ++
         "step passes (local, no push)") orelse false;
     if (gate_tag) gate.addArg("--tag");
@@ -529,18 +511,6 @@ pub fn build(b: *std.Build) void {
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
     const check_tests = b.addTest(.{ .root_module = server });
     const check = b.step("check", "Type check the server and its tests");
-    const lint_module = tool_module(b, "ui_lint");
-    lint_module.addAnonymousImport("owners", .{
-        .root_source_file = b.path("ui/ymui/kit/owners.zig"),
-    });
-    const lint = b.addRunArtifact(b.addExecutable(.{
-        .name = "ui_lint",
-        .root_module = lint_module,
-    }));
-    lint.addDirectoryArg(b.path("ui"));
-    const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
-    lint_step.dependOn(&lint.step);
-    check.dependOn(lint_step);
     const repo_lint_exe = tool_exe(b, "repo_lint");
     const repo_lint_run = b.addRunArtifact(repo_lint_exe);
     repo_lint_run.setCwd(b.path("."));
@@ -555,12 +525,6 @@ pub fn build(b: *std.Build) void {
     repo_lint_check.setCwd(b.path("."));
     repo_lint_check.has_side_effects = true;
     check.dependOn(&repo_lint_check.step);
-    const lint_tests = b.addRunArtifact(b.addTest(.{
-        .root_module = lint_module,
-        .filters = test_filters,
-    }));
-    b.step("ui_lint_test", "Test the UI lint rules").dependOn(&lint_tests.step);
-    test_step.dependOn(&lint_tests.step);
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
@@ -587,7 +551,7 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
 
-    const gui_exe = add_ui(
+    add_ui(
         b,
         target,
         optimize,
@@ -596,34 +560,21 @@ pub fn build(b: *std.Build) void {
         test_step,
         check,
         exe,
-        conformance_exe,
-        gui_enabled,
         build_id,
         version,
-        server,
         state_db,
         state_paths,
         safe_root,
-        native_subscription,
-        pty,
-        fff_install,
-        stb_png,
     );
-    // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server.
-    const gui_debug = b.option(bool, "release_gui_debug", "Release: build ymir.exe in Debug " ++
-        "(the zip name ends in -debug)") orelse false;
     add_release(b, .{
         .target = target,
         .version = version,
-        .gui = gui_enabled,
         .repo = release_repo,
-        .gui_exe = gui_exe,
-        .gui_debug = gui_debug,
         .test_filters = test_filters,
         .test_step = test_step,
         .check = check,
     });
-    // `zig build test_times [-Dgui] [-Dfilter=NAME] [-Dtest_times_count=N]`: each test of the
+    // `zig build test_times [-Dfilter=NAME] [-Dtest_times_count=N]`: each test of the
     // test step run alone through the test runner protocol, the slowest first
     // (tools/test_times.zig).
     const test_times = b.addRunArtifact(tool_exe(b, "test_times"));
@@ -638,7 +589,7 @@ pub fn build(b: *std.Build) void {
         test_times.addArg(compile.root_module.root_source_file.?.getDisplayName());
         test_times.addArtifactArg(compile);
     }
-    // `zig build test_repeat [-Dgui] [-Dfilter=NAME] [-Dcount=N]`: repeat each matching test N
+    // `zig build test_repeat [-Dfilter=NAME] [-Dcount=N]`: repeat each matching test N
     // times through the test runner protocol and report the pass count (tools/test_repeat.zig).
     const repeat_count = b.option(u32, "count", "test_repeat: runs per matching test " ++
         "(default 10)") orelse 10;
@@ -666,11 +617,7 @@ pub fn build(b: *std.Build) void {
     inline for (@typeInfo(impact.Root).@"enum".field_names) |name| {
         const step = b.step("test_" ++ name, "Run the " ++ name ++ " test roots");
         const root: impact.Root = @field(impact.Root, name);
-        if (root == .gui and !gui_enabled) {
-            step.dependOn(&b.addFail("test_gui needs -Dgui").step);
-        } else {
-            impact.attach(b, step, runs, .initOne(root), driver, test_filters);
-        }
+        impact.attach(b, step, runs, .initOne(root), driver, test_filters);
     }
     const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
     if (base != null) {
@@ -726,13 +673,12 @@ pub fn build(b: *std.Build) void {
         b.graph.zig_exe,
         "build",
         "check",
-        "-Dgui",
         "-Dtarget=x86_64-windows",
         b.fmt("-j{d}", .{check_windows_jobs}),
     });
     check_windows.setCwd(b.path("."));
     check_windows.has_side_effects = true;
-    b.step("check_windows", "Type check the server, GUI and tests for x86_64-windows")
+    b.step("check_windows", "Type check the server, wire client and tests for x86_64-windows")
         .dependOn(&check_windows.step);
 }
 
@@ -798,10 +744,7 @@ fn fff_library(b: *std.Build, target: std.Target) ?*std.Build.Step {
 const ReleaseOptions = struct {
     target: std.Build.ResolvedTarget,
     version: []const u8,
-    gui: bool,
     repo: []const u8,
-    gui_exe: ?*std.Build.Step.Compile,
-    gui_debug: bool,
     test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
@@ -812,14 +755,6 @@ const ReleaseOptions = struct {
 /// release version, then makes OUT/ymir-VERSION-OS-ARCH[-nofff] (the layout of docs/install.md
 /// "The release folder"), its SHA256SUMS, the zip beside it and the zip's line in OUT/SHA256SUMS.
 fn add_release(b: *std.Build, options: ReleaseOptions) void {
-    // A tester release can take a Debug GUI (std's safety checks) with a ReleaseFast server; the
-    // GUI's root module sets the mode of its std (and so of Io.Threaded).
-    if (options.gui_debug) {
-        if (options.gui_exe) |gui_exe| {
-            gui_exe.root_module.optimize = .debug;
-            gui_exe.root_module.strip = false;
-        }
-    }
     const channel = b.option(Version.Channel, "release_channel", "Release: the channel of " ++
         "the default version (default nightly)");
     const fff = b.option([]const u8, "release_fff", "Release: the fff library to ship " ++
@@ -885,8 +820,6 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
             run.addArgs(&.{ "--version", options.version });
         }
         if (channel) |value| run.addArgs(&.{ "--channel", @tagName(value) });
-        if (options.gui) run.addArg("--gui");
-        if (options.gui_debug) run.addArg("--gui-debug");
         if (debug) run.addArg("--debug");
         if (out) |path| run.addArgs(&.{ "--out", path });
         if (jobs) |count| run.addArgs(&.{ "--jobs", b.fmt("{d}", .{count}) });
@@ -894,30 +827,8 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     }
 }
 
-fn settings_store(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    state_db: *std.Build.Module,
-    state_paths: *std.Build.Module,
-    ymui: *std.Build.Module,
-    app: *std.Build.Module,
-) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("ui/gui/state_store.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "state_db", .module = state_db },
-            .{ .name = "state_paths", .module = state_paths },
-            .{ .name = "ymui", .module = ymui },
-            .{ .name = "ymir_app", .module = app },
-        },
-    });
-}
-
-/// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
-/// TUI client (`ui/tui`, binary `ymir-tui`). They never import server code: a client talks to
+/// The wire client (`ui/client`) and the TUI client (`ui/tui`, binary `ymir-tui`) plus the
+/// print-only `ymir` (`ui/print_main.zig`). They never import server code: a client talks to
 /// the server only through the wire. `zig build ui_test` runs their tests, and `zig build test`
 /// runs them too.
 fn add_ui(
@@ -929,33 +840,15 @@ fn add_ui(
     test_step: *std.Build.Step,
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
-    conformance_exe: *std.Build.Step.Compile,
-    gui_enabled: bool,
     build_id: []const u8,
     version: []const u8,
-    server: *std.Build.Module,
     state_db: *std.Build.Module,
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
-    native_subscription: *std.Build.Module,
-    pty: *std.Build.Module,
-    fff_install: ?*std.Build.Step,
-    stb_png: StbPng,
-) ?*std.Build.Step.Compile {
-    const ymui = b.addModule("ymui", .{
-        .root_source_file = b.path("ui/ymui/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    link_clay(b, ymui, target);
-    const ui_test = b.step("ui_test", "Run the tests of the ui layer, the TUI and the GUI");
+) void {
+    const ui_test = b.step("ui_test", "Run the tests of the wire client and the TUI");
     test_step.dependOn(ui_test);
-    ui_test.dependOn(
-        &b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step,
-    );
-    check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
-    // The wire client the TUI and the GUI share. Its tests start the server binary built here
+    // The wire client the TUI and ../ymir-gui share. Its tests start the server binary built here
     // as a real host; the check module gets an empty path.
     const client = b.addModule("ymir_client", .{
         .root_source_file = b.path("ui/client/root.zig"),
@@ -988,48 +881,6 @@ fn add_ui(
     );
     check.dependOn(&b.addTest(.{ .root_module = client }).step);
 
-    // The app screens the TUI and the GUI share. Its real-host tests take the client module
-    // with the server binary.
-    const app = b.addModule("ymir_app", .{
-        .root_source_file = b.path("ui/app/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ymui", .module = ymui },
-            .{ .name = "ymir_client", .module = client },
-            .{ .name = "native_subscription", .module = native_subscription },
-            .{ .name = "stb_png", .module = stb_png.module },
-        },
-    });
-    app.linkLibrary(stb_png.library);
-    const app_test = b.createModule(.{
-        .root_source_file = b.path("ui/app/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ymui", .module = ymui },
-            .{ .name = "ymir_client", .module = client_test },
-            .{ .name = "native_subscription", .module = native_subscription },
-            .{ .name = "stb_png", .module = stb_png.module },
-        },
-    });
-    app_test.linkLibrary(stb_png.library);
-    ui_test.dependOn(
-        &b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step,
-    );
-    check.dependOn(&b.addTest(.{ .root_module = app }).step);
-
-    const test_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app_test);
-    const ui_modules: UiModules = .{
-        .ymui = ymui,
-        .client = client,
-        .app = app,
-        .client_test = client_test,
-        .app_test = app_test,
-        .state_db = state_db,
-        .state_store_test = test_store,
-    };
-    const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
     // Print mode needs the wire client and its start_at preference, but no terminal renderer.
     const oneshot = b.addModule("oneshot", .{
         .root_source_file = b.path("ui/tui/oneshot.zig"),
@@ -1042,117 +893,20 @@ fn add_ui(
         },
     });
     server_exe.root_module.addImport("oneshot", oneshot);
-    conformance_exe.root_module.addImport("oneshot", oneshot);
-    // Only this integration test imports both sides. The GUI has no server dependency.
-    const interoperability = b.createModule(.{
-        .root_source_file = b.path("server/tests/gui_state.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "state_store", .module = state_store },
-            .{ .name = "ymir_server", .module = server },
-            .{ .name = "ymir_app", .module = app },
-        },
-    });
-    const cross_tests = b.addTest(.{ .root_module = interoperability, .filters = test_filters });
-    ui_test.dependOn(&b.addRunArtifact(cross_tests).step);
-    check.dependOn(&b.addTest(.{ .root_module = interoperability }).step);
-    const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
-    ui_test.dependOn(&b.addRunArtifact(state_tests).step);
-    check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
-    var gui_module: ?*std.Build.Module = null;
-    const gui_exe = add_gui(
-        b,
-        target,
-        optimize,
-        strip,
-        test_filters,
-        ui_test,
-        check,
-        ui_modules,
-        oneshot,
-        gui_enabled,
-        server_exe,
-        state_store,
-        pty,
-        fff_install,
-        &gui_module,
-    );
-    if (gui_module != null and target.query.isNative()) {
-        const gm = gui_module.?;
-        const module = b.createModule(.{
-            .root_source_file = b.path("tools/profile_routes.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "gui", .module = gm },
-                .{ .name = "ymui", .module = ymui },
-                .{ .name = "ymir_app", .module = app },
-                .{ .name = "ymir_client", .module = client },
-                .{ .name = "ymir_server", .module = server },
-            },
-        });
-        const profile = b.addExecutable(.{ .name = "profile-routes", .root_module = module });
-        const sdl = b.dependency("sdl", .{ .target = b.graph.host, .optimize = optimize });
-        profile.root_module.linkLibrary(sdl.artifact("SDL3"));
-        check.dependOn(&b.addExecutable(.{
-            .name = "check-profile-routes",
-            .root_module = profile.root_module,
-        }).step);
-        const run = b.addRunArtifact(profile);
-        run.clearEnvironment();
-        const allowed_env = [_][]const u8{
-            "PATH",            "YMIR_FFF_LIB",    "YMIR_SCRATCH", "DISPLAY",
-            "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "SYSTEMROOT",
-        };
-        for (allowed_env) |key| {
-            if (b.graph.environ_map.get(key)) |value| run.setEnvironmentVariable(key, value);
-        }
-        if (b.graph.environ_map.get("YMIR_SCRATCH")) |scratch| {
-            run.setEnvironmentVariable("HOME", scratch);
-            run.setEnvironmentVariable("TMPDIR", scratch);
-            run.setEnvironmentVariable("YMIR_STATE_DIR", b.pathJoin(&.{ scratch, "state" }));
-        }
-        run.has_side_effects = true;
-        run.addPassthruArgs();
-        b.step("profile_routes", "Trace the private GUI and runner fixture").dependOn(&run.step);
-    }
-    // The frame time and allocations of the begin/end API against the element API.
-    const elements_bench_options = b.addOptions();
-    elements_bench_options.addOption(bool, "has_gui", gui_module != null);
-    const elements_bench_mod = b.createModule(.{
-        .root_source_file = b.path("tools/elements_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "ymui", .module = ymui }},
-    });
-    elements_bench_mod.addOptions("bench_options", elements_bench_options);
-    if (gui_module) |gm| elements_bench_mod.addImport("gui", gm);
-    const elements_bench = b.addExecutable(.{
-        .name = "elements-bench",
-        .root_module = elements_bench_mod,
-    });
-    const elements_bench_run = b.addRunArtifact(elements_bench);
-    elements_bench_run.addPassthruArgs();
-    b.step("bench_elements", "Run the element API bench (FRAMES and ROWS after --)")
-        .dependOn(&elements_bench_run.step);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
-    if (target.result.os.tag == .windows) return gui_exe;
-    // The GUI step owns bin/ymir when enabled. Never register both installers.
-    if (!gui_enabled) {
-        const print_main = b.createModule(.{
-            .root_source_file = b.path("ui/print_main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "oneshot", .module = oneshot }},
-        });
-        b.installArtifact(b.addExecutable(.{ .name = "ymir", .root_module = print_main }));
-        const check_print = b.addExecutable(.{ .name = "ymir", .root_module = print_main });
-        check.dependOn(&check_print.step);
-    }
+    if (target.result.os.tag == .windows) return;
+    const print_main = b.createModule(.{
+        .root_source_file = b.path("ui/print_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "oneshot", .module = oneshot }},
+    });
+    b.installArtifact(b.addExecutable(.{ .name = "ymir", .root_module = print_main }));
+    const check_print = b.addExecutable(.{ .name = "ymir", .root_module = print_main });
+    check.dependOn(&check_print.step);
+
     // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
     // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
     const ghostty = b.dependency(
@@ -1167,11 +921,8 @@ fn add_ui(
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "ymui", .module = ymui },
             .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
             .{ .name = "ymir_client", .module = client },
-            // Only the color depth tests draw the app screens; the renderer does not use it.
-            .{ .name = "ymir_app", .module = app },
         },
     });
     const tui_test = b.createModule(.{
@@ -1180,11 +931,8 @@ fn add_ui(
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "ymui", .module = ymui },
             .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
             .{ .name = "ymir_client", .module = client_test },
-            // The color depth tests draw the app screens.
-            .{ .name = "ymir_app", .module = app_test },
         },
     });
     // The restore tests start this program in a pseudo terminal and end it on each exit path.
@@ -1206,8 +954,6 @@ fn add_ui(
             .strip = strip,
             .imports = &.{
                 .{ .name = "tui", .module = tui },
-                .{ .name = "ymui", .module = ymui },
-                .{ .name = "ymir_app", .module = app },
                 .{ .name = "ymir_client", .module = client },
             },
         }),
@@ -1253,12 +999,6 @@ fn add_ui(
             b.getInstallStep().dependOn(&licence.step);
         }
     }
-    // The colors of the theme presets (ui/ymui/themes.zig).
-    for (THEME_LICENSES) |name| {
-        const installed = b.fmt("share/licenses/ymir-tui/{s}", .{name});
-        const licence = b.addInstallFile(b.path(b.fmt("licenses/{s}", .{name})), installed);
-        b.getInstallStep().dependOn(&licence.step);
-    }
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
@@ -1269,535 +1009,7 @@ fn add_ui(
     );
     check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
     check.dependOn(&b.addTest(.{ .root_module = tui }).step);
-    return null;
 }
-
-/// The modules of the ui layer that the GUI imports.
-const UiModules = struct {
-    ymui: *std.Build.Module,
-    client: *std.Build.Module,
-    app: *std.Build.Module,
-    /// The client and the app with the server binary, for the real-host tests.
-    client_test: *std.Build.Module,
-    app_test: *std.Build.Module,
-    /// project.db for the real-host tests that write rows the host reads.
-    state_db: *std.Build.Module,
-    /// The GUI state store on `app_test`, for the real-host tests that restore a saved state.
-    state_store_test: *std.Build.Module,
-};
-
-/// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
-/// (build.zig.zon). `zig build gui -Dgui` installs it, with the ymir-server and the fff library
-/// that it starts and that server loads; the default install does not install ymir, until it is
-/// complete. SDL is a lazy package: only `-Dgui` fetches it, so the server and the TUI build
-/// without it, and `check` and the tests cover the GUI with `-Dgui` only. The tests and
-/// `check` need the SDL headers only, not the library.
-fn add_gui(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    strip: ?bool,
-    test_filters: []const []const u8,
-    ui_test: *std.Build.Step,
-    check: *std.Build.Step,
-    modules: UiModules,
-    oneshot: *std.Build.Module,
-    gui_enabled: bool,
-    server_exe: *std.Build.Step.Compile,
-    state_store: *std.Build.Module,
-    pty: *std.Build.Module,
-    fff_install: ?*std.Build.Step,
-    gui_module_out: *?*std.Build.Module,
-) ?*std.Build.Step.Compile {
-    const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target or Windows";
-    const gui_step = b.step("gui", gui_text);
-    const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
-    const headless_text = "Run the GUI's headless scripts " ++
-        "(with -Dgui; SCRIPT... after -- limits them)";
-    const headless_step = b.step("headless", headless_text);
-    const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames (with -Dgui)");
-    if (!gui_enabled) {
-        const fail = b.addFail("ymir (the GUI) needs SDL3, stb_truetype and its fonts, " ++
-            "which only -Dgui fetches: zig build gui -Dgui");
-        gui_step.dependOn(&fail.step);
-        run_step.dependOn(&fail.step);
-        headless_step.dependOn(&fail.step);
-        cache_step.dependOn(&fail.step);
-        return null;
-    }
-    // The headers do not depend on the target, so they come from a configure for the host: a
-    // configure for another target needs more (an SDK path for macOS, the Linux headers package).
-    const sdl_options = .{ .target = b.graph.host, .optimize = optimize };
-    const sdl_lazy = b.lazyDependency("sdl", sdl_options);
-    const stb_lazy = b.lazyDependency("stb", .{});
-    const sans_lazy = b.lazyDependency("font_sans", .{});
-    const mono_lazy = b.lazyDependency("font_mono", .{});
-    // A null: the build fetches the missing packages, all in one pass, and configures again.
-    const sdl_host = sdl_lazy orelse return null;
-    const stb = stb_lazy orelse return null;
-    const fonts = fonts_module(b, sans_lazy orelse return null, mono_lazy orelse return null);
-    const sdl_header = b.addTranslateC(.{
-        .root_source_file = b.path("ui/gui/sdl.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    sdl_header.addIncludePath(sdl_host.path("include"));
-    const sdl = sdl_header.createModule();
-    const stb_header = b.addTranslateC(.{
-        .root_source_file = b.path("ui/gui/stb_truetype_api.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    stb_header.addIncludePath(stb.path("."));
-    const gui = b.createModule(.{
-        .root_source_file = b.path("ui/gui/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "ymui", .module = modules.ymui },
-            .{ .name = "sdl", .module = sdl },
-            .{ .name = "stb_truetype", .module = stb_header.createModule() },
-            .{ .name = "fonts", .module = fonts },
-            .{ .name = "ymir_client", .module = modules.client },
-        },
-    });
-    const rasterizer = c_library(b, target, "stb_truetype");
-    rasterizer.root_module.addIncludePath(stb.path("."));
-    rasterizer.root_module.addCSourceFile(.{
-        .file = b.path("ui/gui/stb_truetype.c"),
-        .flags = &.{"-std=c11"},
-    });
-    if (target.result.os.tag == .macos) {
-        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
-        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/toast_shadow_metal.m") });
-        gui.linkSystemLibrary("objc", .{});
-        gui.linkFramework("ImageIO", .{});
-        gui.linkFramework("Metal", .{});
-        gui.linkFramework("QuartzCore", .{});
-        gui.linkFramework("AVFoundation", .{});
-        for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
-            gui.linkFramework(framework, .{});
-    }
-    gui.linkLibrary(rasterizer);
-    const ghostty = b.dependency("ghostty", .{
-        .target = target,
-        .optimize = optimize,
-        .simd = false,
-    });
-    const wuffs = ghostty.builder.lazyDependency("wuffs", .{
-        .target = target,
-        .optimize = optimize,
-    }) orelse return null;
-    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return null;
-    gui.addImport("wuffs_c", wuffs_c);
-    gui_module_out.* = gui;
-    // The tests use the SDL types and constants only: no window, and no SDL library to link.
-    // They link the rasterizer: the font tests draw glyphs.
-    const gui_test = b.addTest(.{ .root_module = gui, .filters = test_filters });
-    ui_test.dependOn(&b.addRunArtifact(gui_test).step);
-    check.dependOn(&b.addTest(.{ .root_module = gui }).step);
-    const project_paths = b.createModule(.{
-        .root_source_file = b.path("server/src/search/confine.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    // Rebuild & reload runs `zig build` in the checkout this binary was built from
-    // (ui/app/Rebuild.zig; YMIR_SRC overrides it).
-    const gui_build_options = b.addOptions();
-    gui_build_options.addOptionPathUntracked("source_root", b.path("."));
-    const io_threaded = io_threaded_module(b, target, optimize);
-    // Its test runs only on Windows: elsewhere it skips.
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
-        .root_module = io_threaded,
-        .filters = test_filters,
-    })).step);
-    const main_options: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("ui/gui/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "gui", .module = gui },
-            .{ .name = "state_store", .module = state_store },
-            .{ .name = "project_paths", .module = project_paths },
-            .{ .name = "pty", .module = pty },
-            .{ .name = "ymui", .module = modules.ymui },
-            .{ .name = "ymir_app", .module = modules.app },
-            .{ .name = "ymir_client", .module = modules.client },
-            .{ .name = "oneshot", .module = oneshot },
-            .{ .name = "sdl", .module = sdl },
-            .{ .name = "gui_build_options", .module = gui_build_options.createModule() },
-            .{ .name = "io_threaded", .module = io_threaded },
-        },
-    };
-    var headless_options = main_options;
-    headless_options.root_source_file = b.path("ui/gui/headless_run.zig");
-    const headless_module = b.createModule(headless_options);
-    if (target.query.isNative()) headless_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const headless_tests = b.addTest(.{
-        .root_module = headless_module,
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(headless_tests).step);
-    var terminal_options = main_options;
-    terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
-    const terminal_tests = b.addTest(.{
-        .root_module = b.createModule(terminal_options),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(terminal_tests).step);
-    // The host connection's tests attach to a real host: the modules with the server binary.
-    const connection_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("ui/gui/HostConnection.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "ymir_app", .module = modules.app_test },
-                .{ .name = "ymir_client", .module = modules.client_test },
-                .{ .name = "state_store", .module = modules.state_store_test },
-            },
-        }),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(connection_tests).step);
-    // The live subagent list against a real host whose project.db the test fills.
-    const live_subagents_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("ui/gui/live_subagents_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "ymui", .module = modules.ymui },
-                .{ .name = "ymir_app", .module = modules.app_test },
-                .{ .name = "ymir_client", .module = modules.client_test },
-                .{ .name = "state_db", .module = modules.state_db },
-            },
-        }),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(live_subagents_tests).step);
-    var skill_options = main_options;
-    skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
-    const skill_tests = b.addTest(.{
-        .root_module = b.createModule(skill_options),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(skill_tests).step);
-    var checks_io_options = main_options;
-    checks_io_options.root_source_file = b.path("ui/gui/checks_io.zig");
-    const checks_io_tests = b.addTest(.{
-        .root_module = b.createModule(checks_io_options),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(checks_io_tests).step);
-    var rebuild_job_options = main_options;
-    rebuild_job_options.root_source_file = b.path("ui/gui/rebuild_job.zig");
-    const rebuild_job_tests = b.addTest(.{
-        .root_module = b.createModule(rebuild_job_options),
-        .filters = test_filters,
-    });
-    ui_test.dependOn(&b.addRunArtifact(rebuild_job_tests).step);
-    // Exercise SDL event translation and the app together without a window or a host.
-    var drop_options = main_options;
-    drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
-    const drop_tests = b.addTest(.{
-        .root_module = b.createModule(drop_options),
-        .filters = test_filters,
-    });
-    const drop_run = b.addRunArtifact(drop_tests);
-    ui_test.dependOn(&drop_run.step);
-    b.step("composer_drop_test", "Check a file drop on the composer").dependOn(&drop_run.step);
-    // The check emits no binary, so it links nothing (it does not wait for the SDL build) and
-    // works for every target.
-    check.dependOn(
-        &b.addExecutable(.{ .name = "ymir", .root_module = b.createModule(main_options) }).step,
-    );
-
-    if (!target.query.isNative()) {
-        const fail = b.addFail("ymir (the GUI) builds for the native target or Windows only " ++
-            "for now: drop -Dtarget, or use `zig build check` for a type check");
-        run_step.dependOn(&fail.step);
-        headless_step.dependOn(&fail.step);
-        cache_step.dependOn(&fail.step);
-        if (target.result.os.tag != .windows) {
-            gui_step.dependOn(&fail.step);
-            return null;
-        }
-        // The SDL package builds for Windows on any host with Zig's MinGW headers, so `gui`
-        // cross builds there. The probes and the tests stay native: they run on the host.
-        const sdl_options_windows = .{ .target = target, .optimize = optimize };
-        const sdl_windows = b.lazyDependency("sdl", sdl_options_windows) orelse return null;
-        const windows_gui = GuiInstall{
-            .main_options = main_options,
-            .strip = strip,
-            .sdl = sdl_windows,
-        };
-        return install_gui(b, gui_step, windows_gui, sdl_host, stb, server_exe, fff_install);
-    }
-    var cache_options = main_options;
-    cache_options.root_source_file = b.path("ui/gui/cache_oracle.zig");
-    const cache_module = b.createModule(cache_options);
-    cache_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const cache_test = b.addTest(.{ .root_module = cache_module, .filters = test_filters });
-    cache_step.dependOn(&b.addRunArtifact(cache_test).step);
-
-    var tab_options = main_options;
-    tab_options.root_source_file = b.path("ui/gui/tab_paint_test.zig");
-    const tab_module = b.createModule(tab_options);
-    tab_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const tab_run = b.addRunArtifact(
-        b.addTest(.{ .root_module = tab_module, .filters = test_filters }),
-    );
-    b.step(
-        "tab_paint_test",
-        "Check tab interactions and paint on the offscreen GUI",
-    ).dependOn(&tab_run.step);
-    ui_test.dependOn(&tab_run.step);
-
-    // A separate native executable. The window probe is not part of the app or its tests.
-    var probe_options = main_options;
-    probe_options.root_source_file = b.path("ui/gui/window_scroll_probe.zig");
-    const probe_module = b.createModule(probe_options);
-    probe_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
-    // tools/gui_scroll_probe.zig runs the probe in a private root under YMIR_SCRATCH.
-    const probe_run = b.addRunArtifact(tool_exe(b, "gui_scroll_probe"));
-    probe_run.addArtifactArg(probe);
-    probe_run.has_side_effects = true;
-    const probe_step = b.step(
-        "gui_scroll_probe",
-        "Install and run the native window scroll probe (-Dgui, macOS, YMIR_SCRATCH set)",
-    );
-    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
-    probe_step.dependOn(&probe_run.step);
-
-    var pacing_options = main_options;
-    pacing_options.root_source_file = b.path("ui/gui/window_pacing_probe.zig");
-    const pacing_module = b.createModule(pacing_options);
-    pacing_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const pacing = b.addExecutable(.{ .name = "gui-pacing-probe", .root_module = pacing_module });
-    // tools/gui_pacing_probe.zig runs the probe in a private root under YMIR_SCRATCH.
-    const pacing_run = b.addRunArtifact(tool_exe(b, "gui_pacing_probe"));
-    pacing_run.addArtifactArg(pacing);
-    pacing_run.has_side_effects = true;
-    const pacing_step = b.step(
-        "gui_pacing_probe",
-        "Install and run the native frame pacing probe (-Dgui, YMIR_SCRATCH set)",
-    );
-    pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
-    pacing_step.dependOn(&pacing_run.step);
-
-    const native_gui = GuiInstall{
-        .main_options = main_options,
-        .strip = strip,
-        .sdl = sdl_host,
-    };
-    const exe = install_gui(b, gui_step, native_gui, sdl_host, stb, server_exe, fff_install);
-    // `zig build gui_idle -Dgui [-- 5|60 [STDERR_FILE]]`: the idle check of the app window.
-    const idle = b.addRunArtifact(tool_exe(b, "gui_idle"));
-    idle.addArtifactArg(server_exe);
-    idle.addArtifactArg(exe);
-    idle.addPassthruArgs();
-    idle.has_side_effects = true;
-    b.step("gui_idle", "Run the idle and resize check of the app window (-Dgui, macOS)")
-        .dependOn(&idle.step);
-    const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
-    // ymir starts the ymir-server next to it.
-    run.step.dependOn(b.getInstallStep());
-    run.step.dependOn(gui_step);
-    run_step.dependOn(&run.step);
-    // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
-    // for the real-host scripts.
-    const headless = gate_run(b, "headless_check");
-    // Keep the direct script and this step on the same guard. Do not replace an unsafe
-    // override with a default. Show the resolved project paths or refusal to the caller.
-    for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
-        if (b.graph.environ_map.get(key)) |value| headless.setEnvironmentVariable(key, value);
-    }
-    headless.stdio = .inherit;
-    headless.setCwd(b.path("."));
-    headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
-    const headless_mode: []const u8 = switch (optimize) {
-        .Debug => "debug",
-        .ReleaseSafe => "safe",
-        .ReleaseFast => "fast",
-        .ReleaseSmall => "small",
-    };
-    headless.addArgs(&.{ "--mode", headless_mode });
-    const headless_jobs = b.option(u32, "headless_jobs", "Headless: the scripts at a time " ++
-        "(default 4)");
-    if (headless_jobs) |n| headless.addArgs(&.{ "--jobs", b.fmt("{d}", .{n}) });
-    const headless_times = b.option([]const u8, "headless_times", "Headless: write per-script " ++
-        "times to this file");
-    if (headless_times) |path| headless.addArgs(&.{ "--times", path });
-    headless.addPassthruArgs();
-    headless.step.dependOn(b.getInstallStep());
-    headless.step.dependOn(gui_step);
-    headless.has_side_effects = true;
-    headless_step.dependOn(&headless.step);
-    return exe;
-}
-
-/// The ymir module options and the SDL package (built for the target) that it links.
-const GuiInstall = struct {
-    main_options: std.Build.Module.CreateOptions,
-    strip: ?bool,
-    sdl: *std.Build.Dependency,
-};
-
-/// Installs ymir with the ymir-server and the fff library beside it, and the licences.
-fn install_gui(
-    b: *std.Build,
-    gui_step: *std.Build.Step,
-    gui_install: GuiInstall,
-    sdl_host: *std.Build.Dependency,
-    stb: *std.Build.Dependency,
-    server_exe: *std.Build.Step.Compile,
-    fff_install: ?*std.Build.Step,
-) *std.Build.Step.Compile {
-    var main_options = gui_install.main_options;
-    main_options.strip = gui_install.strip;
-    const main = b.createModule(main_options);
-    main.linkLibrary(gui_install.sdl.artifact("SDL3"));
-    const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
-    // The app runs on the main thread. Windows paths make its Debug frames larger than the
-    // 16 MiB default stack (`std.fs.max_path_bytes` is about 96 KiB there): a stack overflow
-    // at start.
-    if (exe.rootModuleTarget().os.tag == .windows) exe.stack_size = GUI_WINDOWS_STACK_BYTES;
-    gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-    // ymir starts the ymir-server beside it, and that server loads fff beside it.
-    gui_step.dependOn(&b.addInstallArtifact(server_exe, .{}).step);
-    if (fff_install) |step| gui_step.dependOn(step);
-    // The licences of SDL (zlib), stb_truetype (MIT or public domain) and the fonts (SIL Open
-    // Font License 1.1) go with the binary.
-    const licences = [_]struct { std.Build.LazyPath, []const u8 }{
-        .{ sdl_host.path("LICENSE.txt"), "SDL-LICENSE.txt" },
-        .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
-        .{ b.path("ui/gui/sherpa/LICENSE"), "sherpa-onnx-LICENSE.txt" },
-        .{ b.path("ui/gui/icons/LICENSE"), "lucide-LICENSE.txt" },
-        .{ b.path("ui/gui/icons/LICENSE-jetbrains-icons"), "JetBrains-icons-LICENSE.txt" },
-        .{ b.path("ui/gui/icons/LICENSE-octicons"), "octicons-LICENSE.txt" },
-        .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
-        .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
-    };
-    for (licences) |licence| {
-        const path, const name = licence;
-        const installed = b.fmt("share/licenses/ymir/{s}", .{name});
-        gui_step.dependOn(&b.addInstallFile(path, installed).step);
-    }
-    for (THEME_LICENSES) |name| {
-        const installed = b.fmt("share/licenses/ymir/{s}", .{name});
-        const licence = b.addInstallFile(b.path(b.fmt("licenses/{s}", .{name})), installed);
-        gui_step.dependOn(&licence.step);
-    }
-    return exe;
-}
-
-/// The GUI's fonts, from their packages (build.zig.zon), as a module of embedded files:
-/// `@embedFile` reads only inside a module's own folder, so the files go next to its root.
-/// shared/io_threaded.zig, with std's Io/Threaded.zig patched for Windows thread parking by
-/// tools/threaded_patch.zig (from the std of the zig that runs the build) as `threaded_windows`.
-fn io_threaded_module(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
-    const patch = b.addExecutable(.{
-        .name = "threaded-patch",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/threaded_patch.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-        }),
-    });
-    const run = b.addRunArtifact(patch);
-    run.addArg(b.graph.zig_exe);
-    const threaded = b.createModule(.{
-        .root_source_file = run.addOutputFileArg("Threaded.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    return b.createModule(.{
-        .root_source_file = b.path("shared/io_threaded.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "threaded_windows", .module = threaded }},
-    });
-}
-
-fn fonts_module(
-    b: *std.Build,
-    sans: *std.Build.Dependency,
-    mono: *std.Build.Dependency,
-) *std.Build.Module {
-    const files = b.addWriteFiles();
-    _ = files.addCopyFile(sans.path("TTF/SourceSans3-Regular.ttf"), "sans.ttf");
-    _ = files.addCopyFile(sans.path("TTF/SourceSans3-Semibold.ttf"), "sans_bold.ttf");
-    _ = files.addCopyFile(mono.path("SourceCodePro-Regular.ttf"), "mono.ttf");
-    const root = files.add("fonts.zig",
-        \\//! The bundled fonts (SIL Open Font License 1.1): Source Sans 3 and Source Code Pro.
-        \\pub const sans = @embedFile("sans.ttf");
-        \\pub const sans_bold = @embedFile("sans_bold.ttf");
-        \\pub const mono = @embedFile("mono.ttf");
-        \\
-    );
-    return b.createModule(.{ .root_source_file = root });
-}
-
-/// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
-/// with the installed files.
-fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
-    const source = b.dependency("clay", .{});
-    const library = c_library(b, target, "clay");
-    library.root_module.addIncludePath(source.path("."));
-    library.root_module.addCSourceFile(
-        .{ .file = b.path("ui/ymui/clay.c"), .flags = &.{"-std=c11"} },
-    );
-    module.linkLibrary(library);
-    const licence = b.addInstallFile(source.path("LICENSE.md"), "share/licenses/clay/LICENSE.md");
-    b.getInstallStep().dependOn(&licence.step);
-}
-
-/// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
-/// install them. tools/release/plan.zig lists them too.
-/// The main thread stack of the GUI on Windows (reserved; Windows commits it on use).
-const GUI_WINDOWS_STACK_BYTES = 64 << 20;
-
-const THEME_LICENSES = [_][]const u8{
-    "catppuccin-palette-LICENSE",
-    "rose-pine-neovim-LICENSE",
-    "nord-LICENSE",
-    "dracula-visual-studio-code-LICENSE",
-    "kanagawa-nvim-LICENSE",
-    "everforest-LICENSE",
-    "onedark-vim-LICENSE",
-    "solarized-LICENSE",
-    "github-nvim-theme-LICENSE",
-    "tokyonight-nvim-LICENSE",
-    "gruvbox-LICENSE",
-    "alduin-LICENSE",
-    "asciinema-LICENSE",
-    "aurora-LICENSE",
-    "ayu-LICENSE",
-    "fahrenheit-LICENSE",
-    "flexoki-LICENSE",
-    "harper-LICENSE",
-    "hybrid-LICENSE",
-    "jellybeans-LICENSE",
-    "macos-classic-LICENSE",
-    "mellifluous-LICENSE",
-    "molokai-LICENSE",
-    "spaceduck-LICENSE",
-    "twilight-LICENSE",
-};
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
 const FIXTURE_NAMES = [_][]const u8{
@@ -1821,7 +1033,6 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "doc_check",
     "primitives",
     "smoke",
-    "headless_check",
     "gate",
     "triage",
     "restart",
@@ -1877,8 +1088,7 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         module.link_libc = true;
     }
     const smoke = std.mem.eql(u8, name, "smoke");
-    const headless = std.mem.eql(u8, name, "headless_check");
-    if (smoke or headless) {
+    if (smoke) {
         const state_paths = b.createModule(.{
             .root_source_file = b.path("shared/state_paths.zig"),
             .target = b.graph.host,
@@ -1892,22 +1102,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
         module.link_libc = true;
-        if (headless) {
-            const sqlite = b.createModule(.{
-                .root_source_file = b.path("shared/sqlite.zig"),
-                .target = b.graph.host,
-                .optimize = .Debug,
-                .link_libc = true,
-            });
-            sqlite.linkSystemLibrary("sqlite3", .{});
-            const state_db = b.createModule(.{
-                .root_source_file = b.path("shared/store.zig"),
-                .target = b.graph.host,
-                .optimize = .Debug,
-                .imports = &.{.{ .name = "sqlite", .module = sqlite }},
-            });
-            module.addImport("state_db", state_db);
-        }
     }
     // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
     if (smoke) {
@@ -1948,15 +1142,11 @@ const TOOL_ROOTS = [_][]const u8{
     "test_repeat",
     "test_shards",
     "test_impact",
-    "gui_pacing_probe",
-    "gui_scroll_probe",
     "p0_driver",
-    "gui_idle",
     "bench_arm",
     "codemode_bench",
     "hostlink_probe",
     "backend_conformance",
-    "icon_glyphs",
     "diff_lint",
     "repo_lint",
     "verify_table",
@@ -1968,7 +1158,6 @@ const TOOL_ROOTS = [_][]const u8{
 const SAFE_ROOT_TOOLS = [_][]const u8{
     "test_shards",
     "p0_driver",
-    "gui_idle",
     "hostlink_probe",
 };
 
@@ -1992,11 +1181,6 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .link_libc = true,
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
-    }
-    // The idle check resizes the app window through the macOS AX API.
-    if (std.mem.eql(u8, name, "gui_idle") and b.graph.host.result.os.tag == .macos) {
-        module.linkFramework("ApplicationServices", .{});
-        module.linkFramework("CoreFoundation", .{});
     }
     // The host link probe and branch ledger read project.db with the server's SQLite module.
     if (std.mem.eql(u8, name, "hostlink_probe") or std.mem.eql(u8, name, "branch_ledger")) {

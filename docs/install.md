@@ -27,7 +27,7 @@ archive. `zig build release` makes them ([release.md](release.md)). The archive 
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
-| `ymir` | runs `ymir -p PROMPT` without a screen; on POSIX it ships by default. A `-Dgui` release ships the GUI variant and its licences ([gui.md](gui.md)). |
+| `ymir` | runs `ymir -p PROMPT` without a screen on POSIX. The desktop GUI (`ymir-gui`) ships in its own release zip from `../ymir-gui` and uses an installed `ymir`. |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |
@@ -92,7 +92,7 @@ zig build -Doptimize=ReleaseFast
 The binaries go to `zig-out/bin`. The first build fetches the packages of `build.zig.zon` into `zig-pkg/`. To make a
 release folder with the checksums and the licences, run `zig build release -Doptimize=ReleaseFast`
 ([release.md](release.md)). A Windows release, also from another system:
-`zig build release -Dtarget=x86_64-windows -Dgui -Doptimize=ReleaseFast` (or `-Dtarget=aarch64-windows`); the folder
+`zig build release -Dtarget=x86_64-windows -Doptimize=ReleaseFast` (or `-Dtarget=aarch64-windows`); the folder
 `ymir-VERSION-windows-ARCH`, its zip and `SHA256SUMS` go to `zig-out/release`.
 
 ## Versions

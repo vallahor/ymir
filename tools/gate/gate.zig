@@ -42,7 +42,6 @@ pub const Step = enum {
     @"test",
     conformance,
     doc_check,
-    headless,
 };
 pub const StepSet = std.enums.EnumSet(Step);
 
@@ -116,8 +115,6 @@ const Options = struct {
     path: []const u8 = "",
     steps: StepSet = DEFAULT_STEPS,
     jobs: u16 = 2,
-    /// The headless scripts at a time; 0: twice `jobs`.
-    case_jobs: u16 = 0,
     /// Tag REV green/SHA in the repository when every default step ran and passed.
     tag: bool = false,
     keep: bool = false,
@@ -137,7 +134,6 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             @"--path",
             @"--steps",
             @"--jobs",
-            @"--case-jobs",
             @"--tag",
             @"--keep",
         };
@@ -167,10 +163,6 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
             .@"--path" => o.path = value,
             .@"--steps" => o.steps = parse_steps(value) catch return error.Usage,
             .@"--jobs" => o.jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage,
-            .@"--case-jobs" => {
-                o.case_jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage;
-                if (o.case_jobs == 0) return error.Usage;
-            },
             .@"--keep", .@"--tag" => unreachable,
         }
     }
@@ -428,18 +420,11 @@ fn gate_in_root(
 
     var failed = false;
     const jobs = try arena.print("-j{d}", .{options.jobs});
-    const case_jobs: u32 = if (options.case_jobs > 0)
-        options.case_jobs
-    else
-        2 * @as(u32, options.jobs);
-    const headless_times = try common.join(arena, &.{ out, "headless-times.txt" });
     for (std.enums.values(Step)) |step| {
         if (step == .disk or !options.steps.contains(step)) continue;
         const argv = try step_argv(arena, step, .{
             .zig = options.zig,
             .jobs = jobs,
-            .case_jobs = case_jobs,
-            .headless_times = headless_times,
             .conformance = options.steps.contains(.conformance),
         });
         const log = try common.join(arena, &.{ out, try arena.print("{t}.log", .{step}) });
@@ -503,8 +488,6 @@ fn tag_green(
 const StepInputs = struct {
     zig: []const u8,
     jobs: []const u8,
-    case_jobs: u32,
-    headless_times: []const u8,
     /// The conformance step runs too: the test step also compiles its server.
     conformance: bool,
 };
@@ -518,20 +501,10 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
         .fetch => arena.dupe([]const u8, &.{ z, "build", "--fetch" }),
         .fmt => arena.dupe([]const u8, &.{ z, "fmt", "--check", "--exclude", "zig-pkg", "." }),
         .@"test" => if (in.conformance) arena.dupe([]const u8, &.{
-            z, "build", "test", "conformance_server", "-Dgui", "--summary", "all", j,
-        }) else arena.dupe([]const u8, &.{ z, "build", "test", "-Dgui", "--summary", "all", j }),
+            z, "build", "test", "conformance_server", "--summary", "all", j,
+        }) else arena.dupe([]const u8, &.{ z, "build", "test", "--summary", "all", j }),
         .conformance => arena.dupe([]const u8, &.{ z, "build", "conformance", j }),
         .doc_check => arena.dupe([]const u8, &.{ z, "build", "doc_check", j }),
-        .headless => arena.dupe([]const u8, &.{
-            z,
-            "build",
-            "headless",
-            "-Dgui",
-            "-Doptimize=ReleaseSafe",
-            j,
-            try arena.print("-Dheadless_jobs={d}", .{in.case_jobs}),
-            try arena.print("-Dheadless_times={s}", .{in.headless_times}),
-        }),
     };
 }
 
@@ -583,13 +556,13 @@ test "gate: the summary has one line per step and the shell's exit codes" {
     var w: Io.Writer = .fixed(&buffer);
     try write_step_line(&w, .fetch, .{ .exited = 0 });
     try write_step_line(&w, .@"test", .{ .exited = 1 });
-    try write_step_line(&w, .headless, .{ .signal = 9 });
+    try write_step_line(&w, .conformance, .{ .signal = 9 });
     try write_step_line(&w, .doc_check, .{ .crashed = 0xC0000005 });
     try write_step_line(&w, .fmt, .{ .not_started = "FileNotFound" });
     try std.testing.expectEqualStrings(
         "fetch exit 0\n" ++
             "test exit 1\n" ++
-            "headless exit 137\n" ++
+            "conformance exit 137\n" ++
             "doc_check crashed 0xC0000005\n" ++
             "fmt not started: FileNotFound\n",
         w.buffered(),
@@ -609,7 +582,8 @@ test "gate: the step list takes known names only" {
     const default = try parse_steps("");
     try std.testing.expectEqual(std.enums.values(Step).len, default.count());
     try std.testing.expect(default.contains(.disk));
-    try std.testing.expect(default.contains(.headless));
+    try std.testing.expect(default.contains(.doc_check));
+    try std.testing.expectError(error.UnknownStep, parse_steps("headless"));
     try std.testing.expectError(error.UnknownStep, parse_steps("fmt,lint"));
     try std.testing.expectError(error.UnknownStep, parse_steps("parity"));
     try std.testing.expectError(error.UnknownStep, parse_steps("reference_tests"));
@@ -653,19 +627,13 @@ test "gate: the zig cache folder comes from the ZON of zig env" {
     try std.testing.expectEqual(null, try global_cache_dir(arena, ".{ .zig_exe = \"zig\" }"));
 }
 
-test "gate: the options take --case-jobs N, --tag and one revision" {
+test "gate: the options take --tag and one revision" {
     const plain = try parse_options(&.{ "gate", "--zig", "z", "R" });
     try std.testing.expectEqual(false, plain.tag);
-    try std.testing.expectEqual(0, plain.case_jobs);
     try std.testing.expect(plain.steps.eql(DEFAULT_STEPS));
-    const set = try parse_options(&.{
-        "gate", "--zig", "z", "--case-jobs", "6", "--tag", "R",
-    });
+    const set = try parse_options(&.{ "gate", "--zig", "z", "--tag", "R" });
     try std.testing.expectEqual(true, set.tag);
-    try std.testing.expectEqual(6, set.case_jobs);
     try std.testing.expectEqualStrings("R", set.rev);
-    const no_jobs = [_][]const u8{ "gate", "--zig", "z", "--case-jobs", "0", "R" };
-    try std.testing.expectError(error.Usage, parse_options(&no_jobs));
     const two_revisions = [_][]const u8{ "gate", "--zig", "z", "R", "B" };
     try std.testing.expectError(error.Usage, parse_options(&two_revisions));
     const reference = [_][]const u8{ "gate", "--zig", "z", "--reference", "BIN", "R" };
@@ -685,30 +653,6 @@ test "gate: the green tag needs every default step run and passed" {
     );
 }
 
-test "gate: the headless step passes the case jobs and times file" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const argv = try step_argv(arena_state.allocator(), .headless, .{
-        .zig = "zig",
-        .jobs = "-j2",
-        .case_jobs = 4,
-        .headless_times = "/out/gate-12345678/headless-times.txt",
-        .conformance = true,
-    });
-    const want = [_][]const u8{
-        "zig",
-        "build",
-        "headless",
-        "-Dgui",
-        "-Doptimize=ReleaseSafe",
-        "-j2",
-        "-Dheadless_jobs=4",
-        "-Dheadless_times=/out/gate-12345678/headless-times.txt",
-    };
-    try std.testing.expectEqual(want.len, argv.len);
-    for (want, argv) |w, got| try std.testing.expectEqualStrings(w, got);
-}
-
 test "gate: the test step compiles the conformance server only when conformance runs" {
     // no reference test: a new gate step order
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -717,19 +661,17 @@ test "gate: the test step compiles the conformance server only when conformance 
     var in: StepInputs = .{
         .zig = "zig",
         .jobs = "-j2",
-        .case_jobs = 4,
-        .headless_times = "/out/gate-12345678/headless-times.txt",
         .conformance = true,
     };
     const both = try step_argv(arena, .@"test", in);
     const want_both = [_][]const u8{
-        "zig", "build", "test", "conformance_server", "-Dgui", "--summary", "all", "-j2",
+        "zig", "build", "test", "conformance_server", "--summary", "all", "-j2",
     };
     try std.testing.expectEqual(want_both.len, both.len);
     for (want_both, both) |want, got| try std.testing.expectEqualStrings(want, got);
     in.conformance = false;
     const alone = try step_argv(arena, .@"test", in);
-    const want_alone = [_][]const u8{ "zig", "build", "test", "-Dgui", "--summary", "all", "-j2" };
+    const want_alone = [_][]const u8{ "zig", "build", "test", "--summary", "all", "-j2" };
     try std.testing.expectEqual(want_alone.len, alone.len);
     for (want_alone, alone) |want, got| try std.testing.expectEqualStrings(want, got);
 }

@@ -1,9 +1,0 @@
-scroll upward: dirty=48/48 copied_px=98304 repaint_px=98304 copies=9
-scroll downward: dirty=48/48 copied_px=98304 repaint_px=98304 copies=9
-scroll changed_row: dirty=48/48 copied_px=73728 repaint_px=122880 copies=7
-scroll popup: dirty=48/48 copied_px=81920 repaint_px=114688 copies=13
-scroll jump: dirty=48/48 copied_px=0 repaint_px=196608 copies=0
-scroll wrong_hint: dirty=48/48 copied_px=0 repaint_px=196608 copies=0
-scroll sequence: 25/31 frames reused pixels
-wheel: cell phase=ready dy=59 overlap copies=4 scroll_px=14528 repaint_px=198464/212992
-Build Summary: 16/16 steps succeeded; 27/27 tests passed

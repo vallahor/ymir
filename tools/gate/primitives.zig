@@ -591,12 +591,12 @@ test "primitives: classify_path picks longest prefix and propagates policy and u
 
     const cls = try classify_paths(arena, map, &.{
         "server/src/policy/check.zig",
-        "ui/gui/damage.zig",
+        "ui/tui/screen.zig",
         "README.md",
     });
     try testing.expectEqual(@as(usize, 2), cls.primitives.len);
     try testing.expectEqual(@as(usize, 1), cls.unmatched.len);
     try testing.expectEqualStrings("README.md", cls.unmatched[0]);
     try testing.expect(cls.needs_policy_review);
-    try testing.expect(cls.needs_ui_skill);
+    try testing.expect(!cls.needs_ui_skill);
 }

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const ymui = @import("ymui");
+const event = @import("event.zig");
 const input = @import("input.zig");
 
 /// Feed the parts as separate reads at time 0, then end the waits; one line per event.
@@ -12,7 +12,7 @@ fn run(gpa: std.mem.Allocator, parts: []const []const u8) ![]u8 {
     testing.log_level = .err;
     var parser: input.Parser = .init();
     defer parser.deinit(gpa);
-    var events: ymui.EventList = .empty;
+    var events: event.EventList = .empty;
     defer events.deinit(gpa);
     for (parts) |part| try parser.feed(gpa, part, 0, &events);
     try parser.flush(gpa, 10_000, &events);
@@ -179,7 +179,7 @@ test "the click count ends after the click interval" {
     const gpa = testing.allocator;
     var parser: input.Parser = .init();
     defer parser.deinit(gpa);
-    var events: ymui.EventList = .empty;
+    var events: event.EventList = .empty;
     defer events.deinit(gpa);
     try parser.feed(gpa, "\x1b[<0;1;1M", 1000, &events);
     try parser.feed(gpa, "\x1b[<0;1;1M", 1000 + input.CLICK_INTERVAL_MS, &events);
@@ -203,7 +203,7 @@ test "a paste longer than the limit keeps its start and says so" {
     const gpa = testing.allocator;
     var parser: input.Parser = .init();
     defer parser.deinit(gpa);
-    var events: ymui.EventList = .empty;
+    var events: event.EventList = .empty;
     defer events.deinit(gpa);
     const body = try gpa.alloc(u8, input.PASTE_BYTES_MAX + 10);
     defer gpa.free(body);
@@ -245,7 +245,7 @@ test "the ESC wait: the deadline, then Esc; a longer sequence is dropped later" 
     const gpa = testing.allocator;
     var parser: input.Parser = .init();
     defer parser.deinit(gpa);
-    var events: ymui.EventList = .empty;
+    var events: event.EventList = .empty;
     defer events.deinit(gpa);
 
     try testing.expectEqual(null, parser.deadline_ms());
@@ -275,7 +275,7 @@ test "replies to the capability queries" {
     const gpa = testing.allocator;
     var parser: input.Parser = .init();
     defer parser.deinit(gpa);
-    var events: ymui.EventList = .empty;
+    var events: event.EventList = .empty;
     defer events.deinit(gpa);
 
     parser.expect_cursor_position();

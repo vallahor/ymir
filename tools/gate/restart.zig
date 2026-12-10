@@ -742,8 +742,8 @@ fn build_release(
     const builds = [_][]const []const u8{
         &.{ options.zig, "build", "--fetch" },
         &.{
-            options.zig, "build", "install", "gui", "-Doptimize=ReleaseFast",
-            "-Dgui",     "-p",    staging,   jobs,
+            options.zig, "build", "install", "-Doptimize=ReleaseFast",
+            "-p",        staging, jobs,
         },
     };
     for (builds) |argv| {

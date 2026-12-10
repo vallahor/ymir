@@ -21,7 +21,6 @@ preview build internals.
 
 - Load the `zig-lang` skill (`.agents/skills/zig-lang/SKILL.md`; the global skill folder links to
   it) before writing Zig.
-- Load `ymir-ui` only for changes to drawn GUI pixels or TUI cells, including captures.
 - Load `engineering-checks` for lane coordination, integration, extraction, tests, and gates.
 - Use `claude-subscription/claude-fable-5-2` at high effort for critical reviews, including supervision.
 - Consult the main checkout's `docs/lessons/decisions/` and `lessons{}` for recorded user choices
@@ -84,7 +83,7 @@ A lane does not run the whole test suite or other gate steps.
 ### Integration vs background gate
 
 The integrator merges a lane into `main` after fast checks in the warm integration clone
-(`zig build check -Dgui`, `zig fmt --check`, and the `-Dfilter` tests of the merged areas). The
+(`zig build check`, `zig fmt --check`, and the `-Dfilter` tests of the merged areas). The
 full gate does not hold the merge (user decision 2026-12-03,
 [main-merges-on-fast-checks-gate-runs-after.md](lessons/decisions/main-merges-on-fast-checks-gate-runs-after.md)).
 
@@ -138,15 +137,15 @@ full gate does not hold the merge (user decision 2026-12-03,
 - Gate and restart builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
   - `zig build restart` builds `main` (reusing `DIR/release-SHA` if present), updates `DIR/current`,
-    and restarts the host and GUI (`-Dbuild_only` builds without restarting; `zig build stop` stops
-    the running host and GUI).
+    and restarts the host (`-Dbuild_only` builds without restarting; `zig build stop` stops the
+    running host and connected clients). Desktop GUI builds and restarts live in `../ymir-gui`.
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
   that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
   only. A gate failure gets a fix lane immediately while other lanes continue.
 - Gate steps are defined by the step table of `tools/gate/gate.zig` (`disk`, `fetch`, `fmt`,
-  `test`, `conformance`, `doc_check`, `headless`). The gate gives each run its own `HOME` and `TMPDIR`
+  `test`, `conformance`, `doc_check`). The gate gives each run its own `HOME` and `TMPDIR`
   outside any git repository so `rg`, `fff`, and marker searches cannot see this checkout's
-  `.gitignore` or files. Run gate steps through `zig build gate`, not by hand, and verify GUI test
+  `.gitignore` or files. Run gate steps through `zig build gate`, not by hand, and verify test
   counts and zero leaks in the test log.
 - Build slot budget: verify at least 13 GiB free disk space and a local cache below 976562 KiB
   (`zig build disk`; run first by the gate).

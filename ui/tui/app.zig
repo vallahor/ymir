@@ -1,10 +1,10 @@
 //! Session and input state for the terminal client. The host owns the conversation.
 const std = @import("std");
 const client_file = @import("ymir_client");
-const status_file = @import("ymir_app").status;
-const subagent_activity = @import("ymir_app").subagent_activity;
-const ProviderUsage = @import("ymir_app").ProviderUsage;
-const event = @import("ymui").event;
+const status_file = client_file.status;
+const subagent_activity = client_file.workflow_status;
+const ProviderUsage = client_file.ProviderUsage;
+const event = @import("event.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
 const Timeline = client_file.timeline.Timeline;

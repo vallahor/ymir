@@ -1,8 +1,0 @@
-# An extension's warning shows over the composer with an × (lucide X, not a text glyph) that dismisses it.
-wait "Main"
-agent {"type":"extension_ui_request","id":"n1","method":"notify","message":"todos: watch failed on gone.mjs","notifyType":"warning"}
-wait "todos: watch failed on gone.mjs"
-move "<X>" #2
-wait "Dismiss" 3000
-click "<X>" #2
-wait-gone "todos: watch failed on gone.mjs"

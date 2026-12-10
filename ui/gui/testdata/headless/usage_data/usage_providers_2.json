@@ -1,8 +1,0 @@
-{"jsonrpc":"2.0","id":3,"result":{"value":{
-  "version":1,"state":"fresh",
-  "provider":"openrouter","updated_at_ms":1795435201000,
-  "windows":[
-    {"kind":"balance","label":"credits","amount":2.5,"unit":"USD"},
-    {"kind":"quota","label":"monthly","used_fraction":0.25}
-  ]
-}}}

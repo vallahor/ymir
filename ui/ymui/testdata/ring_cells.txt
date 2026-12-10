@@ -1,8 +1,0 @@
-frame cell 20x5
-rectangle 0,0 20x1 color=selection radius=round tag=inbox
-text 0,0 1x1 role=ui color=strong "✓" icon=check
-text 2,0 5x1 role=ui color=strong "inbox" underline
-text 0,1 4x1 role=ui color=text "sent"
-rectangle 0,2 2x1 color=accent radius=bubble
-rectangle 1,2 1x1 color=strong radius=card
-text 3,2 4x1 role=ui color=text "wrap"

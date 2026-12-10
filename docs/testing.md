@@ -38,9 +38,8 @@ Add a long-lived test when it protects behavior that can break silently:
      SQLite, fake provider, or host socket) when behavior depends on storage,
      processes, or wire framing.
    - **CLI conformance corpus** (`server/tests/parity/`) for end-to-end
-     server/CLI transcript contracts.
-   - **Headless GUI journey** (`ui/gui/testdata/headless/`) only for a small
-     set of user-critical end-to-end flows.
+     server/CLI transcript contracts. (Desktop GUI headless journeys live in
+     `../ymir-gui`.)
 
 ## Test the workflow
 
