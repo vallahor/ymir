@@ -151,7 +151,7 @@ pub fn execute(
         root_dir,
         req.path,
         req.files,
-        false,
+        null,
         bounds,
     );
     if (discovered.error_text.len > 0) {

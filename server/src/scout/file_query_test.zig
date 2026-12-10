@@ -801,3 +801,52 @@ test "file_query: nested key segment fallback and agg string/array shorthands" {
         }
     }
 }
+
+test "file_query: a table with no path reads only its own file type and names that scope" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Files of other types hold text that each parser would take as rows.
+    try write_file(io, tmp.dir, "src/a.zig", "key = \"not toml\"\n# not a heading\nx,y\n1,2\n");
+    try write_file(io, tmp.dir, "conf/app.toml", "[server]\nport = 8080\n");
+    try write_file(io, tmp.dir, "docs/guide.md", "# Guide\ntext\n");
+    try write_file(io, tmp.dir, "data/t.csv", "name,size\nalpha,3\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct { table: []const u8, path: []const u8, scope: []const u8 };
+    const cases = [_]Case{
+        .{ .table = "toml", .path = "conf/app.toml", .scope = "*.toml" },
+        .{ .table = "sections", .path = "docs/guide.md", .scope = "*.md, *.markdown, *.mdx" },
+        .{ .table = "csv", .path = "data/t.csv", .scope = "*.csv" },
+    };
+    for (cases) |case| {
+        const req = try parse_json(
+            arena,
+            try std.fmt.allocPrint(arena, "{{\"from\":\"{s}\"}}", .{case.table}),
+        );
+        const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(!res.truncated);
+        try testing.expect(res.total > 0);
+        try testing.expectEqual(@as(usize, 1), res.files_scanned);
+        for (res.rows) |row| {
+            try testing.expectEqualStrings(case.path, row.get("path").?.string);
+        }
+        const note = try std.fmt.allocPrint(
+            arena,
+            "\nnote: no path; read the {s} files under \".\"",
+            .{case.scope},
+        );
+        try testing.expect(std.mem.endsWith(u8, res.text, note));
+    }
+
+    // A directory path takes the same filter, with no note.
+    const req_dir = try parse_json(arena, "{\"from\":\"toml\",\"path\":\".\"}");
+    const res_dir = try file_query.execute_json(io, arena, tmp.dir, req_dir, .{});
+    try testing.expectEqual(@as(usize, 1), res_dir.files_scanned);
+    try testing.expect(std.mem.find(u8, res_dir.text, "note: no path") == null);
+}

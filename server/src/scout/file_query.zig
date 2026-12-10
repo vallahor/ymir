@@ -218,6 +218,7 @@ pub fn execute_json(
         ));
     };
 
+    const path_given = obj.get("path") != null or obj.get("files") != null;
     const path_spec = if (obj.get("path")) |v|
         (if (v == .string and v.string.len > 0) v.string else ".")
     else
@@ -239,7 +240,7 @@ pub fn execute_json(
     else
         null;
 
-    return execute(io, arena, root_dir, .{
+    var result = try execute(io, arena, root_dir, .{
         .table = table,
         .path = path_spec,
         .files = files,
@@ -252,6 +253,47 @@ pub fn execute_json(
         .offset = offset,
         .grouped_output = grouped_output,
     }, bounds);
+    if (!path_given and !result.failed) {
+        // The model gave no scope: name the one the walk used.
+        result.text = try std.fmt.allocPrint(
+            arena,
+            "{s}\nnote: no path; read the {s} files under \".\"",
+            .{ std.mem.trimEnd(u8, result.text, "\n"), table_files(table).scope },
+        );
+    }
+    return result;
+}
+
+/// The files a table reads when it walks a directory, and how a note names them.
+const TableFiles = struct {
+    extensions: []const []const u8,
+    scope: []const u8,
+};
+
+fn table_files(table: FileTable) TableFiles {
+    return switch (table) {
+        .json => .{ .extensions = &.{".json"}, .scope = "*.json" },
+        .jsonl => .{ .extensions = &.{ ".jsonl", ".ndjson" }, .scope = "*.jsonl, *.ndjson" },
+        .sections => .{
+            .extensions = &.{ ".md", ".markdown", ".mdx" },
+            .scope = "*.md, *.markdown, *.mdx",
+        },
+        .zon => .{ .extensions = &.{".zon"}, .scope = "*.zon" },
+        .toml => .{ .extensions = &.{".toml"}, .scope = "*.toml" },
+        .csv => .{ .extensions = &.{".csv"}, .scope = "*.csv" },
+        .env => .{ .extensions = &.{}, .scope = ".env*" },
+    };
+}
+
+/// True when a directory walk for `table` reads the file `name`.
+fn table_reads(table: FileTable, name: []const u8) bool {
+    if (table == .env) return is_env_basename(name);
+    for (table_files(table).extensions) |extension| {
+        if (name.len > extension.len and std.ascii.endsWithIgnoreCase(name, extension)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Executes a typed structured-file virtual table query.
@@ -268,7 +310,7 @@ pub fn execute(
         root_dir,
         req.path,
         req.files,
-        req.table == .env,
+        req.table,
         bounds,
     );
     if (discovered.error_text.len > 0) {
@@ -416,9 +458,11 @@ pub fn discover_files(
     root_dir: Io.Dir,
     path_spec: []const u8,
     explicit_files: []const []const u8,
-    allow_hidden_env: bool,
+    /// A table reads only its own file type in a directory walk; null reads every file.
+    table: ?FileTable,
     bounds: Bounds,
 ) Allocator.Error!DiscoveryResult {
+    const allow_hidden_env = table == .env;
     var out: std.ArrayList(DiscoveredFile) = .empty;
     var total_bytes: usize = 0;
     var truncated = false;
@@ -567,6 +611,8 @@ pub fn discover_files(
         start_dir,
         walk_rel,
         glob_pattern,
+        // A glob names the files itself.
+        if (is_glob) null else table,
         allow_hidden_env,
         &ignore,
         root_levels,
@@ -683,6 +729,7 @@ fn walk_directory(
     dir: Io.Dir,
     rel_dir: []const u8,
     glob_pattern: []const u8,
+    file_table: ?FileTable,
     allow_hidden_env: bool,
     ignore: *Ignore,
     parent_levels: Ignore.Levels,
@@ -754,6 +801,7 @@ fn walk_directory(
                 sub,
                 rel_path,
                 glob_pattern,
+                file_table,
                 allow_hidden_env,
                 ignore,
                 levels,
@@ -767,6 +815,9 @@ fn walk_directory(
         } else if (entry.kind == .file) {
             if (glob_pattern.len > 0 and !repo_query.glob_match(glob_pattern, rel_path)) {
                 continue;
+            }
+            if (file_table) |t| {
+                if (!table_reads(t, name)) continue;
             }
             const data = read_confined_file(
                 io,
