@@ -346,8 +346,15 @@ pub fn turn(
             ran_count += 1;
         }
     }
-    const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
+    const ran = ran_buffer[0..ran_count];
+    const pair = try guide.lines(arena, context, ran, explored);
     if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
+    // A batch that edits keeps its phase line: the Tests line comes after it.
+    const tests = try guide.hint_tests(arena, context, ran);
+    const tests_line = if (tests.len > 0 and guide.pick(.tests))
+        try arena.print("{s}{s}", .{ PREFIX, tests })
+    else
+        "";
     const options: composite_module.Options = .{
         .io = context.io,
         .cwd = context.cwd,
@@ -379,9 +386,9 @@ pub fn turn(
         );
     }
     // The line the last result ended with is still in the context: not again.
-    if (eql(line, state.last_line)) return pair.edits;
+    if (eql(line, state.last_line)) return join(arena, tests_line, pair.edits);
     try guide.set(&state.last_line, line);
-    return join(arena, line, pair.edits);
+    return join(arena, try join(arena, line, tests_line), pair.edits);
 }
 
 /// The hint text of one batch, without the phase line: its hint line and the Edits line,
@@ -566,8 +573,6 @@ pub fn hint(
     }
     const body = try hint_body(arena, calls);
     if (body.len > 0 and guide.pick(.body)) return body;
-    const tests = try guide.hint_tests(arena, context, calls);
-    if (tests.len > 0 and guide.pick(.tests)) return tests;
     return "";
 }
 
@@ -724,17 +729,24 @@ fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Err
     }
 }
 
-/// Tests: before the first edit, a batch read 1 or 2 source files whose sibling test file
-/// this session has not read: the test file's name and its read; more files is exploration.
+/// Tests: a batch that edits, with no verification after the edit, read or edited 1 or 2
+/// source files whose sibling test file this session has not read: the test file's name and
+/// its read; more files is exploration. A batch that only reads gets none: a question needs
+/// no tests. A verification's line already names what comes next.
 fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
-    if (guide.mutated) return "";
+    if (!guide.phase.batch_edit or guide.phase.phase != .changed) return "";
     var source: []const u8 = "";
     var test_path: []const u8 = "";
     var count: usize = 0;
     for (calls) |call| {
-        if (tool_of(call) != .read) continue;
+        const tool = tool_of(call) orelse continue;
+        switch (tool) {
+            .read => {},
+            .edit, .write => if (call.failed) continue,
+            else => continue,
+        }
         const args = parse(arena, call.args) orelse continue;
         const path = relative(text_of(args, "path"), context.cwd);
         if (path.len == 0 or test_file(path)) continue;
@@ -1616,11 +1628,22 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
             .args = "{\"path\":\"src/testkit/testkit.odin\",\"offset\":55,\"limit\":30}",
         },
         .{ .name = "read", .args = "{\"path\":\"" ++ old_temp ++ "out.json\"}", .failed = true },
+        // The tests hint needs a batch that edits: a question gets none.
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"src/testkit/testkit.odin\",\"old\":\"a\",\"new\":\"b\"}",
+        },
     });
     script.failed = true;
     const line = try guide.turn(arena, context, &.{script}, false);
     try testing.expectEqualStrings(
-        "[ymir guide] If you will change adapter.odin: its tests are in " ++
+        "[ymir guide] Changed since the last verification: src/testkit/testkit.odin. Next, " ++
+            "one call that verifies and reads a failure in the same script:\n" ++
+            "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+            "if not r.ok then text(r); text(read{path=\"src/testkit/testkit.odin\", " ++
+            "offset=<first failing line - 5>, limit=11}) end\n" ++
+            phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".\n" ++
+            "[ymir guide] If you will change adapter.odin: its tests are in " ++
             "src/agent/adapter_test.odin. One call reads them with your next reads; " ++
             "read alone later, they cost a round. Reads change nothing.\n" ++
             "text(read{path=\"src/agent/adapter_test.odin\"})\n<your next reads>",

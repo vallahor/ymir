@@ -277,8 +277,9 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
 
 /// The guide line on the last result of a batch that changed no file.
 const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads in one call. " ++
-    "Edit when you can name the place, the existing code it reuses and the done check; for a " ++
-    "question, answer from what you read.";
+    "Edit when you can name the place, the existing code it reuses and the done check. For a " ++
+    "question, answer once each figure is confirmed by a read; cross-check counts that " ++
+    "come from an index.";
 
 const guide_phase = @import("guide_phase.zig");
 const GUIDE_PREFIX = @import("guide.zig").PREFIX;

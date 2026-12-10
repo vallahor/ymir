@@ -195,7 +195,7 @@ result (`server/src/agent/guide.zig:Guide`). A hint names a cheaper form of what
 name after a grep (Body), wait_for instead of a sleep (Wait), one status call for several workers (Workers), the
 path tool instead of a shell grep in a library folder (Root), one scout call instead of a grep and reads (Search), a
 clone of the session's scout evidence (Clone), the worker starts of a new plan (Delegate), the sibling test file of a
-source file (Tests), and one edit_files call for one change in several files (Edits). A hint costs no payload when
+source file in a batch that edits, after its phase line (Tests), and one edit_files call for one change in several files (Edits). A hint costs no payload when
 its case does not happen. Each kind fires at most 2 times in a session (`server/src/agent/guide.zig:GUIDE_HINT_MAX`);
 Search, Clone and Tests fire once. The tests are in `server/src/agent/guide.zig`.
 

@@ -410,49 +410,70 @@ test "guide hint reference tests" {
     var input: std.heap.ArenaAllocator = .init(testing.allocator);
     defer input.deinit();
     const args = input.allocator();
-    var a: Guide = .init(testing.allocator);
-    defer a.deinit();
     const full_path = try args.print("{s}/src/a.odin", .{cwd});
     const read_a = try guide_hint_read(args, "src/a.odin");
     const read_b = try guide_hint_read(args, "src/b.odin");
     const read_test = try guide_hint_read(args, "src/a_test.odin");
-    const prefix = "If you will change";
-    const first = try hint_batch(&a, &arena, context, &.{try guide_hint_read(args, full_path)});
-    try testing.expectEqualStrings(
-        "If you will change a.odin: its tests are in src/a_test.odin. " ++
-            "One call reads them with your next reads; read alone later, they cost a round. " ++
-            "Reads change nothing.\ntext(read{path=\"src/a_test.odin\"})\n<your next reads>",
-        first,
-    );
-    try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, context, &.{read_b}));
+    // An edit of a file with no test file: the batch edits, and only the reads name a source.
+    const edit_n: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/n.odin\",\"old\":\"a\",\"new\":\"b\"}",
+    };
+    const hint = "\n" ++ PREFIX ++ "If you will change";
+    // A script that only reads gets no tests hint: a question needs none.
+    var q: Guide = .init(testing.allocator);
+    defer q.deinit();
+    try testing.expect(std.mem.find(u8, try hint_batch(&q, &arena, context, &.{read_a}), hint) ==
+        null);
+    var a: Guide = .init(testing.allocator);
+    defer a.deinit();
+    const first = try hint_batch(&a, &arena, context, &.{
+        try guide_hint_read(args, full_path),
+        edit_n,
+    });
+    try testing.expectStringEndsWith(first, hint ++ " a.odin: its tests are in " ++
+        "src/a_test.odin. One call reads them with your next reads; read alone later, they " ++
+        "cost a round. Reads change nothing.\ntext(read{path=\"src/a_test.odin\"})\n" ++
+        "<your next reads>");
+    try testing.expect(std.mem.find(u8, try hint_batch(&a, &arena, context, &.{
+        read_b,
+        edit_n,
+    }), hint) == null);
+    // The edited file names the test file too.
+    var edited: Guide = .init(testing.allocator);
+    defer edited.deinit();
+    try expect_hint_fragment(hint ++ " b.odin: its tests are in src/b_test.odin.", try hint_batch(
+        &edited,
+        &arena,
+        context,
+        &.{.{ .name = "edit", .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}" }},
+    ));
     var py: Guide = .init(testing.allocator);
     defer py.deinit();
     const outline = "\ntext(read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
     const py_result = try hint_batch(&py, &arena, context, &.{
         try guide_hint_read(args, "src/big.py"),
+        edit_n,
     });
     try testing.expectEqualStrings(outline, py_result[py_result.len -| outline.len..]);
     const no = [_][]const Call{
-        &.{ read_a, read_test },
-        &.{try guide_hint_read(args, "src/n.odin")},
-        &.{ read_a, read_b, try guide_hint_read(args, "src/c.odin") },
+        &.{ read_a, read_test, edit_n },
+        &.{ try guide_hint_read(args, "src/n.odin"), edit_n },
+        &.{ read_a, read_b, try guide_hint_read(args, "src/c.odin"), edit_n },
     };
     for (no) |calls| {
         var n: Guide = .init(testing.allocator);
         defer n.deinit();
-        try expect_no_hint_prefix(prefix, try hint_batch(&n, &arena, context, calls));
+        try testing.expect(std.mem.find(u8, try hint_batch(&n, &arena, context, calls), hint) ==
+            null);
     }
-    var e: Guide = .init(testing.allocator);
-    defer e.deinit();
-    _ = try hint_batch(&e, &arena, context, &.{.{
-        .name = "edit",
-        .args = "{\"path\":\"src/n.odin\",\"old\":\"a\",\"new\":\"b\"}",
-    }});
-    try expect_no_hint_prefix(prefix, try hint_batch(&e, &arena, context, &.{read_a}));
     var r: Guide = .init(testing.allocator);
     defer r.deinit();
     _ = try hint_batch(&r, &arena, context, &.{read_test});
-    try expect_no_hint_prefix(prefix, try hint_batch(&r, &arena, context, &.{read_a}));
+    try testing.expect(std.mem.find(u8, try hint_batch(&r, &arena, context, &.{
+        read_a,
+        edit_n,
+    }), hint) == null);
 }
 
 /// One batch's guide text, with a fresh arena per batch.
@@ -631,7 +652,8 @@ test "guide: a nested structured grep leaves the phase line in place" {
     const line = try guide.turn(arena.allocator(), .{ .io = testing.io }, &.{script}, false);
     try testing.expectEqualStrings(PREFIX ++ "No change yet. Next: the remaining reads in one " ++
         "call. Edit when you can name the place, the existing code it reuses and the done " ++
-        "check; for a question, answer from what you read.", line);
+        "check. For a question, answer once each figure is confirmed by a read; cross-check " ++
+        "counts that come from an index.", line);
     try testing.expectEqual(0, guide.fired.get(.search));
 }
 

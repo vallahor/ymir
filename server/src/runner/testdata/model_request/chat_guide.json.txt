@@ -9,8 +9,9 @@ er a failure; a failure the script does not read stops what comes after it.","ch
  guide] A verification passed after the last edit of file.txt. If it covers the request, answer;
  else run the one that does, once.","checks":""},{"code":"text(edit{path=\"missing.txt\",old=\"a
 \",new=\"b\"})","guide":"[ymir guide] No change yet. Next: the remaining reads in one call. Edit
- when you can name the place, the existing code it reuses and the done check; for a question, an
-swer from what you read.","checks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"});
+ when you can name the place, the existing code it reuses and the done check. For a question, an
+swer once each figure is confirmed by a read; cross-check counts that come from an index.
+","checks":""},{"code":"text(write{path=\"file.txt\",content=\"one\"});
  text(run{cmd=[=[printf 'printf \"file.txt:1: mismatch\\n\"; false\\n' > check.sh; sh check
 .sh]=],expect=\"fail\"})","guide":"[ymir guide] The verification failed at file.txt:1 after the
  edits of file.txt. Next, one call: fix from this output, then rerun the same verification and t
