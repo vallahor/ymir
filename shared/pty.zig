@@ -337,30 +337,61 @@ const PosixProcess = struct {
         }
     }
 
+    const ManualClock = struct {
+        now_ms: u64 = 0,
+        pumps: u32 = 0,
+        waited_ms: u64 = 0,
+        writes: u32 = 0,
+        advance_on_write_ms: u32 = 0,
+    };
+
     /// Writes `bytes` to the program as typed keys. The output is read while the terminal's
     /// buffer is full, so a program that writes while the keys come does not stall.
     pub fn send(p: *PosixProcess, bytes: []const u8) error{SendFailed}!void {
-        return p.send_within(bytes, SEND_TIMEOUT_MS);
+        return p.send_within(bytes, SEND_TIMEOUT_MS, null);
     }
 
-    fn send_within(p: *PosixProcess, bytes: []const u8, timeout_ms: u32) error{SendFailed}!void {
+    fn send_now_ms(manual: ?*const ManualClock) u64 {
+        return if (manual) |clock| clock.now_ms else monotonic_ms();
+    }
+
+    fn send_within(
+        p: *PosixProcess,
+        bytes: []const u8,
+        timeout_ms: u32,
+        manual: ?*ManualClock,
+    ) error{SendFailed}!void {
         assert(bytes.len <= SEND_BYTES_MAX);
-        const started = monotonic_ms();
+        const started = send_now_ms(manual);
         var sent: usize = 0;
         for (0..WAIT_ROUNDS_MAX) |_| {
             if (sent == bytes.len) return;
             if (p.end != null or p.master < 0) return error.SendFailed;
             const count = c.write(p.master, bytes[sent..].ptr, bytes.len - sent);
+            if (manual) |clock| {
+                clock.writes += 1;
+                if (count > 0) clock.now_ms += clock.advance_on_write_ms;
+            }
             if (count > 0) {
                 sent += @intCast(count);
+                if (sent < bytes.len and send_now_ms(manual) -| started >= timeout_ms) {
+                    return error.SendFailed;
+                }
                 continue;
             }
             const err = posix.errno(count);
             if (err != .AGAIN and err != .INTR) return error.SendFailed;
-            const elapsed = monotonic_ms() -| started;
+            const elapsed = send_now_ms(manual) -| started;
             if (elapsed >= timeout_ms) return error.SendFailed;
             const step: u32 = @intCast(@min(timeout_ms -| elapsed, KILL_POLL_MS));
-            p.pump(step);
+            if (manual) |clock| {
+                p.pump(0);
+                clock.pumps += 1;
+                clock.waited_ms += step;
+                clock.now_ms += step;
+            } else {
+                p.pump(step);
+            }
         }
         return error.SendFailed;
     }
@@ -625,20 +656,19 @@ test "pty: send fails within the deadline when a live child stalls on input" {
     defer process.deinit(gpa);
 
     var payload: [SEND_BYTES_MAX]u8 = @splat('\n');
-    const slave_fd = process.slave;
-    var done: std.atomic.Value(bool) = .init(false);
-    var hung: std.atomic.Value(bool) = .init(false);
-    const watchdog = try std.Thread.spawn(
-        .{},
-        drain_after_deadline,
-        .{ slave_fd, &done, &hung, 1000 },
-    );
-    const result = process.send_within(&payload, 150);
-    done.store(true, .release);
-    watchdog.join();
+    // Partial write that already reaches the deadline fails without retrying another write.
+    var expired: Process.ManualClock = .{ .advance_on_write_ms = 150 };
+    try testing.expectError(error.SendFailed, process.send_within(&payload, 150, &expired));
+    try testing.expectEqual(@as(u32, 1), expired.writes);
+    try testing.expectEqual(@as(u32, 0), expired.pumps);
 
-    try testing.expect(!hung.load(.acquire));
+    // A stalled input queue advances the driven clock in bounded steps until the exact deadline.
+    var clock: Process.ManualClock = .{};
+    const result = process.send_within(&payload, 150, &clock);
     try testing.expectError(error.SendFailed, result);
+    try testing.expectEqual(@as(u64, 150), clock.waited_ms);
+    try testing.expectEqual(@as(u32, 150 / KILL_POLL_MS), clock.pumps);
+    try testing.expectEqual(@as(?End, null), process.end);
 }
 
 test "pty: send fails at once after the child has exited" {
