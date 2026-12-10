@@ -397,7 +397,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "not_inside", "contains", "literal",  "captures",  "of",
             "project",    "partial",  "rev",      "range",     "base",
             "staged",     "window",   "symbol",   "from_line", "to_line",
-            "callee",     "tail",     "to",       "pipe",
+            "callee",     "tail",     "to",       "pipe",      "on",
+            "keep",
         },
         .usage = "query{from|continue|recall|queries, db?, path?, where?, " ++
             "select?, agg?, group?, limit?}",

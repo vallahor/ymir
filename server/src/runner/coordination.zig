@@ -2350,6 +2350,12 @@ const PathColumn = enum {
     file_b,
 };
 
+/// `on=` of a pipe: how source paths match target rows.
+const PathMatch = file_query.PathMatch;
+
+/// The arguments that shape the rows of a joined pipe; the target query does not get them.
+const JoinShapeKey = enum { select, order, group, agg, limit, offset };
+
 const VirtualMergeKey = enum {
     from,
     @"continue",
@@ -3198,9 +3204,164 @@ fn inject_paths_for_backend(
 const PipelineResolution = union(enum) {
     none,
     rewritten: std.json.ObjectMap,
+    /// A pipe with `on="under"|"mentions"` or `keep=`: the target rows join the source rows.
+    joined: JoinPlan,
     empty_result: catalog_module.Result,
     err: []const u8,
 };
+
+const JoinPlan = struct {
+    /// The target query, without the arguments that shape the joined rows.
+    target: std.json.ObjectMap,
+    /// The model's own query, for the Next step of an error.
+    own: std.json.ObjectMap,
+    label: []const u8,
+    shape: file_query.PipelineSpec,
+};
+
+const KeepParse = union(enum) {
+    names: []const []const u8,
+    err: []const u8,
+};
+
+fn parse_keep(arena: Allocator, raw_obj: std.json.ObjectMap) Allocator.Error!KeepParse {
+    const value = raw_obj.get("keep") orelse return .{ .names = &.{} };
+    switch (value) {
+        .string => |name| return .{ .names = try arena.dupe([]const u8, &.{name}) },
+        .array => |array| {
+            const names = try arena.alloc([]const u8, array.items.len);
+            for (array.items, names) |item, *name| {
+                if (item != .string) break;
+                name.* = item.string;
+            } else return .{ .names = names };
+        },
+        else => {},
+    }
+    const without_keep = try query_next.rename_arg(arena, raw_obj, "keep", null);
+    return .{ .err = try arena.print(
+        "Error: query: \"keep\" is a source column name or a list of them.\nNext step: {s}",
+        .{try query_next.render_call(arena, without_keep)},
+    ) };
+}
+
+fn unknown_on_error(arena: Allocator, raw_obj: std.json.ObjectMap) Allocator.Error![]const u8 {
+    const value = raw_obj.get("on").?;
+    const fixed = try query_next.fix_enum_arg(arena, raw_obj, "on", PathMatch.ALL_NAMES) orelse
+        raw_obj;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (value == .string) {
+        w.print("Error: query: unknown on \"{s}\"; valid modes: ", .{value.string}) catch
+            return error.OutOfMemory;
+    } else {
+        w.writeAll("Error: query: \"on\" is a mode name; valid modes: ") catch
+            return error.OutOfMemory;
+    }
+    for (PathMatch.ALL_NAMES, 0..) |name, index| {
+        if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(name) catch return error.OutOfMemory;
+    }
+    w.print(".\nNext step: {s}", .{try query_next.render_call(arena, fixed)}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+/// The error for a `keep` name that the source rows do not have; the Next step keeps the
+/// model's query with the name replaced by a close column, or removed.
+fn unknown_keep_error(
+    arena: Allocator,
+    raw_obj: std.json.ObjectMap,
+    source_id: []const u8,
+    bad: []const u8,
+    valid: []const []const u8,
+) Allocator.Error![]const u8 {
+    const close = query_next.close_column(bad, valid);
+    const keep = raw_obj.get("keep").?;
+    const fixed = switch (keep) {
+        .array => |array| blk: {
+            var items: std.json.Array = .init(arena);
+            for (array.items) |item| {
+                if (item == .string and std.mem.eql(u8, item.string, bad)) {
+                    if (close) |name| try items.append(.{ .string = name });
+                } else try items.append(item);
+            }
+            break :blk try query_next.with_arg(arena, raw_obj, "keep", .{ .array = items });
+        },
+        else => if (close) |name|
+            try query_next.with_arg(arena, raw_obj, "keep", .{ .string = name })
+        else
+            try query_next.rename_arg(arena, raw_obj, "keep", null),
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("Error: query: unknown keep column \"{s}\" on {s}; valid columns: ", .{
+        bad,
+        source_id,
+    }) catch return error.OutOfMemory;
+    for (valid, 0..) |name, index| {
+        if (index > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(name) catch return error.OutOfMemory;
+    }
+    w.print("\nNext step: {s}", .{try query_next.render_call(arena, fixed)}) catch
+        return error.OutOfMemory;
+    return out.written();
+}
+
+/// The rows of the source handle `id`; a handle with no stored rows gives one row per path.
+fn source_rows(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    handle_paths: []const []const u8,
+) Allocator.Error!file_query.DetailsRows {
+    if (coordination.query_state.virtual_handles.get(id)) |handle| {
+        const stored = try file_query.rows_from_details(arena, handle.details_json);
+        if (stored.rows.len > 0) return stored;
+    }
+    const rows = try arena.alloc(file_query.Row, handle_paths.len);
+    for (handle_paths, rows) |path, *row| {
+        row.* = .empty;
+        try row.put(arena, "path", .{ .string = path });
+    }
+    return .{ .rows = rows, .columns = &.{"path"}, .more = false };
+}
+
+/// Moves the shaping arguments of `target` into a pipeline spec for the joined rows.
+fn take_join_shape(
+    arena: Allocator,
+    target: *std.json.ObjectMap,
+    target_name: []const u8,
+    backend: QueryBackend,
+) Allocator.Error!file_query.PipelineSpec {
+    var shape: file_query.PipelineSpec = .{ .row_source = .not_files, .open_columns = true };
+    shape.select = try file_query.parse_string_array(arena, target.get("select"));
+    shape.order = try file_query.parse_string_array(arena, target.get("order"));
+    shape.group = try file_query.parse_string_array(arena, target.get("group"));
+    shape.agg = target.get("agg");
+    if (target.get("limit")) |value| {
+        if (value == .integer and value.integer >= 0) {
+            shape.limit = @intCast(@min(value.integer, std.math.maxInt(u32)));
+        }
+    }
+    if (target.get("offset")) |value| {
+        if (value == .integer and value.integer >= 0) {
+            shape.offset = @intCast(@min(value.integer, std.math.maxInt(u32)));
+        }
+    }
+    for (std.meta.fieldNames(JoinShapeKey)) |key| _ = target.orderedRemove(key);
+    // The join reads all target rows that one page can hold, then shapes them.
+    const bounds: file_query.Bounds = .{};
+    const target_limit: u32 = switch (backend) {
+        .sql => subagent_query.ROWS_MAX,
+        .file, .graph, .git, .obs, .repo => bounds.max_limit,
+    };
+    try target.put(arena, "limit", .{ .integer = target_limit });
+    // A Ymir table shows a few columns by default; the join reads the path and text ones.
+    if (try subagent_query.field_names_of(arena, target_name)) |names| {
+        try target.put(arena, "select", try make_string_array_value(arena, names));
+    }
+    return shape;
+}
 
 fn resolve_pipeline(
     coordination: *Coordination,
@@ -3229,6 +3390,16 @@ fn resolve_pipeline(
         }
         const source_id = from_val.string;
         const target = tv.string;
+        const match: PathMatch = if (raw_obj.get("on")) |on_val| blk: {
+            if (on_val == .string) {
+                if (std.meta.stringToEnum(PathMatch, on_val.string)) |known| break :blk known;
+            }
+            return .{ .err = try unknown_on_error(arena, raw_obj) };
+        } else .same;
+        const keep = switch (try parse_keep(arena, raw_obj)) {
+            .names => |names| names,
+            .err => |text| return .{ .err = text },
+        };
         const lookup = try lookup_handle_paths(coordination, arena, source_id);
         const resolved_paths = switch (lookup) {
             .found => |p| p,
@@ -3246,13 +3417,44 @@ fn resolve_pipeline(
         var rewritten = try clone_json_object(arena, raw_obj);
         _ = rewritten.swapRemove("to");
         _ = rewritten.swapRemove("pipe");
+        _ = rewritten.orderedRemove("on");
+        _ = rewritten.orderedRemove("keep");
         try rewritten.put(arena, "from", .{ .string = target });
-        const target_backend = classify_entity(target, rewritten) orelse {
-            const to_key = if (raw_obj.get("to") != null) "to" else "pipe";
-            return .{ .err = try unknown_table_error(arena, target, raw_obj, to_key) };
+        // A Ymir table reads no path list: only a join (`under`, `mentions`) can reach it.
+        const target_backend = classify_entity(target, rewritten) orelse
+            if (match != .same and query_sql.is_ymir_entity(target)) .sql else {
+                const to_key = if (raw_obj.get("to") != null) "to" else "pipe";
+                return .{ .err = try unknown_table_error(arena, target, raw_obj, to_key) };
+            };
+        if (match == .same) {
+            try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
+            if (keep.len == 0) return .{ .rewritten = rewritten };
+        }
+        const source = try source_rows(coordination, arena, source_id, resolved_paths);
+        for (keep) |name| {
+            for (source.columns) |column| {
+                if (std.mem.eql(u8, column, name)) break;
+            } else return .{ .err = try unknown_keep_error(
+                arena,
+                raw_obj,
+                source_id,
+                name,
+                source.columns,
+            ) };
+        }
+        var shape = try take_join_shape(arena, &rewritten, target, target_backend);
+        shape.join = .{
+            .match = match,
+            .source = source.rows,
+            .keep = keep,
+            .root = coordination.root,
         };
-        try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
-        return .{ .rewritten = rewritten };
+        return .{ .joined = .{
+            .target = rewritten,
+            .own = raw_obj,
+            .label = target,
+            .shape = shape,
+        } };
     }
 
     // Syntax B: query{from="<target_entity>", path="<qid>" | paths="<qid>", ...}
@@ -3820,13 +4022,82 @@ pub fn query_with(
 
     // Resolve cross-source qid pipelines (Syntax A: to/pipe; Syntax B: path/paths).
     var effective_val: std.json.Value = .{ .object = normalized_root };
+    var join_plan: ?JoinPlan = null;
     switch (try resolve_pipeline(coordination, arena, normalized_root)) {
         .none => {},
         .rewritten => |obj| effective_val = .{ .object = obj },
+        .joined => |joined| {
+            join_plan = joined;
+            effective_val = .{ .object = joined.target };
+        },
         .empty_result => |empty_res| return empty_res,
         .err => |err_text| return .{ .failed = true, .text = err_text },
     }
+    const target = try dispatch_query(
+        coordination,
+        arena,
+        effective_val,
+        normalized_root,
+        stop,
+        deadline_ms,
+    );
+    const joined = join_plan orelse return target;
+    if (target.failed) return target;
+    return join_target_rows(arena, joined, target);
+}
 
+/// Shapes the rows of a pipe target joined to its source rows (`on=`, `keep=`).
+fn join_target_rows(
+    arena: Allocator,
+    joined: JoinPlan,
+    target: catalog_module.Result,
+) Allocator.Error!catalog_module.Result {
+    const rows = try file_query.rows_from_details(arena, target.details_json);
+    const budget = context_budget.active() orelse context_budget.ContextBudget.for_tier(.standard);
+    const result = try file_query.run_pipeline(
+        arena,
+        rows.rows,
+        rows.columns,
+        joined.label,
+        0,
+        rows.more,
+        joined.shape,
+        file_query.Bounds.for_budget(budget),
+    );
+    if (result.failed) {
+        const text = if (result.fault) |fault|
+            try query_next.fault_error(arena, joined.label, joined.own, result.error_text, fault)
+        else
+            try arena.print("Error: {s}\nNext step: {s}", .{
+                result.error_text,
+                try query_next.render_call(arena, joined.own),
+            });
+        return .{ .failed = true, .text = text };
+    }
+    return .{
+        .text = result.text,
+        .details_json = try build_virtual_details_json(
+            arena,
+            result.text,
+            result.rows,
+            result.total,
+            result.truncated,
+            "",
+        ),
+        .failed = false,
+    };
+}
+
+fn dispatch_query(
+    coordination: *Coordination,
+    arena: Allocator,
+    effective_val_in: std.json.Value,
+    /// The model's own query, for the Next step of an error.
+    own: std.json.ObjectMap,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
+    var effective_val = effective_val_in;
     const routed = try classify_query(coordination, arena, effective_val.object);
     const backend = switch (routed) {
         .backend => |b| b,
@@ -3874,7 +4145,7 @@ pub fn query_with(
                 arena,
                 from_name,
                 effective_val.object,
-                normalized_root,
+                own,
                 now_ms,
             )) {
                 .ok => |resolved| effective_val = .{ .object = resolved },

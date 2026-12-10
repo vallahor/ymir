@@ -1951,3 +1951,116 @@ test "query: files contains names the files it did not read" {
         "src/app.zig";
     try testing.expect(std.mem.find(u8, r.text, note) != null);
 }
+
+test "query: churn pipe to logs on mentions keeps churn" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Initial commit" });
+    try write_file(fx.tmp.dir, "logs/run.log",
+        \\2026-12-09T01:00:00Z ERROR build failed in src/app.zig line 3
+        \\2026-12-09T01:00:01Z INFO server started
+        \\2026-12-09T01:00:02Z WARN docs/guide.md is stale
+    );
+
+    const churn = try fx.coord.query(arena, "{\"from\":\"git_churn\"}");
+    try testing.expect(!churn.failed);
+    const churn_qid = try extract_qid(arena, churn.details_json);
+    const args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"logs\",\"path\":\"logs/run.log\",\"on\":\"mentions\"," ++
+            "\"keep\":[\"commits\"],\"select\":[\"line\",\"level\",\"commits\"]}}",
+        .{churn_qid},
+    );
+    const logs = try fx.coord.query(arena, args);
+    try testing.expect(!logs.failed);
+    // Only the line that names a churned file stays, and it carries the churn columns.
+    try testing.expect(std.mem.find(u8, logs.text, "\n  1,error,1\n") != null);
+    try testing.expect(std.mem.find(u8, logs.text, "\n  2,") == null);
+    try testing.expect(std.mem.find(u8, logs.text, "\n  3,") == null);
+}
+
+test "query: cache dirs pipe to runs on under" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    try write_file(fx.tmp.dir, "wt/yw_w1/src/x.zig", "const x = 1;\n");
+    try write_file(fx.tmp.dir, "wt/yw_w1/.zig-cache/o/a.bin", "aaaa");
+    try write_file(fx.tmp.dir, ".zig-cache/o/b.bin", "bb");
+    const insert = try std.fmt.allocPrint(
+        arena,
+        "INSERT INTO run(id, name, state, parent, session, created, ended, plan, step, " ++
+            "data, answer, cost_reported, cost_estimate) VALUES ('yw_w1', 'wt_run', " ++
+            "'done', 'sup:s_disp', 's_disp', 500, 600, '1', 5, " ++
+            "'{{\"task\":\"Wt task\",\"wt_path\":\"{s}/wt/yw_w1\"}}', 'ok', 0, 0);\x00",
+        .{fx.root},
+    );
+    try fx.coord.db.exec(insert[0 .. insert.len - 1 :0]);
+
+    const dirs = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"ignored\":true,\"kind\":\"dir\"},\"select\":[\"path\"]}",
+    );
+    try testing.expect(!dirs.failed);
+    try testing.expect(std.mem.find(u8, dirs.text, "wt/yw_w1/.zig-cache") != null);
+    const dirs_qid = try extract_qid(arena, dirs.details_json);
+    const args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"runs\",\"on\":\"under\",\"keep\":\"path\"," ++
+            "\"select\":[\"id\",\"path\"]}}",
+        .{dirs_qid},
+    );
+    const runs = try fx.coord.query(arena, args);
+    try testing.expect(!runs.failed);
+    // The run whose worktree holds the cache folder; runs with no worktree do not match.
+    try testing.expect(std.mem.find(u8, runs.text, "\n  yw_w1,wt/yw_w1/.zig-cache\n") != null);
+    try testing.expect(std.mem.find(u8, runs.text, "yw_d1") == null);
+    try testing.expect(std.mem.find(u8, runs.text, "\n  yw_w1,.zig-cache\n") == null);
+}
+
+test "query: unknown on names the valid modes" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const files = try fx.coord.query(arena, "{\"from\":\"files\",\"path\":\"src\"}");
+    try testing.expect(!files.failed);
+    const qid = try extract_qid(arena, files.details_json);
+    const args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"runs\",\"on\":\"undr\",\"limit\":5}}",
+        .{qid},
+    );
+    const r = try fx.coord.query(arena, args);
+    try testing.expect(r.failed);
+    const expected = try std.fmt.allocPrint(
+        arena,
+        "Error: query: unknown on \"undr\"; valid modes: same, under, mentions.\n" ++
+            "Next step: query{{from=\"{s}\", to=\"runs\", on=\"under\", limit=5}}",
+        .{qid},
+    );
+    try testing.expectEqualStrings(expected, r.text);
+
+    const keep_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"from\":\"{s}\",\"to\":\"runs\",\"on\":\"under\",\"keep\":[\"pth\"]}}",
+        .{qid},
+    );
+    const keep = try fx.coord.query(arena, keep_args);
+    try testing.expect(keep.failed);
+    const keep_expected = try std.fmt.allocPrint(
+        arena,
+        "Error: query: unknown keep column \"pth\" on {s}; valid columns: path, lang, " ++
+            "bytes, lines, ext, frecency, mtime\n" ++
+            "Next step: query{{from=\"{s}\", to=\"runs\", on=\"under\", keep={{\"path\"}}}}",
+        .{ qid, qid },
+    );
+    try testing.expectEqualStrings(keep_expected, keep.text);
+}

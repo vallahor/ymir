@@ -2580,7 +2580,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
             "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, " ++
             "contains, " ++
             "literal, captures, of, project, partial, rev, range, base, staged, window, " ++
-            "symbol, from_line, to_line, callee, tail, to, pipe",
+            "symbol, from_line, to_line, callee, tail, to, pipe, on, keep",
         calls.text,
     );
 }

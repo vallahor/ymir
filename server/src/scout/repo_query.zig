@@ -4141,7 +4141,10 @@ fn append_ignored_rows(
             if (glob_pat.len > 0 and !glob_match(glob_pat, path)) continue;
             if ((try tree.denied(arena, path)).len > 0) continue;
             switch (entry.kind) {
-                .directory => try rows.append(arena, try folder_row(scout, arena, path, true, budget)),
+                .directory => {
+                    const row = try folder_row(scout, arena, path, true, budget);
+                    try rows.append(arena, row);
+                },
                 .file => {
                     const stat = stat_path(scout, path);
                     var r: Row = .empty;

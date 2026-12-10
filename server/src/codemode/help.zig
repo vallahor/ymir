@@ -254,7 +254,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "contains?:string, literal?:string, captures?:string[], count?:true, " ++
         "of?:session|run, project?:string, partial?:bool, rev?:string, range?:string, " ++
         "base?:string, staged?:boolean, window?:integer, symbol?:string, from_line?:integer, " ++
-        "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table} -> " ++
+        "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table, " ++
+        "on?:\"same\"|\"under\"|\"mentions\", keep?:column|column[]} -> " ++
         "{rows, count, more, qid, text}: unified declarative query across Repo/AST, " ++
         "structured files, dep/call graph, Git, observability, Ymir data, and SQLite DBs.\n" ++
         "Backends & Entities:\n" ++
@@ -291,11 +292,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "runs (head->branch, summary->answer, created_at->created), plans/lessons/steps/" ++
         "decisions/entries/messages/events (created_at/updated_at).\n" ++
         "- Times: runs created/ended and mail at (ms), commits/blame/symbol_history date " ++
-        "and files mtime (s) take \"-7d\", \"-90m\", \"-30s\" (before now) or \"2026-12-01\" (00:00 UTC).\n" ++
+        "and files mtime (s) take \"-7d\", \"-90m\", \"-30s\" (before now) or " ++
+        "\"2026-12-01\" (00:00 UTC).\n" ++
         "Handles, Pipelines & Handoffs (qid):\n" ++
         "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
         "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++
-        "query{from=\"<table>\", paths=r.qid}.\n" ++
+        "query{from=\"<table>\", paths=r.qid}. on= matches source paths: \"same\" (default, " ++
+        "the target reads them), \"under\" (a target path, runs: worktree, holds or lies " ++
+        "in one), \"mentions\" (a target text cell names one; keeps the target's path=). " ++
+        "keep={\"commits\"} copies source columns onto each row (source_<name> when the " ++
+        "target has the name).\n" ++
         "- Deterministic subagent handoff: subagent.code{task=..., accept={\"<check>\"}, " ++
         "query={{clone=r.qid}}}.\n" ++
         "Combos:\n" ++
@@ -596,7 +602,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "not_inside", "contains", "literal",  "captures",  "of",
                 "project",    "partial",  "rev",      "range",     "base",
                 "staged",     "window",   "symbol",   "from_line", "to_line",
-                "callee",     "tail",     "to",       "pipe",
+                "callee",     "tail",     "to",       "pipe",      "on",
+                "keep",
             },
             .required = &.{"from"},
         },

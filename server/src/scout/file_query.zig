@@ -154,6 +154,34 @@ pub const PipelineSpec = struct {
     /// The rows carry columns that only the data names (jsonl keys, csv headers): with no
     /// rows, no column list is known, so no column is checked.
     open_columns: bool = false,
+    /// A pipe that joins the rows to the rows of its source handle before `where`.
+    join: ?PathJoin = null,
+};
+
+/// How a pipe (`to=`) matches the paths of its source rows to the rows of its target.
+pub const PathMatch = enum {
+    /// The target reads only the source paths.
+    same,
+    /// A target path and a source path where one is the other or lies inside it.
+    under,
+    /// A target row with a text cell that names a source path.
+    mentions,
+
+    pub const ALL_NAMES: []const []const u8 = enum_names(PathMatch);
+};
+
+/// The target columns that hold a path for `same` and `under` (runs: `worktree`).
+const JoinPathColumn = enum { path, old_path, resolved_path, file_a, file_b, worktree };
+
+pub const PathJoin = struct {
+    match: PathMatch,
+    /// The rows of the source handle.
+    source: []const Row,
+    /// Source columns copied onto each joined row; a name that the target also has reads
+    /// `source_<name>`.
+    keep: []const []const u8,
+    /// The absolute workspace root: a path under it compares as relative.
+    root: []const u8,
 };
 
 pub const QueryResult = struct {
@@ -1940,14 +1968,23 @@ fn parse_env_file(
 
 pub fn run_pipeline(
     arena: Allocator,
-    raw_rows: []Row,
-    default_columns: []const []const u8,
+    input_rows: []Row,
+    input_columns: []const []const u8,
     table_label: []const u8,
     files_scanned: usize,
-    scan_truncated: bool,
+    input_truncated: bool,
     pipe: PipelineSpec,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    var raw_rows = input_rows;
+    var default_columns = input_columns;
+    var scan_truncated = input_truncated;
+    if (pipe.join) |join| {
+        const joined = try join_rows(arena, input_rows, join, bounds.rows_max);
+        raw_rows = joined.rows;
+        scan_truncated = scan_truncated or joined.cut;
+        default_columns = try row_columns(arena, input_columns, joined.rows);
+    }
     // 0. Columns: a `where`, `group` or `order` column that the source does not have fails
     // instead of matching nothing, also with 0 rows.
     if (raw_rows.len > 0 or !pipe.open_columns) {
@@ -2107,6 +2144,130 @@ pub fn run_pipeline(
         .shown = projected.items.len,
         .files_scanned = files_scanned,
         .truncated = scan_truncated or end < total or rendered.trimmed,
+    };
+}
+
+const JoinedRows = struct { rows: []Row, cut: bool };
+
+/// Each target row that matches a source row, with the kept source columns. With no kept
+/// column a target row comes once; else once for each source row that it matches.
+fn join_rows(
+    arena: Allocator,
+    rows: []const Row,
+    join: PathJoin,
+    rows_max: usize,
+) Allocator.Error!JoinedRows {
+    var out: std.ArrayList(Row) = .empty;
+    for (rows) |row| {
+        for (join.source) |source| {
+            const source_path = join_path_of(source, join.root) orelse continue;
+            if (!join_matches(row, source_path, join)) continue;
+            if (out.items.len >= rows_max) return .{ .rows = out.items, .cut = true };
+            var joined = try row.clone(arena);
+            for (join.keep) |name| {
+                const key = if (row.contains(name))
+                    try std.mem.concat(arena, u8, &.{ "source_", name })
+                else
+                    name;
+                try joined.put(arena, key, source.get(name) orelse .null);
+            }
+            try out.append(arena, joined);
+            if (join.keep.len == 0) break;
+        }
+    }
+    return .{ .rows = out.items, .cut = false };
+}
+
+fn join_matches(row: Row, source_path: []const u8, join: PathJoin) bool {
+    var it = row.iterator();
+    while (it.next()) |entry| {
+        const text = switch (entry.value_ptr.*) {
+            .string => |s| s,
+            .null, .int, .float, .boolean => continue,
+        };
+        switch (join.match) {
+            .mentions => if (std.mem.find(u8, text, source_path) != null) return true,
+            .same, .under => {
+                if (std.meta.stringToEnum(JoinPathColumn, entry.key_ptr.*) == null) continue;
+                const target_path = relative_join_path(text, join.root);
+                if (join.match == .same) {
+                    if (std.mem.eql(u8, target_path, source_path)) return true;
+                } else if (paths_nest(target_path, source_path)) return true;
+            },
+        }
+    }
+    return false;
+}
+
+/// The first path cell of a source row, relative to `root`; null when it has none.
+fn join_path_of(row: Row, root: []const u8) ?[]const u8 {
+    var it = row.iterator();
+    while (it.next()) |entry| {
+        if (std.meta.stringToEnum(JoinPathColumn, entry.key_ptr.*) == null) continue;
+        const text = switch (entry.value_ptr.*) {
+            .string => |s| s,
+            .null, .int, .float, .boolean => continue,
+        };
+        const path = relative_join_path(text, root);
+        if (path.len > 0) return path;
+    }
+    return null;
+}
+
+fn relative_join_path(path: []const u8, root: []const u8) []const u8 {
+    var rest = std.mem.trimEnd(u8, path, "/");
+    if (root.len > 0 and std.mem.startsWith(u8, rest, root)) {
+        if (rest.len == root.len) return ".";
+        if (rest[root.len] == '/') rest = rest[root.len + 1 ..];
+    }
+    while (std.mem.startsWith(u8, rest, "./")) rest = rest[2..];
+    return rest;
+}
+
+/// `a` is `b`, or one of them lies inside the other; "." holds every relative path.
+fn paths_nest(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (std.mem.eql(u8, a, ".") or std.mem.eql(u8, b, ".")) {
+        return !std.fs.path.isAbsolute(a) and !std.fs.path.isAbsolute(b);
+    }
+    const short, const long = if (a.len < b.len) .{ a, b } else .{ b, a };
+    return std.mem.startsWith(u8, long, short) and long[short.len] == '/';
+}
+
+pub const DetailsRows = struct {
+    rows: []Row,
+    columns: []const []const u8,
+    more: bool,
+};
+
+/// The rows of a query result's details JSON (`{"rows":[{...}], "more":bool}`).
+pub fn rows_from_details(arena: Allocator, details_json: []const u8) Allocator.Error!DetailsRows {
+    const empty: DetailsRows = .{ .rows = &.{}, .columns = &.{}, .more = false };
+    if (details_json.len == 0) return empty;
+    const parsed = std.json.parseFromSliceLeaky(JsonValue, arena, details_json, .{
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return empty,
+    };
+    if (parsed != .object) return empty;
+    const more = if (parsed.object.get("more")) |m| m == .bool and m.bool else false;
+    const rows_val = parsed.object.get("rows") orelse return empty;
+    if (rows_val != .array) return empty;
+    var rows: std.ArrayList(Row) = try .initCapacity(arena, rows_val.array.items.len);
+    for (rows_val.array.items) |item| {
+        if (item != .object) continue;
+        var row: Row = .empty;
+        var it = item.object.iterator();
+        while (it.next()) |entry| {
+            try row.put(arena, entry.key_ptr.*, try json_to_cell(arena, entry.value_ptr.*));
+        }
+        rows.appendAssumeCapacity(row);
+    }
+    return .{
+        .rows = rows.items,
+        .columns = try row_columns(arena, &.{}, rows.items),
+        .more = more,
     };
 }
 
