@@ -9,6 +9,9 @@
 //! - `embed_lua` (fail): `@embedFile` of a `.lua` file outside test files and explicit allowlist.
 //! - `forbidden_word` (fail): listed words (`common.FORBIDDEN_WORDS`) in Zig comments or skills,
 //!   ratcheted against `tools/repo_lint_allow.zon` so no new hit can be added.
+//! - `direct_process_spawn` (fail): direct `std.process.spawn`, `std.process.run`, or
+//!   `common.run` in `tools/` or `*_test.zig` outside the named allowlist (route through
+//!   `shared/safe_root.zig` isolated-spawn helpers).
 //! - `camel_case_fn` (review): camelCase Zig function declarations (non-failing; `extern fn`
 //!   foreign ABI declarations are skipped).
 //!
@@ -23,11 +26,12 @@ pub const Rule = enum {
     script_file,
     embed_lua,
     forbidden_word,
+    direct_process_spawn,
     camel_case_fn,
 
     pub fn level(rule: Rule) Level {
         return switch (rule) {
-            .script_file, .embed_lua, .forbidden_word => .fail,
+            .script_file, .embed_lua, .forbidden_word, .direct_process_spawn => .fail,
             .camel_case_fn => .review,
         };
     }
@@ -61,6 +65,24 @@ const ALLOWED_LUA_FILES = [_][]const u8{
 /// Exact non-test Zig files permitted to `@embedFile` a `.lua` file.
 const ALLOWED_EMBED_LUA_FILES = [_][]const u8{
     "tools/codemode_bench.zig",
+};
+
+/// Sorted allowlist of `tools/` files permitted to invoke `std.process.spawn`, `std.process.run`,
+/// or `common.run` directly: the live host manager (`restart.zig`), `gate.zig` (which sanitizes
+/// its cloned build environment), the shared `common.run` wrapper, and pure git/release helpers.
+const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
+    "tools/backend_conformance.zig",
+    "tools/bench_arm.zig",
+    "tools/diff_lint.zig",
+    "tools/gate/common.zig",
+    "tools/gate/gate.zig",
+    "tools/gate/restart.zig",
+    "tools/gate/triage.zig",
+    "tools/merge_plan.zig",
+    "tools/release/main.zig",
+    "tools/repo_lint.zig",
+    "tools/text_detect.zig",
+    "tools/verify_table.zig",
 };
 
 const SKILLS_PREFIX = ".agents/skills/";
@@ -182,13 +204,15 @@ pub const Report = struct {
         if (self.quiet and self.fail_total() == 0) return;
         try out.print(
             "repo_lint: {d} fail, {d} review " ++
-                "(script_file={d} embed_lua={d} forbidden_word={d} camel_case_fn={d})\n",
+                "(script_file={d} embed_lua={d} forbidden_word={d} " ++
+                "direct_process_spawn={d} camel_case_fn={d})\n",
             .{
                 self.fail_total(),
                 self.review_total(),
                 self.counts.get(.script_file),
                 self.counts.get(.embed_lua),
                 self.counts.get(.forbidden_word),
+                self.counts.get(.direct_process_spawn),
                 self.counts.get(.camel_case_fn),
             },
         );
@@ -219,6 +243,23 @@ fn is_embed_lua_allowed(path: []const u8) bool {
         if (std.mem.eql(u8, path, allowed)) return true;
     }
     return false;
+}
+
+fn needs_isolated_process_check(path: []const u8) bool {
+    const in_scope = std.mem.startsWith(u8, path, "tools/") or
+        std.mem.endsWith(u8, path, "_test.zig");
+    if (!in_scope) return false;
+    var lo: usize = 0;
+    var hi: usize = ALLOWED_DIRECT_PROCESS_FILES.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, path, ALLOWED_DIRECT_PROCESS_FILES[mid])) {
+            .eq => return false,
+            .lt => hi = mid,
+            .gt => lo = mid + 1,
+        }
+    }
+    return true;
 }
 
 fn allow_forbidden_budget(path: []const u8) u32 {
@@ -312,6 +353,21 @@ fn scan_gap_comments(
 
 const EmbedState = enum { idle, after_builtin, after_lparen };
 const FnState = enum { idle, after_extern, after_extern_abi, after_fn };
+const SpawnState = enum { idle, after_process, after_process_dot, after_common, after_common_dot };
+
+const DirectProcessIdent = enum {
+    process,
+    common,
+    spawn,
+    run,
+
+    const MAP = std.StaticStringMap(DirectProcessIdent).initComptime(.{
+        .{ "process", .process },
+        .{ "common", .common },
+        .{ "spawn", .spawn },
+        .{ "run", .run },
+    });
+};
 
 pub fn scan_zig_source(
     gpa: std.mem.Allocator,
@@ -324,12 +380,14 @@ pub fn scan_zig_source(
     defer scratch.deinit(gpa);
 
     const check_embed = !is_embed_lua_allowed(path);
+    const check_spawn = needs_isolated_process_check(path);
     var tokenizer: std.zig.Tokenizer = .init(src);
     var prev_end: usize = 0;
     var line: u32 = 1;
     var embed_state: EmbedState = .idle;
     var embed_line: u32 = 1;
     var fn_state: FnState = .idle;
+    var spawn_state: SpawnState = .idle;
 
     for (0..src.len + 1) |_| {
         const token = tokenizer.next();
@@ -345,6 +403,7 @@ pub fn scan_zig_source(
             },
             .builtin => {
                 fn_state = .idle;
+                spawn_state = .idle;
                 if (check_embed and std.mem.eql(u8, tok_text, EMBED_FILE_BUILTIN)) {
                     embed_state = .after_builtin;
                     embed_line = tok_line;
@@ -354,7 +413,17 @@ pub fn scan_zig_source(
             },
             .l_paren => {
                 fn_state = .idle;
+                spawn_state = .idle;
                 embed_state = if (embed_state == .after_builtin) .after_lparen else .idle;
+            },
+            .period => {
+                embed_state = .idle;
+                fn_state = .idle;
+                spawn_state = switch (spawn_state) {
+                    .after_process => .after_process_dot,
+                    .after_common => .after_common_dot,
+                    else => .idle,
+                };
             },
             .string_literal => {
                 if (embed_state == .after_lparen) {
@@ -369,14 +438,17 @@ pub fn scan_zig_source(
                     }
                 }
                 embed_state = .idle;
+                spawn_state = .idle;
                 fn_state = if (fn_state == .after_extern) .after_extern_abi else .idle;
             },
             .keyword_extern => {
                 embed_state = .idle;
+                spawn_state = .idle;
                 fn_state = .after_extern;
             },
             .keyword_fn => {
                 embed_state = .idle;
+                spawn_state = .idle;
                 fn_state = switch (fn_state) {
                     .after_extern, .after_extern_abi => .idle,
                     else => .after_fn,
@@ -384,8 +456,8 @@ pub fn scan_zig_source(
             },
             .identifier => {
                 embed_state = .idle;
+                const name = strip_quoted_ident(tok_text);
                 if (fn_state == .after_fn) {
-                    const name = strip_quoted_ident(tok_text);
                     if (is_camel_case(name)) {
                         try result.hits.append(gpa, .{
                             .rule = .camel_case_fn,
@@ -395,10 +467,37 @@ pub fn scan_zig_source(
                     }
                 }
                 fn_state = .idle;
+                if (check_spawn) {
+                    const ident = DirectProcessIdent.MAP.get(name);
+                    if (spawn_state == .after_process_dot and
+                        (ident == .spawn or ident == .run))
+                    {
+                        try result.hits.append(gpa, .{
+                            .rule = .direct_process_spawn,
+                            .line = tok_line,
+                            .detail = if (ident == .spawn) "process.spawn" else "process.run",
+                        });
+                        spawn_state = .idle;
+                    } else if (spawn_state == .after_common_dot and ident == .run) {
+                        try result.hits.append(gpa, .{
+                            .rule = .direct_process_spawn,
+                            .line = tok_line,
+                            .detail = "common.run",
+                        });
+                        spawn_state = .idle;
+                    } else if (ident == .process) {
+                        spawn_state = .after_process;
+                    } else if (ident == .common) {
+                        spawn_state = .after_common;
+                    } else {
+                        spawn_state = .idle;
+                    }
+                }
             },
             else => {
                 embed_state = .idle;
                 fn_state = .idle;
+                spawn_state = .idle;
             },
         }
 
@@ -754,6 +853,60 @@ test "repo_lint: allowlist entries are sorted, unique, and nonzero" {
         try std.testing.expect(entry.forbidden_word > 0);
         if (i > 0) {
             const order = std.mem.order(u8, FORBIDDEN_ALLOW[i - 1].path, entry.path);
+            try std.testing.expectEqual(std.math.Order.lt, order);
+        }
+    }
+}
+
+test "repo_lint: direct process spawn/run in tools/ and *_test.zig fails outside allowlist" {
+    const gpa = std.testing.allocator;
+    const direct_src =
+        \\const std = @import("std");
+        \\fn bad(io: std.Io, gpa: std.mem.Allocator) !void {
+        \\    _ = try std.process.spawn(io, .{ .argv = &.{"ymir-server"} });
+        \\    _ = try std.process.run(gpa, io, .{ .argv = &.{"ymir-server"} });
+        \\    _ = try common.run(gpa, io, &.{"ymir-server"}, .{});
+        \\}
+    ;
+    var tool_scan = try scan_zig_source(gpa, "tools/new_tool.zig", direct_src);
+    defer tool_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), tool_scan.hits.items.len);
+    for (tool_scan.hits.items) |hit| {
+        try std.testing.expectEqual(Rule.direct_process_spawn, hit.rule);
+    }
+
+    var test_scan = try scan_zig_source(gpa, "server/src/example_test.zig", direct_src);
+    defer test_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), test_scan.hits.items.len);
+
+    // Non-test server files and allowlisted tools are permitted.
+    var prod_scan = try scan_zig_source(gpa, "server/src/example.zig", direct_src);
+    defer prod_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), prod_scan.hits.items.len);
+
+    var allow_scan = try scan_zig_source(gpa, "tools/gate/restart.zig", direct_src);
+    defer allow_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), allow_scan.hits.items.len);
+
+    // Isolated helpers and thread spawns are permitted everywhere.
+    const safe_src =
+        \\fn good(io: std.Io, gpa: std.mem.Allocator, env: anytype) !void {
+        \\    _ = try safe_root.spawn_isolated(gpa, io, env, .{ .argv = &.{"ymir-server"} });
+        \\    _ = try safe_root.run_isolated(gpa, io, env, .{ .argv = &.{"ymir-server"} });
+        \\    _ = try safe_root.run_git(gpa, io, .{ .args = &.{"status"} });
+        \\    _ = try common.run_isolated(gpa, io, env, &.{"ymir-server"}, .{});
+        \\    _ = try std.Thread.spawn(.{}, good, .{});
+        \\}
+    ;
+    var safe_scan = try scan_zig_source(gpa, "tools/new_tool.zig", safe_src);
+    defer safe_scan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), safe_scan.hits.items.len);
+
+    // Verify allowlist is sorted, unique, and scoped to tools/.
+    for (ALLOWED_DIRECT_PROCESS_FILES, 0..) |entry, i| {
+        try std.testing.expect(std.mem.startsWith(u8, entry, "tools/"));
+        if (i > 0) {
+            const order = std.mem.order(u8, ALLOWED_DIRECT_PROCESS_FILES[i - 1], entry);
             try std.testing.expectEqual(std.math.Order.lt, order);
         }
     }

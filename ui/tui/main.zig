@@ -108,6 +108,11 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
         error.NoStateFolder => return fail(err_out, "ymir-tui: no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
         error.NoSpaceLeft => return fail(err_out, "ymir-tui: the host socket path is too long\n", .{}),
+        error.RealUserStateInTest => return fail(
+            err_out,
+            "ymir-tui: refusing real user state folder under test harness\n",
+            .{},
+        ),
     };
     var cwd_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const cwd = discover.real_folder(io, launch.folder, &cwd_buffer) catch |err| {

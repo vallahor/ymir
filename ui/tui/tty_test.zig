@@ -132,7 +132,10 @@ fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
     try testing.expect(status_flags >= 0);
     try testing.expect(c.fcntl(master, c.F.SETFL, status_flags | open_flags(.{ .NONBLOCK = true })) == 0);
 
-    const child = try std.process.spawn(testing.io, .{
+    const safe_root = @import("ymir_client").fixture.safe_root;
+    var iso = try safe_root.IsolatedRoot.create(testing.allocator, testing.io);
+    defer iso.deinit(testing.allocator, testing.io);
+    const child = try safe_root.spawn_isolated(testing.allocator, testing.io, iso.env(), .{
         .argv = &.{ test_options.restore_fixture, path, mode },
         .stdin = .ignore,
         .stdout = .ignore,
@@ -294,7 +297,10 @@ test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again 
     try pty.open(80, 24);
     defer pty.close();
     const before = try posix.tcgetattr(pty.slave);
-    const child = try std.process.spawn(testing.io, .{
+    const safe_root = @import("ymir_client").fixture.safe_root;
+    var iso = try safe_root.IsolatedRoot.create(testing.allocator, testing.io);
+    defer iso.deinit(testing.allocator, testing.io);
+    const child = try safe_root.spawn_isolated(testing.allocator, testing.io, iso.env(), .{
         .argv = &.{ test_options.restore_fixture, pty.path(), "stop" },
         .stdin = .ignore,
         .stdout = .ignore,

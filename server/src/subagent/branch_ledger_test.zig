@@ -50,12 +50,8 @@ const NullPreparer = struct {
 };
 
 fn git_run(io: Io, gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.append(gpa, "git");
-    try argv.appendSlice(gpa, args);
-    const out = try std.process.run(gpa, io, .{
-        .argv = argv.items,
+    const out = try @import("safe_root").run_git(gpa, io, .{
+        .args = args,
         .cwd = .{ .path = cwd },
     });
     defer gpa.free(out.stdout);
@@ -71,8 +67,8 @@ fn git_branch_exists(
 ) !bool {
     var ref_buf: [256]u8 = undefined;
     const ref = try std.mem.print(&ref_buf, "refs/heads/{s}", .{branch_name});
-    const out = try std.process.run(gpa, io, .{
-        .argv = &.{ "git", "show-ref", "--verify", "--quiet", ref },
+    const out = try @import("safe_root").run_git(gpa, io, .{
+        .args = &.{ "show-ref", "--verify", "--quiet", ref },
         .cwd = .{ .path = cwd },
     });
     defer gpa.free(out.stdout);

@@ -148,6 +148,11 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
             return fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{});
         },
         error.NoSpaceLeft => return fail(err_out, "the host socket path is too long\n", .{}),
+        error.RealUserStateInTest => return fail(
+            err_out,
+            "refusing real user state folder under test harness\n",
+            .{},
+        ),
     };
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|

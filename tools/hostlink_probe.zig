@@ -376,17 +376,48 @@ const Probe = struct {
         return argv.items;
     }
 
+    fn env_config(
+        p: *const Probe,
+        harness: ?[]const u8,
+        extra_env: []const safe_root.EnvPair,
+    ) safe_root.IsolatedEnv {
+        return .{
+            .root = p.home,
+            .home = p.home,
+            .tmp = p.tmp,
+            .state_dir = p.state,
+            .harness = harness orelse p.harness,
+            .extra_env = extra_env,
+        };
+    }
+
     fn run(p: *Probe, argv: []const []const u8, cwd: ?[]const u8, seconds: u32) !common.RunResult {
-        return common.run(p.arena, p.io, argv, .{ .cwd = cwd, .timeout_seconds = seconds });
+        return common.run_isolated(
+            p.arena,
+            p.io,
+            p.env_config(null, &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }}),
+            argv,
+            .{ .cwd = cwd, .timeout_seconds = seconds },
+        );
     }
 
     /// Starts argv in the project as a child of the case; the case kills it at its end.
     fn spawn(p: *Probe, argv: []const []const u8) !ProcId {
+        return p.spawn_env(argv, null, &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }});
+    }
+
+    fn spawn_env(
+        p: *Probe,
+        argv: []const []const u8,
+        harness: ?[]const u8,
+        extra_env: []const safe_root.EnvPair,
+    ) !ProcId {
         const index: u32 = @intCast(p.procs.items.len);
         const stderr_path = try p.join(&.{ p.home, try p.print("proc{d}.err", .{index}) });
         const child = host_link.Proc.spawn(p.arena, p.io, argv, .{
             .cwd = p.project,
             .stderr_path = stderr_path,
+            .env = p.env_config(harness, extra_env),
         }) catch |err| return p.fail(try p.print("{s}: {t}", .{ argv[0], err }));
         try p.procs.append(p.arena, child);
         return @fromBackingInt(index);
@@ -479,18 +510,20 @@ const Probe = struct {
             if (h.len == 0) return p.fail("invalid harness PID");
             for (h) |ch| if (!std.ascii.isDigit(ch)) return p.fail("invalid harness PID");
         }
-        const id = try p.spawn(try p.clean(harness, &.{
-            try p.print("YMIR_PROVIDER_FAKE_URL={s}", .{url}),
-            "YMIR_PROVIDER_FAKE_MODELS=m",
-            "YMIR_MODEL=fake/m",
-            "YMIR_TOOLS=all",
+        const id = try p.spawn_env(&.{
             exe orelse p.bin,
             "--host",
             "--listen",
             try p.print("unix:{s}", .{p.listen}),
             "--state",
             p.state,
-        }));
+        }, harness, &.{
+            .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" },
+            .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = url },
+            .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+            .{ .name = "YMIR_MODEL", .value = "fake/m" },
+            .{ .name = "YMIR_TOOLS", .value = "all" },
+        });
         const ready = try p.read_line(id, START_MS);
         if (!same(ready_socket(ready orelse ""), p.socket)) return p.fail(try p.print(
             "the host did not start: {s} {s}",

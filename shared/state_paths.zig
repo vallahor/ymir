@@ -2,7 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const windows_folders = @import("windows_folders.zig");
+pub const windows_folders = @import("windows_folders.zig");
 
 pub const Os = enum {
     macos,
@@ -35,6 +35,7 @@ pub const COMPONENTS_MAX: u32 = 4096;
 pub const STATE_FOLDER = ".ymir";
 pub const SETTINGS_FILE = "settings.json";
 pub const STATE_ENV = "YMIR_STATE_DIR";
+pub const HARNESS_ENV = "YMIR_PROC_HARNESS";
 
 pub const Error = error{
     PathTooLong,
@@ -271,10 +272,52 @@ pub fn state_layout(
         };
     };
     errdefer layout.deinit(gpa);
-    if (builtin.is_test and os == Os.native) {
+    if (should_refuse_real_user_state(builtin.is_test, has_harness_env()) and os == Os.native) {
         try refuse_real_user_state_in_test(gpa, layout.root, layout.settings_file);
     }
     return layout;
+}
+
+const win_env = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn GetEnvironmentVariableW(
+        lpName: [*:0]const u16,
+        lpBuffer: ?[*]u16,
+        nSize: u32,
+    ) callconv(.winapi) u32;
+} else struct {};
+
+/// True when `YMIR_PROC_HARNESS` is present in this process's environment (even if empty or
+/// malformed), so spawned binaries fail closed on real account state.
+pub fn has_harness_env() bool {
+    if (comptime builtin.os.tag == .windows) {
+        var buf: [1]u16 = undefined;
+        const name = std.unicode.utf8ToUtf16LeStringLiteral(HARNESS_ENV);
+        const len = win_env.GetEnvironmentVariableW(name, &buf, buf.len);
+        if (len > 0) return true;
+        return std.os.windows.kernel32.GetLastError() != .ENVVAR_NOT_FOUND;
+    }
+    return std.c.getenv(HARNESS_ENV) != null;
+}
+
+pub fn should_refuse_real_user_state(is_test: bool, harness_set: bool) bool {
+    return is_test or harness_set;
+}
+
+/// Normalize `candidate` (when absolute) and refuse it if it enters the real account's state
+/// folder (`~/.ymir` on POSIX, `%LOCALAPPDATA%\ymir` on Windows).
+pub fn refuse_real_user_state_for_path(
+    gpa: std.mem.Allocator,
+    os: Os,
+    candidate: []const u8,
+) Error!void {
+    if (os != Os.native) return;
+    if (is_absolute(os, candidate)) {
+        const normal = try normalize(gpa, os, candidate);
+        defer gpa.free(normal);
+        try refuse_real_user_state_in_test(gpa, normal, normal);
+        return;
+    }
+    try refuse_real_user_state_in_test(gpa, candidate, candidate);
 }
 
 const MAC_DATA_VOLUME = "/System/Volumes/Data";
@@ -303,7 +346,7 @@ fn path_in_protected(os: Os, candidate: []const u8, protected: []const u8) bool 
     return true;
 }
 
-fn refuse_real_user_state_in_test(
+pub fn refuse_real_user_state_in_test(
     gpa: std.mem.Allocator,
     root: []const u8,
     settings_file: []const u8,

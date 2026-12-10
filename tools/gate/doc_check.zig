@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
 const primitives = @import("primitives.zig");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 
 pub const Doc = struct {
@@ -243,6 +244,7 @@ const Checker = struct {
     zig: ?[]const u8,
     /// The plugin check program (tools/plugin_check.zig), given with ZIG.
     plugin_check: ?[]const u8,
+    env_config: ?safe_root.IsolatedEnv = null,
     failures: u32 = 0,
     warnings: u32 = 0,
     block_count: u32 = 0,
@@ -402,9 +404,13 @@ const Checker = struct {
         Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = code }) catch |err| {
             return c.fail(doc, n, try c.arena.print("{s}: {s}", .{ file, @errorName(err) }));
         };
-        const r = try common.run(c.arena, c.io, &.{ c.bin, "script", file, c.bin }, .{
-            .timeout_seconds = RUN_SECONDS_MAX,
-        });
+        const r = try common.run_isolated(
+            c.arena,
+            c.io,
+            c.env_config.?,
+            &.{ c.bin, "script", file, c.bin },
+            .{ .timeout_seconds = RUN_SECONDS_MAX },
+        );
         if (!r.ok()) {
             try c.fail(doc, n, try c.arena.print("the Lua block fails: {s}\n{s}{s}", .{
                 r.failure orelse "",
@@ -453,7 +459,8 @@ const Checker = struct {
             .sub_path = try common.join(c.arena, &.{ dir, "plugin.json" }),
             .data = manifest.?.code,
         });
-        const built = try common.run(c.arena, c.io, &.{
+        const env_cfg = c.env_config.?;
+        const built = try common.run_isolated(c.arena, c.io, env_cfg, &.{
             zig,                                              "cc",
             "-shared",                                        "-fPIC",
             "-std=c11",                                       "-I",
@@ -466,10 +473,10 @@ const Checker = struct {
                 .{ built.failure orelse "", built.stderr },
             ));
         }
-        const state_dir = try common.join(c.arena, &.{ SCRATCH, "hello_c_state" });
+        const state_dir = try common.join(c.arena, &.{ env_cfg.root, "hello_c_state" });
         try cwd.deleteTree(c.io, state_dir);
         try cwd.createDirPath(c.io, state_dir);
-        const installed = try common.run(c.arena, c.io, &.{
+        const installed = try common.run_isolated(c.arena, c.io, env_cfg, &.{
             c.bin, "plugin", "install", dir, "--state", state_dir,
         }, .{ .timeout_seconds = RUN_SECONDS_MAX });
         if (!installed.ok()) {
@@ -478,7 +485,7 @@ const Checker = struct {
                 .{ installed.stdout, installed.stderr },
             ));
         }
-        const trusted = try common.run(c.arena, c.io, &.{
+        const trusted = try common.run_isolated(c.arena, c.io, env_cfg, &.{
             c.bin, "plugin", "trust", "hello-c", "--state", state_dir,
         }, .{ .timeout_seconds = RUN_SECONDS_MAX });
         if (!trusted.ok()) {
@@ -487,7 +494,7 @@ const Checker = struct {
                 .{ trusted.stdout, trusted.stderr },
             ));
         }
-        const r = try common.run(c.arena, c.io, &.{
+        const r = try common.run_isolated(c.arena, c.io, env_cfg, &.{
             plugin_check,         c.bin,    dir,          "--state",
             state_dir,            "--call", "tool.greet", "--input",
             "{\"name\":\"Ada\"}",
@@ -859,6 +866,22 @@ pub fn main(init: std.process.Init) !u8 {
     if (!std.fs.path.isAbsolute(bin)) {
         bin = try common.join(arena, &.{ try std.process.currentPathAlloc(io, arena), bin });
     }
+    var isolated = try safe_root.IsolatedRoot.create_private(init.gpa, io);
+    defer isolated.deinit(init.gpa, io);
+    var extra_env: [1]safe_root.EnvPair = undefined;
+    var extra_len: usize = 0;
+    const zig_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+        if (try common.user_cache_dir(arena, init.environ_map)) |cache| {
+            break :blk try common.join(arena, &.{ cache, "zig" });
+        }
+        break :blk null;
+    };
+    if (zig_cache) |dir| {
+        extra_env[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = dir };
+        extra_len += 1;
+    }
+    var env_cfg = isolated.env();
+    env_cfg.extra_env = extra_env[0..extra_len];
     var c: Checker = .{
         .arena = arena,
         .io = io,
@@ -866,6 +889,7 @@ pub fn main(init: std.process.Init) !u8 {
         .bin = bin,
         .zig = if (args.len == 4) args[2] else null,
         .plugin_check = if (args.len == 4) args[3] else null,
+        .env_config = env_cfg,
     };
     for (DOCS) |d| try c.check_doc(d);
     try c.check_agents_md_cap();

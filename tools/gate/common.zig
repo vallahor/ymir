@@ -4,6 +4,7 @@
 //! order.
 const std = @import("std");
 const builtin = @import("builtin");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 
 /// The largest file that a gate program reads.
@@ -83,6 +84,67 @@ pub fn run(
             .failure = try arena.print("{s}: {s}", .{ argv[0], @errorName(e) }),
         },
     };
+    return result_from_process(arena, argv[0], result);
+}
+
+/// Runs argv (never through a shell) with a fresh, `safe_root`-checked isolated environment.
+pub fn run_isolated(
+    arena: std.mem.Allocator,
+    io: Io,
+    env_config: safe_root.IsolatedEnv,
+    argv: []const []const u8,
+    options: RunOptions,
+) error{OutOfMemory}!RunResult {
+    std.debug.assert(argv.len > 0);
+    std.debug.assert(options.environ_map == null);
+    const timeout: Io.Timeout = if (options.timeout_seconds) |s|
+        .{ .duration = .{ .raw = .fromSeconds(s), .clock = .awake } }
+    else
+        .none;
+    const result = safe_root.run_isolated(arena, io, env_config, .{
+        .argv = argv,
+        .cwd = if (options.cwd) |p| .{ .path = p } else .inherit,
+        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
+        .timeout = timeout,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Timeout => return .{
+            .started = true,
+            .exit = null,
+            .timed_out = true,
+            .stdout = "",
+            .stderr = "",
+            .failure = "the timeout passed; the program was killed",
+        },
+        error.StreamTooLong => return .{
+            .started = true,
+            .exit = null,
+            .timed_out = false,
+            .stdout = "",
+            .stderr = "",
+            .failure = try arena.print("{s}: an output is over {d} bytes", .{
+                argv[0],
+                OUTPUT_BYTES_MAX,
+            }),
+        },
+        else => |e| return .{
+            .started = false,
+            .exit = null,
+            .timed_out = false,
+            .stdout = "",
+            .stderr = "",
+            .failure = try arena.print("{s}: {s}", .{ argv[0], @errorName(e) }),
+        },
+    };
+    return result_from_process(arena, argv[0], result);
+}
+
+fn result_from_process(
+    arena: std.mem.Allocator,
+    program: []const u8,
+    result: std.process.RunResult,
+) error{OutOfMemory}!RunResult {
     var r: RunResult = .{
         .started = true,
         .exit = null,
@@ -94,15 +156,15 @@ pub fn run(
     switch (result.term) {
         .exited => |code| {
             r.exit = code;
-            if (code != 0) r.failure = try arena.print("{s} exited with {d}", .{ argv[0], code });
+            if (code != 0) r.failure = try arena.print("{s} exited with {d}", .{ program, code });
         },
         .signal, .stopped => |sig| r.failure = try arena.print(
             "{s} ended by signal {d}",
-            .{ argv[0], signal_number(sig) },
+            .{ program, signal_number(sig) },
         ),
         .unknown => |code| r.failure = try arena.print(
             "{s} crashed (exception 0x{X})",
-            .{ argv[0], code },
+            .{ program, code },
         ),
     }
     return r;

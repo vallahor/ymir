@@ -1051,7 +1051,6 @@ test "guide: test_file knows test names and folders" {
 fn test_git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     var argv: [16][]const u8 = undefined;
     const head = [_][]const u8{
-        "git",
         "-C",
         cwd,
         "-c",
@@ -1063,10 +1062,10 @@ fn test_git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     };
     @memcpy(argv[0..head.len], &head);
     @memcpy(argv[head.len..][0..args.len], args);
-    const result = try std.process.run(
+    const result = try @import("safe_root").run_git(
         testing.allocator,
         io,
-        .{ .argv = argv[0 .. head.len + args.len] },
+        .{ .args = argv[0 .. head.len + args.len] },
     );
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
