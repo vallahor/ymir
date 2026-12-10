@@ -2372,8 +2372,16 @@ const VirtualContinueOverrideKey = enum {
 
 const QueryRoute = union(enum) {
     backend: QueryBackend,
+    /// A named `queries={}` batch with a virtual entry: each entry runs as its own query.
+    split_batch: std.json.ObjectMap,
     err: []const u8,
 };
+
+/// The entries that a split `queries={}` batch runs; the same limit as SQL batches.
+const SPLIT_BATCH_MAX: u32 = 16;
+
+/// The root arguments that each entry of a split batch takes when it does not set them.
+const SPLIT_BATCH_INHERITED = [_][]const u8{ "format", "slice", "full", "partial" };
 
 fn active_scout(coordination: *Coordination) ?*scout_tool.Scout {
     if (coordination.scout) |s| return s;
@@ -2680,10 +2688,13 @@ fn classify_batch(
     }
 
     if (saw_virtual) {
-        return .{
-            .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
-                "queries={} batching.\nNext step: query{from=r.qid, to=\"imports\"}",
-        };
+        switch (qval) {
+            .object => |map| return .{ .split_batch = map },
+            else => return .{
+                .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
+                    "queries={} batching.\nNext step: query{from=r.qid, to=\"imports\"}",
+            },
+        }
     }
     if (saw_sql and saw_repo) {
         return .{
@@ -3584,6 +3595,77 @@ fn run_virtual_query(
     };
 }
 
+/// Runs each entry of a named batch as its own query, in the model's order, and keys the
+/// results by name. An entry may not hold `queries`, so the nesting depth is one.
+fn run_split_batch(
+    coordination: *Coordination,
+    arena: Allocator,
+    root: std.json.ObjectMap,
+    entries: std.json.ObjectMap,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
+    if (entries.count() > SPLIT_BATCH_MAX) return .{
+        .failed = true,
+        .text = "Error: query: queries supports at most 16 named sub-queries per call.\n" ++
+            "Next step: split the queries over two query{} calls.",
+    };
+    var out_text: std.Io.Writer.Allocating = .init(arena);
+    var out_json: std.Io.Writer.Allocating = .init(arena);
+    const tw = &out_text.writer;
+    const jw = &out_json.writer;
+    jw.writeAll("{\"queries\":{") catch return error.OutOfMemory;
+    var any_failed = false;
+    var it = entries.iterator();
+    var index: u32 = 0;
+    while (it.next()) |entry| : (index += 1) {
+        const name = entry.key_ptr.*;
+        if (index > 0) {
+            jw.writeByte(',') catch return error.OutOfMemory;
+            tw.writeByte('\n') catch return error.OutOfMemory;
+        }
+        jw.print("{f}:", .{std.json.fmt(name, .{})}) catch return error.OutOfMemory;
+        tw.print("=== {s} ===\n", .{name}) catch return error.OutOfMemory;
+        const sub: catalog_module.Result = blk: {
+            const value = entry.value_ptr.*;
+            if (value != .object) break :blk .{
+                .failed = true,
+                .text = "query: each entry in queries must be an object",
+            };
+            if (value.object.get("queries") != null) break :blk .{
+                .failed = true,
+                .text = "query: an entry in queries may not hold queries",
+            };
+            var merged: std.json.ObjectMap = .empty;
+            for (SPLIT_BATCH_INHERITED) |key| {
+                if (root.get(key)) |v| try merged.put(arena, key, v);
+            }
+            var sub_it = value.object.iterator();
+            while (sub_it.next()) |field| try merged.put(arena, field.key_ptr.*, field.value_ptr.*);
+            const args_json = try serialize_json_object(arena, merged);
+            break :blk try query_with(coordination, arena, args_json, stop, deadline_ms);
+        };
+        if (sub.failed) {
+            any_failed = true;
+            jw.print("{{\"failed\":true,\"text\":{f}}}", .{std.json.fmt(sub.text, .{})}) catch
+                return error.OutOfMemory;
+            tw.print("error: {s}\n", .{sub.text}) catch return error.OutOfMemory;
+        } else {
+            if (sub.details_json.len > 0) {
+                jw.writeAll(sub.details_json) catch return error.OutOfMemory;
+            } else {
+                jw.print("{{\"text\":{f}}}", .{std.json.fmt(sub.text, .{})}) catch
+                    return error.OutOfMemory;
+            }
+            tw.print("{s}\n", .{sub.text}) catch return error.OutOfMemory;
+        }
+    }
+    jw.print("}},\"count\":{d},\"failed\":{},\"text\":{f}}}", .{
+        index, any_failed, std.json.fmt(out_text.written(), .{}),
+    }) catch return error.OutOfMemory;
+    return .{ .text = out_text.written(), .details_json = out_json.written(), .failed = any_failed };
+}
+
 pub fn query_with(
     coordination: *Coordination,
     arena: Allocator,
@@ -3687,6 +3769,14 @@ pub fn query_with(
     const routed = try classify_query(coordination, arena, effective_val.object);
     const backend = switch (routed) {
         .backend => |b| b,
+        .split_batch => |entries| return run_split_batch(
+            coordination,
+            arena,
+            effective_val.object,
+            entries,
+            stop,
+            deadline_ms,
+        ),
         .err => |err_text| return .{ .failed = true, .text = err_text },
     };
 

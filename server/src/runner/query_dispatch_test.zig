@@ -1605,3 +1605,36 @@ test "query dispatch: Error Next step repeats the model's own query" {
         "\nNext step: query{from=\"json\", path=\"config/settings.json\", limit=5}",
     ));
 }
+test "query dispatch: queries batch runs virtual entries as own queries keyed by name" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const res = try fx.coord.query(
+        arena,
+        "{\"queries\":{\"b\":{\"from\":\"json\",\"path\":\"config/settings.json\"," ++
+            "\"where\":{\"key\":\"port\"}},\"a\":{\"from\":\"files\",\"where\":" ++
+            "{\"path\":\"src/app.zig\"}},\"c\":{\"from\":\"runs\",\"limit\":1}}}",
+    );
+    try testing.expect(!res.failed);
+    const b_at = std.mem.find(u8, res.text, "=== b ===\n") orelse return error.TestMissingEntry;
+    const a_at = std.mem.find(u8, res.text, "=== a ===\n") orelse return error.TestMissingEntry;
+    const c_at = std.mem.find(u8, res.text, "=== c ===\n") orelse return error.TestMissingEntry;
+    try testing.expect(b_at < a_at and a_at < c_at);
+    try testing.expect(std.mem.find(u8, res.text[b_at..a_at], "port") != null);
+    try testing.expect(std.mem.find(u8, res.text[a_at..c_at], "src/app.zig") != null);
+    try testing.expect(std.mem.startsWith(u8, res.details_json, "{\"queries\":{\"b\":"));
+
+    // An entry error stays in its entry; the other entries still run.
+    const bad = try fx.coord.query(
+        arena,
+        "{\"queries\":{\"a\":{\"from\":\"json\",\"path\":\"config/settings.json\"," ++
+            "\"where\":{\"mtime\":1}}," ++
+            "\"b\":{\"from\":\"files\",\"where\":{\"path\":\"src/app.zig\"}}}}",
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "=== a ===\nerror: Error: query: unknown column " ++
+        "\"mtime\"") != null);
+    try testing.expect(std.mem.find(u8, bad.text, "=== b ===\nsummary: files (1 row") != null);
+}
