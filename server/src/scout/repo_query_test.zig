@@ -1966,3 +1966,45 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
         try std.testing.expect(std.mem.find(u8, r_ast_pat.text, "\"pattern\"") != null);
     }
 }
+
+test "query: symbols line is the declaration line, after attributes and decorators" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "src/a.odin",
+        \\package a
+        \\
+        \\@(private)
+        \\hidden :: proc() {
+        \\}
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, "src/b.py",
+        \\@cache
+        \\@other(1)
+        \\def wrapped():
+        \\    return 1
+        \\
+    );
+
+    const cases = [_]struct { path: []const u8, name: []const u8, row: []const u8 }{
+        .{ .path = "src/a.odin", .name = "hidden", .row = "\n  hidden,4,5\n" },
+        .{ .path = "src/b.py", .name = "wrapped", .row = "\n  wrapped,3,4\n" },
+    };
+    for (cases) |case| {
+        const r = try run_repo_query(&fx.scout, arena, try std.fmt.allocPrint(
+            arena,
+            "{{\"from\":\"symbols\",\"path\":\"{s}\",\"where\":{{\"name\":\"{s}\"}}," ++
+                "\"select\":[\"name\",\"line\",\"end_line\"]}}",
+            .{ case.path, case.name },
+        ), true);
+        try std.testing.expect(!r.failed);
+        if (std.mem.find(u8, r.text, case.row) == null) {
+            std.debug.print("symbols text:\n{s}\n", .{r.text});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
