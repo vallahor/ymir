@@ -51,25 +51,27 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 ## Restart and build
 
 `zig build restart [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
-builds REV (default `main`, falling back to `HEAD` when no `main` ref exists) with ReleaseFast and the GUI,
-updates `DIR/current`, and restarts the host and GUI. `zig build stop [-Dstate=DIR]` stops the running host and
-connected GUI windows cleanly. The program is `tools/gate/restart.zig`.
+builds REV (default `main`, falling back to `HEAD` when no `main` ref exists) with ReleaseFast (server and TUI,
+no GUI build), updates `DIR/current`, and restarts the host. `zig build stop [-Dstate=DIR]` stops the running
+host and connected clients cleanly. The program is `tools/gate/restart.zig`.
 
-1. If `DIR/release-SHA` already contains both `ymir-server` and `ymir` (and `-Drebuild` is not set), it reuses
-   that folder without cloning or compiling.
+1. If `DIR/release-SHA` already contains `ymir-server` (plus `ymir-tui` and `ymir` on POSIX, and `-Drebuild` is
+   not set), it reuses that folder without cloning or compiling.
 2. Otherwise it makes a shared clone of REV in a new folder in DIR, runs `zig build --fetch` there, then builds
-   `zig build install gui -Doptimize=ReleaseFast -Dgui -p DIR/release-SHA.building -j2`, hard-links (or copies)
-   each file of `bin/` beside the release folder, atomically renames `DIR/release-SHA.building` to
-   `DIR/release-SHA`, and removes the clone.
+   `zig build install -Doptimize=ReleaseFast -p DIR/release-SHA.building -j2`, hard-links (or copies) each file
+   of `bin/` beside the release folder, atomically renames `DIR/release-SHA.building` to `DIR/release-SHA`, and
+   removes the clone.
 3. With `-Dbuild_only`, it points `DIR/current` at `DIR/release-SHA` (an atomic symlink rename on POSIX, or folder
-   copies on Windows) and exits without touching any running host or GUI.
+   copies on Windows) and exits without touching any running host.
 4. Without `-Dbuild_only`, it hands off the restart to a detached child of the same binary so stopping the old host
-   and GUI survives even when invoked from inside ymir:
-   - stops the running host and connected GUI windows for the state folder via `x-ymir/host/shutdown`
+   survives even when invoked from inside ymir:
+   - stops the running host and connected clients for the state folder via `x-ymir/host/shutdown`
      (`close_clients: true`), falling back to the kernel-verified peer PID for older hosts;
    - updates `DIR/current` to `DIR/release-SHA`;
    - starts `DIR/current/ymir-server --host` detached and waits for its `ready` line;
-   - starts `DIR/current/ymir` detached.
+   - relaunches an installed `ymir-gui` detached if one exists in `DIR/current/ymir-gui` or
+     `DIR/gui-current/ymir-gui` (no GUI build). To rebuild and relaunch the desktop GUI against the running
+     server, run `zig build restart` in `../ymir-gui`.
 
 Default DIR: `ymir-gate` in the user cache folder, where the gate takes its fff library. `-Drestart_jobs=N` sets
 `-jN` (default 2). `-Dstate=DIR` overrides `YMIR_STATE_DIR` (default `~/.ymir` on POSIX, `%LOCALAPPDATA%\ymir` on

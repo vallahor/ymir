@@ -767,16 +767,17 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     const debug = b.option(bool, "release_debug", "Release: build Debug, a check of the " ++
         "release steps, never a release") orelse false;
 
+    const zip_pack_module = b.addModule("zip_pack", .{
+        .root_source_file = b.path("server/src/zip_pack.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
     const release_module = b.createModule(.{
         .root_source_file = b.path("tools/release/main.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
         .imports = &.{
-            .{ .name = "zip_pack", .module = b.createModule(.{
-                .root_source_file = b.path("server/src/zip_pack.zig"),
-                .target = b.graph.host,
-                .optimize = .Debug,
-            }) },
+            .{ .name = "zip_pack", .module = zip_pack_module },
             .{ .name = "Version", .module = b.createModule(.{
                 .root_source_file = b.path("shared/Version.zig"),
                 .target = b.graph.host,
