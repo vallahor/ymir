@@ -525,7 +525,7 @@ fn subagent_focus(
         try state.brief(run_row.resume_text);
         try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
     } else if (run_row.anchor.len > 0) {
-        // The anchor the start named (a risk review) replaces the one of its task.
+        // The anchor the start named replaces the one of its task.
         try state.set_anchor(try Focus.anchor_of(arena, run_row.anchor, null));
     } else {
         try state.set_anchor(

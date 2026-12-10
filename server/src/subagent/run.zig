@@ -940,8 +940,8 @@ pub const Run = struct {
     name: []const u8 = "",
     cwd: []const u8 = "",
     task: []const u8 = "",
-    /// The task in one line that its focus notes and folds restate, when the start names one
-    /// (a risk review); empty: the runner takes its task's first line or its plan step.
+    /// The task in one line that its focus notes and folds restate, when the start names one;
+    /// empty: the runner takes its task's first line or its plan step.
     anchor: []const u8 = "",
     lessons: []const u8 = "",
     scout_seed: []const u8 = "",

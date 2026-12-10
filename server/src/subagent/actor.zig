@@ -942,10 +942,6 @@ fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Er
 }
 
 fn requires_done(run: *const Run) bool {
-    // Host-spawned risk reviewers (parent == of) answer with a plain-text verdict, not done{}.
-    if (run.role == .reviewer and run.of.len != 0 and std.mem.eql(u8, run.of, run.parent)) {
-        return false;
-    }
     return switch (run.role) {
         .subagent, .reviewer, .specialist, .orchestrator => true,
         .main, .oracle, .consultant, .workflow => false,

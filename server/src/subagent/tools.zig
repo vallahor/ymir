@@ -1231,8 +1231,7 @@ pub const AGENT_REMOVED_ERROR =
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
-/// The client sends a JSON object of routes. All routes have the same thinking setting; the
-/// reviewer route's model picks the risk reviewer's model.
+/// The client sends a JSON object of routes. All routes have the same thinking setting.
 pub fn subagents_routes(
     coordinator: *Coordinator,
     arena: Allocator,

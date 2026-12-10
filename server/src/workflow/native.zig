@@ -281,10 +281,7 @@ pub const RiskClassification = struct {
     reasons: []const []const u8 = &.{},
 
     /// Evaluates typed risk reasons; empty slice means the diff is non-risky.
-    pub fn evaluate(
-        self: RiskClassification,
-        _: Allocator,
-    ) Allocator.Error![]const []const u8 {
+    pub fn evaluate(self: RiskClassification) []const []const u8 {
         return self.reasons;
     }
 };

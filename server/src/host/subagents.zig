@@ -1204,7 +1204,7 @@ pub fn serve_action(
         return host.reply_error(h, ref, id, .not_found, why);
     };
     const project = &h.subagents[found.project];
-    const why = act(project, h.arena.allocator(), found.index, action) catch |err| switch (err) {
+    const why = act(project, found.index, action) catch |err| switch (err) {
         error.CleanupBusy => return host.reply_error(h, ref, id, .conflict, Scheduler.CLEANUP_BUSY),
         else => {
             std.log.warn("subagents: {t} of run {s} failed: {t}", .{ action, session, err });
@@ -1219,18 +1219,17 @@ pub fn serve_action(
 /// Sends `action` on run `index` to the scheduler. Returns why it does not apply, or null.
 fn act(
     project: *Project,
-    arena: std.mem.Allocator,
     index: u32,
     action: Action,
 ) Scheduler.Error!?[]const u8 {
     const scheduler = &project.scheduler;
     const run = scheduler.actor.get(index);
     switch (action) {
-        .cancel => try cancel_run(scheduler, arena, index),
+        .cancel => try cancel_run(scheduler, index),
         .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
         // A person resumes any run (reference: src/subagent_host/scheduler.odin:488, :528): an
         // ended one goes on with no text, which the actor makes its retry text; a live one
-        // that is not paused or held does not change.
+        // that is not paused does not change.
         .@"resume" => switch (run.state) {
             .done, .failed, .cancelled, .died => try scheduler.send(.{ .@"resume" = .{
                 .run = index,
@@ -1246,7 +1245,7 @@ fn act(
         },
         // It ends first; then a tree it made is removed, its branch too.
         .discard => {
-            try cancel_run(scheduler, arena, index);
+            try cancel_run(scheduler, index);
             const ended = scheduler.actor.get(index);
             if (ended.wt_path.len == 0 or ended.cleanup == .deleted) return null;
             cleanup_module.may_decide(ended, cleanup_module.PERSON, .discard) catch |refusal|
@@ -1259,7 +1258,7 @@ fn act(
 }
 
 /// Ends a live run as cancelled.
-fn cancel_run(scheduler: *Scheduler, _: std.mem.Allocator, index: u32) Scheduler.Error!void {
+fn cancel_run(scheduler: *Scheduler, index: u32) Scheduler.Error!void {
     try scheduler.send(.{ .cancel = .{ .run = index } });
 }
 

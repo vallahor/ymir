@@ -728,8 +728,6 @@ come the open steps of the run's plan step and of the newest plan the run made, 
 (`P3.1 Build: blocked (no key); acceptance 1 unchecked, 0 failed`), and a line that the snapshot is status only
 (`server/src/subagent/progress.zig:terminal_text`). A session's own
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
-The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
-until the scheduler releases it.
 
 **Git facts.** At `done{}`, a worker's runner reads the git facts of its checkout (its worktree, else its cwd):
 the HEAD commit, the branch, the base (the branch of the main checkout), the commits ahead of and behind the
@@ -738,7 +736,7 @@ with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stay
 The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
 `done{}` details get `git`, and the run row keeps them (`report_git`). A checkout with no commit
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
-`no changes; no checks needed`, and no risk review runs. Tests:
+`no changes; no checks needed`. Tests:
 `server/src/subagent/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
 `server/src/runner/coordination.zig` "runner coordination: done{} gives git facts and red-green evidence to the model".
 

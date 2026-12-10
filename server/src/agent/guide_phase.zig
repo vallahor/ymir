@@ -1499,6 +1499,24 @@ test "guide phase: ops of edits, shell commands and checks" {
     const gate = try op_of(arena, "/p", "gate", "{}", true);
     try testing.expect(gate.kind == .verify and gate.declared and gate.failed);
     try testing.expectEqualStrings("gate{}", gate.call);
+    // Heredoc body lines are data, not commands: neither a failed verify nor a cwd mutation.
+    const heredoc_fail = try op_of(
+        arena,
+        "/p",
+        "bash",
+        "{\"command\":\"cat <<EOF\\nmake test\\nEOF\"}",
+        true,
+    );
+    try testing.expectEqual(OpKind.other, heredoc_fail.kind);
+    try testing.expect(!heredoc_fail.shell);
+    const heredoc_tabs = try op_of(
+        arena,
+        "/p",
+        "bash",
+        "{\"command\":\"cat <<-EOF\\n\\tplain text\\n\\tEOF\"}",
+        false,
+    );
+    try testing.expect(!heredoc_tabs.shell);
 }
 
 test "guide phase: the first location is a file under the folder" {

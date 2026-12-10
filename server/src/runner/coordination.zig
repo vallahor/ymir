@@ -10866,7 +10866,6 @@ fn backlog_result(
 }
 
 /// state null: no run has that id or name.
-/// `held`: the run is done and its end notice waits for its risk review.
 const RunState = struct {
     id: []const u8,
     state: ?run_module.State,

@@ -20,10 +20,18 @@ pub const Token = struct {
     has_substitution: bool = false,
 };
 
-const OPERATORS = [_]struct { text: []const u8, op: Op }{
+const HeredocOp = enum { none, heredoc, heredoc_tabs };
+
+const Heredoc = struct {
+    delimiter: []const u8,
+    /// `<<-` strips leading tabs.
+    tabs: bool,
+};
+
+const OPERATORS = [_]struct { text: []const u8, op: Op, heredoc: HeredocOp = .none }{
     .{ .text = "&>>", .op = .write_redirect },
     .{ .text = "<<<", .op = .other_redirect },
-    .{ .text = "<<-", .op = .other_redirect },
+    .{ .text = "<<-", .op = .other_redirect, .heredoc = .heredoc_tabs },
     .{ .text = ";;&", .op = .separator },
     .{ .text = ";&", .op = .separator },
     .{ .text = ";;", .op = .separator },
@@ -35,15 +43,17 @@ const OPERATORS = [_]struct { text: []const u8, op: Op }{
     .{ .text = ">&", .op = .other_redirect },
     .{ .text = ">|", .op = .write_redirect },
     .{ .text = ">(", .op = .other_redirect },
-    .{ .text = "<<", .op = .other_redirect },
+    .{ .text = "<<", .op = .other_redirect, .heredoc = .heredoc },
     .{ .text = "<&", .op = .other_redirect },
     .{ .text = "<>", .op = .write_redirect },
     .{ .text = "<(", .op = .other_redirect },
 };
 
-fn operator_at(rest: []const u8) struct { Op, usize } {
+fn operator_at(rest: []const u8) struct { Op, usize, HeredocOp } {
     for (OPERATORS) |operator| {
-        if (std.mem.startsWith(u8, rest, operator.text)) return .{ operator.op, operator.text.len };
+        if (std.mem.startsWith(u8, rest, operator.text)) {
+            return .{ operator.op, operator.text.len, operator.heredoc };
+        }
     }
     const op: Op = switch (rest[0]) {
         '\n', ';', '&', '|', '(', ')' => .separator,
@@ -51,7 +61,36 @@ fn operator_at(rest: []const u8) struct { Op, usize } {
         '>' => .write_redirect,
         else => unreachable,
     };
-    return .{ op, 1 };
+    return .{ op, 1, .none };
+}
+
+/// Skips the bodies of the pending here-docs from `text[from..]` (the line after their header),
+/// emitting no word tokens. Returns where lexing goes on: the newline that ends the last
+/// terminator line, or `text.len` when an unclosed here-doc runs to EOF.
+fn skip_heredoc_bodies(
+    text: []const u8,
+    from: usize,
+    pending: *std.ArrayList(Heredoc),
+) usize {
+    defer pending.clearRetainingCapacity();
+    var line_start = from;
+    var resume_at = from;
+    for (pending.items) |heredoc| {
+        // Each pass consumes a line of the input, or returns at its end.
+        while (true) {
+            if (line_start >= text.len) return text.len;
+            const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+            const line = text[line_start..line_end];
+            const trimmed = if (heredoc.tabs) std.mem.trimStart(u8, line, "\t") else line;
+            if (std.mem.eql(u8, trimmed, heredoc.delimiter)) {
+                resume_at = line_end;
+                line_start = line_end + 1;
+                break;
+            }
+            line_start = line_end + 1;
+        }
+    }
+    return resume_at;
 }
 
 fn ends_word(byte: u8) bool {
@@ -109,6 +148,8 @@ fn substitution_end(text: []const u8, start: usize) usize {
 /// unclosed quotes or unusual syntax.
 pub fn lex(arena: Allocator, text: []const u8) Allocator.Error![]const Token {
     var tokens: std.ArrayList(Token) = .empty;
+    var pending: std.ArrayList(Heredoc) = .empty;
+    var next_heredoc: HeredocOp = .none;
     var at: usize = 0;
     var steps: usize = 0;
     while (at < text.len) : (steps += 1) {
@@ -119,9 +160,14 @@ pub fn lex(arena: Allocator, text: []const u8) Allocator.Error![]const Token {
                 continue;
             },
             '\n', ';', '&', '|', '(', ')', '<', '>' => {
-                const op, const size = operator_at(text[at..]);
+                const is_newline = text[at] == '\n';
+                const op, const size, const heredoc_op = operator_at(text[at..]);
                 try tokens.append(arena, .{ .op = op });
                 at += size;
+                next_heredoc = heredoc_op;
+                if (is_newline and pending.items.len > 0) {
+                    at = skip_heredoc_bodies(text, at, &pending);
+                }
                 continue;
             },
             '\\' => if (at + 1 < text.len and text[at + 1] == '\n') {
@@ -131,6 +177,7 @@ pub fn lex(arena: Allocator, text: []const u8) Allocator.Error![]const Token {
             '#' => {
                 const end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
                 try tokens.append(arena, .{ .op = .comment });
+                next_heredoc = .none;
                 at = end;
                 continue;
             },
@@ -207,7 +254,18 @@ pub fn lex(arena: Allocator, text: []const u8) Allocator.Error![]const Token {
                 },
             }
         }
-        if (bare and out.items.len == 1 and (out.items[0] == '{' or out.items[0] == '}')) {
+        if (next_heredoc != .none) {
+            try tokens.append(arena, .{
+                .op = .word,
+                .word = out.items,
+                .has_substitution = has_sub,
+            });
+            try pending.append(arena, .{
+                .delimiter = out.items,
+                .tabs = next_heredoc == .heredoc_tabs,
+            });
+            next_heredoc = .none;
+        } else if (bare and out.items.len == 1 and (out.items[0] == '{' or out.items[0] == '}')) {
             try tokens.append(arena, .{ .op = .separator });
         } else {
             try tokens.append(arena, .{
@@ -297,6 +355,46 @@ test "platform shell_words: lex splits quotes, separators, redirects, and substi
     try testing.expect(toks[7].has_substitution);
     try testing.expectEqual(Op.write_redirect, toks[8].op);
     try testing.expectEqualStrings("out.txt", toks[9].word);
+}
+
+fn expect_words(tokens: []const Token, expected: []const []const u8) !void {
+    var count: usize = 0;
+    for (tokens) |tok| {
+        if (tok.op != .word) continue;
+        try testing.expect(count < expected.len);
+        try testing.expectEqualStrings(expected[count], tok.word);
+        count += 1;
+    }
+    try testing.expectEqual(expected.len, count);
+}
+
+test "platform shell_words: lex skips heredoc bodies without emitting word tokens" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Standard <<EOF heredoc followed by another command.
+    try expect_words(
+        try lex(arena, "cat <<EOF\nmake test\ngit worktree add /tmp/w\nEOF\necho after"),
+        &.{ "cat", "EOF", "echo", "after" },
+    );
+
+    // Tab-stripping <<- with quoted delimiter and indented terminator.
+    try expect_words(
+        try lex(arena, "cat <<-'END'\n\tpytest\n\tEND\npwd"),
+        &.{ "cat", "END", "pwd" },
+    );
+
+    // Multiple heredocs on one line and unclosed heredoc.
+    try expect_words(
+        try lex(arena, "cmd <<A <<B && true\nmake\nA\ncargo test\nB\nls"),
+        &.{ "cmd", "A", "B", "true", "ls" },
+    );
+
+    try expect_words(
+        try lex(arena, "cat <<EOF\nmake test\nstill body"),
+        &.{ "cat", "EOF" },
+    );
 }
 
 test "platform shell_words: basename and is_assignment" {

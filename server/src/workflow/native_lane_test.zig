@@ -436,18 +436,18 @@ test "native workflow: lane pure helpers cover DriftLevel, turn budget, red/gree
         .evidence = &VERIFIED_EVIDENCE,
     })) == .verified);
 
-    const safe = try (native.RiskClassification{}).evaluate(arena);
+    const safe = (native.RiskClassification{}).evaluate();
     try testing.expectEqual(@as(usize, 0), safe.len);
 
-    const deleted = try (native.RiskClassification{
+    const deleted = (native.RiskClassification{
         .reasons = &DELETED_TEST_REASONS,
-    }).evaluate(arena);
+    }).evaluate();
     try testing.expect(deleted.len > 0);
     try testing.expect(std.mem.indexOf(u8, deleted[0], "deleted test") != null);
 
-    const security = try (native.RiskClassification{
+    const security = (native.RiskClassification{
         .reasons = &POLICY_CREDENTIAL_REASONS,
-    }).evaluate(arena);
+    }).evaluate();
     try testing.expect(security.len > 0);
     try testing.expect(std.mem.indexOf(u8, security[0], "security") != null);
 }
