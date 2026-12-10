@@ -3543,8 +3543,10 @@ fn batch_lane(native: *const Native, name: []const u8) BatchLane {
         .write => .write,
         .bash => .bash,
     };
-    const Extra = @import("../runner/model_tools.zig").Extra;
-    return switch (std.meta.stringToEnum(Extra, name) orelse return .bash) {
+    // scout: the internal scout tool (scout/tool.zig); check and lsp: model_tools.Extra.
+    const Lane = enum { scout, check, lsp };
+    return switch (std.meta.stringToEnum(Lane, name) orelse return .bash) {
+        .scout => .scout,
         .check, .lsp => .bash,
     };
 }
@@ -6712,16 +6714,16 @@ const HeldReads = struct {
         _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const held: *HeldReads = @ptrCast(@alignCast(context));
-        const Tool = enum { read, probe };
+        const Tool = enum { read, scout };
         switch (std.meta.stringToEnum(Tool, call.name) orelse unreachable) {
             .read => {
                 if (held.started.fetchAdd(1, .monotonic) + 1 == COUNT)
                     held.all_reading.set(std.testing.io);
                 held.scout_started.waitTimeout(std.testing.io, WAIT) catch
-                    return .{ .text = "the probe call did not start", .is_error = true };
+                    return .{ .text = "Scout did not start", .is_error = true };
                 _ = held.released.fetchAdd(1, .monotonic);
             },
-            .probe => {
+            .scout => {
                 held.all_reading.waitTimeout(std.testing.io, WAIT) catch
                     return .{ .text = "not all reads started", .is_error = true };
                 held.scout_started.set(std.testing.io);
@@ -6733,7 +6735,7 @@ const HeldReads = struct {
 
 // no reference test: git grep -nE 'scout.*(batch|lane)|run_batch' -- 'src/*_test.odin'
 // The Free jobs in src/harness/exec.odin:164–175 must not wait for another Free job.
-test "agent core: a probe call starts while four reads are held" {
+test "agent core: Scout starts while four reads are held" {
     const read: types.Block = .{ .tool_call = .{
         .id = "read-1",
         .name = "read",
@@ -6744,7 +6746,7 @@ test "agent core: a probe call starts while four reads are held" {
         call.tool_call.id = id;
     calls[HeldReads.COUNT] = .{ .tool_call = .{
         .id = "s",
-        .name = "probe",
+        .name = "scout",
         .args_json =
         \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"HITWORD"}]}
         ,
@@ -6911,7 +6913,7 @@ test "agent core: a mixed batch spawn failure keeps the settled refusal" {
         .{ .tool_call = .{ .id = Gate.DENIED_ID, .name = "read", .args_json = "{}" } },
         .{ .tool_call = .{ .id = "r3", .name = "read", .args_json = "{}" } },
         .{ .tool_call = .{ .id = "r4", .name = "read", .args_json = "{}" } },
-        .{ .tool_call = .{ .id = "s", .name = "probe", .args_json = "{}" } },
+        .{ .tool_call = .{ .id = "s", .name = "scout", .args_json = "{}" } },
     };
     const gpa = std.testing.allocator;
     var io: std.Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(4) });

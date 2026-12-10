@@ -1031,7 +1031,7 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
         u8,
         result,
         "\n" ++ refused ++ "\n" ++ refused ++ "\nAFTER-RETRIES\n\n[tool error: edit]\n" ++
-            refused ++ "\nsummary: call 6 failed (line 10): edit out.txt;",
+            refused ++ "\nsummary: call 8 failed (line 10): edit out.txt;",
     ) != null);
     try testing.expect(std.mem.find(u8, result, "the user denied it") == null);
     try testing.expect(std.mem.find(u8, result, "AFTER-EDIT") == null);

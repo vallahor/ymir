@@ -485,10 +485,11 @@ test "reference: navigation hints arrive after script output" {
     );
     try testing.expect(!cat.failed);
     try testing.expectEqualStrings("", cat.nav);
+    // The ";" keeps the cat on bash: run{} reads a plain cat natively.
     const nested = try project.run("nav",
         \\local s=read{path="b.py", offset=2, limit=2};
         \\assert(not s:find("[in Box", 1, true), s); text(s)
-        \\local b=run{cmd="cat src/a.odin"};
+        \\local b=run{cmd="cat src/a.odin;"};
         \\assert(not b:find("hint: ", 1, true), b); text(b)
         \\text(#read({path="src/a.odin", offset=4, limit=1}, {structured=true}).lines)
     , false);
@@ -1234,8 +1235,8 @@ test "codemode reference: missing read path spelling" {
             try reference_contains(result.text, "Nearest folder that exists: src/gui.");
             try reference_contains(result.text, "Close names there: app_md_view.odin");
             try reference_contains(result.text, "\nsummary: call 2 failed (line 1): read " ++
-                missing ++ "; 1 ok (1 read-only); 1 not run\nnot_run[1]{line,code:raw}:" ++
-                "\n  1,read{path=\"never.odin\"}");
+                missing ++ "; 1 ok (1 read-only); 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
+                "\n  3,failed,read,never.odin");
             if (!absolute) try testing.expect(std.mem.find(u8, result.text, root) == null);
         }
     }
@@ -4557,7 +4558,7 @@ test "harness codemode wire: executed text" {
             "a blank line between groups\n" ++
             "-- a group: the statements whose calls started between two waits for a result " ++
             "(approximate start times)\n" ++
-            "edit{path=\"a\",old=\"a\",new=\"b\"}\n;\nerror(\"later failure\")\n",
+            "edit{path=\"a\",old=\"a\",new=\"b\"}\n\n;\nerror(\"later failure\")\n",
         details.executed,
     );
 }

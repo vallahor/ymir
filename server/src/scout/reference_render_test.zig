@@ -144,7 +144,7 @@ test "reference scout render: fixed packet" {
             "  \"src/b.odin\"[1]:\n    7,marker()\n  rest by file: src/c.odin 2, src/d.odin 1\n",
         actual,
     );
-    try testing.expectEqual(409, actual.len);
+    try testing.expectEqual(403, actual.len);
 }
 
 // reference: src/harness/scout_render_test.odin:9

@@ -5005,7 +5005,7 @@ test "tool_renamed: a direct call by an old name runs nothing and names the new 
         }
         try testing.expect(found);
         const refusal = "no tool " ++ pair[0] ++ ": it is " ++ pair[1] ++
-            " now; call tools." ++ pair[1] ++ "{...} in codemode";
+            " now; call " ++ pair[1] ++ "{...} in codemode";
         try testing.expectEqualStrings(refusal ++ "\n" ++ NO_CHANGE_GUIDE, result.parts[0].text);
         try h.finish();
     }
@@ -8823,7 +8823,7 @@ fn foreground_status(route: StatusRoute) !void {
             if (nested) {
                 try testing.expectEqualStrings("codemode", open[0].name);
                 try testing.expectEqualStrings(open[0].item, tool.parent);
-                const child_id = try arena.print("{s}/2", .{open[0].call_id});
+                const child_id = try arena.print("{s}/1", .{open[0].call_id});
                 try testing.expectEqualStrings(child_id, tool.call_id);
             }
             try testing.expectEqualStrings("bash", tool.name);

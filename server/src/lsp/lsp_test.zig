@@ -1795,7 +1795,7 @@ test "lsp tool: codemode calls lsp{} through the lsp catalog; a bad action fails
     var stop: std.atomic.Value(bool) = .init(false);
     const result =
         try codemode.run(testing.allocator, fixture.arena_state.allocator(), lsp_catalog.catalog(),
-            \\local r = lsp{action="references", path="a.fk", symbol="alpha"}
+            \\local r = lsp({action="references", path="a.fk", symbol="alpha"}, {structured=true})
             \\text(r.source .. " " .. #r.items .. " " .. r.items[2].line .. ":" .. r.items[2].column)
             \\text(lsp{action="symbols", path="a.fk"})
             \\local ok, err = pcall(lsp, {action="rename", path="a.fk"})
@@ -1804,7 +1804,7 @@ test "lsp tool: codemode calls lsp{} through the lsp catalog; a bad action fails
     try testing.expect(!result.failed);
     try expect_contains(result.text, "server 2 2:8\n");
     try expect_contains(result.text, "alpha (function) :1-3");
-    try expect_contains(result.text, "]:4: lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
+    try expect_contains(result.text, "false lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
 /// codemode over the production check catalog, over the lsp catalog of the fixture's client.

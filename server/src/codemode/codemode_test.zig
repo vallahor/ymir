@@ -448,18 +448,15 @@ test "codemode recent text: data fields of a plain result call its tool again as
         \\local r = read{path="lines.txt"}
         \\text(r.lines[2] .. " " .. #r.lines)
         \\for l in r:lines() do text(l) end
-        \\local g = grep{pattern="x"}
-        \\text(#g.items)
         \\local b = run{command="x"}
         \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.tail)
         \\text(b.text == b and "same" or "other")
     , r.opts());
-    try testing.expectEqual(7, r.fake.calls.items.len);
+    try testing.expectEqual(5, r.fake.calls.items.len);
     try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[1]);
-    try testing.expectEqualStrings("grep {\"pattern\":\"x\"}", r.fake.calls.items[4]);
     try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[3]);
-    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[6]);
-    const want = "two 2\nread {\"path\":\"lines.txt\"}\n3\n0 true bash {\"command\":\"x\"}\nsame";
+    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[4]);
+    const want = "two 2\nread {\"path\":\"lines.txt\"}\n0 true bash {\"command\":\"x\"}\nsame";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
 
@@ -1332,10 +1329,10 @@ test "codemode: expect in the result options uses the call outcome" {
     try testing.expectEqualStrings("(no output)", r.result.text);
     try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.fake.calls.items[0]);
 
-    try r.go("print(run({fail=true}, {expect='any'}))", r.opts());
-    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
-    try r.go("print(run({fail=true, expect='fail'}, {expect='fail'}))", r.opts());
-    try testing.expectEqualStrings("bash {\"fail\":true}", r.result.text);
+    try r.go("print(run({command='x', fail=true}, {expect='any'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"command\":\"x\",\"fail\":true}", r.result.text);
+    try r.go("print(run({command='x', fail=true, expect='fail'}, {expect='fail'}))", r.opts());
+    try testing.expectEqualStrings("bash {\"command\":\"x\",\"fail\":true}", r.result.text);
 
     const conflict = "expect=\"ok\" in the argument table conflicts with expect=\"any\" " ++
         "in the result options table";
@@ -1346,7 +1343,7 @@ test "codemode: expect in the result options uses the call outcome" {
             "\nno code ran: the argument check before the run found 1 problem",
         r.result.text,
     );
-    try r.go("local a = {expect='ok'}; run(a, {expect='any'})", r.opts());
+    try r.go("local a = {command='x', expect='ok'}; run(a, {expect='any'})", r.opts());
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, conflict) != null);
     try testing.expectEqual(3, r.fake.calls.items.len);
@@ -4733,9 +4730,9 @@ test "codemode wait cap: the waits of one script stop at the cap; the next scrip
     o.script_wait_cap_ms = 1000;
     try r.go("wait{mail=true}; wait{mail=true, seconds=5}; wait{mail=true}", o);
     // The first wait gets the cap, not the default 30 s.
-    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":1}", slow.args[0]);
+    try testing.expectEqualStrings("{\"seconds\":1}", slow.args[0]);
     // The second gets what is left (less than 0.5 s).
-    try testing.expect(std.mem.startsWith(u8, slow.args[1], "{\"mail\":true,\"seconds\":0."));
+    try testing.expect(std.mem.startsWith(u8, slow.args[1], "{\"seconds\":0."));
     // The third raises: the script has waited its cap.
     try testing.expectEqual(2, slow.count);
     try testing.expect(

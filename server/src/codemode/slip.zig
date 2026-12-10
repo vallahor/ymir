@@ -900,7 +900,7 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
             "edit{path=\"a\", old=\"b\"\nlocal x = 1",
             "line 2: the " ++
                 "{ that opens at line 1 (edit{) is still open at this local: close it " ++
-                "with } after \"b\", write …s.edit{path=\"a\", old=\"b\"}",
+                "with } after \"b\", write edit{path=\"a\", old=\"b\"}",
         },
         .{
             "f(g(1)",
