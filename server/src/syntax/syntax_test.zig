@@ -340,22 +340,56 @@ const RefusedNetwork = struct {
 /// One file a fake network serves: its path in the grammar repository and its bytes.
 const Served = struct { []const u8, []const u8 };
 
-/// The test copy of the pinned swift grammar (testdata/swift): sources, headers and queries.
-const SWIFT_FILES = [_]Served{
-    .{ "src/parser.c", @embedFile("testdata/swift/src/parser.c") },
-    .{ "src/scanner.c", @embedFile("testdata/swift/src/scanner.c") },
-    .{ "src/tree_sitter/parser.h", @embedFile("testdata/swift/src/tree_sitter/parser.h") },
-    .{ "src/tree_sitter/alloc.h", @embedFile("testdata/swift/src/tree_sitter/alloc.h") },
-    .{ "src/tree_sitter/array.h", @embedFile("testdata/swift/src/tree_sitter/array.h") },
-    .{ "LICENSE", @embedFile("testdata/swift/LICENSE") },
-    .{ "queries/highlights.scm", @embedFile("testdata/swift/queries/highlights.scm") },
-    .{ "queries/tags.scm", @embedFile("testdata/swift/queries/tags.scm") },
-    .{ "queries/locals.scm", @embedFile("testdata/swift/queries/locals.scm") },
+/// Tiny test grammar copy (testdata/json) served in place of the large pinned swift sources.
+const PINNED_TEST_FILES = [_]Served{
+    .{ "src/parser.c", @embedFile("testdata/json/src/parser.c") },
+    .{ "src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
+    .{ "src/tree_sitter/alloc.h", @embedFile("testdata/json/src/tree_sitter/alloc.h") },
+    .{ "src/tree_sitter/array.h", @embedFile("testdata/json/src/tree_sitter/array.h") },
+    .{ "LICENSE", @embedFile("testdata/json/LICENSE") },
+    .{ "queries/highlights.scm", @embedFile("testdata/json/queries/highlights.scm") },
+};
+
+const TEST_DOWNLOADS: grammars.DownloadTable = blk: {
+    var table = grammars.DOWNLOADS;
+    var swift = table.get(.swift);
+    swift.grammar = "json";
+    swift.outline = @embedFile("queries/json/outline.scm");
+    swift.files = &.{
+        .{
+            .path = "src/parser.c",
+            .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e",
+        },
+        .{
+            .path = "src/tree_sitter/parser.h",
+            .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+        },
+        .{
+            .path = "src/tree_sitter/alloc.h",
+            .sha256 = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+        },
+        .{
+            .path = "src/tree_sitter/array.h",
+            .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+        },
+        .{
+            .path = "LICENSE",
+            .sha256 = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1",
+        },
+    };
+    swift.queries = &.{
+        .{
+            .path = grammars.HIGHLIGHTS_PATH,
+            .sha256 = "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f",
+        },
+    };
+    table.set(.swift, swift);
+    break :blk table;
 };
 
 /// A network that serves the test copy of one pinned grammar, or other bytes for parser.c.
 const FakeNetwork = struct {
-    files: []const Served = &SWIFT_FILES,
+    files: []const Served = &PINNED_TEST_FILES,
     fetches: u32 = 0,
     /// Serve these bytes for parser.c instead of the right ones.
     parser_override: ?[]const u8 = null,
@@ -489,6 +523,7 @@ const StoreFixture = struct {
                 .root = fixture.root,
                 .network = network,
                 .compiler = compiler,
+                .downloads = &TEST_DOWNLOADS,
                 .auto_download = auto_download,
             },
         );
@@ -973,17 +1008,17 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
             .data = "{\"langs\":{\"swift\":{\"version\":\"prev\",\"previous\":\"older\"}}}",
         },
     );
-    const source = "class Point {\n  func run() {}\n}\n";
+    const source = "{\n  \"point\": {\n    \"run\": 1\n  }\n}\n";
     const found = (try fixture.finder.finder().defs(arena, "a.swift", source)).?;
     try testing.expectEqualDeep(@as([]const Def, &.{
-        .{ .name = "class Point", .kind = .class, .first = 1, .last = 3 },
+        .{ .name = "point", .kind = .variable, .first = 2, .last = 4 },
         .{
-            .name = "func run()",
-            .kind = .method,
-            .first = 2,
-            .last = 2,
+            .name = "run",
+            .kind = .variable,
+            .first = 3,
+            .last = 3,
             .depth = 1,
-            .parent = "class Point",
+            .parent = "point",
         },
     }), found);
     const rev = grammars.DOWNLOADS.get(.swift).rev;
@@ -1023,12 +1058,12 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
         source,
         &budget,
     );
-    const keyword = std.mem.find(u8, source, "func").?;
-    var keyword_role: highlight.Role = .plain;
+    const number = std.mem.find(u8, source, "1").?;
+    var number_role: highlight.Role = .plain;
     for (spans) |span| {
-        if (span.start == keyword) keyword_role = span.role;
+        if (span.start == number) number_role = span.role;
     }
-    try testing.expectEqual(highlight.Role.keyword, keyword_role);
+    try testing.expectEqual(highlight.Role.number, number_role);
 }
 
 test "syntax store: a user grammar of the same id wins over the pinned download" {
@@ -1043,21 +1078,19 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const root = try std.fs.path.join(arena, &.{ base, "grammars" });
-    // The user's swift grammar: its sources and its own queries, which name the identifiers.
+    // The user's swift grammar: local sources and queries that win over the pinned download.
     const local = try std.fs.path.join(arena, &.{ root, "swift", "local" });
-    for (SWIFT_FILES) |file| {
+    for (PINNED_TEST_FILES) |file| {
         const path = try std.fs.path.join(arena, &.{ local, file[0] });
         try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = file[1] });
     }
-    const queries = [_]Served{
-        .{
-            "queries/outline.scm",
-            "(function_declaration name: (simple_identifier) @name) @item\n",
-        },
-        .{ "queries/highlights.scm", "(simple_identifier) @keyword\n" },
+    const overrides = [_]Served{
+        .{ "meta.json", "{\"grammar\":\"json\"}" },
+        .{ "queries/outline.scm", "(pair value: (number) @name) @item\n" },
+        .{ "queries/highlights.scm", "(number) @keyword\n" },
     };
-    for (queries) |file| {
+    for (overrides) |file| {
         const path = try std.fs.path.join(arena, &.{ local, file[0] });
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = file[1] });
     }
@@ -1074,10 +1107,10 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     defer store.deinit();
     var finder_state: TreeFinder = .{ .io = testing.io, .store = &store };
     defer finder_state.deinit();
-    const source = "func run() {}\n";
+    const source = "{\n  \"name\": 42\n}\n";
     const found = (try finder_state.finder().defs(arena, "a.swift", source)).?;
     try testing.expectEqualDeep(
-        @as([]const Def, &.{.{ .name = "run", .kind = .function, .first = 1, .last = 1 }}),
+        @as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}),
         found,
     );
     // Nothing of the pinned download was fetched.

@@ -538,7 +538,9 @@ const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320
 const ALLOC_H = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea";
 const ARRAY_H = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94";
 
-pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
+pub const DownloadTable = std.EnumArray(Download, DownloadEntry);
+
+pub const DOWNLOADS: DownloadTable = .init(.{
     .perl = .{
         .repo = "tree-sitter-perl/tree-sitter-perl",
         .rev = "f48744e7ff7ae60b633fed4edf48151309901f3a",

@@ -31,6 +31,7 @@ root: []const u8,
 network: Network,
 compiler: Compiler,
 os: std.Target.Os.Tag,
+downloads: *const grammars.DownloadTable,
 /// The `auto_download` setting; the runner changes it when the settings change.
 auto_download: std.atomic.Value(bool),
 /// Slot texts, outlines and notes: they live as long as the store.
@@ -315,6 +316,8 @@ pub const Options = struct {
     network: Network,
     compiler: Compiler,
     os: std.Target.Os.Tag = builtin.os.tag,
+    /// The pinned grammar catalog; defaults to `grammars.DOWNLOADS`.
+    downloads: *const grammars.DownloadTable = &grammars.DOWNLOADS,
     /// The `auto_download` setting: off, a missing pinned grammar is not installed.
     auto_download: bool = false,
 };
@@ -328,6 +331,7 @@ pub fn init(store: *Store, options: Options) Allocator.Error!void {
         .network = options.network,
         .compiler = options.compiler,
         .os = options.os,
+        .downloads = options.downloads,
         .auto_download = .init(options.auto_download),
         .arena = .init(options.gpa),
     };
@@ -355,7 +359,7 @@ pub fn take_missing(store: *Store, arena: Allocator) Allocator.Error![]const Mis
         assert(!slot.user);
         try out.append(arena, .{
             .id = slot.id,
-            .version = grammars.DOWNLOADS.get(slot.download.?).rev,
+            .version = store.downloads.get(slot.download.?).rev,
             .extensions = slot.extensions,
         });
         slot.announced = true;
@@ -427,7 +431,7 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
         .download => |download| download,
         .builtin => return false,
     };
-    const entry = grammars.DOWNLOADS.get(download);
+    const entry = store.downloads.get(download);
     if (entry.outline.len == 0) return false;
     const library_path = std.fs.path.join(scratch, &.{
         store.root,
@@ -445,7 +449,7 @@ pub fn has_installed(store: *Store, extension: []const u8) bool {
 pub fn has_library(store: *Store, download: Download) bool {
     var buffer: [4096]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    const entry = grammars.DOWNLOADS.get(download);
+    const entry = store.downloads.get(download);
     // A path longer than the buffer names no file the store made.
     const library_path = std.fs.path.join(fixed.allocator(), &.{
         store.root,
@@ -514,7 +518,7 @@ fn find_download(store: *Store, download: Download) ?u32 {
         if (slot.download == download) return @intCast(index);
     }
     if (store.slot_count >= SLOTS_MAX) return null;
-    const entry = grammars.DOWNLOADS.get(download);
+    const entry = store.downloads.get(download);
     store.slots[store.slot_count] = .{
         .id = @tagName(download),
         .user = false,
@@ -680,7 +684,7 @@ fn fetch_highlights(
 
 /// The library of a pinned grammar's current version is in the store.
 fn library_present(store: *Store, scratch: Allocator, slot: *const Slot) bool {
-    const entry = grammars.DOWNLOADS.get(slot.download.?);
+    const entry = store.downloads.get(slot.download.?);
     // With no memory the library counts as absent: the grammar stays missing.
     const path = std.fs.path.join(scratch, &.{
         store.root,
@@ -710,7 +714,7 @@ fn scan_user(store: *Store) Allocator.Error!void {
         var slot: Slot = .{ .id = id, .user = true, .grammar = id, .extensions = &.{} };
         if (grammars.known_of_id(id)) |known| {
             slot.extensions = grammars.extensions_of(known);
-            if (known == .download) slot.grammar = grammars.DOWNLOADS.get(known.download).grammar;
+            if (known == .download) slot.grammar = store.downloads.get(known.download).grammar;
             if (known == .builtin and known.builtin == .csharp) slot.grammar = "c_sharp";
         }
         try store.read_meta(arena, local, &slot);
@@ -800,7 +804,7 @@ fn load_user(
                 slot.highlights = grammars.BUILTINS.get(known_builtin).highlights;
             },
             .download => |download| {
-                const rev = grammars.DOWNLOADS.get(download).rev;
+                const rev = store.downloads.get(download).rev;
                 const version = try std.fs.path.join(scratch, &.{ store.root, slot.id, rev });
                 slot.highlights = try store.read_highlights(
                     try std.fs.path.join(scratch, &.{ version, grammars.HIGHLIGHTS_PATH }),
@@ -838,7 +842,7 @@ fn install(
     mode: LoadMode,
     diagnostics: *Diagnostics,
 ) LoadError!void {
-    const entry = grammars.DOWNLOADS.get(slot.download.?);
+    const entry = store.downloads.get(slot.download.?);
     slot.outline = entry.outline;
     slot.precedence = entry.precedence;
     const folder = try std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev });
