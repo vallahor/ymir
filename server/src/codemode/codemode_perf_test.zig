@@ -494,7 +494,7 @@ const Calls = struct {
             .{ .name = "read", .description = "", .schema_json = c.read_schema, .effect = .read },
             .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
             .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
-            .{ .name = "consult", .description = "", .schema_json = "{}", .effect = .read },
+            .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .read },
         };
         return &c.list_buf;
     }
@@ -625,16 +625,16 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    var calls: Calls = .{ .gpa = testing.allocator, .slow = "consult" };
+    var calls: Calls = .{ .gpa = testing.allocator, .slow = "agent" };
     defer calls.deinit();
     const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
-    // consult waits past the first deadline; the deadline moves by its wait; the Lua loop
+    // agent waits past the first deadline; the deadline moves by its wait; the Lua loop
     // then times out on its own: compute_lua, the one line.
     const untimed = try codemode.run(
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "consult{}\nwhile true do end",
+        "agent.oracle{question='q'}\nwhile true do end",
         options,
     );
     try testing.expect(std.mem.startsWith(u8, untimed.text, "[stopped]\ntimed out after 1 s"));

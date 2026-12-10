@@ -65,6 +65,7 @@ pub const Helper = enum {
     // coordination (the Coordination interface)
     wait,
     subagent,
+    agent,
     subagent_list,
     subagent_status,
     subagent_cancel,
@@ -343,6 +344,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = null,
         .usage = "subagent.<verb>{task, ...}",
         .returns = "{run, role, text}",
+    },
+    .agent = .{
+        .fields = null,
+        .usage = "agent.<verb>{...}",
+        .returns = "result of orchestrator, oracle, summarize, or status",
     },
     .subagent_list = .{
         .fields = &SUBAGENT_LIST_FIELDS,
@@ -775,6 +781,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .outcome = null,
     .wait = null,
     .subagent = null,
+    .agent = null,
     .subagent_list = null,
     .subagent_status = null,
     .subagent_cancel = null,

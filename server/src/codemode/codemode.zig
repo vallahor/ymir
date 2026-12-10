@@ -190,7 +190,7 @@ const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a subagent adds to the run's time.
 const UNTIMED = std.StaticStringMap(void).initComptime(
-    .{ .{"ask_user"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
+    .{ .{"ask_user"}, .{"agent"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
 );
 /// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
 /// the next script. Each wait gets at most what is left.
@@ -1231,7 +1231,7 @@ const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
     .{ "ls", 6 },            .{ "ask_user", 7 },         .{ "decisions", 9 },
     .{ "codemode", 10 },     .{ "msg", 12 },             .{ "claim", 13 },
-    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "consult", 16 },
+    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "agent", 16 },
     .{ "checkpoint", 17 },   .{ "rewind", 18 },          .{ "check", 19 },
     .{ "lsp", 20 },          .{ "skill", 21 },           .{ "test_run", 22 },
     .{ "git_state", 23 },    .{ "code_outline", 24 },    .{ "search_index", 25 },
@@ -2448,7 +2448,7 @@ fn coordination_refusal(
             try coord_args(ev.arena, helper, args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .subagent, .consult, .done, .deliver, .decide => .{
+        .subagent, .agent, .consult, .done, .deliver, .decide => .{
             @tagName(helper), args_json,
         },
         else => return null,
@@ -2663,7 +2663,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
     try entry_helpers(ev);
     try setup_subagent(ev, wait_any, subagent_list);
-    try setup_agent(ev, helper_tools, subagent_list);
+    try setup_agent(ev);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -5136,25 +5136,21 @@ fn setup_subagent(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
 }
 
-/// The `agent.*` calls. `helper_tools` holds every catalog tool, listed or not: agent.oracle is
-/// the unlisted consult tool, so it keeps the consult arguments, texts and gate.
-fn setup_agent(ev: *Eval, helper_tools: TableId, list_fn: Value) LuaFailure!void {
+/// The `agent.*` calls route through the native `agent` tool (or `.agent` coordination helper).
+fn setup_agent(ev: *Eval) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    for (std.enums.values(AgentVerb)) |verb| {
-        const verb_name = @tagName(verb);
-        const fn_val: Value = switch (verb) {
-            .summarize => try lib.builtin(ev, verb_name, lua_agent_summarize),
-            .orchestrator => try lib.builtin(ev, verb_name, lua_agent_orchestrator),
-            .oracle => value.raw_get_str(&ev.o, helper_tools, "consult"),
-            // Read-only: the caller's subagents, as subagent.list{} lists them.
-            .status => list_fn,
+    for (std.enums.values(subagent_module.AgentAction)) |action| {
+        const action_name = @tagName(action);
+        const fn_val: Value = switch (action) {
+            .summarize => try lib.builtin(ev, action_name, lua_agent_summarize),
+            .orchestrator => try lib.builtin(ev, action_name, lua_agent_orchestrator),
+            .oracle => try lib.builtin(ev, action_name, lua_agent_oracle),
+            .status => try lib.builtin(ev, action_name, lua_agent_status),
         };
-        try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, action_name, fn_val);
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
 }
-
-const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
 fn payload_with_role(
     arena: Allocator,
@@ -5224,16 +5220,108 @@ fn call_subagent_payload(ev: *Eval, with_role: []const u8) LuaFailure![]const Va
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
 }
 
+fn payload_with_agent_action(
+    arena: Allocator,
+    action: subagent_module.AgentAction,
+    args_json: []const u8,
+) Allocator.Error![]const u8 {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    try parsed.object.put(arena, "action", .{ .string = @tagName(action) });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
+/// Calls the native `agent` tool (or `.agent` coordination helper) for `action`.
+fn call_agent_payload(
+    ev: *Eval,
+    action: subagent_module.AgentAction,
+    payload: []const u8,
+) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const link = runner.options.coordination;
+    if (link != null and action != .status) {
+        if (try coordination_refusal(ev, .agent, payload)) |refused| {
+            return eval.throw(ev, refused);
+        }
+    }
+    try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
+    const untimed_from = runner.clock.untimed_mark();
+    const hop_overran_before = runner.hop_overran;
+    const result = if (link) |coord|
+        try call_coordination(ev, runner, coord, .agent, payload)
+    else if (runner.catalog.find("agent") != null)
+        try call_catalog(ev, runner, "agent", payload, action != .oracle)
+    else
+        return eval.throw(ev, "agent: not available in this server yet");
+    if (UNTIMED.has("agent")) {
+        runner.clock.add_untimed(runner.clock.untimed_mark() - untimed_from);
+        if (!runner.clock.passed()) runner.hop_overran = hop_overran_before;
+    }
+    if (result.failed) {
+        if (link != null) return tool_error(ev, "coord", result.text);
+        return eval.throw(ev, result.text);
+    }
+    return switch (action) {
+        .oracle => lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text)),
+        .status => blk: {
+            const parsed = if (result.details_json.len == 0) NIL else try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, result.details_json),
+            );
+            var rows = if (parsed.kind == .table)
+                value.raw_get_str(&ev.o, parsed.u.t, "runs")
+            else
+                NIL;
+            if (rows.kind == .nil) rows = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, "[]"),
+            );
+            break :blk lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+        },
+        .orchestrator, .summarize => blk: {
+            if (result.details_json.len > 0) {
+                const details = try json.decode(
+                    ev,
+                    try value.str_copy(&ev.o, ev.arena, result.details_json),
+                );
+                if (details.kind == .table) {
+                    const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+                    if (text_field.kind == .nil) try value.raw_set_str(
+                        &ev.o,
+                        ev.arena,
+                        details.u.t,
+                        "text",
+                        try value.str_copy(&ev.o, ev.arena, result.text),
+                    );
+                    break :blk lib.ret1(ev, helpers.text_result(ev, details.u.t));
+                }
+            }
+            break :blk lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+        },
+    };
+}
+
 fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, "agent.summarize: give a table of arguments");
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
     const decoded = try subagent_module.decode_agent_summarize(ev.arena, args_json);
-    return switch (decoded) {
-        .refused => |why| eval.throw(ev, why),
-        .inline_stage => eval.throw(ev, "agent.summarize: inline=true is not supported"),
-        .ok => |dec| call_subagent_start(ev, dec.role, dec.specialist, dec.payload_json),
-    };
+    switch (decoded) {
+        .refused => |why| return eval.throw(ev, why),
+        .inline_stage => return eval.throw(ev, "agent.summarize: inline=true is not supported"),
+        .ok => {},
+    }
+    const payload = try payload_with_agent_action(ev.arena, .summarize, args_json);
+    return call_agent_payload(ev, .summarize, payload);
 }
 
 fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -5242,10 +5330,35 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
         return eval.throw(ev, "agent.orchestrator: give a table of arguments");
     }
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
-    return switch (try subagent_module.decode_agent_orchestrator(ev.arena, args_json)) {
-        .refused => |why| eval.throw(ev, why),
-        .ok => |payload| call_subagent_payload(ev, payload),
-    };
+    switch (try subagent_module.decode_agent_orchestrator(ev.arena, args_json)) {
+        .refused => |why| return eval.throw(ev, why),
+        .ok => {},
+    }
+    const payload = try payload_with_agent_action(ev.arena, .orchestrator, args_json);
+    return call_agent_payload(ev, .orchestrator, payload);
+}
+
+fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const given = lib.arg(args, 0);
+    if (given.kind == .table) {
+        if (try removed_control(ev, "consult", given.u.t)) |why| return eval.throw(ev, why);
+    }
+    const args_json: []const u8 = if (given.kind == .table)
+        try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}))
+    else
+        "{}";
+    const payload = try payload_with_agent_action(ev.arena, .oracle, args_json);
+    return call_agent_payload(ev, .oracle, payload);
+}
+
+fn lua_agent_status(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const given = lib.arg(args, 0);
+    const args_json: []const u8 = if (given.kind == .table)
+        try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}))
+    else
+        "{}";
+    const payload = try payload_with_agent_action(ev.arena, .status, args_json);
+    return call_agent_payload(ev, .status, payload);
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

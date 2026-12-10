@@ -29,14 +29,15 @@ pub const CoordCall = enum {
     /// `workflow.run{..., inline=true}` or a leading `--- inline=true`: the caller runs each
     /// stage and ends it with `deliver{}`.
     workflow_inline,
-    /// `agent.*`.
-    agent,
+    /// `agent.orchestrator{}`, `agent.oracle{}`, `agent.summarize{}`: main only.
+    agent_start,
+    /// `agent.status{}`: read-only status of your subagents, allowed for every role.
+    agent_read,
     msg,
     done,
     deliver,
     approval,
     decision,
-    consult,
     wait,
     handoff,
 
@@ -49,17 +50,17 @@ pub const CoordCall = enum {
             .workflow_start,
             .workflow_run,
             .workflow_inline,
-            .agent,
+            .agent_start,
             => true,
             .subagent_inline,
             .subagent_manage,
+            .agent_read,
             .plan,
             .msg,
             .done,
             .deliver,
             .approval,
             .decision,
-            .consult,
             .wait,
             .handoff,
             => false,
@@ -233,17 +234,32 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .plan,
         .child_resume,
         .workflow,
-        .agent,
+        .agent_start,
+        .agent_read,
         .msg,
         .done,
         .deliver,
         .approval,
         .decision,
-        .consult,
         .wait,
         .handoff,
         => true,
     };
+}
+
+/// Top-level `agent.orchestrator/oracle/summarize` starts are main only.
+fn agent_start_allowed(role: Role, call: CoordCall) bool {
+    return call != .agent_start or role == .main;
+}
+
+/// Management verbs beyond `msg`/`wait` belong to starter roles (main, orchestrator, workflow).
+fn subagent_manage_allowed(role: Role, call: CoordCall) bool {
+    return call != .subagent_manage or start_refusal(role) == null;
+}
+
+/// Inline subagent stage verbs belong to starter roles (main, orchestrator, workflow).
+fn subagent_inline_allowed(role: Role, call: CoordCall) bool {
+    return call != .subagent_inline or start_refusal(role) == null;
 }
 
 /// C5: a direct child start by an orchestrator; its children start inside `workflow.run{}`.
@@ -264,16 +280,21 @@ pub fn start_refusal(role: Role) ?RouteRefusal {
 const ROLE_COUNT = std.enums.values(Role).len;
 const CALL_COUNT = std.enums.values(CoordCall).len;
 
-/// The route table, Role x CoordCall. A start is the role's to make only when the role has no
-/// start refusal. Every other call passes the route; a later check of that call (a deliver
-/// without a stage, a done of a session) keeps its own refusal.
+/// The route table, Role x CoordCall. Enforces the per-role coordination matrix (section 6.2):
+/// main gets everything except non-inline workflow.run; orchestrator cannot call agent_start or
+/// direct subagent starts; workflow cannot call workflow start/run forms or agent_start;
+/// non-starter roles get read-only agent_read plus msg/wait and no subagent/workflow verbs.
 const TABLE: [ROLE_COUNT][CALL_COUNT]bool = table: {
+    @setEvalBranchQuota(4000);
     var table: [ROLE_COUNT][CALL_COUNT]bool = undefined;
     for (std.enums.values(Role)) |role| {
         for (std.enums.values(CoordCall)) |call| {
             table[@backingInt(role)][@backingInt(call)] =
                 (!call.starts() or start_refusal(role) == null) and
                 workflow_form_allowed(role, call) and
+                agent_start_allowed(role, call) and
+                subagent_manage_allowed(role, call) and
+                subagent_inline_allowed(role, call) and
                 !orchestrator_direct_start(role, call);
         }
     }
@@ -288,7 +309,7 @@ pub fn allowed(role: Role, call: CoordCall) bool {
 /// The refusal of a call; null: the route admits it.
 pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
     if (allowed(role, call)) return null;
-    if (call.starts()) {
+    if (call.starts() or call == .subagent_inline) {
         if (start_refusal(role)) |refusal| return refusal;
     }
     if (orchestrator_direct_start(role, call)) return .orchestrator_needs_workflow;
@@ -364,27 +385,29 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
 test "route: table rows per role" {
     const testing = std.testing;
     // The calls each role may not make; every other call is allowed.
-    const STARTS = [_]CoordCall{
+    const NON_STARTER = [_]CoordCall{
         .start,
+        .subagent_inline,
+        .subagent_manage,
         .child_resume,
         .workflow,
         .workflow_start,
         .workflow_run,
         .workflow_inline,
-        .agent,
+        .agent_start,
     };
     const MAIN = [_]CoordCall{.workflow_run};
-    const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start };
-    const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline };
+    const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start, .agent_start };
+    const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline, .agent_start };
     const rows = .{
         .{ Role.main, &MAIN },
         .{ Role.orchestrator, &ORCHESTRATOR },
         .{ Role.workflow, &WORKFLOW },
-        .{ Role.subagent, &STARTS },
-        .{ Role.reviewer, &STARTS },
-        .{ Role.specialist, &STARTS },
-        .{ Role.consultant, &STARTS },
-        .{ Role.oracle, &STARTS },
+        .{ Role.subagent, &NON_STARTER },
+        .{ Role.reviewer, &NON_STARTER },
+        .{ Role.specialist, &NON_STARTER },
+        .{ Role.consultant, &NON_STARTER },
+        .{ Role.oracle, &NON_STARTER },
     };
     var seen: u32 = 0;
     inline for (rows) |row| {
@@ -443,9 +466,8 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .subagent, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
-            "plan, msg, done, deliver, approval, decision, consult, " ++
-            "wait, handoff.",
+        "start: not a reviewer call. reviewer uses: plan, agent_read, msg, done, deliver, " ++
+            "approval, decision, wait, handoff.",
         try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
     );
     try testing.expectEqualStrings(
@@ -599,4 +621,39 @@ test "route: C9 of_not_ended and of_not_yours format exact text" {
             "subagent.wait{ids={\"yw_sum\"}}, then call subagent.summarize{of=\"yw_sum\", ...}.",
         try text(arena, .of_not_ended, .{ .verb = .summarize, .target = "yw_sum" }),
     );
+}
+
+test "route: agent_read allowed for subagent/reviewer while agent_start is main-only" {
+    const testing = std.testing;
+    // agent_read is read-only and allowed for every role.
+    for (std.enums.values(Role)) |role| {
+        try testing.expect(allowed(role, .agent_read));
+        try testing.expectEqual(@as(?RouteRefusal, null), check(role, .agent_read));
+    }
+    // agent_start (orchestrator/oracle/summarize) is main-only.
+    try testing.expect(allowed(.main, .agent_start));
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .agent_start));
+    for ([_]Role{
+        .orchestrator,
+        .workflow,
+        .subagent,
+        .reviewer,
+        .specialist,
+        .consultant,
+        .oracle,
+    }) |role| {
+        try testing.expect(!allowed(role, .agent_start));
+        try testing.expect(check(role, .agent_start) != null);
+    }
+    try testing.expectEqual(@as(?RouteRefusal, .not_in_role), check(.orchestrator, .agent_start));
+    try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(.subagent, .agent_start));
+    try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(.reviewer, .agent_start));
+    // Non-starter roles get msg/wait only (no subagent_manage, no subagent_inline, no workflow).
+    for ([_]Role{ .subagent, .reviewer, .specialist, .consultant, .oracle }) |role| {
+        try testing.expect(allowed(role, .msg));
+        try testing.expect(allowed(role, .wait));
+        try testing.expect(!allowed(role, .subagent_manage));
+        try testing.expect(!allowed(role, .subagent_inline));
+        try testing.expect(!allowed(role, .workflow));
+    }
 }

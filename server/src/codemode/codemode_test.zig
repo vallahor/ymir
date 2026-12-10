@@ -7587,3 +7587,32 @@ test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
     try testing.expect(!grep_res.failed);
     try testing.expectEqualStrings("1:1", grep_res.text);
 }
+
+test "agent.oracle routes through native agent tool, not consult" {
+    const AGENT_TOOLS = [_]Tool{
+        .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .agents },
+        .{
+            .name = "consult",
+            .listed = false,
+            .description = "",
+            .schema_json = "{}",
+            .effect = .agents,
+        },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &AGENT_TOOLS;
+    const res = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        "return agent.oracle{question='how?', handoff='ctx'}",
+        .{ .stop = &r.stop },
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.fake.calls.items[0], "agent "));
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[0], "\"action\":\"oracle\"") != null);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[0], "\"question\":\"how?\"") != null);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[0], "\"handoff\":\"ctx\"") != null);
+}

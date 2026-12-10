@@ -442,6 +442,7 @@ fn owner_helper_call(
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
         .subagent => coordination.subagent(arena, args_json),
+        .agent => coordination.agent_call(arena, args_json, stop),
         .subagent_list,
         .subagent_status,
         .subagent_cancel,
@@ -1141,6 +1142,7 @@ fn bad_args(
 
 const ForwardArgs = union(enum) {
     consult: struct {
+        action: []const u8 = "oracle",
         question: []const u8,
         handoff: []const u8,
         context: []const u8,
@@ -1179,8 +1181,8 @@ const ForwardArgs = union(enum) {
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
             .start => .subagent,
+            .consult => .agent,
             .plan_step, .plan_show => .plan,
-            inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
         };
     }
 };
@@ -1629,6 +1631,85 @@ fn subagent(
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
+}
+
+/// agent.*{...}: routes through `Coordinator.Name.agent` for start actions (main only) and
+/// `subagent_facts` under `CoordCall.agent_read` for read-only `agent.status{}`.
+fn agent_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "agent: the arguments are not JSON", .failed = true },
+    };
+    if (parsed != .object) {
+        return .{ .text = "agent: arguments must be an object", .failed = true };
+    }
+    const obj = &parsed.object;
+    const action_val = obj.get("action") orelse return .{
+        .text = "agent: action must be one of orchestrator, oracle, summarize, status",
+        .failed = true,
+    };
+    if (action_val != .string) return .{
+        .text = "agent: action must be one of orchestrator, oracle, summarize, status",
+        .failed = true,
+    };
+    const action = subagent_module.AgentAction.parse(action_val.string) catch return .{
+        .text = "agent: action must be one of orchestrator, oracle, summarize, status",
+        .failed = true,
+    };
+    switch (action) {
+        .status => {
+            coordination.coordinator.may_call(arena, .agent_read) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Refused => return .{
+                    .text = coordination.coordinator.last_refusal,
+                    .failed = true,
+                },
+            };
+            _ = obj.orderedRemove("action");
+            const stripped = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+            return coordination.subagent_facts(arena, .subagent_list, .find, stripped);
+        },
+        .oracle => {
+            const before = coordination.coordinator.stop;
+            coordination.coordinator.stop = stop;
+            defer coordination.coordinator.stop = before;
+            return coordination.coordinator.call(arena, .agent, args_json);
+        },
+        .orchestrator, .summarize => {
+            var forwarded = args_json;
+            const step_num: i64 = if (obj.get("step")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            const plan_num: i64 = if (obj.get("plan")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            if (step_num != 0) {
+                coordination.use_plan(plan_num) catch |err| return failed(arena, "agent", err);
+            }
+            if (obj.swapRemove("plan")) {
+                forwarded = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+            }
+            const result = try coordination.coordinator.call(arena, .agent, forwarded);
+            if (result.failed) return result;
+            const started = try read_details(Started, arena, result.details_json) orelse
+                return result;
+            return with_text(arena, result, .{
+                .started = .{ .run = started.run, .text = result.text },
+            });
+        },
+    }
 }
 
 /// start{task, kind?, step?, of?, scout or query_skip, name?, ...}: starts a subagent run; a
@@ -8671,7 +8752,8 @@ test "runner coordination: done takes precedence over a missing plan" {
 test "runner coordination: consultant cannot change subagent effort via handoff" {
     try expect_coordination_refusal(.consultant,
         \\return select(2, pcall(subagent.handoff, {id='absent', effort='low'}))
-    , "subagent.handoff: a consultant or oracle commands no subagents");
+    , "subagent_manage: not a consultant call. consultant uses: plan, agent_read, msg, " ++
+        "done, deliver, approval, decision, wait, handoff.");
 }
 
 // no reference test: git grep -inE 'steer head|brief display' a0301b53d -- '*_test.odin'
@@ -25391,7 +25473,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_empty.text,
     );
 
-    // Oracle succeeds on source session's run and refuses other session's run.
+    // Oracle gets msg/wait only among management verbs (section 6.2): subagent.handoff refused.
     var oracle_coord: Coordination = undefined;
     try oracle_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,
@@ -25400,27 +25482,17 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         .caller = .{ .id = "sup:s_ho", .session = "s_ora", .cwd = "", .role = .oracle },
     });
     defer oracle_coord.deinit();
-    const r_ora_ok = try Coordination.helper_call(
+    const r_ora = try Coordination.helper_call(
         &oracle_coord,
         arena,
         .subagent_handoff,
         "{\"id\":\"yw_h_child\"}",
         &stop,
     );
-    try testing.expect(!r_ora_ok.failed);
-    try testing.expectEqualStrings(r_child.text, r_ora_ok.text);
-
-    const r_ora_deny = try Coordination.helper_call(
-        &oracle_coord,
-        arena,
-        .subagent_handoff,
-        "{\"id\":\"yw_h_other\"}",
-        &stop,
-    );
-    try testing.expect(r_ora_deny.failed);
+    try testing.expect(r_ora.failed);
     try testing.expectEqualStrings(
-        "handoff: yw_h_other is not a run you own or command.",
-        r_ora_deny.text,
+        try route.text(arena, .not_in_role, .{ .role = .oracle, .call = .subagent_manage }),
+        r_ora.text,
     );
 
     // Orchestrator succeeds on its own descendant and itself; refuses sibling subagent.
@@ -25455,7 +25527,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_orch_sib.text,
     );
 
-    // Subagent and reviewer roles are refused with the pinned role text.
+    // Subagent and reviewer roles are refused at the route gate for subagent_manage.
     var subagent_coord: Coordination = undefined;
     try subagent_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,
@@ -25473,7 +25545,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
     );
     try testing.expect(r_subagent.failed);
     try testing.expectEqualStrings(
-        "handoff: only main, oracle or an orchestrator may build a handoff packet.",
+        try route.text(arena, .not_in_role, .{ .role = .subagent, .call = .subagent_manage }),
         r_subagent.text,
     );
 
@@ -25801,15 +25873,19 @@ test "runner coordination: S6 subagent.handoff reads packet and enforces C14 lim
             &stop,
         );
         try testing.expect(res.failed);
-        const want = try route.text(arena, .limit_main_only, .{
-            .role = role,
-            .call = .subagent_manage,
-        });
-        try testing.expectEqualStrings(want, res.text);
-        try testing.expectEqualStrings(
-            "subagent.handoff: only main sets the tree limit; ask your parent with msg{call=true}.",
-            res.text,
-        );
+        if (route.allowed(role, .subagent_manage)) {
+            const want = try route.text(arena, .limit_main_only, .{
+                .role = role,
+                .call = .subagent_manage,
+            });
+            try testing.expectEqualStrings(want, res.text);
+        } else {
+            const want = try route.text(arena, .not_in_role, .{
+                .role = role,
+                .call = .subagent_manage,
+            });
+            try testing.expectEqualStrings(want, res.text);
+        }
 
         var st = try coordination.db.prepare("SELECT count(*) FROM request");
         defer st.finalize();

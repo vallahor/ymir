@@ -103,7 +103,7 @@ pub const Name = enum {
     plan,
     msg,
     wait,
-    consult,
+    agent,
     query,
     changes,
     handoff,
@@ -243,18 +243,7 @@ pub const TOOLS = [_]Tool{
         .effect = .agents,
         .fields = &.{ "for", "arg", "seconds" },
     },
-    .{
-        .name = "consult",
-        // Scripts reach it only as agent.oracle{}.
-        .listed = false,
-        .description = "Ask a read-only consultant one question; its answer is this call's " ++
-            "result. Blocks until it ends or you are stopped. No recursion.",
-        .schema_json = CONSULT_SCHEMA,
-        .effect = .agents,
-        .fields = &.{ "question", "handoff", "context", "model" },
-        // Not a harness tool: an unknown field is ignored and a missing question is empty.
-        .strict = false,
-    },
+    subagent.AGENT_TOOL,
     .{
         .name = "query",
         .listed = false,
@@ -736,14 +725,7 @@ fn dispatch(
                 .failed = res.failed,
             };
         },
-        .consult => {
-            if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
-                arena,
-                "consult: {s} has been removed with subagent budgets",
-                .{key},
-            );
-            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json));
-        },
+        .agent => coordinator.agent_dispatch(arena, args_json),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -797,11 +779,11 @@ fn route_call(name: Name) ?route_module.CoordCall {
         .plan => .plan,
         .msg => .msg,
         .wait => .wait,
-        .consult => .consult,
         .handoff => .handoff,
         .approval => .approval,
         .decisions => .decision,
         .subagent,
+        .agent,
         .query,
         .changes,
         .claim,
@@ -861,14 +843,130 @@ pub const DecisionsArgs = struct {
     offset: i64 = 0,
 };
 
-/// The consult tool's schema, in the bytes the model reads.
-const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it starts from " ++
-    "your context; default handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
-    "\"handoff\":{\"description\":\"what it needs: decisions, constraints, paths and lines, " ++
-    "what you tried; a few thousand tokens at most\",\"type\":\"string\"},\"model\":" ++
-    "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
-    "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
-    "\"type\":\"object\"}";
+/// Dispatches the native `agent` tool by closed `AgentAction` enum (`orchestrator`, `oracle`,
+/// `summarize`, `status`). Start actions require `agent_start` (main only); `status` requires
+/// `agent_read` (allowed read-only for every role).
+fn agent_dispatch(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+) CallError!Result {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "agent: the arguments are not JSON", .{}),
+    };
+    if (parsed != .object) {
+        return coordinator.refuse(arena, "agent: arguments must be an object", .{});
+    }
+    const obj = &parsed.object;
+    const action_val = obj.get("action") orelse return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    if (action_val != .string) return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    const action = subagent.AgentAction.parse(action_val.string) catch return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    _ = obj.orderedRemove("action");
+    const stripped = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+    return switch (action) {
+        .orchestrator => {
+            if (route_module.check(coordinator.caller.role, .agent_start) != null) {
+                return .{ .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR, .failed = true };
+            }
+            const decoded = try subagent.decode_agent_orchestrator(arena, stripped);
+            const role_payload = switch (decoded) {
+                .refused => |why| return .{ .text = why, .failed = true },
+                .ok => |payload| payload,
+            };
+            return switch (try subagent.decode_orchestrator_start(arena, role_payload)) {
+                .not_orchestrator => .{
+                    .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
+                    .failed = true,
+                },
+                .refused => |why| .{ .text = why, .failed = true },
+                .ok => |payload| coordinator.start_with_options(
+                    arena,
+                    try parse(StartArgs, arena, payload),
+                    .{},
+                ),
+            };
+        },
+        .oracle => {
+            if (removed_consult_key(arena, stripped)) |key| return coordinator.refuse(
+                arena,
+                "consult: {s} has been removed with subagent budgets",
+                .{key},
+            );
+            switch (coordinator.caller.role) {
+                .consultant, .oracle => {},
+                else => try coordinator.may_call(arena, .agent_start),
+            }
+            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
+        },
+        .summarize => {
+            try coordinator.may_call(arena, .agent_start);
+            return switch (try subagent.decode_agent_summarize(arena, stripped)) {
+                .refused => |why| .{ .text = why, .failed = true },
+                .inline_stage => .{
+                    .text = "agent.summarize: inline=true is not supported",
+                    .failed = true,
+                },
+                .ok => |dec| coordinator.start_with_options(
+                    arena,
+                    try parse(StartArgs, arena, dec.payload_json),
+                    .{ .subagent_role = dec.role, .subagent_specialist = dec.specialist },
+                ),
+            };
+        },
+        .status => {
+            try coordinator.may_call(arena, .agent_read);
+            return coordinator.agent_status(arena);
+        },
+    };
+}
+
+/// Read-only list of the caller's child subagent runs for `agent{action="status"}`.
+fn agent_status(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+    const runs = db_module.run_load_children(coordinator.db, arena, coordinator.caller.id) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = "agent.status: could not load runs", .failed = true },
+        };
+    const Row = struct {
+        id: []const u8,
+        name: []const u8,
+        role: []const u8,
+        state: []const u8,
+    };
+    const rows = try arena.alloc(Row, runs.len);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (runs, rows, 0..) |run, *row, i| {
+        row.* = .{
+            .id = run.id,
+            .name = run.name,
+            .role = @tagName(run.role),
+            .state = @tagName(run.state),
+        };
+        if (i > 0) try out.writer.writeByte('\n');
+        try out.writer.print("{s} · {t} · {t}", .{ run.id, run.role, run.state });
+    }
+    const text = if (runs.len == 0) "no subagents" else out.written();
+    const details_json = try std.json.Stringify.valueAlloc(arena, .{ .runs = rows }, .{});
+    return .{ .text = text, .details_json = details_json };
+}
 
 /// The removed budget key a consult call gives, in the order the reference checks them;
 /// a codemode call refuses them before the call (`removed_control`).
@@ -1343,6 +1441,7 @@ fn subagent_start(
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
         .inline_stage => |stage| blk: {
+            try coordinator.may_call(arena, .subagent_inline);
             if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
                 if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
                     break :blk .{
@@ -4684,24 +4783,48 @@ pub const CoordCatalog = struct {
         .wait = CoordCatalog.wait,
     };
 
+    fn tool_included_for_role(role: Role, name: Name) bool {
+        return switch (name) {
+            .subagent => route_module.allowed(role, .start) or
+                route_module.allowed(role, .subagent_inline),
+            .workflow => route_module.allowed(role, .workflow_start) or
+                route_module.allowed(role, .workflow_run) or
+                route_module.allowed(role, .workflow_inline),
+            .agent => route_module.allowed(role, .agent_start) or
+                route_module.allowed(role, .agent_read),
+            else => true,
+        };
+    }
+
     pub fn init(
         gpa: Allocator,
         inner: Catalog,
         coordinator: *Coordinator,
     ) Allocator.Error!CoordCatalog {
         const inner_tools = inner.list();
-        const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
+        const role = coordinator.caller.role;
+        var count: usize = inner_tools.len;
+        for (TOOLS) |tool| {
+            const name = std.meta.stringToEnum(Name, tool.name).?;
+            if (tool_included_for_role(role, name)) count += 1;
+        }
+        const all = try gpa.alloc(Tool, count);
         @memcpy(all[0..inner_tools.len], inner_tools);
-        const coordination_tools = all[inner_tools.len..];
-        @memcpy(coordination_tools, &TOOLS);
-        const wait_index = @backingInt(Name.wait);
-        comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
-        coordination_tools[wait_index].listed = coordinator.subagent_caller();
-        const subagent_index = @backingInt(Name.subagent);
-        comptime std.debug.assert(
-            std.mem.eql(u8, TOOLS[subagent_index].name, @tagName(Name.subagent)),
-        );
-        coordination_tools[subagent_index].listed = true;
+        var idx: usize = inner_tools.len;
+        for (TOOLS) |tool| {
+            const name = std.meta.stringToEnum(Name, tool.name).?;
+            if (!tool_included_for_role(role, name)) continue;
+            var copy = tool;
+            switch (name) {
+                .wait => copy.listed = coordinator.subagent_caller(),
+                .subagent => copy.listed = true,
+                .agent => copy.listed = route_module.allowed(role, .agent_start),
+                else => {},
+            }
+            all[idx] = copy;
+            idx += 1;
+        }
+        std.debug.assert(idx == count);
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

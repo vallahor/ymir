@@ -207,6 +207,8 @@ const ToolClass = enum {
     subagent_cleanup,
     /// `subagent`: start a subagent run.
     start,
+    /// Native `agent` tool (`orchestrator`, `oracle`, `summarize`, `status`).
+    agent,
     /// Starts a consultant.
     consult,
     /// `workflow`: the verb is the `action` argument (the helpers `workflow.start`, `.run`,
@@ -294,6 +296,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "subagent_cancel", .subagent_cancel },
     .{ "subagent_handoff", .subagent_handoff },
     .{ "subagent_cleanup", .subagent_cleanup },
+    .{ "agent", .agent },
     .{ "consult", .consult },
     .{ "approval", .free },
     .{ "proc_stack", .free },
@@ -464,6 +467,40 @@ fn coordination_actions(
 ) Error!void {
     const runs = call.runs;
     switch (class) {
+        .agent => {
+            const subagent_module = @import("../subagent/subagent.zig");
+            const action_word = given(trimmed(string_member(document, "action"))) orelse return;
+            const agent_action = subagent_module.AgentAction.parse(action_word) catch return;
+            switch (agent_action) {
+                .oracle => {
+                    if (policy.role == .consultant) return;
+                    const model = given(trimmed(string_member(document, "model"))) orelse
+                        try runs.caller_model(arena);
+                    try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
+                        "consultant model={s} worktree=no",
+                        .{model},
+                    ) });
+                },
+                .orchestrator => {
+                    if (policy.role == .consultant) return;
+                    const model = given(trimmed(string_member(document, "model"))) orelse
+                        try runs.caller_model(arena);
+                    const worktree = if (document.find(ROOT, "worktree")) |value| switch (document.tag(value)) {
+                        .true => true,
+                        .false => false,
+                        .null, .integer, .float, .string, .array, .object => try runs.worktree_default(arena),
+                    } else try runs.worktree_default(arena);
+                    try append_spawn(arena, out, .orchestrator, model, worktree, false);
+                },
+                .summarize => {
+                    if (policy.role == .consultant) return;
+                    const model = given(trimmed(string_member(document, "model"))) orelse
+                        try runs.caller_model(arena);
+                    try append_spawn(arena, out, .reviewer, model, false, false);
+                },
+                .status => {},
+            }
+        },
         .consult => {
             // A consultant's consult reaches the tool, which refuses it with its own text
             // before any effect.
@@ -856,6 +893,7 @@ pub fn actions_of_bound(
         .subagent_handoff,
         .subagent_cleanup,
         .start,
+        .agent,
         .consult,
         .workflow,
         => {

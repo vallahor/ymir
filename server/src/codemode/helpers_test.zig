@@ -2325,7 +2325,7 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
     var stop: std.atomic.Value(bool) = .init(false);
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
-    // agent.status reads the subagent rows: one subagent_list call, no start.
+    // agent.status routes through the agent helper with action="status" (read-only, no start).
     const status = try codemode.run(
         testing.allocator,
         arena,
@@ -2334,9 +2334,9 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!status.failed);
-    try testing.expectEqualStrings("subagent_list {}", desk.seen);
+    try testing.expectEqualStrings("agent {\"action\":\"status\"}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
-    // agent.orchestrator is a subagent start with role orchestrator and the goal as the task.
+    // agent.orchestrator routes through the agent helper with action="orchestrator".
     const started = try codemode.run(
         testing.allocator,
         arena,
@@ -2345,11 +2345,10 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!started.failed);
-    try testing.expectEqualStrings(
-        "subagent {\"query_skip\":\"no files\"," ++
-            "\"task\":\"own it\\nAccept:\\n- done\",\"role\":\"orchestrator\"}",
-        desk.seen,
-    );
+    try testing.expect(std.mem.startsWith(u8, desk.seen, "agent "));
+    try testing.expect(std.mem.find(u8, desk.seen, "\"action\":\"orchestrator\"") != null);
+    try testing.expect(std.mem.find(u8, desk.seen, "\"goal\":\"own it\"") != null);
+    try testing.expect(std.mem.find(u8, desk.seen, "\"query_skip\":\"no files\"") != null);
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
