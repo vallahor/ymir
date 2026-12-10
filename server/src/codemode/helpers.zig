@@ -154,6 +154,8 @@ const SUBAGENT_FILTER_FIELDS = [_][]const u8{
     "has_branch", "older_than", "tree",  "orphans", "leftovers",
 };
 
+const SUBAGENT_LIST_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{"offset"};
+
 const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
     "filters", "dry", "expect", "discard",
 };
@@ -343,9 +345,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{run, role, text}",
     },
     .subagent_list = .{
-        .fields = &SUBAGENT_FILTER_FIELDS,
+        .fields = &SUBAGENT_LIST_FIELDS,
         .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
-            "has_branch?, older_than?, tree?, orphans?, leftovers?}",
+            "has_branch?, older_than?, tree?, orphans?, leftovers?, offset?}",
         .returns = "rows, text",
     },
     .subagent_status = .{
