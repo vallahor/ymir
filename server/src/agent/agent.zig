@@ -3965,7 +3965,7 @@ fn fold_notice_line(
 }
 
 const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
-    "subagent start (start_subagent in codemode), which creates and tracks a managed " ++
+    "subagent.code{task=...}, which creates and tracks a managed " ++
     "worktree and copies configured worktree-include paths. Manual worktrees add placement, " ++
     "status and " ++
     "cleanup work, plus artifact copying. Use the assigned subagent tree. Explicit " ++

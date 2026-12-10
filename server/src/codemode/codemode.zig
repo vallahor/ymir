@@ -5786,7 +5786,7 @@ fn detail_object(arena: Allocator, text: []const u8) Allocator.Error!std.json.Va
 const MCP_BUDGET_MARGIN_MS: i64 = 10_000;
 const MCP_BUDGET_MARGIN_THRESHOLD_MS: i64 = 30_000;
 const SLICE_LIMITED_HINT =
-    "MCP call ceiling reached. End your turn to wake automatically on mail, or start a net{}.";
+    "MCP call ceiling reached. End your turn to wake automatically on mail.";
 
 fn mcp_budget_left_ms(runner: *const Runner) ?i64 {
     if (runner.options.mcp_call_budget_ms == 0) return null;

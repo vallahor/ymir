@@ -1644,7 +1644,7 @@ fn start(
     };
     if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
     const task_required: catalog_module.Result = .{
-        .text = "start: task is required: start{task=\"...\", step=N, query_skip=\"...\"}",
+        .text = "subagent.code: task is required: subagent.code{task=\"...\", query_skip=\"...\"}",
         .failed = true,
     };
     // The task is checked before the field types, as the reference does.
