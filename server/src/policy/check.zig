@@ -53,6 +53,8 @@ pub const RunFacts = struct {
     model: []const u8,
     worktree: bool,
     state: run_module.State,
+    /// Run is sleeping with `wait_kind == .paused`.
+    paused: bool = false,
     /// The caller started the run.
     child: bool,
 };
@@ -515,10 +517,10 @@ fn coordination_actions(
             if (document.find(ROOT, "reply") != null) return;
             try msg_recipients(arena, document, out);
             if (true_in(document, ROOT, "call")) return;
-            // A msg to an ended child of the caller resumes it.
+            // A msg to an ended or paused child of the caller resumes it.
             const found = try runs.run(arena, string_member(document, "to") orelse "") orelse
                 return;
-            if (!found.child or found.state.live()) return;
+            if (!found.child or (found.state.live() and !found.paused)) return;
             try run_spawn(arena, out, runs, found, "");
         },
         .plan => {

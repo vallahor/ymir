@@ -3950,30 +3950,36 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             .{ coordinator.caller.id, alias },
         );
     }
-    // A send to an ended child of the caller resumes it with the text (04: msg).
-    if (!args.direct and !args.call and args.reply == 0 and try ended_child(
-        coordinator.db,
-        arena,
-        to,
-        coordinator.caller.id,
-    )) {
-        try coordinator.may_call(arena, .child_resume);
-        const reply = try coordinator.control.request(arena, .{
-            .kind = .@"resume",
-            .id = to,
-            .text = args.text,
-        });
-        if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
-        // The resume line follows the text.
-        const text = try arena.print(
-            "{s} had ended: resumed with the message. Done: resume {s}.",
-            .{ to, to },
-        );
-        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
+    // A send to an ended or paused child of the caller resumes it with the text (04: msg).
+    if (!args.direct and !args.call and args.reply == 0) {
+        if (try resumable_child(
+            coordinator.db,
             arena,
-            .{ .resumed = to, .text = text },
-            .{},
-        ) };
+            to,
+            coordinator.caller.id,
+        )) |why| {
+            try coordinator.may_call(arena, .child_resume);
+            const reply = try coordinator.control.request(arena, .{
+                .kind = .@"resume",
+                .id = to,
+                .text = args.text,
+            });
+            if (!reply.ok) return coordinator.refuse(
+                arena,
+                "resume refused: {s}",
+                .{reply.@"error"},
+            );
+            // The resume line follows the text.
+            const text = try arena.print(
+                "{s} {s}: resumed with the message. Done: resume {s}.",
+                .{ to, why.phrase(), to },
+            );
+            return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .resumed = to, .text = text },
+                .{},
+            ) };
+        }
     }
     const now = coordinator.clock.wall_ms();
     if (args.reply != 0) {
@@ -4542,19 +4548,35 @@ fn main_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error!?
     return null;
 }
 
-/// Run `id` is a child of `parent` that ended: a send to it resumes it.
-fn ended_child(
+/// Why a child run is resumed instead of queued mail on a plain `msg{}` from its parent.
+pub const ResumeWhy = enum {
+    ended,
+    paused,
+
+    pub fn phrase(why: ResumeWhy) []const u8 {
+        return switch (why) {
+            .ended => "had ended",
+            .paused => "was paused",
+        };
+    }
+};
+
+/// Run `id` is a child of `parent` that ended or is paused: a send to it resumes it.
+pub fn resumable_child(
     db: db_module.Db,
     arena: Allocator,
     id: []const u8,
     parent: []const u8,
-) db_module.Error!bool {
+) db_module.Error!?ResumeWhy {
     var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
-    if (!try statement.step()) return false;
+    if (!try statement.step()) return null;
     const run = try Run.decode(arena, statement.column_text(0));
-    return run.state.terminal() and std.mem.eql(u8, run.parent, parent);
+    if (!std.mem.eql(u8, run.parent, parent)) return null;
+    if (run.state.terminal()) return .ended;
+    if (run.state == .sleeping and run.wait_kind == .paused) return .paused;
+    return null;
 }
 
 /// The consultant's end as the consult result; null while it runs.
