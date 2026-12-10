@@ -66,6 +66,30 @@ pub const CoordCall = enum {
             => false,
         };
     }
+
+    /// Surface name for refusal prose so internal enum tags never leak to models.
+    pub fn display_name(call: CoordCall) []const u8 {
+        return switch (call) {
+            .start => "subagent start",
+            .subagent_inline => "subagent inline",
+            .subagent_manage => "subagent management",
+            .plan => "plan",
+            .child_resume => "subagent resume",
+            .workflow => "workflow",
+            .workflow_start => "workflow.start",
+            .workflow_run => "workflow.run",
+            .workflow_inline => "workflow inline",
+            .agent_start => "agent start",
+            .agent_read => "agent.status",
+            .msg => "msg",
+            .done => "done",
+            .deliver => "deliver",
+            .approval => "approval",
+            .decision => "decision",
+            .wait => "wait",
+            .handoff => "handoff",
+        };
+    }
 };
 
 /// A removed coordination call that C3 refuses before any effect.
@@ -364,8 +388,13 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
-            writer.print("{t}: not a {t} call. {t} uses:", .{
-                context.call,
+            const article: []const u8 = switch (context.role) {
+                .orchestrator, .oracle => "an",
+                else => "a",
+            };
+            writer.print("{s}: not {s} {t} call. {t} uses:", .{
+                context.call.display_name(),
+                article,
                 context.role,
                 context.role,
             }) catch return error.OutOfMemory;
@@ -373,7 +402,8 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
             for (std.enums.values(CoordCall)) |call| {
                 if (!allowed(context.role, call)) continue;
                 const separator: []const u8 = if (first) " " else ", ";
-                writer.print("{s}{t}", .{ separator, call }) catch return error.OutOfMemory;
+                writer.print("{s}{s}", .{ separator, call.display_name() }) catch
+                    return error.OutOfMemory;
                 first = false;
             }
             writer.writeByte('.') catch return error.OutOfMemory;
@@ -466,9 +496,16 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .subagent, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "start: not a reviewer call. reviewer uses: plan, agent_read, msg, done, deliver, " ++
-            "approval, decision, wait, handoff.",
+        "subagent start: not a reviewer call. reviewer uses: plan, agent.status, msg, done, " ++
+            "deliver, approval, decision, wait, handoff.",
         try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
+    );
+    try testing.expectEqualStrings(
+        "agent start: not an orchestrator call. orchestrator uses: subagent inline, " ++
+            "subagent management, plan, subagent resume, workflow, workflow.run, " ++
+            "workflow inline, agent.status, msg, done, deliver, approval, decision, wait, " ++
+            "handoff.",
+        try text(arena, .not_in_role, .{ .role = .orchestrator, .call = .agent_start }),
     );
     try testing.expectEqualStrings(
         "subagent.handoff: only main sets the tree limit; ask your parent with msg{call=true}.",

@@ -531,6 +531,12 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    agent_status_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     decisions_fn: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -910,9 +916,19 @@ fn agent_dispatch(
                 "consult: {s} has been removed with subagent budgets",
                 .{key},
             );
-            switch (coordinator.caller.role) {
-                .consultant, .oracle => {},
-                else => try coordinator.may_call(arena, .agent_start),
+            if (route_module.check(coordinator.caller.role, .agent_start)) |refusal| {
+                const why: []const u8 = switch (refusal) {
+                    .consultant_starts_nothing => "consult: a consultant asks no consultant " ++
+                        "(no recursion)",
+                    .oracle_starts_nothing => "consult: an oracle only answers the " ++
+                        "subagents' calls",
+                    else => try route_module.text(arena, refusal, .{
+                        .role = coordinator.caller.role,
+                        .call = .agent_start,
+                    }),
+                };
+                coordinator.last_refusal = why;
+                return error.Refused;
             }
             return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
         },
@@ -933,6 +949,9 @@ fn agent_dispatch(
         },
         .status => {
             try coordinator.may_call(arena, .agent_read);
+            if (coordinator.control.agent_status_fn) |status_fn| {
+                return status_fn(coordinator.control.context, arena, stripped);
+            }
             return coordinator.agent_status(arena);
         },
     };
@@ -994,19 +1013,6 @@ const ConsultArgs = struct {
 /// Starts a read-only consultant run, waits for its end and returns its answer. With
 /// `context=full` the consultant's history is the caller's context, written before the start.
 fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
-    switch (coordinator.caller.role) {
-        .oracle => return coordinator.refuse(
-            arena,
-            "consult: an oracle only answers the subagents' calls",
-            .{},
-        ),
-        .consultant => return coordinator.refuse(
-            arena,
-            "consult: a consultant asks no consultant (no recursion)",
-            .{},
-        ),
-        .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
-    }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
     const mode: ConsultContext = if (args.context.len == 0) .handoff else std.meta.stringToEnum(
@@ -1446,7 +1452,7 @@ fn subagent_start(
         .refused => |why| .{ .text = why, .failed = true },
         .inline_stage => |stage| blk: {
             try coordinator.may_call(arena, .subagent_inline);
-            if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
+            if (coordinator.caller.role == .main) {
                 if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
                     break :blk .{
                         .text = "subagent: caller has no id; cannot open an inline stage.",
@@ -4787,48 +4793,24 @@ pub const CoordCatalog = struct {
         .wait = CoordCatalog.wait,
     };
 
-    fn tool_included_for_role(role: Role, name: Name) bool {
-        return switch (name) {
-            .subagent => route_module.allowed(role, .start) or
-                route_module.allowed(role, .subagent_inline),
-            .workflow => route_module.allowed(role, .workflow_start) or
-                route_module.allowed(role, .workflow_run) or
-                route_module.allowed(role, .workflow_inline),
-            .agent => route_module.allowed(role, .agent_start) or
-                route_module.allowed(role, .agent_read),
-            else => true,
-        };
-    }
-
     pub fn init(
         gpa: Allocator,
         inner: Catalog,
         coordinator: *Coordinator,
     ) Allocator.Error!CoordCatalog {
         const inner_tools = inner.list();
-        const role = coordinator.caller.role;
-        var count: usize = inner_tools.len;
-        for (TOOLS) |tool| {
-            const name = std.meta.stringToEnum(Name, tool.name).?;
-            if (tool_included_for_role(role, name)) count += 1;
-        }
-        const all = try gpa.alloc(Tool, count);
+        const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
         @memcpy(all[0..inner_tools.len], inner_tools);
-        var idx: usize = inner_tools.len;
-        for (TOOLS) |tool| {
-            const name = std.meta.stringToEnum(Name, tool.name).?;
-            if (!tool_included_for_role(role, name)) continue;
-            var copy = tool;
-            switch (name) {
-                .wait => copy.listed = coordinator.subagent_caller(),
-                .subagent => copy.listed = true,
-                .agent => copy.listed = route_module.allowed(role, .agent_start),
-                else => {},
-            }
-            all[idx] = copy;
-            idx += 1;
-        }
-        std.debug.assert(idx == count);
+        const coordination_tools = all[inner_tools.len..];
+        @memcpy(coordination_tools, &TOOLS);
+        const wait_index = @backingInt(Name.wait);
+        comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
+        coordination_tools[wait_index].listed = coordinator.subagent_caller();
+        const subagent_index = @backingInt(Name.subagent);
+        comptime std.debug.assert(
+            std.mem.eql(u8, TOOLS[subagent_index].name, @tagName(Name.subagent)),
+        );
+        coordination_tools[subagent_index].listed = true;
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

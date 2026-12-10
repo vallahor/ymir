@@ -202,6 +202,7 @@ pub const AGENT_DESCRIPTION =
 
 pub const AGENT_TOOL: Tool = .{
     .name = "agent",
+    .listed = false,
     .description = AGENT_DESCRIPTION,
     .schema_json = AGENT_SCHEMA,
     .effect = .agents,
