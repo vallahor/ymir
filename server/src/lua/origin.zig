@@ -636,7 +636,7 @@ fn peek(ev: *Eval, id: NodeId, depth: u32) ?Value {
     return v;
 }
 
-/// The source-like text of a simple expression (r.items[1], tools.grep(...)); "" when it is not
+/// The source-like text of a simple expression (r.items[1], grep(...)); "" when it is not
 /// simple.
 fn expr_text(arena: Allocator, c: *const Code, id: NodeId) Allocator.Error![]const u8 {
     var w: Out = .empty;

@@ -364,7 +364,7 @@ test "guide hint reference edits" {
         .{ .name = "write", .args = "{\"path\":\"/w/src/a.c\"}" },
         .{ .name = "write", .args = "{\"path\":\"/w/src/b.c\"}" },
     });
-    replace.args = "{\"code\":\"replace_all{find=\\\"old(\\\",with=\\\"new(\\\"," ++
+    replace.args = "{\"code\":\"edit{find=\\\"old(\\\",with=\\\"new(\\\"," ++
         "glob=\\\"src/*.c\\\"}\"}";
     try testing.expect(!has(try turn_batch(&e, &arena, HINT_CONTEXT, &.{replace}), hint_text));
     const again = try hint_batch(&e, &arena, HINT_CONTEXT, &.{ two, .{
@@ -376,7 +376,7 @@ test "guide hint reference edits" {
     var f: Guide = .init(testing.allocator);
     defer f.deinit();
     var bulk = script_of(&.{});
-    bulk.args = "{\"code\":\"edit_files{paths={'a'},steps={{insert='x'}}}\"}";
+    bulk.args = "{\"code\":\"edit{paths={'a'},steps={{insert='x'}}}\"}";
     _ = try turn_batch(&f, &arena, HINT_CONTEXT, &.{bulk});
     try testing.expect(!has(try hint_batch(&f, &arena, HINT_CONTEXT, &pair), hint_text));
 }
@@ -529,7 +529,7 @@ const ROOT_FORMS = std.StaticStringMap([]const u8).initComptime(.{
         "grep -rn retry_after /deps/pkg",
         "text(grep{pattern=[=[retry_after]=], path=\"deps:pkg\"})",
     },
-    .{ "ls /deps", "text(ls{path=\"deps:\"})" },
+    .{ "ls /deps", "text(grep{path=\"deps:\"})" },
     .{ "cat /deps/pkg/a.x", "text(read{path=\"deps:pkg/a.x\"})" },
 });
 
@@ -574,7 +574,7 @@ test "guide: Root gives the path tool's call by root name, at most GUIDE_HINT_MA
     );
     const top = [_]Call{.{ .name = "bash", .args = "{\"command\":\"ls /deps\"}" }};
     try testing.expectEqualStrings(
-        root ++ "\ntext(ls{path=\"deps:\"})",
+        root ++ "\ntext(grep{path=\"deps:\"})",
         try turn_batch(&guide, &arena, context, &top),
     );
     const cat = [_]Call{.{ .name = "bash", .args = "{\"command\":\"cat /deps/pkg/a.x\"}" }};
@@ -804,7 +804,7 @@ test "guide: Delegate starts the ready steps of a new plan; never in a subagent"
     );
 }
 
-test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files stops it" {
+test "guide: Edits fills one edit{steps} call for one pair in 2 files; edit{steps} stops it" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -822,7 +822,7 @@ test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files
     try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ comptime TEXT.get(.edits)));
     try testing.expect(std.mem.find(u8, text, "old_name(") != null);
     try testing.expect(std.mem.find(u8, text, "const b = 2;") != null);
-    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"edit_files{}\"}" }};
+    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"edit{steps={}}\"}" }};
     _ = try run_batch(&guide, &arena, context, &script);
     const third = [_]Call{.{
         .name = "edit",

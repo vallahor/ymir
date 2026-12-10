@@ -99,7 +99,6 @@ fn integer_of(value: ?std.json.Value) i64 {
 
 const EDIT_MARKERS = [_][]const u8{
     "\"name\":\"edit\"", "\"name\":\"write\"", "edit{", "write{",
-    "edit_files{",
 };
 
 fn edit_marker(row: []const u8) bool {

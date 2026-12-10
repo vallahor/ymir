@@ -891,9 +891,9 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
                 "[=[ ... ]=]",
         },
         .{
-            "text(async.edit{path=\"a\", edits={{old=\"b\"}}.await)",
+            "text(edit{path=\"a\", edits={{old=\"b\"}}.ok)",
             "line 1: the " ++
-                "{ that opens at line 1 (async.edit{) is still open at this .await: close it " ++
+                "{ that opens at line 1 (edit{) is still open at this .ok: close it " ++
                 "with } after }",
         },
         .{

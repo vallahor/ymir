@@ -39,7 +39,7 @@ tests_read: std.ArrayList([]u8) = .empty,
 mutated: bool = false,
 /// The turn is in a failed phase: hints wait.
 failed: bool = false,
-/// Edits: the last batch's last short edit pair and its file; the files its replace_all
+/// Edits: the last batch's last short edit pair and its file; the files its edit{find=...}
 /// wrote, with the find and with texts.
 edit_old: []u8 = &.{},
 edit_new: []u8 = &.{},
@@ -89,7 +89,7 @@ pub const Kind = enum {
     delegate,
     /// A read of a source file before the first edit whose sibling test file is not read: name it.
     tests,
-    /// One change repeated in several files: edit_files (an extra line).
+    /// One change repeated in several files: edit{steps=...} (an extra line).
     edits,
     /// Main started 2+ loose lanes or a 2nd lane while one runs outside a workflow.
     route_loose,
@@ -131,7 +131,7 @@ pub const SEARCH_HITS_MIN = 3;
 pub const STEPS_MAX = 3;
 /// Tests: a longer test file is read as its outline.
 pub const TEST_LINES_MAX = 400;
-/// The most calls of one batch, test files remembered and replace_all files remembered.
+/// The most calls of one batch, test files remembered and edit{find=...} files remembered.
 pub const CALLS_MAX = 256;
 pub const TRACKED_MAX = 256;
 const TEST_BYTES_MAX = 4 * 1024 * 1024;
@@ -764,10 +764,10 @@ fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const 
 }
 
 /// Edits: the same old -> new (each at most `PAIR_BYTES_MAX` bytes) in edits of 2
-/// or more files, in this batch or with the last pair of an earlier one; or replace_all wrote
-/// files and this batch or the next edits 2 or more of them. One edit_files call filled from
-/// those calls, with `PREFIX` (empty: none). Failed edits do not count. Never again once a
-/// script calls edit_files.
+/// or more files, in this batch or with the last pair of an earlier one; or an edit{find=...}
+/// wrote files and this batch or the next edits 2 or more of them. One edit{steps=...} call
+/// filled from those calls, with `PREFIX` (empty: none). Failed edits do not count. Never
+/// again once a script calls edit{steps=...}.
 pub fn hint_edits(
     guide: *Guide,
     arena: Allocator,
@@ -788,14 +788,16 @@ pub fn hint_edits(
         if (tool == .codemode) {
             const args = parse(arena, call.args) orelse continue;
             const code = text_of(args, "code");
-            if (std.mem.find(u8, code, "edit_files") != null) {
-                guide.fired.set(.edits, GUIDE_HINT_MAX);
-                return "";
+            if (block_of(code, "edit")) |block| {
+                if (std.mem.find(u8, block, "steps=") != null) {
+                    guide.fired.set(.edits, GUIDE_HINT_MAX);
+                    return "";
+                }
+                if (find.len == 0) {
+                    find = try lua_string(arena, block, "find");
+                    with = try lua_string(arena, block, "with");
+                }
             }
-            if (find.len == 0) if (block_of(code, "replace_all")) |block| {
-                find = try lua_string(arena, block, "find");
-                with = try lua_string(arena, block, "with");
-            };
         } else if (tool == .grep) {
             if (grep == null) grep = parse(arena, call.args);
         } else if (tool == .write) {
@@ -848,7 +850,7 @@ pub fn hint_edits(
             ) and eql(other.new, edit.new) and !eql(other.path, edit.path)) pair = index;
         }
     }
-    // replace_all's files (this batch's, else the last batch's) edited again.
+    // The files of an edit{find=...} (this batch's, else the last batch's) edited again.
     var rw_find = find;
     var rw_with = with;
     var files: []const []const u8 = wrote.items;
@@ -887,7 +889,7 @@ pub fn hint_edits(
     if (pair == null and !by_replace) return "";
     if (guide.failed or explored) return "";
     guide.fired.set(.edits, guide.fired.get(.edits) + 1);
-    // replace_all's pair first: the edits after it add what it could not.
+    // The edit{find=...} pair first: the edits after it add what it could not.
     var old = rw_find;
     var new = rw_with;
     if (!by_replace) {

@@ -250,7 +250,7 @@ HTTP details to the client. HTTP 429 keeps the last good snapshot and can delay 
 The descriptor: `{"kind":"tool","id","description","input_schema"}`. `input_schema` is the text of a JSON Schema
 object, inside a JSON string.
 
-1. The model calls `plugin__<plugin>__<id>` directly, or a codemode script calls `tools.plugin__<plugin>__<id>{...}`
+1. The model calls `plugin__<plugin>__<id>` directly, or a codemode script calls `plugin__<plugin>__<id>{...}`
    (`server/src/runner/session_catalog.zig`: `AgentTools`, `PluginCatalog`). Both lists put the harness tools first,
    then the plugin tools, then the MCP tools; the model's list ends with `codemode`. All plugins together register at
    most 256 descriptors.

@@ -517,7 +517,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
     if (is_inline_python_words(w, segment)) {
         if (std.mem.find(u8, segment, "json") != null) {
             return "use Lua instead of inline Python: " ++
-                "local data = json.decode(read_all(\"file.json\")); text(data)";
+                "local data = read{path=\"file.json\", json=true}.data; text(data)";
         }
         if (std.mem.find(u8, segment, "import re") != null or
             std.mem.find(u8, segment, "re.") != null or
@@ -525,7 +525,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
             std.mem.find(u8, segment, "re.sub") != null)
         {
             return "use Lua instead of inline Python: " ++
-                "local s = read_all(\"file\"); " ++
+                "local s = read{path=\"file\", whole=true}.content; " ++
                 "text(re.gsub(s, [=[pattern]=], \"replacement\"))";
         }
         if (std.mem.find(u8, segment, "readlines") != null or
@@ -533,11 +533,12 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
             std.mem.find(u8, segment, "open(") != null)
         {
             return "use Lua instead of inline Python: " ++
-                "for line in string.lines(read_all(\"file\")) do text(line) end";
+                "for line in string.lines(read{path=\"file\", whole=true}.content) do " ++
+                "text(line) end";
         }
         return "use Lua instead of inline Python: " ++
-            "local data = json.decode(read_all(\"file.json\")) or " ++
-            "for line in string.lines(read_all(\"file\")) do ... end";
+            "local data = read{path=\"file.json\", json=true}.data or " ++
+            "for line in string.lines(read{path=\"file\", whole=true}.content) do ... end";
     }
     const cmd = SHELL_COMMANDS.get(w[0]) orelse .other;
     switch (cmd) {
@@ -571,7 +572,8 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
             if (std.mem.find(u8, segment, "s/") != null) {
                 return arena.print(
                     "use Lua instead of sed: " ++
-                        "local s = read_all({f}); text(re.gsub(s, [=[old]=], \"new\"))",
+                        "local s = read{{path={f}, whole=true}}.content; " ++
+                        "text(re.gsub(s, [=[old]=], \"new\"))",
                     .{std.json.fmt(target, .{})},
                 );
             }
@@ -585,7 +587,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
             const target = if (path.len > 0) path else "file";
             return arena.print(
                 "use Lua instead of awk: " ++
-                    "for line in string.lines(read_all({f})) do text(line) end",
+                    "for line in string.lines(read{{path={f}, whole=true}}.content) do text(line) end",
                 .{std.json.fmt(target, .{})},
             );
         },
@@ -617,8 +619,8 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
     return null;
 }
 
-/// The first read-only git subcommand in `command` that codemode's `git{}` / `git_data{}` helpers
-/// cover; null for mutating/plumbing git commands and `git diff --cached` / `--staged`.
+/// The first read-only git subcommand in `command` that codemode's `git{}` helper
+/// covers; null for mutating/plumbing git commands and `git diff --cached` / `--staged`.
 pub fn git_read_of(arena: Allocator, command: []const u8) Allocator.Error!?GitRead {
     var start: usize = 0;
     var segments: u32 = 0;
@@ -1407,7 +1409,7 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
         arena,
         "python3 -c 'import json; print(json.load(open(\"a.json\")))'",
     );
-    try testing.expect(std.mem.find(u8, py_json, "json.decode(read_all(") != null);
+    try testing.expect(std.mem.find(u8, py_json, "read{path=\"file.json\", json=true}.data") != null);
 
     const py_re = try inline_lua_snippet(
         arena,
@@ -1419,7 +1421,7 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
         arena,
         "python3 - <<EOF\nfor l in open('f').readlines(): pass\nEOF",
     );
-    try testing.expect(std.mem.find(u8, py_lines, "string.lines(read_all(") != null);
+    try testing.expect(std.mem.find(u8, py_lines, "string.lines(read{path=\"file\", whole=true}") != null);
 
     const jq_s = try inline_lua_snippet(arena, "jq -r '.name' package.json");
     try testing.expect(
@@ -1436,7 +1438,8 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
 
     const awk_s = try inline_lua_snippet(arena, "awk '{print $1}' data.txt");
     try testing.expect(
-        std.mem.find(u8, awk_s, "string.lines(read_all(\"data.txt\"))") != null,
+        std.mem.find(u8, awk_s, "string.lines(read{path=\"data.txt\", whole=true}.content)") !=
+            null,
     );
 
     // Non-inline commands produce no inline snippet.

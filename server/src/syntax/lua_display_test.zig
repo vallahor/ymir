@@ -144,9 +144,9 @@ test "lua display: node layout of the real Lua grammar" {
         },
     };
     const calls = [_][]const u8{
-        "text(tools.read{path='a;b'})",
-        "text(tools.read{path=[=[x;y]=]})",
-        "text(tools.bash{command='rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'})",
+        "text(read{path='a;b'})",
+        "text(read{path=[=[x;y]=]})",
+        "text(run{cmd='rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'})",
     };
     const sample = calls[0] ++ ";" ++ calls[1] ++ ";" ++ calls[2] ++
         " local function f() text('nested') end";
@@ -155,9 +155,9 @@ test "lua display: node layout of the real Lua grammar" {
     var shown = (try format_tree(gpa, tree_sample, sample, &.{})) orelse return error.NoDisplay;
     defer shown.deinit(gpa);
     try testing.expectEqualStrings(
-        "text(tools.read {\n  path = 'a;b'\n})\n" ++
-            "text(tools.read {\n  path = [=[x;y]=]\n})\n" ++
-            "text(tools.bash {\n  command = 'rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'\n})\n" ++
+        "text(read {\n  path = 'a;b'\n})\n" ++
+            "text(read {\n  path = [=[x;y]=]\n})\n" ++
+            "text(run {\n  cmd = 'rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'\n})\n" ++
             "local function f()\n  text('nested')\nend",
         shown.text,
     );
@@ -290,13 +290,13 @@ test "lua display: the script card layout of the reference printer" {
         try testing.expectEqualStrings("local s = [=[one\ntwo\n  three]=]\ntext(s)", shown.text);
         try testing.expectEqual(src.len, shown.positions[shown.positions.len - 1]);
     }
-    // A two-line bash command: both lines and the closing brace show; each shown byte of
+    // A two-line run command: both lines and the closing brace show; each shown byte of
     // the command maps to its own source byte.
     {
-        const src = "tools.bash{command=[=[a\nb]=]}";
+        const src = "run{cmd=[=[a\nb]=]}";
         var shown = try display_of(gpa, parser, src);
         defer shown.deinit(gpa);
-        try testing.expectEqualStrings("tools.bash {\n  command = [=[a\nb]=]\n}", shown.text);
+        try testing.expectEqualStrings("run {\n  cmd = [=[a\nb]=]\n}", shown.text);
         const at = std.mem.find(u8, shown.text, "[=[a\nb]=]") orelse return error.NoString;
         const from = std.mem.find(u8, src, "[=[a\nb]=]") orelse return error.NoString;
         for (0..9) |i| try testing.expectEqual(from + i + 1, shown.positions[at + i + 1]);

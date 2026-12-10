@@ -26,7 +26,7 @@ a=2
 23 error: [string "codemode"]:33: json.decode: db{} cut this cell at 4000 bytes, so it is no whole JSON. Select the part you need in SQL: json_extract(data,'$.path'), json_each(data,'$.list') or substr(x, from, n)
 24 json.array | nil | [1]
 25 error: JSON decode failed
-26 error: [string "codemode"]:36: json.decode: the text has tools.read's line numbers ("     1\t..."): read_all(path) gives the bytes, read_json(path) and jsonl(path) the values
+26 error: [string "codemode"]:36: json.decode: the text has read{}'s line numbers ("     1\t..."): read{path=..., whole=true} gives the bytes, read{path=..., json=true} and read{path=..., jsonl=true} the values
 27 error: JSON decode failed
 28 error: bad argument #1 to '?' (string expected, got nil)
 29 error: bad argument #1 to '?' (string expected, got number)

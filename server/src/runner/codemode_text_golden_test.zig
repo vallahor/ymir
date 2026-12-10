@@ -66,7 +66,7 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "grep_default", .code = "text(grep{pattern=\"parse_args\", path=\"src\"})" },
     .{ .name = "grep_text_search", .code = "text(grep{pattern=\"TODO\", path=\".\"})" },
     .{ .name = "grep_none", .code = "text(grep{pattern=\"no_such_name\", path=\"src\"})" },
-    .{ .name = "grep_literal_hint", .code = "text(grep{pattern=\"a|b\", literal=true, " ++
+    .{ .name = "grep_literal_hint", .code = "text(grep{pattern=\"a|b\", regex=false, " ++
         "path=\"src\"})" },
     .{ .name = "grep_plain", .code = "text(grep{pattern=\"parse_args\", path=\"src\"," ++
         " expand=\"none\"})" },
@@ -1134,6 +1134,7 @@ test "tests helper: a failure has its body, the last commit and the code of its 
         \\local want='FAIL 1 of 2 tests\n"src/pk/p_test.odin"[1]'..
         \\  '{line,test,message,last_change,code:raw}:\n  8,pk.test_one,"want 2, got 1",'..
         \\  tostring(f.commit)..',testing.expect_value(t, x, 2)'
+        \\local log={} for l in lines(t.log) do log[#log+1]=l end
         \\local rows={'ok='..tostring(t.ok),'exit='..tostring(t.exit_code),
         \\  'passed='..tostring(t.passed),'failed='..tostring(t.failed),'ran='..tostring(t.ran),
         \\  'failures='..#t.failures,'path='..tostring(f.path),'line='..tostring(f.line),
@@ -1143,7 +1144,7 @@ test "tests helper: a failure has its body, the last commit and the code of its 
         \\    and f.commit:sub(-5)==' init'),
         \\  'text_equal='..tostring((t.text:match('^(.-)\n\nSource at the failures:\n')
         \\    or t.text)==want),
-        \\  'log='..tostring(read_all(t.log):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
+        \\  'log='..tostring(table.concat(log,'\n'):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
         \\  'body=['..tostring(f.body)..']'}
         \\text(table.concat(rows,'\n')..'\n--\n'..t.text)
     , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });

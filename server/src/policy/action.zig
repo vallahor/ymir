@@ -1,5 +1,5 @@
 //! The things a policy decides on. The check never matches tool names: each call becomes one
-//! or more actions first, so `write`, `edit`, a nested `tools.write` and `echo > f` in bash all
+//! or more actions first, so `write`, `edit`, a nested `write{}` and `echo > f` in bash all
 //! meet the same `file.write` rule.
 
 const std = @import("std");

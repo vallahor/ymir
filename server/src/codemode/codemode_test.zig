@@ -473,10 +473,10 @@ test "codemode recent text: a one-line text is its path; another text has no dat
         \\text(tostring(("plain").nope))
     , r.opts());
     try testing.expectEqual(0, r.fake.calls.items.len);
-    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': tools.NAME{...} " ++
-        "returns text; tools.NAME(args, {structured=true}) returns tool-specific data (plain " ++
+    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': NAME{...} " ++
+        "returns text; NAME(args, {structured=true}) returns tool-specific data (plain " ++
         "read: .lines strings, .total; symbol/outline/region read: .items, no top-level " ++
-        ".lines/.text; symbols or kinds+body: item.text; grep: .items; bash: .exit, " ++
+        ".lines/.text; symbols or kinds+body: item.text; grep: .rows; run: .exit, " ++
         ".text, .tail, .spill)\nnil";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
@@ -790,37 +790,6 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
     }
 }
 
-test "codemode: a script that names async or await is refused with its hint; locals run" {
-    // The cases of the reference test test_async_refused (native_eval_test.odin:292-304).
-    const hint = "\nhint: async/await is gone: call tools directly; independent calls already " ++
-        "run in parallel.";
-    const refused = [_][]const u8{
-        "text(read{path = \"a\"}) local h = async.read{path = \"x\"}",
-        "text(\"x\") text(await(read{path = \"a\"}))",
-        "local r = read{path = \"a\"} text(r.await)",
-        "text(_G.async)",
-    };
-    for (refused) |source| {
-        var r: Run = .init();
-        defer r.deinit();
-        try r.go(source, r.opts());
-        try testing.expectEqual(0, r.fake.calls.items.len);
-        if (std.mem.find(u8, r.result.text, "no code ran") == null or
-            std.mem.find(u8, r.result.text, hint) == null)
-        {
-            std.debug.print("code {s}\ngot  {s}\n", .{ source, r.result.text });
-            return error.TestExpectedAsyncHint;
-        }
-    }
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        "local async = 1 local await = function(x) return x end text(await(async))",
-        r.opts(),
-    );
-    try testing.expectEqualStrings("1", r.result.text);
-}
-
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
@@ -935,26 +904,6 @@ test "codemode: the skill global calls the skill tool when the catalog has it" {
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("skill {\"load\":\"zig-lang\"}", r.fake.calls.items[0]);
     try testing.expectEqualStrings("function", r.result.text);
-}
-
-test "codemode: await is refused before the run but discovery explains its removal" {
-    var r: Run = .init();
-    defer r.deinit();
-    // A script that names await is refused before the run, with the async/await hint.
-    try r.go("await(1)", r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expectEqualStrings(
-        "[script error]\n[string \"codemode\"]:1: async and await are gone (await); no code ran\n" ++
-            "no code ran: the check before the run found it\nhint: async/await is gone: call " ++
-            "tools directly; independent calls already run in parallel.\n>    1 | await(1)",
-        r.result.text,
-    );
-    try r.go("return signature('await')", r.opts());
-    try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings(
-        "await is gone: call tools directly; independent calls already run in parallel.",
-        r.result.text,
-    );
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
@@ -1462,7 +1411,7 @@ test "codemode: the options table refuses other fields" {
     try r.go("print(read{path='a', expect='any'})", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
-    // A helper's second table is no tools.NAME options table: it is not refused.
+    // A helper's second table is no NAME options table: it is not refused.
     try r.go("git({}, {expect='any'})", r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
     try testing.expect(std.mem.find(u8, r.result.text, "options must be") == null);
@@ -2692,7 +2641,7 @@ test "W4 policy audit at the public codemode receiver" {
                 try testing.expectEqual(0, result.nested.len);
                 try testing.expectEqualStrings(
                     "[script error]\nRefused before the script ran (no call ran): " ++
-                        "its run{...} (bash rm -f blocked.txt) call. " ++ policy_text,
+                        "its run{...} (rm -f blocked.txt) call. " ++ policy_text,
                     result.text,
                 );
             },
@@ -2829,7 +2778,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expectEqualStrings("read {\"path\":\"first\"}", refused.fake.calls.items[0]);
     const want = "[string \"codemode\"]:5: the streamed run stopped: " ++
         "Refused at the end of the streamed arguments: the earlier read-only calls ran, " ++
-        "no effect ran: its bash{...} call. refused by the test policy; lines 1-1 ran";
+        "no effect ran: its run{...} call. refused by the test policy; lines 1-1 ran";
     try testing.expect(std.mem.find(u8, late.text, want) != null);
     try testing.expect(std.mem.find(u8, late.text, "no call ran") == null);
 
@@ -2842,7 +2791,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     try testing.expect(early.is_error);
     try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "[script error]\nRefused before the script ran (no call ran): its bash{...} call. " ++
+        "[script error]\nRefused before the script ran (no call ran): its run{...} call. " ++
             "refused by the test policy",
         early.text,
     );
@@ -3290,30 +3239,6 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     );
 }
 
-test "codemode streamed run: a statement that names await stops the run; the ones before ran" {
-    var r: Run = .init();
-    defer r.deinit();
-    const text = "print('one')\nprint(await(1))\n";
-    var pieces: Pieces = .{ .text = text, .ends = &.{text.len}, .fake = &r.fake };
-    var s: codemode.Streamed = undefined;
-    try codemode.stream_run(
-        testing.allocator,
-        r.arena.allocator(),
-        r.fake.catalog(),
-        pieces.source(),
-        r.opts(),
-        null,
-        &s,
-    );
-    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
-    try testing.expect(result.failed);
-    errdefer std.debug.print("{s}\n", .{result.text});
-    try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
-        "[string \"codemode\"]:3: the streamed run stopped: async and await are gone " ++
-        "(await at line 2); lines 1-1 ran (no tool call)\nhint: async/await is gone: call " ++
-        "tools directly; independent calls already run in parallel."));
-}
-
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();
@@ -3484,13 +3409,12 @@ test "codemode name check: a call or a use that fails for sure runs no code" {
         try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
     }
     // Pass: under pcall, a global the script assigns, globals made at run time, a local set
-    // again, an iterator in a loop, jsonl (a table that reads on).
+    // again, an iterator in a loop.
     const passed = [_][]const u8{
         "print(pcall(function() return lenn() end))",
         "function f() return 1 end\ntext(f())",
         "local g = load('return 1')\nprint(pcall(lenn))",
         "local rows = lines('a'); rows = {}; text(#rows)",
-        "local j = jsonl('a'); text(#j)",
         "local it = string.gmatch('a b', '%a'); for w in it do text(w) end",
     };
     for (passed) |source| {
@@ -6283,7 +6207,8 @@ test "codemode slip and inline refusal: runtime len() hint and blocked python Lu
         },
     );
     try testing.expect(refused.failed);
-    try testing.expect(std.mem.find(u8, refused.text, "json.decode(read_all(") != null);
+    const snippet = "read{path=\"file.json\", json=true}.data";
+    try testing.expect(std.mem.find(u8, refused.text, snippet) != null);
 }
 
 test "codemode run prefetch: parallelizes independent reads, stops at writes, drains unused" {
@@ -7209,55 +7134,6 @@ test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run
         try testing.expect(!resumed.failed);
         try testing.expectEqualStrings("deploy-9:1:job-complete", resumed.text);
         try testing.expect(slot.kept == null);
-    }
-}
-
-test "codemode stage2a: removed tools.*, bash, async, scout, and legacy helpers are rejected" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root_buf);
-    const root = root_buf[0..root_len];
-
-    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
-    defer disk.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    const removed = [_][]const u8{
-        "tools.read{path='a.zig'}",
-        "bash{command='echo hi'}",
-        "async.read{path='a.zig'}",
-        "scout{path='.'}",
-        "read_all('a.zig')",
-        "read_lines{path='a.zig', lines={1}}",
-        "read_json('a.json')",
-        "jsonl('a.jsonl')",
-        "outline{path='a.zig'}",
-        "region{path='a.zig', line=1}",
-        "around{path='a.zig', pattern='x'}",
-        "refs{name='x', path='.'}",
-        "where{text='x', path='.'}",
-        "replace_all{glob='*.zig', find='a', with='b'}",
-        "edit_files{paths={'a.zig'}, steps={{find='a', with='b'}}}",
-        "tail{path='a.log'}",
-        "git_data{}",
-        "find{path='.'}",
-        "ls{path='.'}",
-    };
-    for (removed) |src| {
-        const res = try codemode.run(gpa, arena, disk.catalog(), src, .{
-            .stop = &stop,
-            .io = io,
-            .root = root,
-        });
-        errdefer std.debug.print("removed surface unexpectedly ran ({s}): {s}\n", .{ src, res.text });
-        try testing.expect(res.failed);
     }
 }
 

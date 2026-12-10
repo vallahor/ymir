@@ -533,7 +533,7 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
         "exists: src. Close names there: parser.zig.", near.text);
     const folder = try fixture.call(read, "{\"path\":\"src\"}", false);
     try testing.expectEqualStrings(
-        "src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}",
+        "src is a folder, not a file: list it with grep{path=...} or grep{glob=\"dir/**/*.ext\"}",
         folder.text,
     );
 }
@@ -674,14 +674,14 @@ test "harness files: a ranged folder read keeps the folder refusal" {
         const args = try arena.print("{{\"path\":\"src\",{s}}}", .{selector});
         const folder = try fixture.call(read, args, false);
         try testing.expect(folder.failed);
-        try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} " ++
-            "or find{pattern=\"dir/**/*.ext\"}", folder.text);
+        try testing.expectEqualStrings("src is a folder, not a file: list it with grep{path=...} " ++
+            "or grep{glob=\"dir/**/*.ext\"}", folder.text);
     }
     // No path reads the root, as an empty path does.
     const root = try fixture.call(read, "{}", false);
     try testing.expect(root.failed);
-    try testing.expectEqualStrings(". is a folder, not a file: list it with ls{path=...} " ++
-        "or find{pattern=\"dir/**/*.ext\"}", root.text);
+    try testing.expectEqualStrings(". is a folder, not a file: list it with grep{path=...} " ++
+        "or grep{glob=\"dir/**/*.ext\"}", root.text);
 }
 
 // reference: src/harness/bounded_read_test.odin:160
@@ -1089,7 +1089,7 @@ test "harness files: a page read, a folder read, a patch with context, a redone 
     try testing.expect(std.mem.find(
         u8,
         folder.text,
-        "is a folder, not a file: list it with ls{path=...}",
+        "is a folder, not a file: list it with grep{path=...}",
     ) != null);
     const replaced = try fixture.call(edit,
         \\{"path":"sub/a.txt","edits":[{"old":"three","new":"THREE\n3b"}]}
@@ -2237,7 +2237,7 @@ test "harness files: piece refusals use the folder text and the exact binary pro
     , false);
     try testing.expect(folder.failed);
     try testing.expectEqualStrings("folder is a folder, not a file: list it with " ++
-        "ls{path=...} or find{pattern=\"dir/**/*.ext\"}", folder.text);
+        "grep{path=...} or grep{glob=\"dir/**/*.ext\"}", folder.text);
     const request = "{\"path\":\"folder/probe\",\"whole\":true,\"byte\":0}";
     const allowed = try fixture.call(read, request, false);
     try testing.expect(!allowed.failed);

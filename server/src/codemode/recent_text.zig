@@ -1,4 +1,4 @@
-//! The plain text results whose data fields a script may read: `r = tools.read{...}`, then
+//! The plain text results whose data fields a script may read: `r = read{...}`, then
 //! `r.lines`, `r.items` or `r.exit`. The run keeps the call of each recent plain result of read,
 //! grep, bash, find and ls, by its text. A data field of that text is read from the text (bash,
 //! find, ls) or from the call made again as data (codemode.zig string_field).

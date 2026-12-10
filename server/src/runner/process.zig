@@ -9702,7 +9702,7 @@ test "runner process: guide bytes match the receiver captures" {
     }
 }
 
-// The bash a git{}, git_data{} or stacks{} helper runs is no verification: after an edit the
+// The bash a git{} or stacks{} helper runs is no verification: after an edit the
 // guide still names the changed file, as in the reference request.
 test "runner process: guide skips the bash of the git and stacks helpers" {
     // skip: requires POSIX (not supported on Windows).
@@ -12542,7 +12542,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     try testing.expect(script_run.is_error);
     try testing.expect(std.mem.startsWith(u8, script_run.output, prerun_module.REFUSED) or
         std.mem.find(u8, script_run.output, "\n" ++ prerun_module.REFUSED) != null);
-    try testing.expect(std.mem.find(u8, script_run.output, "run{...} (bash touch ") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "run{...} (touch ") != null);
     try testing.expect(std.mem.find(u8, script_run.output, "exit") == null);
     // 2. No effect: the write did not run and the command did not start.
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));

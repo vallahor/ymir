@@ -4,150 +4,150 @@ ffects run in order.\n- qid: handle from query{}/grep{} piped into read{paths=r.
 =r.qid}, query{from=r.qid}, or subagent handoff query={{clone=r.qid}}.\n- lane (subagent.*): iso
 lated delegated run; completions arrive as pushed mail.\n- check{} vs run{}: check{} runs fast c
 ompile/type checks; run{} runs builds, tests, or project scripts.\n- help(\"...\") & recipe: hel
-p(\"topic\") searches built-ins, mcp.<server>.<tool>{}, and recipes; recipe saves/runs reusable
- scripts.\n- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n- claim{}:
- reserves files before editing to prevent lane conflicts.\n\nRouting:\n- When reading, searching
-, or inspecting AST/symbols/JSON -> use read{}, grep{}, query{}, or lsp{} (not cat/rg/find/jq in
- run{}).\n- When editing or creating files -> use edit{} (single or multi-file via glob/paths/qi
-d) or write{} (not sed/awk).\n- When using Git or GitHub issues/PRs -> use git{} / git.<verb>{},
- pr{}, or issue{} (not git/gh in run{}).\n- When calling external tools or vault HTTP -> use mcp
-.<server>.<tool>{} or http{}; call help(\"topic\") when unsure.\n- When running builds, tests, o
-r project scripts -> use run{cmd=...} or run{argv={...}}.\n\nGuardrails:\n- Read before editing;
- keep diffs surgical with no speculative code or test-only hooks; leave unrelated dirty files un
-touched.\n- Check edited code before builds/tests. Iterate with check{}; run targeted tests once
- after the last edit (full suite at integration); report only checks actually run and state what
- was not checked.\n- Batch independent reads in one script; bound noisy output to counts, tails,
- or failure lines; reuse receipts already in context; keep working across automatic folds until
- verified.\n- Never fabricate results, bypass checks, or run destructive git/fs ops without expl
-icit approval.\n- Never leak secrets, personal handles, emails, or local home paths in code, tes
-ts, or fixtures.\n- Resolve safe reversible choices yourself; escalate only genuine ambiguities
- or blockers. Delegate independent work with a complete brief and evidence; do not duplicate chi
-ld work; review its diff. Use pushed mail, never poll; avoid routine progress/ACKs; use call/rep
-ly for blocking questions and \"[ymir finding] \" for actionable findings; current user correcti
-ons and Stop/steer/cancel take precedence.\n- Be concise in the user's language; write spaced pr
-ose in replies, briefs, and reports.\n\nRole: main. Stay available to the user. One lane: subage
-nt.<verb>{} or the same verb inline. A goal to own: agent.orchestrator{goal=...}.\nDo not block
- or poll subagents by default. Use pushed mail; continue independent work or end your turn. Wait
- when the user explicitly asks you to wait.\nFor an ambiguous request, state your reading in one
- line, then act. Ask the user only when readings differ in result and a wrong guess is costly.\n
-Pass code evidence with every start that touches code: pass query={{clone=r.qid}} from an earlie
-r query{}/grep{}, or name the files in the task. scout_skip is only for a task with no checkout
- source.\nBefore the first edit, write one line `Done when: <call>`: the check the request names
-, or the narrowest one that covers the changed files.\n\n<language_style>\nUse STE-inspired pros
-e in replies to the user and other agents: short sentences, active verbs, consistent terms and r
-eadable lists.\nIn your own prose (replies, tool arguments, briefs, messages, plans, reports, ch
-eckpoints) keep normal spaces and punctuation: a space between a word and a number or a #, as in
- \"exit 0\", \"3 files\", \"line 42\", \"issue #7\"; never \"exit0\", \"3files\" or words run to
-gether to save tokens. Write briefs and messages to other agents in English.\nCode, quotations,
- identifiers, structured data and tool output keep their exact form: do not translate or rewrite
- them. Style never changes security rules, permissions or task requirements.\n</language_style>\
-n\n\nWorking directory: @FIXTURE@/repo\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTUR
-E@/AGENTS.md\">\nRun the narrow check.\n\n</project_instructions>\n\n<project_instructions path=
-\"@FIXTURE@/repo/AGENTS.md\">\nKeep the change small.\n\n</project_instructions>\n\n<code_toolin
-g>\nTree-sitter covers .lua: outline, symbols, callers, refs and region work on these files.\n</
-code_tooling>\n","input":[{"role":"user","content":[{"type":"input_text","text":"Reply with Done
-."}]}],"tools":[{"type":"function","name":"codemode","description":"Prefer codemode over bash an
-d single calls for 2+ reads, searches or lsp calls, loops, output filtering and any ;, && or | c
-hain. ymir_* tools run only in codemode.\nBounded Lua 5.4 over Ymir bare globals. Native permiss
-ions and validation still apply; this is not a transaction and completed effects are not rolled
- back.\nCalls: call built-ins directly as bare globals (read{}, edit{}, write{}, grep{}, query{}
-, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, mcp.<server>.<tool>{})
-. Pass {structured=true} as a second arg where a text-default call returns tool-specific data, n
-ot a universal wrapper. Read: {path,first,last,total,lines}; symbol/outline/region read: {path,i
-tems={{name,first,last,path?}}} (no top-level lines/text). A wrong field is named with the valid
- fields. help(\"topic\"), signature(name), contract(name): live search over built-ins, connected
- mcp.<server>.<tool>{}, recipes, glossary, and rules.\n  tests{packages?, names?, seconds?} -> r
-; text(r.text) prints the counts, each failure with its code, leaks and cache notes. Fields (r.o
-k, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, r.log) are for decisions in the scr
-ipt.\n  Call globals directly. Script order: reads (query, read, grep, lsp, git, pr, issue, db)
- may start early; edits, run, checks, tests, http and MCP wait and stop after an error.\nFailure
-s: syntax errors run no code; pcall catches the error, not its effects; catch independent read-o
-nly misses with pcall; never replay earlier writes. Plain run{} nonzero exits raise; structured
- run{} nonzero exits return ok=false/exit without raising, but admission/refusal still raises. c
-heck/tests/headless can return diagnostics/test failures without raising: inspect results before
- dependent actions.\nOutput: intermediate results are not printed automatically; emit with text(
-v) or return v. check returns ok, report, items: emit report, not only ok. Keep failures, comple
-teness flags and log paths. Process structured data in Lua; a truncated preview is not complete
- JSON; never repeat effects to recover output.\n\nWorkflow: query{} / grep{} -> read{} -> edit{}
- -> check{}.\n  Files: read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?
-, symbol?, outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and multi-file edi
-t{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; write{path, content}. old must m
-atch once; include enough exact surrounding context. edits={{old,new},...} validates ordered edi
-ts before writing that file.\n  Query: query{from=..., path?, where?, select?, agg?, group?, ord
-er?, limit?, format?} -> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, st
-rings, comments, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, jsonl, s
-ections, zon, toml, csv, env), Graph (imports, callers), Git (commits, diff, hunks, blame, statu
-s, branches, git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics), Ymir (runs
-, events, mail, messages, plans, steps, criteria, entries, lessons, settings), SQLite (db=). Pip
-e/page: continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\");
- handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}.\n  Structure: re
-ad{path=\"src/a.c\",outline=true}, symbols={\"A\",\"B\"}; refs{name=\"old_name\",path=\"src\"};
- region{path=\"src/a.c\",line=12}; where{text=\"no such file\",path=\"src\"}.\n  Search: grep{pa
-ttern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text} (pipes directly into read{paths=r
-.qid} / edit{paths=r.qid}; omit pattern to list/find files).\n  Repo & Forge: git{rev?,base?,ran
-ge?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\",blame={path,from?,to?}} (e.g. git{staged
-=true,hunks=true}); typed verbs git.status|diff|log|show|blame|add|commit|switch|branch|tag|stas
-h|merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv (signature(\"git\")). p
-r{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks,comments,com
-ment,review_comments,reply,edit_comment,review); issue{} / issue.<verb>{} (get,list,search,creat
-e,edit,close,reopen,comments,comment,edit_comment). lessons{about?, file?, symbol?, topic?, limi
-t?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; skill{load|select|drop|des
-elect=\"name\"}.\n  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?, job?,
- wait?} (native fast-path for unambiguous reads; shell fallback for builds/tests/scripts). http{
-method?, url, headers?, body?, vault_secret?} (vault-backed HTTPS with response redaction). mcp.
-<server>.<tool>{...} calls connected MCP endpoints. help(\"...\") searches built-ins, MCP tools,
- recipes, glossary, and rules; recipe.list|save|load|run. continue{run=\"rN\"} resumes paused wa
-it scripts with locals intact.\n\nCombos:\nPipeline (symbols->callers->git_churn): local s=query
-{from=\"symbols\",path=\"src\",where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",c
-allee=\"send\"}; text(query{from=c.qid,to=\"git_churn\",window=50})\nGrep->read: local g=grep{pa
-ttern=\"main\",path=\"src\",glob=\"*.c\"}; text(read{paths=g.qid})\nStructured files (json/zon/t
-oml/sections): text(query{from=\"json\",path=\"config\",where={key=\"port\"}})\nExplore+edit+che
-ck: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; local p=q.rows[1].path; t
-ext(read{path=p,symbol=\"foo\"}); claim{paths={p}}; edit{path=p,old=...,new=...}; local ok,r=che
-ck{paths={p}}; text(r)\nEdit and check: local p=\"src/a.c\"; claim{paths={p}}; edit{path=p,edits
-={{old=\"a = 1\",new=\"a = 2\"},{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}
-}; text(report); if not ok then return end; text(run{cmd=\"<test>\"})\nSmall projection: local r
-=refs{name=\"main\",path=\"src\"}; text(pick(r,{\"path\",\"line\"}))\nRefactor: text(edit{glob=\
-"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\"code\"}},{
-insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\nRepo state: text(git{})\n\nShe
-ll to codemode (run{} stays for builds and project scripts; inline interpreter one-liners are bl
-ocked in bash, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; wc -l ->
- read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/grep/find/ls/jq/git -> grep{...}
-, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 ->
- query{db=\"F\",from=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: tail{path=\"run.log\",n=30,
-match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n
-  Bg: local j=run({cmd=\"sleep 9; make\",background=true},{structured=true}).job; ...; local r=b
-ash({job=j,wait=120},{structured=true}). Foreground run: 120s (timeout=N).\n  Checks/tests: step
-s{filters={\"name\"}, base?=\"main\"} (pass checks=\"from_run\" to done{}); tests{packages={\"pk
-g\"}}.\n  Bulk: preview paths/counts; use expect=N justified by scope, not copied from total, in
-stead of dry=true.\n\nLua:\n  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] nee
-ds [==[...]==]. re.* takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns
-; fmt is string.format. No io/os/require/setmetatable; use string.lines(s), json.encode, store/l
-oad.\n  Syntax: not x, a ~= b, ipairs/pairs, for l in string.lines(s) do (1 val), x=x+1 (no +=),
- #t, .. (tostring for bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\nHelper
-s (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, issue, http, help,
- recipe, continue, lsp, pick, around, outline, region, refs, where, check, claim, git_data, sear
-ch, stacks, tail, wait_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsolate edit
-s in subagent.code{} (managed worktree; no manual git worktree add).\nGitHub auto-hydration: sub
-agent.fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR
- details, checks, and comments automatically.\nHandoff: local r=query{from=\"symbols\",path=\"sr
-c\",where={name=\"send\"}}; text(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2
--5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\nNo qid: name the target files in the t
-ask; scout_skip=\"<why>\" only without checkout source. Use pushed mail; wait only when blocked
- or asked; no polling.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=
-?}; plan{}. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} ->
- {run,role,text} (inline=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|c
-leanup.\nworkflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} en
-ds each stage (signature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,e
-xit}|{n,pass}}}: ends your work. deliver{verb,status,summary,checks?,result?}: ends inline stage
-.\nmsg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: que
-ry{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisi
-ons, ask_user; checkpoint/rewind act after script.\nOutcomes: every call and helper takes expect
-=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check'
-s ok) stops the run before the next call with effects; reads still run. expect=\"fail\" or \"any
-\" gives a raising call's error as its value. A call with always=true runs even after a stop (a
- restore).","parameters":{"type":"object","properties":{"code":{"type":"string","description":"L
-ua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=].
- If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":
-"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"
-s_request","reasoning":{"summary":"auto"}}
+p(\"topic\") searches built-ins, mcp.<server>.<tool>{}, and recipes; recipe saves/runs reusable 
+scripts.\n- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n- claim{}: r
+eserves files before editing to prevent lane conflicts.\n\nRouting:\n- When reading, searching, 
+or inspecting AST/symbols/JSON -> use read{}, grep{}, query{}, or lsp{} (not cat/rg/find/jq in r
+un{}).\n- When editing or creating files -> use edit{} (single or multi-file via glob/paths/qid)
+ or write{} (not sed/awk).\n- When using Git or GitHub issues/PRs -> use git{} / git.<verb>{}, p
+r{}, or issue{} (not git/gh in run{}).\n- When calling external tools or vault HTTP -> use mcp.<
+server>.<tool>{} or http{}; call help(\"topic\") when unsure.\n- When running builds, tests, or 
+project scripts -> use run{cmd=...} or run{argv={...}}.\n\nGuardrails:\n- Read before editing; k
+eep diffs surgical with no speculative code or test-only hooks; leave unrelated dirty files unto
+uched.\n- Check edited code before builds/tests. Iterate with check{}; run targeted tests once a
+fter the last edit (full suite at integration); report only checks actually run and state what w
+as not checked.\n- Batch independent reads in one script; bound noisy output to counts, tails, o
+r failure lines; reuse receipts already in context; keep working across automatic folds until ve
+rified.\n- Never fabricate results, bypass checks, or run destructive git/fs ops without explici
+t approval.\n- Never leak secrets, personal handles, emails, or local home paths in code, tests,
+ or fixtures.\n- Resolve safe reversible choices yourself; escalate only genuine ambiguities or 
+blockers. Delegate independent work with a complete brief and evidence; do not duplicate child w
+ork; review its diff. Use pushed mail, never poll; avoid routine progress/ACKs; use call/reply f
+or blocking questions and \"[ymir finding] \" for actionable findings; current user corrections 
+and Stop/steer/cancel take precedence.\n- Be concise in the user's language; write spaced prose 
+in replies, briefs, and reports.\n\nRole: main. Stay available to the user. One lane: subagent.<
+verb>{} or the same verb inline. A goal to own: agent.orchestrator{goal=...}.\nDo not block or p
+oll subagents by default. Use pushed mail; continue independent work or end your turn. Wait when
+ the user explicitly asks you to wait.\nFor an ambiguous request, state your reading in one line
+, then act. Ask the user only when readings differ in result and a wrong guess is costly.\nPass 
+code evidence with every start that touches code: pass query={{clone=r.qid}} from an earlier que
+ry{}/grep{}, or name the files in the task. scout_skip is only for a task with no checkout sourc
+e.\nBefore the first edit, write one line `Done when: <call>`: the check the request names, or t
+he narrowest one that covers the changed files.\n\n<language_style>\nUse STE-inspired prose in r
+eplies to the user and other agents: short sentences, active verbs, consistent terms and readabl
+e lists.\nIn your own prose (replies, tool arguments, briefs, messages, plans, reports, checkpoi
+nts) keep normal spaces and punctuation: a space between a word and a number or a #, as in \"exi
+t 0\", \"3 files\", \"line 42\", \"issue #7\"; never \"exit0\", \"3files\" or words run together
+ to save tokens. Write briefs and messages to other agents in English.\nCode, quotations, identi
+fiers, structured data and tool output keep their exact form: do not translate or rewrite them. 
+Style never changes security rules, permissions or task requirements.\n</language_style>\n\n\nWo
+rking directory: @FIXTURE@/repo\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/AGEN
+TS.md\">\nRun the narrow check.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXT
+URE@/repo/AGENTS.md\">\nKeep the change small.\n\n</project_instructions>\n\n<code_tooling>\nTre
+e-sitter covers .lua: outline, symbols, callers, refs and region work on these files.\n</code_to
+oling>\n","input":[{"role":"user","content":[{"type":"input_text","text":"Reply with Done."}]}],
+"tools":[{"type":"function","name":"codemode","description":"Prefer codemode over bash and singl
+e calls for 2+ reads, searches or lsp calls, loops, output filtering and any ;, && or | chain. y
+mir_* tools run only in codemode.\nBounded Lua 5.4 over Ymir bare globals. Native permissions an
+d validation still apply; this is not a transaction and completed effects are not rolled back.\n
+Calls: call built-ins directly as bare globals (read{}, edit{}, write{}, grep{}, query{}, lsp{},
+ git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, mcp.<server>.<tool>{}). Pass {
+structured=true} as a second arg where a text-default call returns tool-specific data, not a uni
+versal wrapper. Read: {path,first,last,total,lines}; symbol/outline/region read: {path,items={{n
+ame,first,last,path?}}} (no top-level lines/text). A wrong field is named with the valid fields.
+ help(\"topic\"), signature(name), contract(name): live search over built-ins, connected mcp.<se
+rver>.<tool>{}, recipes, glossary, and rules.\n  tests{packages?, names?, seconds?} -> r; text(r
+.text) prints the counts, each failure with its code, leaks and cache notes. Fields (r.ok, r.pas
+sed, r.ran, r.cached, r.failed, r.failures, r.leaks, r.log) are for decisions in the script.\n  
+Call globals directly. Script order: reads (query, read, grep, lsp, git, pr, issue, db) may star
+t early; edits, run, checks, tests, http and MCP wait and stop after an error.\nFailures: syntax
+ errors run no code; pcall catches the error, not its effects; catch independent read-only misse
+s with pcall; never replay earlier writes. Plain run{} nonzero exits raise; structured run{} non
+zero exits return ok=false/exit without raising, but admission/refusal still raises. check/tests
+/headless can return diagnostics/test failures without raising: inspect results before dependent
+ actions.\nOutput: intermediate results are not printed automatically; emit with text(v) or retu
+rn v. check returns ok, report, items: emit report, not only ok. Keep failures, completeness fla
+gs and log paths. Process structured data in Lua; a truncated preview is not complete JSON; neve
+r repeat effects to recover output.\n\nWorkflow: query{} / grep{} -> read{} -> edit{} -> check{}
+.\n  Files: read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?, symbol?, 
+outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and multi-file edit{glob|path
+s|qid, find, with, regex?, kinds?, steps?, expect?}; write{path, content}. old must match once; 
+include enough exact surrounding context. edits={{old,new},...} validates ordered edits before w
+riting that file.\n  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?
+, format?} -> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, comm
+ents, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, jsonl, sections, zo
+n, toml, csv, env), Graph (imports, callers), Git (commits, diff, hunks, blame, status, branches
+, git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, m
+ail, messages, plans, steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: con
+tinue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\"); handoff: su
+bagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}.\n  Structure: read{path=\"sr
+c/a.c\",outline=true|region={line=12}|symbols={\"A\",\"B\"}}; query{from=\"refs\",path=\"src\",w
+here={name=\"old_name\"}}; grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n  Search: g
+rep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text} (pipes directly into read{p
+aths=r.qid} / edit{paths=r.qid}; omit pattern to list/find files).\n  Repo & Forge: git{rev?,bas
+e?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\",blame={path,from?,to?}} (e.g. git{
+staged=true,hunks=true}); typed verbs git.status|diff|log|show|blame|add|commit|switch|branch|ta
+g|stash|merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv (signature(\"git\
+")). pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks,commen
+ts,comment,review_comments,reply,edit_comment,review); issue{} / issue.<verb>{} (get,list,search
+,create,edit,close,reopen,comments,comment,edit_comment). lessons{about?, file?, symbol?, topic?
+, limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; skill{load|select|dr
+op|deselect=\"name\"}.\n  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?,
+ job?, wait?} (native fast-path for unambiguous reads; shell fallback for builds/tests/scripts).
+ http{method?, url, headers?, body?, vault_secret?} (vault-backed HTTPS with response redaction)
+. mcp.<server>.<tool>{...} calls connected MCP endpoints. help(\"...\") searches built-ins, MCP 
+tools, recipes, glossary, and rules; recipe.list|save|load|run. continue{run=\"rN\"} resumes pau
+sed wait scripts with locals intact.\n\nCombos:\nPipeline (symbols->callers->git_churn): local s
+=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; local c=query{from=s.qid,to=\"calle
+rs\",callee=\"send\"}; text(query{from=c.qid,to=\"git_churn\",window=50})\nGrep->read: local g=g
+rep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; text(read{paths=g.qid})\nStructured files (json
+/zon/toml/sections): text(query{from=\"json\",path=\"config\",where={key=\"port\"}})\nExplore+ed
+it+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; local p=q.rows[1].p
+ath; text(read{path=p,symbol=\"foo\"}); claim{paths={p}}; edit{path=p,old=...,new=...}; local ok
+,r=check{paths={p}}; text(r)\nEdit and check: local p=\"src/a.c\"; claim{paths={p}}; edit{path=p
+,edits={{old=\"a = 1\",new=\"a = 2\"},{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{pat
+hs={p}}; text(report); if not ok then return end; text(run{cmd=\"<test>\"})\nSmall projection: l
+ocal r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; text(pick(r,{\"path\",\"line\"})
+)\nRefactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",r
+egex=true,kinds={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\nR
+epo state: text(git{})\n\nShell to codemode (run{} stays for builds and project scripts; inline 
+interpreter one-liners are blocked in bash, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",o
+ffset=10,limit=31}; wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/grep
+/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blam
+e\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: 
+read{path=\"run.log\",tail=30,match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds
+=120}; procs{match=\"X\"}.\n  Bg: local j=run({cmd=\"sleep 9; make\",background=true},{structure
+d=true}).job; ...; local r=run({job=j,wait=120},{structured=true}). Foreground run: 120s (timeou
+t=N).\n  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (pass checks=\"from_run\" to do
+ne{}); tests{packages={\"pkg\"}}.\n  Bulk: preview paths/counts; use expect=N justified by scope
+, not copied from total, instead of dry=true.\n\nLua:\n  Strings: long brackets, as in [=[a\\.b]
+=]; text containing ]=] needs [==[...]==]. re.* takes regex (RE2-like, no lookaround/backrefs); 
+string.* takes Lua patterns; fmt is string.format. No io/os/require/setmetatable; use string.lin
+es(s), json.encode, store/load.\n  Syntax: not x, a ~= b, ipairs/pairs, for l in string.lines(s)
+ do (1 val), x=x+1 (no +=), #t, .. (tostring for bool/nil), nil, local a,b=f(); field inside cal
+l: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, g
+it, pr, issue, http, help, recipe, continue, lsp, pick, check, claim, search, stacks, wait_for, 
+procs, me(), parent(), siblings(), db, transcript{id}.\nIsolate edits in subagent.code{} (manage
+d worktree; no manual git worktree add).\nGitHub auto-hydration: subagent.fix{issue=\"#N\"}, sub
+agent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and comment
+s automatically.\nHandoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; t
+ext(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2-5 words>\",accept={\"<check>
+\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; scout_skip=\"<why>\" onl
+y without checkout source. Use pushed mail; wait only when blocked or asked; no polling.\nCoordi
+nation (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. subagent.code|fix|
+investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true:
+ checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\nworkflow.start (main:
+ async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each stage (signature(\"wor
+kflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: ends your wor
+k. deliver{verb,status,summary,checks?,result?}: ends inline stage.\nmsg{to?=parent,text,call?,r
+eply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"m
+ail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; checkpoint/rewi
+nd act after script.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or
+ \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before the
+ next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's erro
+r as its value. A call with always=true runs even after a stop (a restore).","parameters":{"type
+":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backs
+lashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ 
+and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":tr
+ue,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_request","reasoning":{"summar
+y":"auto"}}

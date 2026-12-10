@@ -2270,7 +2270,7 @@ fn write_answer(
                 try write_entry(w, all[at]);
             }
         } else try w.writeAll("; outline=true lists a file's definitions");
-        try w.print("\nhint: codemode where{{text=\"{s}\"}}: the definitions that hold it\n", .{
+        try w.print("\nhint: codemode grep{{pattern=\"{s}\", regex=false}}: the definitions that hold it\n", .{
             miss.name,
         });
     }

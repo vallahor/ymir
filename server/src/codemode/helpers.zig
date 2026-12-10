@@ -1,4 +1,4 @@
-//! The codemode helpers: the global functions a script calls next to `tools.NAME`. Each helper
+//! The codemode helpers: the global functions a script calls next to the catalog tools. Each helper
 //! has one entry in SPECS: its named fields (null: positional arguments), its usage line and
 //! what it returns. The static check reads the fields; the native helpers below check the same
 //! fields when they run, so both refuse the same ones. Each native helper is a built-in of the
@@ -533,7 +533,7 @@ pub const Coordination = struct {
     /// The native wait tools belong to the same caller as this helper set.
     native_wait: bool = false,
     wait_clock: ?@import("../clock.zig").Clock = null,
-    /// The caller is a subagent run: its tools.wait is the catalog wait tool, which ends the
+    /// The caller is a subagent run: its wait call is the catalog wait tool, which ends the
     /// turn. The global wait{} stays the helper.
     subagent_wait: bool = false,
     /// `stop` is the host's stop flag; the deadline is in milliseconds of the awake clock.
@@ -690,7 +690,7 @@ pub const OutcomeNote = *const fn (
     places: []const u8,
 ) LuaFailure![]const u8;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
-/// names the tool and the call, as for a plain tools.NAME call that failed.
+/// names the tool and the call, as for a plain NAME{...} call that failed.
 /// read and test_run: a lookup the helper did itself; test_run_call: a failed test_run call of
 /// the catalog, whose call row is already recorded.
 pub const ToolErrorSource = enum { read, test_run, test_run_call };
@@ -1036,8 +1036,6 @@ fn lua_workflow_action(
     return lib.ret1(ev, decoded);
 }
 
-
-
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
 const StrictTool = enum { msg, plan, claim, read_link, decisions };
 
@@ -1085,7 +1083,6 @@ fn catalog_globals(
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
 
-/// read_all's error for a path that is the last line of a tools.bash result.
 /// A path argument as an error shows it: the text, or "nil" or the type of a value that is
 /// no string.
 pub fn path_shown(ev: *const Eval, v: Value) []const u8 {
@@ -1095,6 +1092,7 @@ pub fn path_shown(ev: *const Eval, v: Value) []const u8 {
     };
 }
 
+/// read's error for a path that is the last line of a run{} result.
 pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return arena.print(
         "read({s}): this is the last line of a run result (its exit and time), not a " ++
@@ -1599,7 +1597,7 @@ const Call = struct {
     }
 
     /// The catalog tool of a check helper (check, tests, gate, headless), or the error that this
-    /// server has none. tools.NAME of a helper is the helper itself, so only the catalog counts.
+    /// server has none. NAME of a helper is the helper itself, so only the catalog counts.
     fn tool_for(c: Call) LuaFailure!void {
         if (!c.has_tool(c.name())) return c.failf(
             "{s}: not available in this server yet (no {s} tool)",
@@ -1607,7 +1605,7 @@ const Call = struct {
         );
     }
 
-    /// tools.NAME(args) or, structured, tools.NAME(args, {structured=true, expect="any"}): the
+    /// NAME(args) or, structured, NAME(args, {structured=true, expect="any"}): the
     /// first value.
     fn call_tool(c: Call, tool_name: []const u8, args: Value, structured: bool) LuaFailure!Value {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
@@ -3796,7 +3794,7 @@ fn truthy_or_nil(v: Value) Value {
 const GATE_STEP_SECONDS: i64 = 600;
 /// gate{} waits this long for its job by default: a script's run stops at 300 s.
 const GATE_WAIT_SECONDS: i64 = 150;
-/// The longest wait of one bash{job=, wait=} call of gate.
+/// The longest wait of one run{job=, wait=} call of gate.
 const GATE_BG_WAIT_MAX: f64 = 120;
 /// The mark of gate's background script and of its step lines.
 pub const GATE_MARK = "@@ymir-gate";
@@ -4008,7 +4006,7 @@ fn gate_job(
         const q = if (id.kind == .string) try ev.arena.print("\"{s}\"", .{id_text}) else id_text;
         try text.print(
             ev.arena,
-            "\ngate{{job={s}}} waits for it again (wait=N, {d} s by default); bash{{job={s}, " ++
+            "\ngate{{job={s}}} waits for it again (wait=N, {d} s by default); run{{job={s}, " ++
                 "kill=true}} stops it",
             .{ q, GATE_WAIT_SECONDS, q },
         );
@@ -4067,7 +4065,7 @@ fn gate_job(
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// One bash{job=, wait=} call of gate: at most GATE_BG_WAIT_MAX s.
+/// One run{job=, wait=} call of gate: at most GATE_BG_WAIT_MAX s.
 fn gate_poll(c: Call, id: Value, left: f64) LuaFailure!Value {
     const bash_args = try new_table(c.ev);
     try put(c.ev, bash_args, "job", id);
@@ -5935,7 +5933,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return lib.ret1(ev, text_result(ev, out));
 }
 
-
 /// A whole count from 0 to WAIT_S_MAX (an integral float counts), or null.
 fn whole_seconds(v: Value) ?i64 {
     const n: i64 = switch (v.kind) {
@@ -6150,7 +6147,7 @@ fn job_state(state: []const u8) ?JobState {
 }
 
 /// wait_for{job=ID, match, fail?, progress?, idle_seconds?, max_seconds?, path?}: the owned
-/// background job gives its identity, its end, its run time and its output file (bash{job=,
+/// background job gives its identity, its end, its run time and its output file (run{job=,
 /// status_only=true}); the log at `path`, else that file, is read for match and fail. Progress
 /// counts only as the integer that the `progress` regex captures, and only when it grows.
 fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Value {
@@ -6346,7 +6343,7 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     }
 }
 
-/// bash{job=, wait=, status_only=true}: the job's state; it stays the job's owner's to read.
+/// run{job=, wait=, status_only=true}: the job's state; it stays the job's owner's to read.
 fn job_status(c: Call, id: Value, wait: ?f64) LuaFailure!Value {
     const ev = c.ev;
     const bash_args = try new_table(ev);
@@ -7036,7 +7033,7 @@ fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     }
     const rm_cmd = try format_remove_cmd(ev.arena, ex_paths[0..ex_len]);
 
-    // Execute via tools.bash (background=true, then wait up to 30 s) so admission,
+    // Execute via the shell tool (background=true, then wait up to 30 s) so admission,
     // policy/bash.zig file_actions + rm_lock, role rules, sandbox and job promotion apply.
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", rm_cmd);
@@ -7910,7 +7907,8 @@ fn git_list(ev: *Eval, t: TableId, name: []const u8) LuaFailure![]const []const 
 }
 
 /// Every form but blame, audit and symbols: one call of the host tool git_state with the
-/// checked fields. git{} gives the field text of its JSON result; git_data{} the decoded table.
+/// checked fields. git{} gives the field text of its JSON result; structured=true the decoded
+/// table.
 fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
     const r = try c.call_tool("git_state", value.table_value(t), true);

@@ -4383,7 +4383,7 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
-            .{ slot.call.name, slot.call.name },
+            .{ slot.call.name, Catalog.shown_name(slot.call.name) },
         ), .is_error = true };
         slot.refused = true;
         return false;

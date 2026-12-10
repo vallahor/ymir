@@ -372,7 +372,7 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
             try w.print("disk_free{{path={f}}}", .{std.json.fmt(p, .{})})
         else
             try w.writeAll("disk_free{}"),
-        .list_dir => |f| try w.print("ls{{path={f}}}", .{std.json.fmt(f.path, .{})}),
+        .list_dir => |f| try w.print("grep{{path={f}}}", .{std.json.fmt(f.path, .{})}),
         .grep => |g| {
             try w.print(
                 "grep{{pattern={f}, path={f}",
@@ -387,9 +387,9 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
             try w.writeByte('}');
         },
         .find_files => |f| {
-            try w.print("find{{path={f}", .{std.json.fmt(f.path, .{})});
+            try w.print("grep{{path={f}", .{std.json.fmt(f.path, .{})});
             if (f.glob) |glob| {
-                try w.print(", pattern={f}", .{std.json.fmt(glob, .{})});
+                try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
             }
             try w.writeByte('}');
         },
@@ -1128,7 +1128,7 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     const ls_dir = try classify(arena, .{ .command = "ls server/src" });
     try testing.expectEqualStrings("server/src", ls_dir.native.list_dir.path);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use ls{path=\"server/src\"}",
+        "hint: ran natively; next time use grep{path=\"server/src\"}",
         try format_native_hint(arena, ls_dir.native),
     );
 
@@ -1154,7 +1154,7 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     try testing.expectEqualStrings("server/src", find_plan.native.find_files.path);
     try testing.expectEqualStrings("*.zig", find_plan.native.find_files.glob.?);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use find{path=\"server/src\", pattern=\"*.zig\"}",
+        "hint: ran natively; next time use grep{path=\"server/src\", glob=\"*.zig\"}",
         try format_native_hint(arena, find_plan.native),
     );
 }

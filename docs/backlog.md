@@ -72,7 +72,7 @@ Last update: 2026-11-23.
 ## Tooling and housekeeping
 
 - **AST search, declarative rules, and impact measurement** (M). Add native Zig Tree-sitter structural
-  search under `server/src/syntax/` (exposed as `scout{op="ast"}` and codemode `ast_search{}` with
+  search under `server/src/syntax/` (exposed as the scout `ast` op and codemode `ast_search{}` with
   S-expression queries, `inside`/`not_inside`/`any`/`all`, and literal pre-filtering) and declarative
   project rules (`.ymir/rules/*.zon` with actionable replacement guidance, companion shortcut bans, and
   no inline suppressions). Wire per-file rule checks into `check{paths={...}}`

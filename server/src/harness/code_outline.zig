@@ -21,8 +21,9 @@ const INPUT_BYTES_MAX = 4 << 20;
 pub const NAME = "code_outline";
 pub const DESCRIPTION =
     "Data side of structured grep items (the enclosing declaration and the kind of" ++
-    " each {path, line, col}), of refs{} (refs={name, paths}) and of where{} (wher" ++
-    "e={text, hits=[{path, line}], max}). Use grep{...} or query{from=\"refs\", ...}.";
+    " each {path, line, col}), of reference queries (refs={name, paths}) and of te" ++
+    "xt lookups (where={text, hits=[{path, line}], max}). Use grep{...} or query{fr" ++
+    "om=\"refs\", ...}.";
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"" ++
     "type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"ty" ++

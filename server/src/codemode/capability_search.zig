@@ -104,12 +104,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "tail?, match?, region?, symbol?, outline?}",
         .example = "text(read{path=\"src/main.zig\", offset=1, limit=80})",
         .tags = &.{
-            "file",   "cat",  "head",    "tail", "view", "source", "symbol", "outline",
-            "region", "json", "jsonl",   "batch",
+            "file",   "cat",  "head",  "tail",  "view", "source", "symbol", "outline",
+            "region", "json", "jsonl", "batch",
         },
         .args = &.{
-            "path",   "paths",   "qid",     "offset", "limit", "whole", "lines",
-            "json",   "jsonl",   "tail",    "match",  "region", "symbol", "outline",
+            "path", "paths", "qid",  "offset", "limit",  "whole",  "lines",
+            "json", "jsonl", "tail", "match",  "region", "symbol", "outline",
         },
     },
     .{
@@ -151,7 +151,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "text(read{paths=g.qid})",
         .tags = &.{ "search", "rg", "find", "ls", "list", "match", "regex", "text", "files" },
         .args = &.{
-            "pattern", "path",  "glob", "ext",     "regex", "case",
+            "pattern", "path",  "glob",    "ext",   "regex", "case",
             "count",   "limit", "context", "depth",
         },
     },
@@ -967,7 +967,7 @@ fn test_catalog() [BUILTIN_CAPABILITIES.len + 3]CapabilityEntry {
         .kind = .plugin,
         .summary = "Run project custom style lint checks via plugin.",
         .signature = "lint_plugin{paths}",
-        .example = "tools.lint_plugin{paths={\"src\"}}",
+        .example = "lint_plugin{paths={\"src\"}}",
         .tags = &.{ "lint", "style", "custom" },
         .args = &.{"paths"},
     };

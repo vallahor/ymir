@@ -21,6 +21,7 @@ const Document = @import("../wire/document.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 const git_ops = @import("../git/ops.zig");
 const forge_helpers = @import("../codemode/forge_helpers.zig");
+const codemode_catalog = @import("../codemode/catalog.zig");
 const Policy = check_module.Policy;
 
 pub const Error = std.mem.Allocator.Error;
@@ -688,10 +689,13 @@ fn needs_posix_quote(word: []const u8) bool {
 
 /// `run{...} (bash git push)`: the call, then its tool and its command or path.
 fn call_text(arena: std.mem.Allocator, literal: LiteralCall, tool: []const u8) Error![]const u8 {
-    const display = literal.display_name orelse literal.name;
+    // The script's names: the shell tool is run{}, named once.
+    const display = literal.display_name orelse codemode_catalog.shown_name(literal.name);
     const what = try argument_text(arena, literal.args);
     if (what.len == 0) return arena.print("{s}{{...}}", .{display});
-    return arena.print("{s}{{...}} ({s} {s})", .{ display, tool, what });
+    const shown = codemode_catalog.shown_name(tool);
+    if (std.mem.eql(u8, shown, display)) return arena.print("{s}{{...}} ({s})", .{ display, what });
+    return arena.print("{s}{{...}} ({s} {s})", .{ display, shown, what });
 }
 
 /// The `command` argument, else the `cmd` or `path` argument, else empty.
@@ -1460,7 +1464,6 @@ test "policy_prerun: bare bash and run hit inline-code refusal and bash policy r
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\bash{command="python3 -c 'print(1)'"}
         \\run{command="python3 -c 'print(2)'"}
         \\run{cmd="python3 -c 'print(3)'"}
         \\run{argv={"python3", "-c", "print(4)"}}
@@ -1470,7 +1473,7 @@ test "policy_prerun: bare bash and run hit inline-code refusal and bash policy r
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
-    try testing.expectEqual(@as(usize, 5), calls.len);
+    try testing.expectEqual(@as(usize, 4), calls.len);
 
     var policy = try Policy.load(
         testing.allocator,
@@ -1480,13 +1483,13 @@ test "policy_prerun: bare bash and run hit inline-code refusal and bash policy r
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    try testing.expectEqual(@as(usize, 5), result.refused.len);
-    for (result.refused[0..4]) |item| {
+    try testing.expectEqual(@as(usize, 4), result.refused.len);
+    for (result.refused[0..3]) |item| {
         try testing.expectEqualStrings("bash", item.call.tool);
         try testing.expectEqual(action.Layer.inline_code, item.outcome.verdict.layer);
     }
-    try testing.expectEqualStrings("bash", result.refused[4].call.tool);
-    try testing.expect(std.mem.find(u8, result.text, "run{...} (bash ") != null);
+    try testing.expectEqualStrings("bash", result.refused[3].call.tool);
+    try testing.expect(std.mem.find(u8, result.text, "run{...} (git push origin main)") != null);
     try testing.expect(std.mem.find(u8, result.text, "deny exec git push *") != null);
 }
 

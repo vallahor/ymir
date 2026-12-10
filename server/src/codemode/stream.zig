@@ -3,7 +3,7 @@
 //! The deltas of a codemode call's arguments come in as the model writes them. `Decoder` turns
 //! the JSON `{"code":"..."}` into the script text as it arrives; another shape (another key, a
 //! key before `code`) gives no early start, and the call runs at its end as before. At each new
-//! line the prefix of the script up to that line is parsed; when it parses, each `tools.NAME{...}`
+//! line the prefix of the script up to that line is parsed; when it parses, each `NAME{...}`
 //! call with literal arguments to a read tool starts at once, after the gate. Every call with an
 //! effect (writes, processes, agents) is held: it waits for the end of the arguments, where the
 //! whole script is parsed, checked and run once. The run takes the result of a started read for
@@ -957,8 +957,8 @@ fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
 const testing = std.testing;
 // reference: src/codemode/prefetch_bench_test.odin:11
 test "reference contract: parse the prefetch workload" {
-    const source = "local p=\"src/\" .. \"main.odin\"; text(tools.read{path=p});" ++
-        " text(tools.grep{path=\"src\",pattern=\"proc\"})";
+    const source = "local p=\"src/\" .. \"main.odin\"; text(read{path=p});" ++
+        " text(grep{path=\"src\",pattern=\"proc\"})";
     const rounds = 1000;
     const gpa = testing.allocator;
     var parser: Parser = undefined;
@@ -1064,9 +1064,9 @@ test "reference contract: prefetch schema misses" {
         .effect = .read,
     }};
     const cases = [_][]const u8{
-        "tools.read{pth=\"a\"}",
-        "tools.read{path=\"a\",ignored=1}",
-        "tools.read{limit=1}",
+        "read{pth=\"a\"}",
+        "read{path=\"a\",ignored=1}",
+        "read{limit=1}",
         "git{dir=\"a\",cwd=\"b\"}",
     };
     const gpa = testing.allocator;
@@ -1219,7 +1219,7 @@ test "ledger prefetch: AST boundaries" {
     }
     const left: [80]u8 = @splat('(');
     const right: [80]u8 = @splat(')');
-    const deep = left ++ "tools.read{path=\"a\"}" ++ right;
+    const deep = left ++ "read{path=\"a\"}" ++ right;
     for ([_][]const u8{ &oversized, &too_many_nodes, deep }) |source| {
         try expect_prefetch_sites(&parser, source, &.{});
     }

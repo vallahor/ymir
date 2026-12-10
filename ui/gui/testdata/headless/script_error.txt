@@ -4,9 +4,9 @@ density 1
 size 1400 900
 call start_turn "run a script that fails"
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
-agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"lua1","name":"codemode","arguments":{"code":"local p='a'\nlocal ok=tools.edit{path=p, old=[=[x]=]\nlocal d=1\ntext(d)"}}],"timestamp":1761700001000}}
-agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local p='a'\nlocal ok=tools.edit{path=p, old=[=[x]=]\nlocal d=1\ntext(d)"}}
-agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"[syntax error: no code ran]\n[string \"codemode\"]:3: unexpected symbol near 'local'\nhint: the { that opens at line 2 (tools.edit{) is not closed before the error: close it with }.\n     2 | local ok=tools.edit{path=p, old=[=[x]=]\n>    3 | local d=1"}],"details":{"calls":0,"error_line":3,"open_line":2}},"isError":true}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"lua1","name":"codemode","arguments":{"code":"local p='a'\nlocal ok=edit{path=p, old=[=[x]=]\nlocal d=1\ntext(d)"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local p='a'\nlocal ok=edit{path=p, old=[=[x]=]\nlocal d=1\ntext(d)"}}
+agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"[syntax error: no code ran]\n[string \"codemode\"]:3: unexpected symbol near 'local'\nhint: the { that opens at line 2 (edit{) is not closed before the error: close it with }.\n     2 | local ok=edit{path=p, old=[=[x]=]\n>    3 | local d=1"}],"details":{"calls":0,"error_line":3,"open_line":2}},"isError":true}
 call end_turn
 click "local p='a'"
 wait "=text"

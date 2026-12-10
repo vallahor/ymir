@@ -1,4 +1,4 @@
-//! The recorded codemode golden: 60 scripts with the text and the calls the codemode
+//! The recorded codemode golden: 48 scripts with the text and the calls the codemode
 //! evaluator must give on one fake catalog. Every case runs, and any other text or calls is a
 //! failure: a helper that is missing fails its case, nothing is skipped. The diffs and the
 //! counts go to the metric file (metric.zig). A case whose recording depends on the old
@@ -1029,17 +1029,17 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         );
         // These signature cases have no catalog entries to describe.
         const tools: []const Tool = switch (number) {
-            18 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
-            56 => &.{}, // reference: src/native_eval/native_eval_test.odin:893
+            13 => &.{}, // reference: src/native_eval/native_eval_test.odin:313
+            44 => &.{}, // reference: src/native_eval/native_eval_test.odin:893
             else => try tools_of(arena, row.catalog),
         };
         var fake: Fake = .{ .arena = arena, .tools = tools, .files = row.files };
-        fake.process = number >= 57 and number <= 59;
+        fake.process = number >= 45 and number <= 47;
         // The host of process_test.odin also has the tool test_run.
         if (fake.process) fake.tools = try with_test_run(arena, fake.tools);
         // With a ready coordinator the wait alias calls the catalog mail tool.
         // reference: src/native_eval/native_eval_test.odin:377
-        var desk: Desk = .{ .fake = &fake, .native_wait = number == 34 or number == 52 };
+        var desk: Desk = .{ .fake = &fake, .native_wait = number == 25 or number == 40 };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,
@@ -1051,15 +1051,12 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         // The library root hint of signature() postdates the goldens; the reference's golden
         // test removes it in the same way (native_eval_test.odin, P898).
         const text = try std.mem.replaceOwned(u8, arena, result.text, root_signature.HINT, "");
-        if (number == 43) {
+        if (number == 32) {
             // The wrapper checks also pin the result type. The public git helpers call the
             // host tool git_state.
             for ([_][]const u8{
-                "o2 true string read result",
-                "g2 true string git_state result 10",
-                "g4 true string git_state result 11",
-                "d1 true table git_state result 13 | {\"args\":{\"paths\":[\"a\",\"b\"]," ++
-                    "\"rev\":\"r\"},\"items\":[1,2],\"text\":\"git_state result 13\"}",
+                "g2 true string git_state result 6",
+                "g4 true string git_state result 7",
                 "l5 true table table | [1,2]",
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
             }) |want| try testing.expect(has(text, want));
@@ -1081,32 +1078,9 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         }
     }
     try metric.line("vm_golden: {d} passed, {d} failed, of {d}", .{ passed, failed, number });
-    try testing.expectEqual(@as(u32, 60), number);
+    try testing.expectEqual(@as(u32, 48), number);
     try testing.expectEqual(@as(u32, 0), failed);
     try testing.expectEqual(number, passed);
-}
-
-// reference: src/native_eval/native_eval_test.odin:308
-test "codemode vm_golden: an uncaught replace_all read error names the script line" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
-    var desk: Desk = .{ .fake = &fake };
-    var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(),
-        \\text(false)
-        \\text(replace_all{find='x', with='y', paths={'gone.txt'}, dry=true})
-    , golden_options(&stop, &desk));
-    try testing.expect(result.failed);
-    try testing.expect(has(
-        result.text,
-        "[string \"codemode\"]:2: replace_all: gone.txt: no such file",
-    ));
-    try testing.expectEqualStrings(
-        "read {\"byte\":0,\"path\":\"gone.txt\",\"whole\":true}\n",
-        fake.calls.items,
-    );
 }
 
 test "codemode vm_golden: a missing helper fails the comparison" {

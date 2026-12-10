@@ -1229,17 +1229,16 @@ fn prerun_refusal(
 
 /// The tool order of ALL_TOOLS and TOOL_CATALOG, as the model reads it.
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
-    .{ "read", 0 },          .{ "write", 1 },         .{ "edit", 2 },
-    .{ "bash", 3 },          .{ "grep", 4 },          .{ "find", 5 },
-    .{ "ls", 6 },            .{ "ask_user", 7 },
-    .{ "decisions", 9 },     .{ "codemode", 10 },     .{ "msg", 12 },
-    .{ "claim", 13 },        .{ "plan", 14 },         .{ "read_link", 15 },
-    .{ "consult", 16 },      .{ "checkpoint", 17 },   .{ "rewind", 18 },
-    .{ "check", 19 },        .{ "lsp", 20 },          .{ "skill", 21 },
-    .{ "test_run", 22 },     .{ "git_state", 23 },    .{ "code_outline", 24 },
-    .{ "search_index", 25 }, .{ "lesson_store", 26 }, .{ "proc_stack", 27 },
-    .{ "db_query", 29 },     .{ "coord", 30 },        .{ "reload_settings", 31 },
-    .{ "powershell", 3 },
+    .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
+    .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
+    .{ "ls", 6 },            .{ "ask_user", 7 },         .{ "decisions", 9 },
+    .{ "codemode", 10 },     .{ "msg", 12 },             .{ "claim", 13 },
+    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "consult", 16 },
+    .{ "checkpoint", 17 },   .{ "rewind", 18 },          .{ "check", 19 },
+    .{ "lsp", 20 },          .{ "skill", 21 },           .{ "test_run", 22 },
+    .{ "git_state", 23 },    .{ "code_outline", 24 },    .{ "search_index", 25 },
+    .{ "lesson_store", 26 }, .{ "proc_stack", 27 },      .{ "db_query", 29 },
+    .{ "coord", 30 },        .{ "reload_settings", 31 }, .{ "powershell", 3 },
 });
 
 /// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
@@ -1473,8 +1472,8 @@ fn resume_run(
             code_bytes,
         ),
     };
-    const tools = try script_tools(arena, catalog);
-    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
+    const catalog_tools = try script_tools(arena, catalog);
+    if (try static_check.check(arena, &parser.ast, catalog_tools)) |problems| {
         return keep_refused(
             arena,
             slot,
@@ -1486,11 +1485,11 @@ fn resume_run(
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try prerun_refusal(arena, check, calls, tools);
+        const refused = try prerun_refusal(arena, check, calls, catalog_tools);
         if (refused.len > 0) return keep_refused(arena, slot, k, "", refused, ready.source.len);
     }
-    const names = try arena.alloc([]const u8, tools.len);
-    for (tools, names) |tool, *name| name.* = tool.name;
+    const names = try arena.alloc([]const u8, catalog_tools.len);
+    for (catalog_tools, names) |tool, *name| name.* = tool.name;
     if (try name_check.check(arena, &parser.ast, &k.ev.o, k.ev.globals, names)) |problem| {
         return keep_refused(
             arena,
@@ -1807,9 +1806,9 @@ pub fn stream_run(
 ) Allocator.Error!void {
     // Stream.destroy reads it also when the run ends before `s` is set.
     s.kept = null;
-    const tools = try script_tools(arena, catalog);
-    const names = try arena.alloc([]const u8, tools.len);
-    for (tools, names) |tool, *name| name.* = tool.name;
+    const catalog_tools = try script_tools(arena, catalog);
+    const names = try arena.alloc([]const u8, catalog_tools.len);
+    for (catalog_tools, names) |tool, *name| name.* = tool.name;
     s.* = .{
         .runner = .{
             .arena = arena,
@@ -1874,14 +1873,6 @@ fn stream_verdict(
     batch: engine.StreamGate.Batch,
 ) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
-    // A statement that names async or await does not run; the statements before it ran.
-    if (name_check.async_use(batch.tree, batch.first_node)) |use| {
-        s.stop_line = source_lines(batch.tree.source);
-        return .{ .stop = try arena.print(
-            hint_module.NATIVE_ASYNC_ERROR ++ " ({s} at line {d})",
-            .{ use.what, use.line },
-        ) };
-    }
     // The whole source came: the check before the run sees all its statements before the
     // next one runs.
     if (batch.ended and !s.whole_checked) {
@@ -2319,8 +2310,8 @@ pub fn gate_check(
     return (try gate_check_path(ev, tool_name, args_json)).refused;
 }
 
-/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
-/// text, or null when the call may go on.
+/// git{} (text and structured): one gate check of tool git_state with the call's fields; the
+/// refusal text, or null when the call may go on.
 pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_state", args_json);
 }
@@ -2455,8 +2446,8 @@ pub fn finish_git_effect(ev: *Eval, call_idx: u32, failed: bool) void {
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
-/// coordination verbs as tools.coord{verb, fields}; decision as the plan tool call it makes
-/// (tools.plan{action, fields}); the other helpers that act as the tool of their name. The
+/// coordination verbs as the coord tool call {verb, fields}; decision as the plan tool call it
+/// makes ({action, fields}); the other helpers that act as the tool of their name. The
 /// refusal text, or null when the call may go on.
 fn coordination_refusal(
     ev: *Eval,
@@ -2782,7 +2773,7 @@ fn effects_cap(
 }
 
 /// command run by the bash tool, as data: its text and exit code. A refused or failed call
-/// raises its error, as tools.bash does.
+/// raises its error, as run{} does.
 fn effects_process(
     context: *anyopaque,
     arena: Allocator,
@@ -3080,7 +3071,7 @@ fn remember_text(
     });
 }
 
-/// tools.wait, subagent.wait and tools.read_mail: ids (or id, run) wait for those subagents;
+/// wait{}, subagent.wait and read_mail{}: ids (or id, run) wait for those subagents;
 /// else the next mail through the wait helper without a trace row, because a mail wait changes
 /// no file. A number is the seconds; nil gives no fields.
 fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -3147,8 +3138,6 @@ fn wait_for_mail(ev: *Eval, target: FuncId, fields: Value) LuaFailure![]const Va
     };
     return eval.call_function(ev, target, &.{fields});
 }
-
-
 
 /// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
 fn entry_helpers(ev: *Eval) LuaFailure!void {
@@ -3259,8 +3248,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 /// The expect= field of a helper's named arguments ("ok" when none), and the arguments the
-/// helper takes: without a text expect= and without always=. A number expect= is a field of
-/// replace_all and edit_files and stays.
+/// helper takes: without a text expect= and without always=.
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
@@ -3335,7 +3323,7 @@ fn entry_miss(
         .value = is_value,
         .name = name,
         .text = try runner.arena.print("{s} {s} (expected {s})", .{
-            name,
+            catalog_module.shown_name(name),
             if (failed) "failed" else "passed",
             if (form.expect == .ok) "ok" else "fail",
         }),
@@ -3536,14 +3524,14 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const more = lib.arg(args, 2);
     var structured: ?bool = null;
     if (runner.helper_call and options.kind == .table) {
-        // A helper's own call: tools.NAME(args, {structured=true, expect="any"}).
+        // A helper's own call: NAME(args, {structured=true, expect="any"}).
         structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
         const expect_value = value.raw_get_str(&ev.o, options.u.t, "expect");
         try read_expect(ev, tool.name, expect_value, &form);
     } else {
         structured = try call_options(ev, tool.name, options, more, &form);
     }
-    // tools.NAME{{structured=true}}: the one list item is the options table.
+    // NAME{{structured=true}}: the one list item is the options table.
     if (structured == null and options.kind == .nil and object_table(ev, fields) and
         value.raw_len(&ev.o, fields.u.t) == 1)
     {
@@ -3592,7 +3580,8 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     if (fields.kind == .table) {
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
-    // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
+    // The check helper forwards a non-table argument unchanged (reference: the old Odin tools
+    // module, line 946).
     const scalar_check = runner.helper_call and given.kind != .nil and given.kind != .table and
         std.meta.stringToEnum(enum { check }, tool.name) != null;
     const args_json = if (scalar_check)
@@ -5055,53 +5044,6 @@ fn read_page(ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!help
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     return Link.read_page(&link, ev.arena, path, first, byte);
 }
-
-
-
-
-/// A file helper over its argument table: its error raises, its result is a table.
-fn file_helper(
-    ev: *Eval,
-    args: []const Value,
-    comptime helper: *const fn (
-        Allocator,
-        file_helpers.Files,
-        std.json.Value,
-    ) LuaFailure!file_helpers.Outcome,
-    usage: []const u8,
-) LuaFailure![]const Value {
-    const fields = lib.arg(args, 0);
-    const raise = if (helper == file_helpers.replace_all) eval.throw else eval.throw_at_caller;
-    if (fields.kind != .table) return raise(ev, usage);
-    if (helper == file_helpers.edit_files) {
-        const paths = value.raw_get_str(&ev.o, fields.u.t, "paths");
-        if (paths.kind == .table and value.raw_len(&ev.o, paths.u.t) > 0 and
-            json.is_object(&ev.o, paths.u.t)) return raise(ev, file_helpers.PATHS_MIXED);
-    }
-    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
-    const parsed = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        ev.arena,
-        encoded,
-        .{},
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return raise(ev, usage),
-    };
-    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
-    const outcome = try helper(ev.arena, link.files(helper == file_helpers.replace_all), parsed);
-    if (outcome.failed) {
-        // An uncaught read error names the script call. pcall gets the helper's text.
-        if (outcome.read_error and ev.protected == 0) {
-            return eval.throw_at_caller(ev, outcome.text);
-        }
-        return raise(ev, outcome.text);
-    }
-    const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
-    if (result.kind != .table) return lib.ret1(ev, result);
-    return lib.ret1(ev, helpers.text_result(ev, result.u.t));
-}
-
 /// outcome(): the details of the last call as a table, json.null when it had none, nil before
 /// any call. outcome(r): the outcome field of table r.
 fn lua_outcome(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -6137,7 +6079,7 @@ fn claim_without_scheduler(ev: *Eval, args_json: []const u8) LuaFailure {
     return tool_error(ev, "claim", text.items);
 }
 
-/// Claim is a write through the same gate and call record as tools.claim.
+/// Claim is a write through the same gate and call record as the claim tool.
 fn lua_claim(ev: *Eval, runner: *Runner, given: Value) LuaFailure![]const Value {
     const name = @tagName(helpers.Helper.claim);
     const fields = try helpers.claim_args(ev, given) orelse
@@ -6456,7 +6398,7 @@ fn start_catalog(
     line: u32,
     wait_scope: ?catalog_module.WaitScope,
 ) Allocator.Error!CatalogJob {
-    // tools.ymir_plan and the other old names: refused with the new name, before the gate.
+    // ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .ready = .{
         .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
         .failed = true,
@@ -6716,7 +6658,7 @@ fn give_result(
             .text = try runner.arena.print(
                 "{s} {s} (expected {s})",
                 .{
-                    name,
+                    target.shown(),
                     if (result.failed) "failed" else "passed",
                     if (form.expect == .ok) "ok" else "fail",
                 },
@@ -7250,15 +7192,16 @@ fn call_path(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8
     return if (path == .string) path.string else "";
 }
 
-/// "edit a.txt ok", "bash exit 0".
+/// "edit a.txt ok", "run exit 0".
 fn ran_line(w: *std.ArrayList(u8), arena: Allocator, call: Call) Allocator.Error!void {
     const outcome = if (call.failed) "failed" else if (std.mem.eql(
         u8,
         call.name,
         "bash",
     )) "exit 0" else "ok";
-    if (call.what.len == 0) return w.print(arena, "{s} {s}", .{ call.name, outcome });
-    return w.print(arena, "{s} {s} {s}", .{ call.name, call.what, outcome });
+    const shown = catalog_module.shown_name(call.name);
+    if (call.what.len == 0) return w.print(arena, "{s} {s}", .{ shown, outcome });
+    return w.print(arena, "{s} {s} {s}", .{ shown, call.what, outcome });
 }
 
 /// "already ran: ..." for the calls that ended: each up to RAN_MAX; past it the calls per
@@ -7288,7 +7231,7 @@ fn ran_list(arena: Allocator, calls: []const Call) Allocator.Error![]const u8 {
                 if (call.failed) failed += 1 else ok += 1;
             }
             if (x > 0) try w.appendSlice(arena, "; ");
-            try w.appendSlice(arena, name);
+            try w.appendSlice(arena, catalog_module.shown_name(name));
             if (ok > 0) try w.print(
                 arena,
                 " {d} {s}",
@@ -7331,15 +7274,15 @@ fn part(
     try w.appendSlice(arena, body);
 }
 
-/// The names `tools.NAME` may use.
+/// The catalog tool names a script may call.
 fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []const u8 {
-    const tools = try script_tools(arena, catalog);
-    const names = try arena.alloc([]const u8, tools.len);
-    for (tools, names) |tool, *name| name.* = tool.name;
+    const catalog_tools = try script_tools(arena, catalog);
+    const names = try arena.alloc([]const u8, catalog_tools.len);
+    for (catalog_tools, names) |tool, *name| name.* = tool.name;
     return names;
 }
 
-/// Returns a per-session deduped bash wrapper nudge for a `tools.bash` args JSON object, or "".
+/// Returns a per-session deduped bash wrapper nudge for a `run{}` args JSON object, or "".
 fn bash_wrapper_nudge_once(
     arena: Allocator,
     store: *SessionStore,
@@ -7640,7 +7583,10 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
                 try part(
                     &w,
                     arena,
-                    try arena.print("tool error: {s}", .{runner.failed_tool}),
+                    try arena.print(
+                        "tool error: {s}",
+                        .{catalog_module.shown_name(runner.failed_tool)},
+                    ),
                     runner.err,
                 );
             } else {
@@ -8917,9 +8863,9 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     if (shell_fn.kind != .function) return eval.throw(ev, "run: shell tool is not available");
 
     const RUN_FIELDS = [_][]const u8{
-        "cmd",     "command", "argv", "cwd",         "dir",         "env",
-        "timeout", "background", "job", "wait",      "kill",        "status_only",
-        "expect",  "always",  "structured",
+        "cmd",     "command",    "argv",       "cwd",  "dir",  "env",
+        "timeout", "background", "job",        "wait", "kill", "status_only",
+        "expect",  "always",     "structured",
     };
     const RUN_FIELDS_TEXT =
         "cmd, command, argv, cwd, timeout, background, job, wait, kill, status_only, dir, env";

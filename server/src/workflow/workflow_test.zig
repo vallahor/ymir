@@ -441,7 +441,7 @@ test "workflow replay: divergence wakes owner with decide call and cancel fails"
     );
 }
 
-test "workflow sandbox: tools.bash is unknown global and busy loop hits budget" {
+test "workflow sandbox: run is unknown global and busy loop hits budget" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -451,11 +451,11 @@ test "workflow sandbox: tools.bash is unknown global and busy loop hits budget" 
         "yw_000000000000006a",
         "session:s1",
         "no-tools",
-        "return tools.bash{command='echo hi'}",
+        "return run{cmd='echo hi'}",
     );
     const idx1 = try s.start(wf_tools);
     try testing.expectEqual(run_module.State.failed, s.actor.get(idx1).state);
-    try testing.expect(std.mem.find(u8, s.actor.get(idx1).@"error", "tools") != null);
+    try testing.expect(std.mem.find(u8, s.actor.get(idx1).@"error", "run") != null);
 
     const wf_loop = try make_workflow(
         "yw_000000000000006b",

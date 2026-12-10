@@ -900,7 +900,7 @@ test "inline code: a script that a here-doc of the same command writes and runs"
     defer arena_state.deinit();
     const context: Context = .{ .io = testing.io, .cwd = NO_PROJECT };
     // Each refusal names the one rewrite across files.
-    const form = "edit_files{glob=..., steps={{find=..., with=..., regex=true, kinds={\"code\"}}}}";
+    const form = EDIT_FILES_FORM;
     for (scripts) |script| {
         const named = (try refusal(arena_state.allocator(), context, script)).?;
         try testing.expect(std.mem.find(u8, named, form) != null);

@@ -1459,10 +1459,10 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
     try expect_facts(other.text, "(no output)\n[exit 1 · ", "]\n");
     // A codemode call given to bash: the hint names the codemode tool.
     const lua = fixture.bash_as(
-        \\{"command":"tools.read{path=x}"}
+        \\{"command":"read{path=x}"}
     , .direct);
     try testing.expect(lua.failed);
-    try testing.expect(std.mem.endsWith(u8, lua.text, "]\nhint: tools.NAME{...} is Lua: run " ++
+    try testing.expect(std.mem.endsWith(u8, lua.text, "]\nhint: NAME{...} is Lua: run " ++
         "it with the codemode tool, not bash.\n"));
     // A limit that is not a number above 0 is the default, not an error.
     for ([_][]const u8{
@@ -1536,8 +1536,8 @@ test "harness bash: a background job is started, read and killed" {
     try testing.expect(std.mem.startsWith(u8, started.text, "started background job b1 (pid "));
     const path = try job_file(started.text);
     try testing.expectEqualStrings(
-        "\nbash{job=\"b1\"} gives its state and output tail, bash{job=\"b1\", wait=60} waits " ++
-            "up to 60 s for its end, bash{job=\"b1\", kill=true} ends it. It has no timeout. " ++
+        "\nrun{job=\"b1\"} gives its state and output tail, run{job=\"b1\", wait=60} waits " ++
+            "up to 60 s for its end, run{job=\"b1\", kill=true} ends it. It has no timeout. " ++
             "It ends with the session.\n",
         started.text[std.mem.find(u8, started.text, path).? + path.len ..],
     );
@@ -2331,7 +2331,7 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         try arena.print("cap/m{d:0>2}.py", .{index}),
         "def f():\n    hit = 1\n    hit = 2\n    hit = 3\n",
     );
-    const where = "hint: codemode where{text=";
+    const where = "hint: codemode grep{pattern=";
     const cases = [_]GrepCase{
         .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src\"}", .want = &.{
             "helper · src/a.odin:7-9 · 3 lines\n",
@@ -2392,7 +2392,7 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         },
         .{
             .args = "{\"pattern\":\"hit = 1\",\"path\":\"cap\",\"literal\":true}",
-            .want = &.{ "\n  2,ref,f,hit = 1\n", where ++ "\"hit = 1\"}" },
+            .want = &.{ "\n  2,ref,f,hit = 1\n", where ++ "\"hit = 1\", regex=false}" },
             .not = &.{},
         },
         .{
@@ -4168,7 +4168,7 @@ fn reference_bg_start(fixture: *Fixture, args: []const u8, timed: bool) ![]const
     try testing.expectEqualStrings("running", try background_detail(arena, result, "state"));
     const id = try background_detail(arena, result, "job");
     for ([_][]const u8{ "}", ", wait=60}", ", kill=true}" }) |suffix| {
-        const want = try arena.print("bash{{job=\"{s}\"{s}", .{ id, suffix });
+        const want = try arena.print("run{{job=\"{s}\"{s}", .{ id, suffix });
         try expect_reference_contains(result.text, want);
     }
     try testing.expect(std.mem.find(u8, result.text, "%!(") == null);
@@ -4927,7 +4927,7 @@ test "bash job: a read of a running job is one line" {
     try testing.expect(std.mem.find(
         u8,
         ref_running.text,
-        "[a call waits at most 270 s: call bash{job=\"b1\", wait=N} again]\n",
+        "[a call waits at most 270 s: call run{job=\"b1\", wait=N} again]\n",
     ) != null);
 
     // End the job cleanly.

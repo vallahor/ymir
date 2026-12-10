@@ -953,7 +953,6 @@ test "codemode reference: structured grep adds the enclosing definition" {
     try testing.expectEqualStrings("target\n3\ntarget\n1\n3\nmain.c", result.text);
 }
 
-
 fn reference_explore_files(project: *ReferenceProject) !void {
     try project.write("src/a/a.odin", "package a\n\nadd_two :: proc(n: int) -> int {\n" ++
         "\treturn n * 2\n}\n");
@@ -1250,28 +1249,6 @@ test "codemode reference: missing read path spelling" {
     const got = std.mem.trim(u8, result.text, " \t\r\n");
     try testing.expectEqualStrings("src/gui/app_md_view.odin", got);
     try testing.expect(!result.is_error);
-}
-
-// reference: src/agent_core/tool_catalog_test.odin:232
-test "codemode reference: removed explore and scout tools" {
-    var project: ReferenceProject = undefined;
-    try project.init(.read_only);
-    defer project.deinit();
-    try project.start();
-    defer project.session.deinit();
-    for ([_][]const u8{ "explore", "scout" }) |name| {
-        const direct = project.session.tools().run(project.memory.allocator(), .{
-            .id = "",
-            .name = name,
-            .args_json = "{}",
-        }, &project.stop);
-        try reference_contains(direct.text, "no tool");
-        try testing.expect(direct.is_error);
-    }
-    const nested_explore = try project.run("removed-explore", "return explore{}", false);
-    try testing.expect(nested_explore.is_error);
-    const nested_scout = try project.run("removed-scout", "return scout{path='.'}", false);
-    try testing.expect(nested_scout.is_error);
 }
 
 // reference: src/agent_core/tool_catalog_test.odin:147
@@ -1648,7 +1625,6 @@ fn reference_tool_until(
 test "codemode reference: finite corpus" {
     try reference_finite_corpus(null);
 }
-
 
 // reference: src/agent_core/scout_host_test.odin:44
 test "ledger harness reference: scout admits a configured library root" {
@@ -4783,7 +4759,7 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     try testing.expect(std.mem.find(u8, next.text, hint) == null);
 }
 
-test "session catalog: a refused tools.bash shows the sandbox hint in codemode" {
+test "session catalog: a refused run{} shows the sandbox hint in codemode" {
     // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -5059,7 +5035,7 @@ test "session catalog: a hidden path's grant card in native bash: allow, then de
     try grant_case(.native);
 }
 
-test "session catalog: a hidden path's grant card in codemode tools.bash: allow, then deny" {
+test "session catalog: a hidden path's grant card in codemode run{}: allow, then deny" {
     try grant_case(.codemode);
 }
 
@@ -6163,8 +6139,8 @@ test "reference: project notes describe only their project and give hints once" 
         true,
         .{},
     ));
-    const first = try with.run("t_notes_failure", "local ok = pcall(tools.bash, " ++
-        "{command='echo E42; exit 3'}); " ++
+    const first = try with.run("t_notes_failure", "local ok = pcall(run, " ++
+        "{cmd='echo E42; exit 3'}); " ++
         "text(ok and 'ran' or 'failed')", false);
     try testing.expect(std.mem.find(u8, first.text, "failed") != null);
     try testing.expectEqual(1, std.mem.count(u8, first.text, "hint: run make cache first"));

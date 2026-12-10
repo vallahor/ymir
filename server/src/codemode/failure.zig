@@ -625,7 +625,10 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     if (f.failed > 0) {
         const c = f.calls[f.failed - 1];
         const number = f.failed + outlines_before_failure;
-        try w.print("call {d} failed (line {d}): {s}", .{ number, f.stopped, c.name });
+        try w.print(
+            "call {d} failed (line {d}): {s}",
+            .{ number, f.stopped, catalog_module.shown_name(c.name) },
+        );
         if (c.what.len > 0) {
             try w.writeByte(' ');
             try model_text.raw(w, c.what);
@@ -658,7 +661,7 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
             try w.print("\n  {d},", .{number});
             try model_text.cell(w, if (c.failed) "failed" else "ok");
             try w.writeByte(',');
-            try model_text.cell(w, c.name);
+            try model_text.cell(w, catalog_module.shown_name(c.name));
             try w.writeByte(',');
             try model_text.raw(w, c.what);
         }
@@ -724,11 +727,11 @@ pub fn next_step(arena: Allocator, f: Failure) Allocator.Error![]const u8 {
         );
     }
     if (f.failed > 0) {
-        const failed_call = f.calls[f.failed - 1];
+        const shown = catalog_module.shown_name(f.calls[f.failed - 1].name);
         try out.print(
             arena,
             "fix the failed {s} call (signature({f}) shows its fields)",
-            .{ failed_call.name, std.json.fmt(failed_call.name, .{}) },
+            .{ shown, std.json.fmt(shown, .{}) },
         );
     } else {
         try out.print(arena, "fix the Lua error at line {d}", .{f.stopped});
@@ -753,16 +756,16 @@ const SITE_TEXT_KEPT: usize = 97;
 
 /// Bare globals and helpers that make one call each: a site of their own name.
 const ONE_CALL = std.StaticStringMap(void).initComptime(.{
-    .{"read"},  .{"write"},     .{"edit"}, .{"grep"},  .{"run"},      .{"lsp"},
-    .{"query"}, .{"git"},       .{"skill"}, .{"http"}, .{"pr"},       .{"issue"},
+    .{"read"},     .{"write"},     .{"edit"},  .{"grep"}, .{"run"}, .{"lsp"},
+    .{"query"},    .{"git"},       .{"skill"}, .{"http"}, .{"pr"},  .{"issue"},
     .{"ask_user"}, .{"decisions"},
 });
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.
 const MANY = std.StaticStringMap(void).initComptime(.{
-    .{"for"},      .{"while"}, .{"repeat"}, .{"function"}, .{"goto"}, .{"if"},
-    .{"and"},      .{"or"},    .{"pcall"},  .{"xpcall"},   .{"tests"},
-    .{"headless"}, .{"steps"}, .{"gate"},
+    .{"for"},   .{"while"}, .{"repeat"}, .{"function"}, .{"goto"},  .{"if"},
+    .{"and"},   .{"or"},    .{"pcall"},  .{"xpcall"},   .{"tests"}, .{"headless"},
+    .{"steps"}, .{"gate"},
 
     .{
         "claim",
@@ -851,7 +854,7 @@ fn names_call(err: []const u8, name: []const u8) bool {
     return std.mem.startsWith(u8, rest, name) and rest.len > name.len and rest[name.len] == ':';
 }
 
-/// "did not run: tools.x{...}; git{}": the calls a straight-line script wrote after the one that
+/// "did not run: edit{...}; git{}": the calls a straight-line script wrote after the one that
 /// failed, so a retry sends only them; "" when that is not known. `started`: the calls the
 /// script made; `tool_failed`: the last of them raised the error, else `err` may be one call's
 /// argument error raised before it was made. At most `shown` calls, then "; N more".

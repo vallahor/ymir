@@ -690,10 +690,10 @@ test "policy_prerun_chain_once: each rule once for both call orders and both rul
     };
     const push_rule = "Blocked by the project policy rule \"deny exec git push *\".";
     const publish_rule = "Blocked by the project policy rule \"deny exec sh publish.sh\".";
-    const shown = "bash{...} (bash git push x && sh publish.sh), " ++
-        "bash{...} (bash sh publish.sh).";
-    const shown_reversed = "bash{...} (bash sh publish.sh), " ++
-        "bash{...} (bash git push x && sh publish.sh).";
+    const shown = "run{...} (git push x && sh publish.sh), " ++
+        "run{...} (sh publish.sh).";
+    const shown_reversed = "run{...} (sh publish.sh), " ++
+        "run{...} (git push x && sh publish.sh).";
     for ([_][]const u8{
         "{\"rules\":[{\"deny\":\"exec git push *\"},{\"deny\":\"exec sh publish.sh\"}]}",
         "{\"rules\":[{\"deny\":\"exec sh publish.sh\"},{\"deny\":\"exec git push *\"}]}",
@@ -1124,7 +1124,7 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a sub
         u8,
         two,
         prerun_module.REFUSED ++ " its 2 refused calls: " ++
-            "bash{...} (bash npm publish), subagent{...}.",
+            "run{...} (npm publish), subagent{...}.",
     ));
     try testing.expect(std.mem.find(u8, two, "\"deny exec npm publish *\"") != null);
     try testing.expect(std.mem.find(u8, two, "\"deny spawn * model=*opus*\"") != null);

@@ -4,6 +4,11 @@
 const std = @import("std");
 const harness_catalog = @import("../harness/catalog.zig");
 
+/// The shown name (`CallName.shown`) of the catalog tool `name`.
+pub fn shown_name(name: []const u8) []const u8 {
+    return CallName.decode(name).shown();
+}
+
 pub const CallName = union(enum) {
     builtin: harness_catalog.Kind,
     mcp: []const u8,
@@ -18,6 +23,18 @@ pub const CallName = union(enum) {
     pub fn spelling(name: CallName) []const u8 {
         return switch (name) {
             .builtin => |kind| @tagName(kind),
+            .mcp, .other => |open_name| open_name,
+        };
+    }
+
+    /// The name a script calls the tool by, for text the model reads: a script runs the shell
+    /// tools as `run{}`. Comparisons and records keep `spelling`.
+    pub fn shown(name: CallName) []const u8 {
+        return switch (name) {
+            .builtin => |kind| switch (kind) {
+                .bash, .powershell => "run",
+                .read, .write, .edit, .grep, .find, .ls => @tagName(kind),
+            },
             .mcp, .other => |open_name| open_name,
         };
     }
@@ -139,7 +156,7 @@ pub const Tool = struct {
     /// Why codemode does not call this tool from a script (null: it may).
     nested_refusal: ?[]const u8 = null,
     /// False: only a helper of the same name calls the tool; a script does not see it
-    /// (tools.NAME, ALL_TOOLS, TOOL_CATALOG).
+    /// (as a global, ALL_TOOLS, TOOL_CATALOG).
     listed: bool = true,
 };
 

@@ -43,8 +43,8 @@ wire start and completion by item ID. They overlap; do not add them. See the
 | 5 Worker launch | Not measured³ | — | — | — |
 
 1. No pair: the reference's partial-result hint differs from Zig's. At `src/harness/` in the
-   reference, `scout_render.odin:399` emits `tools.read%!(MISSING CLOSE BRACE)ath=`; Zig emits
-   `tools.read{path=` (`server/src/scout/render.zig:335-339`). Keep the correct Zig text.
+   reference, `scout_render.odin:399` emits a read call with a broken format verb; Zig emits
+   the whole call (`server/src/scout/render.zig`). Keep the correct Zig text.
 2. Both returned the same ordered hits and pagination after masking the generated recall ID.
    Neither labelled the responding backend in the wire result. No backend-attributed timing.
 3. On the named worker control the reference returned error −32004, capability `workers/start`.

@@ -1,6 +1,6 @@
 //! The host tool test_run: the data side of tests{} and headless{}. Action `command` gives the
 //! shell command of the project's runner (checks.json "runners"), which the script runs with
-//! tools.bash (its lock, time limit and cancel); action `parse` reads that run's log and gives
+//! run{} (its lock, time limit and cancel); action `parse` reads that run's log and gives
 //! the report as JSON; action `runners` gives each runner's bare command and the gate list
 //! (steps{}, gate{}). A script calls it; the model's tool list does not hold it.
 
@@ -37,7 +37,7 @@ pub const SCHEMA = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\
     "command's log\"},\"stopped\":{\"type\":\"string\",\"description\":\"parse: the " ++
     "command's error when it timed out or was cancelled\"}}}";
 
-/// Listed: a script may call tools.test_run; only the codemode catalog has it. Not a read: a
+/// Listed: a script may call test_run{}; only the codemode catalog has it. Not a read: a
 /// command call can take the speculative run's job.
 pub const TOOL: catalog_module.Tool = .{
     .name = NAME,

@@ -294,7 +294,7 @@ test "query dispatch: repo universal entities, from=ast, continue/from/recall/cl
     try testing.expect(!prep.failed);
     try testing.expect(std.mem.find(u8, prep.text, repo_qid) != null);
 
-    // 6. Existing tools.scout continues to work on the same session Scout/Store
+    // 6. The existing scout tool continues to work on the same session Scout/Store
     const scout_res = try fx.scout.call(
         arena,
         "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",

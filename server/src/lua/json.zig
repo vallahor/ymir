@@ -565,7 +565,7 @@ pub fn decode_text(ev: *Eval, s: Value, len: u32) Error!Decoded {
     };
 }
 
-/// json.decode(s) (json_decode_entry): a bash text's facts line, a cut text and tools.read's
+/// json.decode(s) (json_decode_entry): a run{} text's facts line, a cut text and read{}'s
 /// numbered lines get their own errors.
 pub fn decode(ev: *Eval, v: Value) Error!Value {
     const from_lua = ev.builtin_lua;
@@ -604,8 +604,9 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
         }
     }
     if (read_numbered(s)) {
-        const msg = "json.decode: the text has tools.read's line numbers (\"     1\\t...\"): " ++
-            "read_all(path) gives the bytes, read_json(path) and jsonl(path) the values";
+        const msg = "json.decode: the text has read{}'s line numbers (\"     1\\t...\"): " ++
+            "read{path=..., whole=true} gives the bytes, read{path=..., json=true} and " ++
+            "read{path=..., jsonl=true} the values";
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
     return eval.throw(ev, first);

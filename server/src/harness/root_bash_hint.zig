@@ -504,8 +504,7 @@ fn write_form(writer: *Writer, root: []const u8, form: Form) Writer.Error!void {
     try writer.writeAll(ROOT_TEXT ++ "\ntext(");
     switch (form) {
         .grep => |search| try writer.print("grep{{pattern=[=[{s}]=], ", .{search.pattern}),
-        .find => try writer.writeAll("find{"),
-        .ls => try writer.writeAll("ls{"),
+        .find, .ls => try writer.writeAll("grep{"),
         .read => try writer.writeAll("read{"),
     }
     try writer.writeAll("path=");
@@ -520,7 +519,7 @@ fn write_form(writer: *Writer, root: []const u8, form: Form) Writer.Error!void {
             if (search.literal) try writer.writeAll(", literal=true");
         },
         .find => |name| {
-            try writer.writeAll(", pattern=");
+            try writer.writeAll(", glob=");
             try quoted(writer, name);
         },
         .ls, .read => {},
@@ -611,15 +610,15 @@ test "root bash hint: exact reference call forms" {
         },
         .{
             .command = "find /sdk/pkg -name '*.x' -type f -print",
-            .call = "text(find{path=\"sdk:pkg\", pattern=\"*.x\"})",
+            .call = "text(grep{path=\"sdk:pkg\", glob=\"*.x\"})",
         },
         .{
             .command = "find /sdk/pkg",
-            .call = "text(find{path=\"sdk:pkg\", pattern=\"*\"})",
+            .call = "text(grep{path=\"sdk:pkg\", glob=\"*\"})",
         },
         .{
             .command = "ls -la ~/sdk/pkg",
-            .call = "text(ls{path=\"sdk:pkg\"})",
+            .call = "text(grep{path=\"sdk:pkg\"})",
         },
         .{
             .command = "ls -R /sdk/pkg; /bin/cat '/sdk/pkg/a h'\nfind /sdk/pkg",

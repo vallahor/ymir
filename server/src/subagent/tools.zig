@@ -246,7 +246,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "consult",
-        // Scripts reach it only as agent.oracle{}: consult{} and tools.consult{} are removed.
+        // Scripts reach it only as agent.oracle{}.
         .listed = false,
         .description = "Ask a read-only consultant one question; its answer is this call's " ++
             "result. Blocks until it ends or you are stopped. No recursion.",

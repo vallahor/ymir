@@ -22,9 +22,9 @@ The run folders are in the main checkout (`<repo>/.ymir/local/runs/`), not in a 
 Do this first. A friction that a lesson, a rule or a skill already covers is not new.
 
 ```lua
-text(tools.query{from="lessons", group="topic"}.text)      -- lessons per topic
+text(query{from="lessons", group="topic"}.text)      -- lessons per topic
 text(lessons{about="flaky", limit=5})                       -- a topic word; "no lesson about"
-text(tools.query{from="lessons", where={fix={like="%gate%"}}, select={"id","title"}}.text)
+text(query{from="lessons", where={fix={like="%gate%"}}, select={"id","title"}}.text)
 ```
 
 Also read `AGENTS.md` and the skill catalog before you propose a rule or a skill.
@@ -34,14 +34,14 @@ Also read `AGENTS.md` and the skill catalog before you propose a rule or a skill
 Count first, then read a few rows. `like` ignores case.
 
 ```lua
-text(tools.query{from="reports", group="status"}.text)       -- pass / issues / blocked
-text(tools.query{from="runs", where={state={["in"]={"failed","died"}}}, group="model"}.text)
+text(query{from="reports", group="status"}.text)       -- pass / issues / blocked
+text(query{from="runs", where={state={["in"]={"failed","died"}}}, group="model"}.text)
 for _, w in ipairs{"flaky", "leak", "NOT CHECKED"} do
-  local r = tools.query({from="reports", where={status="issues", summary={like="%"..w.."%"}},
+  local r = query({from="reports", where={status="issues", summary={like="%"..w.."%"}},
     count=true}, {structured=true})
   text(w .. ": " .. tostring(r.rows[1].count))
 end
-text(tools.query{from="reports", where={status="issues", summary={like="%flaky%"}},
+text(query{from="reports", where={status="issues", summary={like="%flaky%"}},
   select={"run", "summary"}, limit=5}.text)
 ```
 
@@ -49,7 +49,7 @@ Files of the run folders, one line per run (set `R` to the main checkout's folde
 
 ```lua
 local R = "/path/to/repo/.ymir/local/runs"
-text(tools.bash{command="cd "..R.." && grep -l -i -E 'flaky' */handoff*.md */review*.md | "
+text(run{cmd="cd "..R.." && grep -l -i -E 'flaky' */handoff*.md */review*.md | "
   .."sed 's#/.*##' | sort -u | wc -l"})
 ```
 

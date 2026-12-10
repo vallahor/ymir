@@ -1030,9 +1030,9 @@ fn job_started(
         "It has no timeout.";
     const text = try arena.print(
         "started background job {s} (pid {d}); its output goes to {s}\n" ++
-            "bash{{job=\"{s}\"}} gives its state and output tail, " ++
-            "bash{{job=\"{s}\", wait=60}} waits up to 60 s for its end, " ++
-            "bash{{job=\"{s}\", kill=true}} ends it. {s} It ends with the session.\n",
+            "run{{job=\"{s}\"}} gives its state and output tail, " ++
+            "run{{job=\"{s}\", wait=60}} waits up to 60 s for its end, " ++
+            "run{{job=\"{s}\", kill=true}} ends it. {s} It ends with the session.\n",
         .{ job, start.pid, start.spill, job, job, job, note },
     );
     var details: std.Io.Writer.Allocating = .init(arena);
@@ -1571,7 +1571,7 @@ pub fn user_end(
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }
 
-/// bash{job=ID, wait?, kill?, status_only?}: the job's state, its output's tail (none for a
+/// run{job=ID, wait?, kill?, status_only?}: the job's state, its output's tail (none for a
 /// status read) and its facts line. An ended job that a call read keeps its record: a later
 /// read gives the same end.
 fn run_job(
@@ -1618,7 +1618,7 @@ fn run_job(
         wait_s > @as(f64, @floatFromInt(WAIT_S_MAX)))
     {
         result.text = try arena.print(
-            "{s}[a call waits at most {d} s: call bash{{job=\"b{d}\", wait=N}} again]\n",
+            "{s}[a call waits at most {d} s: call run{{job=\"b{d}\", wait=N}} again]\n",
             .{ result.text, WAIT_S_MAX, number },
         );
     }

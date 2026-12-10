@@ -296,8 +296,8 @@ const RULES = [_]Rule{
     .{
         .name = "read",
         .has = "\"folder\"",
-        .text = "folder is a folder, not a file: list it with ls{path=...} or " ++
-            "find{pattern=\"dir/**/*.ext\"}",
+        .text = "folder is a folder, not a file: list it with grep{path=...} or " ++
+            "grep{glob=\"dir/**/*.ext\"}",
         .failed = true,
     },
     .{
@@ -1643,8 +1643,8 @@ test "codemode io: read binary pieces by byte offset and stop at EOF" {
 test "codemode io: open of a folder gives nil, the read's folder text and errno 13" {
     try expect_cases(&.{.{
         .source = "local f, m, e = io.open('folder') return tostring(f) .. '|' .. m .. '|' .. e",
-        .text = "nil|folder: folder is a folder, not a file: list it with ls{path=...} or " ++
-            "find{pattern=\"dir/**/*.ext\"}|13",
+        .text = "nil|folder: folder is a folder, not a file: list it with grep{path=...} or " ++
+            "grep{glob=\"dir/**/*.ext\"}|13",
         .calls = "read {\"byte\":0,\"bytes\":true,\"path\":\"folder\",\"whole\":true}\n",
     }});
 }
@@ -1779,10 +1779,6 @@ test "codemode helpers: fmt, signature and contract" {
             ,
         },
 
-        .{
-            .source = "return signature('await')",
-            .text = "await is gone: call tools directly; independent calls already run in parallel.",
-        },
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
             .text = "read(args:{kinds?:(string)[], limit?:integer, offset?:integer, " ++
@@ -2273,12 +2269,9 @@ fn run_text(arena: std.mem.Allocator, source: []const u8) ![]const u8 {
 test "codemode helpers: parallel is an unknown name: discovery matches any unknown name" {
     const templates = [_][]const u8{
         "return signature('NAME')",
-        "return signature('tools.NAME')",
-        "return signature('async.NAME')",
         "return tostring(contract('NAME'))",
         "return json.encode(contract('NAME'))",
         "return select(2, pcall(contract, 'NAME'))",
-        "return select(2, pcall(contract, 'tools.NAME'))",
     };
     for (templates) |template| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2293,15 +2286,8 @@ test "codemode helpers: parallel is an unknown name: discovery matches any unkno
     }
 }
 
-test "codemode helpers: a script that names await is refused before the run; outcome" {
+test "codemode helpers: outcome" {
     try expect_cases(&.{
-        .{
-            .source = "return type(await)..' '..type(_G.await)",
-            .text = "[script error]\n[string \"codemode\"]:1: async and await are gone (await); " ++
-                "no code ran\nno code ran: the check before the run found it\nhint: async/await " ++
-                "is gone: call tools directly; independent calls already run in parallel.\n" ++
-                ">    1 | return type(await)..' '..type(_G.await)",
-        },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "run{cmd='make'} return outcome().exit", .text = "0" },
         .{
@@ -2643,7 +2629,6 @@ test "codemode helpers: an empty mail wait keeps its effect row" {
             .text = "true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
                 "  1,wait,ok,-\nnet: no file changed\nverified: none in this run",
         },
-
     };
     for (cases) |c| {
         var fake: Fake = .{ .arena = arena };
@@ -2999,7 +2984,6 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
             .text = "{}",
             .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
         },
-
     });
 }
 

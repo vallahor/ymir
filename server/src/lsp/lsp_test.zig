@@ -1778,7 +1778,7 @@ const EmptyCatalog = struct {
     }
 };
 
-test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a bad action fails" {
+test "lsp tool: codemode calls lsp{} through the lsp catalog; a bad action fails" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1797,7 +1797,7 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
         try codemode.run(testing.allocator, fixture.arena_state.allocator(), lsp_catalog.catalog(),
             \\local r = lsp{action="references", path="a.fk", symbol="alpha"}
             \\text(r.source .. " " .. #r.items .. " " .. r.items[2].line .. ":" .. r.items[2].column)
-            \\text(tools.lsp{action="symbols", path="a.fk"})
+            \\text(lsp{action="symbols", path="a.fk"})
             \\local ok, err = pcall(lsp, {action="rename", path="a.fk"})
             \\text(tostring(ok) .. " " .. tostring(err))
         , .{ .stop = &stop });
@@ -2028,7 +2028,7 @@ test "lsp tool: a file outside the workspace is navigated with its server" {
     try fixture.tmp.dir.createDirPath(testing.io, "out");
     try fixture.write("out/a.fk", SOURCE);
     const text = try check_text(&fixture,
-        \\text(tools.lsp{action="symbols", path="../out/a.fk"})
+        \\text(lsp{action="symbols", path="../out/a.fk"})
     );
     try expect_contains(text, "alpha (function) :1-3");
     try testing.expect(std.mem.find(u8, text, "outside the workspace") == null);

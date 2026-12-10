@@ -450,7 +450,7 @@ fn lib_sort(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (n > SORT_MAX) {
         const msg = try ev.arena.print(
             "table.sort: {d} items, over the {d} one sort takes; sort parts and merge them, or " ++
-                "sort lines with tools.bash{{command=\"sort ...\"}}",
+                "sort lines with run{{cmd=\"sort ...\"}}",
             .{ n, SORT_MAX },
         );
         return eval.throw(ev, msg);

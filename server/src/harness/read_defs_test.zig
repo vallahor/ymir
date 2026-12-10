@@ -360,7 +360,8 @@ test "read defs: a missing symbol fails with the nearest names" {
     try testing.expect(result.failed);
     try testing.expectEqualStrings(
         "no definition \"runner\" in src/a.zig (4 definitions); nearest:\nrun (function) " ++
-            "src/a.zig:3-5\nhint: codemode where{text=\"runner\"}: the definitions that hold it",
+            "src/a.zig:3-5\nhint: codemode grep{pattern=\"runner\", regex=false}: the definitions " ++
+            "that hold it",
         result.text,
     );
 }
@@ -1325,7 +1326,7 @@ test "read defs: json=true items and the nearest names match the reference" {
     try testing.expect(std.mem.find(
         u8,
         text.text,
-        "nearest:\nhelper (function) a.odin:4-6\nhint: codemode where{text=\"helpr\"}",
+        "nearest:\nhelper (function) a.odin:4-6\nhint: codemode grep{pattern=\"helpr\", regex=false}",
     ) != null);
     // A missing symbol with json=true fails with the text, not an empty list.
     const json_missing = try fixture.call(
@@ -1791,7 +1792,7 @@ test "read defs: a byte cut names the total and the next offset, a long line its
         u8,
         cut.text,
         "… [line cut: 2000 of 3000 bytes shown]\n" ++
-            "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n",
+            "[1 long lines cut at 2000 bytes; codemode read{path=..., whole=true} gives the exact bytes]\n",
     ) != null);
 }
 
@@ -1825,8 +1826,8 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
         .{
             .args = "{\"path\":\".\"}",
             .failed = true,
-            .text = ". is a folder, not a file: list it with ls{path=...} or " ++
-                "find{pattern=\"dir/**/*.ext\"}",
+            .text = ". is a folder, not a file: list it with grep{path=...} or " ++
+                "grep{glob=\"dir/**/*.ext\"}",
         },
     };
     for (cases) |case| {
@@ -2020,7 +2021,7 @@ test "reference test_read_symbol" {
     try testing.expect(near.failed);
     try testing.expect(std.mem.find(u8, near.text, "no definition \"helpr\" in a.odin") != null);
     try testing.expect(std.mem.find(u8, near.text, "nearest:\nhelper (function) a.odin:4-6\n" ++
-        "hint: codemode where{text=\"helpr\"}") != null);
+        "hint: codemode grep{pattern=\"helpr\", regex=false}") != null);
     const nowhere = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"nowhere\"}", false);
     try testing.expect(nowhere.failed);
     try testing.expect(std.mem.find(u8, nowhere.text, "no file holds") != null);

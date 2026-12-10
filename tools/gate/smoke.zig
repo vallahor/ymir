@@ -71,12 +71,12 @@ const GREET = FILES[0].text;
 /// markers are built by concatenation, so the call's own arguments do not hold them and only
 /// the tool output can.
 const MODEL_SCRIPT =
-    \\local r = tools.read{path="greet.py"}
+    \\local r = read{path="greet.py"}
     \\if tostring(r):find("GREETING", 1, true) then text("READ-" .. "OK") end
     \\
-++ "tools.edit{path=\"greet.py\", old=[[GREETING = 'hello']], " ++
+++ "edit{path=\"greet.py\", old=[[GREETING = 'hello']], " ++
     "new=[[GREETING = 'hello, smoke']]}\n" ++
-    \\text(tools.bash{command="echo BASH-$((6*7))"})
+    \\text(run{cmd="echo BASH-$((6*7))"})
     \\
 ;
 /// The answer is wider than the timeline: the screen flow sees its last word only when the
@@ -1685,18 +1685,18 @@ const Wire = struct {
 };
 
 const POWERSHELL_CODE =
-    \\local r = tools.powershell({command="Write-Output PS-SMOKE-7"},{structured=true})
+    \\local r = run({cmd="Write-Output PS-SMOKE-7"},{structured=true})
     \\assert(r.exit == 0 and r.text:find("PS-SMOKE-7",1,true), r.text)
     \\text("PS-SMOKE-7")
     \\text("PowerShell success exit " .. r.exit)
-    \\local bad = tools.powershell({command="cmd.exe /d /c exit 7; exit $LASTEXITCODE"},
+    \\local bad = run({cmd="cmd.exe /d /c exit 7; exit $LASTEXITCODE"},
     \\  {structured=true,expect="fail"})
     \\assert(bad.exit == 7, bad.text)
     \\text("PowerShell native exit " .. bad.exit)
     \\
 ;
 const BASH_CODE =
-    \\local r = tools.bash({command="echo BASH-SMOKE-7"},{structured=true})
+    \\local r = run({cmd="echo BASH-SMOKE-7"},{structured=true})
     \\assert(r.exit == 0 and r.text:find("BASH-SMOKE-7",1,true), r.text)
     \\text("BASH-SMOKE-7")
     \\text("Git Bash exit " .. r.exit)

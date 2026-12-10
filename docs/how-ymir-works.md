@@ -213,7 +213,7 @@ The turn tests run the agent against the fake provider: `server/src/agent/agent_
 ## 4. Codemode and search
 
 **Codemode.** The model sends one Lua 5.4 script in one tool call, `codemode` (`server/src/codemode/agent_tool.zig:AgentTool`).
-The script calls the native tools as `tools.NAME{...}` and returns one result. The script runs on the server's own Lua
+The script calls the native tools as bare globals (`NAME{...}`) and returns one result. The script runs on the server's own Lua
 evaluator (`server/src/lua/engine.zig`). Codemode reaches tools only through a tool catalog passed in
 (`server/src/codemode/catalog.zig:Catalog`): `list` gives the tools, `start` starts one call and `wait` gives its
 result. The harness gives the real catalog; the tests give a fake one.
@@ -227,8 +227,7 @@ steps:
    helper does not take runs nothing (`server/src/codemode/static_check.zig:helper_problem`), and so does a call of
    a strict tool with an unknown, missing or wrongly typed literal field
    (`server/src/codemode/static_check.zig:tool_problems`). A call to a tool that the catalog does not have runs
-   nothing: the name check after the setup finds it (`server/src/codemode/name_check.zig:check`). `tools.NAME` of
-   a helper name is that helper. At most 8 problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
+   nothing: the name check after the setup finds it (`server/src/codemode/name_check.zig:check`). At most 8 problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
 4. The pre-run check of the policy (`server/src/policy/prerun.zig`): a call with literal arguments that the policy
    refuses stops the script before its first call.
 
@@ -242,7 +241,7 @@ run(source):
   if syntax error: refuse "no code ran"
   if static problem: refuse
   if pre-run check refuses a call: refuse
-  evaluate(tree)                        # each tools.X call: gate, catalog.start, catalog.wait
+  evaluate(tree)                        # each X{...} call: gate, catalog.start, catalog.wait
   return prints + returned value + "already ran" list
 ```
 
@@ -250,7 +249,7 @@ run(source):
 (`server/src/codemode/codemode.zig:Expect`). Codemode takes `expect` and `always` out of the arguments; the tool never gets them.
 
 - A plain call that fails under `"ok"` raises its text as a Lua error. `pcall` catches it.
-- A structured call (`tools.X(args, {structured=true})`) returns a table with `ok=false`. When the script does not
+- A structured call (`X(args, {structured=true})`) returns a table with `ok=false`. When the script does not
   read an outcome field of that table (`ok`, `exit`, `failures` and the others of
   `server/src/codemode/codemode.zig:OUTCOME_FIELDS`) before its next call with an effect, the run stops before that
   call. Reads still run.
@@ -275,34 +274,33 @@ effect has run; a read after a write runs again. Limits: 32 early reads
 end names the reads that ran early. The client sees the call once: the agent sends no event for the deltas, and the
 call's item starts when the call runs.
 
-**File helpers.** Two helpers edit many files in one call (`server/src/codemode/file_helpers.zig`):
+**Multi-file edits.** `edit{glob|paths|qid, ...}` edits many files in one call
+(`server/src/codemode/file_helpers.zig`):
 
-- `replace_all` replaces a literal or a regex in the files of a glob or a list. `kinds` keeps only the matches in
+- `find` with `with` replaces a literal or a regex (`regex=true`) in each file. `kinds` keeps only the matches in
   code, comments or strings (`server/src/codemode/file_helpers.zig:Kind`), so a rename can skip strings and comments.
-  `expect` names the count of matches; `dry=true` writes nothing.
-- `edit_files` applies ordered steps to the files of a glob. A step is one of `find` (with `with`), `insert` (with
-  `after` or `before`, `last`, `unless`) or `delete`.
+  `expect` names the count of matches.
+- `steps` applies ordered steps to each file. A step is one of `find` (with `with`), `insert` (with `after` or
+  `before`, `last`, `unless`) or `delete`.
 
-Both read and write through the catalog, so the policy applies to each file. `read_all(path)` gives the bytes of a
-file.
+Both read and write through the catalog, so the policy applies to each file. `read{path=..., whole=true}` gives the
+bytes of a file.
 
 **Helpers.** The helpers are native Zig built-ins in the global table (`server/src/codemode/helpers.zig:setup`); no Lua
-code runs before a script. `tools.NAME` of a helper is the same helper, unless a catalog tool has that name. The closed
+code runs before a script. The closed
 set of names is `server/src/codemode/helpers.zig:Helper`; the fields, the usage line and the return text of each helper
 are comptime tables (`server/src/codemode/helpers.zig:SPECS`). `signature(name)` gives the usage line, `contract(name)`
 the same as a table. An error of a helper called from the script names the line of that call
 (`[string "codemode"]:N:`); a coordination helper (all but `transcript`) gives its error with no position
-(`server/src/codemode/helpers.zig:at_caller`). When `read_lines` cannot read its file, or the grep of `around`
-fails, the run fails as that `read` or `grep` call would, with the tool's own text. A named field one edit from a field
+(`server/src/codemode/helpers.zig:at_caller`). When `lines` cannot read its file, the run fails as that `read` call
+would, with the tool's own text. A named field one edit from a field
 that is not given is taken as that field (`pth` as `path`); another unknown field is an error that lists the fields. A
 text result of a helper prints as its `text`, and its methods are the string functions (`r:match(p)`).
 
-- Data: `pick`, `lines`, `read_lines`, `around`, `region`, `outline`, `refs`, `where`, `read_all`, `read_json`,
-  `jsonl`, `fmt`, `signature`, `contract`, `replace_all`, `edit_files`. `lines`, `read_lines`, `read_json` and `jsonl`
-  read the exact bytes of a file (a raw read). `region`, `outline`, `refs` and `where` call the definition forms
-  of `read` (`region`, `outline`) and `grep` (`expand="definition"`) and return `{text, items}`.
-- Processes and checks: `check`, `tests`, `gate`, `steps`, `tail`, `wait_for`, `procs`, `headless`. `steps`, `tail`,
-  `wait_for` and `procs` run `tools.bash`. `wait_for` waits for a match in a log (`path`) or in the output of a command
+- Data: `pick`, `lines`, `fmt`, `signature`, `contract`. `lines` reads the exact bytes of a file (a raw read).
+  The definition forms are fields of `read` (`symbol`, `outline`, `region`) and `query{from="refs"}`.
+- Processes and checks: `check`, `tests`, `gate`, `steps`, `wait_for`, `procs`, `headless`. `steps`, `wait_for` and
+  `procs` run the shell tool, as `run{}` does. `wait_for` waits for a match in a log (`path`) or in the output of a command
   (`command`), or for a process to end (`pid`); `job` (an owned background job) raises "not available in this server
   yet". `check`, `tests`, `gate` and `headless` call the tool of the same name and
   raise "not available in this server yet" when the catalog has no such tool.
@@ -317,7 +315,7 @@ text result of a helper prints as its `text`, and its methods are the string fun
 A list of a helper result encodes as `[]` also when it is empty; `json.encode({})` gives `{}`. In the arguments of a
 tool call an empty table is an empty list (`accept={}` is sent as `"accept":[]`).
 
-**Scout.** `tools.scout` reads the project once and runs 1 to 8 queries over at most 4 roots
+**Scout.** The scout tool reads the project once and runs 1 to 8 queries over at most 4 roots
 (`server/src/scout/query.zig:QUERIES_MAX`, `server/src/scout/query.zig:ROOTS_MAX`). The ops are orient, files, symbols,
 body, occurrences, references and definition (`server/src/scout/packet.zig:Op`). A query can take the hits of an
 earlier query with `from`. The result packet holds at most 24 KiB (`server/src/scout/query.zig:PACKET_BYTES_MAX`);
@@ -331,8 +329,8 @@ The text result has one line per query (`id (op): status`), then its rows: table
 definitions, and bodies as numbered source (`server/src/scout/render.zig`). The first line is the evidence line, with
 the recall id. The store keeps the 16 newest results of a session for 2 hours (`server/src/scout/store.zig:RESULTS_MAX`,
 `server/src/scout/store.zig:TTL_MS`). The id carries a tag of its session, so another session cannot recall it.
-`tools.scout{recall=id}` prints the stored text again, with its age and whether its files changed since.
-`server/src/scout/tool.zig:ScoutCatalog` adds the scout tool to a catalog, so a script calls it like any other tool.
+A recall with the id prints the stored text again, with its age and whether its files changed since.
+`server/src/scout/tool.zig:ScoutCatalog` adds the scout tool to a catalog.
 
 **Tooling notice.** The system prompt can list the code tooling that covers the project's file types
 (`server/src/codemode/tooling.zig:section`). A probe passed in says which tool covers a language. The block goes after
@@ -454,7 +452,7 @@ are 3,748 estimated tokens for the main session and 3,942 with the default outco
 
 Every tool call meets one check before it runs (`server/src/policy/check.zig:check`). The check never matches tool
 names: a call becomes one or more actions first, and the policy decides on the actions. So `write`, `edit`, a
-`tools.write` inside a script and `echo x > f` in bash all meet the same `file.write` rule. A tool that has no
+`write{}` inside a script and `echo x > f` in bash all meet the same `file.write` rule. A tool that has no
 actions is denied.
 
 | Kind | Target | Made by |

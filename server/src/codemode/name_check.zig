@@ -88,17 +88,10 @@ pub fn check(
     globals: value.TableId,
     tool_names: []const []const u8,
 ) Allocator.Error!?[]const u8 {
-    if (async_use(tree, 0)) |use| {
-        return try arena.print(
-            "[string \"codemode\"]:{d}: " ++ hint_module.NATIVE_ASYNC_ERROR ++
-                " ({s}); no code ran",
-            .{ use.line, use.what },
-        );
-    }
     return check_names(arena, tree, objects, globals, tool_names);
 }
 
-/// `check` without the async and await refusal: a streamed run refuses those per statement.
+/// The name problems of `tree`; `check` and a streamed run call it.
 pub fn check_names(
     arena: Allocator,
     tree: *const Ast,
@@ -124,42 +117,6 @@ pub fn check_names(
             else => null,
         };
         if (problem) |text| return text;
-    }
-    return null;
-}
-
-/// A use of the global async or await, `_G.async` or a constant field `await`.
-pub const AsyncUse = struct {
-    what: []const u8,
-    line: i32,
-};
-
-/// The first use of async or await in the nodes from `first_node`: a script runs plain calls
-/// only, so it is refused before that code runs.
-pub fn async_use(tree: *const Ast, first_node: u32) ?AsyncUse {
-    const kinds = tree.nodes.items(.kind);
-    for (kinds[@min(first_node, kinds.len)..], first_node..) |kind, index| {
-        const node = tree.full(@intCast(index));
-        const name = switch (kind) {
-            .global => name: {
-                const global = tree.name_text(node.name);
-                if (std.mem.eql(u8, global, "async")) break :name "async";
-                if (std.mem.eql(u8, global, "await")) break :name "await";
-                continue;
-            },
-            .index => name: {
-                if (node.v == 0) continue;
-                const key = tree.str_text(@intCast(node.v));
-                if (std.mem.eql(u8, key, "await")) break :name ".await";
-                if (!std.mem.eql(u8, key, "async")) continue;
-                const target = tree.full(node.a);
-                if (target.kind != .global) continue;
-                if (!std.mem.eql(u8, tree.name_text(target.name), "_G")) continue;
-                break :name "_G.async";
-            },
-            else => continue,
-        };
-        return .{ .what = name, .line = node.line };
     }
     return null;
 }
@@ -246,7 +203,7 @@ fn global_field(tree: *const Ast, id: NodeId, global_name: []const u8) ?[]const 
 }
 
 /// A call the run would fail on: `NAME(...)` of a global that no setup and no assignment of
-/// the script makes, `tools.NAME(...)` of no tool, helper or alias, or a literal re pattern
+/// the script makes, or a literal re pattern
 /// the regex engine refuses.
 fn call_problem(
     arena: Allocator,

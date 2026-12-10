@@ -1,7 +1,7 @@
 //! The static check: problems found in the parse tree before any call runs. The tree is the
 //! one the syntax gate made and the evaluator runs. A problem refuses the whole script, so no
 //! half-done effects remain. It checks the literal argument table of each call of a helper
-//! with named fields and of each strict catalog tool (`tools.NAME{...}`): an unknown field
+//! with named fields and of each strict catalog tool (`NAME{...}`): an unknown field
 //! (with the field the corpus shows is meant, as `git{diff=...}` for `hunks=true`), a missing
 //! required field and a literal of the wrong schema type. Skipped: a call under pcall or
 //! xpcall, a name the script assigns, a table with a positional item or a computed key, and
@@ -48,8 +48,8 @@ const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&
 });
 
 /// The first problems of the tree as one text, or null when there are none. `tools` is the
-/// run's catalog. A call of `tools.NAME` that names no tool is the name check's (name_check.zig):
-/// it knows the run's tools table and the script's own entries.
+/// run's catalog. A call of a name that is no tool is the name check's (name_check.zig): it
+/// knows the run's globals and the script's own entries.
 pub fn check(arena: Allocator, tree: *const Ast, tools: []const Tool) Allocator.Error!?[]const u8 {
     const found = try check_from(arena, tree, 0, tools) orelse return null;
     return found.text;
@@ -223,7 +223,7 @@ fn call_problems(
 ) Allocator.Error!void {
     const node = tree.full(id);
     assert(node.kind == .call);
-    // The line of the callee: of the table that `tools.NAME` indexes.
+    // The line of the callee: of the table that `git.NAME` indexes.
     const callee_node = tree.full(node.a);
     const line_raw = if (callee_node.kind == .index)
         tree.full(callee_node.a).line
@@ -360,7 +360,7 @@ fn check_tool_call(
     return problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, call_prefix, o }));
 }
 
-/// The options of tools.NAME(args, options, more) or bare NAME(args, options, more), as the call
+/// The options of NAME(args, options, more) or TABLE.NAME(args, options, more), as the call
 /// refuses them: a literal structured that is no boolean, or another field with a literal value.
 /// A non-nil `more` adds the keys `options` lacks, and both must then be tables: a literal nil,
 /// boolean, number or string is refused. A value known only at run time may be nil, so it passes;
@@ -1015,26 +1015,7 @@ test "codemode static check: an unknown field of a helper refuses the script" {
     // a local named like a helper is no helper call
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "local function tail(t) return t end tail{zz=1}"),
-    );
-}
-
-test "codemode static check: tools.NAME and async are left to the name check" {
-    var parser: Parser = undefined;
-    parser.init(testing.allocator);
-    defer parser.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // A read of tools.NAME that is no tool gives nil.
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        try check_source(arena, &parser, "print(type(tools.reed))"),
-    );
-    // async and await are plain names.
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        try check_source(arena, &parser, "local async = 1 print(async) await(async)"),
+        try check_source(arena, &parser, "local function procs(t) return t end procs{zz=1}"),
     );
 }
 

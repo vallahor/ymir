@@ -9,11 +9,11 @@ const Allocator = std.mem.Allocator;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",       "print", "store",    "load",      "claim",
-    "check",      "tests", "headless", "steps",     "gate",
-    "git",        "stacks", "wait_for", "procs",     "search",
-    "decision",   "me",    "parent",   "siblings",  "db",
-    "query",      "transcript", "lines", "signature", "outcome",
+    "text",     "print",      "store",    "load",      "claim",
+    "check",    "tests",      "headless", "steps",     "gate",
+    "git",      "stacks",     "wait_for", "procs",     "search",
+    "decision", "me",         "parent",   "siblings",  "db",
+    "query",    "transcript", "lines",    "signature", "outcome",
     "fmt",
 };
 
@@ -34,18 +34,12 @@ fn has(text: []const u8, part: []const u8) bool {
 }
 
 /// The hint for `msg`, the parser's or the script's error, in `code`; `known`: the tool names.
-/// The refusal of a script that names async or await (name_check.zig) and its hint.
-pub const NATIVE_ASYNC_ERROR = "async and await are gone";
-pub const NATIVE_ASYNC_HINT = "async/await is gone: call tools directly; independent calls " ++
-    "already run in parallel.";
-
 pub fn hint_for(
     arena: Allocator,
     code: []const u8,
     msg: []const u8,
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
-    if (has(msg, NATIVE_ASYNC_ERROR)) return NATIVE_ASYNC_HINT;
     if (has(msg, "git: unknown field ")) {
         return "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
             "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
@@ -442,8 +436,6 @@ const StringFunction =
 
 /// Global functions of other languages.
 const OtherGlobal = enum { append, push, len, join, split };
-
-
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
 /// or the closest helpers and tools.
@@ -983,7 +975,7 @@ pub fn syntax_error_prompt(
     );
 }
 
-/// Read-only shell wrappers in `tools.bash{command=...}` that native helpers cover directly.
+/// Read-only shell wrappers in `run{cmd=...}` that native helpers cover directly.
 pub const BashWrapper = enum {
     cat,
     head,
@@ -1837,7 +1829,7 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
 }
 
 /// Returns a concise `hint: ... Next step: <Lua>` replacement when `command` wraps a
-/// read-only file, directory, disk, sqlite, or git query in `tools.bash{command=...}`.
+/// read-only file, directory, disk, sqlite, or git query in `run{cmd=...}`.
 pub fn bash_wrapper_nudge(arena: Allocator, command: []const u8) Allocator.Error!?BashNudge {
     var start: usize = 0;
     var parts: usize = 0;
@@ -2324,8 +2316,6 @@ test "codemode hint: lines or items of a text result" {
             "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
     );
 }
-
-
 
 test "codemode hint: string functions of other languages" {
     try expect_hint(

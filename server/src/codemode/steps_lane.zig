@@ -475,7 +475,7 @@ pub fn failure_lines_of_report(
     return failure_lines_of_text(arena, fallback_text);
 }
 
-/// One environment assignment passed via `env = {K = V}` on `steps{}` or `tools.bash{}`.
+/// One environment assignment passed via `env = {K = V}` on `steps{}` or `run{}`.
 pub const EnvEntry = struct {
     key: []const u8,
     val: []const u8,

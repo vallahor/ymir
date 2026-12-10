@@ -297,7 +297,7 @@ pub fn call_start(
         t.files_io.display(t.files_io.context, path),
     ) else "";
     if (t.inner == 0) {
-        const name = target.spelling();
+        const name = target.shown();
         op.label = if (shown.len > 0) try arena.print(
             "{s} {s}",
             .{ name, shown },
@@ -876,10 +876,10 @@ test "codemode trace: the last verification is still valid, then stale since a l
 test "codemode trace: the statements not run are rows with the reason, or a count beside the summary" {
     var buffer: [512]u8 = undefined;
     var w: Writer = .fixed(&buffer);
-    const not_run = [_]NotRun{.{ .line = 3, .code = "tools.edit{path=\"a\"}" }};
+    const not_run = [_]NotRun{.{ .line = 3, .code = "edit{path=\"a\"}" }};
     try render(&w, .{ .not_run = &not_run, .why = "the run was stopped" });
     try testing.expectEqualStrings(
-        "not_run[1]{line,code:raw}:\n  3,tools.edit{path=\"a\"}\nwhy not run: the run was " ++
+        "not_run[1]{line,code:raw}:\n  3,edit{path=\"a\"}\nwhy not run: the run was " ++
             "stopped\nnet: no file changed\nverified: none in this run",
         w.buffered(),
     );

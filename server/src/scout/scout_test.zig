@@ -2955,8 +2955,8 @@ test "scout tool: named queries on real source" {
         "\"run\":[\"run\",\"precheck\"],\"view\":\"full\"}", false);
     try testing.expect(!reply.failed);
     for ([_][]const u8{
-        "run (symbols): no_match",                                         "precheck (symbols): ok",
-        "\"src/native_eval/static_check.odin\"[1]{lines,kind,name",        ",function,name_check",
+        "run (symbols): no_match",                                   "precheck (symbols): ok",
+        "\"src/native_eval/static_check.odin\"[1]{lines,kind,name",  ",function,name_check",
         "  body: scout{path=\"src/native_eval/static_check.odin\",",
     }) |s| try expect_contains(reply.text, s);
     try testing.expect(!has_text(reply.text, "name_check :: proc"));

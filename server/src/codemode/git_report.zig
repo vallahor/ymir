@@ -240,7 +240,7 @@ pub fn render(
     return out.items;
 }
 
-// ---- state: the git facts of one git{} or git_data{} call, from direct git launches
+// ---- state: the git facts of one git{} call, from direct git launches
 
 const git_run = @import("../git/run.zig");
 const git_symbols = @import("git_symbols.zig");
@@ -409,8 +409,8 @@ pub fn refusal(arena: Allocator, o: StateOptions) Allocator.Error!?[]const u8 {
     return null;
 }
 
-/// git{} and git_data{}: branch, HEAD, status, the recent log, the diff stat, `diff --check` and
-/// the hunks that hold given names, in one bounded report. Only git runs (no shell).
+/// git{} (text and structured): branch, HEAD, status, the recent log, the diff stat,
+/// `diff --check` and the hunks that hold given names, in one bounded report. Only git runs (no shell).
 pub fn state(
     comptime Git: type,
     git: *Git,

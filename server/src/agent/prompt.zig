@@ -673,7 +673,7 @@ test "agent prompt: tail parts, user digest and the head holds no session text" 
     try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(next)));
 }
 
-test "codemode_api_descriptions: the description and the head teach plain calls, no async" {
+test "codemode_api_descriptions: the description and the head teach plain calls" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -681,10 +681,6 @@ test "codemode_api_descriptions: the description and the head teach plain calls,
     const plain = try description.build(arena, .{ .form = .main, .outcome = .empty });
     try testing.expect(std.mem.find(u8, plain, "Call globals directly; independent " ++
         "calls already run in parallel, and a value is awaited only when the code uses it.") != null);
-    for ([_][]const u8{ "async.NAME", "await(", "before awaiting" }) |word| {
-        try testing.expect(std.mem.find(u8, plain, word) == null);
-    }
-    try testing.expect(std.mem.find(u8, PROMPT_HEAD, "async") == null);
     try testing.expect(std.mem.find(
         u8,
         PROMPT_HEAD,

@@ -382,7 +382,7 @@ test "policy portability: named decisions" {
         const exception = kind == .python and std.mem.eql(u8, label, "2.25");
         const policy_prefix = "Blocked by the agent productivity policy: ";
         const text_ok = if (current) |reason| std.mem.startsWith(u8, reason, policy_prefix) and
-            (kind != .heredoc_script or std.mem.find(u8, reason, "edit_files{glob=") != null) and
+            (kind != .heredoc_script or std.mem.find(u8, reason, "edit{glob=") != null) and
             std.mem.find(u8, reason, "Nothing in this command ran") != null else true;
         const ok = (previous != null) == refused and (current != null) == refused and text_ok and
             std.mem.eql(u8, previous orelse "", current orelse "") and

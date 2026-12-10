@@ -61,13 +61,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "page without saving the cursor. When cut=true, call changes{} again to continue." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
-    .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },
     .{ "check", "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
         "check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, " ++
         "col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the " ++
         "enclosing definition of an error; source: the checker or language server); " ++
         "diagnostics do not raise." },
-
 
     .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
         "bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 values, not a " ++
@@ -518,8 +516,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "run", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "cmd",        "command", "argv", "cwd",         "dir",    "env",
-                "timeout",    "background", "job", "wait",      "kill",   "status_only",
+                "cmd",     "command",    "argv", "cwd",  "dir",  "env",
+                "timeout", "background", "job",  "wait", "kill", "status_only",
             },
             .required = &.{},
         },

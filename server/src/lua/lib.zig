@@ -387,8 +387,8 @@ fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
 }
 
 pub const IPAIRS_TEXT_ERROR =
-    "ipairs got text, not a table: tools.NAME returns text; loop with for l in " ++
-    "string.lines(s) do ... end, or take tools.NAME(args,{structured=true}).items";
+    "ipairs got text, not a table: NAME{...} returns text; loop with for l in " ++
+    "string.lines(s) do ... end, or take NAME(args,{structured=true}).items";
 
 fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;

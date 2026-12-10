@@ -1,4 +1,4 @@
-//! Unified composable native Zig `grep{}` engine absorbing `find{}` and `ls{}`.
+//! Unified composable native Zig `grep{}` engine: content search, file finding and listing.
 //! Runs entirely in-process (zero subprocess spawning): prefers in-process `libfff_c` via
 //! `Searcher` when indexed, and falls back to a strictly confined native Zig directory walk
 //! with `search/ignore.zig` rules, `regex/regex.zig`, and `line_finder.zig` / `read_defs.zig`
@@ -100,7 +100,7 @@ pub const GrepError = Allocator.Error || error{
     IoError,
 };
 
-/// Typed request for unified `grep{}` (absorbing `find{}` and `ls{}`).
+/// Typed request for unified `grep{}` (content search, file finding and listing).
 pub const GrepRequest = struct {
     pattern: ?[]const u8 = null,
     path: []const u8 = "",
@@ -152,7 +152,7 @@ pub const ContentRow = struct {
     after: []const ContextLine = &.{},
 };
 
-/// One matched file row in `.files` mode (absorbing `find{}` and `ls{}`).
+/// One matched file row in `.files` mode (file finding and listing).
 pub const FileRow = struct {
     path: []const u8,
     size: u64,
@@ -1423,7 +1423,7 @@ test "unified_grep: file-list mode absorbs find and ls with depth, glob, and ext
         try testing.expect(std.mem.find(u8, row.path, "ignored.zig") == null);
     }
 
-    // depth=1 under root behaves like ls{} (direct files only).
+    // depth=1 under root lists the direct files only.
     const top_only = try execute(arena, &c, .{ .depth = 1 });
     try testing.expectEqual(@as(usize, 1), top_only.rows.files.len);
     try testing.expectEqualStrings("README.md", top_only.rows.files[0].path);

@@ -346,7 +346,7 @@ text(run{cmd="grep -rn GUIDE_HINT_MAX server/src/agent | head -20"})
 Right (the definition and each use with the function that holds it):
 
 ```lua
-text(refs{name="GUIDE_HINT_MAX", path="server/src/agent"})
+text(query{from="refs", path="server/src/agent", where={name="GUIDE_HINT_MAX"}})
 ```
 
 Use native typed globals for Git and GitHub instead of `git`/`gh` in `run{}`:

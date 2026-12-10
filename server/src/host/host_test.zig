@@ -1349,7 +1349,7 @@ test "host subagents: an omitted model uses the parent's model at the provider a
     try expect_subagent_model(.session_file);
 }
 
-test "host subagents: tools.start_subagent inherits the one-shot model override" {
+test "host subagents: start_subagent inherits the one-shot model override" {
     try expect_subagent_model(.one_shot);
 }
 

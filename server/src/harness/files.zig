@@ -48,8 +48,8 @@ pub const LINE_BYTES_MAX: usize = 2000;
 pub const FILE_BYTES_MAX: usize = 64 << 20;
 /// The largest exact-bytes read (`raw=true`).
 pub const RAW_BYTES_MAX: usize = 8 << 20;
-/// The most lines and bytes of one raw page (`raw=true` with `offset`): lines(path) and
-/// jsonl(path) read a file of any size page by page.
+/// The most lines and bytes of one raw page (`raw=true` with `offset`): a script's paged
+/// line and jsonl reads take a file of any size page by page.
 pub const RAW_PAGE_LINES_MAX: u32 = 1_000_000;
 /// A page fits the 1 MiB of a script's whole read, with 64 bytes of room for its fields.
 pub const RAW_PAGE_BYTES_MAX: usize = (1 << 20) - 64;
@@ -1013,8 +1013,8 @@ fn change_patch(
 // read ---------------------------------------------------------------------------------------
 
 fn folder_read(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!Result {
-    return fail(arena, "{s} is a folder, not a file: list it with ls{{path=...}} or " ++
-        "find{{pattern=\"dir/**/*.ext\"}}", .{path});
+    return fail(arena, "{s} is a folder, not a file: list it with grep{{path=...}} or " ++
+        "grep{{glob=\"dir/**/*.ext\"}}", .{path});
 }
 
 // A byte piece reports the size from the same file that supplies the bytes.
@@ -3876,11 +3876,11 @@ fn text_search(pattern: []const u8, literal: bool) bool {
     return false;
 }
 
-/// `hint: codemode where{text="..."}: the definitions that hold it`.
+/// `hint: codemode grep{pattern="...", regex=false}: the definitions that hold it`.
 fn where_hint(w: *Io.Writer, pattern: []const u8) Io.Writer.Error!void {
-    try w.writeAll("hint: codemode where{text=");
+    try w.writeAll("hint: codemode grep{pattern=");
     try model_text.key(w, pattern);
-    try w.writeAll("}: the definitions that hold it\n");
+    try w.writeAll(", regex=false}: the definitions that hold it\n");
 }
 
 /// The plain lines; when cut, the cut is said first and last, so a reader of either end sees it.

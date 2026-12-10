@@ -7819,7 +7819,7 @@ fn ask_user(
     return result;
 }
 
-/// tools.ask_user{questions}: the ask_user{} helper's card and answer.
+/// ask_user{questions}: the helper's card and answer.
 fn native_ask_user(
     context: *anyopaque,
     arena: Allocator,
@@ -7830,7 +7830,7 @@ fn native_ask_user(
     return coordination.ask_user(arena, args_json, stop);
 }
 
-test "runner coordination: tools.ask_user takes the reference questions" {
+test "runner coordination: ask_user takes the reference questions" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var coordination: Coordination = undefined;
@@ -7910,7 +7910,7 @@ test "runner coordination: an ask_user with a request id returns the first answe
     try testing.expectEqualStrings(ask_card_module.NO_CARD, other.text);
 }
 
-test "runner coordination: tools.db_query, search_index and lesson_store give the reference text" {
+test "runner coordination: db_query, search_index and lesson_store give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     // db_query reads a file of the project, so project.db is a file here.
@@ -8289,7 +8289,7 @@ test "runner coordination: a plain send with a steer head keeps its brief displa
         "Result: none (no report{} in this attempt)\n\nNo branch of its own.", brief.text);
 }
 
-test "runner coordination: tools.subagent_look and proc_stack give the reference text" {
+test "runner coordination: subagent_look and proc_stack give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var coordination: Coordination = undefined;
@@ -8806,7 +8806,7 @@ test "runner coordination: db deadline and steer" {
     try testing.expect(std.mem.find(u8, stopped.text, "[stopped]\nsteered") != null);
 }
 
-test "runner coordination: a db miss names the tables or columns, in db{} and tools.db_query" {
+test "runner coordination: a db miss names the tables or columns, in db{} and db_query" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var tmp = testing.tmpDir(.{});
@@ -14332,7 +14332,7 @@ test "runner coordination: read_link and decisions calls are trace rows, also wh
         result.text,
     );
     const decided = try codemode.run(gpa, arena.allocator(), tools_catalog,
-        \\text(tostring(pcall(tools.decisions, {query=5})))
+        \\text(tostring(pcall(decisions, {query=5})))
     , .{ .stop = &stop, .files = .{
         .context = &empty,
         .read = NoFiles.read,
@@ -18932,7 +18932,7 @@ test "runner coordination: subagent limit sets tree limit, asks above Settings a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Within Settings (4, 4) through codemode tools.subagent: holds at once without asking.
+    // Within Settings (4, 4) through codemode subagent{}: holds at once without asking.
     var empty: u8 = 0;
     const tools_catalog = try coordination.catalog(.{
         .context = &empty,

@@ -9,7 +9,7 @@ import "core:slice"
 import "core:strings"
 
 // The argument check before the run (P859 step 2): after the parse and before the first statement, every call of a
-// strict tool (tools.NAME{...}) or a registry helper (git{...}, report{...}) with a literal table argument is checked
+// strict tool (NAME{...}) or a registry helper (git{...}, report{...}) with a literal table argument is checked
 // against the tool's schema (the catalog's strict specs) or the helper's fields (Entry.args): unknown field with
 // did-you-mean, wrong literal type, missing required field, and report{}'s status and checks. Every problem goes into
 // one error and no code runs. Only literal keys and values count: a dynamic value, a positional item, a computed key,
@@ -30,7 +30,7 @@ static_specs :: proc(catalog: string) -> (s: Static_Specs) {
 Static :: struct {
 	c:        ^Code,
 	using specs: ^Static_Specs,
-	assigned: map[string]bool, // the globals and tools.NAME the script assigns: its own, not checked
+	assigned: map[string]bool, // the globals and tool names the script assigns: its own, not checked
 	from:     map[string]int, // "line needle" -> the byte to search the next column from
 	probs:    [dynamic]string,
 	outcome:  bool, // the expect piece: expect="..." and always=... are every call's fields (outcome.odin)
@@ -74,10 +74,10 @@ HELPER_MEANT :: [?][3]string {
 	{"git", "diff", "hunks=true"},
 	{"git", "patch", "hunks=true"},
 	{"git", "stat", "names=true"},
-	{"git", "staged", `tools.bash{command="git diff --cached"}`},
-	{"git", "cached", `tools.bash{command="git diff --cached"}`},
+	{"git", "staged", `run{cmd="git diff --cached"}`},
+	{"git", "cached", `run{cmd="git diff --cached"}`},
 	{"git", "cwd", "dir"},
-	{"git", "command", `tools.bash{command="git ..."}`},
+	{"git", "command", `run{cmd="git ..."}`},
 	{"tests", "test", "names"},
 	{"tests", "tests", "names"},
 }
@@ -156,7 +156,7 @@ static_call :: proc(s: ^Static, n: ^Node) {
 	if is_tool && s.assigned[strings.concatenate({"tools.", tool})] do return
 	opt := ""
 	if is_tool && len(args) == 2 do opt = options_check(c, tool, args[1])
-	else if is_tool && len(args) == 3 do opt = options_check(c, tool, args[1], args[2]) // magic-ok: tools.NAME(args, options, more)
+	else if is_tool && len(args) == 3 do opt = options_check(c, tool, args[1], args[2]) // magic-ok: NAME(args, options, more)
 	fields: [dynamic]Lit_Field
 	literal_keys := len(args) > 0 && nd(c, args[0]).kind == .Table
 	if literal_keys do fields, literal_keys = lit_fields(c, nd(c, args[0]))
@@ -180,7 +180,7 @@ static_call :: proc(s: ^Static, n: ^Node) {
 	if e := cm_lib.lookup(name); e != nil do helper_check(s, n, e, fields[:])
 }
 
-// The options of tools.NAME(args, options, more), as begin (host.odin) refuses them at the call: a literal
+// The options of NAME(args, options, more), as begin (host.odin) refuses them at the call: a literal
 // structured that is a string or a number, or any other field with a literal value. A non-nil more is merged in (the
 // keys options lacks), and both must then be tables: a literal nil, boolean, number or string is refused.
 // A dynamic value may be nil (absent), so it passes; a repeated key counts once, its last value.
@@ -431,7 +431,7 @@ report_values :: proc(s: ^Static, at: string, fields: []Lit_Field) {
 @(private = "file")
 problem :: proc(s: ^Static, at, msg: string) {append(&s.probs, strings.concatenate({at, msg}))}
 
-// The position of call n, `[string "codemode"]:LINE:COL: `. The column is the callee's (needle: tools.NAME or the
+// The position of call n, `[string "codemode"]:LINE:COL: `. The column is the callee's (needle: NAME or the
 // helper's name) on its line; several calls of it on one line take its next place each.
 @(private = "file")
 call_pos :: proc(s: ^Static, n: ^Node, needle: string) -> string {
@@ -463,9 +463,9 @@ call_pos :: proc(s: ^Static, n: ^Node, needle: string) -> string {
 // call the run would fail for sure, after the calls before it ran. Each is "attempt to call a nil value" or an index
 // of the wrong value at run time; here it is refused before any effect:
 //   - a call of a global the environment and the script do not define (global 'X');
-//   - tools.X or async.X that is no tool, helper alias or script entry (field 'X');
+//   - X that is no tool, helper alias or script entry (field 'X');
 //   - re.find/match/gmatch/gsub with a literal pattern (and flags) the regex engine refuses;
-//   - local x = jsonl(...)/lines(...)/string.lines/string.gmatch/re.gmatch, then #x or x[...]: x is an iterator;
+//   - local x = lines(...)/string.lines/string.gmatch/re.gmatch, then #x or x[...]: x is an iterator;
 //   - local x = check{...}/plan_create{...}, then x.field: x is the first value (a boolean or a number).
 // A script that makes globals at run time (_G, _ENV, load) gets no global-name check. Calls under pcall are skipped,
 // as is a local assigned again (the use may follow the new value).
@@ -473,7 +473,7 @@ call_pos :: proc(s: ^Static, n: ^Node, needle: string) -> string {
 Pre :: struct {
 	ev:       ^Eval,
 	c:        ^Code,
-	assigned: map[string]bool, // the globals and tools.NAME the script assigns
+	assigned: map[string]bool, // the globals and tool names the script assigns
 	runtime_names: bool, // _G, _ENV or load: globals made at run time
 	err:      string,
 }

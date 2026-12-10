@@ -1,5 +1,5 @@
-//! The host tool git_state: the data side of git{} and git_data{}. A script calls it (the
-//! helpers call it with their checked fields); the model's tool list does not hold it. Each call
+//! The host tool git_state: the data side of git{} (text and structured). A script calls it
+//! (the helpers call it with their checked fields); the model's tool list does not hold it. Each call
 //! passes the policy gate as tool git_state on the codemode nested route, then only git runs:
 //! direct launches with no shell (run.zig).
 
@@ -36,7 +36,7 @@ pub const SCHEMA = "{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"st
     "{\"type\":\"string\"},\"from\":{\"type\":\"integer\"},\"to\":{\"type\":\"integer\"}," ++
     "\"symbol\":{\"type\":\"string\"}}}}}";
 
-/// Listed: a script may call tools.git_state; only the codemode catalog has it.
+/// Listed: a script may call git_state{}; only the codemode catalog has it.
 pub const TOOL: catalog_module.Tool = .{
     .name = NAME,
     .description = DESCRIPTION,

@@ -9,7 +9,7 @@ our session's tree), orphans?:boolean (only ymir/yw_* worktrees and branches wit
 _min} only)} -> 2 values: rows:{{id, name?, state, orphan?:"worktree"|"branch"|"row",
  plan?, step?, branch?, has_branch, merged, ahead, head?, worktree?, has_worktree, di
 rty?:"clean"|"build"|"ignored"|"source"|"unknown", cleanup?, age_min, subject?}}, tex
-t (one line per row). Read only; subagent find gives the same. Delete: tools.subagent{act
+t (one line per row). Read only; subagent find gives the same. Delete: subagent{act
 ion="delete", ids={...} or the same filters, dry?=true, expect?=N, discard?=true} ->
  text; each row gets action "delete" (dry), "deleted" or "refused" and why. Merged wo
 rk goes, ignored and build files too; unmerged commits or source changes need discard

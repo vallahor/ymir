@@ -1216,12 +1216,12 @@ fn case_consult(p: *Probe) !?[]const u8 {
 }
 
 /// The codemode script of the fake model in the start cases. A run that a session started (its
-/// own row has `parent=sup:`) calls tools.start`start`; its child runs `child`. So the child
+/// own row has `parent=sup:`) calls subagent`start`; its child runs `child`. So the child
 /// starts no grandchild.
 fn parent_script(p: *Probe, start: []const u8, child: []const u8) ![]const u8 {
     return p.print(
-        "local q = tools.query{{from=\"runs\"}}\n" ++
-            "if tostring(q):find(\"parent=sup:\", 1, true) then return tools.start{s} end\n{s}",
+        "local q = query{{from=\"runs\"}}\n" ++
+            "if tostring(q):find(\"parent=sup:\", 1, true) then return subagent{s} end\n{s}",
         .{ start, child },
     );
 }
@@ -1234,7 +1234,7 @@ fn fake_codemode(p: *Probe, script: []const u8) !Fake {
 }
 
 const GROUP_SERVICE =
-    \\    tools.bash{command=[[
+    \\    run{cmd=[[
     \\      (trap 'echo term > group.term; exit 0' TERM
     \\       echo listening > group.listening
     \\       for ((i=0; i<600; i++)); do
@@ -1253,7 +1253,7 @@ const GROUP_SIBLING =
 ++ "  ";
 const GROUP_READY =
     \\    ]]}
-    \\    tools.bash{command=[[
+    \\    run{cmd=[[
     \\      for ((i=0; i<100; i++)); do test -e group.listening && break; sleep .05; done
     \\      test -e group.listening && p=$(cat group.pid) && kill -0 "$p" && echo "$p" > group.ready
     \\    ]]}
@@ -1530,7 +1530,7 @@ fn case_parentstart(p: *Probe) !?[]const u8 {
 }
 
 /// helpers: the coordination helpers run in a real runner. A subagent from subagents/start calls
-/// msg{} and me() in codemode (helpers, not tools.*); the mail reaches its session and the
+/// msg{} and me() in codemode (helpers); the mail reaches its session and the
 /// result names the subagent's own run.
 fn case_helpers(p: *Probe) !?[]const u8 {
     const fake = try fake_codemode(
@@ -1584,7 +1584,7 @@ fn case_startpolicy(p: *Probe) !?[]const u8 {
     const fake = try fake_codemode(p, try parent_script(
         p,
         "{task=\"remove the file\", name=\"guarded\", policy={rules={{deny=\"exec rm *\"}}}}",
-        "return tools.bash({command=\"rm -f victim.txt\"}, {expect=\"any\"})",
+        "return run({cmd=\"rm -f victim.txt\"}, {expect=\"any\"})",
     ));
     const host = try p.host_start(fake.url, null, null);
     const c = try p.connect(host.socket, null);

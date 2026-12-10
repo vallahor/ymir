@@ -583,10 +583,10 @@ const EXPECTED_INLINE_PYTHON_REFUSAL =
     "this command ran: send its other parts again without the inline code. Do not " ++
     "improvise Python, Ruby, Perl, Node, PHP, Lua, Deno, Bun or R inline or through stdin. " ++
     "Use plain sh for simple commands and native tools or codemode (Lua) with its exposed " ++
-    "tools for anything more, e.g. local v=read_json(\"f.json\"), or for v in " ++
-    "jsonl(\"f.jsonl\") do ... end, or re.gsub(s,[=[\\d+]=],\"N\") and fmt(\"%-8s " ++
-    "%5.1f\",name,x). A new script file written to get around this refusal is the same " ++
-    "improvisation. Existing project scripts and module toolchains remain allowed, and so " ++
+    "tools for anything more, e.g. local v=read{path=\"f.json\", json=true}.data, or for _,v " ++
+    "in ipairs(read{path=\"f.jsonl\", jsonl=true}.rows) do ... end, or " ++
+    "re.gsub(s,[=[\\d+]=],\"N\") and fmt(\"%-8s %5.1f\",name,x). A new script file written " ++
+    "to get around this refusal is the same improvisation. Existing project scripts and module toolchains remain allowed, and so " ++
     "is inline code in the project's own language (a pyproject.toml, setup.py, " ++
     "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
     "missing, explain it.";
@@ -2215,7 +2215,7 @@ test "agent core: the notes after a batch come in their order, the last result's
     const want =
         \\ran {"command":"sleep 10; zig build test"}
         \\note: the arguments gave the key "command" more than once with different values; the last non-empty value was used.
-        \\hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok and tools.bash{command="<test>"} or o)
+        \\hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok and run{cmd="<test>"} or o)
         \\hint: nav line
         \\lesson 1 (2026-11-20): a lesson · lessons{id=1}
         \\hint: project line
@@ -4974,7 +4974,7 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
         try testing.expect(std.mem.find(u8, bodies[0], field) == null);
     }
     try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off for this model: " ++
-        "bash did not run. Call codemode and run it in the script: bash{...}.") != null);
+        "bash did not run. Call codemode and run it in the script: run{...}.") != null);
     try testing.expect(std.mem.find(u8, bodies[1], "read did not run") != null);
 }
 

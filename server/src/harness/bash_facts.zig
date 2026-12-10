@@ -194,11 +194,12 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
     }
     if (facts.ended_in) |dir| try writer.print(" · ended in {s}", .{dir});
     try writer.writeAll("]\n");
-    if (facts.code == EXIT_NOT_FOUND and std.mem.find(u8, facts.stderr, "tools.") != null and
-        std.mem.find(u8, facts.stderr, "command not found") != null)
+    // A Lua call (`read{path=x}`) run as a shell command: a `{...}` word bash cannot find.
+    if (facts.code == EXIT_NOT_FOUND and std.mem.find(u8, facts.stderr, "{") != null and
+        std.mem.find(u8, facts.stderr, "}: command not found") != null)
     {
         try writer.writeAll(
-            "hint: tools.NAME{...} is Lua: run it with the codemode tool, not bash.\n",
+            "hint: NAME{...} is Lua: run it with the codemode tool, not bash.\n",
         );
     }
     if (facts.files.len > 0) {
@@ -462,9 +463,9 @@ test "bash facts: a timeout at the default limit says how to rerun; a wait says 
     try write_trailer(&writer, .{
         .code = 127,
         .ms = 5,
-        .stderr = "bash: line 1: tools.read{path=x}: command not found\n",
+        .stderr = "bash: line 1: read{path=x}: command not found\n",
     });
-    try testing.expectEqualStrings("[exit 127 · 5 ms]\nhint: tools.NAME{...} is Lua: run it " ++
+    try testing.expectEqualStrings("[exit 127 · 5 ms]\nhint: NAME{...} is Lua: run it " ++
         "with the codemode tool, not bash.\n", writer.buffered());
 }
 

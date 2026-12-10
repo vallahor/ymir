@@ -1274,7 +1274,6 @@ test "reference read and explore: handoff shows uses, tests and a callers script
         errdefer std.debug.print("wanted line 42 in:\n{s}\n", .{long});
         try testing.expect(std.mem.find(u8, long, "42: \tx += 1\n") != null);
     }
-    try testing.expect(std.mem.find(u8, body, "tools.grep") == null);
     try testing.expect(std.mem.endsWith(
         u8,
         body,

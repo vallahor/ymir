@@ -1,4 +1,4 @@
-//! The lsp tool: `tools.lsp{action, path, line?, symbol?, column?}` and the `lsp{}` helper ask
+//! The lsp tool: `lsp{action, path, line?, symbol?, column?}` asks
 //! the file's language server for a definition, references, hover text, the document symbols or
 //! the diagnostics (client.zig). Without a server one line says why and the definition finder
 //! answers. `LspCatalog` adds the tool to a tool catalog, so codemode calls it like any other.
