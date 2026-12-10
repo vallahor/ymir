@@ -1707,7 +1707,10 @@ test "query: unknown where column on an empty source fails with the column list"
     const arena = fx.arena_state.allocator();
 
     // A file table with 0 rows: no toml file in the tree.
-    const toml = try fx.coord.query(arena, "{\"from\":\"toml\",\"path\":\".\",\"where\":{\"ky\":\"a\"}}");
+    const toml = try fx.coord.query(
+        arena,
+        "{\"from\":\"toml\",\"path\":\".\",\"where\":{\"ky\":\"a\"}}",
+    );
     try testing.expect(toml.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"ky\" in where on toml; valid columns: path, line, " ++
@@ -1763,8 +1766,8 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expectEqualStrings(
         "Error: query: unknown operator \"contain\" on \"msg\" in where on logs; valid " ++
             "operators: eq, ne, in, one_of, any_of, not_in, contains, icontains, starts_with, " ++
-            "ends_with, gt, gte, lt, lte\nNext step: query{from=\"logs\", path=\"logs/build.log\", " ++
-            "where={msg={contains=\"error:\"}}, limit=5}",
+            "ends_with, gt, gte, lt, lte\nNext step: query{from=\"logs\", " ++
+            "path=\"logs/build.log\", where={msg={contains=\"error:\"}}, limit=5}",
         op.text,
     );
 

@@ -1988,7 +1988,8 @@ test "query: files lines equals the read total for a file that ends in a newline
     const r = try run_repo_query(
         &fx.scout,
         arena,
-        "{\"from\":\"files\",\"path\":\"lines\",\"select\":[\"path\",\"lines\"],\"order\":\"path\"}",
+        "{\"from\":\"files\",\"path\":\"lines\"," ++
+            "\"select\":[\"path\",\"lines\"],\"order\":\"path\"}",
         true,
     );
     try std.testing.expect(!r.failed);

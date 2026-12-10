@@ -892,12 +892,13 @@ test "codemode: a public read refuses the raw field" {
     try project.start();
     defer project.session.deinit();
     const result = try project.run("read-field", "local ok, err = pcall(read, " ++
-        "{path=\"fixture\", raw=true, offset=2, limit=3}); return tostring(ok) .. ' ' .. err", true);
+        "{path=\"fixture\", raw=true, offset=2, limit=3}); " ++
+        "return tostring(ok) .. ' ' .. err", true);
     try testing.expect(!result.is_error);
-    try reference_contains(
-        result.text,
+    try testing.expectEqualStrings(
         "false read: unknown field raw; fields: body, callees, callers, full, kinds, limit, " ++
             "offset, outline, path, region, skeleton, symbol, symbols",
+        result.text,
     );
 }
 
