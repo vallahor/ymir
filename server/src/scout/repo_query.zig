@@ -19,6 +19,7 @@ const fff = @import("../search/fff.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const model_text = @import("../harness/model_text.zig");
 const query_next = @import("query_next.zig");
+const confine = @import("../search/confine.zig");
 
 pub const RepoEntity = universal.RepoEntity;
 
@@ -807,7 +808,8 @@ const QueryOutcome = struct {
     total: usize = 0,
     offset: u32 = 0,
     limit: u32 = DEFAULT_LIMIT,
-    partial: bool = false,
+    /// Null: the scan saw every row it was asked for.
+    partial: ?Partial = null,
     more: bool = false,
     start_file_index: usize = 0,
     next_offset: ?usize = null,
@@ -926,7 +928,7 @@ fn execute_single(
     // Determine source of rows: batch reference, stored handle refinement, or entity scan!
     var raw_rows: []Row = &.{};
     var roots: []const []const u8 = &.{};
-    var partial = false;
+    var partial: ?Partial = null;
     var next_file_index: ?usize = null;
     var files_scanned: usize = 0;
     var files_parsed: usize = 0;
@@ -1095,7 +1097,7 @@ fn execute_single(
                             // Only accept prefiltered results when the scan finished completely;
                             // otherwise fall back to paginated native walk so `continue=qid`
                             // never skips or duplicates files.
-                            if (!pf_res.partial and pf_res.next_file_index == null) {
+                            if (pf_res.partial == null and pf_res.next_file_index == null) {
                                 try issues.appendSlice(arena, prefilter_issues.items);
                                 break :blk pf_res;
                             }
@@ -1106,7 +1108,13 @@ fn execute_single(
 
             // Native walk fallback: load content for accurate `bytes`/`lines` on `files`.
             const collected = try cache.ensure(scout, arena, roots, true);
-            if (collected.partial) partial = true;
+            // A `files` row measures a file the load bound left out, so only a walk
+            // fault leaves its rows incomplete.
+            if (collected.non_source_partial) {
+                partial = .walk;
+            } else if (collected.partial and entity != .files) {
+                partial = .file_bytes_max;
+            }
             break :blk try scan_entity(
                 scout,
                 arena,
@@ -1122,7 +1130,7 @@ fn execute_single(
             );
         };
         raw_rows = scan_res.rows;
-        if (scan_res.partial) partial = true;
+        if (scan_res.partial) |reason| partial = reason;
         next_file_index = scan_res.next_file_index;
         files_scanned = scan_res.files_scanned;
         files_parsed = scan_res.files_parsed;
@@ -1462,9 +1470,23 @@ fn execute_single(
 // Entity scanner (Level 1 + Level 2 AST)
 // ---------------------------------------------------------------------------
 
+/// Why a result may miss rows; the summary line names it.
+pub const Partial = enum {
+    /// A file over the per-file or per-call byte bound was not read.
+    file_bytes_max,
+    /// The walk missed entries: the entry bound, a denied, missing or refused path, or a stop.
+    walk,
+    /// The scan stopped at `SCAN_ROWS_MAX` rows.
+    scan_rows_max,
+    /// The scan stopped at the parse bound (`parses_max`).
+    parses_max,
+    /// The time limit stopped the scan, or the call was canceled.
+    deadline,
+};
+
 const ScanResult = struct {
     rows: []Row = &.{},
-    partial: bool = false,
+    partial: ?Partial = null,
     next_file_index: ?usize = null,
     files_scanned: usize = 0,
     files_parsed: usize = 0,
@@ -1581,7 +1603,7 @@ fn scan_entity(
                 }
                 return .{
                     .rows = rows.items,
-                    .partial = true,
+                    .partial = .deadline,
                     .next_file_index = idx,
                     .files_scanned = files_scanned,
                     .files_parsed = files_parsed,
@@ -1596,7 +1618,7 @@ fn scan_entity(
         scout.io.checkCancel() catch {
             return .{
                 .rows = rows.items,
-                .partial = true,
+                .partial = .deadline,
                 .next_file_index = idx,
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
@@ -1610,7 +1632,7 @@ fn scan_entity(
         if (rows.items.len >= SCAN_ROWS_MAX) {
             return .{
                 .rows = rows.items,
-                .partial = true,
+                .partial = .scan_rows_max,
                 .next_file_index = idx,
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
@@ -1634,11 +1656,16 @@ fn scan_entity(
                 files_skipped_prefilter += 1;
                 continue;
             }
+            // The load bound or a binary probe leaves `data` empty: measure the file itself.
+            const size: FileSize = if (src.measured)
+                .{ .bytes = src.data.len, .lines = count_lines(src.data) }
+            else
+                try measure_file(scout, arena, src.path);
             var r: Row = .empty;
             try r.put(arena, "path", .{ .string = src.path });
             try r.put(arena, "lang", .{ .string = lang_info.id });
-            try r.put(arena, "bytes", .{ .int = @intCast(src.data.len) });
-            try r.put(arena, "lines", .{ .int = @intCast(count_lines(src.data)) });
+            try r.put(arena, "bytes", .{ .int = @intCast(size.bytes) });
+            try r.put(arena, "lines", .{ .int = @intCast(size.lines) });
             try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
             try r.put(arena, "frecency", .{ .int = 0 });
             try rows.append(arena, r);
@@ -1663,7 +1690,7 @@ fn scan_entity(
         if (files_parsed >= parses_max) {
             return .{
                 .rows = rows.items,
-                .partial = true,
+                .partial = .parses_max,
                 .next_file_index = idx,
                 .files_scanned = files_scanned,
                 .files_parsed = files_parsed,
@@ -3081,7 +3108,9 @@ fn format_rendered_text(
         if (outcome.total == 1) "row" else "rows",
     }) catch return error.OutOfMemory;
     if (qid.len > 0) fw.print(", qid={s}", .{qid}) catch return error.OutOfMemory;
-    if (outcome.partial) fw.writeAll(", partial=true") catch return error.OutOfMemory;
+    if (outcome.partial) |reason| {
+        fw.print(", partial=true, partial_reason={t}", .{reason}) catch return error.OutOfMemory;
+    }
     if (outcome.fallback_files > 0) {
         fw.print(", coverage={s} fallback_files={d}", .{
             @tagName(outcome.coverage),
@@ -3258,9 +3287,12 @@ fn encode_outcome_json(
         std.json.fmt(o.entity_name, .{}),
         o.page_rows.len,
         o.total,
-        o.partial,
+        o.partial != null,
         o.more,
     }) catch return error.OutOfMemory;
+    if (o.partial) |reason| {
+        w.print(",\"partial_reason\":\"{t}\"", .{reason}) catch return error.OutOfMemory;
+    }
     if (o.next_offset) |no| {
         w.print(",\"next\":{d}", .{no}) catch return error.OutOfMemory;
     } else if (o.next_file_index) |nf| {
@@ -3871,6 +3903,40 @@ fn row_keys(arena: Allocator, row: Row) Allocator.Error![]const []const u8 {
     var i: usize = 0;
     while (it.next()) |entry| : (i += 1) out[i] = entry.key_ptr.*;
     return out;
+}
+
+const FileSize = struct { bytes: u64, lines: u64 };
+
+/// Bytes `measure_file` reads in one step.
+const MEASURE_CHUNK_BYTES = 64 * 1024;
+/// Bytes `measure_file` counts lines in at most; past it, a file reports what was counted.
+const MEASURE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
+
+/// The bytes and lines of a file the scan did not load, read in chunks, not held whole.
+/// A file that does not open measures 0.
+fn measure_file(scout: *Scout, arena: Allocator, path: []const u8) Allocator.Error!FileSize {
+    const tree = scout.access_tree();
+    const disk = tree.disk_copy() orelse {
+        // Only test trees are not on disk; their files are small.
+        const read = try tree.read(arena, path, std.math.maxInt(u32) - 1);
+        return .{ .bytes = read.data.len, .lines = count_lines(read.data) };
+    };
+    const location = disk.locate(path) orelse return .{ .bytes = 0, .lines = 0 };
+    const file = confine.open_file(scout.io, location.dir, location.path) catch
+        return .{ .bytes = 0, .lines = 0 };
+    defer file.close(scout.io);
+    var reader = file.reader(scout.io, &.{});
+    var chunk: [MEASURE_CHUNK_BYTES]u8 = undefined;
+    var bytes: u64 = 0;
+    var newlines: u64 = 0;
+    while (bytes < MEASURE_BYTES_MAX) {
+        const n = reader.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        bytes += n;
+        newlines += std.mem.countScalar(u8, chunk[0..n], '\n');
+        if (n < chunk.len) break;
+    }
+    return .{ .bytes = bytes, .lines = if (bytes == 0) 0 else newlines + 1 };
 }
 
 fn count_lines(data: []const u8) usize {

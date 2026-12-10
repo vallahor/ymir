@@ -317,6 +317,9 @@ test "repo_query: bounded scans, continue, from=<qid> refinement, recall, clone"
     try std.testing.expect(!first.failed);
     const p1 = try std.json.parseFromSliceLeaky(JsonValue, arena, first.details_json, .{});
     try std.testing.expect(p1.object.get("partial").?.bool);
+    try std.testing.expectEqualStrings("parses_max", p1.object.get("partial_reason").?.string);
+    const reason_text = "partial=true, partial_reason=parses_max";
+    try std.testing.expect(std.mem.find(u8, first.text, reason_text) != null);
     try std.testing.expect(p1.object.get("next_file") != null);
     const qid = p1.object.get("qid").?.string;
     try std.testing.expect(qid.len > 0);
@@ -589,6 +592,43 @@ test "repo_query: from=files reports non-zero bytes and lines for where, order, 
         if (val > 0) saw_nonzero = true;
     }
     try std.testing.expect(saw_nonzero);
+}
+
+test "repo_query: from=files measures a file over the load bound and stays complete" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    // src/main.zig is larger than this bound, so the scan does not load its content.
+    fx.scout.bounds.file_bytes_max = 64;
+
+    const data = try fx.tmp.dir.readFileAlloc(
+        std.testing.io,
+        "src/main.zig",
+        arena,
+        .limited(4096),
+    );
+    try std.testing.expect(data.len > 64);
+    const expected_lines: i64 = @intCast(std.mem.count(u8, data, "\n") + 1);
+
+    const r = try run_repo_query(&fx.scout, arena,
+        \\{"from":"files","where":{"bytes":{"gt":64}},"order":"-bytes"}
+    , true);
+    try std.testing.expect(!r.failed);
+    try std.testing.expect(std.mem.find(u8, r.text, "partial") == null);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    try std.testing.expect(!parsed.object.get("partial").?.bool);
+    var saw_main = false;
+    for (parsed.object.get("rows").?.array.items) |row| {
+        if (!std.mem.eql(u8, row.object.get("path").?.string, "src/main.zig")) continue;
+        saw_main = true;
+        const bytes = row.object.get("bytes").?.integer;
+        try std.testing.expectEqual(@as(i64, @intCast(data.len)), bytes);
+        try std.testing.expectEqual(expected_lines, row.object.get("lines").?.integer);
+    }
+    try std.testing.expect(saw_main);
 }
 
 test "repo_query: read_scope denial on recall, from=<qid> refinement, and clone_handle" {
