@@ -1748,7 +1748,7 @@ fn turn_tree(native: *const Native) ?tree_print.Tree {
 
 /// The step budget line on the last result of the batch of request `step` of the turn: at
 /// steps 64, 128 and 192, then each 8 steps from 224. Empty at the other steps.
-fn budget_line(arena: Allocator, step: u32, elapsed_ns: u64) Allocator.Error![]const u8 {
+pub fn budget_line(arena: Allocator, step: u32, elapsed_ns: u64) Allocator.Error![]const u8 {
     assert(step <= STEPS_MAX);
     const early = step > 0 and step < BUDGET_LATE_FROM and step % 64 == 0;
     const late = step >= BUDGET_LATE_FROM and step % BUDGET_EVERY_LATE == 0;
@@ -1760,30 +1760,6 @@ fn budget_line(arena: Allocator, step: u32, elapsed_ns: u64) Allocator.Error![]c
         minutes,
         if (step == BUDGET_WRAP_STEP) ". Commit your work and write what is left." else "",
     });
-}
-
-test "agent step limit: the budget line shows at fixed steps with the minutes" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const minute = std.time.ns_per_min;
-    try std.testing.expectEqualStrings(
-        "[ymir budget] step 64 of 256 in this turn, 3 min elapsed",
-        try budget_line(arena, 64, 3 * minute + minute / 2),
-    );
-    try std.testing.expectEqualStrings(
-        "[ymir budget] step 240 of 256 in this turn, 41 min elapsed. Commit your work and " ++
-            "write what is left.",
-        try budget_line(arena, 240, 41 * minute),
-    );
-    var shown: u32 = 0;
-    for (0..STEPS_MAX + 1) |step| {
-        if ((try budget_line(arena, @intCast(step), 0)).len > 0) shown += 1;
-    }
-    try std.testing.expectEqual(@as(u32, 8), shown);
-    try std.testing.expectEqualStrings("", try budget_line(arena, 0, 0));
-    try std.testing.expectEqualStrings("", try budget_line(arena, 216, 0));
-    try std.testing.expectEqualStrings("", try budget_line(arena, 233, 0));
 }
 
 /// A wait call of the batch ends the turn unless a user message came meanwhile; then the

@@ -425,9 +425,10 @@ test "subagents wire: a step limit end carries the turn's progress" {
         .end_cause = .step_limit,
         .progress = true,
     });
-    try testing.expectEqualStrings("{\"type\":\"end\",\"status\":\"failed\",\"text\":\"the turn " ++
+    const want = "{\"type\":\"end\",\"status\":\"failed\",\"text\":\"the turn " ++
         "reached its step limit\",\"end_cause\":\"step_limit\",\"progress\":true,\"usage\":" ++
-        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n", buffer.written());
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try testing.expectEqualStrings(want, buffer.written());
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const end = find_end(arena.allocator(), buffer.written()) orelse return error.MissingEnd;

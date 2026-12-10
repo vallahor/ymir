@@ -1623,6 +1623,30 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
 }
 
+test "agent step limit: the budget line shows at fixed steps with the minutes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const minute = std.time.ns_per_min;
+    try testing.expectEqualStrings(
+        "[ymir budget] step 64 of 256 in this turn, 3 min elapsed",
+        try Native.budget_line(arena, 64, 3 * minute + minute / 2),
+    );
+    try testing.expectEqualStrings(
+        "[ymir budget] step 240 of 256 in this turn, 41 min elapsed. Commit your work and " ++
+            "write what is left.",
+        try Native.budget_line(arena, 240, 41 * minute),
+    );
+    var shown: u32 = 0;
+    for (0..Native.STEPS_MAX + 1) |step| {
+        if ((try Native.budget_line(arena, @intCast(step), 0)).len > 0) shown += 1;
+    }
+    try testing.expectEqual(@as(u32, 8), shown);
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 0, 0));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 216, 0));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 233, 0));
+}
+
 test "agent core: step limit: the last result shows the step budget at fixed steps" {
     // A recorded tool call answers each request, also the ones that hold a tool result.
     var call: std.Io.Writer.Allocating = .init(testing.allocator);
