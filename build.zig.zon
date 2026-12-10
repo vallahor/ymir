@@ -6,7 +6,7 @@
     .dependencies = .{
         .ymir = .{
             // Points at the active ymir worktree until moved beside ../ymir.
-            .path = "../../../../worktrees/yw_89fccbf59405071e",
+            .path = "../ymir",
         },
         .clay = .{
             .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
