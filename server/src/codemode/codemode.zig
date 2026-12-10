@@ -2448,7 +2448,7 @@ fn coordination_refusal(
             try coord_args(ev.arena, helper, args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .subagent, .agent, .consult, .done, .deliver, .decide => .{
+        .subagent, .agent, .done, .deliver, .decide => .{
             @tagName(helper), args_json,
         },
         else => return null,

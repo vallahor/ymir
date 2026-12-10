@@ -507,7 +507,6 @@ fn owner_helper_call(
         .deliver => coordination.deliver(arena, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
-        .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
         .request => coordination.request_call(arena, args_json),
@@ -1148,13 +1147,6 @@ fn bad_args(
 }
 
 const ForwardArgs = union(enum) {
-    consult: struct {
-        action: []const u8 = "oracle",
-        question: []const u8,
-        handoff: []const u8,
-        context: []const u8,
-        model: []const u8,
-    },
     start: struct {
         task: []const u8,
         kind: ?[]const u8 = null,
@@ -1188,7 +1180,6 @@ const ForwardArgs = union(enum) {
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
             .start => .subagent,
-            .consult => .agent,
             .plan_step, .plan_show => .plan,
         };
     }
@@ -1230,36 +1221,6 @@ fn with_text(
         }),
     };
     return .{ .text = result.text, .details_json = json };
-}
-
-const ConsultArgs = struct { question: ?[]const u8 = null, handoff: []const u8 =
-    "",
-    context: []const u8 = "", model: []const u8 = "" };
-
-/// consult{question, handoff?, context?, model?}: asks a read-only consultant and waits
-/// for its answer (the consult tool); a stop cancels the consultant. The answer is the text.
-fn consult(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-    stop: *const std.atomic.Value(bool),
-) Allocator.Error!catalog_module.Result {
-    const args = parse_args(ConsultArgs, arena, args_json) catch |err|
-        return bad_args(arena, .consult, err);
-    // A missing field takes precedence over the coordinator's role check.
-    const question = args.question orelse return .{
-        .text = "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
-        .failed = true,
-    };
-    const before = coordination.coordinator.stop;
-    coordination.coordinator.stop = stop;
-    defer coordination.coordinator.stop = before;
-    return coordination.forward(arena, .{ .consult = .{
-        .question = question,
-        .handoff = args.handoff,
-        .context = args.context,
-        .model = args.model,
-    } });
 }
 
 test "runner coordination: the policy reads the run rows, so a deny rule refuses a resume" {
@@ -1447,7 +1408,7 @@ test "msg_send_each: in a script, msg send to an array sends once per id; a bad 
     try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
 }
 
-test "runner coordination: consult requires a question before it checks the caller's role" {
+test "runner coordination: agent.oracle refuses consultant recursion and empty question" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var coordination: Coordination = undefined;
@@ -1461,16 +1422,11 @@ test "runner coordination: consult requires a question before it checks the call
     defer arena.deinit();
     const stop: std.atomic.Value(bool) = .init(false);
 
-    const missing = try coordination.consult(arena.allocator(), "{}", &stop);
-    try testing.expect(missing.failed);
-    try testing.expectEqualStrings(
-        "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
-        missing.text,
-    );
-
-    const recursion = try coordination.consult(
+    const recursion = try Coordination.helper_call(
+        &coordination,
         arena.allocator(),
-        "{\"question\":\"Which file?\"}",
+        .agent,
+        "{\"action\":\"oracle\",\"question\":\"Which file?\"}",
         &stop,
     );
     try testing.expect(recursion.failed);
@@ -1478,6 +1434,17 @@ test "runner coordination: consult requires a question before it checks the call
         "consult: a consultant asks no consultant (no recursion)",
         recursion.text,
     );
+
+    coordination.coordinator.caller.role = .main;
+    const missing = try Coordination.helper_call(
+        &coordination,
+        arena.allocator(),
+        .agent,
+        "{\"action\":\"oracle\"}",
+        &stop,
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("consult: the question is empty", missing.text);
 }
 
 /// C6: a subagent, a reviewer or a specialist starts nothing; the route gives the text. A

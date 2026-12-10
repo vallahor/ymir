@@ -294,10 +294,10 @@ test "one check: a consultant's start and consult reach the tool; its subagent c
     policy.role = .consultant;
     policy.mode = .read_only;
     const a = arena.allocator();
-    for ([_][]const u8{ "consult", "subagent" }) |tool| {
+    for ([_][]const u8{ "agent", "subagent" }) |tool| {
         const outcome = try check(a, &policy, .{
             .tool = tool,
-            .args = "{\"task\":\"x\",\"question\":\"y\"}",
+            .args = "{\"action\":\"oracle\",\"task\":\"x\",\"question\":\"y\"}",
         }, .subagent, .{}, .{});
         try testing.expectEqual(Decision.allow, outcome.decision);
         try testing.expectEqual(0, outcome.actions.len);
@@ -312,8 +312,8 @@ test "one check: a consultant's start and consult reach the tool; its subagent c
     policy.role = .reviewer;
     policy.mode = .auto;
     const asked = try check(a, &policy, .{
-        .tool = "consult",
-        .args = "{\"question\":\"y\"}",
+        .tool = "agent",
+        .args = "{\"action\":\"oracle\",\"question\":\"y\"}",
     }, .subagent, .{}, .{});
     try testing.expectEqual(Decision.allow, asked.decision);
     const started = try check(a, &policy, .{
@@ -1611,13 +1611,13 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .actions = "git worktree.remove;git branch.delete;",
         },
         .{
-            .tool = "consult",
-            .args = "{\"question\":\"q\",\"model\":\"p/opus\"}",
+            .tool = "agent",
+            .args = "{\"action\":\"oracle\",\"question\":\"q\",\"model\":\"p/opus\"}",
             .actions = "spawn consultant model=p/opus worktree=no;",
         },
         .{
-            .tool = "consult",
-            .args = "{\"question\":\"q\"}",
+            .tool = "agent",
+            .args = "{\"action\":\"oracle\",\"question\":\"q\"}",
             .actions = "spawn consultant model=main-model worktree=no;",
         },
         .{

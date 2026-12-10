@@ -209,8 +209,6 @@ const ToolClass = enum {
     start,
     /// Native `agent` tool (`orchestrator`, `oracle`, `summarize`, `status`).
     agent,
-    /// Starts a consultant.
-    consult,
     /// `workflow`: the verb is the `action` argument (the helpers `workflow.start`, `.run`,
     /// `.resume` and `.patch` give it too). Each verb spawns a workflow run: a start or a run
     /// (an inline one too) spawns a new one, a resume or a patch runs one again (C18).
@@ -297,7 +295,6 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "subagent_handoff", .subagent_handoff },
     .{ "subagent_cleanup", .subagent_cleanup },
     .{ "agent", .agent },
-    .{ "consult", .consult },
     .{ "approval", .free },
     .{ "proc_stack", .free },
     .{ "reload_settings", .free },
@@ -509,17 +506,6 @@ fn coordination_actions(
                 },
                 .status => {},
             }
-        },
-        .consult => {
-            // A consultant's consult reaches the tool, which refuses it with its own text
-            // before any effect.
-            if (policy.role == .consultant) return;
-            const model = given(trimmed(string_member(document, "model"))) orelse
-                try runs.caller_model(arena);
-            try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
-                "consultant model={s} worktree=no",
-                .{model},
-            ) });
         },
         .start => {
             // As a consultant's consult: the tool refuses a consultant's start.
@@ -903,7 +889,6 @@ pub fn actions_of_bound(
         .subagent_cleanup,
         .start,
         .agent,
-        .consult,
         .workflow,
         => {
             const verb = if (call.helper) null else string_member(&document, "action");

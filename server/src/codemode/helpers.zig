@@ -88,7 +88,6 @@ pub const Helper = enum {
     decide,
     decisions,
     ask_user,
-    consult,
     backlog,
     branch,
     request,
@@ -481,11 +480,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "ask_user{questions={{question, options or kind}}}",
         .returns = "the user's answers as text",
     },
-    .consult = .{
-        .fields = &.{ "question", "handoff", "context", "model" },
-        .usage = "consult{question, handoff?, context?, model?}",
-        .returns = "the consultant's answer as text",
-    },
     .backlog = .{
         .fields = &.{ "add", "kind", "id", "done", "blocked", "state", "answer" },
         .usage = "backlog{add=TEXT, kind?=\"task\"|\"question\"} or backlog{id=N, done=REF} or " ++
@@ -804,7 +798,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .decide = null,
     .decisions = null,
     .ask_user = null,
-    .consult = null,
     .backlog = null,
     .branch = null,
     .request = null,
@@ -9314,7 +9307,7 @@ test "codemode helpers: every helper has a usage line and a return text" {
     try std.testing.expect(!is_coordination(.pick));
 }
 
-test "codemode helpers: consult and ask_user are tools, not script globals" {
-    try std.testing.expect(!is_coordination(.consult));
+test "codemode helpers: agent and ask_user are tools, not script globals" {
+    try std.testing.expect(!is_coordination(.agent));
     try std.testing.expect(!is_coordination(.ask_user));
 }
