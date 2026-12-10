@@ -884,25 +884,45 @@ fn reference_success(result: tools_module.Result, expected: []const u8) !void {
     try reference_contains(result.text, expected);
     try testing.expect(!result.is_error);
 }
-// no reference test: git grep -n 'unknown field raw' a0301b53d -- '*_test.odin'
-// expected from: the reference binary, live raw page; see tool_catalog_test.odin:175–203.
-test "codemode reference: a public read ignores the raw field" {
+test "codemode: a public read refuses the raw field" {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
     try project.write("fixture", "a\r\n\nb\nlast");
     try project.start();
     defer project.session.deinit();
-    const result = try project.run("read-field", "return read{path=\"fixture\", " ++
-        "raw=true, offset=2, limit=3}", true);
+    const result = try project.run("read-field", "local ok, err = pcall(read, " ++
+        "{path=\"fixture\", raw=true, offset=2, limit=3}); return tostring(ok) .. ' ' .. err", true);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings(
-        "path: fixture\nlines: 2-4 of 4\ntext[3\t]{line\ttext:raw}:\n" ++
-            "  2\t\n  3\tb\n  4\tlast\n\n(ignored unknown field raw; fields: " ++
-            "body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
-            "skeleton, symbol, symbols)",
+    try reference_contains(
         result.text,
+        "false read: unknown field raw; fields: body, callees, callers, full, kinds, limit, " ++
+            "offset, outline, path, region, skeleton, symbol, symbols",
     );
+}
+
+test "codemode: read and edit refuse unknown fields and name the valid fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\nbeta\n");
+    try project.start();
+    defer project.session.deinit();
+    const code = "\n" ++
+        "local out = {}\n" ++
+        "local ok, err = pcall(read, {path='a.txt', first=1, last=2})\n" ++
+        "out[#out+1] = tostring(ok) .. ' ' .. tostring(err)\n" ++
+        "ok, err = pcall(edit, {path='a.txt', edits={{old='alpha', new='gamma', all=true}}})\n" ++
+        "out[#out+1] = tostring(ok) .. ' ' .. tostring(err)\n" ++
+        "out[#out+1] = read{path='a.txt'}\n" ++
+        "return table.concat(out, '\\n')\n";
+    const result = try project.run("unknown-fields", code, true);
+    try reference_contains(result.text, "false read: unknown field first; unknown field last; " ++
+        "fields: body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
+        "skeleton, symbol, symbols\n");
+    try reference_contains(result.text, "\nfalse invalid edit arguments: edit 1: unknown field " ++
+        "all; fields: near, new, old Nothing from this call was written to the target file.\n");
+    try reference_contains(result.text, "\n  1\talpha\n");
 }
 
 // reference: src/native_eval/native_eval_test.odin:376 and src/native_eval/structured.odin:61
@@ -1292,10 +1312,10 @@ test "codemode reference: native tool fields" {
     const code = "\n" ++
         "\t\tlocal f = 'bogus'\n" ++
         "\t\tlocal args = {path='a.txt'}; args[f] = 1\n" ++
-        "\t\tlocal noted = read(args)\n" ++
-        "\t\tassert(string.find(noted, 'alpha', 1, true), noted)\n" ++
-        "\t\tassert(string.find(noted, '(ignored unknown field bogus; fields: b" ++
-        "ody, callees, callers', 1, true), noted)\n" ++
+        "\t\tlocal ok_read, refused = pcall(read, args)\n" ++
+        "\t\tassert(not ok_read)\n" ++
+        "\t\tassert(string.find(tostring(refused), 'read: unknown field bogus; fields: b" ++
+        "ody, callees, callers', 1, true), tostring(refused))\n" ++
         "\t\tlocal plain = read{path='a.txt'}\n" ++
         "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
         "lain)\n" ++

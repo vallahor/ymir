@@ -57,6 +57,10 @@ const BEHAVIOR = [_][]const u8{
 /// The tools whose intent is fixed before the field check.
 pub const Intent = enum { msg, plan, claim };
 
+/// The tools that refuse an unknown field instead of dropping it: a dropped field changes
+/// what they do (read{first=...} reads a whole page, an edit flag is not applied).
+const Refuses = enum { plan, read, edit };
+
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
     file,
@@ -181,7 +185,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     }
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
-    const lenient = intent_tool != .plan;
+    const lenient = std.meta.stringToEnum(Refuses, name) == null;
     try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);

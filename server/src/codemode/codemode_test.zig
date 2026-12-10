@@ -982,7 +982,7 @@ test "codemode: failed calls include the note for an ignored field" {
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &.{.{
-        .name = "read",
+        .name = "look",
         .description = "",
         .schema_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"fail":{"type":"boolean"}}}
@@ -991,22 +991,22 @@ test "codemode: failed calls include the note for an ignored field" {
         .strict = true,
     }};
     try r.go(
-        \\local ok, err = pcall(read, {path="x", fail=true, colour="red"})
+        \\local ok, err = pcall(look, {path="x", fail=true, colour="red"})
         \\assert(not ok)
         \\print(err)
-        \\read({path="gone.txt", fail=true, colour="blue"}, {structured=true})
+        \\look({path="gone.txt", fail=true, colour="blue"}, {structured=true})
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        \\read {"fail":true,"path":"x"}
+        \\look {"fail":true,"path":"x"}
         \\(ignored unknown field colour; fields: fail, path)
         \\
-        \\[tool error: read]
-        \\read {"path":"gone.txt","raw":true}
+        \\[tool error: look]
+        \\look {"fail":true,"path":"gone.txt"}
         \\(ignored unknown field colour; fields: fail, path)
-        \\summary: call 2 failed (line 4): read gone.txt; 0 ok; 0 not run
+        \\summary: call 2 failed (line 4): look gone.txt; 0 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
-        \\  1,failed,read,x
+        \\  1,failed,look,x
     , r.result.text);
 }
 

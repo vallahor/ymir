@@ -1427,6 +1427,13 @@ fn write_edit_problem(
             .object => |item_object| .{ .object = item_object },
             else => return try arena.print("edit {d} must be an object", .{number}),
         };
+        // A dropped key would change the edit (all=true, a near typo): refuse it.
+        for (one.object.?.keys()) |key| {
+            if (std.meta.stringToEnum(EditItemField, key) == null) return try arena.print(
+                "edit {d}: unknown field {s}; fields: near, new, old",
+                .{ number, key },
+            );
+        }
         for (keys) |key| {
             if (one.string(key) == null)
                 return try arena.print("edit {d}: {s} must be a string", .{ number, key });
@@ -1434,6 +1441,9 @@ fn write_edit_problem(
     }
     return null;
 }
+
+/// The keys of one `edits` item.
+const EditItemField = enum { old, new, near };
 
 /// One replacement; `near`: the line of the wanted match when old repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };
