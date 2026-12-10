@@ -1762,8 +1762,8 @@ test "query: obs and ymir errors keep the model's own args in Next step" {
     try testing.expect(op.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown operator \"contain\" on \"msg\" in where on logs; valid " ++
-            "operators: eq, ne, in, one_of, any_of, not_in, contains, starts_with, ends_with, " ++
-            "gt, gte, lt, lte\nNext step: query{from=\"logs\", path=\"logs/build.log\", " ++
+            "operators: eq, ne, in, one_of, any_of, not_in, contains, icontains, starts_with, " ++
+            "ends_with, gt, gte, lt, lte\nNext step: query{from=\"logs\", path=\"logs/build.log\", " ++
             "where={msg={contains=\"error:\"}}, limit=5}",
         op.text,
     );

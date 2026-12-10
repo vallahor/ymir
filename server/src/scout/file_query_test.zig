@@ -850,3 +850,39 @@ test "file_query: a table with no path reads only its own file type and names th
     try testing.expectEqual(@as(usize, 1), res_dir.files_scanned);
     try testing.expect(std.mem.find(u8, res_dir.text, "note: no path") == null);
 }
+
+test "query: sections where heading icontains matches any case" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "docs/decisions.md",
+        \\# Query Decisions
+        \\## Backend choice
+        \\## query defaults
+        \\## Other
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const req = try parse_json(arena,
+        \\{"from":"sections","path":"docs/decisions.md",
+        \\ "where":{"heading":{"icontains":"QUERY"}},"select":["line","heading"]}
+    );
+    const res = try file_query.execute_json(io, arena, tmp.dir, req, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 2), res.total);
+    try testing.expect(std.mem.find(u8, res.text, "Query Decisions") != null);
+    try testing.expect(std.mem.find(u8, res.text, "query defaults") != null);
+    try testing.expect(std.mem.find(u8, res.text, "Backend choice") == null);
+
+    // A value that is not a string matches nothing.
+    const req_int = try parse_json(arena,
+        \\{"from":"sections","path":"docs/decisions.md","where":{"heading":{"icontains":1}}}
+    );
+    const res_int = try file_query.execute_json(io, arena, tmp.dir, req_int, .{});
+    try testing.expect(!res_int.failed);
+    try testing.expectEqual(@as(usize, 0), res_int.total);
+}
