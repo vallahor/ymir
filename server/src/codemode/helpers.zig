@@ -154,6 +154,8 @@ const SUBAGENT_FILTER_FIELDS = [_][]const u8{
     "has_branch", "older_than", "tree",  "orphans", "leftovers",
 };
 
+const SUBAGENT_LIST_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{"offset"};
+
 const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
     "filters", "dry", "expect", "discard",
 };
@@ -343,9 +345,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{run, role, text}",
     },
     .subagent_list = .{
-        .fields = &SUBAGENT_FILTER_FIELDS,
+        .fields = &SUBAGENT_LIST_FIELDS,
         .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
-            "has_branch?, older_than?, tree?, orphans?, leftovers?}",
+            "has_branch?, older_than?, tree?, orphans?, leftovers?, offset?}",
         .returns = "rows, text",
     },
     .subagent_status = .{
@@ -570,8 +572,8 @@ pub const Coordination = struct {
 const PICK_MAX: i64 = 200;
 /// The longest wait of wait_for, in seconds.
 const WAIT_S_MAX: i64 = 3600;
-/// The most processes procs gives.
-const PROCS_MAX: usize = 2000;
+/// The most processes procs gives: the most rows of one query.
+const PROCS_MAX: usize = 500;
 /// The output lines steps keeps of each step.
 const STEP_TAIL_LINES: usize = 20;
 /// The lines of a failed step's tail in the steps text.
@@ -6405,42 +6407,27 @@ fn progress_of(c: Call, line: []const u8, pattern: []const u8) LuaFailure!?i64 {
     return std.fmt.parseInt(i64, capture, 10) catch c.fail(bad);
 }
 
-/// One row of ps: pid, ppid, elapsed time, resident KB and the command.
-const ProcRow = struct { pid: u64, ppid: u64, etime: []const u8, rss: u64, command: []const u8 };
+/// One row of query{from="procs"}: pid, parent, elapsed time, resident KB, job and command.
+const ProcRow = struct {
+    pid: ?i64 = null,
+    ppid: ?i64 = null,
+    etime: ?[]const u8 = null,
+    rss_kb: ?i64 = null,
+    job: ?i64 = null,
+    cmd: []const u8 = "",
+};
 
-/// "  PID  PPID  ETIME  RSS  COMMAND", or null.
-fn proc_row(line: []const u8) ?ProcRow {
-    var at_byte: usize = 0;
-    const pid = proc_field(line, &at_byte, true) orelse return null;
-    const ppid = proc_field(line, &at_byte, true) orelse return null;
-    const etime = proc_field(line, &at_byte, false) orelse return null;
-    const rss = proc_field(line, &at_byte, true) orelse return null;
-    const start = at_byte;
-    while (at_byte < line.len and std.ascii.isWhitespace(line[at_byte])) at_byte += 1;
-    if (at_byte == start) return null;
-    return .{
-        .pid = std.fmt.parseInt(u64, pid, 10) catch return null,
-        .ppid = std.fmt.parseInt(u64, ppid, 10) catch return null,
-        .etime = etime,
-        .rss = std.fmt.parseInt(u64, rss, 10) catch return null,
-        .command = line[at_byte..],
-    };
+/// The text holds one of the `|`-separated parts of `match`.
+fn command_holds(command: []const u8, match: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, match, '|');
+    while (parts.next()) |part| {
+        if (part.len != 0 and std.mem.find(u8, command, part) != null) return true;
+    }
+    return false;
 }
 
-/// The next field of a ps row after its spaces (the first field may have none before it).
-fn proc_field(line: []const u8, at_byte: *usize, digits: bool) ?[]const u8 {
-    const start = at_byte.*;
-    while (at_byte.* < line.len and std.ascii.isWhitespace(line[at_byte.*])) at_byte.* += 1;
-    if (start > 0 and at_byte.* == start) return null;
-    const field_start = at_byte.*;
-    while (at_byte.* < line.len and !std.ascii.isWhitespace(line[at_byte.*])) at_byte.* += 1;
-    const field = line[field_start..at_byte.*];
-    if (field.len == 0) return null;
-    if (digits and !all_digits(field)) return null;
-    return field;
-}
-
-/// procs{match, regex} or procs(text): the processes whose command holds the text.
+/// procs{match, regex} or procs(text): the processes of this user whose command holds the
+/// text, each with the number of the session's job it runs under.
 fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     var given = lib.arg(args, 0);
@@ -6457,24 +6444,33 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         regex = value.truthy(get(ev, t, "regex"));
     }
     const pattern_text = try tostring(ev, pattern);
-    const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
-    const r = try c.call_tool("bash", value.table_value(bash_args), true);
-    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
-    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
-    if (!value.truthy(try get_field(ev, r, "ok"))) return c.failf("procs: {s}", .{output});
+    if (regex and c.context.re_find.kind == .nil) return c.fail("procs: regex=true needs re.find");
+    const link = c.context.coordination orelse
+        return c.fail("procs: not available in this server yet");
+    // The query lists the processes natively: no ps output to cut. A regex reads them all.
+    const query_match = if (pattern.kind == .nil or regex) "" else pattern_text;
+    const request = try ev.arena.print(
+        "{{\"from\":\"procs\",\"match\":{f},\"limit\":{d}," ++
+            "\"select\":[\"pid\",\"ppid\",\"etime\",\"rss_kb\",\"job\",\"cmd\"]}}",
+        .{ std.json.fmt(query_match, .{}), PROCS_MAX },
+    );
+    const r = try link.call(link.context, ev.arena, .query, request, c.context.stop, null);
+    if (r.failed) return c.failf("procs: {s}", .{r.text});
+    const parsed = std.json.parseFromSliceLeaky(
+        struct { rows: []const ProcRow = &.{} },
+        ev.arena,
+        if (r.details_json.len == 0) "{}" else r.details_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return c.fail("procs: the process list is not readable");
     const items = try new_list(ev);
     var count: usize = 0;
     var rows: std.ArrayList(u8) = .empty;
-    try rows.appendSlice(ev.arena, "    pid    ppid      elapsed       rss  command");
-    var it: LineIter = .{ .s = output };
-    while (it.next()) |line| {
-        const row = proc_row(line) orelse continue;
-        if (count >= PROCS_MAX or std.mem.find(u8, row.command, "ps -eo pid=") != null) continue;
+    try rows.appendSlice(ev.arena, "    pid    ppid      elapsed       rss  job  command");
+    for (parsed.rows) |row| {
+        if (count >= PROCS_MAX) break;
         var hit = pattern.kind == .nil;
         if (!hit and regex) {
-            if (c.context.re_find.kind == .nil) return c.fail("procs: regex=true needs re.find");
-            const command_value = try value.str_copy(&ev.o, ev.arena, row.command);
+            const command_value = try value.str_copy(&ev.o, ev.arena, row.cmd);
             const pattern_value = try value.str_copy(&ev.o, ev.arena, pattern_text);
             const found = try eval.call_value(
                 ev,
@@ -6483,20 +6479,26 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             );
             hit = found.len > 0 and found[0].kind != .nil;
         }
-        if (!hit and !regex) hit = std.mem.find(u8, row.command, pattern_text) != null;
+        if (!hit and !regex) hit = command_holds(row.cmd, pattern_text);
         if (!hit) continue;
+        const pid = row.pid orelse continue;
+        const etime = row.etime orelse "";
+        const rss: u64 = @intCast(@max(0, row.rss_kb orelse 0));
+        const parent: u64 = @intCast(@max(0, row.ppid orelse 0));
+        const job = if (row.job) |number| try ev.arena.print("b{d}", .{number}) else "-";
         const item = try new_table(ev);
-        try put(ev, item, "pid", value.int_value(@intCast(row.pid)));
-        try put(ev, item, "ppid", value.int_value(@intCast(row.ppid)));
-        try put_text(ev, item, "etime", row.etime);
-        try put(ev, item, "rss_kb", value.int_value(@intCast(row.rss)));
-        try put_text(ev, item, "command", row.command);
+        try put(ev, item, "pid", value.int_value(pid));
+        try put(ev, item, "ppid", value.int_value(@intCast(parent)));
+        try put_text(ev, item, "etime", etime);
+        try put(ev, item, "rss_kb", value.int_value(@intCast(rss)));
+        if (row.job != null) try put_text(ev, item, "job", job);
+        try put_text(ev, item, "command", row.cmd);
         count += 1;
         try set_at(ev, items, @intCast(count), value.table_value(item));
         try rows.print(
             ev.arena,
-            "\n{d:>7}{d:>8}{s:>13}{d:>9} KB  {s}",
-            .{ row.pid, row.ppid, row.etime, row.rss, row.command },
+            "\n{d:>7}{d:>8}{s:>13}{d:>9} KB  {s:<3}  {s}",
+            .{ @as(u64, @intCast(@max(0, pid))), parent, etime, rss, job, row.cmd },
         );
     }
     const out = try new_table(ev);

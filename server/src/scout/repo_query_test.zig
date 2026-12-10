@@ -919,6 +919,55 @@ test "repo_query: symlink escape outside root is skipped and refused safely" {
     try std.testing.expect(std.mem.find(u8, direct.text, "leaked_outside_secret") == null);
 }
 
+test "repo_query: from=files target names a link's target only when it is asked for" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try TestFixture.write_file(outside.dir, "secret.zig", "const x = 1;\n");
+    const outside_file = try outside.dir.realPathFileAlloc(std.testing.io, "secret.zig", arena);
+    try fx.tmp.dir.symLink(std.testing.io, "main.zig", "src/inside.zig", .{});
+    try fx.tmp.dir.symLink(std.testing.io, outside_file, "src/escape.zig", .{});
+
+    const plain = try run_repo_query(&fx.scout, arena, "{\"from\":\"files\"}", true);
+    try std.testing.expect(!plain.failed);
+    try std.testing.expect(std.mem.find(u8, plain.details_json, "inside.zig") == null);
+    try std.testing.expect(std.mem.find(u8, plain.details_json, "\"target\"") == null);
+
+    const r = try run_repo_query(&fx.scout, arena,
+        \\{"from":"files","select":["path","target"],"where":{"target":{"ne":null}},
+        \\"order":"path"}
+    , true);
+    try std.testing.expect(!r.failed);
+    try std.testing.expect(std.mem.find(u8, r.details_json, "secret.zig") == null);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(2, rows.len);
+    try std.testing.expectEqualStrings("src/escape.zig", rows[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings(
+        "(outside the project)",
+        rows[0].object.get("target").?.string,
+    );
+    try std.testing.expectEqualStrings("src/inside.zig", rows[1].object.get("path").?.string);
+    try std.testing.expectEqualStrings("src/main.zig", rows[1].object.get("target").?.string);
+
+    // A link row's kind is link, next to the file and folder rows of the wide view.
+    const kinds = try run_repo_query(&fx.scout, arena,
+        \\{"from":"files","select":["path","kind","target"],"where":{"kind":"link"},
+        \\"order":"path"}
+    , true);
+    try std.testing.expect(!kinds.failed);
+    const kind_json = try std.json.parseFromSliceLeaky(JsonValue, arena, kinds.details_json, .{});
+    const kind_rows = kind_json.object.get("rows").?.array.items;
+    try std.testing.expectEqual(2, kind_rows.len);
+    try std.testing.expectEqualStrings("src/escape.zig", kind_rows[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("link", kind_rows[1].object.get("kind").?.string);
+}
+
 test "repo_query: binary files with NUL bytes are handled safely without corrupting results" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

@@ -18,6 +18,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const proc_tree = @import("../process/proc_tree.zig");
 
 const WAIT_NS = 20 * std.time.ns_per_s;
 const BASH = "/bin/bash";
@@ -991,6 +992,56 @@ test "harness procs: a background job runs in its own group and can be ended" {
     try testing.expectEqual(Procs.Stop.kill, ended.stop);
     try testing.expect(ended.end == .signaled);
     try testing.expectEqual(@as(?Procs.Job, null), fixture.procs.find_job(number));
+}
+
+test "harness procs: a job's child is in the process list with the job's number" {
+    // skip: requires a process list (macOS or Linux).
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // The job starts a child and prints its own pid, then the child's.
+    const id = try fixture.procs.submit(.{ .command = "sleep 47 & echo $$ $!; wait", .job = true });
+    const number = fixture.procs.job_number(id);
+    var shell: i32 = 0;
+    var child: i32 = 0;
+    for (0..500) |_| {
+        const peek = try fixture.procs.peek(id, arena);
+        if (std.mem.endsWith(u8, peek.tail, "\n")) {
+            var it = std.mem.tokenizeAny(u8, peek.tail, " \n");
+            shell = try std.fmt.parseInt(i32, it.next() orelse return error.NoPid, 10);
+            child = try std.fmt.parseInt(i32, it.next() orelse return error.NoPid, 10);
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(child > 0);
+    var roots_buffer: [Procs.SLOTS_MAX]proc_tree.JobRoot = undefined;
+    const roots = fixture.procs.job_roots(&roots_buffer);
+    try testing.expectEqual(1, roots.len);
+    try testing.expectEqual(proc_tree.JobRoot{ .pid = shell, .job = number }, roots[0]);
+    const processes = try proc_tree.snapshot(testing.io, arena);
+    const jobs = try proc_tree.tag_jobs(arena, processes, roots);
+    var found = false;
+    for (processes, jobs) |process, job| {
+        if (process.pid == child) {
+            try testing.expectEqual(shell, process.parent);
+            try testing.expectEqual(@as(?u32, number), job);
+            try testing.expect(process.started_s > 0);
+            try testing.expect(process.command.len > 0);
+            found = true;
+        } else if (process.pid == shell) {
+            try testing.expectEqual(@as(?u32, number), job);
+        } else if (process.pid == std.c.getpid()) {
+            try testing.expectEqual(@as(?u32, null), job);
+        }
+    }
+    try testing.expect(found);
+    fixture.procs.cancel(id, .kill);
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, false));
+    _ = try fixture.procs.take(id, arena);
 }
 
 fn start_plain(fixture: *Fixture, warm: bool) !void {

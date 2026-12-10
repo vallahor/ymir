@@ -22,6 +22,8 @@ const DEPTH_MAX = 64;
 const ITEMS_BYTES_MAX = 3800;
 const WORKTREES_MAX = 1024;
 const IDS_MAX = 1024;
+/// The most rows one list call shows; `offset` pages past them.
+const ROWS_PAGE_MAX = 20;
 const StateFilter = enum { queued, running, sleeping, done, failed, cancelled, died, live, ended };
 const Tree = enum { me, all };
 pub const Action = enum { find, orphans, delete };
@@ -46,6 +48,8 @@ pub const Args = struct {
     dry: bool = false,
     discard: bool = false,
     expect: ?u32 = null,
+    /// List only: the rows to skip, newest first, to page past `ROWS_PAGE_MAX`.
+    offset: u32 = 0,
 
     fn narrowed(args: Args) bool {
         return args.id.len != 0 or args.ids.len != 0 or args.state != null or
@@ -132,6 +136,8 @@ const Row = struct {
     cleanup: Cleanup = .none,
     orphan: ?Orphan = null,
     age_min: i64 = 0,
+    /// The run's end, or its start while it runs: the list shows the newest first.
+    stamp_ms: i64 = 0,
     action: ?Decision = null,
     why: []const u8 = "",
     leftover: bool = false,
@@ -150,11 +156,25 @@ const Row = struct {
             .worktree = run.wt_path,
             .base = run.wt_base,
             .cleanup = run.cleanup,
-            .age_min = age(now, if (run.state.terminal() and run.ended_ms > 0)
-                run.ended_ms
-            else
-                run.created_ms),
+            .age_min = age(now, stamp_of(run)),
+            .stamp_ms = stamp_of(run),
         };
+    }
+
+    fn stamp_of(run: Run) i64 {
+        return if (run.state.terminal() and run.ended_ms > 0) run.ended_ms else run.created_ms;
+    }
+
+    fn live(row: Row) bool {
+        const state = row.state orelse return false;
+        return state.live();
+    }
+
+    /// Live rows first, then the newest end or start; the id breaks a tie.
+    fn newer(_: void, left: Row, right: Row) bool {
+        if (left.live() != right.live()) return left.live();
+        if (left.stamp_ms != right.stamp_ms) return left.stamp_ms > right.stamp_ms;
+        return std.mem.order(u8, left.id, right.id) == .lt;
     }
 
     fn state_text(row: Row) []const u8 {
@@ -1202,27 +1222,59 @@ fn output(arena: Allocator, action: Action, args: Args, rows: []const Row, appli
         const empty = if (action == .delete) "Nothing to delete." else "No subagents match.";
         try text.writer.writeAll(empty);
     }
-    for (rows, 0..) |row, number| {
-        if (number != 0) try text.writer.writeByte('\n');
-        try write_row(&text.writer, row);
+    // A delete lists every row it judged; a list shows one page, live and newest first.
+    const paged = action != .delete;
+    const ordered: []const Row = if (paged) sorted: {
+        const copy = try arena.dupe(Row, rows);
+        std.mem.sort(Row, copy, {}, Row.newer);
+        break :sorted copy;
+    } else rows;
+    const start: usize = if (paged) @min(args.offset, ordered.len) else 0;
+    for (ordered[start..], 0..) |row, number| {
+        if (paged and shown == ROWS_PAGE_MAX) break;
+        if (!paged) {
+            if (number != 0) try text.writer.writeByte('\n');
+            try write_row(&text.writer, row);
+        }
         if (shown == number) {
             var memory: [ITEMS_BYTES_MAX]u8 = undefined;
             var encoded: Io.Writer = .fixed(&memory);
             encode_row(&encoded, row) catch |err| switch (err) {
-                error.WriteFailed => continue,
+                error.WriteFailed => if (paged) break else continue,
                 else => return err,
             };
             const array_len = json.written().len - "{\"runs\":".len;
-            if (array_len + encoded.buffered().len + 2 > ITEMS_BYTES_MAX) continue;
+            if (array_len + encoded.buffered().len + 2 > ITEMS_BYTES_MAX) {
+                if (paged) break else continue;
+            }
             if (shown != 0) try json.writer.writeByte(',');
             try json.writer.writeAll(encoded.buffered());
+            if (paged) {
+                if (shown != 0) try text.writer.writeByte('\n');
+                try write_row(&text.writer, row);
+            }
             shown += 1;
         }
     }
-    if (shown < rows.len) try text.writer.print(
+    if (!paged and shown < rows.len) try text.writer.print(
         "\n(the runs data holds the first {d} of {d} rows)",
         .{ shown, rows.len },
     );
+    if (paged and shown == 0 and ordered.len != 0) try text.writer.print(
+        "offset {d} is past the {d} matching rows.",
+        .{ args.offset, ordered.len },
+    );
+    const end = start + shown;
+    if (paged and shown != 0 and (start != 0 or end < ordered.len)) {
+        try text.writer.print("\n(rows {d}-{d} of {d}, live first, then newest", .{
+            start + 1, end, ordered.len,
+        });
+        if (end < ordered.len) try text.writer.print(
+            "; {d} more: subagent.list{{offset={d}}} lists them",
+            .{ ordered.len - end, end },
+        );
+        try text.writer.writeByte(')');
+    }
     try json.writer.writeAll("]}");
     return .{ .text = text.written(), .details_json = json.written(), .failed = stopped };
 }
@@ -1395,6 +1447,79 @@ test "subagents housekeeping: leftovers and delete preview work past the run_loa
         .rows => |rows| try testing.expectEqual(0, rows.len),
         .refused => return error.TestUnexpectedResult,
     }
+}
+
+test "subagents housekeeping: the list pages live and newest rows first past the row cap" {
+    var t = try subagent_db.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // One old live run, many old ended runs of one plan, then two recent ended runs.
+    const old_count = 40;
+    var live: Run = .{ .state = .running, .created_ms = 1 };
+    try live.set(arena, "id", "yw_live");
+    try live.set(arena, "parent", "sup:s0");
+    try subagent_db.run_put(t.db, arena, &live, "s0", null);
+    for (0..old_count) |number| {
+        var run: Run = .{
+            .state = .cancelled,
+            .plan = 931,
+            .step = 1,
+            .created_ms = @intCast(number + 2),
+            .ended_ms = @intCast(number + 100),
+        };
+        try run.set(arena, "id", try arena.print("yw_old_{d:0>2}", .{number}));
+        try run.set(arena, "parent", "sup:s0");
+        try subagent_db.run_put(t.db, arena, &run, "s0", null);
+    }
+    for ([_][]const u8{ "yw_new_a", "yw_new_b" }, 0..) |id, number| {
+        var run: Run = .{
+            .state = .done,
+            .created_ms = @intCast(number + 1000),
+            .ended_ms = @intCast(number + 2000),
+        };
+        try run.set(arena, "id", id);
+        try run.set(arena, "parent", "sup:s0");
+        try subagent_db.run_put(t.db, arena, &run, "s0", null);
+    }
+    const context: Context = .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    };
+    const first = try inspect(arena, context, .find, .{});
+    try testing.expect(!first.failed);
+    // The live run, then the newest ended runs, in the text and in the rows.
+    try testing.expect(std.mem.startsWith(u8, first.text, "yw_live · running"));
+    const order = [_][]const u8{ "\nyw_new_b · done", "\nyw_new_a · done", "\nyw_old_39 · " };
+    var last: usize = 0;
+    for (order) |part| {
+        const at = std.mem.find(u8, first.text, part) orelse return error.TestUnexpectedResult;
+        try testing.expect(at > last);
+        last = at;
+    }
+    const first_row = "{\"runs\":[{\"id\":\"yw_live\"";
+    try testing.expect(std.mem.startsWith(u8, first.details_json, first_row));
+    try testing.expect(std.mem.find(u8, first.details_json, "\"id\":\"yw_new_a\"") != null);
+    // The text lists only the rows of the page and says what it left out and how to page.
+    try testing.expectEqual(ROWS_PAGE_MAX, std.mem.count(u8, first.text, "\n"));
+    const note = try arena.print(
+        "\n(rows 1-{d} of 43, live first, then newest; {d} more: " ++
+            "subagent.list{{offset={d}}} lists them)",
+        .{ ROWS_PAGE_MAX, 43 - ROWS_PAGE_MAX, ROWS_PAGE_MAX },
+    );
+    try testing.expect(std.mem.endsWith(u8, first.text, note));
+    const second = try inspect(arena, context, .find, .{ .offset = ROWS_PAGE_MAX });
+    try testing.expect(std.mem.find(u8, second.text, "yw_live") == null);
+    try testing.expect(std.mem.startsWith(u8, second.text, try arena.print(
+        "yw_old_{d:0>2} · cancelled",
+        .{old_count - 1 - (ROWS_PAGE_MAX - 3)},
+    )));
+    const past = try inspect(arena, context, .find, .{ .offset = 50 });
+    try testing.expectEqualStrings("offset 50 is past the 43 matching rows.", past.text);
 }
 
 test "subagents housekeeping: N5 bundle failure returns bundle refusal text and keeps worktree" {

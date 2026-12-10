@@ -71,14 +71,30 @@ const SocketInfo = extern struct {
     rest: [1024]u8,
 };
 
-/// `struct proc_bsdinfo`, the fields up to the parent pid.
+/// `struct proc_bsdinfo` of <sys/proc_info.h>.
 const BsdInfo = extern struct {
     flags: u32,
     status: u32,
     xstatus: u32,
     pid: u32,
     ppid: u32,
-    rest: [116]u8,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu_1: u32,
+    comm: [16]u8,
+    name: [32]u8,
+    nfiles: u32,
+    pgid: u32,
+    pjobc: u32,
+    tdev: u32,
+    tpgid: u32,
+    nice: i32,
+    start_tvsec: u64,
+    start_tvusec: u64,
 };
 
 /// `struct proc_taskinfo` of <sys/proc_info.h>: the sizes, the user and system time of the
@@ -97,6 +113,8 @@ comptime {
     std.debug.assert(@sizeOf(TaskInfo) == 96);
     std.debug.assert(@sizeOf(PipeInfo) == 184);
     std.debug.assert(@sizeOf(BsdInfo) == 136);
+    std.debug.assert(@offsetOf(BsdInfo, "pgid") == 100);
+    std.debug.assert(@offsetOf(BsdInfo, "start_tvsec") == 120);
     std.debug.assert(@offsetOf(SocketInfo, "handle") == 160);
 }
 
@@ -398,6 +416,202 @@ fn list(io: Io, buffer: []Link) usize {
         },
         else => return 0,
     }
+}
+
+/// The longest command line kept for one process; the rest is cut.
+const COMMAND_BYTES_MAX: u32 = 4096;
+/// macOS: the most bytes of one process's arguments and environment read (`KERN_PROCARGS2`).
+const ARGS_BYTES_MAX: u32 = 256 * 1024;
+/// Linux: the most bytes of one `/proc/PID/status` or `/proc/PID/cmdline` read.
+const PROC_FILE_BYTES_MAX: u32 = 8 * 1024;
+
+/// One live process of this user, as a process list shows it.
+pub const Process = struct {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    /// The start, in seconds since the Unix epoch; 0: unknown.
+    started_s: i64,
+    rss_kb: u64,
+    /// The command line, cut at `COMMAND_BYTES_MAX`.
+    command: []const u8,
+};
+
+/// The processes of this user (its real user id) with their command lines, at most
+/// `PIDS_MAX`. Empty where there is no process list (Windows). A process can end while it is
+/// read: it is left out.
+pub fn snapshot(io: Io, arena: std.mem.Allocator) std.mem.Allocator.Error![]Process {
+    switch (builtin.os.tag) {
+        .macos => return snapshot_macos(arena),
+        .linux => return snapshot_linux(io, arena),
+        else => return &.{},
+    }
+}
+
+fn snapshot_macos(arena: std.mem.Allocator) std.mem.Allocator.Error![]Process {
+    const pids = try arena.alloc(i32, PIDS_MAX);
+    const got = proc_listallpids(pids.ptr, @intCast(pids.len * @sizeOf(i32)));
+    if (got <= 0) return &.{};
+    const args = try arena.alloc(u8, ARGS_BYTES_MAX);
+    const user = std.c.getuid();
+    var out: std.ArrayList(Process) = .empty;
+    try out.ensureTotalCapacity(arena, @intCast(got));
+    for (pids[0..@min(@as(usize, @intCast(got)), pids.len)]) |pid| {
+        if (pid <= 1) continue;
+        var info: BsdInfo = undefined;
+        const size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, @sizeOf(BsdInfo));
+        if (size != @sizeOf(BsdInfo) or info.ruid != user) continue;
+        var task: TaskInfo = undefined;
+        const task_size = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, @sizeOf(TaskInfo));
+        const command = args_macos(pid, args) orelse std.mem.sliceTo(&info.comm, 0);
+        out.appendAssumeCapacity(.{
+            .pid = pid,
+            .parent = @intCast(info.ppid),
+            .group = @intCast(info.pgid),
+            .started_s = @intCast(info.start_tvsec),
+            .rss_kb = if (task_size == @sizeOf(TaskInfo)) task.resident_size / 1024 else 0,
+            .command = try arena.dupe(u8, command[0..@min(command.len, COMMAND_BYTES_MAX)]),
+        });
+    }
+    return out.items;
+}
+
+/// macOS: the arguments of `pid` joined by spaces, in `buffer`; null when they are not
+/// readable. `KERN_PROCARGS2` gives argc, the executable path, padding, then argc strings.
+fn args_macos(pid: i32, buffer: []u8) ?[]const u8 {
+    const CTL_KERN = 1;
+    const KERN_PROCARGS2 = 49;
+    var name = [_]c_int{ CTL_KERN, KERN_PROCARGS2, pid };
+    var size: usize = buffer.len;
+    if (std.c.sysctl(&name, name.len, buffer.ptr, &size, null, 0) != 0) return null;
+    if (size < @sizeOf(c_int)) return null;
+    const argc = std.mem.readInt(i32, buffer[0..4], builtin.cpu.arch.endian());
+    var at: usize = @sizeOf(c_int);
+    while (at < size and buffer[at] != 0) at += 1;
+    while (at < size and buffer[at] == 0) at += 1;
+    const start = at;
+    var count: i32 = 0;
+    while (at < size and count < argc) : (at += 1) {
+        if (buffer[at] != 0) continue;
+        count += 1;
+        if (count < argc) buffer[at] = ' ';
+    }
+    const end = if (count == argc and at > start) at - 1 else at;
+    if (end <= start) return null;
+    return buffer[start..end];
+}
+
+fn snapshot_linux(io: Io, arena: std.mem.Allocator) std.mem.Allocator.Error![]Process {
+    const boot_s = boot_time_linux(io) orelse return &.{};
+    const user = std.c.getuid();
+    var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var entries = dir.iterate();
+    var out: std.ArrayList(Process) = .empty;
+    var buffer: [PROC_FILE_BYTES_MAX]u8 = undefined;
+    for (0..PROC_ENTRIES_MAX) |_| {
+        if (out.items.len == PIDS_MAX) break;
+        const item = (entries.next(io) catch break) orelse break;
+        const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
+        if (pid <= 1) continue;
+        var path_buffer: [40]u8 = undefined;
+        // "/proc/" + an i32 (at most 11 bytes) + "/cmdline" fits in 40 bytes.
+        const status_path = std.mem.print(&path_buffer, "/proc/{d}/status", .{pid}) catch
+            unreachable;
+        const status = Io.Dir.cwd().readFile(io, status_path, &buffer) catch continue;
+        if (uid_linux(status) != user) continue;
+        const stat_path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch
+            unreachable;
+        const stat = Io.Dir.cwd().readFile(io, stat_path, &buffer) catch continue;
+        const close = std.mem.findScalarLast(u8, stat, ')') orelse continue;
+        const open = std.mem.findScalar(u8, stat, '(') orelse continue;
+        const name = try arena.dupe(u8, stat[open + 1 .. close]);
+        // After the name: state (3), ppid (4), pgrp (5) ... rss (24); starttime is field 22.
+        var fields = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+        var values: [22]i64 = @splat(0);
+        for (&values) |*field| {
+            const text = fields.next() orelse break;
+            field.* = std.fmt.parseInt(i64, text, 10) catch 0;
+        }
+        const cmdline_path = std.mem.print(&path_buffer, "/proc/{d}/cmdline", .{pid}) catch
+            unreachable;
+        const raw = Io.Dir.cwd().readFile(io, cmdline_path, &buffer) catch "";
+        const trimmed = std.mem.trimEnd(u8, raw, "\x00");
+        const command = if (trimmed.len == 0) name else try arena.dupe(u8, trimmed);
+        for (command) |*byte| {
+            if (byte.* == 0) byte.* = ' ';
+        }
+        // The clock ticks per second of `/proc` (USER_HZ) are 100 on every Linux build.
+        try out.append(arena, .{
+            .pid = pid,
+            .parent = @intCast(values[1]),
+            .group = @intCast(values[2]),
+            .started_s = boot_s + @divTrunc(values[19], 100),
+            .rss_kb = @as(u64, @intCast(@max(0, values[21]))) * (std.heap.pageSize() / 1024),
+            .command = command[0..@min(command.len, COMMAND_BYTES_MAX)],
+        });
+    }
+    return out.items;
+}
+
+/// Linux: the boot time in seconds since the epoch, from the "btime" line of `/proc/stat`.
+fn boot_time_linux(io: Io) ?i64 {
+    var buffer: [PROC_FILE_BYTES_MAX]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, "/proc/stat", &buffer) catch return null;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const value = std.mem.cutPrefix(u8, line, "btime ") orelse continue;
+        return std.fmt.parseInt(i64, std.mem.trim(u8, value, " "), 10) catch null;
+    }
+    return null;
+}
+
+/// Linux: the real user id of a `/proc/PID/status` text; null: no "Uid:" line.
+fn uid_linux(status: []const u8) ?u32 {
+    var lines = std.mem.tokenizeScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        const rest = std.mem.cutPrefix(u8, line, "Uid:") orelse continue;
+        var fields = std.mem.tokenizeAny(u8, rest, " \t");
+        return std.fmt.parseInt(u32, fields.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+/// A background job's first process and its number.
+pub const JobRoot = struct { pid: i32, job: u32 };
+
+/// The job of each process: its own when it is a job's first process, in a job's process
+/// group or below one by its parent links (`DEPTH_MAX` levels); null for the others.
+pub fn tag_jobs(
+    arena: std.mem.Allocator,
+    processes: []const Process,
+    roots: []const JobRoot,
+) std.mem.Allocator.Error![]?u32 {
+    const jobs = try arena.alloc(?u32, processes.len);
+    @memset(jobs, null);
+    if (roots.len == 0) return jobs;
+    var by_pid: std.AutoHashMapUnmanaged(i32, u32) = .empty;
+    try by_pid.ensureTotalCapacity(arena, @intCast(processes.len));
+    for (processes, 0..) |process, index| by_pid.putAssumeCapacity(process.pid, @intCast(index));
+    for (processes, jobs) |process, *job| {
+        var here = process;
+        for (0..DEPTH_MAX) |_| {
+            if (root_job(roots, here)) |found| {
+                job.* = found;
+                break;
+            }
+            const parent = by_pid.get(here.parent) orelse break;
+            here = processes[parent];
+        }
+    }
+    return jobs;
+}
+
+fn root_job(roots: []const JobRoot, process: Process) ?u32 {
+    for (roots) |root| {
+        if (process.pid == root.pid or process.group == root.pid) return root.job;
+    }
+    return null;
 }
 
 /// Linux: the parent of `pid` from `/proc/PID/stat` ("PID (NAME) STATE PPID ..."); null: gone.

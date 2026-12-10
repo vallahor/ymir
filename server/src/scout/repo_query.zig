@@ -943,11 +943,13 @@ fn execute_single(
     var coverage: Coverage = .syntax;
     var fallback_notes: []const []const u8 = &.{};
     var known_columns: []const []const u8 = &.{};
+    var shown_columns: []const []const u8 = &.{};
 
     if (batch_rows.get(from_name)) |prev_rows| {
         raw_rows = prev_rows;
     } else if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
         known_columns = entity_columns(entity);
+        shown_columns = default_columns(entity);
         // Validate `where` / `select` column names and AST-only fields for non-AST entities.
         if (entity != .ast) {
             switch (try resolve_column_aliases(arena, obj, known_columns, &issues)) {
@@ -1136,6 +1138,22 @@ fn execute_single(
             );
         };
         raw_rows = scan_res.rows;
+        // Links are read only when the query names `target`, and only on the first page.
+        if (entity == .files and start_file_index == 0 and scan_res.fatal_error.len == 0 and
+            query_names_column(obj, "target"))
+        {
+            const collected = try cache.ensure(scout, arena, roots, false);
+            raw_rows = try with_link_rows(
+                scout,
+                arena,
+                collected.sources,
+                roots,
+                glob_pat,
+                lang_filter,
+                FilesView.of(obj),
+                raw_rows,
+            );
+        }
         if (scan_res.partial) |reason| partial = reason;
         next_file_index = scan_res.next_file_index;
         files_scanned = scan_res.files_scanned;
@@ -1437,10 +1455,8 @@ fn execute_single(
         select_cols
     else if (page.len > 0)
         try row_keys(arena, page[0])
-    else if (known_columns.len > 0)
-        known_columns
     else
-        &.{};
+        shown_columns;
 
     return .{
         .entity_name = from_name,
@@ -3515,10 +3531,7 @@ fn write_single_line(w: *std.Io.Writer, text: []const u8) Allocator.Error!void {
 
 fn entity_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => &.{
-            "path",     "lang",  "bytes", "lines",   "ext",
-            "frecency", "mtime", "kind",  "ignored", "tree_size",
-        },
+        .files => &FILES_COLUMNS,
         .symbols => &.{
             "path", "line",      "end_line",  "name",
             "kind", "enclosing", "signature", "text",
@@ -3534,6 +3547,117 @@ fn entity_columns(entity: RepoEntity) []const []const u8 {
         .pairs => &.{ "path", "line", "key", "key_path", "value", "kind" },
         .ast => &.{ "path", "line", "end_line", "node_kind", "enclosing", "text" },
     };
+}
+
+/// `target` is last: the files table computes it only when the query names it.
+const FILES_COLUMNS = [_][]const u8{
+    "path",  "lang", "bytes",   "lines",     "ext",    "frecency",
+    "mtime", "kind", "ignored", "tree_size", "target",
+};
+
+/// The columns a query with no rows and no `select` shows; `target` is not one of them.
+fn default_columns(entity: RepoEntity) []const []const u8 {
+    return switch (entity) {
+        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 1],
+        else => entity_columns(entity),
+    };
+}
+
+/// A link's target as the files table shows it: a path under the project root, or only the
+/// fact that it leaves the root, so the name of an outside file stays hidden.
+const LinkTarget = union(enum) {
+    inside: []const u8,
+    outside,
+
+    fn text(target: LinkTarget) []const u8 {
+        return switch (target) {
+            .inside => |path| path,
+            .outside => "(outside the project)",
+        };
+    }
+};
+
+/// The folders a `target` query lists links in, and the entries it examines in all of them.
+const LINK_FOLDERS_MAX: u32 = 4096;
+const LINK_ENTRIES_MAX: u32 = 65_536;
+
+/// Adds a row for each link in the scanned folders. The link is read, never followed.
+fn with_link_rows(
+    scout: *Scout,
+    arena: Allocator,
+    sources: []const scout_query.Source,
+    roots: []const []const u8,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    view: FilesView,
+    rows: []Row,
+) Allocator.Error![]Row {
+    const disk = scout.access_tree().disk_copy() orelse return rows;
+    const root_real = disk.root.realPathFileAlloc(scout.io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return rows,
+    };
+    var folders: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (roots) |root| try folders.put(arena, root, {});
+    for (sources) |source| {
+        if (folders.count() >= LINK_FOLDERS_MAX) break;
+        try folders.put(arena, std.fs.path.dirname(source.path) orelse ".", {});
+    }
+    var out: std.ArrayList(Row) = .fromOwnedSlice(rows);
+    var examined: u32 = 0;
+    for (folders.keys()) |folder| {
+        const location = disk.locate(folder) orelse continue;
+        const dir = confine.open_dir(scout.io, location.dir, location.path) catch continue;
+        defer dir.close(scout.io);
+        const dir_real = dir.realPathFileAlloc(scout.io, ".", arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        var it = dir.iterate();
+        while (it.next(scout.io) catch null) |entry| {
+            if (examined >= LINK_ENTRIES_MAX or out.items.len >= SCAN_ROWS_MAX) return out.items;
+            examined += 1;
+            if (entry.kind != .sym_link) continue;
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            const path = if (std.mem.eql(u8, folder, "."))
+                try arena.dupe(u8, entry.name)
+            else
+                try arena.print("{s}/{s}", .{ folder, entry.name });
+            if (glob_pat.len > 0 and !glob_match(glob_pat, path)) continue;
+            const lang_info = universal.language_for_path(path);
+            if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const size = dir.readLink(scout.io, entry.name, &buffer) catch continue;
+            const target = try link_target(arena, root_real, dir_real, buffer[0..size]);
+            var r: Row = .empty;
+            try r.put(arena, "path", .{ .string = path });
+            try r.put(arena, "lang", .{ .string = lang_info.id });
+            try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
+            try r.put(arena, "target", .{ .string = target.text() });
+            if (view.wide) {
+                try put_wide_cells(arena, &r, .link, false, .null);
+            } else {
+                try r.put(arena, "kind", .{ .string = @tagName(EntryKind.link) });
+            }
+            try out.append(arena, r);
+        }
+    }
+    return out.items;
+}
+
+/// Resolves the link text against the link's folder by name only: no part of it is opened.
+fn link_target(
+    arena: Allocator,
+    root_real: []const u8,
+    dir_real: []const u8,
+    link: []const u8,
+) Allocator.Error!LinkTarget {
+    const resolved = try std.fs.path.resolveAlloc(arena, &.{ dir_real, link });
+    if (!std.mem.startsWith(u8, resolved, root_real)) return .outside;
+    const rest = resolved[root_real.len..];
+    if (rest.len == 0) return .{ .inside = "." };
+    if (rest.len < 2 or !std.fs.path.isSep(rest[0])) return .outside;
+    return .{ .inside = rest[1..] };
 }
 
 /// Clear alias names of columns: the query reads the key as the value when the entity has
@@ -4009,7 +4133,7 @@ fn json_mentions(val: JsonValue, column: []const u8, depth: u32) bool {
 }
 
 /// The `kind` of a `files` row.
-const EntryKind = enum { file, dir };
+const EntryKind = enum { file, dir, link };
 
 fn put_wide_cells(
     arena: Allocator,
@@ -4359,6 +4483,41 @@ fn json_mentions_lines(val: JsonValue) bool {
             while (it.next()) |entry| {
                 if (is_lines_col(entry.key_ptr.*)) break :blk true;
                 if (json_mentions_lines(entry.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// True when a clause that reads or shows columns names `column`.
+fn query_names_column(obj: std.json.ObjectMap, column: []const u8) bool {
+    const keys = [_][]const u8{
+        "select", "where", "order", "group", "having", "agg", "by", "value",
+    };
+    for (keys) |key| {
+        if (obj.get(key)) |value| {
+            if (json_names_column(value, column, 0)) return true;
+        }
+    }
+    return false;
+}
+
+/// The clause depth `json_names_column` reads; a deeper clause counts as naming the column.
+const NAMES_DEPTH_MAX: u32 = 16;
+
+fn json_names_column(value: JsonValue, column: []const u8, depth: u32) bool {
+    if (depth >= NAMES_DEPTH_MAX) return true;
+    return switch (value) {
+        .string => |s| std.mem.eql(u8, parse_order_spec(s).field, column),
+        .array => |array| for (array.items) |item| {
+            if (json_names_column(item, column, depth + 1)) break true;
+        } else false,
+        .object => |map| blk: {
+            var it = map.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, column)) break :blk true;
+                if (json_names_column(entry.value_ptr.*, column, depth + 1)) break :blk true;
             }
             break :blk false;
         },
