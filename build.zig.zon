@@ -1,0 +1,46 @@
+.{
+    .name = .ymir_gui,
+    .version = "0.0.0",
+    .fingerprint = 0x286503d426c7296e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .ymir = .{
+            // Points at the active ymir worktree until moved beside ../ymir.
+            .path = "../../../../worktrees/yw_89fccbf59405071e",
+        },
+        .clay = .{
+            .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
+            .hash = "N-V-__8AAJD1dwCrm4WaLcFFKlMrXQwYNnAXSMjKC_4L1L9O",
+        },
+        .sdl = .{
+            .url = "https://github.com/castholm/SDL/archive/ce475292f172d506468218f939ef607d9be5e083.tar.gz",
+            .hash = "sdl-0.6.1+3.4.20-SDL--rskqQH3W9l4AJX-kdZ93M9XuhsqLrUsd2fnUE_X",
+        },
+        .stb = .{
+            .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz",
+            .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj",
+        },
+        .font_sans = .{
+            .url = "https://github.com/adobe-fonts/source-sans/releases/download/3.052R/TTF-source-sans-3.052R.zip",
+            .hash = "N-V-__8AALjoTgB0ZNeHpKOEezpqcOcrZVI4fWCsrHf826jZ",
+        },
+        .font_mono = .{
+            .url = "https://github.com/adobe-fonts/source-code-pro/releases/download/2.042R-u%2F1.062R-i%2F1.026R-vf/TTF-source-code-pro-2.042R-u_1.062R-i.zip",
+            .hash = "N-V-__8AALzGJwBGhuMVOb_oFwRfAFlD6eIbcwnZoMTJYwig",
+        },
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC2vBpgXvZ05x6pQfdiNSPXc7PotWnCbzePkAUH80",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "docs",
+        "licenses",
+        "server",
+        "shared",
+        "tools",
+        "ui",
+    },
+}

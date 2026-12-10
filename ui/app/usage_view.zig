@@ -1,7 +1,7 @@
 //! The account view in the graphical status row.
 const std = @import("std");
 const ymui = @import("ymui");
-const ProviderUsage = @import("ProviderUsage.zig");
+const ProviderUsage = @import("ymir_client").ProviderUsage;
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;

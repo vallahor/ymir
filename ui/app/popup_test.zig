@@ -2802,7 +2802,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
 /// The usage of one weekly window at 97 %, read 13 s ago, that resets in 1d 7h.
 fn usage_at_97(screen: *Screen) !void {
     const usage = &screen.app.status.usage;
-    const clock: @import("ProviderUsage.zig").Clock = .{
+    const clock: @import("ymir_client").ProviderUsage.Clock = .{
         .elapsed_ms = 0,
         .unix_ms = 1_795_435_213_000,
     };
@@ -2842,7 +2842,7 @@ test "usage chip: refused once then ok, 429 hold, and slow read keep windows vis
     try screen.init(pixels);
     defer screen.deinit();
     const usage = &screen.app.status.usage;
-    const Clock = @import("ProviderUsage.zig").Clock;
+    const Clock = @import("ymir_client").ProviderUsage.Clock;
     var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
     var request: ymir_client.provider_usage.Request = .{};
 
@@ -2918,7 +2918,7 @@ test "usage chip: unavailable reply with failure reason shows status and popover
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
     defer screen.deinit();
     const usage = &screen.app.status.usage;
-    const Clock = @import("ProviderUsage.zig").Clock;
+    const Clock = @import("ymir_client").ProviderUsage.Clock;
     const clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
     var request: ymir_client.provider_usage.Request = .{};
 
@@ -2980,7 +2980,7 @@ test "usage chip: antigravity shows 5h and weekly meters of active model in stat
         .value = .{ .string = "antigravity/gemini-4-neon" },
     });
     const usage = &status.usage;
-    const Clock = @import("ProviderUsage.zig").Clock;
+    const Clock = @import("ymir_client").ProviderUsage.Clock;
     const clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
     var request: ymir_client.provider_usage.Request = .{};
     const agy_reply =
@@ -3082,7 +3082,7 @@ test "direct ChatGPT usage: do not send quota reads or publish a previous reply"
     var client = try ymir_client.Client.init(gpa, testing.io, .{});
     defer client.deinit();
     client.served.insert(method);
-    const clock: @import("ProviderUsage.zig").Clock = .{ .elapsed_ms = 0, .unix_ms = 0 };
+    const clock: @import("ymir_client").ProviderUsage.Clock = .{ .elapsed_ms = 0, .unix_ms = 0 };
 
     const direct: wire.SettingValue = .{
         .key = "model",

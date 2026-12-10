@@ -1,5 +1,5 @@
 const std = @import("std");
-const Usage = @import("ProviderUsage.zig");
+const Usage = @import("ymir_client").ProviderUsage;
 const Request = @import("ymir_client").provider_usage.Request;
 
 pub fn weekly(usage: *Usage, fraction: []const u8) !void {
