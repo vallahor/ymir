@@ -1,8 +1,9 @@
 //! Lay out the chat in terminal cells. Write displaced chat lines to the primary scrollback.
 const std = @import("std");
-const markdown = @import("ymir_app").markdown;
-const timeline = @import("ymir_client").timeline;
-const ProviderUsage = @import("ymir_app").ProviderUsage;
+const client_file = @import("ymir_client");
+const markdown = client_file.markdown;
+const timeline = client_file.timeline;
+const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
 const cells = @import("cells.zig");
 const tty = @import("tty.zig");

@@ -1,4 +1,0 @@
-frame pixel 320x200
-rectangle 0,0 48x32 color=surface radius=round
-text 8,8 32x16 role=ui color=text "save"
-border 0,0 48x32 color=border kind=thin radius=round width=1,1,1,1

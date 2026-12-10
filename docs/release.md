@@ -16,7 +16,6 @@ Options of the three steps:
 | Option | Effect |
 |---|---|
 | `-Dtarget=T` | the system of the release: `aarch64-macos`, `x86_64-macos`, `x86_64-linux-gnu.2.29`, `aarch64-linux-gnu.2.29`, `x86_64-windows` or `aarch64-windows`. A Linux release always links glibc 2.29 ([install.md](install.md#systems)). |
-| `-Dgui` | ymir is the GUI, and the GUI licences go into `licenses/`. A Windows release needs it: ymir is its only client. `release_all` adds it for Windows. |
 | `-Dversion=V` | the version `YEAR.wWEEK.dDAY.LN-CHANNEL` ([install.md](install.md#versions)). Default: the tag `v<version>` of the channel at HEAD, else today's UTC date with the next free build counter of the day and channel among the git tags; `+dirty` when the tree has changes. |
 | `-Drelease_channel=stable` | the channel of the default version (default `nightly`) |
 | `-Drelease_fff=FILE` | the fff library to ship. Default: `YMIR_FFF_LIB` for a release of this machine, else the npm package of the system (`build.zig.zon`) |
@@ -24,7 +23,6 @@ Options of the three steps:
 | `-Drelease_repo=OWNER/REPO` | the repository of `ymir-server update --check` (default `vallahor/ymir`) |
 | `-Drelease_out=DIR` | the output folder (default `zig-out/release`) |
 | `-Drelease_jobs=N` | `-jN` for the nested build |
-| `-Drelease_gui_debug` | a tester release with an unstripped Debug GUI; the name ends in `-debug` |
 | `-Drelease_debug` | builds Debug: a check of the steps, never a release |
 
 To build and restart `main` (or another revision) before a release: `zig build restart` (`-Dbuild_only` to build without restarting; [gate.md](gate.md#restart-and-build)).
@@ -42,6 +40,9 @@ share one OUT. NAME is:
 
 `ymir-server update --install` takes `ymir-VERSION-OS-ARCH.zip` of its system, the variant with fff. OS is `macos`,
 `linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are stripped and unsigned.
+
+The desktop GUI ships as a second, independent zip (`ymir-gui-VERSION-OS-ARCH.zip`) built from `../ymir-gui`
+(`zig build release`); it expects `ymir` (`ymir-server`) to be installed.
 
 ## Publish
 

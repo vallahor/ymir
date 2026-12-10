@@ -8,17 +8,18 @@
 //!           [--rebuild] [--launch-cwd DIR] [REV]
 //!
 //! Run it from any checkout or worktree of the repository. By default it resolves `main` (falling
-//! back to `HEAD` only when no `main` ref exists), reuses `DIR/release-SHA` when both `ymir-server`
-//! and `ymir` are already present there (unless `--rebuild`), or builds REV in a temporary shared
-//! clone with ReleaseFast and `-Dgui` into `DIR/release-SHA.building` and renames it atomically to
-//! `DIR/release-SHA`.
+//! back to `HEAD` only when no `main` ref exists), reuses `DIR/release-SHA` when `ymir-server`
+//! (and `ymir-tui` + `ymir` on POSIX) are already present there (unless `--rebuild`), or builds
+//! REV in a temporary shared clone with ReleaseFast into `DIR/release-SHA.building` and renames it
+//! atomically to `DIR/release-SHA` (no GUI build; `../ymir-gui` has its own `zig build restart`).
 //!
-//! With `--build-only`, it updates `DIR/current` and exits without touching host or GUI.
-//! With `--stop-only`, it cleanly stops the running host and connected GUI windows for the state
+//! With `--build-only`, it updates `DIR/current` and exits without touching any running host.
+//! With `--stop-only`, it cleanly stops the running host and connected clients for the state
 //! folder and exits.
-//! Without either flag, it hands off stop -> point `current` -> start host -> start GUI
-//! to a detached `--apply-out` child of this same binary, so restarting from inside ymir survives
-//! the old host and GUI closing on macOS, Linux and Windows with no shell script.
+//! Without either flag, it hands off stop -> point `current` -> start host -> relaunch an
+//! installed `ymir-gui` if found beside the server or in `DIR/gui-current` to a detached
+//! `--apply-out` child of this same binary, so restarting from inside ymir survives the old host
+//! closing on macOS, Linux and Windows with no shell script.
 //! Exit 0 on success, 1 on failure, 2 on usage error.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,7 +37,10 @@ const USAGE =
     "[--build-only | --stop-only] [--rebuild] [REV]\n";
 const GIT_SECONDS_MAX = 600;
 const CURRENT = "current";
-const GUI_NAME = if (builtin.os.tag == .windows) "ymir.exe" else "ymir";
+const GUI_CURRENT = "gui-current";
+const TUI_NAME = "ymir-tui";
+const PRINT_NAME = "ymir";
+const INSTALLED_GUI_NAME = if (builtin.os.tag == .windows) "ymir-gui.exe" else "ymir-gui";
 const SERVER_NAME = discover.SERVER_NAME;
 const STOP_POLL_MS: u32 = 50;
 const STOP_TIMEOUT_MS: u32 = 30_000;
@@ -228,7 +232,7 @@ fn run_stop_only(
         .stopped_clean => try say(
             output,
             false,
-            "stopped host and connected GUI windows ({s})",
+            "stopped host and connected clients ({s})",
             .{state_dir},
         ),
         .stopped_legacy => try say(
@@ -307,7 +311,7 @@ fn run_apply(
         .stopped_clean => try say(
             output,
             true,
-            "stopped previous host and GUI ({s})",
+            "stopped previous host and clients ({s})",
             .{options.state},
         ),
         .stopped_legacy => try say(
@@ -325,12 +329,9 @@ fn run_apply(
     try say(output, true, "current -> {s}/{s}", .{ options.out, options.release_name });
 
     const server_bin = try common.join(arena, &.{ current_dir, SERVER_NAME });
-    const gui_bin = try common.join(arena, &.{ current_dir, GUI_NAME });
     const cwd = Io.Dir.cwd();
     cwd.access(io, server_bin, .{}) catch |err|
         return fatal(output, "{s}: {t}", .{ server_bin, err });
-    cwd.access(io, gui_bin, .{}) catch |err|
-        return fatal(output, "{s}: {t}", .{ gui_bin, err });
 
     cwd.createDirPath(io, options.state) catch |err|
         return fatal(output, "{s}: {t}", .{ options.state, err });
@@ -354,9 +355,18 @@ fn run_apply(
     };
     try say(output, true, "host ready ({s})", .{host.socket_path()});
 
-    const launch_cwd = if (options.launch_cwd.len > 0) options.launch_cwd else options.state;
-    try spawn_gui_detached(io, output, gui_bin, launch_cwd, &child_env);
-    try say(output, true, "started {s}", .{gui_bin});
+    if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
+        const launch_cwd = if (options.launch_cwd.len > 0) options.launch_cwd else options.state;
+        try spawn_gui_detached(io, output, gui_bin, launch_cwd, &child_env);
+        try say(output, true, "started {s}", .{gui_bin});
+    } else {
+        try say(
+            output,
+            true,
+            "no installed {s} beside server; server restarted",
+            .{INSTALLED_GUI_NAME},
+        );
+    }
     return 0;
 }
 
@@ -471,6 +481,12 @@ fn stop_running_host(
     const socket_path = try arena.print("{s}{s}run{s}host{s}server.sock", .{
         state_dir, sep, sep, sep,
     });
+    if (builtin.os.tag != .windows) {
+        Io.Dir.cwd().access(io, socket_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .not_running,
+            else => {},
+        };
+    }
     var client: Client = try .init(arena, io, .{
         .name = "ymir-restart",
         .timeout_ms = HANDSHAKE_TIMEOUT_MS,
@@ -690,8 +706,27 @@ fn release_complete(io: Io, release_dir: []const u8) bool {
     var dir = Io.Dir.cwd().openDir(io, release_dir, .{}) catch return false;
     defer dir.close(io);
     dir.access(io, SERVER_NAME, .{}) catch return false;
-    dir.access(io, GUI_NAME, .{}) catch return false;
+    if (builtin.os.tag != .windows) {
+        dir.access(io, TUI_NAME, .{}) catch return false;
+        dir.access(io, PRINT_NAME, .{}) catch return false;
+    }
     return true;
+}
+
+/// Returns the path of an installed `ymir-gui` beside the server (`current_dir/ymir-gui`) or in
+/// `out_dir/gui-current/ymir-gui`, or null when no GUI binary is installed there.
+fn find_installed_gui(
+    arena: Allocator,
+    io: Io,
+    out_dir: []const u8,
+    current_dir: []const u8,
+) Allocator.Error!?[]const u8 {
+    const cwd = Io.Dir.cwd();
+    const beside = try common.join(arena, &.{ current_dir, INSTALLED_GUI_NAME });
+    if (cwd.access(io, beside, .{})) |_| return beside else |_| {}
+    const gui_current = try common.join(arena, &.{ out_dir, GUI_CURRENT, INSTALLED_GUI_NAME });
+    if (cwd.access(io, gui_current, .{})) |_| return gui_current else |_| {}
+    return null;
 }
 
 const BuildPlaces = struct {
@@ -742,8 +777,8 @@ fn build_release(
     const builds = [_][]const []const u8{
         &.{ options.zig, "build", "--fetch" },
         &.{
-            options.zig, "build", "install", "gui", "-Doptimize=ReleaseFast",
-            "-Dgui",     "-p",    staging,   jobs,
+            options.zig, "build", "install", "-Doptimize=ReleaseFast",
+            "-p",        staging, jobs,
         },
     };
     for (builds) |argv| {
@@ -975,7 +1010,7 @@ test "restart: parse_options handles modes, flags and rejects invalid combinatio
     }));
 }
 
-test "restart: release_complete checks both ymir-server and ymir" {
+test "restart: release_complete checks ymir-server and POSIX TUI binaries" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -987,9 +1022,44 @@ test "restart: release_complete checks both ymir-server and ymir" {
 
     try testing.expect(!release_complete(io, root));
     try tmp.dir.writeFile(io, .{ .sub_path = SERVER_NAME, .data = "srv" });
-    try testing.expect(!release_complete(io, root));
-    try tmp.dir.writeFile(io, .{ .sub_path = GUI_NAME, .data = "gui" });
-    try testing.expect(release_complete(io, root));
+    if (builtin.os.tag == .windows) {
+        try testing.expect(release_complete(io, root));
+    } else {
+        try testing.expect(!release_complete(io, root));
+        try tmp.dir.writeFile(io, .{ .sub_path = TUI_NAME, .data = "tui" });
+        try testing.expect(!release_complete(io, root));
+        try tmp.dir.writeFile(io, .{ .sub_path = PRINT_NAME, .data = "print" });
+        try testing.expect(release_complete(io, root));
+    }
+}
+
+test "restart: find_installed_gui locates ymir-gui beside server or in gui-current" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDir(io, CURRENT, .default_dir);
+    const current_dir = try common.join(arena, &.{ out_dir, CURRENT });
+
+    const absent = try find_installed_gui(arena, io, out_dir, current_dir);
+    try testing.expectEqual(@as(?[]const u8, null), absent);
+
+    // Installed by ../ymir-gui restart in gui-current.
+    const gui_cur_rel = GUI_CURRENT ++ "/" ++ INSTALLED_GUI_NAME;
+    try tmp.dir.createDir(io, GUI_CURRENT, .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = gui_cur_rel, .data = "gui" });
+    const from_gui_current = (try find_installed_gui(arena, io, out_dir, current_dir)).?;
+    try testing.expect(std.mem.endsWith(u8, from_gui_current, gui_cur_rel));
+
+    // A binary sitting directly beside ymir-server in current takes precedence.
+    const current_rel = CURRENT ++ "/" ++ INSTALLED_GUI_NAME;
+    try tmp.dir.writeFile(io, .{ .sub_path = current_rel, .data = "gui2" });
+    const from_current = (try find_installed_gui(arena, io, out_dir, current_dir)).?;
+    try testing.expect(std.mem.endsWith(u8, from_current, CURRENT ++ "/" ++ INSTALLED_GUI_NAME));
 }
 
 test "restart: point_current atomically switches current between releases" {

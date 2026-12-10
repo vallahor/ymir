@@ -20,11 +20,8 @@
 //! output, the result object); a run whose provider is gone (exit 1, an error result); ymir-tui
 //! in a pseudo terminal of 120 by 40, driven by keys: send a prompt, then show the reply, a
 //! compact tool row and an idle footer. Ctrl+C exits 0 and restores the terminal. With
-//! YMIR_SMOKE_CAPTURE=1, print the screen between capture markers. The GUI with SDL's dummy
-//! video driver (no display): the gallery and the app screen on the same host draw 3 frames
-//! each and exit 0 within 2 s; offscreen captures of the gallery and the app screen equal the
-//! goldens in ui/gui/testdata (run from the repository root), and the ymui conformance script
-//! on the real renderer gives the cell trace. Prints `ok NAME`, `FAIL NAME: why` or
+//! YMIR_SMOKE_CAPTURE=1, print the screen between capture markers. Prints `ok NAME`,
+//! `FAIL NAME: why` or
 //! `skip NAME: why` per check and a summary. Exit 0 when no check failed, 1 when one failed, 2
 //! on a usage error. The root, the host and the fake provider go away also when a check fails.
 //! The caller keeps the empty YMIR_SMOKE_ROOT.
@@ -42,7 +39,6 @@ const USAGE = "usage: smoke BIN [TUI [GUI]]\n";
 const RUN_SECONDS = 120;
 const READY_MS = 10_000;
 const SCREEN_MS = 10_000;
-const GUI_MS = 2000;
 const PATH = "/usr/bin:/bin";
 /// How often a wait for a line in a log file looks again.
 const POLL_MS = 10;
@@ -894,144 +890,6 @@ const Screen = struct {
     }
 };
 
-// ---- the GUI ----
-
-fn gui_run(
-    ctx: *Ctx,
-    gui_vars: Vars,
-    args: []const []const u8,
-    output: ?[]const u8,
-) Fatal!common.RunResult {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(ctx.arena, ctx.gui);
-    try argv.appendSlice(ctx.arena, args);
-    const root = ctx.root.?;
-    if (output) |o| try guard(
-        ctx,
-        ctx.project,
-        gui_vars,
-        root,
-        &.{o},
-    ) else try guard(ctx, ctx.project, gui_vars, root, &.{});
-    return run(ctx, try clean(ctx, argv.items, gui_vars), root, RUN_SECONDS);
-}
-
-/// The gallery and the app screen (from a fixture, no host) drawn offscreen at 1280x800, scale
-/// 1 and 2, must equal their golden captures pixel for pixel; the gallery script on the real
-/// renderer must give the cell trace.
-fn gui_captures(ctx: *Ctx, gui_vars: Vars) Fatal!void {
-    const goldens = try ctx.join(&.{ ctx.cwd, "ui", "gui", "testdata" });
-    if (!exists(ctx, goldens)) return ctx.skip(
-        "gui: captures",
-        try ctx.arena.print("no goldens at {s}", .{goldens}),
-    );
-    const arena = ctx.arena;
-    for ([_][]const u8{ "gallery", "app" }) |screen| {
-        for ([_][]const u8{ "1", "2" }) |scale| {
-            const name = try arena.print("{s}_1280x800_s{s}.png", .{ screen, scale });
-            const out = try ctx.join(&.{ ctx.root.?, name });
-            var args: std.ArrayList([]const u8) = .empty;
-            if (std.mem.eql(u8, screen, "gallery")) {
-                try args.append(arena, "--gallery");
-            } else {
-                try args.appendSlice(
-                    arena,
-                    &.{ "--fixture", try ctx.join(&.{ goldens, "app_fixture.json" }) },
-                );
-            }
-            try args.appendSlice(
-                arena,
-                &.{ "--capture", out, "--size", "1280x800", "--scale", scale },
-            );
-            const r = try gui_run(ctx, gui_vars, args.items, out);
-            if (r.exit == null or r.exit.? != 0) {
-                try ctx.check(try arena.print(
-                    "gui: capture {s}",
-                    .{name},
-                ), false, try arena.print("exit {s}: {s}", .{
-                    try exit_of(ctx, r), head(r.stderr, 400),
-                }));
-            } else {
-                const diff = try ctx.join(&.{ ctx.root.?, try arena.print("diff_{s}", .{name}) });
-                try guard(ctx, ctx.project, gui_vars, ctx.root.?, &.{ out, diff });
-                const d = try gui_run(ctx, gui_vars, &.{
-                    "--diff", try ctx.join(&.{ goldens, name }), out, "--out", diff,
-                }, diff);
-                try ctx.check(
-                    try arena.print("gui: capture {s} equals its golden", .{name}),
-                    d.exit != null and d.exit.? == 0,
-                    try arena.print(
-                        "exit {s}: {s}{s}",
-                        .{ try exit_of(ctx, d), d.stdout, head(d.stderr, 400) },
-                    ),
-                );
-            }
-        }
-    }
-    for ([_][]const u8{ "1", "2" }) |scale| {
-        const r = try gui_run(ctx, gui_vars, &.{ "--conformance", "--scale", scale }, null);
-        try ctx.check(
-            try arena.print("gui: conformance at scale {s}", .{scale}),
-            r.exit != null and r.exit.? == 0,
-            try arena.print(
-                "exit {s}: {s}{s}",
-                .{ try exit_of(ctx, r), r.stdout, head(r.stderr, 400) },
-            ),
-        );
-    }
-}
-
-fn gui_runs(ctx: *Ctx, vars: Vars) Fatal!void {
-    const arena = ctx.arena;
-    if (!exists(ctx, ctx.gui)) {
-        const why = try arena.print("no ymir at {s}: run `zig build gui -Dgui` first", .{ctx.gui});
-        return ctx.skip("gui", why);
-    }
-    var gui_vars = vars;
-    gui_vars.set("SDL_VIDEODRIVER", "dummy");
-    try guard(ctx, ctx.project, gui_vars, ctx.project, &.{});
-    const usage = try run(
-        ctx,
-        try clean(ctx, &.{ ctx.gui, "--frames", "0" }, gui_vars),
-        ctx.project,
-        RUN_SECONDS,
-    );
-    const usage_two = usage.exit != null and usage.exit.? == 2;
-    if (usage_two and std.mem.startsWith(u8, usage.stderr, "usage: ymir -p PROMPT")) {
-        return ctx.skip("gui", "ymir is the print-only client");
-    }
-    try ctx.check(
-        "gui: --frames 0 exits 2",
-        usage_two,
-        try arena.print("exit {s}", .{try exit_of(ctx, usage)}),
-    );
-    const Case = struct { name: []const u8, args: []const []const u8 };
-    const cases = [_]Case{
-        .{ .name = "the gallery", .args = &.{ "--gallery", "--frames", "3" } },
-        .{ .name = "the app screen on the host", .args = &.{ "--frames", "3", ctx.project } },
-    };
-    for (cases) |case| {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, ctx.gui);
-        try argv.appendSlice(arena, case.args);
-        try guard(ctx, ctx.project, gui_vars, ctx.project, &.{});
-        const started: Io.Timestamp = .now(ctx.io, .awake);
-        const r = try run(ctx, try clean(ctx, argv.items, gui_vars), ctx.project, RUN_SECONDS);
-        const ms = elapsed_ms(ctx, started);
-        try ctx.check(
-            try arena.print("gui: {s} draws 3 frames headless and exits 0", .{case.name}),
-            r.exit != null and r.exit.? == 0,
-            try arena.print("exit {s}: {s}", .{ try exit_of(ctx, r), head(r.stderr, 400) }),
-        );
-        try ctx.check(
-            try arena.print("gui: {s} runs under 2 s", .{case.name}),
-            ms < GUI_MS,
-            try arena.print("{d:.0} ms", .{ms}),
-        );
-    }
-    try gui_captures(ctx, gui_vars);
-}
-
 // ---- the main flow ----
 
 fn write_files(ctx: *Ctx, dir: []const u8) Fatal!void {
@@ -1233,8 +1091,7 @@ fn body(ctx: *Ctx) Fatal!void {
     try ctx.check("answer: the result object", why == null, why orelse "nil");
     try ctx.out.print("run: prompt to result {d:.0} ms\n", .{ms});
 
-    var print_vars = vars;
-    print_vars.set("SDL_VIDEODRIVER", "dummy");
+    const print_vars = vars;
     const gui_present = exists(ctx, ctx.gui);
     if (!gui_present) {
         try ctx.check(
@@ -1265,7 +1122,6 @@ fn body(ctx: *Ctx) Fatal!void {
         .{read_url},
     );
     try tui_screen(ctx, vars);
-    try gui_runs(ctx, vars);
 
     // The provider goes away: the next turn fails, and the run says so.
     fake.kill(ctx.io);

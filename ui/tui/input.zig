@@ -9,8 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const vt = @import("ghostty-vt");
-const ymui = @import("ymui");
-const ev = ymui.event;
+const ev = @import("event.zig");
 
 /// A lone ESC, or ESC and one byte that can start a sequence, waits this long for more bytes;
 /// then it is the Esc key, or Alt and that key.

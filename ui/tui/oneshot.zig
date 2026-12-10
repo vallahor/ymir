@@ -307,8 +307,8 @@ pub fn main_run_granted(
         return @backingInt(try call_failed(&client, err_out, "initialize", err));
     // The host resolves root to its project. An absent cwd starts the runner at that root.
     const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
-        const state_store = @import("state_store");
-        const preference = state_store.start_at(
+        const start_at = @import("start_at.zig");
+        const preference = start_at.start_at(
             arena_state.allocator(),
             io,
             init.environ_map,

@@ -6,7 +6,8 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 ## Index
 
 - `server/`: `ymir-server` (host and runners). The wire is the sole external contract.
-- `ui/gui/` and `ui/tui/`: clients; they talk to the server only through the wire.
+- `ui/client/` and `ui/tui/`: shared wire client and terminal client; they talk to the server
+  only through the wire. The desktop GUI lives in `../ymir-gui` (binary `ymir-gui`).
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
@@ -20,8 +21,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 ## Always-on rules
 
 - **Skills:** load `zig-lang` (`.agents/skills/zig-lang/SKILL.md`) before writing Zig; load
-  `ymir-ui` only for drawn GUI pixels or TUI cells; load `engineering-checks` for lane
-  coordination, integration, extraction, tests, and gates.
+  `engineering-checks` for lane coordination, integration, extraction, tests, and gates.
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).

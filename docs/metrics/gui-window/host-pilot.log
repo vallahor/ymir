@@ -1,9 +1,0 @@
-metrics_frame build=1 present=1 reason=initial ymui_commands=99 cmd_rectangle=17 cmd_border=2 cmd_text=40 cmd_image=0 cmd_scissor_start=20 cmd_scissor_end=20 cmd_overlay_start=0 cmd_overlay_end=0 cmd_custom=0 frame_ns=30839334 app_ns=2486667 clay_ns=61833 measure_ns=149498 paint_ns=27748083 present_ns=73709 sdl_clear=1 sdl_draw_color=53 sdl_fill=52 sdl_clip=40 sdl_flush=0 sdl_texture=192 sdl_tint=86 sdl_upload=89 sdl_upload_rgba_bytes=4243648 measure_calls=53 measure_bytes=201 atlas_entries=76 atlas_rows=33 atlas_resets_total=0 atlas_misses_total=76 allocations=5 live_bytes=16981475 peak_bytes=16981475 gpu_ns=na hardware_draws=na refresh=composer.zig:471 wake_at_ms=null
-metrics_target window logical=1920x1018 drawable=1920x1018 vsync=1
-metrics_wait indefinite=0 timeout_ms=16
-metrics_wake result=input event_wakes=1 sdl_events=7
-metrics_frame build=2 present=2 reason=input ymui_commands=99 cmd_rectangle=17 cmd_border=2 cmd_text=40 cmd_image=0 cmd_scissor_start=20 cmd_scissor_end=20 cmd_overlay_start=0 cmd_overlay_end=0 cmd_custom=0 frame_ns=2019958 app_ns=375084 clay_ns=44666 measure_ns=32627 paint_ns=605958 present_ns=952875 sdl_clear=1 sdl_draw_color=53 sdl_fill=52 sdl_clip=40 sdl_flush=0 sdl_texture=192 sdl_tint=86 sdl_upload=0 sdl_upload_rgba_bytes=0 measure_calls=14 measure_bytes=73 atlas_entries=76 atlas_rows=33 atlas_resets_total=0 atlas_misses_total=76 allocations=0 live_bytes=16981647 peak_bytes=16981647 gpu_ns=na hardware_draws=na wake_at_ms=null
-metrics_target window logical=1920x1018 drawable=1920x1018 vsync=1
-metrics_wait indefinite=1 timeout_ms=null
-metrics_wake result=timeout event_wakes=2 sdl_events=1
-metrics_wait indefinite=1 timeout_ms=null

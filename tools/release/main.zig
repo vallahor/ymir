@@ -1,7 +1,7 @@
 //! The release tool of `zig build release`, `release_dry` and `release_all` (build.zig
 //! add_release, docs/release.md). Run it from the repository root:
 //!
-//!   release [--dry] [--all] [--debug] [--gui] [--gui-debug] [--zig ZIG] [--out DIR]
+//!   release [--dry] [--all] [--debug] [--zig ZIG] [--out DIR]
 //!           [--version V | --channel stable|nightly] [--fff FILE | --no-fff]
 //!           [--repo OWNER/REPO] [--jobs N] [--target OS-ARCH]
 //!
@@ -25,7 +25,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const USAGE =
-    \\usage: release [--dry] [--all] [--debug] [--gui] [--gui-debug] [--zig ZIG] [--out DIR]
+    \\usage: release [--dry] [--all] [--debug] [--zig ZIG] [--out DIR]
     \\               [--version V | --channel stable|nightly] [--fff FILE | --no-fff]
     \\               [--repo OWNER/REPO] [--jobs N] [--target OS-ARCH]
     \\
@@ -51,15 +51,13 @@ const NAME_START = 64 + 2;
 /// The column of `from` in a plan line (`file      DEST` padded).
 const DEST_WIDTH = 34;
 
-const Flag = enum { dry, all, debug, gui, @"gui-debug", @"no-fff" };
+const Flag = enum { dry, all, debug, @"no-fff" };
 const Value = enum { zig, out, version, channel, fff, repo, jobs, target };
 
 const Options = struct {
     dry: bool = false,
     all: bool = false,
     debug: bool = false,
-    gui: bool = false,
-    gui_debug: bool = false,
     no_fff: bool = false,
     zig: []const u8 = "zig",
     out: []const u8 = OUT_DEFAULT,
@@ -117,24 +115,17 @@ pub fn main(init: std.process.Init) !u8 {
         const system = options.system orelse host;
         const release: plan.Release = .{
             .system = system,
-            .gui = options.gui,
             .fff = !options.no_fff,
-            .gui_debug = options.gui_debug,
         };
-        if (system.os == .windows and !options.gui) {
-            try report.fail("the Windows release ships ymir.exe, the GUI: add -Dgui", .{});
-            return report.finish();
-        }
         const releases = [_]plan.Release{release};
         _ = try run_system(context, &releases, &report, &packages);
         return report.finish();
     }
     var made: u32 = 0;
     for (plan.SYSTEMS) |system| {
-        const gui = options.gui or system.os == .windows;
         const releases = [_]plan.Release{
-            .{ .system = system, .gui = gui, .fff = true, .gui_debug = options.gui_debug },
-            .{ .system = system, .gui = gui, .fff = false, .gui_debug = options.gui_debug },
+            .{ .system = system, .fff = true },
+            .{ .system = system, .fff = false },
         };
         made += try run_system(context, &releases, &report, &packages);
     }
@@ -192,8 +183,6 @@ fn parse_args(args: []const []const u8, why: *[]const u8) error{Usage}!Options {
                 .dry => options.dry = true,
                 .all => options.all = true,
                 .debug => options.debug = true,
-                .gui => options.gui = true,
-                .@"gui-debug" => options.gui_debug = true,
                 .@"no-fff" => options.no_fff = true,
             }
             continue;
@@ -435,8 +424,6 @@ fn build_argv(
         "--prefix",
         stage,
     });
-    if (release.gui) try argv.appendSlice(arena, &.{ "install", "gui", "-Dgui" });
-    if (release.gui_debug) try argv.append(arena, "-Drelease_gui_debug");
     try argv.append(arena, try arena.print("-Drelease_repo={s}", .{options.repo}));
     if (options.jobs) |jobs| try argv.append(arena, try arena.print("-j{s}", .{jobs}));
     // A host release takes the host target, except on Linux: a Linux release links glibc 2.29
@@ -1048,7 +1035,6 @@ test "release: release_all fails when a system's fff library is missing" {
     };
     const release: plan.Release = .{
         .system = .{ .os = .linux, .arch = .x86_64 },
-        .gui = false,
         .fff = true,
     };
     const releases = [_]plan.Release{release};
@@ -1088,7 +1074,6 @@ test "release: build_argv strips the release binaries on every target" {
     for (plan.SYSTEMS) |system| {
         const release: plan.Release = .{
             .system = system,
-            .gui = system.os == .windows,
             .fff = true,
         };
         const argv = try build_argv(context, release, "out/stage");

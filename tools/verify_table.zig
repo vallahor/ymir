@@ -47,9 +47,7 @@ const AREAS = [_]Area{
     .{ .name = "policy", .folder = "server/src/policy" },
     .{ .name = "sandbox", .folder = "server/src/sandbox" },
     .{ .name = "wire", .folder = "server/src/wire" },
-    .{ .name = "ui/ymui kit", .folder = "ui/ymui" },
-    .{ .name = "ui/app", .folder = "ui/app" },
-    .{ .name = "gui", .folder = "ui/gui" },
+
     .{ .name = "build/tools", .folder = "tools" },
 };
 
@@ -740,8 +738,7 @@ fn write_area(init: std.process.Init, out: *Io.Writer, area: Area, scan: Scan) !
     const arena = init.arena.allocator();
     const roots = impact.path_roots(try arena.print("{s}/", .{area.folder}));
     try out.print("## {s}: {s} ({d} tests)\n", .{ area.name, area.folder, scan.tests });
-    const ui = roots.contains(.gui) or roots.contains(.app) or roots.contains(.ymui);
-    try out.print("check:     zig build check{s}\n", .{if (ui) " -Dgui" else ""});
+    try out.writeAll("check:     zig build check\n");
     try out.writeAll("steps:    ");
     var root_it = roots.iterator();
     while (root_it.next()) |root| try out.print(" zig build test_{t};", .{root});
@@ -901,8 +898,8 @@ test "verify table: each area folder selects the steps of test_impact" {
         impact.path_roots("server/src/runner/"),
     );
     try std.testing.expectEqual(
-        impact.Roots.initMany(&.{ .ymui, .app, .gui }),
-        impact.path_roots("ui/ymui/"),
+        impact.Roots.initMany(&.{ .client, .tui, .tools }),
+        impact.path_roots("ui/client/"),
     );
 }
 

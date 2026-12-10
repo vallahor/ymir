@@ -1,9 +1,0 @@
-{"jsonrpc":"2.0","id":2,"result":{"value":{
-  "version":1,"state":"fresh",
-  "provider":"anthropic","updated_at_ms":1795435200000,
-  "windows":[
-    {"kind":"quota","label":"wk","used_fraction":0.1,
-     "resets_at_ms":1795521601000,"period_ms":604800000},
-    {"kind":"quota","label":"5h","used_fraction":0.0,"period_ms":18000000}
-  ]
-}}}

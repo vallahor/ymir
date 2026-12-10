@@ -103,37 +103,9 @@
             .url = "https://static.crates.io/crates/tree-sitter/tree-sitter-0.27.1.crate",
             .hash = "N-V-__8AALOwEQD2qyW5NVHOztOmKXPWlltSPpQ-c9XwtINF",
         },
-        .clay = .{
-            .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
-            .hash = "N-V-__8AAJD1dwCrm4WaLcFFKlMrXQwYNnAXSMjKC_4L1L9O",
-        },
         .grammar_zig = .{
             .url = "https://static.crates.io/crates/tree-sitter-zig/tree-sitter-zig-1.1.2.crate",
             .hash = "N-V-__8AAPIxXQAiBF4ZuU8WhivjhYqZTSEmksWrzRQWd30R",
-        },
-        // SDL3 for the GUI (`ui/gui`), built from source by its Zig build.
-        .sdl = .{
-            .url = "https://github.com/castholm/SDL/archive/ce475292f172d506468218f939ef607d9be5e083.tar.gz",
-            .hash = "sdl-0.6.1+3.4.20-SDL--rskqQH3W9l4AJX-kdZ93M9XuhsqLrUsd2fnUE_X",
-            .lazy = true,
-        },
-        // stb_truetype, the glyph rasterizer of the GUI (MIT or public domain).
-        .stb = .{
-            .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz",
-            .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj",
-            .lazy = true,
-        },
-        // The GUI's text fonts (SIL Open Font License 1.1): Source Sans 3 for the ui and the
-        // headings, Source Code Pro for code.
-        .font_sans = .{
-            .url = "https://github.com/adobe-fonts/source-sans/releases/download/3.052R/TTF-source-sans-3.052R.zip",
-            .hash = "N-V-__8AALjoTgB0ZNeHpKOEezpqcOcrZVI4fWCsrHf826jZ",
-            .lazy = true,
-        },
-        .font_mono = .{
-            .url = "https://github.com/adobe-fonts/source-code-pro/releases/download/2.042R-u%2F1.062R-i%2F1.026R-vf/TTF-source-code-pro-2.042R-u_1.062R-i.zip",
-            .hash = "N-V-__8AALzGJwBGhuMVOb_oFwRfAFlD6eIbcwnZoMTJYwig",
-            .lazy = true,
         },
         .ghostty = .{
             .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",
@@ -185,8 +157,13 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "docs/api",
+        "docs/configuration.md",
+        "examples/plugins",
+        "sdk",
         "server",
         "shared",
+        "tools",
         "ui",
     },
 }

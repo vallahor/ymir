@@ -12,8 +12,8 @@
         .{ .id = .server_core, .name = "Server core, loop, storage, and providers" },
         .{ .id = .server_exec, .name = "Execution, tools, plugins, and policy" },
         .{ .id = .server_coord, .name = "Coordination, workflows, and wire boundary" },
-        .{ .id = .ui_shared, .name = "Shared UI kit, wire client, and app screens" },
-        .{ .id = .ui_frontends, .name = "Native GUI (SDL3) and TUI frontends" },
+        .{ .id = .ui_shared, .name = "Shared wire client and client-side projections" },
+        .{ .id = .ui_frontends, .name = "Terminal UI and print CLI frontends" },
         .{ .id = .tooling, .name = "Build system, gate checks, and benches" },
     },
     .primitives = .{
@@ -215,17 +215,6 @@
 
         // --- Shared UI -------------------------------------------------------
         .{
-            .id = "ymui_kit",
-            .group = .ui_shared,
-            .name = "YMUI layout engine and widget kit",
-            .summary = "Clay layout primitives, kit widgets, themes, markdown, diff, dock, and scroll.",
-            .review = .none,
-            .skill = .ymir_ui,
-            .test_filter = "ymui",
-            .code = .{"ui/ymui/"},
-            .docs = .{ "docs/ymui-elements.md", "docs/ymui-kit.md", "docs/ymui-style-guide.md" },
-        },
-        .{
             .id = "wire_client",
             .group = .ui_shared,
             .name = "Shared wire RPC client",
@@ -236,39 +225,17 @@
             .code = .{"ui/client/"},
             .docs = .{"docs/wire.md"},
         },
-        .{
-            .id = "app_screens",
-            .group = .ui_shared,
-            .name = "Application screens and view state",
-            .summary = "Chat timeline, composer, sidebar, diff/files views, dock, settings, and tabs.",
-            .review = .none,
-            .skill = .ymir_ui,
-            .test_filter = "app",
-            .code = .{"ui/app/"},
-            .docs = .{ "docs/view-state.md", "docs/gui.md" },
-        },
 
         // --- UI frontends ----------------------------------------------------
-        .{
-            .id = "gui_sdl",
-            .group = .ui_frontends,
-            .name = "Native SDL3 GUI renderer and platform host",
-            .summary = "SDL3 windowing, font shaping, frame damage cache, floating windows, terminal.",
-            .review = .none,
-            .skill = .ymir_ui,
-            .test_filter = "gui",
-            .code = .{"ui/gui/"},
-            .docs = .{"docs/gui.md"},
-        },
         .{
             .id = "tui_client",
             .group = .ui_frontends,
             .name = "Terminal UI and oneshot CLI client",
             .summary = "Terminal renderer via ghostty-vt, interactive TUI, and oneshot mode.",
             .review = .none,
-            .skill = .ymir_ui,
+            .skill = .zig_lang,
             .test_filter = "oneshot",
-            .code = .{"ui/tui/"},
+            .code = .{ "ui/tui/", "ui/print_main.zig" },
             .docs = .{"docs/quickstart.md"},
         },
 
@@ -277,7 +244,7 @@
             .id = "build_gate",
             .group = .tooling,
             .name = "Zig build graph and release gate",
-            .summary = "build.zig steps, release gate, conformance, doc_check, headless, and previews.",
+            .summary = "build.zig steps, release gate, conformance, doc_check, and restart builds.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "gate",
@@ -288,7 +255,7 @@
             .id = "tools_benches",
             .group = .tooling,
             .name = "Project checks, lints, and benchmarks",
-            .summary = "diff_lint, repo_lint, ui_lint, verify_table, test_impact, plugin_check, and benches.",
+            .summary = "diff_lint, repo_lint, verify_table, test_impact, plugin_check, and benches.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "verify_table",
@@ -299,7 +266,7 @@
     .invariants = .{
         .{
             .id = "wire_only_clients",
-            .summary = "Clients (ui/gui, ui/tui, ui/app, ui/client) never import server code; wire is the sole boundary.",
+            .summary = "Clients (ui/tui, ui/client, and external ../ymir-gui) never import server code; wire is the sole boundary.",
             .code = .{ "server/src/wire/", "ui/client/" },
             .docs = .{"docs/wire.md"},
         },
