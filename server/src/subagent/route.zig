@@ -645,9 +645,18 @@ test "route: agent_read allowed for subagent/reviewer while agent_start is main-
         try testing.expect(!allowed(role, .agent_start));
         try testing.expect(check(role, .agent_start) != null);
     }
-    try testing.expectEqual(@as(?RouteRefusal, .not_in_role), check(.orchestrator, .agent_start));
-    try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(.subagent, .agent_start));
-    try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(.reviewer, .agent_start));
+    try testing.expectEqual(
+        @as(?RouteRefusal, .not_in_role),
+        check(.orchestrator, .agent_start),
+    );
+    try testing.expectEqual(
+        @as(?RouteRefusal, .subagent_starts_nothing),
+        check(.subagent, .agent_start),
+    );
+    try testing.expectEqual(
+        @as(?RouteRefusal, .subagent_starts_nothing),
+        check(.reviewer, .agent_start),
+    );
     // Non-starter roles get msg/wait only (no subagent_manage, no subagent_inline, no workflow).
     for ([_]Role{ .subagent, .reviewer, .specialist, .consultant, .oracle }) |role| {
         try testing.expect(allowed(role, .msg));

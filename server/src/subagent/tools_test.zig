@@ -4797,7 +4797,7 @@ test "coord catalog: subagent and reviewer omit subagent and workflow tools" {
     try testing.expect(main_cat.find("agent").?.listed);
     try testing.expect(main_cat.find("consult") == null);
 
-    // Orchestrator gets subagent (inline) and workflow, cannot call agent.orchestrator/oracle/summarize,
+    // Orchestrator gets subagent (inline) and workflow, cannot call agent start verbs,
     // and can call read-only agent.status.
     var orch_rig: Rig = undefined;
     try orch_rig.init();

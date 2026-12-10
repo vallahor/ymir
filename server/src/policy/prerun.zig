@@ -320,7 +320,7 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                             .native = false,
                             .injected_role = "orchestrator",
                         },
-                        // agent.oracle routes through the native agent tool; check as consult spawn.
+                        // agent.oracle routes through the agent tool; check as consult spawn.
                         .oracle => .{ .name = "consult", .native = false },
                         // agent.status reads; it starts nothing.
                         .status => return null,

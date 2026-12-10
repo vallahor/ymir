@@ -154,12 +154,14 @@ pub const AGENT_SCHEMA =
     "\"enum\":[\"orchestrator\",\"oracle\",\"summarize\",\"status\"],\"type\":\"string\"}," ++
     "\"question\":{\"description\":\"oracle: question for the read-only consultant\"," ++
     "\"type\":\"string\"}," ++
-    "\"handoff\":{\"description\":\"oracle: what it needs: decisions, constraints, paths and lines\"," ++
+    "\"handoff\":{\"description\":" ++
+    "\"oracle: what it needs: decisions, constraints, paths and lines\"," ++
     "\"type\":\"string\"}," ++
     "\"context\":{\"description\":\"oracle: full starts from your context; default handoff\"," ++
     "\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
     "\"model\":{\"description\":\"provider/id[:thinking]\",\"type\":\"string\"}," ++
-    "\"goal\":{\"description\":\"orchestrator: goal the orchestrator owns\",\"type\":\"string\"}," ++
+    "\"goal\":{\"description\":\"orchestrator: goal the orchestrator owns\"," ++
+    "\"type\":\"string\"}," ++
     "\"accept\":{\"description\":\"orchestrator: acceptance criteria\"," ++
     "\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
     "\"limits\":{\"description\":\"orchestrator: optional constraints\",\"type\":\"string\"}," ++

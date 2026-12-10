@@ -485,11 +485,20 @@ fn coordination_actions(
                     if (policy.role == .consultant) return;
                     const model = given(trimmed(string_member(document, "model"))) orelse
                         try runs.caller_model(arena);
-                    const worktree = if (document.find(ROOT, "worktree")) |value| switch (document.tag(value)) {
-                        .true => true,
-                        .false => false,
-                        .null, .integer, .float, .string, .array, .object => try runs.worktree_default(arena),
-                    } else try runs.worktree_default(arena);
+                    const worktree = if (document.find(ROOT, "worktree")) |val|
+                        switch (document.tag(val)) {
+                            .true => true,
+                            .false => false,
+                            .null,
+                            .integer,
+                            .float,
+                            .string,
+                            .array,
+                            .object,
+                            => try runs.worktree_default(arena),
+                        }
+                    else
+                        try runs.worktree_default(arena);
                     try append_spawn(arena, out, .orchestrator, model, worktree, false);
                 },
                 .summarize => {

@@ -940,7 +940,11 @@ fn agent_dispatch(
 
 /// Read-only list of the caller's child subagent runs for `agent{action="status"}`.
 fn agent_status(coordinator: *Coordinator, arena: Allocator) CallError!Result {
-    const runs = db_module.run_load_children(coordinator.db, arena, coordinator.caller.id) catch |err|
+    const runs = db_module.run_load_children(
+        coordinator.db,
+        arena,
+        coordinator.caller.id,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .text = "agent.status: could not load runs", .failed = true },
