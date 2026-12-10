@@ -10550,9 +10550,9 @@ test "runner: vcs/status returns git branch for a repo session" {
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
