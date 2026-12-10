@@ -371,6 +371,8 @@ pub const SessionSummary = struct {
     held: bool = false,
     held_outside: bool = false,
     lock: ?SessionLockState = null,
+    size_bytes: ?u64 = null,
+    events: ?i64 = null,
 };
 
 pub const ProjectSessionsResult = struct {
@@ -429,6 +431,7 @@ pub const ForkParams = struct {
 
 pub const SubscribeParams = struct {
     session: []const u8,
+    root: ?[]const u8 = null,
     after_seq: ?i64 = null,
     snapshot: SnapshotMode = .auto,
 };

@@ -5,6 +5,7 @@ const status_file = client_file.status;
 const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
+const popup = @import("popup.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
 const Timeline = client_file.timeline.Timeline;
@@ -22,10 +23,87 @@ const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 
-const Command = enum { settings, new, quit, compact };
+const RESUME_PAGE_LIMIT: i64 = 50;
+const RESUME_INITIAL_PAGES_MAX: u32 = 8;
+const RESUME_INITIAL_ROWS_TARGET: u32 = 20;
+const CONTINUE_PAGES_MAX: u32 = 10;
+
+pub const StartMode = union(enum) {
+    new,
+    continue_last,
+    resume_picker,
+    session: []const u8,
+};
+
+pub const Launch = struct {
+    mode: StartMode = .new,
+    folder: []const u8 = ".",
+    inspect_events: bool = false,
+};
+
+pub const LaunchError = error{
+    ConflictingMode,
+    MissingSessionId,
+    UnknownFlag,
+    TooManyFolders,
+};
+
+const LaunchFlag = enum {
+    @"-c",
+    @"--continue",
+    @"-r",
+    @"--resume",
+    @"--session",
+    @"--inspect-events",
+};
+
+pub fn parse_launch(args: []const []const u8) LaunchError!Launch {
+    var result: Launch = .{};
+    var has_mode = false;
+    var has_folder = false;
+    var idx: usize = 0;
+    while (idx < args.len) : (idx += 1) {
+        const arg = args[idx];
+        if (std.meta.stringToEnum(LaunchFlag, arg)) |flag| {
+            switch (flag) {
+                .@"--inspect-events" => {
+                    if (args.len != 1) return error.ConflictingMode;
+                    result.inspect_events = true;
+                    return result;
+                },
+                .@"-c", .@"--continue" => {
+                    if (has_mode) return error.ConflictingMode;
+                    result.mode = .continue_last;
+                    has_mode = true;
+                },
+                .@"-r", .@"--resume" => {
+                    if (has_mode) return error.ConflictingMode;
+                    result.mode = .resume_picker;
+                    has_mode = true;
+                },
+                .@"--session" => {
+                    if (has_mode) return error.ConflictingMode;
+                    idx += 1;
+                    if (idx >= args.len or args[idx].len == 0) return error.MissingSessionId;
+                    result.mode = .{ .session = args[idx] };
+                    has_mode = true;
+                },
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return error.UnknownFlag;
+        if (has_folder) return error.TooManyFolders;
+        result.folder = arg;
+        has_folder = true;
+    }
+    return result;
+}
+
+const Command = enum { settings, new, resume_session, quit, compact };
 const commands: std.StaticStringMap(Command) = .initComptime(.{
     .{ "/settings", .settings },
     .{ "/new", .new },
+    .{ "/resume", .resume_session },
     .{ "/quit", .quit },
     .{ "/compact", .compact },
 });
@@ -104,6 +182,7 @@ draft: Editor = .{},
 recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
+resume_picker: popup.ResumePicker,
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
@@ -112,12 +191,14 @@ pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u
     return .{
         .timeline = .init(gpa),
         .models_arena = .init(gpa),
+        .resume_picker = .init(gpa),
         .project = project,
         .folder = folder,
     };
 }
 
 pub fn deinit(app: *App) void {
+    app.resume_picker.deinit();
     app.models_arena.deinit();
     app.timeline.deinit();
     app.* = undefined;
@@ -176,25 +257,63 @@ pub fn report(app: *App, client: *const Client, err: Error) void {
     app.set_notice(if (err == error.Remote) client.last_error.message() else @errorName(err));
 }
 
-pub fn start(app: *App, client: *Client, arena: Allocator) Error!void {
-    if (!client.serves(.@"project/sessions")) return;
-    const listed = try client.call(arena, .@"project/sessions", .{
-        .project = app.project.project,
-        .root = app.project.root,
-        .limit = 200,
-    });
-    for (listed.sessions[0..@min(200, listed.sessions.len)]) |entry| {
-        if (entry.parent == null) return app.open(client, arena, entry.id);
+pub fn start(app: *App, client: *Client, arena: Allocator, mode: StartMode) Error!void {
+    switch (mode) {
+        .new => {
+            if (!client.serves(.@"session/create")) return;
+            try app.create(client, arena);
+        },
+        .continue_last => {
+            if (try app.find_latest_session(client, arena)) |id| {
+                return app.open(client, arena, id);
+            }
+            if (!client.serves(.@"session/create")) return;
+            try app.create(client, arena);
+            app.set_notice("No previous session; started new session");
+        },
+        .resume_picker => {
+            try app.open_resume(client, arena);
+        },
+        .session => |id| {
+            try app.open(client, arena, id);
+        },
     }
+}
+
+fn find_latest_session(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
+    if (!client.serves(.@"project/sessions")) return null;
+    var cursor: ?[]const u8 = null;
+    for (0..CONTINUE_PAGES_MAX) |_| {
+        const listed = try client.call(arena, .@"project/sessions", .{
+            .project = app.project.project,
+            .root = app.project.root,
+            .limit = RESUME_PAGE_LIMIT,
+            .before = cursor,
+        });
+        for (listed.sessions[0..@min(200, listed.sessions.len)]) |entry| {
+            if (popup.ResumePicker.is_resumable(entry)) return entry.id;
+        }
+        cursor = listed.next orelse return null;
+    }
+    return null;
 }
 
 fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     if (id.len == 0 or id.len > app.session_bytes.len) return error.SessionIdTooLong;
-    const result = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
+    const same = app.session_len > 0 and std.mem.eql(u8, app.session(), id);
+    if (app.session_len > 0 and !same) {
+        if (client.serves(.@"session/unsubscribe")) {
+            try client.unsubscribe(arena, app.session());
+        }
+        app.session_len = 0;
+    }
+    const result = try client.subscribe(arena, .{
+        .session = id,
+        .root = app.project.root,
+        .snapshot = .full,
+    });
     const snapshot = result.snapshot orelse return error.NoSnapshot;
     if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
-    const same = std.mem.eql(u8, app.session(), id);
-    if (app.session_len > 0 and !same) try client.unsubscribe(arena, app.session());
     try app.timeline.load(arena, snapshot);
     @memmove(app.session_bytes[0..id.len], id);
     app.session_len = @intCast(id.len);
@@ -207,6 +326,10 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.set_notice("");
         app.workflow_len = 0;
         app.workflow_session_len = 0;
+        app.editor = .{};
+        app.draft = .{};
+        app.setting = null;
+        app.resume_picker.close();
         app.status.usage.select(.quota);
         app.status.clear();
     }
@@ -336,6 +459,7 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
         switch (command) {
             .quit => return true,
             .new => try app.create(client, arena),
+            .resume_session => try app.open_resume(client, arena),
             .settings => try app.open_settings(client, arena),
             .compact => try app.compact(client, arena),
         }
@@ -413,20 +537,23 @@ pub fn input(
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
-            if (app.setting == null and !app.status.usage.shown)
+            if (app.setting == null and !app.status.usage.shown and !app.resume_picker.open)
                 app.insert(events.text(paste.text));
             return false;
         },
         else => return false,
     };
     const usage = &app.status.usage;
-    if (key.code == .f3 and app.setting == null and usage.available()) {
+    if (key.code == .f3 and app.setting == null and !app.resume_picker.open and usage.available()) {
         if (key.action == .press) usage.shown = !usage.shown;
         return false;
     }
     if (usage.shown) {
         if (key.code == .escape) usage.shown = false;
         return false;
+    }
+    if (app.resume_picker.open) {
+        return app.resume_input(client, arena, key, events);
     }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
@@ -462,6 +589,116 @@ pub fn input(
         else => {},
     }
     return false;
+}
+
+fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.resume_picker.reset_open();
+    if (!client.serves(.@"project/sessions")) {
+        app.set_notice("This host does not support /resume");
+        return;
+    }
+    for (0..RESUME_INITIAL_PAGES_MAX) |_| {
+        _ = try app.fetch_resume_page(client, arena);
+        if (app.resume_picker.entries.items.len >= RESUME_INITIAL_ROWS_TARGET) break;
+        if (app.resume_picker.next_cursor == null) break;
+    }
+}
+
+fn fetch_resume_page(app: *App, client: *Client, arena: Allocator) Error!u32 {
+    if (!client.serves(.@"project/sessions")) return 0;
+    const listed = try client.call(arena, .@"project/sessions", .{
+        .project = app.project.project,
+        .root = app.project.root,
+        .limit = RESUME_PAGE_LIMIT,
+        .before = app.resume_picker.next_cursor,
+    });
+    return app.resume_picker.append_page(listed);
+}
+
+fn resume_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+    events: *const event.EventList,
+) Error!bool {
+    const typed = if (key.text.len > 0) events.text(key.text) else "";
+    const action = app.resume_picker.handle_key(key, typed, app.session_len > 0, app.page_rows);
+    switch (action) {
+        .none, .close => return false,
+        .exit => return true,
+        .new_session => {
+            app.resume_picker.close();
+            if (client.serves(.@"session/create")) try app.create(client, arena);
+            return false;
+        },
+        .open => |target_id| {
+            var id_buf: [SESSION_BYTES_MAX]u8 = undefined;
+            const len = @min(target_id.len, id_buf.len);
+            @memcpy(id_buf[0..len], target_id[0..len]);
+            app.resume_picker.close();
+            try app.open(client, arena, id_buf[0..len]);
+            return false;
+        },
+        .rename => |req| {
+            var id_buf: [SESSION_BYTES_MAX]u8 = undefined;
+            const id_len = @min(req.id.len, id_buf.len);
+            @memcpy(id_buf[0..id_len], req.id[0..id_len]);
+            var title_buf: [popup.ResumePicker.RENAME_BYTES_MAX]u8 = undefined;
+            const title_len = @min(req.title.len, title_buf.len);
+            @memcpy(title_buf[0..title_len], req.title[0..title_len]);
+            const id = id_buf[0..id_len];
+            const new_title = title_buf[0..title_len];
+            if (!client.serves(.@"session/update")) {
+                app.set_notice("This host does not support renaming sessions");
+                return false;
+            }
+            _ = try client.call(arena, .@"session/update", .{
+                .session = id,
+                .title = new_title,
+            });
+            try app.resume_picker.update_title(id, new_title);
+            if (app.session_len > 0 and std.mem.eql(u8, id, app.session())) {
+                app.set_title(new_title);
+            }
+            return false;
+        },
+        .trash => |target_id| {
+            var id_buf: [SESSION_BYTES_MAX]u8 = undefined;
+            const id_len = @min(target_id.len, id_buf.len);
+            @memcpy(id_buf[0..id_len], target_id[0..id_len]);
+            const id = id_buf[0..id_len];
+            if (!client.serves(.@"x-ymir/session/trash")) {
+                app.set_notice("This host does not support trashing sessions");
+                return false;
+            }
+            const res = try client.call(arena, .@"x-ymir/session/trash", .{
+                .session = id,
+                .project = app.project.project,
+                .root = app.project.root,
+            });
+            if (res.trashed) {
+                app.resume_picker.remove_entry(id);
+                if (app.session_len > 0 and std.mem.eql(u8, id, app.session())) {
+                    app.session_len = 0;
+                    app.set_title("");
+                    app.timeline.clear();
+                    app.session_serial +%= 1;
+                }
+            } else if (res.held_outside) {
+                app.set_notice("Session is locked by another process");
+            }
+            return false;
+        },
+        .fetch_more => {
+            if (app.resume_picker.next_cursor != null) {
+                _ = try app.fetch_resume_page(client, arena);
+            }
+            return false;
+        },
+    }
 }
 
 fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -618,4 +855,39 @@ test "tui: workflow line formats from subagent info and drops empty parts" {
         .state = "done",
     });
     try std.testing.expectEqualStrings("", app.workflow_text());
+}
+
+test "tui session: parse_launch handles session flags, folder, and errors" {
+    const testing = std.testing;
+
+    const def = try parse_launch(&.{});
+    try testing.expectEqual(StartMode.new, def.mode);
+    try testing.expectEqualStrings(".", def.folder);
+
+    const cont = try parse_launch(&.{ "-c", "/proj" });
+    try testing.expectEqual(StartMode.continue_last, cont.mode);
+    try testing.expectEqualStrings("/proj", cont.folder);
+
+    const cont_long = try parse_launch(&.{"--continue"});
+    try testing.expectEqual(StartMode.continue_last, cont_long.mode);
+
+    const res = try parse_launch(&.{ "/proj", "-r" });
+    try testing.expectEqual(StartMode.resume_picker, res.mode);
+    try testing.expectEqualStrings("/proj", res.folder);
+
+    const res_long = try parse_launch(&.{"--resume"});
+    try testing.expectEqual(StartMode.resume_picker, res_long.mode);
+
+    const sess = try parse_launch(&.{ "--session", "s_123", "/proj" });
+    try testing.expectEqualStrings("s_123", sess.mode.session);
+    try testing.expectEqualStrings("/proj", sess.folder);
+
+    const insp = try parse_launch(&.{"--inspect-events"});
+    try testing.expect(insp.inspect_events);
+
+    try testing.expectError(error.ConflictingMode, parse_launch(&.{ "-c", "-r" }));
+    try testing.expectError(error.ConflictingMode, parse_launch(&.{ "-c", "--session", "s_1" }));
+    try testing.expectError(error.MissingSessionId, parse_launch(&.{"--session"}));
+    try testing.expectError(error.UnknownFlag, parse_launch(&.{"--bogus"}));
+    try testing.expectError(error.TooManyFolders, parse_launch(&.{ "a", "b" }));
 }

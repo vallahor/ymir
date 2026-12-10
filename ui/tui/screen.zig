@@ -5,6 +5,7 @@ const markdown = client_file.markdown;
 const timeline = client_file.timeline;
 const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
+const popup = @import("popup.zig");
 const cells = @import("cells.zig");
 const tty = @import("tty.zig");
 const Allocator = std.mem.Allocator;
@@ -351,6 +352,125 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
     }
 }
 
+fn put_right_aligned(lines: *Lines, text: []const u8, width: u16, style: Style) !void {
+    const used = lines.measure(text);
+    if (used < width) {
+        const pad = width - used;
+        const limit = @min(pad, lines.width -| lines.column);
+        if (limit > 0) {
+            if (lines.style != .normal) {
+                try lines.output.writer.writeAll(RESET);
+                lines.style = .normal;
+            }
+            try lines.output.writer.splatByteAll(' ', limit);
+            lines.column += limit;
+        }
+    }
+    try lines.put(text, style, false);
+}
+
+fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !void {
+    const picker = &app.resume_picker;
+    try lines.put("Sessions", .bold, false);
+    if (picker.filter().len > 0) {
+        try lines.put("  /", .dim, false);
+        try lines.put(picker.filter(), .normal, false);
+    }
+    try lines.newline();
+
+    switch (picker.mode) {
+        .browse => {
+            const hint = if (app.session_len == 0)
+                "Enter: open  n: new  Ctrl+R: rename  Ctrl+D: trash  Esc: quit"
+            else
+                "Enter: open  Ctrl+R: rename  Ctrl+D: trash  Esc: close";
+            try lines.put(hint, .dim, false);
+        },
+        .rename => {
+            try lines.put("Rename: ", .bold, false);
+            try lines.put(picker.rename_text(), .normal, false);
+            try lines.put("  (Enter: save, Esc: cancel)", .dim, false);
+        },
+        .confirm_trash => {
+            const target = if (picker.selected_entry()) |entry| entry.display_title() else "";
+            try lines.put("Trash \"", .bold, false);
+            try lines.put(target, .bold, false);
+            try lines.put("\"? (y/n)", .bold, false);
+        },
+    }
+    try lines.newline();
+
+    const notice_rows: u16 = @intFromBool(app.notice().len > 0);
+    const page = height -| (2 + notice_rows);
+    app.page_rows = @max(1, page);
+    const count = picker.visible_count();
+    if (count == 0) {
+        const empty_msg = if (picker.filter().len > 0) "No matching sessions" else "No sessions";
+        try lines.put(empty_msg, .dim, false);
+        try lines.newline();
+    } else if (page > 0) {
+        const first = picker.selected -| (page -| 1);
+        const full_width = lines.width;
+        const age_col: u16 = 10;
+        const size_col: u16 = 8;
+        const right_width: u16 = 3 + age_col + 3 + size_col;
+        const aligned = full_width > right_width + 8;
+
+        for (first..@min(count, first + page)) |index| {
+            const entry = picker.visible_entry(@intCast(index)) orelse continue;
+            const chosen = index == picker.selected;
+            const style: Style = if (chosen) .bold else .normal;
+            const meta_style: Style = if (chosen) .bold else .dim;
+            var age_buf: [16]u8 = undefined;
+            var size_buf: [16]u8 = undefined;
+            const age = popup.format_age(entry.last_active, now_s, &age_buf);
+            const size = popup.format_size(entry.size_bytes, entry.events, &size_buf);
+
+            if (aligned) {
+                const left_width = full_width - right_width;
+                lines.width = left_width;
+                try lines.put(if (chosen) "> " else "  ", style, false);
+                if (entry.status == .running) {
+                    try lines.put("● ", style, false);
+                } else if (entry.held_outside) {
+                    try lines.put("lock ", meta_style, false);
+                }
+                try lines.put(entry.display_title(), style, false);
+                if (lines.column < left_width) {
+                    if (lines.style != .normal) {
+                        try lines.output.writer.writeAll(RESET);
+                        lines.style = .normal;
+                    }
+                    try lines.output.writer.splatByteAll(' ', left_width - lines.column);
+                    lines.column = left_width;
+                }
+                lines.width = full_width;
+                try lines.put(" | ", .dim, false);
+                try put_right_aligned(lines, age, age_col, meta_style);
+                try lines.put(" | ", .dim, false);
+                try put_right_aligned(lines, size, size_col, meta_style);
+            } else {
+                try lines.put(if (chosen) "> " else "  ", style, false);
+                if (entry.status == .running) {
+                    try lines.put("● ", style, false);
+                } else if (entry.held_outside) {
+                    try lines.put("lock ", meta_style, false);
+                }
+                try lines.put(entry.display_title(), style, false);
+                try lines.put(" | ", .dim, false);
+                try lines.put(age, meta_style, false);
+                try lines.put(" | ", .dim, false);
+                try lines.put(size, meta_style, false);
+            }
+            try lines.newline();
+        }
+    }
+    if (app.notice().len > 0) {
+        try lines.put(app.notice(), .dim, false);
+        try lines.newline();
+    }
+}
+
 const UsageError = std.mem.Allocator.Error || Writer.Error;
 
 fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
@@ -466,6 +586,7 @@ pub fn draw(
     app: *App,
     size: tty.CellSize,
     method: cells.WidthMethod,
+    now_s: i64,
 ) !void {
     const width = @max(1, @min(size.columns, cells.COLS_MAX));
     const height = @max(1, @min(size.rows, cells.ROWS_MAX));
@@ -501,6 +622,11 @@ pub fn draw(
         try layout_usage(&chat, &app.status.usage);
         try terminal.write(CLEAR);
         try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.resume_picker.open) {
+        chat.width = width;
+        try layout_resume(&chat, app, text_rows, now_s);
+        try terminal.write(CLEAR);
+        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.setting) |setting| {
         try layout_settings(&chat, app, setting, text_rows);
         if (app.notice().len > 0) {
@@ -521,7 +647,9 @@ pub fn draw(
         try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, chat_rows);
     }
     try draw_lines(terminal, &status, 0, status_rows, text_rows);
-    if (app.setting == null and !app.status.usage.shown and prompt_rows > 0) {
+    const show_cursor = app.setting == null and !app.status.usage.shown and
+        !app.resume_picker.open and prompt_rows > 0;
+    if (show_cursor) {
         try at(terminal, @intCast(chat_rows + cursor.y - prompt_start), cursor.x);
         try terminal.write("\x1b[?25h");
     }

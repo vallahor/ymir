@@ -43,6 +43,18 @@ const Tui = struct {
         state_dir: []const u8,
         hangup: Hangup,
     ) !Tui {
+        return start_args(pty, root, project_path, project_path, state_dir, hangup, &.{});
+    }
+
+    fn start_args(
+        pty: *const Pty,
+        root: []const u8,
+        project_path: []const u8,
+        cwd_path: []const u8,
+        state_dir: []const u8,
+        hangup: Hangup,
+        extra_args: []const [:0]const u8,
+    ) !Tui {
         const tui_path = test_options.ymir_tui;
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
@@ -55,8 +67,8 @@ const Tui = struct {
             .{tui_buffer[0..tui_len]},
             0,
         );
-        var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const project = try std.mem.printSentinel(&project_buffer, "{s}", .{project_path}, 0);
+        var cwd_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const work_dir = try std.mem.printSentinel(&cwd_buffer, "{s}", .{cwd_path}, 0);
         var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{root}, 0);
         var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -65,13 +77,16 @@ const Tui = struct {
         const tmp = try std.mem.printSentinel(&tmp_buffer, "TMPDIR={s}", .{root}, 0);
         var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{state_dir});
-        const paths: []const []const u8 = &.{ home["HOME=".len..], state_dir, socket };
+        const paths: []const []const u8 = &.{ cwd_path, home["HOME=".len..], state_dir, socket };
         try ymir_client.fixture.safe_root.require(testing.allocator, testing.io, .{
             .root = root,
-            .project = project,
+            .project = project_path,
             .paths = paths,
         });
-        const argv = [_:null]?[*:0]const u8{program.ptr};
+        std.debug.assert(extra_args.len <= 8);
+        var argv: [10:null]?[*:0]const u8 = @splat(null);
+        argv[0] = program.ptr;
+        for (extra_args, 0..) |arg, idx| argv[idx + 1] = arg.ptr;
         // A host that ymir-tui starts ends with the test process too.
         var harness_buffer: [64]u8 = undefined;
         const harness = try std.mem.printSentinel(&harness_buffer, "{s}={d}", .{
@@ -89,7 +104,7 @@ const Tui = struct {
         const terminal = pty.path();
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
-        if (pid == 0) run_child(pty, terminal, project, &argv, &envp, hangup);
+        if (pid == 0) run_child(pty, terminal, work_dir, &argv, &envp, hangup);
         return .{ .pid = pid };
     }
 
@@ -228,8 +243,8 @@ const SOCKET_SUFFIX = "/run/host/server.sock";
 const INIT =
     \\{"protocol_version":1,"server_info":{"name":"test host","version":"1"},
     \\ "client":{"id":"c","level":"drive"},"host":{"id":"h"},"capabilities":{"methods":[
-    \\ "project/sessions","session/subscribe","session/read","turn/start","turn/interrupt",
-    \\ "settings/read","settings/write","model/list","session/stats"
+    \\ "project/sessions","session/create","session/subscribe","session/read",
+    \\ "turn/start","turn/interrupt","settings/read","settings/write","model/list","session/stats"
 ;
 const SNAPSHOT =
     \\{"last_seq":6,"snapshot":{"snapshot_seq":6,
@@ -424,8 +439,8 @@ fn drive(columns: u16, rows: u16, exercise: Exercise, hangup: Hangup) !void {
     var reader = peer.reader(io, &.{});
     try reader.interface.readSliceAll(&initialized);
     try testing.expectEqualStrings(notification, &initialized);
-    const sessions = "{\"sessions\":[{\"id\":\"s\",\"status\":\"idle\"}]}";
-    try exchange(peer, arena, .@"project/sessions", sessions);
+    const created = "{\"session\":{\"id\":\"s\",\"title\":\"Demo\",\"status\":\"idle\"}}";
+    try exchange(peer, arena, .@"session/create", created);
     try exchange(peer, arena, .@"session/subscribe", SNAPSHOT);
     const session = if (exercise == .keys)
         SESSION ++ STATS ++ "}"
@@ -559,4 +574,742 @@ test "tui app: 120x40 chat grid and quit" {
 
 test "tui app: the end of the terminal ends ymir-tui with exit 0" {
     try drive(80, 24, .none, .ignored);
+}
+
+fn respond_error(peer: std.Io.net.Stream, id: i64, kind: []const u8, message: []const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writer.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000," ++
+            "\"message\":\"{s}\",\"data\":{{\"kind\":\"{s}\"}}}}}}\n",
+        .{ id, message, kind },
+    );
+    try send(peer, writer.buffered());
+}
+
+fn wait_for_text_event(
+    screen: *Screen,
+    stream: *Stream,
+    pty: *const Pty,
+    tui: *Tui,
+    needle: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    const deadline_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() + TIMEOUT_MS;
+    for (0..POLLS_MAX * 2) |_| {
+        screen.pump(pty.master, stream);
+        const text = try screen.terminal.plainString(gpa);
+        defer gpa.free(text);
+        if (std.mem.find(u8, text, needle) != null) return;
+        if (tui.poll_end()) {
+            std.debug.print("ymir-tui ended: {any}\n{s}\n", .{ tui.term(), text });
+            return error.TuiEnded;
+        }
+        const remaining = deadline_ms - std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+        if (remaining <= 0) {
+            std.debug.print("not on the screen: {s}\n{s}\n", .{ needle, text });
+            return error.TextNotSeen;
+        }
+        var pfd = [1]c.pollfd{.{ .fd = pty.master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, @intCast(@min(remaining, 100)));
+    }
+    return error.TextNotSeen;
+}
+
+fn wait_end_event(screen: *Screen, stream: *Stream, pty: *const Pty, tui: *Tui) !void {
+    const deadline_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() + TIMEOUT_MS;
+    for (0..POLLS_MAX * 2) |_| {
+        if (pty.master >= 0) screen.pump(pty.master, stream);
+        if (tui.poll_end()) {
+            if (pty.master >= 0) screen.pump(pty.master, stream);
+            return;
+        }
+        const remaining = deadline_ms - std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+        if (remaining <= 0) return error.TuiStillRuns;
+        var pfd = [1]c.pollfd{.{ .fd = pty.master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, @intCast(@min(remaining, 100)));
+    }
+    return error.TuiStillRuns;
+}
+
+const SESSION_INIT_METHODS =
+    \\ "project/sessions","session/create","session/subscribe","session/unsubscribe",
+    \\ "session/read","session/update","x-ymir/session/trash","turn/start","turn/interrupt",
+    \\ "settings/read","settings/write","model/list","session/stats"
+;
+
+const TestHarness = struct {
+    root: []u8,
+    project: [PATH_BYTES_MAX]u8 = undefined,
+    project_len: usize = 0,
+    home: [PATH_BYTES_MAX]u8 = undefined,
+    home_len: usize = 0,
+    state_dir: [PATH_BYTES_MAX]u8 = undefined,
+    state_len: usize = 0,
+    listener: std.Io.net.Server,
+
+    fn init() !TestHarness {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        const cwd = std.Io.Dir.cwd();
+        const root = try ymir_client.fixture.safe_root.create(gpa, io, null);
+        errdefer gpa.free(root);
+        errdefer cwd.deleteTree(io, root) catch |err|
+            std.log.warn("tui test: {s} stays: {t}", .{ root, err });
+        var self: TestHarness = .{
+            .root = root,
+            .listener = undefined,
+        };
+        const project = try std.mem.print(&self.project, "{s}/p", .{root});
+        self.project_len = project.len;
+        try ymir_client.fixture.init_project(gpa, io, root, project);
+        const state_dir = try std.mem.print(&self.state_dir, "{s}/s", .{root});
+        self.state_len = state_dir.len;
+        var host_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const host_dir = try std.mem.print(&host_buffer, "{s}/run/host", .{state_dir});
+        const home = try std.mem.print(&self.home, "{s}/h", .{root});
+        self.home_len = home.len;
+        var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const socket = try std.mem.print(&socket_buffer, "{s}" ++ SOCKET_SUFFIX, .{state_dir});
+        try ymir_client.fixture.safe_root.require(gpa, io, .{
+            .root = root,
+            .project = project,
+            .paths = &.{ host_dir, home, socket },
+        });
+        try cwd.createDirPath(io, host_dir);
+        try cwd.createDir(io, home, .default_dir);
+        const address = try std.Io.net.UnixAddress.init(socket);
+        self.listener = try address.listen(io, .{});
+        return self;
+    }
+
+    fn deinit(self: *TestHarness) void {
+        self.listener.deinit(testing.io);
+        std.Io.Dir.cwd().deleteTree(testing.io, self.root) catch |err|
+            std.log.warn("tui test: {s} stays: {t}", .{ self.root, err });
+        testing.allocator.free(self.root);
+    }
+
+    fn project_path(self: *const TestHarness) []const u8 {
+        return self.project[0..self.project_len];
+    }
+
+    fn home_path(self: *const TestHarness) []const u8 {
+        return self.home[0..self.home_len];
+    }
+
+    fn state_path(self: *const TestHarness) []const u8 {
+        return self.state_dir[0..self.state_len];
+    }
+};
+
+fn handshake_peer(
+    peer: std.Io.net.Stream,
+    arena: std.mem.Allocator,
+    host_projects_json: []const u8,
+) !void {
+    const init_reply = try std.fmt.allocPrint(
+        arena,
+        "{{\"protocol_version\":1,\"server_info\":{{\"name\":\"test host\",\"version\":\"1\"}}," ++
+            "\"client\":{{\"id\":\"c\",\"level\":\"drive\"}}," ++
+            "\"host\":{{\"id\":\"h\",\"projects\":{s}}}," ++
+            "\"capabilities\":{{\"methods\":[" ++ SESSION_INIT_METHODS ++ "]}}}}",
+        .{host_projects_json},
+    );
+    try exchange(peer, arena, .initialize, init_reply);
+    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
+    var initialized: [notification.len]u8 = undefined;
+    try readable(peer.socket.handle);
+    var reader = peer.reader(testing.io, &.{});
+    try reader.interface.readSliceAll(&initialized);
+    try testing.expectEqualStrings(notification, &initialized);
+}
+
+fn empty_snapshot_json(arena: std.mem.Allocator, id: []const u8, title: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "{{\"last_seq\":1,\"snapshot\":{{\"snapshot_seq\":1,\"session\":{{" ++
+            "\"id\":\"{s}\",\"title\":\"{s}\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[]}}}}",
+        .{ id, title },
+    );
+}
+
+fn empty_read_json(arena: std.mem.Allocator, id: []const u8, title: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "{{\"session\":{{\"id\":\"{s}\",\"title\":\"{s}\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"settings\":[{{\"key\":\"model\",\"value\":\"fake/alpha\"}}," ++
+            "{{\"key\":\"thinking\",\"value\":\"medium\"}}," ++
+            "{{\"key\":\"mode\",\"value\":\"ask\"}}],\"stats\":{s}}}",
+        .{ id, title, NO_CONTEXT },
+    );
+}
+
+test "tui session: default creates new session and subfolder shares git root" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    // Create subfolder inside the project (which has .git/ or acts as root).
+    var sub_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const sub = try std.mem.print(&sub_buf, "{s}/pkg/sub", .{h.project_path()});
+    try std.Io.Dir.cwd().createDirPath(io, sub);
+    var sub_real_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const sub_real = try discover.real_folder(io, sub, &sub_real_buf);
+    var proj_real_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const proj_real = try discover.real_folder(io, h.project_path(), &proj_real_buf);
+
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_args(
+        &pty,
+        h.root,
+        h.project_path(),
+        sub_real,
+        h.state_path(),
+        .default,
+        &.{},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const projects_json = try std.fmt.allocPrint(
+        arena,
+        "[{{\"id\":\"p_git\",\"root\":\"{s}\"}}]",
+        .{proj_real},
+    );
+    try handshake_peer(peer, arena, projects_json);
+
+    // Default launch creates a fresh session under the git root project with subfolder cwd.
+    const create_req = try request(peer, arena, .@"session/create");
+    const params = create_req.params.object;
+    try testing.expectEqualStrings("p_git", params.get("project").?.string);
+    try testing.expectEqualStrings(sub_real, params.get("cwd").?.string);
+    try respond(
+        peer,
+        create_req.id,
+        "{\"session\":{\"id\":\"s_fresh\",\"title\":\"\",\"status\":\"idle\"}}",
+    );
+    try exchange(
+        peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, "s_fresh", ""),
+    );
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_fresh", ""));
+    try exchange(peer, arena, .@"settings/read", SETTINGS);
+
+    const sub_footer = "sub | alpha · medium | ask | $0.00 | idle";
+    try wait_for_text_event(&screen, &stream, &pty, &tui, sub_footer);
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+test "tui session: -c continues newest non-empty session and creates new when none" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    // Part A: skips 0-turn and child sessions, opens newest non-empty top-level session.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{"-c"},
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        const list_req = try request(peer, arena, .@"project/sessions");
+        try respond(
+            peer,
+            list_req.id,
+            "{\"sessions\":[" ++
+                "{\"id\":\"s_zero\",\"title\":\"\",\"status\":\"idle\",\"events\":0}," ++
+                "{\"id\":\"s_child\",\"title\":\"Sub\"," ++
+                "\"parent\":{\"session\":\"s_prev\",\"item\":\"\"}," ++
+                "\"status\":\"idle\",\"events\":5}," ++
+                "{\"id\":\"s_prev\",\"title\":\"Previous\",\"status\":\"idle\",\"events\":4}" ++
+                "]}",
+        );
+        const sub_req = try request(peer, arena, .@"session/subscribe");
+        try testing.expectEqualStrings("s_prev", sub_req.params.object.get("session").?.string);
+        try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_prev", "Previous"));
+        try exchange(
+            peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, "s_prev", "Previous"),
+        );
+        try exchange(peer, arena, .@"settings/read", SETTINGS);
+
+        const prev_footer = "Previous | alpha · medium | ask | $0.00 | idle";
+        try wait_for_text_event(&screen, &stream, &pty, &tui, prev_footer);
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+
+    // Part B: only 0-turn sessions exist -> creates new session with notice.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{"--continue"},
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        const only_empty = "{\"sessions\":[{\"id\":\"s_empty\",\"status\":\"idle\",\"events\":0}]}";
+        try exchange(peer, arena, .@"project/sessions", only_empty);
+        const created_new = "{\"session\":{\"id\":\"s_new\",\"title\":\"\",\"status\":\"idle\"}}";
+        try exchange(peer, arena, .@"session/create", created_new);
+        try exchange(
+            peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, "s_new", ""),
+        );
+        try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_new", ""));
+        try exchange(peer, arena, .@"settings/read", SETTINGS);
+
+        const notice_text = "No previous session; started new session";
+        try wait_for_text_event(&screen, &stream, &pty, &tui, notice_text);
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+}
+
+test "tui session: --session attaches directly and exits non-zero on not_found" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+    var proj_real_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const proj_real = try discover.real_folder(io, h.project_path(), &proj_real_buf);
+
+    // Part A: attaches directly passing root when project is unregistered.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{ "--session", "s_direct" },
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        const sub_req = try request(peer, arena, .@"session/subscribe");
+        const params = sub_req.params.object;
+        try testing.expectEqualStrings("s_direct", params.get("session").?.string);
+        try testing.expectEqualStrings(proj_real, params.get("root").?.string);
+        try testing.expectEqualStrings("full", params.get("snapshot").?.string);
+        try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_direct", "Direct"));
+        try exchange(
+            peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, "s_direct", "Direct"),
+        );
+        try exchange(peer, arena, .@"settings/read", SETTINGS);
+
+        const direct_footer = "Direct | alpha · medium | ask | $0.00 | idle";
+        try wait_for_text_event(&screen, &stream, &pty, &tui, direct_footer);
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+
+    // Part B: not_found exits non-zero with error message.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{ "--session", "s_missing" },
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        const sub_req = try request(peer, arena, .@"session/subscribe");
+        try respond_error(peer, sub_req.id, "not_found", "no such session");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, tui.term());
+        const shown = try screen.terminal.plainString(gpa);
+        defer gpa.free(shown);
+        try testing.expect(std.mem.find(u8, shown, "no such session") != null);
+    }
+}
+
+test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, and switches" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_args(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_peer(peer, arena, "[]");
+
+    const init_created = "{\"session\":{\"id\":\"s_1\",\"title\":\"Initial\",\"status\":\"idle\"}}";
+    try exchange(peer, arena, .@"session/create", init_created);
+    try exchange(
+        peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, "s_1", "Initial"),
+    );
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_1", "Initial"));
+    try exchange(peer, arena, .@"settings/read", SETTINGS);
+    const init_footer = "Initial | alpha · medium | ask | $0.00 | idle";
+    try wait_for_text_event(&screen, &stream, &pty, &tui, init_footer);
+
+    // Open /resume picker.
+    try write_all(pty.master, "/resume\r");
+    const list_req = try request(peer, arena, .@"project/sessions");
+    try respond(
+        peer,
+        list_req.id,
+        "{\"sessions\":[" ++
+            "{\"id\":\"s_zero\",\"title\":\"ZeroTurn\"," ++
+            "\"last_active\":\"2025-02-01T10:00:00.000Z\",\"status\":\"idle\"," ++
+            "\"size_bytes\":4096,\"events\":0}," ++
+            "{\"id\":\"s_child\",\"title\":\"ChildSub\"," ++
+            "\"parent\":{\"session\":\"s_new\",\"item\":\"\"}," ++
+            "\"last_active\":\"2025-01-20T10:00:00.000Z\",\"status\":\"idle\"," ++
+            "\"size_bytes\":8192,\"events\":5}," ++
+            "{\"id\":\"s_new\",\"title\":\"Fix auth\"," ++
+            "\"last_active\":\"2025-01-15T12:00:00.000Z\",\"status\":\"running\"," ++
+            "\"size_bytes\":49152,\"events\":12}," ++
+            "{\"id\":\"s_old\",\"title\":\"Refactor db\"," ++
+            "\"last_active\":\"2024-12-01T08:00:00.000Z\",\"status\":\"idle\"," ++
+            "\"held_outside\":true,\"size_bytes\":1572864,\"events\":8}" ++
+            "]}",
+    );
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "1.5 MB");
+    {
+        const shown = try screen.terminal.plainString(gpa);
+        defer gpa.free(shown);
+        try testing.expect(std.mem.find(u8, shown, "ZeroTurn") == null);
+        try testing.expect(std.mem.find(u8, shown, "ChildSub") == null);
+        const pos_new = std.mem.find(u8, shown, "● Fix auth") orelse return error.MissingNewRow;
+        const pos_old = std.mem.find(u8, shown, "lock Refactor db") orelse
+            return error.MissingOldRow;
+        try testing.expect(pos_new < pos_old);
+        try testing.expect(std.mem.find(u8, shown, "2025-01-15") != null);
+        try testing.expect(std.mem.find(u8, shown, "48 KB") != null);
+        try testing.expect(std.mem.find(u8, shown, "2024-12-01") != null);
+        try testing.expect(std.mem.find(u8, shown, "1.5 MB") != null);
+    }
+
+    // Filter client-side.
+    try write_all(pty.master, "ref");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "/ref");
+    {
+        const shown = try screen.terminal.plainString(gpa);
+        defer gpa.free(shown);
+        try testing.expect(std.mem.find(u8, shown, "Refactor db") != null);
+        try testing.expect(std.mem.find(u8, shown, "Fix auth") == null);
+    }
+    // Clear filter with 3 backspaces.
+    try write_all(pty.master, "\x7f\x7f\x7f");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Fix auth");
+
+    // Rename selected row (Fix auth) via Ctrl+R.
+    try write_all(pty.master, "\x12");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Rename: Fix auth");
+    try write_all(pty.master, " v2\r");
+    const upd_req = try request(peer, arena, .@"session/update");
+    try testing.expectEqualStrings("s_new", upd_req.params.object.get("session").?.string);
+    try testing.expectEqualStrings("Fix auth v2", upd_req.params.object.get("title").?.string);
+    const upd_reply = "{\"session\":{\"id\":\"s_new\",\"title\":\"Fix auth v2\"," ++
+        "\"status\":\"running\",\"last_seq\":13},\"seq\":13}";
+    try respond(peer, upd_req.id, upd_reply);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Fix auth v2");
+
+    // Move down to Refactor db, press Ctrl+D, confirm with y.
+    try write_all(pty.master, "\x1b[B\x04");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "(y/n)");
+    try write_all(pty.master, "y");
+    const trash_req = try request(peer, arena, .@"x-ymir/session/trash");
+    try testing.expectEqualStrings("s_old", trash_req.params.object.get("session").?.string);
+    try respond(peer, trash_req.id, "{\"trashed\":true}");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Enter: open");
+    {
+        const shown = try screen.terminal.plainString(gpa);
+        defer gpa.free(shown);
+        try testing.expect(std.mem.find(u8, shown, "Refactor db") == null);
+    }
+
+    // Press Enter to switch to s_new: must unsubscribe s_1 then subscribe s_new.
+    try write_all(pty.master, "\r");
+    const unsub_req = try request(peer, arena, .@"session/unsubscribe");
+    try testing.expectEqualStrings("s_1", unsub_req.params.object.get("session").?.string);
+    try respond(peer, unsub_req.id, "{}");
+    const sub_req = try request(peer, arena, .@"session/subscribe");
+    try testing.expectEqualStrings("s_new", sub_req.params.object.get("session").?.string);
+    try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_new", "Fix auth v2"));
+    try exchange(
+        peer,
+        arena,
+        .@"session/read",
+        try empty_read_json(arena, "s_new", "Fix auth v2"),
+    );
+    try exchange(peer, arena, .@"settings/read", SETTINGS);
+    const switched_footer = "Fix auth v2 | alpha · medium | ask | $0.00 | idle";
+    try wait_for_text_event(&screen, &stream, &pty, &tui, switched_footer);
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+test "tui session: -r opens picker without creating session; Esc exits 0 and n starts new" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    // Part A: -r + Esc exits 0 without ever calling session/create.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{"-r"},
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        try exchange(
+            peer,
+            arena,
+            .@"project/sessions",
+            "{\"sessions\":[{\"id\":\"s_a\",\"title\":\"Alpha\"," ++
+                "\"last_active\":\"2025-01-10T00:00:00.000Z\",\"status\":\"idle\"," ++
+                "\"size_bytes\":2048,\"events\":3}]}",
+        );
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "Alpha");
+        try write_all(pty.master, "\x1b");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+
+    // Part B: --resume + n starts a new session via session/create.
+    {
+        var pty: Pty = undefined;
+        try pty.open(80, 24);
+        defer pty.close();
+        var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen.terminal.deinit(gpa);
+        var stream = screen.terminal.vtStream();
+        defer stream.deinit();
+
+        var tui = try Tui.start_args(
+            &pty,
+            h.root,
+            h.project_path(),
+            h.project_path(),
+            h.state_path(),
+            .default,
+            &.{"--resume"},
+        );
+        defer tui.stop(&pty);
+        try readable(h.listener.socket.handle);
+        const peer = try h.listener.accept(io);
+        defer peer.close(io);
+
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try handshake_peer(peer, arena, "[]");
+
+        try exchange(peer, arena, .@"project/sessions", "{\"sessions\":[]}");
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "No sessions");
+        try write_all(pty.master, "n");
+        const created_r = "{\"session\":{\"id\":\"s_created\",\"title\":\"\",\"status\":\"idle\"}}";
+        try exchange(peer, arena, .@"session/create", created_r);
+        try exchange(
+            peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, "s_created", ""),
+        );
+        try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_created", ""));
+        try exchange(peer, arena, .@"settings/read", SETTINGS);
+        const r_footer = "| alpha · medium | ask | $0.00 | idle";
+        try wait_for_text_event(&screen, &stream, &pty, &tui, r_footer);
+        try write_all(pty.master, "/quit\r");
+        try wait_end_event(&screen, &stream, &pty, &tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    }
+}
+
+test "tui session: starting in HOME is refused with a hint" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_args(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.home_path(),
+        h.state_path(),
+        .default,
+        &.{},
+    );
+    defer tui.stop(&pty);
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, tui.term());
+    const shown = try screen.terminal.plainString(gpa);
+    defer gpa.free(shown);
+    try testing.expect(std.mem.find(u8, shown, "home") != null);
+    try testing.expect(std.mem.find(u8, shown, "project folder") != null);
 }

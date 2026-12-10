@@ -2498,7 +2498,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         try testing.expect(std.mem.endsWith(
             u8,
             listed,
-            "Z\",\"status\":\"idle\",\"held\":true,\"lock\":\"held\"}]}",
+            "Z\",\"status\":\"idle\",\"held\":true,\"lock\":\"held\",\"events\":0}]}",
         ));
     }
 
@@ -2598,7 +2598,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     try testing.expectEqualStrings(
         "{\"sessions\":[{\"id\":\"s_x2\",\"title\":\"t2\",\"parent\":" ++
             "{\"session\":\"s_x1\",\"item\":\"\"},\"last_active\":\"1970-01-01T00:00:02.000Z\"," ++
-            "\"status\":\"idle\"}],\"next\":\"2000:s_x2\"}",
+            "\"status\":\"idle\",\"events\":0}],\"next\":\"2000:s_x2\"}",
         try result_of(try send_request(&client, &line, 401, "project/sessions", try std.mem.print(
             &params,
             "{{\"project\":\"{s}\",\"limit\":1,\"before\":\"{s}\"}}",
@@ -2608,7 +2608,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     try testing.expectEqualStrings(
         "{\"sessions\":[" ++
             "{\"id\":\"s_x1\",\"title\":\"\",\"last_active\":\"1970-01-01T00:00:01.000Z\",\"stat" ++
-            "us\":\"idle\"}]}",
+            "us\":\"idle\",\"events\":0}]}",
         try result_of(try send_request(&client, &line, 402, "project/sessions", try std.mem.print(
             &params,
             "{{\"project\":\"{s}\",\"before\":\"2000:s_x2\",\"limit\":500}}",
@@ -2632,6 +2632,115 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         );
         try testing.expect(std.mem.find(u8, reply, "\"kind\":\"invalid_params\"") != null);
     }
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+test "host: project/sessions populates size_bytes and events" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yp_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("host test: {s} stays: {t}", .{ base, err });
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    const store = @import("../store/store.zig");
+    const db_path = try paths.project_file(gpa, .native, root, .project_db);
+    defer gpa.free(db_path);
+    const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+    defer gpa.free(db_path_z);
+    if (std.fs.path.dirname(db_path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+    {
+        var refusal: store.Refusal = undefined;
+        var db = try store.open(.project, db_path_z, .read_write, &refusal);
+        defer db.close();
+        try db.exec(
+            \\INSERT INTO session (id, kind, title, parent, created, last_seq, last_active) VALUES
+            \\ ('s_active', 'user', 'Active', '', 2000, 7, 2000),
+            \\ ('s_empty', 'user', '', '', 1000, 0, 1000)
+        );
+    }
+
+    // Create a real session.db for s_active so stat reports a non-zero size_bytes.
+    const active_db = try session_module.db_path(gpa, root, "s_active");
+    defer gpa.free(active_db);
+    if (std.fs.path.dirname(active_db)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
+    const active_db_z = try gpa.dupeSentinel(u8, active_db, 0);
+    defer gpa.free(active_db_z);
+    {
+        var refusal: store.Refusal = undefined;
+        var sdb = try store.open(.session, active_db_z, .read_write, &refusal);
+        defer sdb.close();
+    }
+    const expected_size = (try std.Io.Dir.cwd().statFile(io, active_db, .{})).size;
+    try testing.expect(expected_size > 0);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(testing.io);
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [2048]u8 = undefined;
+    var params: [512]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const list_params = try std.mem.print(&params, "{{\"project\":\"{s}\"}}", .{&resolved.id});
+    const raw = try result_of(try send_request(&client, &line, 2, "project/sessions", list_params));
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const parsed = try codec.decode(
+        protocol.ProjectSessionsResult,
+        arena_state.allocator(),
+        raw,
+        null,
+    );
+    try testing.expectEqual(@as(usize, 2), parsed.sessions.len);
+    try testing.expectEqualStrings("s_active", parsed.sessions[0].id);
+    try testing.expectEqual(@as(?u64, expected_size), parsed.sessions[0].size_bytes);
+    try testing.expectEqual(@as(?i64, 7), parsed.sessions[0].events);
+    try testing.expectEqualStrings("s_empty", parsed.sessions[1].id);
+    try testing.expectEqual(@as(?u64, null), parsed.sessions[1].size_bytes);
+    try testing.expectEqual(@as(?i64, 0), parsed.sessions[1].events);
 
     host.request_stop();
     thread.join();

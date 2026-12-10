@@ -191,6 +191,7 @@ pub const Listed = struct {
     title: []const u8,
     parent: []const u8,
     last_active: i64,
+    last_seq: i64 = 0,
 };
 
 pub const Page = struct {
@@ -205,7 +206,7 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
     assert(limit <= LIMIT_MAX + 1);
     // A row that no cursor can name (a negative time, a longer id) is not listed.
     var statement = try db.prepare(std.fmt.comptimePrint(
-        \\SELECT id, title, parent, last_active FROM session
+        \\SELECT id, title, parent, last_active, last_seq FROM session
         \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_')
         \\ AND length(id) <= {d} AND last_active >= 0
         \\ AND (?1 IS NULL OR last_active < ?1 OR (last_active = ?1 AND id < ?2))
@@ -235,6 +236,7 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
             .title = try arena.dupe(u8, statement.column_text(1)),
             .parent = try arena.dupe(u8, statement.column_text(2)),
             .last_active = statement.column_int(3),
+            .last_seq = @max(0, statement.column_int(4)),
         });
     }
     return .{ .rows = rows.items, .more = more };
@@ -342,7 +344,8 @@ fn read_head(arena: std.mem.Allocator, root: []const u8, id: []const u8) TitleEr
 fn session_head(db: Db, arena: std.mem.Allocator, id: []const u8) Error!?Listed {
     var meta = try db.prepare(
         \\SELECT title, parent, MAX(created, COALESCE(
-        \\  (SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0)) FROM meta WHERE k = 0
+        \\  (SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0)),
+        \\  COALESCE((SELECT seq FROM event ORDER BY seq DESC LIMIT 1), 0) FROM meta WHERE k = 0
     );
     defer meta.finalize();
     if (!try meta.step()) return null;
@@ -352,6 +355,7 @@ fn session_head(db: Db, arena: std.mem.Allocator, id: []const u8) Error!?Listed 
         .title = if (title.len > 0) try arena.dupe(u8, title) else try first_user(db, arena),
         .parent = try arena.dupe(u8, meta.column_text(1)),
         .last_active = @max(0, meta.column_int(2)),
+        .last_seq = @max(0, meta.column_int(3)),
     };
 }
 
@@ -561,7 +565,16 @@ fn page_json(
     limit: u32,
 ) (ListError || codec.EncodeError)![]const u8 {
     const root = h.projects.items[index].root;
-    const page = try discover(h, arena, root, project_db(h, index), before, limit);
+    var opened_db: ?Db = null;
+    defer if (opened_db) |*db| db.close();
+    const db = project_db(h, index) orelse blk: {
+        const db_path = paths.project_file(arena, .native, root, .project_db) catch break :blk null;
+        const path_z = arena.dupeSentinel(u8, db_path, 0) catch break :blk null;
+        var refusal: store.Refusal = .{};
+        opened_db = store.open(.project, path_z, .read_only, &refusal) catch null;
+        break :blk opened_db;
+    };
+    const page = try discover(h, arena, root, db, before, limit);
     const summaries = try arena.alloc(protocol.SessionSummary, page.rows.len);
     for (page.rows, summaries) |row, *summary| {
         const time = try arena.create([24]u8);
@@ -569,16 +582,20 @@ fn page_json(
         var held = has_runner;
         var held_outside = false;
         var lock_state: protocol.SessionLockState = if (has_runner) .held else .free;
-        if (!has_runner) {
-            if (session_module.db_path(arena, root, row.id)) |db_file| {
+        var size_bytes: ?u64 = null;
+        if (session_module.db_path(arena, root, row.id)) |db_file| {
+            if (std.Io.Dir.cwd().statFile(h.io, db_file, .{})) |stat| {
+                size_bytes = stat.size;
+            } else |_| {}
+            if (!has_runner) {
                 const is_busy = session_module.lock.probe_busy(arena, h.io, db_file) catch false;
                 if (is_busy) {
                     held = true;
                     held_outside = true;
                     lock_state = .held_outside;
                 }
-            } else |_| {}
-        }
+            }
+        } else |_| {}
         summary.* = .{
             .id = row.id,
             .title = row.title,
@@ -588,6 +605,8 @@ fn page_json(
             .held = held,
             .held_outside = held_outside,
             .lock = if (lock_state == .free) null else lock_state,
+            .size_bytes = size_bytes,
+            .events = row.last_seq,
         };
     }
     var next: ?[]const u8 = null;
