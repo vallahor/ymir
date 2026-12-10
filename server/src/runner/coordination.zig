@@ -1204,7 +1204,11 @@ const ForwardDetails = union(enum) {
     started: struct { run: []const u8, text: []const u8 },
     plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
-    status: struct { text: []const u8, result: ?std.json.Value = null },
+    status: struct {
+        text: []const u8,
+        pause_cause: ?run_module.PauseCause = null,
+        result: ?std.json.Value = null,
+    },
 };
 
 fn with_text(
@@ -4942,8 +4946,13 @@ fn subagent_status(
             } orelse break :result null;
         break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch null;
     } else null;
+    const pause_cause: ?run_module.PauseCause = if (found.run) |run|
+        (if (run.state == .sleeping and run.wait_kind == .paused) run.pause_cause else null)
+    else
+        null;
     return with_text(arena, .{ .text = shown.text }, .{ .status = .{
         .text = shown.text,
+        .pause_cause = pause_cause,
         .result = result,
     } });
 }
@@ -5707,8 +5716,13 @@ fn subagent_control(
             } orelse break :result null;
         break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch null;
     } else null;
+    const pause_cause: ?run_module.PauseCause = if (found.run) |run|
+        (if (run.state == .sleeping and run.wait_kind == .paused) run.pause_cause else null)
+    else
+        null;
     return with_text(arena, .{ .text = shown.text }, .{ .status = .{
         .text = shown.text,
+        .pause_cause = pause_cause,
         .result = result,
     } });
 }
@@ -17067,6 +17081,49 @@ test "subagent status: the run's line, next, cleanup and worktree; a wait that t
     try testing.expect(std.mem.find(u8, waited.details_json, "\"state\":\"timeout\"") != null);
     try testing.expect(std.mem.find(u8, waited.details_json, "\"reason\":\"waiting_message\"") !=
         null);
+    // Paused runs show their pause_cause in both status text and details JSON.
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_pm",
+        .parent = "yw_w",
+        .cwd = "/p",
+        .task = "paused manually",
+        .state = .sleeping,
+        .wait_kind = .paused,
+        .pause_cause = .manual,
+    }, "s_1", "");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_ph",
+        .parent = "yw_w",
+        .cwd = "/p",
+        .task = "paused on restart",
+        .state = .sleeping,
+        .wait_kind = .paused,
+        .pause_cause = .host_restart,
+    }, "s_1", "");
+    const st_manual = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .subagent_status,
+        "{\"id\":\"yw_pm\"}",
+        &stop,
+    );
+    try testing.expect(std.mem.find(u8, st_manual.text, "idle: paused (manual)") != null);
+    try testing.expect(std.mem.find(u8, st_manual.details_json, "\"pause_cause\":\"manual\"") !=
+        null);
+    const st_host = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .subagent_status,
+        "{\"id\":\"yw_ph\"}",
+        &stop,
+    );
+    try testing.expect(std.mem.find(u8, st_host.text, "idle: paused (host_restart)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        st_host.details_json,
+        "\"pause_cause\":\"host_restart\"",
+    ) != null);
+    try testing.expect(std.mem.find(u8, status.details_json, "\"pause_cause\"") == null);
 }
 
 test "runner coordination: consult{} with context=full seeds the consultant with the caller's history and returns its answer" {

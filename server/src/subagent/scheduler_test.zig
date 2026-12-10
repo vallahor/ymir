@@ -1671,6 +1671,115 @@ test "subagents scheduler: cancel and reload after a restart" {
     try testing.expectEqual(@as(?u32, null), s.actor.find("yw_a"));
 }
 
+test "subagents scheduler: a run paused by host stop is running again after recover" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try limits_module.write(rig.t.db, .{ .global = 1, .session = 1 });
+    {
+        var s = rig.scheduler();
+        defer s.deinit();
+        const a = try s.start(try new_run("yw_a", "sup:s1", false));
+        const q = try s.start(try new_run("yw_q", "sup:s1", false));
+        try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
+        try testing.expectEqual(run_module.State.queued, s.actor.get(q).state);
+        s.pause_for_host_stop();
+        try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
+        try testing.expectEqual(run_module.WaitKind.paused, s.actor.get(a).wait_kind);
+        try testing.expectEqual(run_module.PauseCause.host_restart, s.actor.get(a).pause_cause);
+        // Host stop must not backfill freed slots with queued runs.
+        try testing.expectEqual(run_module.State.queued, s.actor.get(q).state);
+        try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+        try testing.expectEqual(@as(usize, 1), rig.runners.killed.items.len);
+        try testing.expectEqualStrings("yw_a", rig.runners.killed.items[0]);
+        var persisted = (try db_module.run_get(rig.t.db, testing.allocator, "yw_a")).?;
+        defer persisted.deinit(testing.allocator);
+        try testing.expectEqual(run_module.PauseCause.host_restart, persisted.pause_cause);
+    }
+    var s = rig.scheduler();
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), try s.recover());
+    const a = s.actor.find("yw_a").?;
+    const run_a = s.actor.get(a);
+    try testing.expectEqual(run_module.State.running, run_a.state);
+    try testing.expectEqual(run_module.WaitKind.none, run_a.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, run_a.pause_cause);
+    try testing.expectEqualStrings("", run_a.@"error");
+    try testing.expectEqual(@as(u32, 2), run_a.attempts);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_a", rig.runners.spawned.items[1]);
+    // Completing the resumed run sends the usual completion mail to the parent.
+    s.send_end(.{ .turn_ended = .{ .run = a, .end = .{ .done = "recovered ok" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(std.mem.find(u8, mails[0].text, "recovered ok") != null);
+}
+
+test "subagents scheduler: a manual pause stays paused after recover" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    {
+        var s = rig.scheduler();
+        defer s.deinit();
+        const m = try s.start(try new_run("yw_m", "sup:s1", false));
+        try s.send(.{ .pause = .{ .run = m, .reason = "user pause" } });
+        try testing.expectEqual(run_module.State.sleeping, s.actor.get(m).state);
+        try testing.expectEqual(run_module.WaitKind.paused, s.actor.get(m).wait_kind);
+        try testing.expectEqual(run_module.PauseCause.manual, s.actor.get(m).pause_cause);
+        // Host stop keeps an already-manual pause untouched.
+        s.pause_for_host_stop();
+        try testing.expectEqual(run_module.PauseCause.manual, s.actor.get(m).pause_cause);
+    }
+    var s = rig.scheduler();
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 1), try s.recover());
+    const m = s.actor.find("yw_m").?;
+    const run = s.actor.get(m);
+    try testing.expectEqual(run_module.State.sleeping, run.state);
+    try testing.expectEqual(run_module.WaitKind.paused, run.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, run.pause_cause);
+    try testing.expectEqualStrings("user pause", run.@"error");
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try Status.write_text(&w, run, Status.status_of(run, .{}));
+    try testing.expectEqualStrings("idle: paused (manual)", w.buffered());
+}
+
+test "subagents scheduler: an old db row without pause_cause loads as manual" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try rig.t.db.exec(
+        \\INSERT INTO run (id, parent, state, created, data) VALUES
+        \\('yw_old_paused', 'sup:s1', 'sleeping', 1, '{"id":"yw_old_paused","parent":"sup:s1",
+        \\ "cwd":".","state":"sleeping","wait_kind":"paused","created_ms":1}');
+    );
+    const loaded = try db_module.run_load(rig.t.db, testing.allocator, true);
+    defer {
+        for (loaded) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(loaded);
+    }
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expectEqual(run_module.PauseCause.manual, loaded[0].pause_cause);
+    try testing.expectError(
+        error.BadRow,
+        run_module.Run.decode(testing.allocator, "{\"id\":\"yw_bad\",\"pause_cause\":\"bogus\"}"),
+    );
+    var s = rig.scheduler();
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 1), try s.recover());
+    const idx = s.actor.find("yw_old_paused").?;
+    const run = s.actor.get(idx);
+    try testing.expectEqual(run_module.State.sleeping, run.state);
+    try testing.expectEqual(run_module.WaitKind.paused, run.wait_kind);
+    try testing.expectEqual(run_module.PauseCause.manual, run.pause_cause);
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try Status.write_text(&w, run, Status.status_of(run, .{}));
+    try testing.expectEqualStrings("idle: paused (manual)", w.buffered());
+}
+
 test {
     // The housekeeping tests: no other test file imports it.
     _ = @import("housekeeping.zig");

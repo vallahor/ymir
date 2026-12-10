@@ -3881,9 +3881,27 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     return adopted;
 }
 
+/// Pauses every running run with `.host_restart` before the host stops so the next host
+/// resumes them automatically. Manually paused and other sleeping runs stay untouched.
+pub fn pause_for_host_stop(scheduler: *Scheduler) void {
+    for (0..scheduler.actor.entries.items.len) |index| {
+        const idx: u32 = @intCast(index);
+        if (scheduler.actor.get(idx).state != .running) continue;
+        scheduler.send(.{ .pause = .{
+            .run = idx,
+            .reason = run_module.HOST_GONE,
+            .cause = .host_restart,
+        } }) catch |err| std.log.warn(
+            "subagents: run {s} was not paused on host stop: {t}",
+            .{ scheduler.actor.get(idx).id, err },
+        );
+    }
+}
+
 /// Loads the live runs after a restart. A run that was running lost its process with
-/// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
-/// sleeping (they have no process); queued runs take slots again.
+/// the old host: it is queued again with the cause `host_restart`. A run paused because
+/// the host stopped resumes through the normal resume path; manually paused and other
+/// sleeping runs keep sleeping (they have no process); queued runs take slots again.
 pub fn recover(scheduler: *Scheduler) Error!u32 {
     const gpa = scheduler.gpa;
     const live = try db_module.run_load(scheduler.db, gpa, true);
@@ -3897,12 +3915,22 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         live_taken += 1;
     }
     for (first..first + live.len) |index| {
-        const run = scheduler.actor.get(@intCast(index));
-        if (run.state != .running) continue;
-        scheduler.send_end(.{ .exited = .{
-            .run = @intCast(index),
-            .why = run_module.HOST_GONE,
-        } });
+        const idx: u32 = @intCast(index);
+        const run = scheduler.actor.get(idx);
+        if (run.state == .running) {
+            scheduler.send_end(.{ .exited = .{
+                .run = idx,
+                .why = run_module.HOST_GONE,
+            } });
+        } else if (run.state == .sleeping and
+            run.wait_kind == .paused and
+            run.pause_cause == .host_restart)
+        {
+            try scheduler.send(.{ .@"resume" = .{
+                .run = idx,
+                .text = "",
+            } });
+        }
     }
     var effects: Effects = .{};
     try scheduler.wake_ready_workflows(&effects);

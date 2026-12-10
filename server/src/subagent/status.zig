@@ -209,6 +209,7 @@ pub fn write_text(
     try w.print("{t}: {t}", .{ status.phase, status.reason });
     switch (status.reason) {
         .slot => try w.print(" ({t} limit {d})", .{ run.held, run.held_max }),
+        .paused => try w.print(" ({t})", .{run.pause_cause}),
         .retry_wait, .provider => try w.print(" ({t})", .{run.cause}),
         .retrying_provider => if (run.retry_of > 0)
             try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
@@ -524,7 +525,13 @@ test "subagents status: the status text names the detail; next says what the par
     try expect_text(
         .{ .state = .sleeping, .wait_kind = .paused },
         .{},
-        "idle: paused",
+        "idle: paused (manual)",
+        "resume it (subagent resume)",
+    );
+    try expect_text(
+        .{ .state = .sleeping, .wait_kind = .paused, .pause_cause = .host_restart },
+        .{},
+        "idle: paused (host_restart)",
         "resume it (subagent resume)",
     );
     try expect_text(

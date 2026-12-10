@@ -191,9 +191,13 @@ pub const Msg = union(enum) {
     exited: Exit,
     /// `reason`: the run's error (who cancelled it); empty: none.
     cancel: struct { run: u32, reason: []const u8 = "" },
-    /// A person or owner pauses a live run (e.g. for a slot or a quota): its process ends
+    /// A person, owner, or stopping host pauses a live run: its process ends
     /// and it sleeps with its WIP kept until a resume. Its children keep running.
-    pause: struct { run: u32, reason: []const u8 = "" },
+    pause: struct {
+        run: u32,
+        reason: []const u8 = "",
+        cause: run_module.PauseCause = .manual,
+    },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
@@ -524,11 +528,14 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (run.state == .running) try out.add(.{ .kill = p.run });
             run.state = .sleeping;
             run.wait_kind = .paused;
+            run.pause_cause = p.cause;
             run.wait_any_child = false;
             run.wait_until = 0;
             try run.set(actor.gpa, "wait_arg", "");
             if (p.reason.len != 0) try run.set(actor.gpa, "error", p.reason);
             try out.add(.{ .persist = p.run });
+            // Do not backfill freed slots while the host is stopping.
+            if (p.cause == .host_restart) return;
         },
         .report => |r| {
             const run = actor.get(r.run);
@@ -577,6 +584,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "resume_text", text);
                     run.resume_task = r.text.len != 0;
                     run.wait_kind = .none;
+                    run.pause_cause = .manual;
                     run.wait_any_child = false;
                     if (run.told or run.released) run.retries = .{};
                     run.told = false;
@@ -1284,6 +1292,7 @@ fn requeue(actor: *Actor, index: u32) void {
     run.state = .queued;
     run.retry_at = 0;
     run.wait_kind = .none;
+    run.pause_cause = .manual;
     run.wait_any_child = false;
     run.wait_until = 0;
 }
@@ -1336,6 +1345,7 @@ fn end(
     run.cause = cause;
     run.ended_ms = now_ms;
     run.wait_kind = .none;
+    run.pause_cause = .manual;
     run.wait_any_child = false;
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
