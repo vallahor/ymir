@@ -17,6 +17,7 @@
 const std = @import("std");
 const Io = std.Io;
 const common = @import("gate/common.zig");
+const safe_root = @import("safe_root");
 
 const USAGE = "usage: zig build codemode_bench -- BASE_BIN [REPS]";
 const SLOWDOWN_MAX = 0.05;
@@ -67,13 +68,12 @@ fn timed(
     io: Io,
     argv: []const []const u8,
     scratch: []const u8,
-    env: *const std.process.Environ.Map,
+    env_config: safe_root.IsolatedEnv,
 ) error{OutOfMemory}!Timed {
     const start = Io.Timestamp.now(io, .awake);
-    const r = try common.run(arena, io, argv, .{
+    const r = try common.run_isolated(arena, io, env_config, argv, .{
         .cwd = scratch,
         .timeout_seconds = RUN_SECONDS_MAX,
-        .environ_map = env,
     });
     const ns: f64 = @floatFromInt(start.untilNow(io, .awake).toNanoseconds());
     if (!r.ok()) {
@@ -146,17 +146,10 @@ pub fn main(init: std.process.Init) !u8 {
     const chunks = try parse_chunks(arena, CHUNKS_TEXT);
 
     const cwd = Io.Dir.cwd();
-    const scratch = try common.join(arena, &.{
-        try std.process.currentPathAlloc(io, arena), ".zig-cache", "codemode_bench",
-    });
-    try cwd.deleteTree(io, scratch);
-    const home = try common.join(arena, &.{ scratch, "home" });
-    const tmp = try common.join(arena, &.{ scratch, "tmp" });
-    try cwd.createDirPath(io, home);
-    try cwd.createDirPath(io, tmp);
-    var env = try init.environ_map.clone(arena);
-    try env.put("HOME", home);
-    try env.put("TMPDIR", tmp);
+    var isolated = try safe_root.IsolatedRoot.create(init.gpa, io);
+    defer isolated.deinit(init.gpa, io);
+    const scratch = isolated.root;
+    const env_config = isolated.env();
 
     const out = output.out;
     var failures: u32 = 0;
@@ -179,11 +172,11 @@ pub fn main(init: std.process.Init) !u8 {
             var a: Timed = undefined;
             var b: Timed = undefined;
             if (r % 2 == 0) {
-                a = try timed(arena, io, a_argv, scratch, &env);
-                b = try timed(arena, io, b_argv, scratch, &env);
+                a = try timed(arena, io, a_argv, scratch, env_config);
+                b = try timed(arena, io, b_argv, scratch, env_config);
             } else {
-                b = try timed(arena, io, b_argv, scratch, &env);
-                a = try timed(arena, io, a_argv, scratch, &env);
+                b = try timed(arena, io, b_argv, scratch, env_config);
+                a = try timed(arena, io, a_argv, scratch, env_config);
             }
             const a_ok = switch (a) {
                 .ok => |v| v,

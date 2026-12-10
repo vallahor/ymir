@@ -2404,13 +2404,9 @@ test "runner: a bare repository has no project state" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    const git = try std.process.run(arena, io, .{
-        .argv = &.{ "/usr/bin/git", "init", "-q", "--bare" },
+    const git = try @import("safe_root").run_git(arena, io, .{
+        .args = &.{ "init", "-q", "--bare" },
         .cwd = .{ .path = bare },
-        .environ_map = &env,
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
@@ -2810,13 +2806,9 @@ fn git_init(fixture: *Fixture) !void {
     return git_init_folder(fixture.root);
 }
 fn git_init_folder(folder: []const u8) !void {
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    defer env.deinit();
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("HOME", folder);
-    const result = try std.process.run(testing.allocator, testing.io, .{
-        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
-        .environ_map = &env,
+    const result = try @import("safe_root").run_git(testing.allocator, testing.io, .{
+        .args = &.{ "init", "--quiet", "--template=", folder },
+        .home = folder,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
     defer testing.allocator.free(result.stdout);
@@ -9313,9 +9305,9 @@ test "runner: vcs/diff includes file status, is_test and optional subagent workt
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
@@ -9472,9 +9464,9 @@ test "runner: vcs/diff lists untracked files as added; binary, big and linked on
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
@@ -9532,9 +9524,9 @@ test "runner: vcs/diff past cap keeps fitting patches and lists omitted files wi
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
@@ -9942,9 +9934,9 @@ test "runner: vcs/diff stats_only returns exact counts without patches or highli
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
@@ -10216,9 +10208,9 @@ test "runner: vcs/diff and usage_summary offload keeps lightweight RPCs responsi
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;
@@ -10340,9 +10332,9 @@ test "runner: vcs/diff and usage_summary close joins in-flight and queued jobs c
     const run_git = struct {
         fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
             var full: std.ArrayList([]const u8) = .empty;
-            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, &.{ "-C", dir });
             try full.appendSlice(a, argv);
-            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            const r = try @import("safe_root").run_git(a, testing.io, .{ .args = full.items });
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         }
     }.call;

@@ -184,8 +184,12 @@ pub fn run(
         folders,
         paths.state_override(state, init.environ_map),
         current,
-    ) catch {
-        try err_out.writeAll("ymir-server --host: no state folder\n");
+    ) catch |err| {
+        const msg = if (err == error.RealUserStateInTest)
+            "ymir-server --host: refusing real user state folder under test harness\n"
+        else
+            "ymir-server --host: no state folder\n";
+        try err_out.writeAll(msg);
         return 1;
     };
     defer layout.deinit(gpa);

@@ -458,8 +458,8 @@ test "query dispatch: deterministic qid handoff via subagent query={{clone=<qid>
 }
 
 fn run_git_cmd(arena: Allocator, cwd: []const u8, argv: []const []const u8) !void {
-    const res = try std.process.run(arena, testing.io, .{
-        .argv = argv,
+    const res = try @import("safe_root").run_git(arena, testing.io, .{
+        .args = if (argv.len > 0 and std.mem.eql(u8, argv[0], "git")) argv[1..] else argv,
         .cwd = .{ .path = cwd },
     });
     switch (res.term) {

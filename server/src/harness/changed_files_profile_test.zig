@@ -6,13 +6,13 @@ const INDEX_BYTES_MAX = 1 << 20;
 
 fn git(arena: std.mem.Allocator, root: []const u8, args: []const []const u8) !void {
     const cmd = try std.mem.concat(arena, []const u8, &.{
-        &.{ "git", "-C", root },
+        &.{ "-C", root },
         &.{ "-c", "user.name=t", "-c", "user.email=t@t" },
         &.{ "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null" },
         args,
     });
-    const result = try std.process.run(arena, io, .{
-        .argv = cmd,
+    const result = try @import("safe_root").run_git(arena, io, .{
+        .args = cmd,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
     });
     try testing.expect(result.term.success());
@@ -111,9 +111,9 @@ test "harness changed files: linked worktree warm calls see nested files and a s
 }
 
 fn plain_status_paths(arena: std.mem.Allocator, root: []const u8) ![]const []const u8 {
-    const result = try std.process.run(arena, io, .{
-        .argv = &.{
-            "git",            "-C", root,                    "--no-optional-locks", "status",
+    const result = try @import("safe_root").run_git(arena, io, .{
+        .args = &.{
+            "-C",             root, "--no-optional-locks",   "status",
             "--porcelain=v1", "-z", "--untracked-files=all",
         },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },

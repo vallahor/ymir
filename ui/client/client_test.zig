@@ -10,6 +10,7 @@ const timeline_module = @import("timeline.zig");
 const testing = std.testing;
 const Client = client_module.Client;
 const Fixture = fixture_file.Fixture;
+const safe_root = fixture_file.safe_root;
 
 const TIMEOUT_MS = fixture_file.TIMEOUT_MS;
 /// The messages a test reads before it gives up on the turn's end.
@@ -133,9 +134,12 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     defer state.deinit();
     const arena = state.allocator();
     // The trust store of /ymir-trust needs a state folder that no other user can write to.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const private_state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const private_state = try safe_root.create_private_state_root(gpa, io);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, private_state) catch |err|
+            std.log.warn("client test: removing {s}: {t}", .{ private_state, err });
+        gpa.free(private_state);
+    }
     var fixture: Fixture = .{ .state_override = private_state };
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{});
@@ -144,24 +148,15 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     const lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
     const big = try std.fs.path.join(arena, &.{ fixture.project(), "big.txt" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = big, .data = lines });
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", fixture.root());
-    try env.put("TMPDIR", fixture.root());
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
     const git: []const []const []const u8 = &.{
         &.{ "add", "line.txt", "big.txt" },
         &.{ "-c", "user.email=user@example.org", "-c", "user.name=User", "commit", "-m", "Base" },
     };
     for (git) |args| {
-        const argv = try std.mem.concat(arena, []const u8, &.{
-            &.{"/usr/bin/git"},
-            args,
-        });
-        const run = try std.process.run(arena, io, .{
-            .argv = argv,
+        const run = try safe_root.run_git(arena, io, .{
+            .args = args,
             .cwd = .{ .path = fixture.project() },
-            .environ_map = &env,
+            .home = fixture.root(),
             .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
         });
         try testing.expect(run.term.success());
@@ -193,10 +188,10 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try testing.expect(std.mem.find(u8, found.files[0].patch, "-before\n+after\n") != null);
     // Git detects a moved and edited file as a rename (-M): the client lists it.
     const moved = try std.fs.path.join(arena, &.{ fixture.project(), "moved big.txt" });
-    const move = try std.process.run(arena, io, .{
-        .argv = &.{ "/usr/bin/git", "mv", "big.txt", "moved big.txt" },
+    const move = try safe_root.run_git(arena, io, .{
+        .args = &.{ "mv", "big.txt", "moved big.txt" },
         .cwd = .{ .path = fixture.project() },
-        .environ_map = &env,
+        .home = fixture.root(),
         .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
     });
     try testing.expect(move.term.success());
@@ -470,7 +465,6 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const safe_root = @import("safe_root");
     const root = try safe_root.create_host_root(gpa, io);
     defer gpa.free(root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
@@ -555,4 +549,40 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     try testing.expectEqual(wire.EventType.@"turn.started", msg.event.type);
     try testing.expectEqual(@as(?i64, 1), msg.event.seq);
     try testing.expectEqual(@as(?u32, null), client.async_wait_ms());
+}
+
+test "client: spawned ymir-server --host with harness refuses real user state" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const test_options = @import("test_options");
+    // skip: missing test_options.ymir_server build artifact.
+    if (test_options.ymir_server.len == 0) return error.SkipZigTest;
+    const state_paths = @import("state_paths");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
+    const real_home = try state_paths.account_home(gpa);
+    defer gpa.free(real_home);
+    const real_state = try std.fs.path.join(gpa, &.{ real_home, state_paths.STATE_FOLDER });
+    defer gpa.free(real_state);
+
+    const server_bin = try std.Io.Dir.cwd().realPathFileAlloc(io, test_options.ymir_server, gpa);
+    defer gpa.free(server_bin);
+    const res = try safe_root.run_isolated(gpa, io, iso.env(), .{
+        .argv = &.{
+            server_bin,
+            "--host",
+            "--state",
+            real_state,
+            "--project",
+            iso.root,
+        },
+        .cwd = .{ .path = iso.root },
+        .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try testing.expect(!res.term.success());
+    try testing.expect(std.mem.find(u8, res.stderr, "refusing real user state") != null);
 }

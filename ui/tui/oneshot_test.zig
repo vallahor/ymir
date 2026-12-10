@@ -577,21 +577,26 @@ test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its st
     // The build gives a path from the build root; the child runs in the project.
     var tui_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const tui_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_tui, &tui_buffer);
-    var environ_map: std.process.Environ.Map = .init(gpa);
+    const safe_root = ymir_client.fixture.safe_root;
+    var home_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const home = try std.mem.print(&home_buf, "{s}/h", .{fixture.root()});
+    var pid_buf: [24]u8 = undefined;
+    const env_cfg: safe_root.IsolatedEnv = .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = fixture.project(),
+        .harness = try std.mem.print(&pid_buf, "{d}", .{ymir_client.fixture.self_pid()}),
+    };
+    var environ_map = try safe_root.build_isolated_env(gpa, io, env_cfg);
     defer environ_map.deinit();
-    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    try environ_map.put("PATH", "/usr/bin:/bin");
-    try environ_map.put("HOME", try std.mem.print(&path_buffer, "{s}/h", .{fixture.root()}));
-    try environ_map.put("YMIR_STATE_DIR", fixture.state_dir());
-    try environ_map.put("TMPDIR", fixture.root());
-    try environ_map.put(ymir_client.fixture.HARNESS_ENV, try std.mem.print(&path_buffer, "{d}", .{ymir_client.fixture.self_pid()}));
     var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const socket = try ymir_client.discover.default_socket_path(&socket_buffer, &environ_map);
-    const paths: []const []const u8 = &.{ environ_map.get("HOME").?, fixture.state_dir(), socket, fixture.root() };
-    try ymir_client.fixture.safe_root.require(gpa, io, .{ .root = fixture.root(), .project = fixture.project(), .paths = paths });
-    var child = try std.process.spawn(io, .{
+    var checked_cfg = env_cfg;
+    checked_cfg.extra_paths = &.{socket};
+    var child = try safe_root.spawn_isolated(gpa, io, checked_cfg, .{
         .argv = &.{ tui_buffer[0..tui_len], "-p", "-" },
-        .environ_map = &environ_map,
         .cwd = .{ .path = fixture.project() },
         .stdin = .pipe,
         .stdout = .pipe,
@@ -650,16 +655,16 @@ fn expect_state_message(case: StateCase) !void {
         .sub_path = try arena.print("{s}-wal", .{database}),
         .data = "not a journal",
     });
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", try std.fs.path.join(arena, &.{ fixture.root(), "h" }));
-    try env.put("YMIR_STATE_DIR", fixture.state_dir());
-    try env.put("TMPDIR", fixture.root());
-    try env.put("PATH", "/usr/bin:/bin");
-    const result = try std.process.run(arena, io, .{
+    const safe_root = ymir_client.fixture.safe_root;
+    const result = try safe_root.run_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = try std.fs.path.join(arena, &.{ fixture.root(), "h" }),
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+    }, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
         .cwd = .{ .path = project },
-        .environ_map = &env,
         .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     });
     switch (case) {
@@ -703,17 +708,17 @@ fn expect_start_folder(case: FolderCase) !void {
             .git_root, .explicit => "{\"version\":1,\"settings\":{\"start_at\":\"git_root\"}}",
         },
     });
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", try std.fs.path.join(arena, &.{ fixture.root(), "h" }));
-    try env.put("YMIR_STATE_DIR", fixture.state_dir());
-    try env.put("TMPDIR", fixture.root());
-    try env.put("PATH", "/usr/bin:/bin");
+    const safe_root = ymir_client.fixture.safe_root;
     const args: []const []const u8 = &.{ fixture.server_path(), "-p", "hello", "." };
-    const result = try std.process.run(arena, io, .{
+    const result = try safe_root.run_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = try std.fs.path.join(arena, &.{ fixture.root(), "h" }),
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+    }, .{
         .argv = if (case == .explicit) args else args[0..3],
         .cwd = .{ .path = sub },
-        .environ_map = &env,
         .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     });
     if (!result.term.success()) std.log.err("print: {s}", .{result.stderr});
@@ -760,19 +765,23 @@ test "one-shot invocation trust: cold and warm print load instructions only with
         .project = project,
         .paths = &.{ home, cold_state, body_path },
     });
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", home);
-    try env.put("TMPDIR", fixture.root());
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("YMIR_CALL_BODY", body_path);
-    try env.put("YMIR_PROVIDER_FAKE_MODELS", "m");
-    try env.put("YMIR_MODEL", "fake/m");
-    try env.put("YMIR_STATE_DIR", cold_state);
+    const safe_root = ymir_client.fixture.safe_root;
+    const base_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_CALL_BODY", .value = body_path },
+        .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+    };
     // The detached cold host's lifeline is the private provider. End both on every return.
-    var provider = try std.process.spawn(io, .{
+    var provider = try safe_root.spawn_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = cold_state,
+        .project = project,
+        .extra_paths = &.{body_path},
+        .extra_env = &base_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .stdin = .ignore,
         .stdout = .pipe,
@@ -787,12 +796,25 @@ test "one-shot invocation trust: cold and warm print load instructions only with
         &line,
         ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     );
-    try env.put("YMIR_PROVIDER_FAKE_URL", url);
-    try env.put(ymir_client.fixture.HARNESS_ENV, try arena.print("{d}", .{provider.id.?}));
+    const provider_harness = try arena.print("{d}", .{provider.id.?});
+    const run_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_CALL_BODY", .value = body_path },
+        .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = url },
+    };
     for ([_][]const u8{ cold_state, fixture.state_dir() }) |state| {
-        try env.put("YMIR_STATE_DIR", state);
         for ([_]bool{ true, false }) |trusted| {
-            const cmd = try std.process.run(arena, io, .{
+            const cmd = try safe_root.run_isolated(arena, io, .{
+                .root = fixture.root(),
+                .home = home,
+                .tmp = fixture.root(),
+                .state_dir = state,
+                .project = project,
+                .extra_paths = &.{body_path},
+                .harness = provider_harness,
+                .extra_env = &run_extra,
+            }, .{
                 .argv = if (trusted) &.{
                     fixture.server_path(),
                     "--trust",
@@ -800,7 +822,6 @@ test "one-shot invocation trust: cold and warm print load instructions only with
                     "-p",
                     "hello",
                 } else &.{ fixture.server_path(), "-p", "hello" },
-                .environ_map = &env,
                 .cwd = .{ .path = project },
                 .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
             });
@@ -992,17 +1013,20 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     const warm_pid = probe_host_pid(gpa, io, fixture.host.?.socket_path()) orelse
         return error.NoWarmHost;
 
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    try env.put("HOME", home);
-    try env.put("TMPDIR", fixture.root());
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("YMIR_PROVIDER_FAKE_MODELS", "m");
-    try env.put("YMIR_MODEL", "fake/m");
-
-    var fast_provider = try std.process.spawn(io, .{
+    const safe_root = ymir_client.fixture.safe_root;
+    const provider_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+    };
+    var fast_provider = try safe_root.spawn_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .extra_env = &provider_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .stdin = .ignore,
         .stdout = .pipe,
@@ -1017,15 +1041,24 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         &line_buffer,
         ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     );
-    try env.put("YMIR_PROVIDER_FAKE_URL", fast_url);
+    const fast_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = fast_url },
+    };
 
-    // 1) Normal cold exit (no HARNESS_ENV): host started by -p must not stay alive.
+    // 1) Normal cold exit: host started by -p must not stay alive.
     const cold_ok = try arena.print("{s}/c_ok", .{fixture.root()});
     const cold_ok_sock = try arena.print("{s}/run/host/server.sock", .{cold_ok});
-    try env.put("YMIR_STATE_DIR", cold_ok);
-    const ok_result = try std.process.run(arena, io, .{
+    const ok_result = try safe_root.run_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = cold_ok,
+        .project = project,
+        .extra_env = &fast_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     });
@@ -1038,20 +1071,31 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     try testing.expectError(error.FileNotFound, cwd.access(io, cold_ok_sock, .{}));
 
     // 2) Warm host stays alive after normal -p run.
-    try env.put("YMIR_STATE_DIR", fixture.state_dir());
-    const warm_result = try std.process.run(arena, io, .{
+    const warm_result = try safe_root.run_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .extra_env = &fast_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, warm_result.term);
     try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
 
-    // 3) Slow provider for SIGINT, SIGTERM, and SIGKILL tests (no HARNESS_ENV).
-    var slow_provider = try std.process.spawn(io, .{
+    // 3) Slow provider for SIGINT, SIGTERM, and SIGKILL tests.
+    var slow_provider = try safe_root.spawn_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .extra_env = &provider_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok", "--delay", "10000" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .stdin = .ignore,
         .stdout = .pipe,
@@ -1065,15 +1109,24 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         &line_buffer,
         ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     );
-    try env.put("YMIR_PROVIDER_FAKE_URL", slow_url);
+    const slow_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = slow_url },
+    };
 
     for ([_]std.posix.SIG{ .INT, .TERM, .KILL }, 0..) |sig, index| {
         const cold_sig = try arena.print("{s}/c_s{d}", .{ fixture.root(), index });
         const cold_sock = try arena.print("{s}/run/host/server.sock", .{cold_sig});
-        try env.put("YMIR_STATE_DIR", cold_sig);
-        var child = try std.process.spawn(io, .{
+        var child = try safe_root.spawn_isolated(arena, io, .{
+            .root = fixture.root(),
+            .home = home,
+            .tmp = fixture.root(),
+            .state_dir = cold_sig,
+            .project = project,
+            .extra_env = &slow_extra,
+        }, .{
             .argv = &.{ fixture.server_path(), "-p", "hello" },
-            .environ_map = &env,
             .cwd = .{ .path = project },
             .stdin = .ignore,
             .stdout = .ignore,
@@ -1097,10 +1150,15 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     }
 
     // 4) Warm host stays alive when a -p run that reused it receives SIGINT.
-    try env.put("YMIR_STATE_DIR", fixture.state_dir());
-    var warm_child = try std.process.spawn(io, .{
+    var warm_child = try safe_root.spawn_isolated(arena, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .extra_env = &slow_extra,
+    }, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
-        .environ_map = &env,
         .cwd = .{ .path = project },
         .stdin = .ignore,
         .stdout = .ignore,

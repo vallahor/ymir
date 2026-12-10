@@ -11,6 +11,7 @@
 //! passes or skips on every repetition and every filter matches, 1 on any failure, crash, leak,
 //! logged error, or unmatched filter, 2 on a usage error.
 const std = @import("std");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 const InMessage = std.zig.Server.Message;
 
@@ -111,7 +112,7 @@ fn run_main(init: std.process.Init) !u8 {
     var out_buffer: [4096]u8 = undefined;
     var out_file = Io.File.stdout().writer(io, &out_buffer);
     const out = &out_file.interface;
-    const code = try report(arena, io, args, out);
+    const code = try report(arena, io, args, init.environ_map, out);
     try out.flush();
     return code;
 }
@@ -174,11 +175,44 @@ fn parse_args(arena: std.mem.Allocator, args: []const [:0]const u8, out: *Io.Wri
     };
 }
 
-fn report(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+fn report(
+    arena: std.mem.Allocator,
+    io: Io,
+    args: []const [:0]const u8,
+    environ: ?*const std.process.Environ.Map,
+    out: *Io.Writer,
+) !u8 {
     const config = (try parse_args(arena, args, out)) orelse return 2;
+    var isolated = try safe_root.IsolatedRoot.create_private(arena, io);
+    defer isolated.deinit(arena, io);
+    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_len: usize = 0;
+    if (environ) |env_map| {
+        for ([_][]const u8{
+            "YMIR_FFF_LIB",
+            "YMIR_TEST_CHATGPT_PACKAGE",
+            "YMIR_TEST_CLAUDE_PACKAGE",
+            "YMIR_TEST_CLAUDE_FIXTURES",
+        }) |key| {
+            if (env_map.get(key)) |value| {
+                extra_buf[extra_len] = .{ .name = key, .value = value };
+                extra_len += 1;
+            }
+        }
+    }
+    extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
+    extra_len += 1;
+    extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
+    extra_len += 1;
+    var env_cfg = isolated.env();
+    if (environ) |env_map| {
+        if (env_map.get("PATH")) |path| env_cfg.path = path;
+    }
+    env_cfg.extra_env = extra_buf[0..extra_len];
+
     const outcomes = try arena.alloc(BinaryOutcome, config.binaries.len);
     for (config.binaries, 0..) |spec, i| {
-        outcomes[i] = try repeat_binary(arena, io, spec, config.count, config.filters);
+        outcomes[i] = try repeat_binary(arena, io, spec, config.count, config.filters, env_cfg);
     }
     return write_summary(out, outcomes, config.count, config.filters);
 }
@@ -190,6 +224,7 @@ fn repeat_binary(
     spec: BinarySpec,
     count: u32,
     filters: []const []const u8,
+    env_cfg: safe_root.IsolatedEnv,
 ) !BinaryOutcome {
     var metadata: ?Metadata = null;
     var counts: []TestCounts = &.{};
@@ -199,7 +234,7 @@ fn repeat_binary(
         var starts: u32 = 0;
         while (metadata == null or next < metadata.?.names.len) : (starts += 1) {
             if (starts == STARTS_MAX) return error.TooManyCrashes;
-            var child = try std.process.spawn(io, .{
+            var child = try safe_root.spawn_isolated(arena, io, env_cfg, .{
                 .argv = &.{ spec.bin, "--listen=-" },
                 .stdin = .pipe,
                 .stdout = .pipe,
@@ -686,7 +721,7 @@ test "test_repeat: invalid count and malformed args return exit code 2" {
     for (bad_cases) |case| {
         var buf: [512]u8 = undefined;
         var out: Io.Writer = .fixed(&buf);
-        const code = try report(arena, io, case.args, &out);
+        const code = try report(arena, io, case.args, null, &out);
         try std.testing.expectEqual(@as(u8, 2), code);
         try std.testing.expect(std.mem.find(u8, out.buffered(), case.needle) != null);
     }

@@ -3699,7 +3699,10 @@ test "session catalog: rooted Scout will not traverse a Windows junction" {
     try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
     try put_scout_root(tmp.dir, "other", "fn library_value() u32 { return 923; }\n");
     const io = testing.io;
-    const made = try std.process.run(arena, io, .{
+    const safe_root = @import("safe_root");
+    var iso = try safe_root.IsolatedRoot.create(testing.allocator, io);
+    defer iso.deinit(testing.allocator, io);
+    const made = try safe_root.run_isolated(arena, io, iso.env(), .{
         .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", "lib\\junction", "other" },
         .cwd = .{ .dir = tmp.dir },
         .stdout_limit = .limited(4096),

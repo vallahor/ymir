@@ -3338,8 +3338,8 @@ test "reference path_guess_test" {
     try put_file(git, ".gitignore", "ignored/\n");
     try put_file(git, "ignored/only.odin", "x\n");
     try put_file(git, "kept/k.odin", "x\n");
-    const initialized = try std.process.run(arena, testing.io, .{
-        .argv = &.{ "git", "init", "-q", git },
+    const initialized = try @import("safe_root").run_git(arena, testing.io, .{
+        .args = &.{ "init", "-q", git },
         .timeout = (Io.Timeout{ .duration = .{
             .raw = .fromSeconds(10),
             .clock = .awake,

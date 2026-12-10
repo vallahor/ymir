@@ -473,9 +473,33 @@ const FakeCompiler = struct {
             ),
             .real => {},
         }
-        const result = std.process.run(
+        const safe_root = @import("safe_root");
+        var iso = safe_root.IsolatedRoot.create(testing.allocator, testing.io) catch |err|
+            return tool_failed(diagnostics, try arena.print("{t}", .{err}));
+        defer iso.deinit(testing.allocator, testing.io);
+        var env_cfg = iso.env();
+        var extra_buf: [1]safe_root.EnvPair = undefined;
+        var extra_len: usize = 0;
+        if (testing.environ.createMap(arena)) |parent_env| {
+            if (parent_env.get("PATH")) |p| env_cfg.path = p;
+            const zig_cache = parent_env.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+                if (parent_env.get("HOME")) |h| {
+                    if (h.len > 0) {
+                        break :blk std.fs.path.join(arena, &.{ h, ".cache", "zig" }) catch null;
+                    }
+                }
+                break :blk null;
+            };
+            if (zig_cache) |dir| {
+                extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = dir };
+                extra_len += 1;
+            }
+        } else |err| std.log.debug("syntax test env: {t}", .{err});
+        env_cfg.extra_env = extra_buf[0..extra_len];
+        const result = safe_root.run_isolated(
             arena,
             testing.io,
+            env_cfg,
             .{ .argv = argv },
         ) catch |err| return tool_failed(diagnostics, try arena.print("{t}", .{err}));
         switch (result.term) {
@@ -871,9 +895,17 @@ test "syntax read: test_read_outline_support_and_misses keeps the product outlin
 
 /// `zig` on the PATH, for the tests that compile a real grammar.
 fn have_zig(arena: Allocator) bool {
-    const result = std.process.run(
+    const safe_root = @import("safe_root");
+    var iso = safe_root.IsolatedRoot.create(testing.allocator, testing.io) catch return false;
+    defer iso.deinit(testing.allocator, testing.io);
+    var env_cfg = iso.env();
+    if (testing.environ.createMap(arena)) |parent_env| {
+        if (parent_env.get("PATH")) |p| env_cfg.path = p;
+    } else |err| std.log.debug("have_zig env: {t}", .{err});
+    const result = safe_root.run_isolated(
         arena,
         testing.io,
+        env_cfg,
         .{ .argv = &.{ "zig", "version" } },
     ) catch return false;
     return result.term == .exited and result.term.exited == 0;

@@ -162,10 +162,34 @@ fn run_filtered(init: std.process.Init) !u8 {
     for (filters, found[0..count]) |filter, exists| {
         if (!exists) std.process.fatal("no selected test matches {q}", .{filter});
     }
+    const safe_root = @import("safe_root");
+    var isolated = try safe_root.IsolatedRoot.create_private(gpa, io);
+    defer isolated.deinit(gpa, io);
+    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_len: usize = 0;
+    for ([_][]const u8{
+        "YMIR_FFF_LIB",
+        "YMIR_TEST_CHATGPT_PACKAGE",
+        "YMIR_TEST_CLAUDE_PACKAGE",
+        "YMIR_TEST_CLAUDE_FIXTURES",
+    }) |key| {
+        if (init.environ_map.get(key)) |value| {
+            extra_buf[extra_len] = .{ .name = key, .value = value };
+            extra_len += 1;
+        }
+    }
+    extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
+    extra_len += 1;
+    extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
+    extra_len += 1;
+    var env_cfg = isolated.env();
+    if (init.environ_map.get("PATH")) |path| env_cfg.path = path;
+    env_cfg.extra_env = extra_buf[0..extra_len];
+
     for (selected[0 .. triples.len / 3], 0..) |run, i| {
         if (!run) continue;
         std.log.info("{s}", .{triples[3 * i + 2]});
-        const result = try std.process.run(gpa, io, .{
+        const result = try safe_root.run_isolated(gpa, io, env_cfg, .{
             .argv = &.{triples[3 * i + 1]},
             .stdout_limit = .limited(OUTPUT_BYTES_MAX),
             .stderr_limit = .limited(OUTPUT_BYTES_MAX),

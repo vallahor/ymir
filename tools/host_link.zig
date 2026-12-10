@@ -2,6 +2,7 @@
 //! process group with stdout lines read under a timeout, a line connection to a Unix socket, and
 //! the JSON value lookups of the wire messages. POSIX only: the host does not run on Windows yet.
 const std = @import("std");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 const posix = std.posix;
 
@@ -79,6 +80,8 @@ pub const Proc = struct {
         cwd: []const u8,
         /// The file that gets the child's stderr.
         stderr_path: []const u8,
+        /// Checked isolated environment for the child process.
+        env: safe_root.IsolatedEnv,
         /// Text the child reads, then the end of its stdin; null: the null device.
         stdin: ?[]const u8 = null,
         /// An empty stdin that stays open until kill, for a child that ends at the end of its
@@ -91,13 +94,13 @@ pub const Proc = struct {
         io: Io,
         argv: []const []const u8,
         options: Options,
-    ) (Io.File.OpenError || std.process.SpawnError || Io.File.Writer.Error ||
+    ) (Io.File.OpenError || safe_root.Error || std.process.SpawnError || Io.File.Writer.Error ||
         error{OutOfMemory})!Proc {
         // The buffer comes first: a failed allocation after the spawn would leave the child.
         const buffer = try arena.alloc(u8, LINE_BYTES_MAX);
         const err_file = try Io.Dir.cwd().createFile(io, options.stderr_path, .{});
         defer err_file.close(io);
-        const child = try std.process.spawn(io, .{
+        const child = try safe_root.spawn_isolated(arena, io, options.env, .{
             .argv = argv,
             .cwd = .{ .path = options.cwd },
             .stdin = if (options.stdin == null and !options.keep_stdin) .ignore else .pipe,

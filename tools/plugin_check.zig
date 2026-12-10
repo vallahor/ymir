@@ -13,6 +13,7 @@
 const std = @import("std");
 const Io = std.Io;
 const common = @import("gate/common.zig");
+const safe_root = @import("safe_root");
 
 const USAGE = "usage: plugin_check BIN DIR [--config JSON] [--call OPERATION " ++
     "[--input JSON] [--repeat N]] [--root DIR] [--state DIR]\n";
@@ -65,7 +66,11 @@ pub fn main(init: std.process.Init) !u8 {
     try argv.appendSlice(arena, args[2..]);
     const operation = operation_of(args[2..]);
 
-    const r = try common.run(arena, io, argv.items, .{ .timeout_seconds = RUN_SECONDS_MAX });
+    var isolated = try safe_root.IsolatedRoot.create_private(init.gpa, io);
+    defer isolated.deinit(init.gpa, io);
+    const r = try common.run_isolated(arena, io, isolated.env(), argv.items, .{
+        .timeout_seconds = RUN_SECONDS_MAX,
+    });
     try output.print("{s}", .{r.stdout});
     try output.print_err("{s}", .{r.stderr});
     if (!r.started) {

@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
+const safe_root = @import("safe_root");
 const disk = @import("disk.zig");
 const triage = @import("triage.zig");
 const Io = std.Io;
@@ -372,21 +373,20 @@ fn gate_in_root(
         return 1;
     }
 
-    var env = try environ.clone(arena);
-    // The steps run under their own home and temporary folder, outside any git repository.
+    // The steps run under their own home, temporary, and state folder, outside any git repository.
     const home = try common.join(arena, &.{ root, ".home" });
     const tmp = try common.join(arena, &.{ root, ".tmp" });
-    for ([_][]const u8{ home, tmp }) |dir| {
+    const state_dir = try common.join(arena, &.{ root, ".state" });
+    for ([_][]const u8{ home, tmp, state_dir }) |dir| {
         cwd.createDirPath(io, dir) catch |err| return fatal(output, "{s}: {t}", .{ dir, err });
     }
-    if (builtin.os.tag == .windows) {
-        try env.put("USERPROFILE", home);
-        try env.put("TEMP", tmp);
-        try env.put("TMP", tmp);
-    } else {
-        try env.put("HOME", home);
-        try env.put("TMPDIR", tmp);
+    if (builtin.os.tag != .windows) {
+        safe_root.require(arena, io, .{
+            .root = root,
+            .paths = &.{ home, tmp, state_dir },
+        }) catch |err| return fatal(output, "safe-root: {s}", .{safe_root.describe(err)});
     }
+    var env = try isolate_step_env(arena, environ, home, tmp, state_dir);
     try env.put("YMIR_FFF_LIB", fff);
     // The zig cache stays where it was (by default under the old HOME), so the clone does not
     // fetch and build every package again.
@@ -544,6 +544,30 @@ fn signal_number(sig: std.posix.SIG) u32 {
     return 0;
 }
 
+fn isolate_step_env(
+    arena: Allocator,
+    environ: *const std.process.Environ.Map,
+    home: []const u8,
+    tmp: []const u8,
+    state_dir: []const u8,
+) error{OutOfMemory}!std.process.Environ.Map {
+    var env = try environ.clone(arena);
+    if (builtin.os.tag == .windows) {
+        try env.put("USERPROFILE", home);
+        try env.put("LOCALAPPDATA", home);
+        try env.put("APPDATA", home);
+        try env.put("TEMP", tmp);
+        try env.put("TMP", tmp);
+    } else {
+        try env.put("HOME", home);
+        try env.put("TMPDIR", tmp);
+    }
+    try env.put("YMIR_STATE_DIR", state_dir);
+    _ = env.swapRemove(safe_root.STATE_DB_ENV);
+    _ = env.swapRemove(safe_root.OWNER_ENV);
+    return env;
+}
+
 fn write_file(output: common.Output, io: Io, path: []const u8, data: []const u8) GateError!void {
     Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch |err|
         return fatal(output, "{s}: {t}", .{ path, err });
@@ -674,4 +698,19 @@ test "gate: the test step compiles the conformance server only when conformance 
     const want_alone = [_][]const u8{ "zig", "build", "test", "--summary", "all", "-j2" };
     try std.testing.expectEqual(want_alone.len, alone.len);
     for (want_alone, alone) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "gate: step environment isolates YMIR_STATE_DIR and drops state db" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: std.process.Environ.Map = .init(arena);
+    try parent.put("YMIR_STATE_DIR", "/real/user/.ymir");
+    try parent.put("YMIR_STATE_DB", "{\"db\":\"/real/user/.ymir/ymir.db\"}");
+    try parent.put("YMIR_PROC_OWNER", "42424");
+    var env = try isolate_step_env(arena, &parent, "/gate/.home", "/gate/.tmp", "/gate/.state");
+    defer env.deinit();
+    try std.testing.expectEqualStrings("/gate/.state", env.get("YMIR_STATE_DIR").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), env.get("YMIR_STATE_DB"));
+    try std.testing.expectEqual(@as(?[]const u8, null), env.get("YMIR_PROC_OWNER"));
 }

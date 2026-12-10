@@ -49,34 +49,29 @@ test "subagent_scout: first request uses the receiver checkout" {
     for ([_][]const u8{ "parent/src/narrow", "parent/.ymir/local", "home", "state" }) |path| {
         try tmp.dir.createDirPath(io, path);
     }
-    const home = try std.fs.path.join(arena, &.{ root, "home" });
-    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const safe_root = @import("safe_root");
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
+    const home = iso.home;
+    const state = iso.state_dir;
     const parent = try std.fs.path.join(arena, &.{ root, "parent" });
     const checkout = try std.fs.path.join(arena, &.{ root, "subagent" });
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("HOME", home);
-    try env.put("CLAUDE_CONFIG_DIR", home);
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("YMIR_STATE_DIR", state);
-    try env.put("YMIR_TRUST_ROOTS", parent);
-    try env.put("YMIR_SUBAGENTS_DIR", try arena.print("{s}/.ymir/local", .{parent}));
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "state/settings.json",
+    const subagents_dir = try arena.print("{s}/.ymir/local", .{parent});
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ state, "settings.json" }),
         .data = "{\"sandbox\":\"off\"}",
     });
-    try checkout_git(arena, &env, parent, &.{ "init", "-q", "-b", "main" });
+    try checkout_git(arena, home, parent, &.{ "init", "-q", "-b", "main" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "parent/" ++ CHECKOUT_SOURCE,
         .data = "package fixture\n" ++ CHECKOUT_FACT ++ " :: proc() { /* " ++
             REVIEW_MARKER ++ " */ }\n",
     });
-    try checkout_git(arena, &env, parent, &.{ "add", CHECKOUT_SOURCE });
-    try checkout_git(arena, &env, parent, &.{ "commit", "-qm", "fixture" });
+    try checkout_git(arena, home, parent, &.{ "add", CHECKOUT_SOURCE });
+    try checkout_git(arena, home, parent, &.{ "commit", "-qm", "fixture" });
     try checkout_git(
         arena,
-        &env,
+        home,
         parent,
         &.{ "worktree", "add", "-q", "-b", "subagent", checkout },
     );
@@ -291,18 +286,24 @@ test "subagent_scout: first request uses the receiver checkout" {
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url: [64]u8 = undefined;
-    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
-    try env.put("YMIR_MODEL", "fake/m");
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{
+        .{ .name = "CLAUDE_CONFIG_DIR", .value = home },
+        .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" },
+        .{ .name = "YMIR_TRUST_ROOTS", .value = parent },
+        .{ .name = "YMIR_SUBAGENTS_DIR", .value = subagents_dir },
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+    };
     const runner = try std.Io.Dir.cwd().realPathFileAlloc(io, executable, arena);
     for (started_rows, 0..) |row, index| {
         const session_db = try arena.print("{s}/{s}.db", .{ root, row.id });
-        const child = try std.process.run(arena, io, .{
+        const child = try safe_root.run_isolated(arena, io, env_cfg, .{
             .argv = &.{
                 runner,      "--run", "--subagent", "--cwd",  checkout,
                 "--session", row.id,  "--model",    "fake/m", "--session-db",
                 session_db,
             },
-            .environ_map = &env,
             .cwd = .{ .path = checkout },
             .timeout = process_timeout(io),
         });
@@ -329,17 +330,17 @@ fn process_timeout(io: std.Io) std.Io.Timeout {
 
 fn checkout_git(
     arena: std.mem.Allocator,
-    env: *const std.process.Environ.Map,
+    home: []const u8,
     checkout: []const u8,
     args: []const []const u8,
 ) !void {
     const io = testing.io;
     const prefix: []const []const u8 = &.{
-        "git", "-C", checkout, "-c", "user.email=t@t", "-c", "user.name=t",
+        "-C", checkout, "-c", "user.email=t@t", "-c", "user.name=t",
     };
-    const result = try std.process.run(arena, io, .{
-        .argv = try std.mem.concat(arena, []const u8, &.{ prefix, args }),
-        .environ_map = env,
+    const result = try @import("safe_root").run_git(arena, io, .{
+        .args = try std.mem.concat(arena, []const u8, &.{ prefix, args }),
+        .home = home,
         .timeout = process_timeout(io),
     });
     errdefer std.debug.print("git: {s}\n", .{result.stderr});

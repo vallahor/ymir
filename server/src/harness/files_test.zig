@@ -4110,8 +4110,8 @@ test "harness reference: indexed search" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const root = fixture.context.root;
-    const git = try std.process.run(arena, testing.io, .{
-        .argv = &.{ "git", "init", "-q" },
+    const git = try @import("safe_root").run_git(arena, testing.io, .{
+        .args = &.{ "init", "-q" },
         .cwd = .{ .path = root },
     });
     try testing.expectEqual(0, git.term.exited);

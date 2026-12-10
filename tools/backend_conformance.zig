@@ -19,6 +19,7 @@ const std = @import("std");
 const Io = std.Io;
 const common = @import("gate/common.zig");
 const host_link = @import("host_link.zig");
+const safe_root = @import("safe_root");
 const lua_json = @import("lua_json.zig");
 const Value = std.json.Value;
 const get = host_link.get;
@@ -535,9 +536,22 @@ const Probe = struct {
         stderr_path: []const u8,
         product: []const u8,
     ) Error!?host_link.Proc {
+        const home_dir = try c.join(&.{ c.tmp_root, "home" });
+        const tmp_dir = try c.join(&.{ c.tmp_root, "tmp" });
+        const state_dir = try c.join(&.{ c.tmp_root, "state" });
+        try c.mkdir(home_dir);
+        try c.mkdir(tmp_dir);
+        try c.mkdir(state_dir);
         return host_link.Proc.spawn(c.arena, c.io, argv, .{
             .cwd = c.work_dir,
             .stderr_path = stderr_path,
+            .env = .{
+                .root = c.tmp_root,
+                .home = home_dir,
+                .tmp = tmp_dir,
+                .state_dir = state_dir,
+                .path = if (c.path_env.len > 0) c.path_env else safe_root.DEFAULT_PATH,
+            },
             .stdin = stdin,
         }) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
@@ -1372,10 +1386,13 @@ test "backend conformance MCP loop answers as the script's loop did" {
             "\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ymir\"," ++
             "\"version\":\"0.1.0-dev\"}}}",
     };
+    var isolated = try safe_root.IsolatedRoot.create(arena, io);
+    defer isolated.deinit(arena, io);
     const argv = [_][]const u8{ "/bin/sh", "-c", MCP_STDIO_LOOP, "_", call_log };
     var h = try host_link.Proc.spawn(arena, io, &argv, .{
         .cwd = ".",
         .stderr_path = try common.join(arena, &.{ root, "stderr.txt" }),
+        .env = isolated.env(),
         .stdin = input,
     });
     defer h.kill();

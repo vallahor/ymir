@@ -408,10 +408,10 @@ const GuideProject = struct {
     }
 
     fn git(project: *const GuideProject, root: []const u8, argv: []const []const u8) !void {
-        const result = try std.process.run(gpa, io, .{
-            .argv = argv,
+        const result = try @import("safe_root").run_git(gpa, io, .{
+            .args = if (argv.len > 0 and std.mem.eql(u8, argv[0], "git")) argv[1..] else argv,
             .cwd = .{ .path = root },
-            .environ_map = &project.git_env,
+            .home = project.git_env.get("HOME"),
             .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
         });
         defer gpa.free(result.stdout);
@@ -3457,8 +3457,8 @@ test "agent core: interrupt after a shell write compares and refreshes the guide
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const init = try std.process.run(arena, io, .{
-        .argv = &.{ "git", "-C", root, "init", "-q" },
+    const init = try @import("safe_root").run_git(arena, io, .{
+        .args = &.{ "-C", root, "init", "-q" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
     try testing.expect(init.term.success());
@@ -3475,7 +3475,10 @@ test "agent core: interrupt after a shell write compares and refreshes the guide
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(t.started.load(.acquire));
-    const shell = try std.process.run(arena, io, .{
+    const safe_root = @import("safe_root");
+    var iso = try safe_root.IsolatedRoot.create(testing.allocator, io);
+    defer iso.deinit(testing.allocator, io);
+    const shell = try safe_root.run_isolated(arena, io, iso.env(), .{
         .argv = &.{ "/bin/sh", "-c", "echo saved > output" },
         .cwd = .{ .dir = tmp.dir },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
@@ -5157,8 +5160,8 @@ test "agent core: finishing a streamed result keeps the tree observed at batch s
         const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
         defer testing.allocator.free(root);
         // The parent checkout ignores the test folder. Track changes in its own tree.
-        const git = std.process.run(testing.allocator, testing.io, .{
-            .argv = &.{ "git", "-C", root, "init", "-q" },
+        const git = @import("safe_root").run_git(testing.allocator, testing.io, .{
+            .args = &.{ "-C", root, "init", "-q" },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
         }) catch return error.SkipZigTest; // skip: missing git binary on PATH.
         defer testing.allocator.free(git.stdout);
@@ -6375,10 +6378,10 @@ fn start_undo(
     arena: std.mem.Allocator,
     env: *const std.process.Environ.Map,
 ) !Undo {
-    const version = std.process.run(
+    const version = @import("safe_root").run_git(
         testing.allocator,
         testing.io,
-        .{ .argv = &.{ "git", "--version" } },
+        .{ .args = &.{"--version"} },
     ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
     testing.allocator.free(version.stdout);
     testing.allocator.free(version.stderr);

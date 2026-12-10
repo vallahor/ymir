@@ -104,8 +104,9 @@ fn run_in_root(
     const io = init.io;
     const home = try arena.print("{s}/h", .{root});
     const tmp = try arena.print("{s}/t", .{root});
+    const state_dir = try arena.print("{s}/s", .{root});
     const project = try arena.print("{s}/project", .{root});
-    const paths = [_][]const u8{ home, tmp, project };
+    const paths = [_][]const u8{ home, tmp, state_dir, project };
     try safe_root.require(arena, io, .{ .root = root, .paths = &paths });
     for (paths) |path| try Io.Dir.createDirAbsolute(io, path, .default_dir);
     try safe_root.init_git(arena, io, root, project);
@@ -118,25 +119,49 @@ fn run_in_root(
     if (lane == .serial) try stage_inputs(io, project);
 
     // Do not give child processes the runner's state DB, credentials, git overrides or caches.
-    var env: std.process.Environ.Map = .init(arena);
+    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_len: usize = 0;
     for ([_][]const u8{
-        "PATH",                     "YMIR_FFF_LIB",              "YMIR_TEST_CHATGPT_PACKAGE",
-        "YMIR_TEST_CLAUDE_PACKAGE", "YMIR_TEST_CLAUDE_FIXTURES",
+        "YMIR_FFF_LIB",
+        "YMIR_TEST_CHATGPT_PACKAGE",
+        "YMIR_TEST_CLAUDE_PACKAGE",
+        "YMIR_TEST_CLAUDE_FIXTURES",
     }) |key| {
-        if (init.environ_map.get(key)) |value| try env.put(key, value);
+        if (init.environ_map.get(key)) |value| {
+            extra_buf[extra_len] = .{ .name = key, .value = value };
+            extra_len += 1;
+        }
     }
-    try env.put("HOME", home);
-    try env.put("TMPDIR", tmp);
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("GIT_TERMINAL_PROMPT", "0");
+    extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
+    extra_len += 1;
+    extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
+    extra_len += 1;
+    const env_cfg: safe_root.IsolatedEnv = .{
+        .root = root,
+        .home = home,
+        .tmp = tmp,
+        .state_dir = state_dir,
+        .project = project,
+        .path = init.environ_map.get("PATH") orelse safe_root.DEFAULT_PATH,
+        .extra_env = extra_buf[0..extra_len],
+    };
     var next: u32 = 0;
     var failed = false;
     // A crash consumes one index, just like a fail. Resume in a fresh child, never retry it.
     for (0..STARTS_MAX) |_| {
         var session: std.heap.ArenaAllocator = .init(init.gpa);
         defer session.deinit();
-        if (try run_session(session.allocator(), io, config, lane, project, &env, &next, &failed))
-            return failed;
+        const done = try run_session(
+            session.allocator(),
+            io,
+            config,
+            lane,
+            project,
+            env_cfg,
+            &next,
+            &failed,
+        );
+        if (done) return failed;
     }
     return error.TooManyCrashes;
 }
@@ -206,14 +231,13 @@ fn run_session(
     config: Config,
     lane: Lane,
     project: []const u8,
-    env: *const std.process.Environ.Map,
+    env_cfg: safe_root.IsolatedEnv,
     next: *u32,
     failed: *bool,
 ) !bool {
-    var child = try std.process.spawn(io, .{
+    var child = try safe_root.spawn_isolated(arena, io, env_cfg, .{
         .argv = &.{ config.bin, "--listen=-", config.seed },
         .cwd = .{ .path = project },
-        .environ_map = env,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .inherit,

@@ -9,6 +9,7 @@
 //! Exit 0 when every file passes, 1 when one fails, 2 on a usage error.
 const std = @import("std");
 const common = @import("common.zig");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 
 /// The corpus folders, from the repository root.
@@ -54,6 +55,9 @@ pub fn main(init: std.process.Init) !u8 {
     const filters = args[2..];
     var selected: [FILTERS_MAX]bool = @splat(false);
 
+    var isolated = try safe_root.IsolatedRoot.create(init.gpa, io);
+    defer isolated.deinit(init.gpa, io);
+
     var pass: u32 = 0;
     var total: u32 = 0;
     for (SUITES) |dir| {
@@ -69,7 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
             const name = file[0 .. file.len - ".lua".len];
             if (!wanted(name, filters, selected[0..filters.len])) continue;
             total += 1;
-            if (try check(arena, io, output, bin, dir, name)) pass += 1;
+            if (try check(arena, io, output, bin, dir, name, isolated.env())) pass += 1;
         }
     }
     for (filters, 0..) |filter, i| {
@@ -105,6 +109,7 @@ fn check(
     bin: []const u8,
     dir: []const u8,
     name: []const u8,
+    env_config: safe_root.IsolatedEnv,
 ) !bool {
     const expected_name = try arena.print("{s}.expected", .{name});
     const expected_path = try common.join(arena, &.{ dir, expected_name });
@@ -116,7 +121,7 @@ fn check(
         },
     };
     const script = try arena.print("{s}.lua", .{name});
-    const r = try common.run(arena, io, &.{ bin, "script", script, bin }, .{
+    const r = try common.run_isolated(arena, io, env_config, &.{ bin, "script", script, bin }, .{
         .cwd = dir,
         .timeout_seconds = RUN_SECONDS_MAX,
     });

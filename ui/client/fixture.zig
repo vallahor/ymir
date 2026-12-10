@@ -97,32 +97,49 @@ pub const Fixture = struct {
         const body = try std.mem.print(&body_buffer, "{s}/" ++ BODY_FILE, .{root_path});
         const paths: []const []const u8 = &.{ project_path, home, state, socket, root_path, body };
         try safe_root.require(gpa, io, .{ .root = root_path, .paths = paths });
+        if (fixture.state_override.len > 0) {
+            try safe_root.require(gpa, io, .{ .root = fixture.state_override });
+        }
         fixture.project_len = project_path.len;
         fixture.state_len = state.len;
         try cwd.createDir(io, home, .default_dir);
         try init_project(gpa, io, root_path, project_path);
 
-        var environ_map: std.process.Environ.Map = .init(gpa);
-        defer environ_map.deinit();
-        try environ_map.put("PATH", "/usr/bin:/bin");
-        try environ_map.put("HOME", home);
-        try environ_map.put("TMPDIR", root_path);
-        try environ_map.put(discover.STATE_ENV, fixture.state_dir());
         var pid_buffer: [24]u8 = undefined;
-        try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
-        if (fixture.capture_body) try environ_map.put("YMIR_CALL_BODY", body);
-        try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
-        if (fixture.host_model) try environ_map.put("YMIR_MODEL", "fake/m");
-        try safe_root.require(gpa, io, .{ .root = root_path, .project = project_path, .paths = paths });
+        const harness = try std.mem.print(&pid_buffer, "{d}", .{self_pid()});
+        var extra_buf: [3]safe_root.EnvPair = undefined;
+        var extra_len: usize = 0;
+        if (fixture.capture_body) {
+            extra_buf[extra_len] = .{ .name = "YMIR_CALL_BODY", .value = body };
+            extra_len += 1;
+        }
+        extra_buf[extra_len] = .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" };
+        extra_len += 1;
+        if (fixture.host_model) {
+            extra_buf[extra_len] = .{ .name = "YMIR_MODEL", .value = "fake/m" };
+            extra_len += 1;
+        }
+        const env_config: safe_root.IsolatedEnv = .{
+            .root = root_path,
+            .home = home,
+            .tmp = root_path,
+            .state_dir = fixture.state_dir(),
+            .project = project_path,
+            .extra_paths = &.{ socket, body },
+            .separate_state_root = fixture.state_override.len > 0,
+            .harness = harness,
+            .extra_env = extra_buf[0..extra_len],
+        };
+        var environ_map = try safe_root.build_isolated_env(gpa, io, env_config);
+        defer environ_map.deinit();
 
         var fake_argv: [8][]const u8 = undefined;
         if (fake_args.len > fake_argv.len - 2) return error.TooManyArgs;
         fake_argv[0] = server;
         fake_argv[1] = "fake-provider";
         @memcpy(fake_argv[2..][0..fake_args.len], fake_args);
-        fixture.fake = try std.process.spawn(io, .{
+        fixture.fake = try safe_root.spawn_isolated(gpa, io, env_config, .{
             .argv = fake_argv[0 .. fake_args.len + 2],
-            .environ_map = &environ_map,
             .cwd = .{ .path = project_path },
             .stdin = .ignore,
             .stdout = .pipe,
