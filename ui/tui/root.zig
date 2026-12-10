@@ -11,6 +11,7 @@ pub const input = @import("input.zig");
 pub const tty = @import("tty.zig");
 pub const oneshot = @import("oneshot.zig");
 pub const usage_cli = @import("usage_cli.zig");
+pub const popup = @import("popup.zig");
 pub const App = @import("app.zig");
 pub const Screen = @import("screen.zig");
 

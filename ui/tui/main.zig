@@ -32,7 +32,7 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [FOLDER]\n" ++
+const USAGE = "usage: ymir-tui [-c | --continue | -r | --resume | --session ID] [FOLDER]\n" ++
     "       ymir-tui (--inspect-events | -p PROMPT ...)\n" ++
     "       ymir-tui usage [--scope S] [--window W] [--provider NAME] [--group G] [--json]\n" ++
     "FOLDER: the project folder; the working folder by default.\n";
@@ -44,24 +44,60 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
     if (tui.usage_cli.wanted(args[1..])) return tui.usage_cli.main_run(init, args[2..]);
-    if (args.len == 1) return app_screen(init, ".");
-    if (args.len == 2 and !std.mem.startsWith(u8, args[1], "-")) {
-        return app_screen(init, args[1]);
-    }
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--inspect-events")) {
+    const launch = App.parse_launch(args[1..]) catch |err| {
+        var stderr_buffer: [512]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
+        const why: []const u8 = switch (err) {
+            error.ConflictingMode => "only one of -c, -r, --session, or --inspect-events",
+            error.MissingSessionId => "--session requires a session id",
+            error.UnknownFlag => "unknown flag",
+            error.TooManyFolders => "at most one folder may be given",
+        };
+        try stderr.interface.print("ymir-tui: {s}\n{s}", .{ why, USAGE });
+        try stderr.interface.flush();
+        return 2;
+    };
+    if (launch.inspect_events) {
         try inspect_events(init.gpa, init.io);
         return 0;
     }
-    var stderr_buffer: [256]u8 = undefined;
-    var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
-    try stderr.interface.writeAll(USAGE);
-    try stderr.interface.flush();
-    return 2;
+    return app_screen(init, launch);
+}
+
+const RefusalKind = enum { home, state };
+
+fn check_refused_folder(
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    cwd: []const u8,
+) ?RefusalKind {
+    if (environ_map.get("HOME")) |home_env| {
+        if (home_env.len > 0) {
+            var home_buf: [PATH_BYTES_MAX]u8 = undefined;
+            if (discover.real_folder(io, home_env, &home_buf)) |home_real| {
+                if (std.mem.eql(u8, cwd, home_real)) return .home;
+            } else |_| {}
+        }
+    }
+    var state_raw_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const state_raw: ?[]const u8 = if (environ_map.get(discover.STATE_ENV)) |env_state|
+        if (env_state.len > 0) env_state else null
+    else if (environ_map.get("HOME")) |home_env| blk: {
+        if (home_env.len == 0) break :blk null;
+        break :blk std.mem.print(&state_raw_buf, "{s}/.ymir", .{home_env}) catch null;
+    } else null;
+    if (state_raw) |path| {
+        var state_buf: [PATH_BYTES_MAX]u8 = undefined;
+        if (discover.real_folder(io, path, &state_buf)) |state_real| {
+            if (discover.is_within(cwd, state_real)) return .state;
+        } else |_| {}
+    }
+    return null;
 }
 
 /// The app screen until Ctrl+C or the end of the terminal. It connects to the host of the state
-/// folder, or starts one that serves `folder`.
-fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
+/// folder, or starts one that serves `launch.folder`.
+fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var stderr_buffer: [1024]u8 = undefined;
@@ -74,34 +110,67 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
         error.NoSpaceLeft => return fail(err_out, "ymir-tui: the host socket path is too long\n", .{}),
     };
     var cwd_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const cwd = discover.real_folder(io, folder, &cwd_buffer) catch |err| {
+    const cwd = discover.real_folder(io, launch.folder, &cwd_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
-        const text = discover.folder_error_text(&text_buffer, folder, err);
+        const text = discover.folder_error_text(&text_buffer, launch.folder, err);
         return fail(err_out, "ymir-tui: {s}\n", .{text});
     };
+    if (check_refused_folder(io, init.environ_map, cwd)) |refusal| {
+        return switch (refusal) {
+            .home => fail(
+                err_out,
+                "ymir-tui: cannot run in the home folder ({s}); run inside a project folder\n",
+                .{cwd},
+            ),
+            .state => fail(
+                err_out,
+                "ymir-tui: cannot run in the state folder ({s}); run inside a project folder\n",
+                .{cwd},
+            ),
+        };
+    }
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
 
     var client: Client = try .init(gpa, io, .{ .name = "ymir-tui" });
     defer client.deinit();
-    _ = try discover.connect_or_start(&client, io, socket_path, .{
+    var diagnostics: discover.StartDiagnostics = .{};
+    _ = discover.connect_or_start(&client, io, socket_path, .{
+        .environ_map = init.environ_map,
         .server_path = server_path,
         .args = &.{ "--project", cwd },
-    });
+        .diagnostics = &diagnostics,
+    }) catch |err| {
+        const detail = diagnostics.tail();
+        if (detail.len > 0) {
+            return fail(err_out, "ymir-tui: {s}\n", .{detail});
+        }
+        return fail(
+            err_out,
+            "ymir-tui: cannot connect to host at {s}: {t}\n",
+            .{ socket_path, err },
+        );
+    };
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
     // A host that another client started for another folder: the folder goes as `root`, and
-    // the host registers it.
+    // the host registers it. Always pass `cwd` so a subfolder of a Git repo keeps its cwd.
     const project: ymir_client.wire.SessionCreateParams =
         if (discover.project_of(io, host.projects, cwd)) |found|
-            .{ .project = try init.arena.allocator().dupe(u8, found.id) }
+            .{ .project = try init.arena.allocator().dupe(u8, found.id), .cwd = cwd }
         else
-            .{ .root = cwd };
+            .{ .root = cwd, .cwd = cwd };
     var app = App.init(gpa, project, std.fs.path.basename(cwd));
     defer app.deinit();
-    app.start(&client, arena_state.allocator()) catch |err| app.report(&client, err);
+    app.start(&client, arena_state.allocator(), launch.mode) catch |err| {
+        const message = if (err == error.Remote) client.last_error.message() else @errorName(err);
+        if (std.mem.find(u8, message, "not a project folder") != null) {
+            return fail(err_out, "ymir-tui: {s}; run inside a project folder\n", .{message});
+        }
+        return fail(err_out, "ymir-tui: {s}\n", .{message});
+    };
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;
@@ -203,7 +272,7 @@ fn app_loop(
             try screen.draw(arena, terminal, app, .{
                 .columns = renderer.front.cols,
                 .rows = renderer.front.rows,
-            }, renderer.options.method);
+            }, renderer.options.method, @divFloor(clock.unix_ms, 1000));
             renderer.clear_next = false;
         }
         var handles: [1]u32 = undefined;
