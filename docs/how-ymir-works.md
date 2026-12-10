@@ -330,7 +330,6 @@ definitions, and bodies as numbered source (`server/src/scout/render.zig`). The 
 the recall id. The store keeps the 16 newest results of a session for 2 hours (`server/src/scout/store.zig:RESULTS_MAX`,
 `server/src/scout/store.zig:TTL_MS`). The id carries a tag of its session, so another session cannot recall it.
 A recall with the id prints the stored text again, with its age and whether its files changed since.
-`server/src/scout/tool.zig:ScoutCatalog` adds the scout tool to a catalog.
 
 **Tooling notice.** The system prompt can list the code tooling that covers the project's file types
 (`server/src/codemode/tooling.zig:section`). A probe passed in says which tool covers a language. The block goes after
@@ -379,7 +378,6 @@ aside, a match in the file name, at a word start or next to the last match first
 
 The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structured failure stops the next call with an effect; reads still run",
 `server/src/codemode/codemode_test.zig` "codemode stream prefetch: a write stops later reads from starting early",
-`server/src/codemode/file_helpers_test.zig` "file helpers: replace_all kinds keep code, comment or string matches",
 `server/src/codemode/helpers_test.zig` "codemode helpers: the coordination helpers bind through the interface passed in",
 `server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files",
 `server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix",
