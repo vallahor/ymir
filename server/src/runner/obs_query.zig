@@ -298,6 +298,8 @@ pub fn diag_from_check_item(item: check_items_mod.Item) DiagItem {
 const LOG_DEFAULT_COLS: []const []const u8 = &.{
     "path", "line", "level", "ts", "msg", "norm_msg", "raw",
 };
+/// Set only on the lines whose format names them.
+const LOG_OPTIONAL_COLS: []const []const u8 = &.{ "logger", "code" };
 
 const LogFile = struct {
     path: []const u8,
@@ -381,6 +383,7 @@ fn execute_logs(
             .offset = req.offset,
             .grouped_output = grouped_logs,
             .raw_tail_col = "raw",
+            .optional_columns = LOG_OPTIONAL_COLS,
         },
         bounds,
     );

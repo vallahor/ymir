@@ -1699,3 +1699,49 @@ test "query dispatch: git and obs headers name no file count" {
     const json = try fx.coord.query(arena, "{\"from\":\"json\",\"path\":\"config/settings.json\"}");
     try testing.expect(std.mem.find(u8, json.text, " json rows in 1 files") != null);
 }
+
+test "query: unknown where column on an empty source fails with the column list" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    // A file table with 0 rows: no toml file in the tree.
+    const toml = try fx.coord.query(arena, "{\"from\":\"toml\",\"path\":\".\",\"where\":{\"ky\":\"a\"}}");
+    try testing.expect(toml.failed);
+    try testing.expectEqualStrings(
+        "Error: query: unknown column \"ky\" in where on toml; valid columns: path, line, " ++
+            "section, key, value, type\nNext step: query{from=\"toml\", path=\".\", " ++
+            "where={key=\"a\"}}",
+        toml.text,
+    );
+
+    // `logs` on an empty file.
+    try write_file(fx.tmp.dir, "logs/empty.log", "");
+    const logs = try fx.coord.query(
+        arena,
+        "{\"from\":\"logs\",\"path\":\"logs/empty.log\",\"where\":{\"levl\":\"error\"}}",
+    );
+    try testing.expect(logs.failed);
+    try testing.expectEqualStrings(
+        "Error: query: unknown column \"levl\" in where on logs; valid columns: path, line, " ++
+            "level, ts, msg, norm_msg, raw, logger, code\nNext step: query{from=\"logs\", " ++
+            "path=\"logs/empty.log\", where={level=\"error\"}}",
+        logs.text,
+    );
+
+    // A git table with 0 rows: a clean tree has no diff.
+    try run_git_cmd(arena, fx.root, &.{ "git", "init" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.email", "test@example.com" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "config", "user.name", "Test Author" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "add", "src/app.zig" });
+    try run_git_cmd(arena, fx.root, &.{ "git", "commit", "-m", "Initial commit" });
+    const diff = try fx.coord.query(arena, "{\"from\":\"diff\",\"where\":{\"nope\":1}}");
+    try testing.expect(diff.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        diff.text,
+        "Error: query: unknown column \"nope\" in where on diff; valid columns: ",
+    ));
+    try testing.expect(std.mem.endsWith(u8, diff.text, "\nNext step: query{from=\"diff\"}"));
+}

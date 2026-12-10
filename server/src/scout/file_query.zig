@@ -147,6 +147,11 @@ pub const PipelineSpec = struct {
     offset: u32 = 0,
     grouped_output: bool = false,
     raw_tail_col: ?[]const u8 = null,
+    /// Columns that only some rows have; `where`, `group` and `order` may name them.
+    optional_columns: []const []const u8 = &.{},
+    /// The rows carry columns that only the data names (jsonl keys, csv headers): with no
+    /// rows, no column list is known, so no column is checked.
+    open_columns: bool = false,
 };
 
 pub const QueryResult = struct {
@@ -420,6 +425,8 @@ pub fn execute(
             .offset = req.offset,
             .grouped_output = grouped_out,
             .raw_tail_col = raw_tail,
+            .open_columns = req.table == .jsonl or
+                (req.table == .csv and dynamic_cols.items.len == 0),
         },
         bounds,
     );
@@ -1955,10 +1962,14 @@ pub fn run_pipeline(
     pipe: PipelineSpec,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
-    // 0. Columns: with rows to read, a `where`, `group` or `order` column that no row has
-    // fails instead of matching nothing.
-    if (raw_rows.len > 0) {
-        const valid = try row_columns(arena, default_columns, raw_rows);
+    // 0. Columns: a `where`, `group` or `order` column that the source does not have fails
+    // instead of matching nothing, also with 0 rows.
+    if (raw_rows.len > 0 or !pipe.open_columns) {
+        const known = try std.mem.concat(arena, []const u8, &.{
+            default_columns,
+            pipe.optional_columns,
+        });
+        const valid = try row_columns(arena, known, raw_rows);
         var clauses: std.json.ObjectMap = .empty;
         if (pipe.where) |w| try clauses.put(arena, "where", w);
         try clauses.put(arena, "group", try string_array(arena, pipe.group));
