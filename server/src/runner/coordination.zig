@@ -2578,10 +2578,14 @@ fn unknown_table_error(
     );
 }
 
+/// `key` is the argument of `obj` that names the handle `id`; the Next step of a miss is
+/// `obj` without it.
 fn route_handle(
     coordination: *Coordination,
     arena: Allocator,
     id: []const u8,
+    obj: std.json.ObjectMap,
+    key: []const u8,
 ) Allocator.Error!QueryRoute {
     if (coordination.query_state.virtual_handles.get(id)) |vh| {
         return .{ .backend = vh.backend };
@@ -2590,9 +2594,14 @@ fn route_handle(
     if (coordination.has_repo_handle(id)) return .{ .backend = .repo };
     return .{
         .err = try arena.print(
-            "Error: query: unknown query handle '{s}' (not found in session).\n" ++
-                "Next step: query{{from=\"runs\", limit=20}}",
-            .{id},
+            "Error: query: unknown query handle '{s}' (not found in session).\nNext step: {s}",
+            .{
+                id,
+                try query_next.render_call(
+                    arena,
+                    try query_next.without_source(arena, obj, key, "runs"),
+                ),
+            },
         ),
     };
 }
@@ -2717,12 +2726,12 @@ fn classify_query(
     }
     if (obj.get("recall")) |rv| {
         if (rv == .string and rv.string.len > 0) {
-            return route_handle(coordination, arena, rv.string);
+            return route_handle(coordination, arena, rv.string, obj, "recall");
         }
     }
     if (obj.get("continue")) |cv| {
         if (cv == .string and cv.string.len > 0) {
-            return route_handle(coordination, arena, cv.string);
+            return route_handle(coordination, arena, cv.string, obj, "continue");
         }
     }
     if (obj.get("from")) |fv| {
@@ -2734,7 +2743,7 @@ fn classify_query(
             if (coordination.query_state.qids.get(fv.string) != null) return .{ .backend = .sql };
             if (coordination.has_repo_handle(fv.string)) return .{ .backend = .repo };
             if (query_session.looks_like_qid(fv.string) or looks_like_scout_handle(fv.string)) {
-                return route_handle(coordination, arena, fv.string);
+                return route_handle(coordination, arena, fv.string, obj, "from");
             }
             if (query_sql.is_ymir_entity(fv.string)) return .{ .backend = .sql };
             if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
@@ -2743,9 +2752,14 @@ fn classify_query(
     }
     if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
     return .{
-        .err = "Error: query: missing \"from\" table (or \"continue\" / \"recall\" / " ++
-            "\"queries\").\nNext step: query{from=\"files\", path=\".\"} or call " ++
-            "contract(\"query\") to list valid tables.",
+        .err = try arena.print(
+            "Error: query: missing \"from\" table (or \"continue\" / \"recall\" / " ++
+                "\"queries\"); contract(\"query\") lists the tables.\nNext step: {s}",
+            .{try query_next.render_call(
+                arena,
+                try query_next.without_source(arena, obj, "from", "files"),
+            )},
+        ),
     };
 }
 
@@ -3339,11 +3353,13 @@ fn run_virtual_query(
         const vh = coordination.query_state.virtual_handles.get(cv.string) orelse {
             return .{
                 .failed = true,
-                .text = try arena.print(
-                    "Error: query: unknown qid '{s}'.\n" ++
-                        "Next step: query{{from=\"files\", path=\".\", limit=20}}",
-                    .{cv.string},
-                ),
+                .text = try arena.print("Error: query: unknown qid '{s}'.\nNext step: {s}", .{
+                    cv.string,
+                    try query_next.render_call(
+                        arena,
+                        try query_next.without_source(arena, raw_obj, "continue", "files"),
+                    ),
+                }),
             };
         };
         if (!vh.cloneable) parent_non_cloneable = true;

@@ -1966,3 +1966,86 @@ test "repo_query: empirical ergonomics — ext leading dot, ast pattern/where.ki
         try std.testing.expect(std.mem.find(u8, r_ast_pat.text, "\"pattern\"") != null);
     }
 }
+
+test "query: files lines equals the read total for a file that ends in a newline" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    // 2 * 64 KiB of 64-byte lines: the measure path ends on a chunk boundary.
+    const big = try arena.alloc(u8, 2 * 64 * 1024);
+    @memset(big, 'x');
+    for (0..big.len / 64) |i| big[i * 64 + 63] = '\n';
+    try TestFixture.write_file(fx.tmp.dir, "lines/nl.txt", "a\nb\n");
+    try TestFixture.write_file(fx.tmp.dir, "lines/no_nl.txt", "a\nb");
+    try TestFixture.write_file(fx.tmp.dir, "lines/big.txt", big);
+    try TestFixture.write_file(fx.tmp.dir, "lines/empty.txt", "");
+    // A binary probe leaves the data empty: the scan measures the file itself.
+    try TestFixture.write_file(fx.tmp.dir, "lines/bin.dat", "\x00\x01\nz\n");
+
+    const r = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"lines\"," ++
+            "\"select\":[\"path\",\"lines\"],\"order\":\"path\"}",
+        true,
+    );
+    try std.testing.expect(!r.failed);
+    const want = [_][]const u8{
+        "\n  lines/big.txt,2048\n",
+        "\n  lines/bin.dat,2\n",
+        "\n  lines/empty.txt,0\n",
+        "\n  lines/nl.txt,2\n",
+        "\n  lines/no_nl.txt,2\n",
+    };
+    for (want) |row| {
+        if (std.mem.find(u8, r.text, row) == null) {
+            std.debug.print("files text:\n{s}\n", .{r.text});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "query: symbols line is the declaration line, after attributes and decorators" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "src/a.odin",
+        \\package a
+        \\
+        \\@(private)
+        \\hidden :: proc() {
+        \\}
+        \\
+    );
+    try TestFixture.write_file(fx.tmp.dir, "src/b.py",
+        \\@cache
+        \\@other(1)
+        \\def wrapped():
+        \\    return 1
+        \\
+    );
+
+    const cases = [_]struct { path: []const u8, name: []const u8, row: []const u8 }{
+        .{ .path = "src/a.odin", .name = "hidden", .row = "\n  hidden,4,5\n" },
+        .{ .path = "src/b.py", .name = "wrapped", .row = "\n  wrapped,3,4\n" },
+    };
+    for (cases) |case| {
+        const r = try run_repo_query(&fx.scout, arena, try std.fmt.allocPrint(
+            arena,
+            "{{\"from\":\"symbols\",\"path\":\"{s}\",\"where\":{{\"name\":\"{s}\"}}," ++
+                "\"select\":[\"name\",\"line\",\"end_line\"]}}",
+            .{ case.path, case.name },
+        ), true);
+        try std.testing.expect(!r.failed);
+        if (std.mem.find(u8, r.text, case.row) == null) {
+            std.debug.print("symbols text:\n{s}\n", .{r.text});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

@@ -44,6 +44,8 @@ pub const WhereOp = enum {
     any_of,
     not_in,
     contains,
+    /// `contains` with ASCII case folded, as SQL `icontains`.
+    icontains,
     starts_with,
     ends_with,
     gt,
@@ -147,6 +149,11 @@ pub const PipelineSpec = struct {
     offset: u32 = 0,
     grouped_output: bool = false,
     raw_tail_col: ?[]const u8 = null,
+    /// Columns that only some rows have; `where`, `group` and `order` may name them.
+    optional_columns: []const []const u8 = &.{},
+    /// The rows carry columns that only the data names (jsonl keys, csv headers): with no
+    /// rows, no column list is known, so no column is checked.
+    open_columns: bool = false,
 };
 
 pub const QueryResult = struct {
@@ -189,32 +196,16 @@ pub fn execute_json(
         );
     }
     const obj = request.object;
-    const from_val = obj.get("from") orelse
-        return fail_result(
-            "Error: file_query: missing \"from\" table.\n" ++
-                "Next step: call query{from=\"json\", path=\".\"}.",
-        );
-    if (from_val != .string) {
-        return fail_result(
-            "Error: file_query: \"from\" must be a string.\n" ++
-                "Next step: call query{from=\"json\", path=\".\"}.",
-        );
-    }
-    const table = std.meta.stringToEnum(FileTable, from_val.string) orelse {
-        const sug = suggest_closest_name(from_val.string, FileTable.ALL_NAMES);
-        if (sug.len > 0) {
-            return fail_result(try std.fmt.allocPrint(
-                arena,
-                "Error: file_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
-                    "Next step: query{{from=\"{s}\", path=\".\"}}",
-                .{ from_val.string, sug, sug },
-            ));
-        }
-        return fail_result(try std.fmt.allocPrint(
+    const table = blk: {
+        if (obj.get("from")) |from_val| if (from_val == .string) {
+            if (std.meta.stringToEnum(FileTable, from_val.string)) |known| break :blk known;
+        };
+        return fail_result(try query_next.unknown_source_error(
             arena,
-            "Error: file_query: unknown table \"{s}\".\n" ++
-                "Next step: query{{from=\"json\", path=\".\"}}",
-            .{from_val.string},
+            "file_query",
+            obj,
+            FileTable.ALL_NAMES,
+            "json",
         ));
     };
 
@@ -420,6 +411,8 @@ pub fn execute(
             .offset = req.offset,
             .grouped_output = grouped_out,
             .raw_tail_col = raw_tail,
+            .open_columns = req.table == .jsonl or
+                (req.table == .csv and dynamic_cols.items.len == 0),
         },
         bounds,
     );
@@ -1955,10 +1948,14 @@ pub fn run_pipeline(
     pipe: PipelineSpec,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
-    // 0. Columns: with rows to read, a `where`, `group` or `order` column that no row has
-    // fails instead of matching nothing.
-    if (raw_rows.len > 0) {
-        const valid = try row_columns(arena, default_columns, raw_rows);
+    // 0. Columns: a `where`, `group` or `order` column that the source does not have fails
+    // instead of matching nothing, also with 0 rows.
+    if (raw_rows.len > 0 or !pipe.open_columns) {
+        const known = try std.mem.concat(arena, []const u8, &.{
+            default_columns,
+            pipe.optional_columns,
+        });
+        const valid = try row_columns(arena, known, raw_rows);
         var clauses: std.json.ObjectMap = .empty;
         if (pipe.where) |w| try clauses.put(arena, "where", w);
         try clauses.put(arena, "group", try string_array(arena, pipe.group));
@@ -1987,28 +1984,31 @@ pub fn run_pipeline(
     var filtered: std.ArrayList(Row) = .empty;
     if (pipe.where) |w| {
         if (w != .object) {
-            const q_tbl = try quote_lua_string(arena, table_label);
-            return fail_result(try std.fmt.allocPrint(
+            var result = fail_result(try std.fmt.allocPrint(
                 arena,
-                "Error: query: \"where\" must be an object.\n" ++
-                    "Next step: query{{from={s}, where={{path={{contains=\"src\"}}}}}}",
-                .{q_tbl},
+                "query: \"where\" on {s} is a table such as where={{path={{contains=\"src\"}}}}",
+                .{table_label},
             ));
+            result.fault = .{ .bad_arg = "where" };
+            return result;
+        }
+        if (find_unknown_operator(w.object)) |bad| {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            out.writer.print(
+                "query: unknown operator \"{s}\" on \"{s}\" in where on {s}; valid operators: ",
+                .{ bad.op, bad.column, table_label },
+            ) catch return error.OutOfMemory;
+            for (WhereOp.ALL_NAMES, 0..) |name, index| {
+                if (index > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
+                out.writer.writeAll(name) catch return error.OutOfMemory;
+            }
+            var result = fail_result(out.written());
+            result.fault = .{ .unknown_operator = .{ .column = bad.column, .op = bad.op } };
+            return result;
         }
         for (raw_rows) |row| {
-            const matched = eval_where(row, w.object) catch |err| switch (err) {
-                error.UnknownOperator => {
-                    const q_tbl = try quote_lua_string(arena, table_label);
-                    return fail_result(try std.fmt.allocPrint(
-                        arena,
-                        "Error: query: unknown operator in \"where\" on '{s}'. " ++
-                            "Valid operators: eq, ne, in, one_of, any_of, not_in, contains, " ++
-                            "starts_with, ends_with, gt, gte, lt, lte.\n" ++
-                            "Next step: query{{from={s}, where={{path={{contains=\"src\"}}}}}}",
-                        .{ table_label, q_tbl },
-                    ));
-                },
-            };
+            // `find_unknown_operator` checked every operator above.
+            const matched = eval_where(row, w.object) catch unreachable;
             if (matched) try filtered.append(arena, row);
         }
         // If an exact single-segment `where={key="<seg>"}` matched 0 rows on a
@@ -2037,15 +2037,14 @@ pub fn run_pipeline(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidAgg => {
-                const q_tbl = try quote_lua_string(arena, table_label);
-                return fail_result(try std.fmt.allocPrint(
+                var result = fail_result(try std.fmt.allocPrint(
                     arena,
-                    "Error: query: invalid \"agg\" specification on '{s}'. " ++
-                        "Valid ops: count, sum, min, max.\n" ++
-                        "Next step: query{{from={s}, group={{\"path\"}}, " ++
-                        "agg={{n={{count=\"*\"}}}}}}",
-                    .{ table_label, q_tbl },
+                    "query: invalid \"agg\" on {s}; valid ops: count, sum, min, max, as in " ++
+                        "agg={{n={{count=\"*\"}}}}",
+                    .{table_label},
                 ));
+                result.fault = .{ .bad_arg = "agg" };
+                return result;
             },
         };
         working = grouped.rows;
@@ -2134,6 +2133,24 @@ fn string_array(arena: Allocator, items: []const []const u8) Allocator.Error!Jso
 
 const WhereError = error{UnknownOperator};
 
+const OperatorFault = struct { column: []const u8, op: []const u8 };
+
+/// The first `where` operator that `WhereOp` does not name.
+fn find_unknown_operator(where_obj: std.json.ObjectMap) ?OperatorFault {
+    var it = where_obj.iterator();
+    while (it.next()) |entry| {
+        const pred = entry.value_ptr.*;
+        if (pred != .object) continue;
+        var ops = pred.object.iterator();
+        while (ops.next()) |op_entry| {
+            if (std.meta.stringToEnum(WhereOp, op_entry.key_ptr.*) == null) {
+                return .{ .column = entry.key_ptr.*, .op = op_entry.key_ptr.* };
+            }
+        }
+    }
+    return null;
+}
+
 fn eval_where(row: Row, where_obj: std.json.ObjectMap) WhereError!bool {
     var it = where_obj.iterator();
     while (it.next()) |entry| {
@@ -2209,6 +2226,11 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.find(u8, s, val.string) != null;
+        },
+        .icontains => blk: {
+            if (val != .string) break :blk false;
+            const s = cell_as_str(cell) orelse break :blk false;
+            break :blk std.ascii.findIgnoreCase(s, val.string) != null;
         },
         .starts_with => blk: {
             if (val != .string) break :blk false;

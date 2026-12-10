@@ -10,6 +10,7 @@ const JsonValue = std.json.Value;
 const git_run = @import("../git/run.zig");
 const confine = @import("../search/confine.zig");
 const file_query = @import("file_query.zig");
+const query_next = @import("query_next.zig");
 const line_finder = @import("line_finder.zig");
 
 pub const CellValue = file_query.CellValue;
@@ -177,34 +178,16 @@ pub fn execute_json(
         );
     }
     const obj = request.object;
-    const from_val = obj.get("from") orelse
-        return file_query.fail_result(
-            "Error: git_query: missing \"from\" table.\n" ++
-                "Next step: set \"from\" to one of: commits, diff, hunks, blame, " ++
-                "status, branches, git_coupled, git_churn, symbol_history.",
-        );
-    if (from_val != .string) {
-        return file_query.fail_result(
-            "Error: git_query: \"from\" must be a string.\n" ++
-                "Next step: set \"from\" to a git table name such as \"commits\".",
-        );
-    }
-    const table = std.meta.stringToEnum(GitTable, from_val.string) orelse {
-        const sug = file_query.suggest_closest_name(from_val.string, GitTable.ALL_NAMES);
-        if (sug.len > 0) {
-            return file_query.fail_result(try std.fmt.allocPrint(
-                arena,
-                "Error: git_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
-                    "Next step: query{{from=\"{s}\", limit=20}}",
-                .{ from_val.string, sug, sug },
-            ));
-        }
-        return file_query.fail_result(try std.fmt.allocPrint(
+    const table = blk: {
+        if (obj.get("from")) |from_val| if (from_val == .string) {
+            if (std.meta.stringToEnum(GitTable, from_val.string)) |known| break :blk known;
+        };
+        return file_query.fail_result(try query_next.unknown_source_error(
             arena,
-            "Error: git_query: unknown table \"{s}\".\n" ++
-                "Next step: query{{from=\"commits\", limit=20}} (valid: commits, diff, hunks, " ++
-                "blame, status, branches, git_coupled, git_churn, symbol_history)",
-            .{from_val.string},
+            "git_query",
+            obj,
+            GitTable.ALL_NAMES,
+            "commits",
         ));
     };
 

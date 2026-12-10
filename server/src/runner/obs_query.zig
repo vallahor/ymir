@@ -7,6 +7,7 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const confine = @import("../search/confine.zig");
 const file_query = @import("../scout/file_query.zig");
+const query_next = @import("../scout/query_next.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -188,32 +189,16 @@ pub fn execute_json(
         );
     }
     const obj = request.object;
-    const from_val = obj.get("from") orelse
-        return file_query.fail_result(
-            "Error: obs_query: missing \"from\" table.\n" ++
-                "Next step: query{from=\"logs\", path=\".\"}",
-        );
-    if (from_val != .string) {
-        return file_query.fail_result(
-            "Error: obs_query: \"from\" must be a string.\n" ++
-                "Next step: query{from=\"logs\", path=\".\"}",
-        );
-    }
-    const table = std.meta.stringToEnum(ObsTable, from_val.string) orelse {
-        const sug = file_query.suggest_closest_name(from_val.string, ObsTable.ALL_NAMES);
-        if (sug.len > 0) {
-            return file_query.fail_result(try std.fmt.allocPrint(
-                arena,
-                "Error: obs_query: unknown table \"{s}\"; did you mean \"{s}\"?\n" ++
-                    "Next step: query{{from=\"{s}\"}}",
-                .{ from_val.string, sug, sug },
-            ));
-        }
-        return file_query.fail_result(try std.fmt.allocPrint(
+    const table = blk: {
+        if (obj.get("from")) |from_val| if (from_val == .string) {
+            if (std.meta.stringToEnum(ObsTable, from_val.string)) |known| break :blk known;
+        };
+        return file_query.fail_result(try query_next.unknown_source_error(
             arena,
-            "Error: obs_query: unknown table \"{s}\"; valid tables: logs, procs, diagnostics.\n" ++
-                "Next step: query{{from=\"logs\", path=\".\"}}",
-            .{from_val.string},
+            "obs_query",
+            obj,
+            ObsTable.ALL_NAMES,
+            "logs",
         ));
     };
 
@@ -298,6 +283,8 @@ pub fn diag_from_check_item(item: check_items_mod.Item) DiagItem {
 const LOG_DEFAULT_COLS: []const []const u8 = &.{
     "path", "line", "level", "ts", "msg", "norm_msg", "raw",
 };
+/// Set only on the lines whose format names them.
+const LOG_OPTIONAL_COLS: []const []const u8 = &.{ "logger", "code" };
 
 const LogFile = struct {
     path: []const u8,
@@ -381,6 +368,7 @@ fn execute_logs(
             .offset = req.offset,
             .grouped_output = grouped_logs,
             .raw_tail_col = "raw",
+            .optional_columns = LOG_OPTIONAL_COLS,
         },
         bounds,
     );

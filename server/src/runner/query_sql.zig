@@ -530,8 +530,14 @@ fn run_single(
         .bool => pv.bool,
         else => return .{
             .failed = true,
-            .text = "Error: query: partial is true or false.\n" ++
-                "Next step: query{from=\"runs\", partial=true}",
+            .text = try format_error_prompt(
+                arena,
+                "query: partial is true or false",
+                try query_next.render_call(
+                    arena,
+                    try query_next.rename_arg(arena, input_obj, "partial", null),
+                ),
+            ),
         },
     } else false;
 
@@ -587,7 +593,10 @@ fn run_single(
             .text = try format_error_prompt(
                 arena,
                 try arena.print("query: unknown qid '{s}'", .{cv.string}),
-                "query{from=\"runs\", limit=20}",
+                try query_next.render_call(
+                    arena,
+                    try query_next.without_source(arena, raw_obj, "continue", "runs"),
+                ),
             ),
         };
         if (session.virtual_handles.get(cv.string)) |vh| {
@@ -639,7 +648,10 @@ fn run_single(
                         .text = try format_error_prompt(
                             arena,
                             try arena.print("query: unknown qid '{s}'", .{fv.string}),
-                            "query{from=\"runs\", limit=20}",
+                            try query_next.render_call(
+                                arena,
+                                try query_next.without_source(arena, raw_obj, "from", "runs"),
+                            ),
                         ),
                     };
                 }
@@ -652,7 +664,10 @@ fn run_single(
                             "query: unknown qid '{s}' (no active query session)",
                             .{fv.string},
                         ),
-                        "query{from=\"runs\", limit=20}",
+                        try query_next.render_call(
+                            arena,
+                            try query_next.without_source(arena, raw_obj, "from", "runs"),
+                        ),
                     ),
                 };
             }

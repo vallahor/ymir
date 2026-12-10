@@ -261,7 +261,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "- Repo & AST (path/paths/glob/lang/match or repo entity): files, symbols, calls, " ++
         "strings, comments, imports, refs, headings, code_blocks, links, pairs; AST: " ++
         "from=\"ast\", lang=\"zig\"|..., match=\"(S-expr)\", inside?, not_inside?, captures?. " ++
-        "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}.\n" ++
+        "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}. symbols: line is " ++
+        "the line of the name, after its attributes or decorators; end_line is the last " ++
+        "line.\n" ++
         "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
         "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
         "- Dep & Call Graph (Tree-sitter, zero LSP): imports, callers (callee=). Passing " ++

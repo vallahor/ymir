@@ -279,7 +279,7 @@ pub fn extract_symbols(
         const sig = if (def.signature.len > 0) def.signature else line_text_at(source, def.first);
         try rows.append(arena, .{
             .path = path,
-            .line = def.first,
+            .line = decl_line(source, def),
             .end_line = def.last,
             .name = def.name,
             .kind = def.kind,
@@ -1690,6 +1690,38 @@ fn line_text_at_byte(source: []const u8, byte: u32) []const u8 {
     var end: usize = byte;
     while (end < source.len and source[end] != '\n') end += 1;
     return std.mem.trim(u8, source[start..end], " \t\r");
+}
+
+/// Lines after the first line of a definition that `decl_line` reads for the name.
+const DECL_SCAN_LINES_MAX: u32 = 16;
+
+/// The line of a definition that holds its name: the first line from `def.first` (which may
+/// be an attribute or decorator line) that holds the name as a word; `def.first` if none
+/// does within `DECL_SCAN_LINES_MAX` lines.
+fn decl_line(source: []const u8, def: Finder.Def) u32 {
+    if (def.name.len == 0) return def.first;
+    const last = @min(def.last, def.first +| DECL_SCAN_LINES_MAX);
+    var line = def.first;
+    while (line <= last) : (line += 1) {
+        if (has_word(line_text_at(source, line), def.name)) return line;
+    }
+    return def.first;
+}
+
+fn has_word(text: []const u8, word: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, word)) |at| {
+        const end = at + word.len;
+        const start_ok = at == 0 or !is_word_byte(text[at - 1]);
+        const end_ok = end == text.len or !is_word_byte(text[end]);
+        if (start_ok and end_ok) return true;
+        from = at + 1;
+    }
+    return false;
+}
+
+fn is_word_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 fn line_text_at(source: []const u8, target_line: u32) []const u8 {
