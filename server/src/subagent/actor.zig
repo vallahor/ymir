@@ -197,12 +197,10 @@ pub const Msg = union(enum) {
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
-    /// `review`: its pending risk review as JSON; empty: none.
     /// `git`: the git facts of its checkout as JSON; empty: none.
     report: struct {
         run: u32,
         status: run_module.Report,
-        review: []const u8 = "",
         git: []const u8 = "",
         red_green: []const u8 = "",
     },
@@ -210,7 +208,7 @@ pub const Msg = union(enum) {
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The scheduler found the interrupt, match, or deadline of a saved inline wait.
     typed_wake: struct { run: u32, text: []const u8, arg: []const u8, keep_wait: bool },
-    /// The end notice of `run` reached its parent (after the scheduler's hold point).
+    /// The end notice of `run` reached its parent.
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
@@ -251,8 +249,6 @@ pub const Exit = struct {
     code: i64 = -1,
     why: []const u8 = "",
     tool: ?@import("wire.zig").Tool = null,
-    /// The old host stopped during a review that still holds its parent's end notice.
-    held_review: bool = false,
 };
 
 pub const LimitAct = enum { stop, hold, release };
@@ -270,8 +266,7 @@ pub const Effect = union(enum) {
     spawn: u32,
     /// End the run's runner process.
     kill: u32,
-    /// The run reached an end: the scheduler may hold the notice, then tells the parent
-    /// and sends `told` back.
+    /// The run reached an end: the scheduler tells the parent and sends `told` back.
     end_notice: u32,
     /// The run's turn ended without `report{}` and it got the nudge: tell the parent now,
     /// with its last text (its end notice follows after the nudged turn).
@@ -539,10 +534,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             const run = actor.get(r.run);
             if (run.state.terminal()) return;
             run.report = r.status;
-            try run.set(actor.gpa, "risk_review", r.review);
             try run.set(actor.gpa, "report_git", r.git);
             try run.set(actor.gpa, "report_red_green", r.red_green);
-            run.risk_review_state = if (r.review.len != 0) .pending else .none;
             try out.add(.{ .persist = r.run });
         },
         .@"resume" => |r| {
@@ -589,9 +582,6 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     run.told = false;
                     run.released = false;
                     run.cleanup_asks = 0;
-                    // A review covers one report: the next done{} classifies again.
-                    try run.set(actor.gpa, "risk_review", "");
-                    run.risk_review_state = .none;
                     try run.set(actor.gpa, "report_git", "");
                     try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
@@ -1146,9 +1136,8 @@ fn died(
             run.resume_task = false;
         }
     }
-    if (exit.held_review) assert(cause == .host_restart);
     if (!run.released) {
-        if (cause == .host_restart and (run.restart == .transient or exit.held_review)) {
+        if (cause == .host_restart and run.restart == .transient) {
             const spent = run.retries.counts[@backingInt(cause)];
             if (run_module.retry_delay_ms(cause, spent) != null) {
                 try actor.note_set(run, .died, cause, message, cut);

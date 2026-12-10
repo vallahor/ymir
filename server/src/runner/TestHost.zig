@@ -23,14 +23,6 @@ pub fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
 pub fn kill(_: *anyopaque, _: *const run_module.Run) void {}
 pub fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
 
-/// Its runs have no checkout: no head read is ever submitted.
-pub fn no_reads(
-    _: *anyopaque,
-    _: @import("../loop/pool.zig").Job,
-) error{ QueueFull, Stopping }!void {
-    return error.Stopping;
-}
-
 pub fn ring(context: *anyopaque, who: []const u8) void {
     const host: *TestHost = @ptrCast(@alignCast(context));
     var ports_buffer: [4]u16 = undefined;

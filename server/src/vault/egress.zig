@@ -1860,7 +1860,13 @@ test "vault egress: strict ports, extended internal IPs, literal-IP pinning, q=0
         try testing.expect(is_internal_ip(parsed));
     }
     // Public IPs remain allowed (including just outside RFC1918 and CGNAT).
-    for ([_][]const u8{ "93.184.216.34", "172.32.0.1", "100.128.0.1", "2606:4700::1111" }) |ip_str| {
+    const public_ips = [_][]const u8{
+        "93.184.216.34",
+        "172.32.0.1",
+        "100.128.0.1",
+        "2606:4700::1111",
+    };
+    for (public_ips) |ip_str| {
         const parsed = parse_ip_literal(ip_str) orelse return error.TestUnexpectedResult;
         try testing.expect(!is_internal_ip(parsed));
     }

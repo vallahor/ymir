@@ -125,8 +125,6 @@ pub const Kind = enum(u5) {
     subagent_child,
     /// A worktree cleanup check; the slot is the project, the part the job.
     subagent_clean,
-    /// A git head read of a held risk review; the slot is the project, the part the read.
-    subagent_head,
     /// A subagent delete selection; the slot is the project.
     subagent_delete,
     model_catalog,

@@ -2867,7 +2867,7 @@ test "runner: settings/schema lists every key of the table with its type, scopes
         out,
         "{\"key\":\"secrets\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}",
     ) == 1);
-    try testing.expect(count(out, "{\"key\":\"review_timeout\",\"type\":\"integer\",") == 1);
+    try testing.expect(count(out, "{\"key\":\"retention_days\",\"type\":\"integer\",") == 1);
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
 }
 

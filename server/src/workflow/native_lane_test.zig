@@ -6,7 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const red_green = @import("../subagent/red_green.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const subagents_db = @import("../subagent/db.zig");
@@ -370,26 +370,10 @@ const NOT_RED_EVIDENCE = [_]red_green.Evidence{.{
     .detail = "passed before fix",
 }};
 
-const NON_RISKY_FILES = [_]risk_review.DiffFile{.{
-    .path = "server/src/workflow/native_lane.zig",
-    .added = 12,
-    .removed = 3,
-    .deleted = false,
-}};
-
-const DELETED_TEST_FILES = [_]risk_review.DiffFile{.{
-    .path = "server/src/workflow/native_lane_test.zig",
-    .added = 0,
-    .removed = 40,
-    .deleted = true,
-}};
-
-const POLICY_CREDENTIAL_FILES = [_]risk_review.DiffFile{.{
-    .path = "server/src/policy/credentials.zig",
-    .added = 5,
-    .removed = 2,
-    .deleted = false,
-}};
+const DELETED_TEST_REASONS = [_][]const u8{
+    "deleted test: server/src/workflow/native_lane_test.zig",
+};
+const POLICY_CREDENTIAL_REASONS = [_][]const u8{"security: server/src/policy/credentials.zig"};
 
 const EXEC_ROUTES = [_]strategy.RouteEntry{
     .{ .model = "mock/exec-primary", .effort = .medium },
@@ -452,18 +436,17 @@ test "native workflow: lane pure helpers cover DriftLevel, turn budget, red/gree
         .evidence = &VERIFIED_EVIDENCE,
     })) == .verified);
 
-    // RiskClassification delegates to risk_review.reasons for diff_files.
-    const safe = try (native.RiskClassification{ .diff_files = &NON_RISKY_FILES }).evaluate(arena);
+    const safe = try (native.RiskClassification{}).evaluate(arena);
     try testing.expectEqual(@as(usize, 0), safe.len);
 
     const deleted = try (native.RiskClassification{
-        .diff_files = &DELETED_TEST_FILES,
+        .reasons = &DELETED_TEST_REASONS,
     }).evaluate(arena);
     try testing.expect(deleted.len > 0);
     try testing.expect(std.mem.indexOf(u8, deleted[0], "deleted test") != null);
 
     const security = try (native.RiskClassification{
-        .diff_files = &POLICY_CREDENTIAL_FILES,
+        .reasons = &POLICY_CREDENTIAL_REASONS,
     }).evaluate(arena);
     try testing.expect(security.len > 0);
     try testing.expect(std.mem.indexOf(u8, security[0], "security") != null);
@@ -485,7 +468,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
                 .{},
                 .{},
             },
-            .risk = .{ .diff_files = &NON_RISKY_FILES },
+            .risk = .{},
         };
         const opts: native.Options = .{
             .db = tdb.db,
@@ -559,7 +542,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
 
         var host: LaneHost = .{
             .provide_prove = false,
-            .risk = .{ .diff_files = &NON_RISKY_FILES },
+            .risk = .{},
         };
         const opts: native.Options = .{
             .db = tdb.db,
@@ -609,7 +592,7 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
 
     var host: LaneHost = .{
         .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-        .risk = .{ .diff_files = &NON_RISKY_FILES },
+        .risk = .{},
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -684,7 +667,7 @@ test "native workflow: lane code allows explicit not_checked reason when no name
 
     var host: LaneHost = .{
         .proofs = .{ .{ .not_checked_reason = "doc comment refactor only" }, .{}, .{}, .{} },
-        .risk = .{ .diff_files = &NON_RISKY_FILES },
+        .risk = .{},
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -731,7 +714,7 @@ test "native workflow: lane risky deleted test starts think reviewer and approve
 
     var host: LaneHost = .{
         .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-        .risk = .{ .diff_files = &DELETED_TEST_FILES },
+        .risk = .{ .reasons = &DELETED_TEST_REASONS },
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -803,7 +786,7 @@ test "native workflow: lane design always runs reviewer even on non-risky diff" 
     const owner = "yw_0000000000005006";
 
     var host: LaneHost = .{
-        .risk = .{ .diff_files = &NON_RISKY_FILES },
+        .risk = .{},
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -865,7 +848,7 @@ test "native workflow: lane reviewer changes resumes same subagent then re-check
             .{},
             .{},
         },
-        .risk = .{ .diff_files = &POLICY_CREDENTIAL_FILES },
+        .risk = .{ .reasons = &POLICY_CREDENTIAL_REASONS },
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -967,7 +950,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
 
         var host: LaneHost = .{
             .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-            .risk = .{ .diff_files = &DELETED_TEST_FILES },
+            .risk = .{ .reasons = &DELETED_TEST_REASONS },
         };
         const opts: native.Options = .{
             .db = tdb.db,
@@ -1028,7 +1011,7 @@ test "native workflow: lane reviewer changes without budget left or reviewer fai
 
         var host: LaneHost = .{
             .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-            .risk = .{ .diff_files = &DELETED_TEST_FILES },
+            .risk = .{ .reasons = &DELETED_TEST_REASONS },
         };
         const opts: native.Options = .{
             .db = tdb.db,
@@ -1284,7 +1267,7 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
 
     var host: LaneHost = .{
         .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-        .risk = .{ .diff_files = &NON_RISKY_FILES },
+        .risk = .{},
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -1428,7 +1411,7 @@ test "native workflow: lane work and review support S4 route fallback on quota" 
 
     var host: LaneHost = .{
         .proofs = .{ .{ .evidence = &VERIFIED_EVIDENCE }, .{}, .{}, .{} },
-        .risk = .{ .diff_files = &DELETED_TEST_FILES },
+        .risk = .{ .reasons = &DELETED_TEST_REASONS },
     };
     const opts: native.Options = .{
         .db = tdb.db,
@@ -1538,7 +1521,7 @@ test "native workflow: lane crash recovery at every checkpoint converges cleanly
             .{},
             .{},
         },
-        .risk = .{ .diff_files = &DELETED_TEST_FILES },
+        .risk = .{ .reasons = &DELETED_TEST_REASONS },
     };
     const opts: native.Options = .{
         .db = tdb.db,

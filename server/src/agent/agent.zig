@@ -3930,7 +3930,10 @@ fn prepare_finished_batch(
         .is_error = slot.result.is_error,
         .nested = slot.result.nested,
     };
-    const worktree = if (native.manual_worktree_noted) false else try manual_worktree_in(arena, slots);
+    const worktree = if (native.manual_worktree_noted)
+        false
+    else
+        try manual_worktree_in(arena, slots);
     const fold_notice = try native.fold_notice_line(arena, slots, texts);
     const budget = try budget_line(
         arena,
@@ -4053,7 +4056,15 @@ fn adds_worktree(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
     const command = Args.parse(arena, args_json).string("command") orelse return false;
     const tokens = try shell_words.lex(arena, command);
     const Prog = enum { git };
-    const GitValueFlag = enum { @"-C", @"-c", @"--git-dir", @"--work-tree", @"--namespace", @"--super-prefix", @"--config-env" };
+    const GitValueFlag = enum {
+        @"-C",
+        @"-c",
+        @"--git-dir",
+        @"--work-tree",
+        @"--namespace",
+        @"--super-prefix",
+        @"--config-env",
+    };
     const Sub = enum { worktree };
     const Verb = enum { add };
     var i: usize = 0;

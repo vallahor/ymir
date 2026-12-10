@@ -77,8 +77,6 @@ last_refusal: []const u8 = "",
 backlog_project: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
 subagents_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
-/// The model of the Subagents' reviewer route (`YMIR_SUBAGENTS`); empty: none.
-reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 /// The current call comes from a codemode script: its texts name the script's helpers, and
@@ -1245,11 +1243,6 @@ pub fn subagents_routes(
         return;
     };
     if (parsed != .object) return;
-    if (parsed.object.get("reviewer")) |route| if (route == .object) {
-        if (route.object.get("model")) |model| if (model == .string) {
-            coordinator.reviewer_route = try arena.dupe(u8, model.string);
-        };
-    };
     const selected: RouteThinking = for (parsed.object.values()) |route| {
         if (route != .object) continue;
         const value = route.object.get("thinking") orelse continue;

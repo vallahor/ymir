@@ -545,14 +545,22 @@ fn git_is_read_only(args: []const []const u8) bool {
             std.meta.stringToEnum(RemoteReadVerb, rest[0]) != null or
             (rest[0].len > 0 and rest[0][0] == '-'),
         .branch, .tag => blk: {
+            const RefMutFlag = enum {
+                @"-d",
+                @"-D",
+                @"-m",
+                @"-M",
+                @"-f",
+                @"--delete",
+                @"--move",
+                @"-a",
+                @"-s",
+            };
             for (rest) |arg| {
                 if (arg.len == 0) continue;
                 if (arg[0] != '-') break :blk false;
-                if (eql(arg, "-d") or eql(arg, "-D") or eql(arg, "-m") or eql(arg, "-M") or
-                    eql(arg, "-f") or eql(arg, "--delete") or eql(arg, "--move") or
-                    eql(arg, "-a") or eql(arg, "-s"))
-                {
-                    if (compound == .tag or !eql(arg, "-a")) break :blk false;
+                if (std.meta.stringToEnum(RefMutFlag, arg)) |flag| {
+                    if (compound == .tag or flag != .@"-a") break :blk false;
                 }
             }
             break :blk true;

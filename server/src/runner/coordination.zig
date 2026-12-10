@@ -37,7 +37,7 @@ const lesson_calls = @import("../lessons/calls.zig");
 const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../subagent/backlog.zig");
 const commitments = @import("../subagent/commitments.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+const git_exec = @import("../subagent/git_exec.zig");
 const git_facts = @import("../subagent/git_facts.zig");
 const result_module = @import("../subagent/result.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
@@ -98,12 +98,9 @@ scout: ?*scout_tool.Scout = null,
 ask_card: ?*ask_card_module.Card = null,
 /// The project key of the backlog in planner.db; empty: the backlog is not read.
 backlog_project: []const u8 = "",
-/// The risk review settings of a subagent's done{}; off: no review.
-risk: risk_review.Settings = .{},
 /// Append the deterministic handoff packet after a resume note when true.
 handoff_on_resume: bool = false,
-/// The subagent's agent: with `review_model` unset and no reviewer route, its model is the
-/// reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
+/// The active runner's agent handle, if wired.
 agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
 /// The project's db notes of db{}: the root is set only in a trusted tree.
@@ -378,7 +375,7 @@ fn open_inline_stage(
         return "subagent: caller has no id; cannot open an inline stage.";
     }
     const head_raw = if (caller.cwd.len > 0)
-        try risk_review.git(arena, coordination.io, caller.cwd, &.{ "rev-parse", "HEAD" })
+        try git_exec.git(arena, coordination.io, caller.cwd, &.{ "rev-parse", "HEAD" })
     else
         null;
     const base_head = if (head_raw) |h| std.mem.trim(u8, h, " \t\r\n") else "";
@@ -4429,11 +4426,12 @@ fn brief_git(io: std.Io, arena: Allocator, run: *const run_module.Run) Allocator
     const dir = repo.dir;
     const range = try arena.print("{s}..{s}", .{ run.wt_base, repo.head });
     var facts: BriefGit = .{ .branch = run.wt_branch, .base = run.wt_base };
-    if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", "--end-of-options", range })) |text| {
+    const count_args = [_][]const u8{ "rev-list", "--count", "--end-of-options", range };
+    if (try git_exec.git(arena, io, dir, &count_args)) |text| {
         facts.ahead = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \r\n\t"), 10) catch 0;
     }
     const limit = std.fmt.comptimePrint("--max-count={d}", .{BRIEF_COMMITS_MAX});
-    const log = (try risk_review.git(arena, io, dir, &.{
+    const log = (try git_exec.git(arena, io, dir, &.{
         "log", limit, "--format=%h%x1f%s", "--end-of-options", range, "--",
     })) orelse return facts;
     var commits: std.ArrayList(Commit) = .empty;
@@ -4760,7 +4758,7 @@ fn look_activity(
         x.base = run.wt_base;
         const range = try arena.print("{s}..{s}", .{ run.wt_base, repo.head });
         const log_args = [_][]const u8{ "log", "--format=%h%x1f%ct%x1f%s", range };
-        if (try risk_review.git(arena, io, repo.dir, &log_args)) |log| {
+        if (try git_exec.git(arena, io, repo.dir, &log_args)) |log| {
             var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, log, "\n"), '\n');
             while (lines.next()) |line| {
                 var fields = std.mem.splitScalar(u8, line, 0x1f);
@@ -4778,12 +4776,12 @@ fn look_activity(
         }
         const both = try arena.print("{s}...{s}", .{ run.wt_base, repo.head });
         const diff_args = [_][]const u8{ "diff", "--shortstat", both };
-        if (try risk_review.git(arena, io, repo.dir, &diff_args)) |stat| {
+        if (try git_exec.git(arena, io, repo.dir, &diff_args)) |stat| {
             x.committed = look_module.shortstat(stat);
         }
         if (std.mem.eql(u8, repo.head, "HEAD")) {
             const open_args = [_][]const u8{ "diff", "--shortstat", "HEAD" };
-            if (try risk_review.git(arena, io, repo.dir, &open_args)) |stat| {
+            if (try git_exec.git(arena, io, repo.dir, &open_args)) |stat| {
                 x.uncommitted = look_module.shortstat(stat);
             }
         }
@@ -6411,14 +6409,9 @@ fn done(
         .ok => |v| v,
         .refused => |r| return r,
     };
-    const risk = if (built.no_changes)
-        ""
-    else
-        try coordination.risk_classify(arena, built.line, built.summary);
     const reply = request(coordination, arena, .{
         .kind = .report,
         .status = built.status,
-        .review = risk,
         .git = built.git,
         .red_green = .{ .line = built.line, .evidence = built.evidence },
     }) catch |err| switch (err) {
@@ -6747,34 +6740,6 @@ fn report_evidence(
         };
     }
     return evidence;
-}
-
-/// The pending risk review of a subagent's done{} as JSON; empty: none (the setting is off,
-/// the run has no worktree, or its diff gives no reasons).
-fn risk_classify(
-    coordination: *Coordination,
-    arena: Allocator,
-    line: []const u8,
-    summary: []const u8,
-) Allocator.Error![]const u8 {
-    if (!coordination.risk.on or coordination.coordinator.caller.role != .subagent) return "";
-    const worktree = coordination.worktree_of(arena) catch |err| {
-        std.log.warn("report: the worktree of the run was not read: {t}", .{err});
-        return "";
-    };
-    const report = if (summary.len != 0) try arena.print("{s}\n{s}", .{ line, summary }) else line;
-    var found = try risk_review.classify(
-        arena,
-        coordination.io,
-        worktree,
-        coordination.risk,
-        report,
-    ) orelse return "";
-    if (found.model.len == 0) {
-        const own = if (coordination.agent) |agent| try agent.selected(arena) else "";
-        found.model = risk_review.reviewer_model(coordination.coordinator.reviewer_route, own);
-    }
-    return found.encode(arena);
 }
 
 /// The git facts of a subagent's checkout: its worktree, else its cwd. Null: not a subagent,
@@ -10909,7 +10874,6 @@ const RunState = struct {
     run: ?run_module.Run = null,
     /// Its whole answer.
     answer: []const u8 = "",
-    held: bool = false,
     steered: bool = false,
 };
 
@@ -11453,7 +11417,7 @@ fn poll_run_wait(
         return result;
     }
     const state = found.state orelse return .{ .id = waiting.name, .state = null };
-    const terminal = state.terminal() and !found.held;
+    const terminal = state.terminal();
     // A terminal target changes the predicate, even if the pending IDs did not change.
     if (terminal) fingerprint.* = null;
     if (try db_module.wait_interrupt(coordination.db, arena, .{
@@ -11497,9 +11461,7 @@ fn mail_who(address: []const u8) []const u8 {
 }
 
 /// Run `name` (an id, or the name of the caller's child): its id, state and the first
-/// line of its answer; state null when no run has that id or name. A done run whose end
-/// notice waits for its risk review gives `risk_review.HELD`; a finished review follows
-/// the first line.
+/// line of its answer; state null when no run has that id or name.
 fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
     var statement = try coordination.db.prepare("SELECT id, state, answer, data FROM run " ++
         "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
@@ -11512,16 +11474,11 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
         statement.column_text(1),
     ) orelse return error.BadRow;
     const run = try run_module.Run.decode(arena, statement.column_text(3));
-    const held = switch (run.risk_review_state) {
-        .pending, .running => state == .done and !run.told,
-        .none, .done, .failed => false,
-    };
     return .{
         .id = try arena.dupe(u8, statement.column_text(0)),
         .state = state,
         .run = run,
         .answer = try arena.dupe(u8, statement.column_text(2)),
-        .held = held,
     };
 }
 
@@ -11581,9 +11538,9 @@ fn verdict_of(
 }
 
 /// The text a parent reads for run `found`: its line, then what the parent can do next;
-/// (status) its cleanup, worktree, branch and last events; report{}'s line and its risk
-/// review once it ended; then its answer once it ended, or why the wait ended before
-/// it. `notice`: the mail that ended this wait; `wait_s`: the wait's length.
+/// (status) its cleanup, worktree, branch and last events; report{}'s line once it ended;
+/// then its answer once it ended, or why the wait ended before it.
+/// `notice`: the mail that ended this wait; `wait_s`: the wait's length.
 fn subagent_text(
     coordination: *Coordination,
     arena: Allocator,
@@ -11594,8 +11551,7 @@ fn subagent_text(
     saved: bool,
 ) (db_module.Error || Allocator.Error)!SubagentText {
     const run = &found.run.?;
-    // A wait does not end while the review of a done run holds its end notice.
-    const end = run.state.terminal() and !(found.held and view == .wait);
+    const end = run.state.terminal();
     // The host saved the status with the facts only it has: a retry, git work, a call.
     const read = Status.read(run, .{});
     const status = read.status;
@@ -11630,16 +11586,6 @@ fn subagent_text(
                 return error.OutOfMemory;
         }
     }
-    if (run.risk_review_state != .none and run.risk_review.len > 0) {
-        const recorded = risk_review.Review.decode(arena, run.risk_review) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.BadReview => null,
-            };
-        if (recorded) |given| w.print("\n{s}", .{
-            try risk_review.notice_text(arena, run.risk_review_state, &given),
-        }) catch return error.OutOfMemory;
-    }
     const still = "\n\nStill going: you get a message when it ends.";
     if (end and found.answer.len > 0) {
         w.print("\n\n{s}", .{found.answer}) catch return error.OutOfMemory;
@@ -11647,8 +11593,6 @@ fn subagent_text(
         const note = if (saved) MAIL_SAVED_WAIT_NOTE else MAIL_WAIT_NOTE;
         w.print("{s} {s} came for you; {s}", .{ still, notice, note }) catch
             return error.OutOfMemory;
-    } else if (!end and found.held and view == .wait) {
-        w.print("\n\n{s}", .{risk_review.HELD}) catch return error.OutOfMemory;
     } else if (!end and view == .wait) {
         w.print("\n\nNo end after {d} s: you get a message when it ends.", .{wait_s}) catch
             return error.OutOfMemory;
@@ -11827,7 +11771,7 @@ fn status_head_write(
     var tip: []const u8 = "";
     if (run.wt_branch.len > 0 and !std.mem.eql(u8, run.wt_branch, "HEAD")) {
         const ref = try arena.print("refs/heads/{s}^{{commit}}", .{run.wt_branch});
-        const got = try risk_review.git(arena, io, dir, &.{ "rev-parse", "--verify", "-q", ref });
+        const got = try git_exec.git(arena, io, dir, &.{ "rev-parse", "--verify", "-q", ref });
         tip = std.mem.trim(u8, got orelse "", &std.ascii.whitespace);
     }
     if (tip.len == 0) tip = run.wt_tip;
@@ -11835,7 +11779,7 @@ fn status_head_write(
     // rev-list tells "no" from a git failure (a missing base, an unreadable repository).
     if (tip.len > 0 and run.wt_base.len > 0 and !std.mem.eql(u8, run.wt_base, "HEAD")) {
         const range = try arena.print("refs/heads/{s}..{s}", .{ run.wt_base, tip });
-        if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", range })) |count| {
+        if (try git_exec.git(arena, io, dir, &.{ "rev-list", "--count", range })) |count| {
             const n = std.mem.trim(u8, count, &std.ascii.whitespace);
             merged = if (std.mem.eql(u8, n, "0")) "yes" else "no";
         }
@@ -13830,7 +13774,7 @@ test "subagents filters and bulk cleanup dry run keep rows, branches and files" 
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
     const arena = memory.allocator();
-    const wit = @import("../subagent/risk_review.zig");
+    const wit = @import("../subagent/git_exec.zig");
     const tree = try git_facts.test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(tree).?;
     const merged = try std.fs.path.join(arena, &.{ root, "yw_merge" });
@@ -14182,7 +14126,7 @@ const RetainedFixture = struct {
     }
 
     fn git_line(arena: Allocator, root: []const u8, args: []const []const u8) ![]const u8 {
-        const git = @import("../subagent/risk_review.zig").git;
+        const git = @import("../subagent/git_exec.zig").git;
         const result = (try git(arena, stdio, root, args)) orelse return error.GitFailed;
         return std.mem.trimEnd(u8, result, "\r\n");
     }
@@ -15173,7 +15117,8 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         \\report{}: red_green holds test names, as red_green={"pkg.test_name"} (or {name="test", package="pkg"}). Form:
     ++ " " ++ REPORT_FORM) != null);
 
-    const before_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
+    const wt_list = [_][]const u8{ "worktree", "list", "--porcelain" };
+    const before_trees = (try git_exec.git(arena, io, tree, &wt_list)) orelse
         return error.GitFailed;
     host.stop.store(false, .release);
     const report_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
@@ -15195,7 +15140,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run", .{history.head});
     try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
-    const after_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
+    const after_trees = (try git_exec.git(arena, io, tree, &wt_list)) orelse
         return error.GitFailed;
     try testing.expectEqualStrings(before_trees, after_trees);
 
@@ -15594,7 +15539,7 @@ test "runner coordination: done{} accepts recorded steps checks and refuses unru
 }
 
 fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {
-    return (try risk_review.git(arena, testing.io, tree, words)) orelse error.GitFailed;
+    return (try git_exec.git(arena, testing.io, tree, words)) orelse error.GitFailed;
 }
 
 fn evidence_commit(arena: Allocator, tree: []const u8, subject: []const u8) !void {
@@ -15717,10 +15662,19 @@ fn test_record_runs(tool: *ReportTool, arena: Allocator, tmp: *testing.TmpDir, t
         \\if test "$rc" = 0; then printf 'ok 1 - %s\n' "$1"; else printf 'not ok 1 - %s\n' "$1"; fi
         \\exit "$rc"
     });
-    if (try risk_review.git(arena, io, tree, &.{ "add", "tests/check" }) == null) return error.GitFailed;
-    if (try risk_review.git(arena, io, tree, &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add test" }) == null) return error.GitFailed;
-    const head = std.mem.trim(u8, (try risk_review.git(arena, io, tree, &.{ "rev-parse", "HEAD" })) orelse return error.GitFailed, "\n");
-    const base = std.mem.trim(u8, (try risk_review.git(arena, io, tree, &.{ "rev-parse", "main" })) orelse return error.GitFailed, "\n");
+    if (try git_exec.git(arena, io, tree, &.{ "add", "tests/check" }) == null) {
+        return error.GitFailed;
+    }
+    const commit_args = [_][]const u8{
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add test",
+    };
+    if (try git_exec.git(arena, io, tree, &commit_args) == null) return error.GitFailed;
+    const head_raw = (try git_exec.git(arena, io, tree, &.{ "rev-parse", "HEAD" })) orelse
+        return error.GitFailed;
+    const base_raw = (try git_exec.git(arena, io, tree, &.{ "rev-parse", "main" })) orelse
+        return error.GitFailed;
+    const head = std.mem.trim(u8, head_raw, "\n");
+    const base = std.mem.trim(u8, base_raw, "\n");
     const red_calls = try call_codemode(tool, arena, stop,
         \\text(tests{names={"pkg.regression"}}.ok)
         \\text(tests{names={"pkg.recorded"}}.ok)
@@ -16964,85 +16918,6 @@ test "runner coordination: a stop ends wait{} at once" {
     try testing.expectEqualStrings("subagent: no subagent w1", none.text);
 }
 
-test "risk review: wait{} on done subagent says review runs; finished review follows answer" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project_buffer: [256]u8 = undefined;
-    const project_db = try std.mem.printSentinel(
-        &project_buffer,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(
-        &planner_buffer,
-        ".zig-cache/tmp/{s}/planner.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, fake_clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "yw_w", .session = "s_1", .cwd = "/p", .policy = "" },
-    });
-    defer coordination.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    const subagent_review: risk_review.Review = .{
-        .reasons = &.{"security: src/policy.zig"},
-        .fork = "f0",
-        .model = "m2",
-        .verdict = "Verdict: approve",
-    };
-    const record = try subagent_review.encode(arena);
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_held",
-        .parent = "yw_w",
-        .state = .done,
-        .risk_review_state = .running,
-        .risk_review = record,
-    }, "s_1", "all done");
-    // The clock stands still: a wait with time left would not end while the notice is held.
-    const held = try Coordination.helper_call(
-        &coordination,
-        arena,
-        .wait,
-        "{\"ids\":[\"yw_held\"],\"seconds\":0}",
-        &stop,
-    );
-    const line = " · subagent · done · done: answered · answer cost own: cost unknown; " ++
-        "subtree: cost unknown (excludes summaries and keepwarm) · usage own: 0 turns, " ++
-        "0 tokens, 0 s active; subtree: 0 tokens · ";
-    const review_line = "\nRisk review (security: src/policy.zig) by m2:\nVerdict: approve";
-    try testing.expectEqualStrings("yw_held" ++ line ++ review_line ++ "\n\n" ++
-        risk_review.HELD ++ "\n", held.text);
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_reviewed",
-        .parent = "yw_w",
-        .state = .done,
-        .told = true,
-        .risk_review_state = .done,
-        .risk_review = record,
-    }, "s_1", "all done");
-    const reviewed = try Coordination.helper_call(
-        &coordination,
-        arena,
-        .wait,
-        "{\"ids\":[\"yw_reviewed\"]}",
-        &stop,
-    );
-    const reviewed_text = "yw_reviewed" ++ line ++ review_line ++ "\n\nall done\n";
-    try testing.expectEqualStrings(reviewed_text, reviewed.text);
-}
-
 // no reference test: git grep -inE 'mail_head|mail head' a0301b53d -- '*_test.odin'
 test "runner coordination: wait{mail=true} takes all the unread mail; a host notice has no mail head" {
     const gpa = testing.allocator;
@@ -17204,152 +17079,6 @@ test "subagent status: the run's line, next, cleanup and worktree; a wait that t
     try testing.expect(std.mem.find(u8, waited.details_json, "\"state\":\"timeout\"") != null);
     try testing.expect(std.mem.find(u8, waited.details_json, "\"reason\":\"waiting_message\"") !=
         null);
-}
-
-/// The host's side of a held review, on its own thread: after a pause, the reviewer starts,
-/// gives its verdict, and the held notice goes.
-fn review_later(host: *TestHost, run: u32) void {
-    review_later_steps(host, run) catch |err| std.log.err(
-        "test host: the review did not end: {t}",
-        .{err},
-    );
-}
-
-fn review_later_steps(host: *TestHost, run: u32) !void {
-    try testing.io.sleep(.fromMilliseconds(100), .awake);
-    const executor: @import("../subagent/prep.zig").Executor = .{
-        .context = host,
-        .submit_fn = TestHost.no_reads,
-    };
-    var reads: risk_review.HeadReads = .init(testing.allocator, testing.io, executor, 0);
-    risk_review.step(&host.scheduler, &reads);
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const subagent_review = try risk_review.Review.decode(
-        arena_state.allocator(),
-        host.scheduler.actor.get(run).risk_review,
-    );
-    const reviewer = host.scheduler.actor.find(subagent_review.run) orelse return error.NoReviewer;
-    host.scheduler.actor.get(reviewer).report = .pass;
-    try host.scheduler.send(.{ .turn_ended = .{
-        .run = reviewer,
-        .end = .{ .done = "no findings\nVerdict: approve" },
-    } });
-    risk_review.step(&host.scheduler, &reads);
-}
-
-test "risk review: wait{} on a held subagent ends only at the release and gives the verdict" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var project_buffer: [256]u8 = undefined;
-    const project_db = try std.mem.printSentinel(
-        &project_buffer,
-        ".zig-cache/tmp/{s}/project.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(
-        &planner_buffer,
-        ".zig-cache/tmp/{s}/planner.db",
-        .{&tmp.sub_path},
-        0,
-    );
-    var system_clock: clock_module.SystemClock = .init(io);
-    const clock = system_clock.clock();
-
-    var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(
-        .project,
-        project_db,
-        .read_write,
-        &refusal,
-    ), .bell = try Bell.open(io) };
-    defer host.db.close();
-    defer host.bell.close(io);
-    host.scheduler = .init(gpa, host.db, clock, .{
-        .runners = .{ .context = &host.context, .vtable = &.{
-            .spawn = TestHost.spawn,
-            .kill = TestHost.kill,
-        } },
-        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
-        .notice = risk_review.hook(),
-        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
-    });
-    defer host.scheduler.deinit();
-
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, clock, .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .policy = "" },
-    });
-    defer coordination.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    const draft: run_module.Run = draft: {
-        var run: run_module.Run = .{ .report = .pass };
-        errdefer run.deinit(gpa);
-        try run.set(gpa, "id", "yw_c");
-        try run.set(gpa, "parent", "sup:s_1");
-        try run.set(gpa, "task", "work");
-        break :draft run;
-    };
-    const c = try host.scheduler.start(draft);
-    const subagent_review: risk_review.Review = .{
-        .reasons = &.{"security: src/policy.zig"},
-        .fork = "f0",
-        .head = "h1",
-        .model = "m2",
-        .timeout_ms = 60_000,
-    };
-    try host.scheduler.send(.{
-        .report = .{ .run = c, .status = .pass, .review = try subagent_review.encode(arena) },
-    });
-    try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
-
-    // Held, with no time left: the wait says the review runs.
-    const early = try Coordination.helper_call(
-        &coordination,
-        arena,
-        .wait,
-        "{\"ids\":[\"yw_c\"],\"seconds\":0}",
-        &stop,
-    );
-    const head = "yw_c · subagent · done · done: pass · ";
-    try testing.expect(std.mem.startsWith(u8, early.text, head));
-    try testing.expect(std.mem.endsWith(u8, early.text, " by m2:\nreview pending\n\n" ++
-        risk_review.HELD ++ "\n"));
-
-    // Held, with time left: the wait ends at the release, with the verdict.
-    const thread = try std.Thread.spawn(.{}, review_later, .{ &host, c });
-    var joined = false;
-    defer if (!joined) thread.join();
-    const started = clock.wall_ms();
-    const released = try Coordination.helper_call(
-        &coordination,
-        arena,
-        .wait,
-        "{\"ids\":[\"yw_c\"],\"seconds\":10}",
-        &stop,
-    );
-    thread.join();
-    joined = true;
-    try testing.expect(clock.wall_ms() - started >= 100);
-    try testing.expect(std.mem.startsWith(u8, released.text, head));
-    try testing.expect(std.mem.endsWith(u8, released.text, "\nRisk review (security: " ++
-        "src/policy.zig) by m2:\nno findings\nVerdict: approve\n\nall done\n"));
-    try testing.expect(host.scheduler.actor.get(c).told);
-    // The end notice with the verdict is the caller's mail.
-    const mails = try db_module.mail_take(coordination.db, gpa, "sup:s_1", 10);
-    defer db_module.Mail.free_all(gpa, mails);
-    try testing.expectEqual(1, mails.len);
-    try testing.expect(std.mem.find(u8, mails[0].text, "Verdict: approve") != null);
 }
 
 test "runner coordination: consult{} with context=full seeds the consultant with the caller's history and returns its answer" {
@@ -20086,7 +19815,7 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
     // Create a temp git repo and a worktree with 1 commit ahead of base.
     const nested = try git_facts.test_repo(arena, io, &tmp);
     const repo_root = std.fs.path.dirname(nested).?;
-    const base_sha_raw = (try @import("../subagent/risk_review.zig").git(
+    const base_sha_raw = (try @import("../subagent/git_exec.zig").git(
         arena,
         io,
         repo_root,
@@ -20094,7 +19823,7 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
     )).?;
     const base_sha = std.mem.trim(u8, base_sha_raw, " \t\r\n");
     const wt_c = try arena.print("{s}/wt_c", .{repo_root});
-    _ = (try @import("../subagent/risk_review.zig").git(
+    _ = (try @import("../subagent/git_exec.zig").git(
         arena,
         io,
         repo_root,
@@ -20104,19 +19833,19 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
         .sub_path = try arena.print("{s}/work.txt", .{wt_c}),
         .data = "work\n",
     });
-    _ = (try @import("../subagent/risk_review.zig").git(
+    _ = (try @import("../subagent/git_exec.zig").git(
         arena,
         io,
         wt_c,
         &.{ "add", "work.txt" },
     )).?;
-    _ = (try @import("../subagent/risk_review.zig").git(
+    _ = (try @import("../subagent/git_exec.zig").git(
         arena,
         io,
         wt_c,
         &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "work" },
     )).?;
-    const tip_sha_raw = (try @import("../subagent/risk_review.zig").git(
+    const tip_sha_raw = (try @import("../subagent/git_exec.zig").git(
         arena,
         io,
         wt_c,
