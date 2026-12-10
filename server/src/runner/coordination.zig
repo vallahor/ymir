@@ -3595,6 +3595,27 @@ fn run_virtual_query(
     };
 }
 
+/// The error for `with` on a query that has no `db=`: only SQL queries of a database take
+/// CTEs. The Next step is `obj` without `with`. Null when `obj` may hold `with`.
+fn with_without_db_error(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    root_has_db: bool,
+) Allocator.Error!?[]const u8 {
+    if (obj.get("with") == null) return null;
+    if (root_has_db) return null;
+    if (obj.get("db")) |db| {
+        if (db != .null) return null;
+    }
+    const from = if (obj.get("from")) |f| (if (f == .string) f.string else "") else "";
+    const next = try query_next.render_call(arena, try query_next.rename_arg(arena, obj, "with", null));
+    return try arena.print(
+        "Error: query: with holds SQL CTEs for db= queries only " ++
+            "(with={{name={{from=..., ...}}}}); from={s} does not take it\nNext step: {s}",
+        .{ try file_query.quote_lua_string(arena, from), next },
+    );
+}
+
 /// Runs each entry of a named batch as its own query, in the model's order, and keys the
 /// results by name. An entry may not hold `queries`, so the nesting depth is one.
 fn run_split_batch(
@@ -3697,6 +3718,10 @@ pub fn query_with(
         .ok => |obj| obj,
         .err => |alias_err| return .{ .failed = true, .text = alias_err },
     };
+    const root_has_db = if (normalized_root.get("db")) |db| db != .null else false;
+    if (try with_without_db_error(arena, normalized_root, false)) |with_err| {
+        return .{ .failed = true, .text = with_err };
+    }
     if (normalized_root.get("queries")) |qval| {
         switch (qval) {
             .object => |map| {
@@ -3704,6 +3729,11 @@ pub fn query_with(
                 var qit = map.iterator();
                 while (qit.next()) |entry| {
                     if (entry.value_ptr.* == .object) {
+                        if (try with_without_db_error(
+                            arena,
+                            entry.value_ptr.object,
+                            root_has_db,
+                        )) |with_err| return .{ .failed = true, .text = with_err };
                         const sub_norm = switch (try query_sql.normalize_top_aliases(
                             arena,
                             entry.value_ptr.object,
@@ -3723,6 +3753,11 @@ pub fn query_with(
                 var norm_arr: std.json.Array = .init(arena);
                 for (arr.items) |item| {
                     if (item == .object) {
+                        if (try with_without_db_error(
+                            arena,
+                            item.object,
+                            root_has_db,
+                        )) |with_err| return .{ .failed = true, .text = with_err };
                         const sub_norm = switch (try query_sql.normalize_top_aliases(
                             arena,
                             item.object,

@@ -1638,3 +1638,29 @@ test "query dispatch: queries batch runs virtual entries as own queries keyed by
         "\"mtime\"") != null);
     try testing.expect(std.mem.find(u8, bad.text, "=== b ===\nsummary: files (1 row") != null);
 }
+test "query dispatch: with outside db= fails and names its one use" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+
+    const files = try fx.coord.query(arena, "{\"from\":\"files\",\"with\":[\"callers\"],\"limit\":2}");
+    try testing.expect(files.failed);
+    try testing.expectEqualStrings(
+        "Error: query: with holds SQL CTEs for db= queries only " ++
+            "(with={name={from=..., ...}}); from=\"files\" does not take it\n" ++
+            "Next step: query{from=\"files\", limit=2}",
+        files.text,
+    );
+
+    const runs = try fx.coord.query(arena, "{\"from\":\"runs\",\"with\":{\"x\":{\"from\":\"run\"}}}");
+    try testing.expect(runs.failed);
+    try testing.expect(std.mem.endsWith(u8, runs.text, "\nNext step: query{from=\"runs\"}"));
+
+    const batch = try fx.coord.query(
+        arena,
+        "{\"queries\":{\"a\":{\"from\":\"symbols\",\"with\":[\"callers\"]}}}",
+    );
+    try testing.expect(batch.failed);
+    try testing.expect(std.mem.find(u8, batch.text, "with holds SQL CTEs") != null);
+}
