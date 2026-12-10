@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const languages = @import("../settings/languages.zig");
 const json5 = @import("../settings/json5.zig");
-const star_match = @import("../policy/rules.zig").star_match;
+const star_match = @import("../platform/glob.zig").star_match;
 
 /// The most PATH folders a program is looked for in.
 const PATH_DIRS_MAX: u32 = 256;

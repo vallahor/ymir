@@ -563,57 +563,6 @@ The backlog grants nothing: the policy check never reads it. Tests:
 `server/src/runner/ask_card.zig` "ask card: a question that names an answered backlog item gets its answer and no card" and
 `server/src/runner/coordination.zig` "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused".
 
-### The risk review
-
-With the setting `review_risky` on, a worker's risky change gets an independent review before its parent hears of
-the end (`server/src/subagent/risk_review.zig`).
-
-- At `done{}`, the worker's runner reads the diff of its checkout since the fork point: the merge base of its HEAD
-  and the HEAD of the main checkout, plus the uncommitted changes of tracked files. A path that names security
-  (lock, policy, sandbox, secret, auth, credential, permission and the like), a schema or migration, the settings,
-  a deleted test, a gate or CI file, or a diff over 400 lines or 20 files is a reason. With no reason there is no
-  review. The reasons, the `--stat`, the fork and the head go with the report request, and the run's review is
-  pending.
-- The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
-  loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
-  `review_model`. Unset, the reviewer takes the model of the Workers' reviewer route (`YMIR_WORKERS`) when it is
-  not a Claude model, else the worker's own model. Its brief names the reasons and the reviewed range
-  `git diff FORK HEAD`, with the HEAD of `done{}`. Its usage counts in the worker's subtree; its own end mail is
-  marked read.
-- The host reads the checkout's HEAD on its pool when the review ends, never on its loop: at most 4 reads run at
-  once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays held; the read's
-  end moves it on at once. A slow git delays only its own review, never a reply.
-- The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
-  answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
-  is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
-  "Risk review (reasons) by model:" and the verdict after the "Result:" line, before the answer. The cleanup ask
-  names the reviewed head.
-- One review covers the head of `done{}`. When the head of the checkout moved after it, the notice adds
-  "Risk review covers OLD; the branch moved to NEW after it: review again before merging" (8 hex digits each), and
-  the notice is urgent.
-- While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
-  A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
-  of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
-  held stops the reviewer, and the notice goes at once with `review failed: cancelled`.
-- The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
-  whose review notice was not told is held again, and the review goes on. The notice's mail rows and the `told`
-  mark of the run row go in one transaction (`server/src/subagent/scheduler.zig:Scheduler.tell`): a crash between
-  them leaves neither, so the restart sends the notice exactly once.
-
-A reviewer never stops the end: every outcome releases the notice. Tests:
-`server/src/subagent/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
-`server/src/subagent/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
-`server/src/subagent/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
-`server/src/subagent/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
-`server/src/subagent/risk_review.zig` "risk review: a cancel of a held subagent stops its reviewer and sends the notice at once",
-`server/src/subagent/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
-`server/src/subagent/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/subagent/risk_review.zig` "risk review: reviewer uses route model unless Claude, else subagent own model",
-`server/src/subagent/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
-`server/src/subagent/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
-`server/src/runner/coordination.zig` "risk review: wait{} on a held subagent ends only at the release and gives the verdict" and
-`server/src/runner/coordination.zig` "risk review: wait{} on done subagent says review runs; finished review follows answer".
-
 ### Process hardening
 
 Every ymir-server process calls `server/src/platform/harden.zig:process_harden` first in main. It does three things:
@@ -779,8 +728,6 @@ come the open steps of the run's plan step and of the newest plan the run made, 
 (`P3.1 Build: blocked (no key); acceptance 1 unchecked, 0 failed`), and a line that the snapshot is status only
 (`server/src/subagent/progress.zig:terminal_text`). A session's own
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
-The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
-until the scheduler releases it.
 
 **Git facts.** At `done{}`, a worker's runner reads the git facts of its checkout (its worktree, else its cwd):
 the HEAD commit, the branch, the base (the branch of the main checkout), the commits ahead of and behind the
@@ -789,7 +736,7 @@ with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stay
 The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
 `done{}` details get `git`, and the run row keeps them (`report_git`). A checkout with no commit
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
-`no changes; no checks needed`, and no risk review runs. Tests:
+`no changes; no checks needed`. Tests:
 `server/src/subagent/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
 `server/src/runner/coordination.zig` "runner coordination: done{} gives git facts and red-green evidence to the model".
 

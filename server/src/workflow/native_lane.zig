@@ -1782,7 +1782,7 @@ fn run_lane_classify_step(
     else
         .{};
 
-    const reasons = try classification.evaluate(r.arena);
+    const reasons = classification.evaluate();
     const needs_review = always_review or (reasons.len > 0) or (effective_kind == .design);
 
     const record_json = try std.json.Stringify.valueAlloc(r.arena, LaneClassifyRecord{

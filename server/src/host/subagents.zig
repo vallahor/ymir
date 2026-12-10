@@ -1,9 +1,9 @@
 //! The host side of the subagents: one scheduler per project, run on the host's loop thread.
 //! The host's bell (a UDP socket on 127.0.0.1) is a loop source: a ring makes the host read
 //! the request rows and the mail of every open project at once. A slice timer reads them
-//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks,
-//! the head reads of held risk reviews run on the host's pool,
-//! off the request path; their end comes back through the pool's signal.
+//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation and cleanup
+//! checks run on the host's pool, off the request path; their end comes back through the
+//! pool's signal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,7 +14,7 @@ const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../subagent/db.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+const git_exec = @import("../subagent/git_exec.zig");
 const requests = @import("../subagent/requests.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const Prep = @import("../subagent/prep.zig");
@@ -121,7 +121,6 @@ pub const Project = struct {
     purge_at_ms: i64 = 0,
     /// The wall time of the last warning that non-prunable bundles exceed the total limit.
     bundle_limit_warn_at_ms: i64 = 0,
-    heads: risk_review.HeadReads = undefined,
     /// The pinned subagent runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
@@ -229,8 +228,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     };
     // The sweeps watch the free disk of the project's volume, or the host's fixed reading.
     cleaner.disk = if (h.config.disk_free_bytes) |free| .{ .fixed = free } else .{ .folder = root };
-    const head_token = host.token(.subagent_head, index, 0, 0);
-    const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), head_token);
     project.* = .{
         .open = true,
         .h = h,
@@ -238,7 +235,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .db = db,
         .prep = prep,
         .cleaner = cleaner,
-        .heads = heads,
     };
     const exe = h.config.subagent_exe;
     // A YMIR_SUBAGENT_AGENT command replaces the binary: there is nothing to pin.
@@ -257,7 +253,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .ring = .{ .context = project, .ring_fn = ring },
         .updated = .{ .context = project, .publish_fn = publish_update },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
-        .notice = risk_review.hook(),
         .cleaner = &project.cleaner,
         .project_root = root,
         .state_root = h.config.state_root,
@@ -461,7 +456,6 @@ fn serve(project: *Project) void {
         "subagents: the mail check failed: {t}",
         .{err},
     );
-    risk_review.step(&project.scheduler, &project.heads);
     if (served > 0) project.cleaner.kick();
     // The delete will check any existing reservation at completion. Do not start more.
     if (project.delete_job == null and !project.h.stopping) {
@@ -676,24 +670,12 @@ pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
     );
 }
 
-/// A head read of project `index` came back from the pool: its held review moves on now.
-pub fn head_read(h: *Host, index: u32, token: host.Token) void {
-    if (index >= h.subagents.len) return;
-    const project = &h.subagents[index];
-    if (!project.open or !project.heads.owns(token)) return;
-    // A read that the stop cancelled moves no review.
-    if (!project.heads.finish(token)) return;
-    risk_review.step(&project.scheduler, &project.heads);
-    start_pending(h);
-}
-
-/// Answers whether a preparation, cleanup or head read job still runs on the pool.
+/// Answers whether a preparation or cleanup job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
     for (h.subagents) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
         if (project.cleaner.busy()) return true;
-        if (project.heads.busy()) return true;
     }
     return false;
 }
@@ -1222,7 +1204,7 @@ pub fn serve_action(
         return host.reply_error(h, ref, id, .not_found, why);
     };
     const project = &h.subagents[found.project];
-    const why = act(project, h.arena.allocator(), found.index, action) catch |err| switch (err) {
+    const why = act(project, found.index, action) catch |err| switch (err) {
         error.CleanupBusy => return host.reply_error(h, ref, id, .conflict, Scheduler.CLEANUP_BUSY),
         else => {
             std.log.warn("subagents: {t} of run {s} failed: {t}", .{ action, session, err });
@@ -1237,18 +1219,17 @@ pub fn serve_action(
 /// Sends `action` on run `index` to the scheduler. Returns why it does not apply, or null.
 fn act(
     project: *Project,
-    arena: std.mem.Allocator,
     index: u32,
     action: Action,
 ) Scheduler.Error!?[]const u8 {
     const scheduler = &project.scheduler;
     const run = scheduler.actor.get(index);
     switch (action) {
-        .cancel => try cancel_run(scheduler, arena, index),
+        .cancel => try cancel_run(scheduler, index),
         .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
         // A person resumes any run (reference: src/subagent_host/scheduler.odin:488, :528): an
         // ended one goes on with no text, which the actor makes its retry text; a live one
-        // that is not paused or held does not change.
+        // that is not paused does not change.
         .@"resume" => switch (run.state) {
             .done, .failed, .cancelled, .died => try scheduler.send(.{ .@"resume" = .{
                 .run = index,
@@ -1264,7 +1245,7 @@ fn act(
         },
         // It ends first; then a tree it made is removed, its branch too.
         .discard => {
-            try cancel_run(scheduler, arena, index);
+            try cancel_run(scheduler, index);
             const ended = scheduler.actor.get(index);
             if (ended.wt_path.len == 0 or ended.cleanup == .deleted) return null;
             cleanup_module.may_decide(ended, cleanup_module.PERSON, .discard) catch |refusal|
@@ -1276,9 +1257,8 @@ fn act(
     return null;
 }
 
-/// Ends a live run as cancelled. A done run's held end notice goes at once.
-fn cancel_run(scheduler: *Scheduler, arena: std.mem.Allocator, index: u32) Scheduler.Error!void {
-    _ = try risk_review.cancel(scheduler, arena, index);
+/// Ends a live run as cancelled.
+fn cancel_run(scheduler: *Scheduler, index: u32) Scheduler.Error!void {
     try scheduler.send(.{ .cancel = .{ .run = index } });
 }
 
@@ -2023,7 +2003,7 @@ const DeleteReceiver = struct {
     }
 
     fn git_line(arena: std.mem.Allocator, root: []const u8, argv: []const []const u8) ![]const u8 {
-        return std.mem.trimEnd(u8, (try risk_review.git(arena, io, root, argv)) orelse
+        return std.mem.trimEnd(u8, (try git_exec.git(arena, io, root, argv)) orelse
             return error.GitFailed, "\r\n");
     }
 
@@ -2245,7 +2225,7 @@ test "subagent delete receiver: database failure, reply failure and a committed 
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
     try testing.expectEqual(
         null,
-        try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }),
+        try git_exec.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }),
     );
 }
 

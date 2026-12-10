@@ -27,7 +27,7 @@ const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
 const start_scout = @import("start_scout.zig");
 const subagent_name = @import("subagent_name.zig");
-const git = @import("risk_review.zig").git;
+const git = @import("git_exec.zig").git;
 const query_module = @import("query.zig");
 const changes_module = @import("changes.zig");
 const handoff_module = @import("handoff.zig");
@@ -77,8 +77,6 @@ last_refusal: []const u8 = "",
 backlog_project: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
 subagents_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
-/// The model of the Subagents' reviewer route (`YMIR_SUBAGENTS`); empty: none.
-reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 /// The current call comes from a codemode script: its texts name the script's helpers, and
@@ -1233,8 +1231,7 @@ pub const AGENT_REMOVED_ERROR =
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
-/// The client sends a JSON object of routes. All routes have the same thinking setting; the
-/// reviewer route's model picks the risk reviewer's model.
+/// The client sends a JSON object of routes. All routes have the same thinking setting.
 pub fn subagents_routes(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1245,11 +1242,6 @@ pub fn subagents_routes(
         return;
     };
     if (parsed != .object) return;
-    if (parsed.object.get("reviewer")) |route| if (route == .object) {
-        if (route.object.get("model")) |model| if (model == .string) {
-            coordinator.reviewer_route = try arena.dupe(u8, model.string);
-        };
-    };
     const selected: RouteThinking = for (parsed.object.values()) |route| {
         if (route != .object) continue;
         const value = route.object.get("thinking") orelse continue;

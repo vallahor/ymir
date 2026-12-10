@@ -6,7 +6,7 @@ const Io = std.Io;
 const db_module = @import("db.zig");
 const run_module = @import("run.zig");
 const git_facts = @import("git_facts.zig");
-const git = @import("risk_review.zig").git;
+const git = @import("git_exec.zig").git;
 const Result = @import("../codemode/catalog.zig").Result;
 
 const Run = run_module.Run;

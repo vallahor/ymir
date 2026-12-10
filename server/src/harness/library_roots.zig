@@ -5,7 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const paths = @import("../platform/paths.zig");
 const confine = @import("../search/confine.zig");
-const glob_match = @import("../policy/rules.zig").glob_match;
+const glob_match = @import("../platform/glob.zig").glob_match;
 const catalog = @import("catalog.zig");
 const LibraryRoots = @This();
 

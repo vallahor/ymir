@@ -5,7 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const branch_ledger = @import("../subagent/branch_ledger.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const subagents_db = @import("../subagent/db.zig");
@@ -1272,12 +1272,9 @@ test "native workflow: docs runs on exec, skips red/green, skips review when non
 
     // Case 2: risky docs diff -> triggers 1 review on think before ready.
     {
-        const diff_files = [_]risk_review.DiffFile{
-            .{ .path = "docs/security/auth.md", .added = 120, .removed = 90 },
-        };
         const risk_reasons = [_][]const u8{"touches security documentation"};
         var host: StrategyHost = .{
-            .risk = .{ .reasons = &risk_reasons, .diff_files = &diff_files },
+            .risk = .{ .reasons = &risk_reasons },
         };
         const opts: native.Options = .{
             .db = tdb.db,

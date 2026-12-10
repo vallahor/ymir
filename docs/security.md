@@ -148,15 +148,6 @@ A holder can send an action that its policy allows on to someone else, with the 
 - When both kinds match the actions of one call, `user` wins. `escalate` never turns a deny into an allow.
 - An entry without `match`, or with another `to`, closes its layer like a policy that does not parse.
 
-## The risk review
-
-A worker's change that touches security code, a schema or migration, the settings, the tests (a deleted test), a
-gate or CI file, or more than 400 lines or 20 files gets a second look when `review_risky` is on. The reviewer is a
-read-only, temporary run in the worker's checkout: it cannot edit, write, commit or start workers. Its verdict goes
-to the parent with the worker's end notice, so a parent hears of a risky change and its review together. The review
-never blocks the end: a failed or timed-out review still sends the notice, with `review failed: <why>` as its
-verdict. The review only informs the parent: it grants and refuses nothing, and a merge stays the parent's choice.
-
 ## Scripts
 
 Before a codemode script runs, each call whose argument is a table of literals is checked. If one is denied, no

@@ -6257,8 +6257,8 @@ fn export_destination(
 ) ExportError!?[]const u8 {
     const io = runner.io;
     const lexical = try paths.tool_path(arena, runner.root, runner.home, path);
-    const policy_path = @import("../policy/bash.zig");
-    const full = try policy_path.real_path(arena, io, lexical);
+    const shell_words = @import("../platform/shell_words.zig");
+    const full = try shell_words.real_path(arena, io, lexical);
     // Check the spelling supplied by the caller as well as the destination used for the write.
     for ([_][]const u8{ lexical, full }, 0..) |candidate, index| {
         if (index == 1 and std.mem.eql(u8, lexical, full)) break;

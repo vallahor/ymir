@@ -17,7 +17,7 @@ const resume_note = @import("resume_note.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const red_green = @import("red_green.zig");
 const look = @import("look.zig");
-const risk_review = @import("risk_review.zig");
+const git_exec = @import("git_exec.zig");
 const query_module = @import("query.zig");
 const actor_module = @import("actor.zig");
 const context_budget = @import("../codemode/context_budget.zig");
@@ -785,7 +785,7 @@ fn residue_branch(
     else
         return "";
     const ref_name = try arena.print("refs/heads/{s}", .{child.wt_branch});
-    const out = try risk_review.git(arena, io, repo_dir, &.{
+    const out = try git_exec.git(arena, io, repo_dir, &.{
         "rev-parse", "--verify", "--quiet", ref_name,
     });
     return if (out != null) child.wt_branch else "";
@@ -1508,7 +1508,7 @@ const TestMemoryLog = struct {
 };
 
 fn test_git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) !void {
-    const out = try risk_review.git(arena, io, cwd, args);
+    const out = try git_exec.git(arena, io, cwd, args);
     if (out == null) return error.GitFailed;
 }
 

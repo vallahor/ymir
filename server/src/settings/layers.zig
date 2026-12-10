@@ -966,10 +966,6 @@ pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloca
     return std.meta.stringToEnum(OnOff, plain_string(merged.value.?).?).? == .on;
 }
 
-/// The risk review settings: `review_risky` on, `review_model` (empty: unset) and
-/// `review_timeout` in minutes.
-pub const RiskReview = struct { on: bool, model: []const u8, timeout_minutes: u32 };
-
 /// The `summarize_model` setting (`"provider/id"`), defaulting to `table.SUMMARIZE_MODEL_DEFAULT`.
 pub fn summarize_model(
     gpa: std.mem.Allocator,
@@ -1179,25 +1175,6 @@ pub fn subagent_routes_of(
 ) std.mem.Allocator.Error![]const strategy.RouteEntry {
     const routes = try subagent_routes_table(arena, stack);
     return routes.get(role);
-}
-
-/// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
-/// into `stack`.
-pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
-    const risky = try merge(gpa, stack, "review_risky");
-    const model = try merge(gpa, stack, "review_model");
-    const timeout = try merge(gpa, stack, "review_timeout");
-    return .{
-        // merge gives only one of the table's choices, and they are the tags.
-        .on = std.meta.stringToEnum(OnOff, plain_string(risky.value.?).?).? == .on,
-        .model = if (model.value) |json| plain_string(json) orelse "" else "",
-        // merge gives a positive integer; one over u32 keeps the default.
-        .timeout_minutes = std.fmt.parseInt(
-            u32,
-            std.mem.trim(u8, timeout.value.?, &std.ascii.whitespace),
-            10,
-        ) catch 15,
-    };
 }
 
 /// The idle alarm delay. `merge` refuses a layer whose value is not a u32 JSON integer.
@@ -1700,11 +1677,9 @@ fn narrowable(key: table.Key) ?Narrowable {
         .checks,
         .gate,
         .share_policy,
-        .review_risky,
-        .review_model,
         .summarize_model,
         => null,
-        .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
+        .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
         .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
         .verb_models, .strategies, .strategy_skill, .strategy_trial, .subagent_routes => null,
@@ -2385,14 +2360,14 @@ test "settings merge: net_allow and positive integers" {
         WriteCheck.scope,
         try write_check(gpa, .session, "net_allow", "[\"h\"]"),
     );
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "review_timeout", "30"));
+    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "retention_days", "30"));
     try testing.expectEqual(
         WriteCheck.bad_value,
-        try write_check(gpa, .session, "review_timeout", "0"),
+        try write_check(gpa, .project, "retention_days", "0"),
     );
     try testing.expectEqual(
         WriteCheck.bad_value,
-        try write_check(gpa, .session, "review_timeout", "1.5"),
+        try write_check(gpa, .project, "retention_days", "1.5"),
     );
 }
 

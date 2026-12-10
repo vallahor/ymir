@@ -142,7 +142,7 @@ fn has_marker(io: std.Io, arena: Allocator, folder: []const u8, marker: []const 
     var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     var entries = dir.iterate();
-    const matches = @import("../policy/rules.zig").star_match;
+    const matches = @import("../platform/glob.zig").star_match;
     for (0..8192) |_| {
         const entry = (entries.next(io) catch return false) orelse return false;
         if (entry.kind != .directory and matches(marker, entry.name)) return true;

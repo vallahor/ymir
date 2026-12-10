@@ -2,8 +2,6 @@
 //! `Actor.receive` and runs each effect: it writes the run row, starts and ends runners,
 //! starts worktree preparation off the request path, and tells a parent that a run ended.
 //!
-//! The end notice has one hold point, here and not in the agent: `NoticeHook` may hold a
-//! notice (a risk review reads the run first); the parent hears nothing until `release`.
 //! A waiting run has no process: when its wait ends, the actor queues it and the scheduler
 //! starts a new runner from the run's session.
 //!
@@ -22,7 +20,7 @@ const limits_module = @import("limits.zig");
 const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
-const risk_review = @import("risk_review.zig");
+const git_exec = @import("git_exec.zig");
 const git_facts = @import("git_facts.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const progress = @import("progress.zig");
@@ -55,8 +53,6 @@ actor: Actor,
 db: Db,
 clock: clock_module.Clock,
 options: Options,
-/// Runs whose end notice the hook holds.
-held: std.ArrayList(u32) = .empty,
 /// Resumes of runs that a cleanup check held when they came; each goes when the check
 /// lets the run go (`resume_release`). The texts are owned by `gpa`.
 resumes_held: std.ArrayList(HeldResume) = .empty,
@@ -163,21 +159,6 @@ pub const Preparer = struct {
     }
 };
 
-/// The hold point of the end notice.
-pub const NoticeHook = struct {
-    pub const Decision = enum { send, hold };
-
-    context: *anyopaque,
-    decide_fn: *const fn (context: *anyopaque, run: *const Run) Decision,
-
-    fn decide(hook: NoticeHook, run: *const Run) Decision {
-        return hook.decide_fn(hook.context, run);
-    }
-
-    /// No hook: every notice goes at once.
-    pub const none: ?NoticeHook = null;
-};
-
 /// Wakes the readers of `who` after a row for them was committed (the bell).
 pub const Ring = struct {
     context: *anyopaque,
@@ -269,7 +250,6 @@ pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
     preparer: Preparer,
-    notice: ?NoticeHook = null,
     ring: ?Ring = null,
     /// Told after a row write of a run, also a failed one, that changes what the update shows
     /// (`actor.Shown`): the run changed in memory. A write that changes nothing it shows (the
@@ -450,8 +430,7 @@ pub fn end_text(
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const event = child_end_event(arena.allocator(), run);
-    const review = try risk_review.notice_of(arena.allocator(), run);
-    return end_text_event(gpa, run, event, subtree, answer, review.text, unjudged, config);
+    return end_text_event(gpa, run, event, subtree, answer, unjudged, config);
 }
 
 fn end_text_event(
@@ -460,7 +439,6 @@ fn end_text_event(
     event: db_module.ChildEnd,
     subtree: run_module.Usage,
     answer: []const u8,
-    review: []const u8,
     unjudged: bool,
     config: actor_module.Config,
 ) error{OutOfMemory}![]u8 {
@@ -483,7 +461,6 @@ fn end_text_event(
         event,
         subtree,
         answer,
-        review,
         evidence,
         unjudged,
         config,
@@ -531,7 +508,6 @@ fn end_text_write(
     event: db_module.ChildEnd,
     subtree: run_module.Usage,
     answer: []const u8,
-    review: []const u8,
     evidence: ?red_green.Report,
     unjudged: bool,
     config: actor_module.Config,
@@ -578,7 +554,7 @@ fn end_text_write(
     try cost_text(w, subtree.cost, subtree.cost_estimate);
     try w.writeAll(" (excludes summaries and keepwarm)");
     // The lines before the answer: unless the run simply ended well, its status and what the
-    // parent can do; then report{}'s result and its risk review.
+    // parent can do; then report{}'s result.
     const status = Status.status_of(run, .{});
     var lines = false;
     if (status.phase != .done) {
@@ -604,11 +580,6 @@ fn end_text_write(
         try red_green.write_notice(w, report);
         lines = true;
     }
-    if (review.len != 0) {
-        try w.writeAll(if (lines) "\n" else "\n\n");
-        try w.writeAll(review);
-        lines = true;
-    }
     if (lines or answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
@@ -629,14 +600,11 @@ fn price_usage(scheduler: *Scheduler, index: u32, call: *run_module.Usage) void 
     });
 }
 
-/// The parent must act on this end: the run did not end well, ended without its report, is
-/// blocked, or its branch moved after its risk review.
-fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
+/// The parent must act on this end: the run did not end well, ended without its report, or is
+/// blocked.
+fn end_urgent(run: *const Run) bool {
     const status = Status.status_of(run, .{});
-    if (run.state != .done or status.reason == .no_report or status.phase == .blocked) return true;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    return risk_review.moved_of(arena.allocator(), run);
+    return run.state != .done or status.reason == .no_report or status.phase == .blocked;
 }
 
 pub fn cost_text(
@@ -695,23 +663,6 @@ pub const LOST = "no scheduler held it (its record was lost); its agent is gone"
 
 /// How often the live rows are compared with the run table in memory: the tree check interval.
 pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
-
-/// The named points between two writes where a test injects a failure (a crash).
-/// `told_write`: the told mark fails as an ordinary row write.
-pub const FailPoint = enum { notice_before_told, told_write };
-
-/// The fail points: a no-op outside tests.
-pub const fail_points = struct {
-    pub var armed: ?FailPoint = null;
-
-    fn check(comptime point: FailPoint) error{Injected}!void {
-        if (!@import("builtin").is_test) return;
-        if (armed == point) {
-            armed = null;
-            return error.Injected;
-        }
-    }
-};
 
 /// The wire form of a run's usage; a cost of 0 is unknown.
 /// The length of the first `ANSWER_KEPT_BYTES_MAX` bytes of `answer`, cut back to the start
@@ -777,11 +728,10 @@ pub fn deinit(scheduler: *Scheduler) void {
     scheduler.trees_arena.deinit();
     if (scheduler.slot_lookup_db) |*pool_db| pool_db.close();
     scheduler.actor.deinit();
-    scheduler.held.deinit(scheduler.gpa);
     scheduler.* = undefined;
 }
 
-pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected, CleanupBusy };
+pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, CleanupBusy };
 
 pub const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
 
@@ -1403,13 +1353,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             scheduler.record_review_verdict(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
-            const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
-                scheduler.actor.get(index),
-            ) else .send;
-            switch (decision) {
-                .send => try scheduler.tell(index),
-                .hold => try scheduler.held.append(scheduler.gpa, index),
-            }
+            try scheduler.tell(index);
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
         .idle_notice => |idle| try scheduler.tell_idle(idle.run, idle.minutes),
@@ -1790,9 +1734,8 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             .err = if (run.state != .done) run.@"error" else "",
         });
     }
-    const review = try risk_review.notice_of(progress_alloc, run);
     var event = child_end_event(progress_alloc, run);
-    event.verdict = review.verdict orelse facts.verdict;
+    event.verdict = facts.verdict;
     const raw_text = try end_text_event(
         gpa,
         run,
@@ -1803,7 +1746,6 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             u8,
             &.{ snapshot, "\n\n", prose },
         ),
-        review.text,
         facts.unjudged,
         scheduler.actor.config,
     );
@@ -1816,10 +1758,9 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     defer gpa.free(text);
     const now = scheduler.clock.wall_ms();
     // A consultant's answer is its caller's tool result: the notice is read history, and
-    // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
-    // verdict, which goes in the parent's own end notice.
-    const read = run.role == .consultant or risk_review.is_reviewer(run);
-    const urgent = !read and try end_urgent(gpa, run);
+    // the ring still ends the caller's wait.
+    const read = run.role == .consultant;
+    const urgent = !read and end_urgent(run);
     const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
     defer {
         for (watchers) |watcher| gpa.free(watcher);
@@ -1827,14 +1768,8 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     }
     const down = if (watchers.len != 0) try down_text(gpa, run) else "";
     defer if (watchers.len != 0) gpa.free(down);
-    // The notices and the told mark go in one transaction: a crash between the mail and
-    // the mark rolls the mail back, and the restart sends the notice once. A run that a
-    // restart holds again while its row is not told (`held_on_load`) needs the mark: when
-    // it does not write, the notice rolls back too and `release` holds it for a later try,
-    // so no restart sends it a second time. For any other run a restart never sends the
-    // notice again: a mark that does not write does not stop it, and the run row with
-    // `told` is written again with the run's other unsaved changes.
-    const mark_needed = db_module.held_on_load(run);
+    // The notices and the told mark go in one transaction so the mail and told flag stay
+    // consistent on disk.
     try scheduler.db.begin_immediate();
     {
         errdefer scheduler.db.rollback();
@@ -1857,11 +1792,9 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
                 .text = down,
             }, now);
         }
-        try fail_points.check(.notice_before_told);
-        told_mark(scheduler.db, run.id) catch |err| {
+        db_module.run_told_mark(scheduler.db, run.id) catch |err| {
             const warning = "subagents: the told mark of run {s} did not reach project.db: {t}";
             std.log.warn(warning, .{ run.id, err });
-            if (mark_needed) return err;
         };
         try scheduler.db.commit();
     }
@@ -1871,12 +1804,6 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
         for (watchers) |watcher| r.ring(watcher);
     }
     scheduler.send_end(.{ .told = .{ .run = index } });
-}
-
-/// The told mark of run `id` on its row (the `told_write` fail point fails it).
-fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
-    try fail_points.check(.told_write);
-    try db_module.run_told_mark(db, id);
 }
 
 /// Tells the parent of `index` that it drifts past twice a focus limit, as urgent mail from
@@ -1987,21 +1914,6 @@ fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
     }, scheduler.clock.wall_ms());
     entry.idle_notice_sent = true;
     if (scheduler.options.ring) |ring| ring.ring(run.parent);
-}
-
-/// Sends a notice the hook held. False when it is not held. A notice that did not go
-/// stays held: the next step tries again.
-pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
-    for (scheduler.held.items, 0..) |held, i| {
-        if (held != index) continue;
-        _ = scheduler.held.orderedRemove(i);
-        scheduler.tell(index) catch |err| {
-            scheduler.held.insertAssumeCapacity(i, index);
-            return err;
-        };
-        return true;
-    }
-    return false;
 }
 
 /// After a bell ring (or a slice): each sleeping run whose mail wait has a row wakes.
@@ -2372,11 +2284,11 @@ fn cancel_git_work(
     if (dir.len == 0) return .{};
     const target = if (run.wt_path.len > 0) "HEAD" else run.wt_branch;
     const rev_arg = try arena.print("{s}^{{commit}}", .{target});
-    const tip_raw = try risk_review.git(arena, io, dir, &.{ "rev-parse", "--verify", rev_arg });
+    const tip_raw = try git_exec.git(arena, io, dir, &.{ "rev-parse", "--verify", rev_arg });
     const tip = if (tip_raw) |raw| std.mem.trim(u8, raw, " \t\r\n") else "";
     if (run.wt_base.len > 0) {
         const range = try arena.print("{s}..{s}", .{ run.wt_base, target });
-        if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", range })) |raw| {
+        if (try git_exec.git(arena, io, dir, &.{ "rev-list", "--count", range })) |raw| {
             const count = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch 0;
             return .{ .commits = count, .tip = tip };
         }
@@ -3971,36 +3883,18 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
 
 /// Loads the live runs after a restart. A run that was running lost its process with
 /// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
-/// sleeping (they have no process); queued runs take slots again. A done run whose end
-/// notice a risk review held is held again: the review's step goes on and releases it.
+/// sleeping (they have no process); queued runs take slots again.
 pub fn recover(scheduler: *Scheduler) Error!u32 {
     const gpa = scheduler.gpa;
     const live = try db_module.run_load(scheduler.db, gpa, true);
     defer gpa.free(live);
     var live_taken: usize = 0;
     errdefer for (live[live_taken..]) |*run| run.deinit(gpa);
-    const held = try db_module.run_load_held(scheduler.db, gpa);
-    defer gpa.free(held);
-    var held_taken: usize = 0;
-    errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
     const first = scheduler.actor.entries.items.len;
     for (live) |run| {
         if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
         try scheduler.actor.entries.append(gpa, .{ .run = run, .saved = run.state });
         live_taken += 1;
-    }
-    for (held) |*run| {
-        // A run whose cleanup waits is live too: it is loaded once.
-        if (scheduler.actor.find(run.id)) |index| {
-            run.deinit(gpa);
-            held_taken += 1;
-            try scheduler.held.append(gpa, index);
-            continue;
-        }
-        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-        try scheduler.actor.entries.append(gpa, .{ .run = run.*, .saved = run.state });
-        held_taken += 1;
-        try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
     }
     for (first..first + live.len) |index| {
         const run = scheduler.actor.get(@intCast(index));
@@ -4008,7 +3902,6 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         scheduler.send_end(.{ .exited = .{
             .run = @intCast(index),
             .why = run_module.HOST_GONE,
-            .held_review = try scheduler.recovers_review(run),
         } });
     }
     var effects: Effects = .{};
@@ -4016,41 +3909,17 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
     try scheduler.run_effects(&effects, null);
     assert(live_taken == live.len);
-    assert(held_taken == held.len);
-    return @intCast(live.len + held.len);
-}
-
-/// A held review resumes after host loss, but its temporary reviewer still never retries
-/// a failed turn or a runner crash.
-fn recovers_review(scheduler: *Scheduler, run: *const Run) Error!bool {
-    if (!risk_review.is_reviewer(run)) return false;
-    const parent = scheduler.actor.find(run.parent) orelse return false;
-    const target = scheduler.actor.get(parent);
-    if (target.state != .done or target.told or target.risk_review_state != .running) return false;
-    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
-    defer scratch.deinit();
-    const review = risk_review.Review.decode(
-        scratch.allocator(),
-        target.risk_review,
-    ) catch |err| switch (err) {
-        error.BadReview => return false,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return std.mem.eql(u8, review.run, run.id);
+    return @intCast(live.len);
 }
 
 const testing = std.testing;
 
-test "subagents scheduler: the end notice: status, result and review come before the answer" {
-    const review = "{\"reasons\":[\"security: src/auth.zig\"],\"model\":\"p/m\"," ++
-        "\"head\":\"0123456789abcdef\",\"verdict\":\"no findings\\nVerdict: approve\"}";
+test "subagents scheduler: the end notice: status and result come before the answer" {
     var run: Run = .{
         .id = "yw_t",
         .state = .done,
         .report = .pass,
         .report_red_green = "{\"line\":\"pass · 01234567 · 1 check ok\",\"evidence\":[]}",
-        .risk_review = review,
-        .risk_review_state = .done,
     };
     const usage_line = "\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
         "subtree: cost unknown (excludes summaries and keepwarm)";
@@ -4058,8 +3927,7 @@ test "subagents scheduler: the end notice: status, result and review come before
     defer testing.allocator.free(done);
     try testing.expectEqualStrings(
         "[ymir_subagent completed] **subagent** (runId `yw_t`, exit 0)" ++
-            usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
-            "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer",
+            usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\n\nthe answer",
         done,
     );
     // A review run without its verdict: the line comes under the head line.
@@ -4075,7 +3943,6 @@ test "subagents scheduler: the end notice: status, result and review come before
     // A blocked report: the status and the next step come first.
     run.report = .blocked;
     run.report_red_green = "{\"line\":\"blocked · 01234567 · no key\",\"evidence\":[]}";
-    run.risk_review_state = .none;
     const blocked = try end_text(testing.allocator, &run, .{}, "", false, .{});
     defer testing.allocator.free(blocked);
     const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
@@ -4085,19 +3952,9 @@ test "subagents scheduler: the end notice: status, result and review come before
             usage_line ++ blocked_head ++ "Result: blocked · 01234567 · no key\n\n",
         blocked,
     );
-    // The branch moved after the review: the line says to review again.
+    try testing.expect(end_urgent(&run));
     run.report = .pass;
-    run.risk_review_state = .done;
-    run.risk_review = "{\"reasons\":[\"gate: build.zig\"],\"head\":\"0123456789abcdef\"," ++
-        "\"moved\":\"fedcba9876543210\",\"verdict\":\"Verdict: approve\"}";
-    const moved = try end_text(testing.allocator, &run, .{}, "ok", false, .{});
-    defer testing.allocator.free(moved);
-    try testing.expect(std.mem.endsWith(u8, moved, "\nRisk review (gate: build.zig):\n" ++
-        "Verdict: approve\nRisk review covers 01234567; the branch moved to fedcba98 after it: " ++
-        "review again before merging\n\nok"));
-    try testing.expect(try end_urgent(testing.allocator, &run));
-    run.risk_review_state = .none;
-    try testing.expect(!try end_urgent(testing.allocator, &run));
+    try testing.expect(!end_urgent(&run));
 }
 
 test "subagents scheduler: a kept answer is cut at the limit, at the start of a UTF-8 character" {
@@ -4127,7 +3984,6 @@ test "subagents scheduler: a step limit end notice names step_limit and not prov
         &run,
         event,
         .{},
-        "",
         "",
         false,
         .{},
@@ -4186,7 +4042,6 @@ test "subagents scheduler: child end mail names cause and deterministic next ste
             &run,
             event,
             .{},
-            "",
             "",
             false,
             .{},

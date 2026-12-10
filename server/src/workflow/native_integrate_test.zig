@@ -6,7 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const red_green = @import("../subagent/red_green.zig");
-const risk_review = @import("../subagent/risk_review.zig");
+
 const run_module = @import("../subagent/run.zig");
 const strategy = @import("../subagent/strategy.zig");
 const subagents_db = @import("../subagent/db.zig");
@@ -79,7 +79,7 @@ const IntegrateHost = struct {
     tag: Text = .{},
 
     proof: native.RedGreenProof = .{ .evidence = &VERIFIED_EVIDENCE },
-    risk: native.RiskClassification = .{ .diff_files = &NON_RISKY_FILES },
+    risk: native.RiskClassification = .{},
     tree_branch: []const u8 = "feat/lane-s8",
 
     fn init() IntegrateHost {
@@ -337,13 +337,6 @@ const VERIFIED_EVIDENCE = [_]red_green.Evidence{.{
     .verdict = .verified,
     .how = .history,
     .detail = "red at base, green at head",
-}};
-
-const NON_RISKY_FILES = [_]risk_review.DiffFile{.{
-    .path = "server/src/workflow/native_integrate.zig",
-    .added = 10,
-    .removed = 2,
-    .deleted = false,
 }};
 
 const TWO_TIPS = [_]native.MergeTip{
