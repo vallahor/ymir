@@ -129,6 +129,7 @@ pub const Method = enum {
     @"settings/read",
     @"settings/write",
     @"settings/schema",
+    @"vcs/status",
     @"vcs/diff",
     @"fs/read",
     @"x-ymir/files/find",
@@ -1111,6 +1112,19 @@ pub const SettingsWriteResult = struct {
 
 pub const HighlightSpan = [3]u32;
 
+pub const VcsKind = enum(u8) { git, jj };
+
+pub const VcsChange = struct {
+    path: []const u8 = "",
+    status: []const u8 = "",
+};
+
+pub const VcsStatusResult = struct {
+    kind: VcsKind = .git,
+    branch: []const u8 = "",
+    changes: []const VcsChange = &.{},
+};
+
 pub const VcsFileStatus = enum(u8) { added, modified, deleted, renamed };
 
 pub const VcsDiffFile = struct {
@@ -1630,6 +1644,7 @@ pub fn Params(comptime method: Method) type {
         .@"skills/set" => SkillsSetParams,
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
+        .@"vcs/status" => SessionParams,
         .@"vcs/diff" => VcsDiffParams,
         .@"fs/read" => FsReadParams,
         .@"x-ymir/files/find" => FilesFindParams,
@@ -1701,6 +1716,7 @@ pub fn Result(comptime method: Method) type {
         .@"settings/read" => SettingsReadResult,
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
+        .@"vcs/status" => VcsStatusResult,
         .@"vcs/diff" => VcsDiffResult,
         .@"fs/read" => FsReadResult,
         .@"x-ymir/files/find" => FilesFindResult,

@@ -162,7 +162,8 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
             .{ .project = try init.arena.allocator().dupe(u8, found.id), .cwd = cwd }
         else
             .{ .root = cwd, .cwd = cwd };
-    var app = App.init(gpa, project, std.fs.path.basename(cwd));
+    const home = init.environ_map.get("HOME") orelse "";
+    var app = App.init(gpa, project, cwd, home);
     defer app.deinit();
     app.start(&client, arena_state.allocator(), launch.mode) catch |err| {
         const message = if (err == error.Remote) client.last_error.message() else @errorName(err);

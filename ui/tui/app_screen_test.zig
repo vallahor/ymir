@@ -293,8 +293,8 @@ const STATS = "{\"context_tokens\":85000,\"context_window\":1000000,\"cost\":0.1
 const NO_CONTEXT =
     \\{"context_window":1000000,"cost":0,"cost_accounting":{"unknown":0}}
 ;
-const FOOTER = "Demo | alpha · medium | ask | ctx 9% | $0.13 | idle";
-const FOOTER_NO_CONTEXT = "Demo | alpha · medium | ask | $0.00 | idle";
+const FOOTER_2_STATS = "$0.13  9%/1.0M";
+const FOOTER_2_NO_CTX = "$0.00";
 
 const GRID_80 =
     "▎ hello The chat leaves its last column free and keeps each word on the same\n" ++
@@ -378,30 +378,45 @@ fn exchange(
     try respond(peer, message.id, result);
 }
 
-fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !void {
+fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer_line2_left: []const u8) !void {
     const gpa = testing.allocator;
     const shown_raw = try screen.terminal.plainString(gpa);
     defer gpa.free(shown_raw);
-    var shown: std.Io.Writer.Allocating = .init(gpa);
-    defer shown.deinit();
+    var shown_lines: std.ArrayList([]const u8) = .empty;
+    defer shown_lines.deinit(gpa);
     var line_it = std.mem.splitScalar(u8, shown_raw, '\n');
-    var first_line = true;
     for (0..rows + 2) |_| {
         const line = line_it.next() orelse break;
-        if (!first_line) try shown.writer.writeByte('\n');
-        first_line = false;
-        try shown.writer.writeAll(std.mem.trimEnd(u8, line, " "));
+        try shown_lines.append(gpa, std.mem.trimEnd(u8, line, " "));
     }
-    var expected: std.Io.Writer.Allocating = .init(gpa);
-    defer expected.deinit();
+    try testing.expectEqual(@as(usize, rows), shown_lines.items.len);
+
+    // Verify chat + framed editor + hint line exactly.
+    var expected_top: std.Io.Writer.Allocating = .init(gpa);
+    defer expected_top.deinit();
     const chat = if (columns == 80) GRID_80 else GRID_120;
-    try expected.writer.writeAll(chat);
-    try expected.writer.splatByteAll('\n', rows - 5 - std.mem.count(u8, chat, "\n"));
-    for (0..columns) |_| try expected.writer.writeAll("─");
-    try expected.writer.writeAll("\n>\n");
-    for (0..columns) |_| try expected.writer.writeAll("─");
-    try expected.writer.print("\n{s}\n{s}", .{ U1_HINT_LINE, footer });
-    try testing.expectEqualStrings(expected.written(), shown.written());
+    try expected_top.writer.writeAll(chat);
+    try expected_top.writer.splatByteAll('\n', rows - 6 - std.mem.count(u8, chat, "\n"));
+    for (0..columns) |_| try expected_top.writer.writeAll("─");
+    try expected_top.writer.writeAll("\n>\n");
+    for (0..columns) |_| try expected_top.writer.writeAll("─");
+    try expected_top.writer.print("\n{s}", .{U1_HINT_LINE});
+
+    var actual_top: std.Io.Writer.Allocating = .init(gpa);
+    defer actual_top.deinit();
+    for (shown_lines.items[0 .. rows - 2], 0..) |line, idx| {
+        if (idx > 0) try actual_top.writer.writeByte('\n');
+        try actual_top.writer.writeAll(line);
+    }
+    try testing.expectEqualStrings(expected_top.written(), actual_top.written());
+
+    // Verify two-line footer: Line 1 has cwd + title + mode, Line 2 has cost/ctx + (provider) model · effort.
+    const f1 = shown_lines.items[rows - 2];
+    const f2 = shown_lines.items[rows - 1];
+    try testing.expect(std.mem.find(u8, f1, "Demo") != null);
+    try testing.expect(std.mem.find(u8, f1, "ask") != null);
+    try testing.expect(std.mem.find(u8, f2, footer_line2_left) != null);
+    try testing.expect(std.mem.find(u8, f2, "(fake) alpha · medium") != null);
 }
 
 const Exercise = enum { keys, usage, none };
@@ -474,11 +489,11 @@ fn drive(columns: u16, rows: u16, exercise: Exercise, hangup: Hangup) !void {
         SESSION ++ STATS ++ "}"
     else
         SESSION ++ NO_CONTEXT ++ "}";
-    const footer = if (exercise == .keys) FOOTER else FOOTER_NO_CONTEXT;
+    const footer = if (exercise == .keys) FOOTER_2_STATS else FOOTER_2_NO_CTX;
     try exchange(peer, arena, .@"session/read", session);
     try exchange(peer, arena, .@"settings/read", SETTINGS);
     if (exercise != .usage) {
-        try screen.wait_for_text(&stream, &pty, &tui, footer);
+        try screen.wait_for_text(&stream, &pty, &tui, "(fake) alpha · medium");
         try expect_grid(&screen, columns, rows, footer);
     }
     if (exercise == .usage) {
@@ -511,7 +526,7 @@ fn drive_usage(
     try respond(peer, usage.id, "{\"value\":{\"version\":1,\"state\":\"fresh\"," ++
         "\"provider\":\"anthropic\",\"windows\":[" ++
         "{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":0.9}]}}");
-    try screen.wait_for_text(stream, pty, tui, "wk 90% | F3: usage");
+    try screen.wait_for_text(stream, pty, tui, "wk 90%");
     try write_all(pty.master, "keep\x1bOR");
     try screen.wait_for_text(stream, pty, tui, "Claude usage");
     try screen.wait_for_text(stream, pty, tui, "Esc: close");
@@ -546,7 +561,7 @@ fn drive_keys(
     const input = started.params.object.get("input").?.object;
     try testing.expectEqualStrings("first\nsecond\nthird", input.get("text").?.string);
     try respond(peer, started.id, "{\"item\":\"next\",\"queued\":false,\"seq\":7}");
-    try screen.wait_for_text(stream, pty, tui, "| running");
+    try screen.wait_for_text(stream, pty, tui, "Working");
     try write_all(pty.master, "\x1b");
     const canceled = try request(peer, arena, .@"turn/interrupt");
     try testing.expectEqualStrings("s", canceled.params.object.get("session").?.string);
@@ -560,14 +575,14 @@ fn drive_keys(
     try testing.expectEqualStrings("s", stats.params.object.get("session").?.string);
     const totals = "{\"context_tokens\":200000,\"context_window\":1000000,\"cost\":0.21}";
     try respond(peer, stats.id, totals);
-    try screen.wait_for_text(stream, pty, tui, "ctx 20% | $0.21 | idle");
+    try screen.wait_for_text(stream, pty, tui, "$0.21  20%/1.0M");
 
     try write_all(pty.master, "/compact\r");
     const compact = try request(peer, arena, .@"context/compact");
     try testing.expectEqualStrings("s", compact.params.object.get("session").?.string);
     try respond(peer, compact.id, "{\"item\":\"\",\"seq\":8}");
     try exchange(peer, arena, .@"session/stats", STATS);
-    try screen.wait_for_text(stream, pty, tui, FOOTER);
+    try screen.wait_for_text(stream, pty, tui, FOOTER_2_STATS);
 
     try write_all(pty.master, "/settings\r");
     try exchange(peer, arena, .@"settings/read", SETTINGS);
@@ -583,8 +598,7 @@ fn drive_keys(
     try testing.expectEqualStrings("session", params.get("scope").?.string);
     try testing.expectEqualStrings("fake/beta", params.get("value").?.string);
     try respond(peer, settings.id, "{\"rev\":2,\"seq\":8}");
-    const footer = "Demo | beta · medium | ask | ctx 9% | $0.13 | idle";
-    try screen.wait_for_text(stream, pty, tui, footer);
+    try screen.wait_for_text(stream, pty, tui, "(fake) beta · medium");
 }
 
 fn write_all(fd: posix.fd_t, bytes: []const u8) !void {
@@ -841,8 +855,8 @@ test "tui session: default creates new session and subfolder shares git root" {
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_fresh", ""));
     try exchange(peer, arena, .@"settings/read", SETTINGS);
 
-    const sub_footer = "sub | alpha · medium | ask | $0.00 | idle";
-    try wait_for_text_event(&screen, &stream, &pty, &tui, sub_footer);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "/sub");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -907,8 +921,8 @@ test "tui session: -c continues newest non-empty session and creates new when no
         );
         try exchange(peer, arena, .@"settings/read", SETTINGS);
 
-        const prev_footer = "Previous | alpha · medium | ask | $0.00 | idle";
-        try wait_for_text_event(&screen, &stream, &pty, &tui, prev_footer);
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "Previous");
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
         try write_all(pty.master, "/quit\r");
         try wait_end_event(&screen, &stream, &pty, &tui);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -1016,8 +1030,8 @@ test "tui session: --session attaches directly and exits non-zero on not_found" 
         );
         try exchange(peer, arena, .@"settings/read", SETTINGS);
 
-        const direct_footer = "Direct | alpha · medium | ask | $0.00 | idle";
-        try wait_for_text_event(&screen, &stream, &pty, &tui, direct_footer);
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "Direct");
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
         try write_all(pty.master, "/quit\r");
         try wait_end_event(&screen, &stream, &pty, &tui);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -1106,8 +1120,8 @@ test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, 
     );
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_1", "Initial"));
     try exchange(peer, arena, .@"settings/read", SETTINGS);
-    const init_footer = "Initial | alpha · medium | ask | $0.00 | idle";
-    try wait_for_text_event(&screen, &stream, &pty, &tui, init_footer);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Initial");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
 
     // Open /resume picker.
     try write_all(pty.master, "/resume\r");
@@ -1201,8 +1215,8 @@ test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, 
         try empty_read_json(arena, "s_new", "Fix auth v2"),
     );
     try exchange(peer, arena, .@"settings/read", SETTINGS);
-    const switched_footer = "Fix auth v2 | alpha · medium | ask | $0.00 | idle";
-    try wait_for_text_event(&screen, &stream, &pty, &tui, switched_footer);
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Fix auth v2");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
 
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
@@ -1301,8 +1315,7 @@ test "tui session: -r opens picker without creating session; Esc exits 0 and n s
         );
         try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_created", ""));
         try exchange(peer, arena, .@"settings/read", SETTINGS);
-        const r_footer = "| alpha · medium | ask | $0.00 | idle";
-        try wait_for_text_event(&screen, &stream, &pty, &tui, r_footer);
+        try wait_for_text_event(&screen, &stream, &pty, &tui, "(fake) alpha · medium");
         try write_all(pty.master, "/quit\r");
         try wait_end_event(&screen, &stream, &pty, &tui);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -2087,4 +2100,189 @@ test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unifi
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+const U2_FOOTER_METHODS =
+    U1_INIT_METHODS ++ ",\"vcs/status\",\"x-ymir/usage\"";
+
+fn handshake_u2_footer(peer: std.Io.net.Stream, arena: std.mem.Allocator) !void {
+    const init_reply =
+        "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
+        "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
+        "\"host\":{\"id\":\"h\",\"projects\":[]}," ++
+        "\"capabilities\":{\"methods\":[" ++ U2_FOOTER_METHODS ++ "]}}";
+    try exchange(peer, arena, .initialize, init_reply);
+    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
+    var initialized: [notification.len]u8 = undefined;
+    try readable(peer.socket.handle);
+    var reader = peer.reader(testing.io, &.{});
+    try reader.interface.readSliceAll(&initialized);
+    try testing.expectEqualStrings(notification, &initialized);
+}
+
+test "tui u2 footer: 120x40 and 80x24 two-line footer with cwd, vcs branch, tokens, cost, sub, and usage" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    // Create a project inside HOME ($root/h/proj) so ~ contraction produces ~/proj.
+    var home_proj_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const home_proj = try std.mem.print(&home_proj_buf, "{s}/h/proj", .{h.root});
+    try std.Io.Dir.cwd().createDirPath(io, home_proj);
+
+    var pty: Pty = undefined;
+    try pty.open(120, 40);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 40 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_env(
+        &pty,
+        h.root,
+        h.project_path(),
+        home_proj,
+        h.state_path(),
+        .default,
+        &.{},
+        &.{"COLORTERM=truecolor"},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u2_footer(peer, arena);
+    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\"}}");
+    try exchange(peer, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_f", "Footer"));
+    try exchange(
+        peer,
+        arena,
+        .@"session/read",
+        "{\"session\":{\"id\":\"s_u2_f\",\"title\":\"Footer\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"settings\":[{\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-6\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"high\"},{\"key\":\"mode\",\"value\":\"auto\"}]," ++
+            "\"stats\":{\"input\":12500,\"output\":1400,\"cache_read\":8000," ++
+            "\"context_tokens\":750000,\"context_window\":1000000,\"cost\":0.13," ++
+            "\"cost_accounting\":{\"unknown\":0},\"turns\":1}}",
+    );
+    try exchange(
+        peer,
+        arena,
+        .@"settings/read",
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-6\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"high\"},{\"key\":\"mode\",\"value\":\"auto\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"},{\"key\":\"theme\",\"value\":\"targino\"}]}",
+    );
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+    try exchange(peer, arena, .@"vcs/status", "{\"kind\":\"git\",\"branch\":\"feat/u2\"}");
+    try exchange(
+        peer,
+        arena,
+        .@"x-ymir/usage",
+        "{\"value\":{\"version\":1,\"state\":\"fresh\",\"provider\":\"anthropic\"," ++
+            "\"windows\":[{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":0.26}]}}",
+    );
+
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "wk 26%");
+
+    // Line 1: ~/proj (feat/u2) + auto chip on #191319 footer surface.
+    const cwd_pos = vt_find_ascii(&screen.terminal, "~/proj") orelse return error.MissingCwd;
+    try vt_expect_bg_rgb(&screen.terminal, cwd_pos.x, cwd_pos.y, 0x19, 0x13, 0x19);
+    const branch_pos = vt_find_ascii(&screen.terminal, "(feat/u2)") orelse return error.MissingBranch;
+    try vt_expect_fg_rgb(&screen.terminal, branch_pos.x, branch_pos.y, 0x99, 0x54, 0x64);
+    try vt_expect_bg_rgb(&screen.terminal, branch_pos.x, branch_pos.y, 0x19, 0x13, 0x19);
+
+    // Line 2: tokens, $0.13 cost, 75%/1.0M warning (#af7c55), wk 26%, and (anthropic) claude-opus-4-6 · high.
+    try testing.expect(vt_find_ascii(&screen.terminal, "12.5K") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "1.4K") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "R8.0K") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "$0.13") != null);
+    const ctx_pos = vt_find_ascii(&screen.terminal, "75%/1.0M") orelse return error.MissingCtx;
+    try vt_expect_fg_rgb(&screen.terminal, ctx_pos.x, ctx_pos.y, 0xaf, 0x7c, 0x55);
+    try vt_expect_bg_rgb(&screen.terminal, ctx_pos.x, ctx_pos.y, 0x19, 0x13, 0x19);
+    try testing.expect(vt_find_ascii(&screen.terminal, "(anthropic) claude-opus-4-6") != null);
+
+    // Turn completed triggers session/stats + vcs/status refresh: test >90% danger color + (sub) cost (never $?).
+    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s_u2_f\",\"seq\":2,\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n");
+    try exchange(
+        peer,
+        arena,
+        .@"session/stats",
+        "{\"input\":20000,\"output\":3000,\"context_tokens\":920000,\"context_window\":1000000," ++
+            "\"cost\":null,\"cost_accounting\":{\"unknown\":2},\"turns\":2}",
+    );
+    try exchange(peer, arena, .@"vcs/status", "{\"kind\":\"git\",\"branch\":\"main\"}");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "(sub)");
+    try testing.expect(vt_find_ascii(&screen.terminal, "$?") == null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "(main)") != null);
+    const danger_ctx = vt_find_ascii(&screen.terminal, "92%/1.0M") orelse return error.MissingDangerCtx;
+    try vt_expect_fg_rgb(&screen.terminal, danger_ctx.x, danger_ctx.y, 0xd9, 0x85, 0x92);
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+
+    // Part 2: 80x24 with theme = "terminal" uses plain ANSI-16 palette (no RGB fills) and $0.00 before first turn.
+    {
+        var pty80: Pty = undefined;
+        try pty80.open(80, 24);
+        defer pty80.close();
+        var screen80: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 80, .rows = 24 }) };
+        defer screen80.terminal.deinit(gpa);
+        var stream80 = screen80.terminal.vtStream();
+        defer stream80.deinit();
+
+        var tui80 = try Tui.start_env(
+            &pty80,
+            h.root,
+            h.project_path(),
+            home_proj,
+            h.state_path(),
+            .default,
+            &.{},
+            &.{"COLORTERM=truecolor"},
+        );
+        defer tui80.stop(&pty80);
+        try readable(h.listener.socket.handle);
+        const peer80 = try h.listener.accept(io);
+        defer peer80.close(io);
+
+        try handshake_u2_footer(peer80, arena);
+        try exchange(peer80, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_term\",\"title\":\"Term\",\"status\":\"idle\"}}");
+        try exchange(peer80, arena, .@"session/subscribe", try empty_snapshot_json(arena, "s_u2_term", "Term"));
+        try exchange(peer80, arena, .@"session/read", try empty_read_json(arena, "s_u2_term", "Term"));
+        try exchange(
+            peer80,
+            arena,
+            .@"settings/read",
+            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+                "{\"key\":\"thinking\",\"value\":\"medium\"},{\"key\":\"mode\",\"value\":\"ask\"}," ++
+                "{\"key\":\"tools_mode\",\"value\":\"codemode\"},{\"key\":\"theme\",\"value\":\"terminal\"}]}",
+        );
+        try exchange(peer80, arena, .@"commands/list", U1_COMMANDS_LIST);
+        try exchange(peer80, arena, .@"vcs/status", "{\"kind\":\"git\",\"branch\":\"main\"}");
+        try exchange(peer80, arena, .@"x-ymir/usage", "{\"value\":{\"version\":1,\"state\":\"fresh\",\"windows\":[]}}");
+
+        try wait_for_text_event(&screen80, &stream80, &pty80, &tui80, "(main)");
+        try testing.expect(vt_find_ascii(&screen80.terminal, "$0.00") != null);
+        try testing.expect(vt_find_ascii(&screen80.terminal, "$?") == null);
+        const b80 = vt_find_ascii(&screen80.terminal, "(main)") orelse return error.MissingTermBranch;
+        // Terminal theme keeps default bg and ANSI-16 palette index (never truecolor RGB).
+        const b80_style = vt_cell_style(&screen80.terminal, b80.x, b80.y);
+        try testing.expect(b80_style.bg_color.value() == .none);
+        try testing.expect(b80_style.fg_color.value() == .palette);
+
+        try write_all(pty80.master, "/quit\r");
+        try wait_end_event(&screen80, &stream80, &pty80, &tui80);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui80.term());
+    }
 }

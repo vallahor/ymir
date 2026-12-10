@@ -116,7 +116,7 @@ pub const table = [_]Method{
     entry("fs/list", .view, .client, .{}, .none),
     entry("fs/read", .view, .client, .{}, .runner),
     entry("fs/write", .drive, .client, .{}, .none),
-    entry("vcs/status", .view, .client, .{}, .none),
+    entry("vcs/status", .view, .client, .{}, .runner),
     entry("vcs/diff", .view, .client, .{}, .runner),
     entry("x-ymir/pty/open", .drive, .client, experimental, .none),
     entry("x-ymir/pty/write", .drive, .client, experimental, .none),

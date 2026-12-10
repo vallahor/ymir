@@ -4400,6 +4400,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .level = forwarded.level,
     };
     return switch (index) {
+        .@"vcs/status" => runner.vcs_status(arena, message),
         .@"vcs/diff" => runner.vcs_diff(arena, message),
         .@"session/read" => runner.session_read(arena, message),
         .@"session/items" => runner.session_items(arena, message),
@@ -6936,8 +6937,58 @@ pub fn grammar_poll(runner: *Runner) !void {
     );
 }
 
-/// The leading `git` arguments of `vcs_diff` that make a read-only Git call safe before trust.
+/// The leading `git` arguments of `vcs_diff` and `vcs_status` that make a read-only Git call
+/// safe before trust.
 const GIT_SAFE_ARGS = 15;
+
+fn vcs_status(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const safe_args = [_][]const u8{
+        "git",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-C",
+        runner.work,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+    };
+    comptime std.debug.assert(safe_args.len == GIT_SAFE_ARGS);
+
+    var sym_args: [GIT_SAFE_ARGS + 4][]const u8 = undefined;
+    @memcpy(sym_args[0..GIT_SAFE_ARGS], &safe_args);
+    sym_args[GIT_SAFE_ARGS..].* = .{ "symbolic-ref", "--short", "-q", "HEAD" };
+
+    var branch: []const u8 = "";
+    if (run_diff_git(arena, runner.io, &sym_args)) |sym| {
+        if (sym.term == .exited and sym.term.exited == 0) {
+            branch = std.mem.trim(u8, sym.stdout, " \t\r\n");
+        }
+    } else |_| {}
+
+    if (branch.len == 0) {
+        var rev_args: [GIT_SAFE_ARGS + 3][]const u8 = undefined;
+        @memcpy(rev_args[0..GIT_SAFE_ARGS], &safe_args);
+        rev_args[GIT_SAFE_ARGS..].* = .{ "rev-parse", "--short", "HEAD" };
+        if (run_diff_git(arena, runner.io, &rev_args)) |rev| {
+            if (rev.term == .exited and rev.term.exited == 0) {
+                branch = std.mem.trim(u8, rev.stdout, " \t\r\n");
+            }
+        } else |_| {}
+    }
+
+    return runner.reply(message.id, protocol.VcsStatusResult{
+        .kind = .git,
+        .branch = branch,
+    });
+}
 /// Output byte cap for `vcs/diff` patches. `server/src/wire/frame.zig:12` fixes
 /// `MESSAGE_BYTES_MAX = 4 * 1024 * 1024`: at worst-case 6-byte JSON escapes, 512 KiB
 /// expands to 3 MiB, leaving 1 MiB for file metadata, omitted rows, spans and framing.

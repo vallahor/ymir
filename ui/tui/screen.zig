@@ -1543,65 +1543,165 @@ fn usage_line(lines: *Lines, text: []const u8, style: Style) UsageError!void {
     try lines.newline();
 }
 
-fn usage_footer(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
-    var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    if (usage.snapshot) |*snapshot| {
-        if (snapshot.count > 0) {
-            const line = usage.compact(&snapshot.rows()[0], &buffer);
-            const style: Style = if (snapshot.state == .stale) lines.s_dim() else lines.s_normal();
-            if (line.label.len != 0) {
-                try lines.put(line.label, style, false);
-                try lines.put(" ", style, false);
-            }
-            try lines.put(line.value, style, false);
-            try lines.put(" | ", lines.s_dim(), false);
-        }
+fn clip_path_start(path: []const u8, max_cols: u16, buf: *[1024]u8) []const u8 {
+    if (path.len <= max_cols or max_cols < 4) return path;
+    const keep = max_cols - 1;
+    var start = path.len - keep;
+    // Advance to a UTF-8 boundary and prefer a '/' separator if close.
+    while (start < path.len and path[start] & 0xc0 == 0x80) start += 1;
+    if (std.mem.findScalar(u8, path[start..], '/')) |slash| {
+        if (slash < keep / 2) start += slash;
     }
-    const hint = if (usage.website() != null) "F3: ChatGPT usage" else "F3: usage";
-    try lines.put(hint, lines.s_dim(), false);
-    try lines.newline();
+    return std.mem.print(buf, "…{s}", .{path[start..]}) catch path;
 }
 
-fn footer(lines: *Lines, app: *const App) !void {
-    var context_buffer: [32]u8 = undefined;
-    var cost_buffer: [32]u8 = undefined;
+fn footer_two_line(lines: *Lines, app: *const App) !void {
+    const bg = lines.palette.surface;
     const stats = &app.status;
-    const context = if (stats.context_percent()) |percent|
-        try std.mem.print(&context_buffer, " | ctx {d}%", .{percent})
-    else
-        "";
-    const cost = if (stats.cost) |value|
-        std.mem.print(&cost_buffer, "${d:.2}", .{value}) catch "$?"
-    else
-        "$?";
-    const tools_chip: []const u8 = switch (app.tools_mode()) {
-        .all => " | tools:all",
-        .codemode => "",
-    };
-    // Keep the right-hand stats visible even if a generated title or model name is long.
-    var tail_buffer: [128]u8 = undefined;
-    const tail = try std.mem.print(&tail_buffer, " · {s} | {s}{s}{s} | {s} | {s}", .{
-        app.setting_value(.effort),
-        app.setting_value(.mode),
-        tools_chip,
-        context,
-        cost,
-        if (app.busy) "running" else "idle",
-    });
-    const width = lines.width;
-    const names_width = width -| @as(u16, @intCast(tail.len - 1));
-    if (names_width > 4) {
-        lines.width = @max(1, names_width / 2);
-        try lines.put(app.title(), lines.s_dim(), false);
-        lines.width = names_width - 3;
-        try lines.put(" | ", lines.s_dim(), false);
-        const model = stats.model_chip_name();
-        lines.width = names_width;
-        try lines.put(if (model.len > 0) model else "model ?", lines.s_dim(), false);
+    const full_width = lines.width;
+
+    // --- Footer Line 1: ~/path/to/cwd (branch) · title   chips (mode, sandbox:off, tools:all, running) ---
+    var cwd_buf: [1024]u8 = undefined;
+    const cwd_raw = app.cwd_display(&cwd_buf);
+    const branch_text = app.branch();
+    const title_text = if (app.title_len > 0) app.title() else "";
+    const mode_text = app.setting_value(.mode);
+    const is_full_mode = std.mem.eql(u8, mode_text, "full");
+
+    // Measure right-hand chips so cwd + branch + title never overwrite them.
+    var chips_buf: [128]u8 = undefined;
+    var cw: Writer = .fixed(&chips_buf);
+    cw.writeAll(mode_text) catch {};
+    if (app.sandbox_off()) cw.writeAll("  sandbox:off") catch {};
+    if (app.tools_mode() == .all) cw.writeAll("  tools:all") catch {};
+    if (app.busy) cw.writeAll("  running") catch {};
+    const chips_width = lines.measure(cw.buffered());
+    const left_cap: u16 = if (full_width > chips_width + 4) full_width - chips_width - 2 else full_width;
+
+    const branch_w: u16 = if (branch_text.len > 0) lines.measure(branch_text) + 3 else 0;
+    const title_w: u16 = if (title_text.len > 0) @min(lines.measure(title_text) + 3, left_cap / 2) else 0;
+    const cwd_budget: u16 = left_cap -| branch_w -| title_w;
+    var clipped_cwd_buf: [1024]u8 = undefined;
+    const cwd_text = clip_path_start(cwd_raw, @max(cwd_budget, @min(left_cap, 12)), &clipped_cwd_buf);
+
+    lines.width = left_cap;
+    try lines.put(cwd_text, .{ .fg = lines.palette.strong, .bg = bg }, false);
+    if (branch_text.len > 0 and lines.column + 3 < left_cap) {
+        try lines.put(" (", .{ .fg = lines.palette.accent, .bg = bg }, false);
+        try lines.put(branch_text, .{ .fg = lines.palette.accent, .bg = bg }, false);
+        try lines.put(")", .{ .fg = lines.palette.accent, .bg = bg }, false);
     }
-    lines.width = width;
-    try lines.put(tail, lines.s_dim(), false);
-    try lines.newline();
+    if (title_text.len > 0 and lines.column + 4 < left_cap) {
+        try lines.put(" · ", .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }, false);
+        try lines.put(title_text, .{ .fg = lines.palette.muted, .bg = bg }, false);
+    }
+    lines.width = full_width;
+
+    if (full_width > chips_width + 2) {
+        const target = full_width - chips_width;
+        if (lines.column < target) {
+            try lines.put_spaces(target - lines.column, .{ .bg = bg });
+        }
+        try lines.put(mode_text, .{
+            .fg = if (is_full_mode) lines.palette.warning else lines.palette.muted,
+            .bg = bg,
+        }, false);
+        if (app.sandbox_off()) {
+            try lines.put("  ", .{ .bg = bg }, false);
+            try lines.put("sandbox:off", .{ .fg = lines.palette.warning, .bg = bg }, false);
+        }
+        if (app.tools_mode() == .all) {
+            try lines.put("  ", .{ .bg = bg }, false);
+            try lines.put("tools:all", .{ .fg = lines.palette.warning, .bg = bg }, false);
+        }
+        if (app.busy) {
+            try lines.put("  ", .{ .bg = bg }, false);
+            try lines.put("running", .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } }, false);
+        }
+    }
+    try lines.fill_row(bg);
+
+    // --- Footer Line 2: ↑in ↓out Rcache  $cost  pct%/window  wk 26%    (provider) model · effort ---
+    const sep: []const u8 = if (full_width >= 48) "  " else " ";
+    var need_sep = false;
+
+    if (stats.input > 0 or stats.output > 0 or stats.cache_read > 0) {
+        var in_buf: [usage_format.TEXT_MAX]u8 = undefined;
+        var out_buf: [usage_format.TEXT_MAX]u8 = undefined;
+        var tok_buf: [96]u8 = undefined;
+        var tw: Writer = .fixed(&tok_buf);
+        tw.print("↑{s} ↓{s}", .{
+            usage_format.tokens(&in_buf, @intCast(@max(0, stats.input))),
+            usage_format.tokens(&out_buf, @intCast(@max(0, stats.output))),
+        }) catch {};
+        if (stats.cache_read > 0) {
+            var cache_buf: [usage_format.TEXT_MAX]u8 = undefined;
+            tw.print(" R{s}", .{
+                usage_format.tokens(&cache_buf, @intCast(@max(0, stats.cache_read))),
+            }) catch {};
+        }
+        try lines.put(tw.buffered(), .{ .fg = lines.palette.muted, .bg = bg }, false);
+        need_sep = true;
+    }
+
+    var cost_buf: [usage_format.TEXT_MAX]u8 = undefined;
+    const cost_text = app.format_cost(&cost_buf);
+    if (need_sep) try lines.put(sep, .{ .bg = bg }, false);
+    try lines.put(cost_text, .{ .fg = lines.palette.text, .bg = bg }, false);
+    need_sep = true;
+
+    if (stats.context_percent()) |pct| {
+        var win_buf: [usage_format.TEXT_MAX]u8 = undefined;
+        const win_text = usage_format.tokens(&win_buf, @intCast(@max(0, stats.context_window)));
+        var ctx_buf: [48]u8 = undefined;
+        const ctx_text = std.mem.print(&ctx_buf, "{d}%/{s}", .{ pct, win_text }) catch "";
+        const ctx_fg: Color = if (pct > 90)
+            lines.palette.danger
+        else if (pct > 70)
+            lines.palette.warning
+        else
+            lines.palette.muted;
+        if (ctx_text.len > 0) {
+            if (need_sep) try lines.put(sep, .{ .bg = bg }, false);
+            try lines.put(ctx_text, .{ .fg = ctx_fg, .bg = bg }, false);
+            need_sep = true;
+        }
+    }
+
+    if (stats.usage.snapshot) |*snapshot| {
+        if (snapshot.count > 0) {
+            var u_buf: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
+            const compact = stats.usage.compact(&snapshot.rows()[0], &u_buf);
+            const u_style: Style = if (snapshot.state == .stale)
+                .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }
+            else
+                .{ .fg = lines.palette.text, .bg = bg };
+            if (need_sep) try lines.put(sep, .{ .bg = bg }, false);
+            if (compact.label.len > 0) {
+                try lines.put(compact.label, u_style, false);
+                try lines.put(" ", u_style, false);
+            }
+            try lines.put(compact.value, u_style, false);
+            need_sep = true;
+        }
+    }
+
+    // Right-hand side: (provider) model · effort.
+    var right_buf: [160]u8 = undefined;
+    var rw: Writer = .fixed(&right_buf);
+    const provider = app.provider_name();
+    const model = stats.model_chip_name();
+    const effort = app.setting_value(.effort);
+    if (provider.len > 0) rw.print("({s}) ", .{provider}) catch {};
+    rw.writeAll(if (model.len > 0) model else "model ?") catch {};
+    rw.print(" · {s}", .{effort}) catch {};
+    const right_text = rw.buffered();
+    const right_w = lines.measure(right_text);
+    if (lines.column + right_w + 2 <= full_width) {
+        try lines.put_spaces(full_width - right_w - lines.column, .{ .bg = bg });
+        try lines.put(right_text, .{ .fg = lines.palette.muted, .bg = bg }, false);
+    }
+    try lines.fill_row(bg);
 }
 
 fn at(terminal: *tty.Tty, row: u16, column: u16) tty.Error!void {
@@ -1651,18 +1751,14 @@ pub fn draw(
     var chat = Lines.init(arena, width - 1, method, depth, pal);
     var prompt = Lines.init(arena, width, method, depth, pal);
     var status = Lines.init(arena, width, method, depth, pal);
-    try footer(&status, app);
-    const usage_available = app.status.usage.available();
-    if (usage_available) try usage_footer(&status, &app.status.usage);
     const workflow_available = app.workflow_text().len > 0;
     if (workflow_available) {
-        try status.put(app.workflow_text(), status.s_dim(), false);
-        try status.newline();
+        try status.put(app.workflow_text(), .{ .fg = pal.muted, .bg = pal.surface, .mods = .{ .dim = true } }, false);
+        try status.fill_row(pal.surface);
     }
+    try footer_two_line(&status, app);
     const cursor = try layout_prompt(&prompt, &app.editor);
-    const wanted_status: u16 = 1 +
-        @as(u16, @intFromBool(usage_available)) +
-        @as(u16, @intFromBool(workflow_available));
+    const wanted_status: u16 = 2 + @as(u16, @intFromBool(workflow_available));
     const status_rows: u16 = if (height > wanted_status) wanted_status else 1;
     const text_rows = height - status_rows;
     const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
