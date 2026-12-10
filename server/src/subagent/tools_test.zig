@@ -1635,6 +1635,54 @@ test "subagents tools: msg to a failed child resumes it" {
     try testing.expectEqualStrings("go on", rig.scheduler.actor.get(0).resume_text);
 }
 
+test "subagents tools: msg to a paused child resumes it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go(
+        "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
+            "query_skip='no files'}",
+    );
+    const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
+    try rig.scheduler.send(.{ .pause = .{ .run = 0, .reason = "paused" } });
+    try testing.expectEqual(run_module.State.sleeping, rig.scheduler.actor.get(0).state);
+    try testing.expectEqual(run_module.WaitKind.paused, rig.scheduler.actor.get(0).wait_kind);
+
+    // Another caller sending to a paused run still queues mail without resuming it.
+    rig.coordinator.caller.id = "sup:s2";
+    const other = try rig.go(try rig.arena.allocator().print(
+        "local t = msg{{to=\"{s}\", text=\"ping\"}} return t.text",
+        .{id},
+    ));
+    try testing.expect(!other.failed);
+    try testing.expect(std.mem.find(u8, other.text, try rig.arena.allocator().print(
+        "queued; {s} sleeps (waits for paused): it gets it when it wakes.",
+        .{id},
+    )) != null);
+    try testing.expectEqual(run_module.State.sleeping, rig.scheduler.actor.get(0).state);
+    try testing.expectEqual(run_module.WaitKind.paused, rig.scheduler.actor.get(0).wait_kind);
+
+    // The parent's msg{} resumes the paused child with the text.
+    rig.coordinator.caller.id = "sup:s1";
+    const resumed = try rig.go(try rig.arena.allocator().print(
+        "local t = msg{{to=\"{s}\", text=\"keep going\"}} " ++
+            "return t.text..'|'..json.encode(outcome())",
+        .{id},
+    ));
+    try testing.expect(!resumed.failed);
+    const line = try rig.arena.allocator().print(
+        "{s} was paused: resumed with the message. Done: resume {s}.",
+        .{ id, id },
+    );
+    try testing.expectEqualStrings(try rig.arena.allocator().print(
+        "{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}",
+        .{ line, id, line },
+    ), resumed.text);
+    try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
+    try testing.expectEqual(run_module.WaitKind.none, rig.scheduler.actor.get(0).wait_kind);
+    try testing.expectEqualStrings("keep going", rig.scheduler.actor.get(0).resume_text);
+}
+
 // reference: src/agent_core/mail_state_test.odin:22
 test "subagents tools: msg to everyone, ended run, and sent list give reference bytes" {
     var rig: Rig = undefined;

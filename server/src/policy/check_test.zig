@@ -1959,6 +1959,15 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             .child = true,
         },
         .{
+            .id = "yw_paused",
+            .role = .reviewer,
+            .model = "p/claude-opus-4",
+            .worktree = true,
+            .state = .sleeping,
+            .paused = true,
+            .child = true,
+        },
+        .{
             .id = "yw_other",
             .role = .subagent,
             .model = "p/claude-opus-4",
@@ -1995,6 +2004,11 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             .tool = "msg",
             .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}",
             .spawns = "msg yw_r;" ++ reviewer,
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_paused\",\"text\":\"go on\"}",
+            .spawns = "msg yw_paused;" ++ reviewer,
         },
         .{
             .tool = "msg",

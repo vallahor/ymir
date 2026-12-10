@@ -171,3 +171,94 @@ test "workflow step closes on a pass result" {
     try testing.expectEqual(planner.StepState.done, final_plan.steps[1].state);
     try testing.expectEqualSlices(u32, &.{1}, final_plan.steps[1].needs);
 }
+
+test "runner coordination: msg to a paused child resumes it and updates policy RunFacts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_paused",
+        .parent = "sup:s_1",
+        .name = "paused_child",
+        .cwd = "/p",
+        .task = "paused task",
+        .model = "p/m",
+    }).clone(gpa));
+    try host.scheduler.send(.{ .pause = .{ .run = idx, .reason = "paused" } });
+    try testing.expectEqual(run_module.State.sleeping, host.scheduler.actor.get(idx).state);
+    try testing.expectEqual(run_module.WaitKind.paused, host.scheduler.actor.get(idx).wait_kind);
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        host_thread.join();
+    };
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .reply_timeout_ms = 10_000,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const runs = coordination.policy_runs();
+    const facts = (try runs.vtable.?.run(runs.context, arena, "yw_paused")).?;
+    try testing.expect(facts.paused);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const helpers = coordination.helpers();
+    const res = try helpers.call(
+        helpers.context,
+        arena,
+        .msg,
+        "{\"to\":\"yw_paused\",\"text\":\"resume via msg\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(!res.failed);
+    const expected = "yw_paused was paused: resumed with the message. Done: resume yw_paused.";
+    try testing.expectEqualStrings(expected, res.text);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"resumed\":\"yw_paused\"") != null);
+
+    host.stop.store(true, .release);
+    host.bell.ring(io, host.bell.port());
+    host_thread.join();
+    joined = true;
+
+    try testing.expectEqual(run_module.State.running, host.scheduler.actor.get(idx).state);
+    try testing.expectEqual(run_module.WaitKind.none, host.scheduler.actor.get(idx).wait_kind);
+    try testing.expectEqualStrings("resume via msg", host.scheduler.actor.get(idx).resume_text);
+}

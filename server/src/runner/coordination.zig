@@ -1005,9 +1005,13 @@ fn msg(
             .failed = true,
         };
         if (!args.call and !args.direct) {
-            const ended = coordination.ended_child(args.to) catch |err|
-                return failed(arena, "msg", err);
-            if (ended) {
+            const resume_why = Coordinator.resumable_child(
+                coordination.db,
+                arena,
+                args.to,
+                coordination.coordinator.caller.id,
+            ) catch |err| return failed(arena, "msg", err);
+            if (resume_why) |why| {
                 coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Refused => return .{
@@ -1021,13 +1025,13 @@ fn msg(
                     .{ .kind = .@"resume", .id = args.to, .text = args.text.string },
                 ) catch |err| return failed(arena, "msg", err);
                 if (!reply.ok) return .{ .text = try arena.print(
-                    "msg: {s} had ended and did not resume: {s}",
-                    .{ args.to, reply.@"error" },
+                    "msg: {s} {s} and did not resume: {s}",
+                    .{ args.to, why.phrase(), reply.@"error" },
                 ), .failed = true };
                 // The resume line follows the text.
                 const text = try arena.print(
-                    "{s} had ended: resumed with the message. Done: resume {s}.",
-                    .{ args.to, args.to },
+                    "{s} {s}: resumed with the message. Done: resume {s}.",
+                    .{ args.to, why.phrase(), args.to },
                 );
                 return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
                     arena,
@@ -1579,6 +1583,7 @@ fn run_facts(
         .model = run.model,
         .worktree = run.worktree,
         .state = state,
+        .paused = state == .sleeping and run.wait_kind == .paused,
         .child = statement.column_int(3) == 1,
     };
 }
@@ -12147,22 +12152,6 @@ fn parent_of(coordination: *Coordination, arena: Allocator) !?[]const u8 {
     const parent = statement.column_text(0);
     if (parent.len == 0) return null;
     return try arena.dupe(u8, parent);
-}
-
-/// Run `id` is a child of the caller and has ended.
-fn ended_child(coordination: *Coordination, id: []const u8) !bool {
-    var statement = try coordination.db.prepare(
-        "SELECT state FROM run WHERE id = ?1 AND parent = ?2",
-    );
-    defer statement.finalize();
-    try statement.bind_text(1, id);
-    try statement.bind_text(2, coordination.coordinator.caller.id);
-    if (!try statement.step()) return false;
-    const state = std.meta.stringToEnum(
-        run_module.State,
-        statement.column_text(0),
-    ) orelse return false;
-    return state.terminal();
 }
 
 /// Rings each bell of `who`.
