@@ -263,7 +263,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "from=\"ast\", lang=\"zig\"|..., match=\"(S-expr)\", inside?, not_inside?, captures?. " ++
         "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}. symbols: line is " ++
         "the line of the name, after its attributes or decorators; end_line is the last " ++
-        "line.\n" ++
+        "line. files: path, lang, bytes, lines, ext, frecency, mtime (s; modified), and " ++
+        "kind (file|dir; type), ignored, tree_size: naming one of these adds folder rows; " ++
+        "where={ignored=true} lists what the walk skips (.zig-cache); contains on a file " ++
+        "over the byte bound gives partial_reason=file_bytes_max and files_unread.\n" ++
         "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
         "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
         "- Dep & Call Graph (Tree-sitter, zero LSP): imports, callers (callee=). Passing " ++
@@ -288,7 +291,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "runs (head->branch, summary->answer, created_at->created), plans/lessons/steps/" ++
         "decisions/entries/messages/events (created_at/updated_at).\n" ++
         "- Times: runs created/ended and mail at (ms), commits/blame/symbol_history date " ++
-        "(s) take \"-7d\", \"-90m\", \"-30s\" (before now) or \"2026-12-01\" (00:00 UTC).\n" ++
+        "and files mtime (s) take \"-7d\", \"-90m\", \"-30s\" (before now) or \"2026-12-01\" (00:00 UTC).\n" ++
         "Handles, Pipelines & Handoffs (qid):\n" ++
         "- Every query returns r.qid. Page: continue=r.qid; refine: from=r.qid; reprint: " ++
         "recall=r.qid; cross-backend pipe: query{from=r.qid, to=\"<table>\"} (or pipe=) or " ++

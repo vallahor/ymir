@@ -1499,12 +1499,13 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     // No alias: Error with the valid columns; Next step is the model's query without it.
     const mtime = try fx.coord.query(
         arena,
-        "{\"from\":\"files\",\"where\":{\"mtime\":{\"gt\":1}},\"format\":\"rows\"}",
+        "{\"from\":\"files\",\"where\":{\"owner\":{\"gt\":1}},\"format\":\"rows\"}",
     );
     try testing.expect(mtime.failed);
     try testing.expectEqualStrings(
-        "Error: query: unknown column \"mtime\" in where on files; valid columns: path, lang, " ++
-            "bytes, lines, ext, frecency\nNext step: query{from=\"files\", format=\"rows\"}",
+        "Error: query: unknown column \"owner\" in where on files; valid columns: path, lang, " ++
+            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size\n" ++
+            "Next step: query{from=\"files\", format=\"rows\"}",
         mtime.text,
     );
 
@@ -1895,4 +1896,58 @@ test "query: a bad relative time names the valid forms" {
             "limit=3}",
         commits.text,
     );
+}
+
+test "query: files ignored=true kind=dir lists .zig-cache with tree_size" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    const object = try arena.alloc(u8, 1000);
+    @memset(object, 'x');
+    try write_file(fx.tmp.dir, ".zig-cache/o/a.bin", object);
+    try write_file(fx.tmp.dir, ".zig-cache/h/b.txt", object[0..234]);
+
+    const ignored = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"ignored\":true,\"kind\":\"dir\"}," ++
+            "\"select\":[\"path\",\"tree_size\"],\"order\":\"path\"}",
+    );
+    try testing.expect(!ignored.failed);
+    try testing.expect(std.mem.find(u8, ignored.text, "\n  .zig-cache,1234\n") != null);
+    // A walked folder is not an ignored one, and an ignored file is not a folder.
+    try testing.expect(std.mem.find(u8, ignored.text, "\n  src,") == null);
+    try testing.expect(std.mem.find(u8, ignored.text, "a.bin") == null);
+
+    // type reads as kind and modified as mtime; a folder row carries its tree size.
+    const dirs = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"type\":\"dir\",\"modified\":{\"gt\":\"-1d\"}}," ++
+            "\"select\":[\"path\",\"kind\",\"ignored\",\"tree_size\"],\"order\":\"path\"}",
+    );
+    try testing.expect(!dirs.failed);
+    try testing.expect(std.mem.find(u8, dirs.text, "\n  src,dir,false,") != null);
+    try testing.expect(std.mem.find(u8, dirs.text, ".zig-cache") == null);
+    try testing.expect(std.mem.find(u8, dirs.text, "src/app.zig") == null);
+    const type_note = "note: where column \"type\" read as \"kind\"";
+    try testing.expect(std.mem.find(u8, dirs.text, type_note) != null);
+    const modified_note = "note: where column \"modified\" read as \"mtime\"";
+    try testing.expect(std.mem.find(u8, dirs.text, modified_note) != null);
+}
+
+test "query: files contains names the files it did not read" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    // src/app.zig and app.db are over this bound: contains cannot read them.
+    fx.scout.bounds.file_bytes_max = 64;
+
+    const r = try fx.coord.query(arena, "{\"from\":\"files\",\"contains\":\"packet\"}");
+    try testing.expect(!r.failed);
+    const summary = "partial=true, partial_reason=file_bytes_max, files_unread=2";
+    try testing.expect(std.mem.find(u8, r.text, summary) != null);
+    const note = "note: contains did not read 2 files over the file byte bound: app.db, " ++
+        "src/app.zig";
+    try testing.expect(std.mem.find(u8, r.text, note) != null);
 }

@@ -3865,6 +3865,21 @@ pub fn query_with(
                 .text = "Error: query: repository/AST queries require an active session.\n" ++
                     "Next step: run inside an active session or query a SQLite/Ymir table.",
             };
+            const from_name = if (effective_val.object.get("from")) |from|
+                (if (from == .string) from.string else "")
+            else
+                "";
+            const now_ms = std.Io.Timestamp.now(coordination.io, .real).toMilliseconds();
+            switch (try query_time.resolve_query(
+                arena,
+                from_name,
+                effective_val.object,
+                normalized_root,
+                now_ms,
+            )) {
+                .ok => |resolved| effective_val = .{ .object = resolved },
+                .err => |time_error| return .{ .failed = true, .text = time_error },
+            }
             const res = try repo_query.run_repo_query_value(scout, arena, effective_val, true, .{
                 .stop = stop,
                 .deadline_ms = deadline_ms,
