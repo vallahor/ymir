@@ -3929,23 +3929,25 @@ fn measure_file(scout: *Scout, arena: Allocator, path: []const u8) Allocator.Err
     var chunk: [MEASURE_CHUNK_BYTES]u8 = undefined;
     var bytes: u64 = 0;
     var newlines: u64 = 0;
+    var last_byte: u8 = '\n';
     while (bytes < MEASURE_BYTES_MAX) {
         const n = reader.interface.readSliceShort(&chunk) catch break;
         if (n == 0) break;
         bytes += n;
         newlines += std.mem.countScalar(u8, chunk[0..n], '\n');
+        last_byte = chunk[n - 1];
         if (n < chunk.len) break;
     }
-    return .{ .bytes = bytes, .lines = if (bytes == 0) 0 else newlines + 1 };
+    // A last line with no newline counts as a line, as in `read{}`'s total.
+    return .{ .bytes = bytes, .lines = newlines + @intFromBool(last_byte != '\n') };
 }
 
+/// Lines as `read{}` counts them: a newline ends a line, and a last line with no newline
+/// counts too.
 fn count_lines(data: []const u8) usize {
     if (data.len == 0) return 0;
-    var n: usize = 1;
-    for (data) |c| {
-        if (c == '\n') n += 1;
-    }
-    return n;
+    const newlines = std.mem.countScalar(u8, data, '\n');
+    return newlines + @intFromBool(data[data.len - 1] != '\n');
 }
 
 fn lang_matches(info: universal.LangInfo, filter: []const u8) bool {
