@@ -1947,3 +1947,144 @@ test "tui u2 blocks: 120x40 user card, assistant markdown, inline code, fenced h
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
 }
+
+test "tui u2 tools: 120x40 codemode card nesting, highlights, read output, unified diff, command exit, and Ctrl+O" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var pty: Pty = undefined;
+    try pty.open(120, 40);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 40 }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+
+    var tui = try Tui.start_env(
+        &pty,
+        h.root,
+        h.project_path(),
+        h.project_path(),
+        h.state_path(),
+        .default,
+        &.{},
+        &.{"COLORTERM=truecolor"},
+    );
+    defer tui.stop(&pty);
+    try readable(h.listener.socket.handle);
+    const peer = try h.listener.accept(io);
+    defer peer.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try handshake_u1(peer, arena);
+    try exchange(peer, arena, .@"session/create", "{\"session\":{\"id\":\"s_u2_tools\",\"title\":\"Tools\",\"status\":\"idle\"}}");
+
+    // Lua code offsets:
+    // "local" at [0,5] role 1 (.keyword = #a1495c)
+    // "\"src/a.zig\"" at [20,11] role 8 (.string = #b16d8a)
+    //
+    // Read output offsets:
+    // "pub" at [0,3] role 1 (.keyword = #a1495c)
+    //
+    // Patch text:
+    // "@@ -10,2 +10,2 @@\n" = 18 bytes
+    // "-const old_val = 1;\n" -> "const" at 19, len 5 (role 1); total 20 -> 38
+    // "+const new_val = 2;\n" -> "const" at 39, len 5 (role 1); "2" at 55, len 1 (role 10 = number #d16d8a)
+    const snap =
+        \\{"last_seq":7,"snapshot":{"snapshot_seq":7,
+        \\ "session":{"id":"s_u2_tools","title":"Tools","status":"idle","last_seq":7},"items":[
+        \\ {"id":"cm1","kind":"tool_call","status":"completed","data":{
+        \\  "tool":"codemode","duration_ms":142,
+        \\  "args":{"code":"local a = read{path=\"src/a.zig\"}\nlocal b = edit{path=\"src/a.zig\"}\nlocal c = run{cmd=\"zig build\"}\nlocal d = \"line4\"\nlocal e = \"line5\"\nlocal f = \"line6\""},
+        \\  "x-ymir/highlight":[{"field":"args.code","spans":[[0,5,1],[20,11,8]]}]}},
+        \\ {"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"read","parent":"cm1","duration_ms":12,"args":{"path":"src/a.zig"}}},
+        \\ {"id":"c2","kind":"tool_call","status":"completed","data":{"tool":"edit","parent":"cm1","duration_ms":18,"args":{"path":"src/a.zig"}}},
+        \\ {"id":"c3","kind":"tool_call","status":"failed","data":{"tool":"bash","parent":"cm1","duration_ms":85,"args":{"command":"zig build"},"error":"compile failed"}},
+        \\ {"id":"rd1","kind":"tool_call","status":"completed","data":{
+        \\  "tool":"read","duration_ms":8,"args":{"path":"src/lib.zig"},
+        \\  "output":"pub const r_line1 = 1;\nr_line2\nr_line3\nr_line4\nr_line5\nr_line6\nr_line7\nr_line8",
+        \\  "x-ymir/highlight":[{"field":"output","spans":[[0,3,1]]}]}},
+        \\ {"id":"ed1","kind":"tool_call","status":"completed","data":{
+        \\  "tool":"edit","duration_ms":21,"args":{"path":"src/app.zig"},
+        \\  "result":{"patch":"@@ -10,2 +10,2 @@\n-const old_val = 1;\n+const new_val = 2;\n return ok;\n"},
+        \\  "x-ymir/highlight":[{"field":"result.patch","spans":[[19,5,1],[39,5,1],[55,1,10]]}]}},
+        \\ {"id":"cmd1","kind":"command","status":"failed","data":{
+        \\  "command":"zig test","exit":2,
+        \\  "output":"err1\nerr2\nerr3\nerr4\nerr5\nerr6\nerr7\nerr8"}}]}}
+    ;
+    try exchange(peer, arena, .@"session/subscribe", snap);
+    try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u2_tools", "Tools"));
+    try exchange(
+        peer,
+        arena,
+        .@"settings/read",
+        "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+            "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+            "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+    );
+    try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    // Wait for the command tail at the bottom of the transcript to render.
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "err8");
+
+    // 1. Codemode card: header with 3 calls + 142ms, highlighted Lua collapsed to 4 lines, nested tree children.
+    try testing.expect(vt_find_ascii(&screen.terminal, "codemode") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "3 calls") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "142ms") != null);
+    const lua_kw = vt_find_ascii(&screen.terminal, "local") orelse return error.MissingLuaKw;
+    try vt_expect_bg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0x19, 0x13, 0x19);
+    try vt_expect_fg_rgb(&screen.terminal, lua_kw.x, lua_kw.y, 0xa1, 0x49, 0x5c);
+    try testing.expect(vt_find_ascii(&screen.terminal, "\"line4\"") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "\"line5\"") == null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "Ctrl+O to expand") != null);
+    // Nested children use tree connectors (├─ U+251C, └─ U+2514), not flat col-0 peers.
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x251C) != null);
+    try testing.expect(vt_find_codepoint(&screen.terminal, 0x2514) != null);
+
+    // 2. Standalone read output: collapsed to 6 lines + output highlight span.
+    const rd_kw = vt_find_ascii(&screen.terminal, "pub") orelse return error.MissingReadKw;
+    try vt_expect_bg_rgb(&screen.terminal, rd_kw.x, rd_kw.y, 0x19, 0x13, 0x19);
+    try vt_expect_fg_rgb(&screen.terminal, rd_kw.x, rd_kw.y, 0xa1, 0x49, 0x5c);
+    try testing.expect(vt_find_ascii(&screen.terminal, "r_line6") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "r_line7") == null);
+
+    // 3. Edit unified diff: line numbers (#493441), remove bg (#2e151b) + patch_code fg (#a1495c),
+    //    add bg (#14221d) + patch_code fg (#a1495c).
+    const old_pos = vt_find_ascii(&screen.terminal, "const old_val") orelse return error.MissingDiffOld;
+    try vt_expect_bg_rgb(&screen.terminal, old_pos.x, old_pos.y, 0x2e, 0x15, 0x1b);
+    try vt_expect_fg_rgb(&screen.terminal, old_pos.x, old_pos.y, 0xa1, 0x49, 0x5c);
+    const new_pos = vt_find_ascii(&screen.terminal, "const new_val") orelse return error.MissingDiffNew;
+    try vt_expect_bg_rgb(&screen.terminal, new_pos.x, new_pos.y, 0x14, 0x22, 0x1d);
+    try vt_expect_fg_rgb(&screen.terminal, new_pos.x, new_pos.y, 0xa1, 0x49, 0x5c);
+    // Line number 10 in gutter on the removed diff row uses #493441; gutter - uses #9d2640, + uses #1a563f.
+    try vt_expect_fg_rgb(&screen.terminal, 4, old_pos.y, 0x49, 0x34, 0x41);
+    try vt_expect_fg_rgb(&screen.terminal, old_pos.x - 2, old_pos.y, 0x9d, 0x26, 0x40);
+    try vt_expect_fg_rgb(&screen.terminal, new_pos.x - 2, new_pos.y, 0x1a, 0x56, 0x3f);
+
+    // 4. Failed command: exit 2 badge + ✗ in danger (#d98592), output tail (last 6 lines) in danger_text.
+    const exit_pos = vt_find_ascii(&screen.terminal, "exit 2") orelse return error.MissingExitBadge;
+    try vt_expect_fg_rgb(&screen.terminal, exit_pos.x, exit_pos.y, 0xd9, 0x85, 0x92);
+    try testing.expect(vt_find_ascii(&screen.terminal, "err3") != null);
+    try testing.expect(vt_find_ascii(&screen.terminal, "err1") == null);
+    const err_line = vt_find_ascii(&screen.terminal, "err8") orelse return error.MissingErrTail;
+    try vt_expect_fg_rgb(&screen.terminal, err_line.x, err_line.y, 162, 120, 123);
+
+    // 5. Ctrl+O expands collapsed scripts/outputs; pressing Ctrl+O again collapses them.
+    try write_all(pty.master, "\x0f");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "err1");
+    try testing.expect(vt_find_ascii(&screen.terminal, "r_line8") != null);
+    try write_all(pty.master, "\x0f");
+    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "err1");
+
+    try write_all(pty.master, "/quit\r");
+    try wait_end_event(&screen, &stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}

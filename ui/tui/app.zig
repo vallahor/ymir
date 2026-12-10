@@ -202,6 +202,7 @@ page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
 theme_preset: theme.Preset = .targino,
+tools_expanded: bool = false,
 
 pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u8) App {
     return .{
@@ -355,6 +356,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.resume_picker.close();
         app.help_overlay.close();
         app.command_popup.clear_remote();
+        app.tools_expanded = false;
         app.status.usage.select(.quota);
         app.status.clear();
     }
@@ -657,6 +659,12 @@ pub fn input(
             },
             else => {},
         }
+    }
+    if (key.code == .codepoint and key.codepoint == 'o' and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) app.tools_expanded = !app.tools_expanded;
+        return false;
     }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
