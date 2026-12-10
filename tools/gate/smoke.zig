@@ -155,6 +155,7 @@ const Ctx = struct {
     socket_path: []const u8 = "",
     handles: std.ArrayList(*Spawned) = .empty,
     logs: u32 = 0,
+    probe_root: ?safe_root.IsolatedRoot = null,
 
     fn die(ctx: *Ctx, comptime format: []const u8, args: anytype) Fatal {
         ctx.message = try ctx.arena.print(format, args);
@@ -243,14 +244,12 @@ fn smoke(ctx: *Ctx, bin: []const u8, tui: ?[]const u8, gui: ?[]const u8) Fatal!u
     ctx.gui = try absolute(ctx, gui orelse try ctx.join(&.{ dir, "ymir" }));
     ctx.harness = try ctx.arena.print("{d}", .{own_pid()});
 
+    defer if (ctx.probe_root) |*pr| pr.deinit(ctx.gpa, ctx.io);
     const windows = builtin.os.tag == .windows;
     var linux_wire = false;
     const wire = ctx.environ.get("YMIR_SMOKE_WIRE");
     if (!windows and wire != null and std.mem.eql(u8, wire.?, "1")) {
-        const uname = try common.run(ctx.arena, ctx.io, &.{ "/bin/uname", "-s" }, .{
-            .timeout_seconds = 10,
-        });
-        linux_wire = uname.ok() and std.mem.eql(u8, uname.stdout, "Linux\n");
+        linux_wire = builtin.os.tag == .linux;
     }
     // Windows has no TUI. Linux containers can opt in to the same wire checks.
     // no reference test: a0301b53d src/platform/local_ipc/socket_windows.odin is a stub.
@@ -360,8 +359,50 @@ fn clean(ctx: *Ctx, argv: []const []const u8, vars: Vars) Fatal![]const []const 
     return cmd.items;
 }
 
-fn run(ctx: *Ctx, argv: []const []const u8, cwd: ?[]const u8, seconds: u32) Fatal!common.RunResult {
-    return common.run(ctx.arena, ctx.io, argv, .{ .cwd = cwd, .timeout_seconds = seconds });
+fn ensure_probe_root(ctx: *Ctx) Fatal!*const safe_root.IsolatedRoot {
+    if (ctx.probe_root == null) {
+        ctx.probe_root = safe_root.IsolatedRoot.create(ctx.gpa, ctx.io) catch |err|
+            return ctx.die("safe-root: {s}", .{safe_root.describe(err)});
+    }
+    return &ctx.probe_root.?;
+}
+
+fn isolated_env_of(ctx: *Ctx, vars: Vars) Fatal!safe_root.IsolatedEnv {
+    const fallback = try ensure_probe_root(ctx);
+    const root = if (vars.get("HOME") != null and ctx.root != null) ctx.root.? else fallback.root;
+    const home = vars.get("HOME") orelse fallback.home;
+    const tmp = vars.get("TMPDIR") orelse fallback.tmp;
+    const state_dir = vars.get("YMIR_STATE_DIR") orelse fallback.state_dir;
+    var extras: std.ArrayList(safe_root.EnvPair) = .empty;
+    try extras.append(ctx.arena, .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" });
+    for (VAR_NAMES, vars.values, 0..) |name, value, i| {
+        const v = value orelse continue;
+        // HOME, TMPDIR, YMIR_STATE_DIR are indices 0..2 and passed as dedicated IsolatedEnv fields.
+        if (i < 3) continue;
+        try extras.append(ctx.arena, .{ .name = name, .value = v });
+    }
+    return .{
+        .root = root,
+        .home = home,
+        .tmp = tmp,
+        .state_dir = state_dir,
+        .path = PATH,
+        .harness = ctx.harness,
+        .extra_env = extras.items,
+    };
+}
+
+fn run(
+    ctx: *Ctx,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    seconds: u32,
+    vars: Vars,
+) Fatal!common.RunResult {
+    return common.run_isolated(ctx.arena, ctx.io, try isolated_env_of(ctx, vars), argv, .{
+        .cwd = cwd,
+        .timeout_seconds = seconds,
+    });
 }
 
 /// The exit code, or why there is none.
@@ -373,7 +414,7 @@ fn exit_of(ctx: *Ctx, r: common.RunResult) Fatal![]const u8 {
 
 /// A failed lookup must not turn into an empty path or a missed checkout marker.
 fn line_of(ctx: *Ctx, argv: []const []const u8, dir: ?[]const u8, vars: Vars) Fatal![]const u8 {
-    const r = try run(ctx, try clean(ctx, argv, vars), dir, 10);
+    const r = try run(ctx, argv, dir, 10, vars);
     try ctx.expect(r.ok(), "cannot verify path: {s}", .{r.stderr});
     const text = r.stdout;
     const one = text.len >= 2 and text[text.len - 1] == '\n' and
@@ -459,7 +500,7 @@ fn verify_owned(ctx: *Ctx) Fatal!void {
 
 fn mkdir(ctx: *Ctx, dir: []const u8) Fatal![]const u8 {
     try safe_check(ctx, ctx.root orelse ctx.container.?, null, &.{dir});
-    const r = try run(ctx, try clean(ctx, &.{ "/bin/mkdir", "-m", "700", dir }, .{}), null, 10);
+    const r = try run(ctx, &.{ "/bin/mkdir", "-m", "700", dir }, null, 10, .{});
     const made = r.ok() and std.mem.eql(u8, try physical(ctx, dir), dir);
     try ctx.expect(made, "refuse existing or redirected directory: {s}", .{dir});
     return dir;
@@ -557,7 +598,7 @@ fn spawn_logged(
     argv: []const []const u8,
     cwd: []const u8,
     log_dir: []const u8,
-    environ: ?*const std.process.Environ.Map,
+    env_config: safe_root.IsolatedEnv,
 ) Fatal!*Spawned {
     const io = ctx.io;
     if (ctx.handles.items.len >= HANDLES_MAX) return ctx.die("too many processes", .{});
@@ -570,10 +611,9 @@ fn spawn_logged(
     const err_file = Io.Dir.cwd().createFile(io, stderr, .{}) catch |err|
         return fs_failure(ctx, stderr, err);
     defer err_file.close(io);
-    const child = std.process.spawn(io, .{
+    const child = safe_root.spawn_isolated(ctx.arena, io, env_config, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
-        .environ_map = environ,
         .stdin = .ignore,
         .stdout = .{ .file = out_file },
         .stderr = .{ .file = err_file },
@@ -644,7 +684,7 @@ fn spawn_ready(
     what: []const u8,
 ) Fatal!struct { *Spawned, []const u8 } {
     try guard(ctx, ctx.project, vars, ctx.project, &.{});
-    const h = try spawn_logged(ctx, argv, ctx.project, ctx.root.?, null);
+    const h = try spawn_logged(ctx, argv, ctx.project, ctx.root.?, try isolated_env_of(ctx, vars));
     const line = try read_line(ctx, h, READY_MS);
     const value: ?[]const u8 = if (line) |l| match_word(l, prefix) else null;
     if (value) |v| return .{ h, v };
@@ -762,7 +802,7 @@ fn client_run(
     try argv.append(ctx.arena, binary);
     try argv.appendSlice(ctx.arena, args);
     try guard(ctx, ctx.project, vars, cwd, &.{});
-    return run(ctx, try clean(ctx, argv.items, vars), cwd, RUN_SECONDS);
+    return run(ctx, argv.items, cwd, RUN_SECONDS, vars);
 }
 
 fn tui_run(ctx: *Ctx, vars: Vars, args: []const []const u8) Fatal!common.RunResult {
@@ -944,9 +984,10 @@ fn body(ctx: *Ctx) Fatal!void {
     try guard(ctx, null, vars, project, &.{});
     const git = try run(
         ctx,
-        try clean(ctx, &.{ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+        &.{ "/usr/bin/git", "init", "-q", "--template=" },
         project,
         10,
+        vars,
     );
     try ctx.expect(git.ok(), "git init: {s}", .{git.stderr});
     try guard(ctx, project, vars, project, &.{});
@@ -1027,7 +1068,7 @@ fn body(ctx: *Ctx) Fatal!void {
     };
     var fake, const url = try spawn_ready(
         ctx,
-        try clean(ctx, &fake_argv, vars),
+        &fake_argv,
         vars,
         "listening on ",
         "the fake provider",
@@ -1049,7 +1090,7 @@ fn body(ctx: *Ctx) Fatal!void {
     const host_argv = [_][]const u8{ ctx.bin, "--host", "--state", state, "--project", project };
     _, const socket = try spawn_ready(
         ctx,
-        try clean(ctx, &host_argv, vars),
+        &host_argv,
         vars,
         "ready unix:",
         "the host",
@@ -1111,7 +1152,7 @@ fn body(ctx: *Ctx) Fatal!void {
     };
     fake, const read_url = try spawn_ready(
         ctx,
-        try clean(ctx, &read_argv, vars),
+        &read_argv,
         vars,
         "listening on ",
         "the fake read provider",
@@ -1561,8 +1602,12 @@ const BASH_CODE =
 
 /// The wire environment of the host and the fake provider.
 const WireEnv = struct {
-    names: std.ArrayList([]const u8) = .empty,
-    values: std.ArrayList([]const u8) = .empty,
+    root: []const u8,
+    home: []const u8,
+    tmp: []const u8,
+    state: []const u8,
+    harness: ?[]const u8 = null,
+    extras: std.ArrayList(safe_root.EnvPair) = .empty,
 
     fn put(
         env: *WireEnv,
@@ -1570,14 +1615,32 @@ const WireEnv = struct {
         name: []const u8,
         value: []const u8,
     ) error{OutOfMemory}!void {
-        for (env.names.items, 0..) |known, i| {
-            if (std.mem.eql(u8, known, name)) {
-                env.values.items[i] = value;
+        if (std.mem.eql(u8, name, safe_root.HARNESS_ENV)) {
+            env.harness = value;
+            return;
+        }
+        for (env.extras.items) |*known| {
+            if (std.mem.eql(u8, known.name, name)) {
+                known.value = value;
                 return;
             }
         }
-        try env.names.append(arena, name);
-        try env.values.append(arena, value);
+        try env.extras.append(arena, .{ .name = name, .value = value });
+    }
+
+    fn isolated(env: *const WireEnv, ctx: *Ctx) safe_root.IsolatedEnv {
+        return .{
+            .root = env.root,
+            .home = env.home,
+            .tmp = env.tmp,
+            .state_dir = env.state,
+            .path = if (builtin.os.tag == .windows)
+                (ctx.environ.get("PATH") orelse PATH)
+            else
+                PATH,
+            .harness = env.harness orelse ctx.harness,
+            .extra_env = env.extras.items,
+        };
     }
 };
 
@@ -1588,19 +1651,7 @@ fn wire_spawn(
     project: []const u8,
     logs: []const u8,
 ) Fatal!*Spawned {
-    if (builtin.os.tag == .windows) {
-        const map = try ctx.arena.create(std.process.Environ.Map);
-        map.* = try ctx.environ.clone(ctx.arena);
-        for (env.names.items, env.values.items) |name, value| try map.put(name, value);
-        return spawn_logged(ctx, argv, project, logs, map);
-    }
-    var cmd: std.ArrayList([]const u8) = .empty;
-    try cmd.appendSlice(ctx.arena, &.{ "/usr/bin/env", "-i", "PATH=" ++ PATH });
-    for (env.names.items, env.values.items) |name, value| {
-        try cmd.append(ctx.arena, try ctx.arena.print("{s}={s}", .{ name, value }));
-    }
-    try cmd.appendSlice(ctx.arena, argv);
-    return spawn_logged(ctx, cmd.items, project, logs, null);
+    return spawn_logged(ctx, argv, project, logs, env.isolated(ctx));
 }
 
 fn is_drive_path(path: []const u8) bool {
@@ -1631,8 +1682,8 @@ fn wire_smoke(ctx: *Ctx, linux_wire: bool) Fatal!u8 {
     } else {
         try ctx.expect(wire_root_name(root), "refuse YMIR_SMOKE_ROOT: {s}", .{root});
         try safe_check(ctx, root, null, &.{});
-        const made = try run(ctx, &.{ "/bin/mkdir", "-m", "700", root }, null, 10);
-        try ctx.expect(made.ok(), "refuse existing or unavailable wire smoke root: {s}", .{root});
+        Io.Dir.createDirAbsolute(ctx.io, root, .fromMode(0o700)) catch
+            return ctx.die("refuse existing or unavailable wire smoke root: {s}", .{root});
     }
     const home = try ctx.join(&.{ root, "home" });
     const temp = try ctx.join(&.{ root, "tmp" });
@@ -1641,13 +1692,15 @@ fn wire_smoke(ctx: *Ctx, linux_wire: bool) Fatal!u8 {
     for ([_][]const u8{ home, temp, state, project }) |dir| {
         Io.Dir.cwd().createDirPath(ctx.io, dir) catch |err| return fs_failure(ctx, dir, err);
     }
-    var env: WireEnv = .{};
-    for ([_][2][]const u8{
-        .{ "HOME", home },            .{ "USERPROFILE", home },     .{ "LOCALAPPDATA", home },
-        .{ "APPDATA", home },         .{ "TEMP", temp },            .{ "TMP", temp },
-        .{ "TMPDIR", temp },          .{ "YMIR_STATE_DIR", state }, .{ "YMIR_PROC_OWNER", "" },
-        .{ "YMIR_PROC_HARNESS", "" },
-    }) |pair| try env.put(arena, pair[0], pair[1]);
+    var env: WireEnv = .{ .root = root, .home = home, .tmp = temp, .state = state };
+    if (windows) {
+        const win_keys = [_][]const u8{
+            "SYSTEMROOT", "SystemRoot", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR",
+        };
+        for (win_keys) |key| {
+            if (ctx.environ.get(key)) |value| try env.put(arena, key, value);
+        }
+    }
     const answer = "WINDOWS-SMOKE-ANSWER";
     var code: []const u8 = "text(\"WIN-SMOKE-\" .. (6 * 7))";
     var marker: []const u8 = "WIN-SMOKE-42";

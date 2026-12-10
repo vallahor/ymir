@@ -1042,17 +1042,30 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "restart",
 };
 
+fn create_host_safe_root(b: *std.Build) *std.Build.Module {
+    const state_paths = b.createModule(.{
+        .root_source_file = b.path("shared/state_paths.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    return b.createModule(.{
+        .root_source_file = b.path("shared/safe_root.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = b.graph.host.result.os.tag != .windows,
+        .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+    });
+}
+
 fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
     const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/gate/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    // The smoke and the headless check guard their private roots (each path they write or
-    // remove) like the servers do.
-    if (std.mem.eql(u8, name, "disk") or std.mem.eql(u8, name, "gate")) {
-        if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
-    }
+    const host_safe_root = create_host_safe_root(b);
+    module.addImport("safe_root", host_safe_root);
+    if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
     if (std.mem.eql(u8, name, "triage") or std.mem.eql(u8, name, "gate")) {
         module.addImport("failure_lines", b.createModule(.{
             .root_source_file = b.path("server/src/harness/failure_lines.zig"),
@@ -1061,18 +1074,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         }));
     }
     if (std.mem.eql(u8, name, "restart")) {
-        const state_paths = b.createModule(.{
-            .root_source_file = b.path("shared/state_paths.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-        });
-        const host_safe_root = b.createModule(.{
-            .root_source_file = b.path("shared/safe_root.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
-        });
         const restart_client = b.createModule(.{
             .root_source_file = b.path("ui/client/root.zig"),
             .target = b.graph.host,
@@ -1092,21 +1093,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         module.link_libc = true;
     }
     const smoke = std.mem.eql(u8, name, "smoke");
-    if (smoke) {
-        const state_paths = b.createModule(.{
-            .root_source_file = b.path("shared/state_paths.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-        });
-        module.addImport("safe_root", b.createModule(.{
-            .root_source_file = b.path("shared/safe_root.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
-        }));
-        module.link_libc = true;
-    }
     // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
     if (smoke) {
         const pty = b.createModule(.{
@@ -1158,34 +1144,14 @@ const TOOL_ROOTS = [_][]const u8{
     "branch_ledger",
 };
 
-/// The tools that start a host: they check their private root with shared/safe_root.zig.
-const SAFE_ROOT_TOOLS = [_][]const u8{
-    "test_shards",
-    "p0_driver",
-    "hostlink_probe",
-};
-
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     const module = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    for (SAFE_ROOT_TOOLS) |tool| {
-        if (!std.mem.eql(u8, tool, name)) continue;
-        const state_paths = b.createModule(.{
-            .root_source_file = b.path("shared/state_paths.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-        });
-        module.addImport("safe_root", b.createModule(.{
-            .root_source_file = b.path("shared/safe_root.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-            .imports = &.{.{ .name = "state_paths", .module = state_paths }},
-        }));
-    }
+    module.addImport("safe_root", create_host_safe_root(b));
+    if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
     // The host link probe and branch ledger read project.db with the server's SQLite module.
     if (std.mem.eql(u8, name, "hostlink_probe") or std.mem.eql(u8, name, "branch_ledger")) {
         const sqlite = b.createModule(.{

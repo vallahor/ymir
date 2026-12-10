@@ -2,7 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const windows_folders = @import("windows_folders.zig");
+pub const windows_folders = @import("windows_folders.zig");
 
 pub const Os = enum {
     macos,
@@ -303,7 +303,7 @@ fn path_in_protected(os: Os, candidate: []const u8, protected: []const u8) bool 
     return true;
 }
 
-fn refuse_real_user_state_in_test(
+pub fn refuse_real_user_state_in_test(
     gpa: std.mem.Allocator,
     root: []const u8,
     settings_file: []const u8,

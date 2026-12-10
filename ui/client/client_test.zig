@@ -10,6 +10,7 @@ const timeline_module = @import("timeline.zig");
 const testing = std.testing;
 const Client = client_module.Client;
 const Fixture = fixture_file.Fixture;
+const safe_root = fixture_file.safe_root;
 
 const TIMEOUT_MS = fixture_file.TIMEOUT_MS;
 /// The messages a test reads before it gives up on the turn's end.
@@ -133,9 +134,12 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     defer state.deinit();
     const arena = state.allocator();
     // The trust store of /ymir-trust needs a state folder that no other user can write to.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const private_state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const private_state = try safe_root.create_private_state_root(gpa, io);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, private_state) catch |err|
+            std.log.warn("client test: removing {s}: {t}", .{ private_state, err });
+        gpa.free(private_state);
+    }
     var fixture: Fixture = .{ .state_override = private_state };
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{});
@@ -470,7 +474,6 @@ test "client: multiplexed async requests handle out-of-order replies, events, ca
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const safe_root = @import("safe_root");
     const root = try safe_root.create_host_root(gpa, io);
     defer gpa.free(root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|

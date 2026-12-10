@@ -9,6 +9,7 @@
 //! every test passes or skips, 1 when a test fails, crashes, leaks or logs an error, 2 on a
 //! usage error.
 const std = @import("std");
+const safe_root = @import("safe_root");
 const Io = std.Io;
 const InMessage = std.zig.Server.Message;
 
@@ -64,12 +65,18 @@ pub fn main(init: std.process.Init) !u8 {
     var out_buffer: [4096]u8 = undefined;
     var out_file = Io.File.stdout().writer(io, &out_buffer);
     const out = &out_file.interface;
-    const code = try report(arena, io, args, out);
+    const code = try report(arena, io, args, init.environ_map, out);
     try out.flush();
     return code;
 }
 
-fn report(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+fn report(
+    arena: std.mem.Allocator,
+    io: Io,
+    args: []const [:0]const u8,
+    environ: *const std.process.Environ.Map,
+    out: *Io.Writer,
+) !u8 {
     const usage = "usage: test_times COUNT LABEL BIN [LABEL BIN ...]\n";
     if (args.len < 4 or (args.len - 2) % 2 != 0) {
         try out.writeAll(usage);
@@ -85,12 +92,43 @@ fn report(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io
         return 2;
     }
 
+    var isolated = try safe_root.IsolatedRoot.create_private(arena, io);
+    defer isolated.deinit(arena, io);
+    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_len: usize = 0;
+    for ([_][]const u8{
+        "YMIR_FFF_LIB",
+        "YMIR_TEST_CHATGPT_PACKAGE",
+        "YMIR_TEST_CLAUDE_PACKAGE",
+        "YMIR_TEST_CLAUDE_FIXTURES",
+    }) |key| {
+        if (environ.get(key)) |value| {
+            extra_buf[extra_len] = .{ .name = key, .value = value };
+            extra_len += 1;
+        }
+    }
+    extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
+    extra_len += 1;
+    extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
+    extra_len += 1;
+    var env_cfg = isolated.env();
+    if (environ.get("PATH")) |path| env_cfg.path = path;
+    env_cfg.extra_env = extra_buf[0..extra_len];
+
     var timings: std.ArrayList(Timing) = .empty;
     var names: [BINARIES_MAX][]const u8 = undefined;
     var totals: [BINARIES_MAX]Totals = @splat(.{});
     for (0..binaries) |i| {
         const bin = args[3 + 2 * i];
-        const metadata = try time_binary(arena, io, bin, @intCast(i), &timings, &totals[i]);
+        const metadata = try time_binary(
+            arena,
+            io,
+            bin,
+            @intCast(i),
+            env_cfg,
+            &timings,
+            &totals[i],
+        );
         names[i] = metadata.string_bytes;
     }
 
@@ -139,6 +177,7 @@ fn time_binary(
     io: Io,
     bin: []const u8,
     binary: u8,
+    env_cfg: safe_root.IsolatedEnv,
     timings: *std.ArrayList(Timing),
     totals: *Totals,
 ) !Metadata {
@@ -147,7 +186,7 @@ fn time_binary(
     var starts: u32 = 0;
     while (metadata == null or next < metadata.?.names.len) : (starts += 1) {
         if (starts == STARTS_MAX) return error.TooManyCrashes;
-        var child = try std.process.spawn(io, .{
+        var child = try safe_root.spawn_isolated(arena, io, env_cfg, .{
             .argv = &.{ bin, "--listen=-" },
             .stdin = .pipe,
             .stdout = .pipe,

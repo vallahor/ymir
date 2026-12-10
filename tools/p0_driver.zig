@@ -68,25 +68,23 @@ const Driver = struct {
         };
     }
 
-    /// argv in an empty environment with the private root and this process as the harness.
-    fn clean(d: *Driver, tail: []const []const u8) ![]const []const u8 {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(d.arena, &.{
-            "/usr/bin/env",
-            "-i",
-            "PATH=/usr/bin:/bin",
-            "GIT_CONFIG_NOSYSTEM=1",
-            try d.arena.print("HOME={s}", .{d.home}),
-            try d.arena.print("TMPDIR={s}", .{d.tmp}),
-            try d.arena.print("YMIR_STATE_DIR={s}", .{d.state}),
-            try d.arena.print("{s}={s}", .{ safe_root.HARNESS_ENV, d.harness }),
-        });
-        try argv.appendSlice(d.arena, tail);
-        return argv.items;
+    fn env_config(d: *const Driver, extra_env: []const safe_root.EnvPair) safe_root.IsolatedEnv {
+        return .{
+            .root = d.root,
+            .home = d.home,
+            .tmp = d.tmp,
+            .state_dir = d.state,
+            .harness = d.harness,
+            .extra_env = extra_env,
+        };
     }
 
-    fn spawn(d: *Driver, argv: []const []const u8) !std.process.Child {
-        return std.process.spawn(d.io, .{
+    fn spawn(
+        d: *Driver,
+        argv: []const []const u8,
+        extra_env: []const safe_root.EnvPair,
+    ) !std.process.Child {
+        return safe_root.spawn_isolated(d.arena, d.io, d.env_config(extra_env), .{
             .argv = argv,
             .cwd = .{ .path = d.project },
             .stdin = .ignore,
@@ -101,7 +99,7 @@ const Driver = struct {
         try argv.appendSlice(d.arena, &.{ d.fake_bin, "fake-provider" });
         try argv.appendSlice(d.arena, args);
         try d.guard(d.project, &.{});
-        var child = try d.spawn(try d.clean(argv.items));
+        var child = try d.spawn(argv.items, &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }});
         errdefer child.kill(d.io);
         var buffer: [START_LINE_BYTES_MAX]u8 = undefined;
         var reader = child.stdout.?.reader(d.io, &buffer);
@@ -123,10 +121,7 @@ const Driver = struct {
         const listen = try common.join(d.arena, &.{ d.root, name });
         const zig_socket = try common.join(d.arena, &.{ listen, "server.sock" });
         try d.guard(d.project, &.{ listen, zig_socket });
-        var child = try d.spawn(try d.clean(&.{
-            try d.arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{url}),
-            "YMIR_PROVIDER_FAKE_MODELS=m",
-            "YMIR_MODEL=fake/m",
+        var child = try d.spawn(&.{
             d.host_bin,
             "--host",
             "--listen",
@@ -135,7 +130,12 @@ const Driver = struct {
             d.project,
             "--state",
             d.state,
-        }));
+        }, &.{
+            .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" },
+            .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = url },
+            .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
+            .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        });
         errdefer child.kill(d.io);
         var buffer: [START_LINE_BYTES_MAX]u8 = undefined;
         var reader = child.stdout.?.reader(d.io, &buffer);
@@ -183,7 +183,7 @@ const Driver = struct {
 
     /// The host's CPU time in ms, from `ps -o cputime=` (10 ms steps).
     fn cpu_ms(d: *Driver, pid: i64) !f64 {
-        const r = try common.run(d.arena, d.io, &.{
+        const r = try common.run_isolated(d.arena, d.io, d.env_config(&.{}), &.{
             "/bin/ps", "-o", "cputime=", "-p", try d.arena.print("{d}", .{pid}),
         }, .{ .timeout_seconds = PS_SECONDS_MAX });
         return cputime_ms(r.stdout) orelse {
@@ -384,9 +384,13 @@ fn drive(d: *Driver) !void {
         try Io.Dir.createDirAbsolute(d.io, dir, .default_dir);
     }
     try d.guard(null, &.{});
-    const init = try common.run(d.arena, d.io, try d.clean(&.{
-        "/usr/bin/git", "init", "-q", "--template=",
-    }), .{ .cwd = d.project, .timeout_seconds = GIT_SECONDS_MAX });
+    const init = try common.run_isolated(
+        d.arena,
+        d.io,
+        d.env_config(&.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }}),
+        &.{ "/usr/bin/git", "init", "-q", "--template=" },
+        .{ .cwd = d.project, .timeout_seconds = GIT_SECONDS_MAX },
+    );
     if (!init.ok()) {
         std.debug.print("git init: {s} {s}\n", .{ init.failure orelse "", init.stderr });
         return error.GitInit;

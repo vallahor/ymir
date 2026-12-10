@@ -574,6 +574,8 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
     var env: std.ArrayList([]const u8) = .empty;
     for (c.env.keys(), c.env.values()) |k, v| {
         if (env_has(extra, k)) continue;
+        if (std.ascii.eqlIgnoreCase(k, safe_root.STATE_DB_ENV) or
+            std.ascii.eqlIgnoreCase(k, safe_root.OWNER_ENV)) continue;
         try env.append(ev.arena, try ev.arena.print("{s}={s}", .{ k, v }));
     }
     for (extra) |kv| try env.append(ev.arena, try ev.arena.print("{s}={s}", .{ kv[0], kv[1] }));
@@ -1850,4 +1852,43 @@ test "script library: only the script entry installs it; a run without its setup
     const source = "print(pty, proc, fs, sock)";
     _ = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua" });
     try testing.expectEqualStrings("nil nil nil nil\n", out.written());
+}
+
+test "script library: proc.run does not inherit YMIR_STATE_DB or YMIR_PROC_OWNER" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+    try env_map.put("YMIR_STATE_DB", "{\"db\":\"/real/ymir.db\"}");
+    try env_map.put("YMIR_PROC_OWNER", "99999");
+    try env_map.put("YMIR_KEEP_ME", "ok");
+    var ctx: Context = .{
+        .gpa = gpa,
+        .io = io,
+        .env = &env_map,
+        .args = &.{"t.lua"},
+    };
+    defer ctx.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var w: @import("host.zig").WriterHost = .{
+        .text = &out.writer,
+        .console = &out.writer,
+        .err = &out.writer,
+    };
+    const source =
+        \\local cmd = "printf '%s|%s|%s' \"$YMIR_STATE_DB\" \"$YMIR_PROC_OWNER\" \"$YMIR_KEEP_ME\""
+        \\local r = proc.run({ "/bin/sh", "-c", cmd })
+        \\print(r.exit, r.stdout)
+    ;
+    _ = try @import("engine.zig").run(gpa, w.host(), source, .{
+        .chunk = "@t.lua",
+        .setup = setup,
+        .lib_ctx = &ctx,
+        .prelude_sites = false,
+    });
+    try testing.expectEqualStrings("0 ||ok\n", out.written());
 }
