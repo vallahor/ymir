@@ -414,14 +414,30 @@ test "obs_query: harness job rows show a pid only for a running job" {
 
     const entries = [_]obs_query.ProcEntry{ running, ended, obs_query.record_entry(4) };
     const ctx: obs_query.ObsContext = .{ .proc_entries = &entries };
-    const req = try parse_json(arena, "{\"from\":\"procs\",\"select\":[\"job\",\"pid\",\"state\"]}");
-    const res = try obs_query.execute_json(testing.io, arena, ctx, req, obs_query.DEFAULT_BOUNDS);
+    const req = try parse_json(
+        arena,
+        "{\"from\":\"procs\",\"select\":[\"job\",\"pid\",\"state\"]}",
+    );
+    const bounds = obs_query.DEFAULT_BOUNDS;
+    const res = try obs_query.execute_json(testing.io, arena, ctx, req, bounds);
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.text, ",0,") == null);
     try testing.expect(std.mem.find(u8, res.text, "1,4242,running") != null);
 
     // Rows from the harness name their scope in the summary line.
-    const header = try file_query.render_toon_bounded(arena, "procs", &.{}, &.{"job"}, 0, 20, 0, false, false, null, .{ .row_source = .harness_jobs });
+    const header = try file_query.render_toon_bounded(
+        arena,
+        "procs",
+        &.{},
+        &.{"job"},
+        0,
+        20,
+        0,
+        false,
+        false,
+        null,
+        .{ .row_source = .harness_jobs },
+    );
     try testing.expect(std.mem.startsWith(
         u8,
         header.text,
