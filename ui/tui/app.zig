@@ -6,6 +6,7 @@ const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
+const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
 const Timeline = client_file.timeline.Timeline;
@@ -17,6 +18,9 @@ pub const PROMPT_BYTES_MAX = 64 << 10;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
 const TOOLS_MODE = status_file.setting_index("tools_mode").?;
+const SANDBOX = status_file.SANDBOX_SETTING;
+const usage_format = client_file.usage_format;
+const BRANCH_BYTES_MAX = 128;
 const MODE_NAMES = status_file.SETTINGS[MODE].values;
 const EFFORT_NAMES = status_file.SETTINGS[EFFORT].values;
 const MODELS_MAX = 4096;
@@ -177,6 +181,13 @@ models_arena: std.heap.ArenaAllocator,
 models: []const wire.ModelInfo = &.{},
 project: wire.SessionCreateParams,
 folder: []const u8,
+cwd: []const u8,
+home: []const u8 = "",
+branch_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
+branch_len: u8 = 0,
+cost_unknown: bool = false,
+raw_cost: ?f64 = null,
+turns: i64 = 0,
 session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 session_len: u8 = 0,
 title_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
@@ -200,15 +211,24 @@ help_overlay: popup.HelpOverlay = .{},
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
+theme_preset: theme.Preset = .targino,
+tools_expanded: bool = false,
 
-pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u8) App {
+pub fn init(
+    gpa: Allocator,
+    project: wire.SessionCreateParams,
+    cwd: []const u8,
+    home: []const u8,
+) App {
     return .{
         .timeline = .init(gpa),
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
         .command_popup = .init(gpa),
         .project = project,
-        .folder = folder,
+        .folder = std.fs.path.basename(cwd),
+        .cwd = cwd,
+        .home = home,
     };
 }
 
@@ -239,6 +259,87 @@ pub fn workflow_text(app: *const App) []const u8 {
 pub fn tools_mode(app: *const App) ToolsMode {
     const name = app.status.value_name(TOOLS_MODE) orelse return .codemode;
     return std.meta.stringToEnum(ToolsMode, name) orelse .codemode;
+}
+
+pub fn sandbox_off(app: *const App) bool {
+    const SandboxVal = enum { on, off };
+    const name = app.status.value_name(SANDBOX) orelse return false;
+    return std.meta.stringToEnum(SandboxVal, name) == .off;
+}
+
+pub fn is_full_mode(app: *const App) bool {
+    return app.status.current[MODE] == @backingInt(status_file.Mode.full);
+}
+
+pub fn branch(app: *const App) []const u8 {
+    return app.branch_bytes[0..app.branch_len];
+}
+
+pub fn cwd_display(app: *const App, buf: []u8) []const u8 {
+    if (app.home.len > 0 and std.mem.startsWith(u8, app.cwd, app.home)) {
+        const rest = app.cwd[app.home.len..];
+        if (rest.len == 0) return "~";
+        if (rest[0] == '/') {
+            return std.mem.print(buf, "~{s}", .{rest}) catch app.cwd;
+        }
+    }
+    return app.cwd;
+}
+
+pub fn provider_name(app: *const App) []const u8 {
+    const provider, _ = std.mem.cutScalar(u8, app.status.model(), '/') orelse return "";
+    return provider;
+}
+
+fn is_subscription_provider(provider: []const u8) bool {
+    const SubProvider = enum {
+        @"claude-subscription",
+        @"openai-chatgpt",
+        @"openai-codex",
+        @"claude-code",
+        antigravity,
+    };
+    return std.meta.stringToEnum(SubProvider, provider) != null;
+}
+
+fn safe_money(buf: *[usage_format.TEXT_MAX]u8, amount: f64) []const u8 {
+    if (!std.math.isFinite(amount) or amount <= 0) return "$0.00";
+    if (amount < 0.005) return "<$0.01";
+    return std.mem.print(buf, "${d:.2}", .{amount}) catch "$0.00";
+}
+
+/// Format cost for the footer: $0.00 before first turn, $X.XX when priced, (sub) or $X.XX (sub)
+/// when unknown on subscription backends; never $?.
+pub fn format_cost(app: *const App, buf: *[usage_format.TEXT_MAX]u8) []const u8 {
+    var money_buf: [usage_format.TEXT_MAX]u8 = undefined;
+    if (app.status.tree_cost) |tree| {
+        if (tree.unknown > 0) {
+            if (tree.total > 0 and std.math.isFinite(tree.total)) {
+                const usd = safe_money(&money_buf, tree.total);
+                return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
+            }
+            return "(sub)";
+        }
+        return safe_money(buf, tree.total);
+    }
+    if (app.cost_unknown) {
+        if (app.raw_cost) |raw| {
+            if (raw > 0 and std.math.isFinite(raw)) {
+                const usd = safe_money(&money_buf, raw);
+                return std.mem.print(buf, "{s} (sub)", .{usd}) catch "(sub)";
+            }
+        }
+        return "(sub)";
+    }
+    if (app.status.effective_cost()) |amount| {
+        return safe_money(buf, amount);
+    }
+    if (is_subscription_provider(app.provider_name()) and
+        (app.turns > 0 or app.status.input > 0 or app.status.output > 0))
+    {
+        return "(sub)";
+    }
+    return "$0.00";
 }
 
 pub fn update_subagent(app: *App, info: wire.SubagentInfo) void {
@@ -353,6 +454,11 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.resume_picker.close();
         app.help_overlay.close();
         app.command_popup.clear_remote();
+        app.tools_expanded = false;
+        app.branch_len = 0;
+        app.cost_unknown = false;
+        app.raw_cost = null;
+        app.turns = 0;
         app.status.usage.select(.quota);
         app.status.clear();
     }
@@ -361,11 +467,12 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
     app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
         const read = try client.call(arena, .@"session/read", .{ .session = id });
-        app.status.set_stats(read.stats);
+        app.apply_session_stats(read.stats);
         app.take_settings(read.settings);
     }
     if (client.serves(.@"settings/read")) try app.read_settings(client, arena);
     if (client.serves(.@"commands/list")) try app.read_commands(client, arena);
+    try app.refresh_vcs(client, arena);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -373,9 +480,17 @@ fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.open(client, arena, created.session.id);
 }
 
+fn apply_setting(app: *App, value: wire.SettingValue) void {
+    app.status.set_setting(value);
+    const ExtraKey = enum { theme };
+    if (std.meta.stringToEnum(ExtraKey, value.key) == .theme) {
+        if (value.value == .string) app.theme_preset = theme.Preset.parse(value.value.string);
+    }
+}
+
 fn take_settings(app: *App, values: []const wire.SettingValue) void {
     for (values[0..@min(values.len, 256)]) |value| {
-        app.status.set_setting(value);
+        app.apply_setting(value);
     }
 }
 
@@ -400,7 +515,10 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
             try app.open(client, arena, app.session());
         } else {
             try app.update_status(arena, update);
-            if (update.type == .@"turn.completed") try app.refresh_stats(client, arena);
+            if (update.type == .@"turn.completed") {
+                try app.refresh_stats(client, arena);
+                try app.refresh_vcs(client, arena);
+            }
         }
         changed = true;
     }
@@ -408,11 +526,33 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
     return changed;
 }
 
+fn apply_session_stats(app: *App, stats: wire.SessionStats) void {
+    app.status.set_stats(stats);
+    app.turns = stats.turns;
+    app.raw_cost = stats.cost;
+    const acct_unknown = if (stats.cost_accounting) |account| account.unknown > 0 else false;
+    const tree_unknown = if (stats.tree_cost) |tree| tree.unknown > 0 else false;
+    app.cost_unknown = acct_unknown or tree_unknown;
+}
+
 // The host may report totals only on request, not in a stats.updated event.
 fn refresh_stats(app: *App, client: *Client, arena: Allocator) Error!void {
     if (!client.serves(.@"session/stats")) return;
     const stats = try client.call(arena, .@"session/stats", .{ .session = app.session() });
-    app.status.set_stats(stats);
+    app.apply_session_stats(stats);
+}
+
+fn refresh_vcs(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"vcs/status") or app.session_len == 0) return;
+    const res = client.call(arena, .@"vcs/status", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
+        error.Remote => return,
+        else => return err,
+    };
+    const len = @min(res.branch.len, app.branch_bytes.len);
+    @memcpy(app.branch_bytes[0..len], res.branch[0..len]);
+    app.branch_len = @intCast(len);
 }
 
 fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
@@ -456,7 +596,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            app.status.set_setting(.{
+            app.apply_setting(.{
                 .key = data.key,
                 .value = data.value,
                 .scope = data.scope.layer(),
@@ -648,6 +788,12 @@ pub fn input(
             else => {},
         }
     }
+    if (key.code == .codepoint and key.codepoint == 'o' and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) app.tools_expanded = !app.tools_expanded;
+        return false;
+    }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
         return false;
@@ -808,7 +954,7 @@ fn resume_input(
 fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
-        .keys = &.{ "thinking", "mode", "tools_mode" },
+        .keys = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" },
     });
     app.take_settings(read.settings);
 }
@@ -923,7 +1069,7 @@ fn settings_input(
 }
 
 test "tui: workflow line formats from subagent info and drops empty parts" {
-    var app = App.init(std.testing.allocator, .{ .root = "/tmp" }, "/tmp");
+    var app = App.init(std.testing.allocator, .{ .root = "/tmp" }, "/tmp", "");
     defer app.deinit();
 
     app.update_subagent(.{

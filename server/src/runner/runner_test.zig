@@ -10539,3 +10539,47 @@ test "runner H26: stream highlights skip plain text and closed-fence trailing pr
         try testing.expectEqual(@as(usize, 3), count(lines, "\"x-ymir/highlight\""));
     }
 }
+
+test "runner: vcs/status returns git branch for a repo session" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "feat/tui-u2" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "Test" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "README.md", .data = "hi\n" });
+    try run_git(arena, fixture.root, &.{ "add", "README.md" });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+
+    const Reply = struct { result: protocol.VcsStatusResult };
+    const raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/status\",\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(raw);
+    const res = (try codec.decode(Reply, arena, raw, null)).result;
+    try testing.expectEqual(protocol.VcsKind.git, res.kind);
+    try testing.expectEqualStrings("feat/tui-u2", res.branch);
+}
