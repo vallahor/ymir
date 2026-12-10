@@ -53,6 +53,7 @@ const query_session = @import("query_session.zig");
 const query_sql = @import("query_sql.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const file_query = @import("../scout/file_query.zig");
+const query_next = @import("../scout/query_next.zig");
 const dep_graph = @import("../scout/dep_graph.zig");
 const git_query = @import("../scout/git_query.zig");
 const obs_query = @import("obs_query.zig");
@@ -2367,8 +2368,16 @@ const VirtualContinueOverrideKey = enum {
 
 const QueryRoute = union(enum) {
     backend: QueryBackend,
+    /// A named `queries={}` batch with a virtual entry: each entry runs as its own query.
+    split_batch: std.json.ObjectMap,
     err: []const u8,
 };
+
+/// The entries that a split `queries={}` batch runs; the same limit as SQL batches.
+const SPLIT_BATCH_MAX: u32 = 16;
+
+/// The root arguments that each entry of a split batch takes when it does not set them.
+const SPLIT_BATCH_INHERITED = [_][]const u8{ "format", "slice", "full", "partial" };
 
 fn active_scout(coordination: *Coordination) ?*scout_tool.Scout {
     if (coordination.scout) |s| return s;
@@ -2498,34 +2507,6 @@ const VirtualArgKey = enum {
     };
 };
 
-fn virtual_arg_key_example(key: VirtualArgKey) []const u8 {
-    return switch (key) {
-        .from => "\"files\"",
-        .path => "\".\"",
-        .paths, .files => "{\".\"}",
-        .where => "{path={contains=\"src\"}}",
-        .select => "{\"path\"}",
-        .group => "{\"path\"}",
-        .agg => "{n={count=\"*\"}}",
-        .order => "\"path\"",
-        .limit => "20",
-        .offset => "0",
-        .grouped => "true",
-        .@"continue", .recall => "r.qid",
-        .to, .pipe => "\"imports\"",
-        .callee => "\"main\"",
-        .rev => "\"HEAD\"",
-        .range => "\"main..HEAD\"",
-        .base => "\"main\"",
-        .staged => "true",
-        .symbol => "\"main\"",
-        .from_line => "1",
-        .to_line => "50",
-        .window => "100",
-        .tail => "20",
-    };
-}
-
 fn validate_virtual_keys(
     arena: Allocator,
     obj: std.json.ObjectMap,
@@ -2537,31 +2518,41 @@ fn validate_virtual_keys(
         if (std.meta.stringToEnum(VirtualArgKey, key) == null) {
             const sug = file_query.suggest_closest_name(key, VirtualArgKey.ALL_NAMES);
             const tbl = if (from_name.len > 0) from_name else "files";
-            const q_tbl = try file_query.quote_lua_string(arena, tbl);
+            const next = try query_next.render_call(
+                arena,
+                try query_next.rename_arg(arena, obj, key, if (sug.len > 0) sug else null),
+            );
             if (sug.len > 0) {
-                const ex = if (std.meta.stringToEnum(VirtualArgKey, sug)) |vk|
-                    virtual_arg_key_example(vk)
-                else
-                    "20";
                 return try arena.print(
                     "Error: query: unknown field '{s}'; did you mean '{s}'?\n" ++
-                        "Next step: query{{from={s}, {s}={s}}}",
-                    .{ key, sug, q_tbl, sug, ex },
+                        "Next step: {s}",
+                    .{ key, sug, next },
                 );
             }
             return try arena.print(
                 "Error: query: unknown field '{s}' on '{s}'.\n" ++
-                    "Next step: query{{from={s}, limit=20}}",
-                .{ key, tbl, q_tbl },
+                    "Next step: {s}",
+                .{ key, tbl, next },
             );
         }
     }
     return null;
 }
 
-fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+/// `key` is the argument of `obj` that named the table (`from`, `to` or `pipe`); the Next
+/// step is `obj` with that argument fixed.
+fn unknown_table_error(
+    arena: Allocator,
+    name: []const u8,
+    obj: std.json.ObjectMap,
+    key: []const u8,
+) Allocator.Error![]const u8 {
     const sug = file_query.suggest_closest_name(name, &ALL_UNIFIED_TABLES);
     if (sug.len > 0) {
+        const next = try query_next.render_call(
+            arena,
+            try query_next.with_arg(arena, obj, key, .{ .string = sug }),
+        );
         return arena.print(
             "Error: query: unknown table '{s}'; did you mean '{s}'?\n" ++
                 "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
@@ -2570,8 +2561,8 @@ fn unknown_table_error(arena: Allocator, name: []const u8) Allocator.Error![]con
                 "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
                 "callers), Git (commits, diff, hunks, blame, status, branches, " ++
                 "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
-                "Next step: query{{from=\"{s}\", limit=20}}",
-            .{ name, sug, sug },
+                "Next step: {s}",
+            .{ name, sug, next },
         );
     }
     return arena.print(
@@ -2693,10 +2684,13 @@ fn classify_batch(
     }
 
     if (saw_virtual) {
-        return .{
-            .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
-                "queries={} batching.\nNext step: query{from=r.qid, to=\"imports\"}",
-        };
+        switch (qval) {
+            .object => |map| return .{ .split_batch = map },
+            else => return .{
+                .err = "Error: query: virtual tables (file/graph/git/obs) do not support " ++
+                    "queries={} batching.\nNext step: query{from=r.qid, to=\"imports\"}",
+            },
+        }
     }
     if (saw_sql and saw_repo) {
         return .{
@@ -2744,7 +2738,7 @@ fn classify_query(
             }
             if (query_sql.is_ymir_entity(fv.string)) return .{ .backend = .sql };
             if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
-            return .{ .err = try unknown_table_error(arena, fv.string) };
+            return .{ .err = try unknown_table_error(arena, fv.string, obj, "from") };
         }
     }
     if (has_repo_dispatch_key(obj)) return .{ .backend = .repo };
@@ -3239,7 +3233,8 @@ fn resolve_pipeline(
         _ = rewritten.swapRemove("pipe");
         try rewritten.put(arena, "from", .{ .string = target });
         const target_backend = classify_entity(target, rewritten) orelse {
-            return .{ .err = try unknown_table_error(arena, target) };
+            const to_key = if (raw_obj.get("to") != null) "to" else "pipe";
+            return .{ .err = try unknown_table_error(arena, target, raw_obj, to_key) };
         };
         try inject_paths_for_backend(arena, &rewritten, target_backend, resolved_paths);
         return .{ .rewritten = rewritten };
@@ -3490,6 +3485,17 @@ fn run_virtual_query(
     };
 
     if (qres.failed) {
+        if (qres.fault) |fault| {
+            // A `continue` query holds only the paging arguments; fix the stored query then.
+            const own = if (raw_obj.get("continue") == null) raw_obj else effective_obj;
+            return .{ .failed = true, .text = try query_next.fault_error(
+                arena,
+                if (from_hint.len > 0) from_hint else "files",
+                own,
+                qres.error_text,
+                fault,
+            ) };
+        }
         const raw_err = if (qres.error_text.len > 0)
             qres.error_text
         else
@@ -3585,6 +3591,103 @@ fn run_virtual_query(
     };
 }
 
+/// The error for `with` on a query that has no `db=`: only SQL queries of a database take
+/// CTEs. The Next step is `obj` without `with`. Null when `obj` may hold `with`.
+fn with_without_db_error(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    root_has_db: bool,
+) Allocator.Error!?[]const u8 {
+    if (obj.get("with") == null) return null;
+    if (root_has_db) return null;
+    if (obj.get("db")) |db| {
+        if (db != .null) return null;
+    }
+    const from = if (obj.get("from")) |f| (if (f == .string) f.string else "") else "";
+    const without_with = try query_next.rename_arg(arena, obj, "with", null);
+    const next = try query_next.render_call(arena, without_with);
+    return try arena.print(
+        "Error: query: with holds SQL CTEs for db= queries only " ++
+            "(with={{name={{from=..., ...}}}}); from={s} does not take it\nNext step: {s}",
+        .{ try file_query.quote_lua_string(arena, from), next },
+    );
+}
+
+/// Runs each entry of a named batch as its own query, in the model's order, and keys the
+/// results by name. An entry may not hold `queries`, so the nesting depth is one.
+fn run_split_batch(
+    coordination: *Coordination,
+    arena: Allocator,
+    root: std.json.ObjectMap,
+    entries: std.json.ObjectMap,
+    stop: ?*const std.atomic.Value(bool),
+    deadline_ms: ?i64,
+) Allocator.Error!catalog_module.Result {
+    if (entries.count() > SPLIT_BATCH_MAX) return .{
+        .failed = true,
+        .text = "Error: query: queries supports at most 16 named sub-queries per call.\n" ++
+            "Next step: split the queries over two query{} calls.",
+    };
+    var out_text: std.Io.Writer.Allocating = .init(arena);
+    var out_json: std.Io.Writer.Allocating = .init(arena);
+    const tw = &out_text.writer;
+    const jw = &out_json.writer;
+    jw.writeAll("{\"queries\":{") catch return error.OutOfMemory;
+    var any_failed = false;
+    var it = entries.iterator();
+    var index: u32 = 0;
+    while (it.next()) |entry| : (index += 1) {
+        const name = entry.key_ptr.*;
+        if (index > 0) {
+            jw.writeByte(',') catch return error.OutOfMemory;
+            tw.writeByte('\n') catch return error.OutOfMemory;
+        }
+        jw.print("{f}:", .{std.json.fmt(name, .{})}) catch return error.OutOfMemory;
+        tw.print("=== {s} ===\n", .{name}) catch return error.OutOfMemory;
+        const sub: catalog_module.Result = blk: {
+            const value = entry.value_ptr.*;
+            if (value != .object) break :blk .{
+                .failed = true,
+                .text = "query: each entry in queries must be an object",
+            };
+            if (value.object.get("queries") != null) break :blk .{
+                .failed = true,
+                .text = "query: an entry in queries may not hold queries",
+            };
+            var merged: std.json.ObjectMap = .empty;
+            for (SPLIT_BATCH_INHERITED) |key| {
+                if (root.get(key)) |v| try merged.put(arena, key, v);
+            }
+            var sub_it = value.object.iterator();
+            while (sub_it.next()) |field| try merged.put(arena, field.key_ptr.*, field.value_ptr.*);
+            const args_json = try serialize_json_object(arena, merged);
+            break :blk try query_with(coordination, arena, args_json, stop, deadline_ms);
+        };
+        if (sub.failed) {
+            any_failed = true;
+            jw.print("{{\"failed\":true,\"text\":{f}}}", .{std.json.fmt(sub.text, .{})}) catch
+                return error.OutOfMemory;
+            tw.print("error: {s}\n", .{sub.text}) catch return error.OutOfMemory;
+        } else {
+            if (sub.details_json.len > 0) {
+                jw.writeAll(sub.details_json) catch return error.OutOfMemory;
+            } else {
+                jw.print("{{\"text\":{f}}}", .{std.json.fmt(sub.text, .{})}) catch
+                    return error.OutOfMemory;
+            }
+            tw.print("{s}\n", .{sub.text}) catch return error.OutOfMemory;
+        }
+    }
+    jw.print("}},\"count\":{d},\"failed\":{},\"text\":{f}}}", .{
+        index, any_failed, std.json.fmt(out_text.written(), .{}),
+    }) catch return error.OutOfMemory;
+    return .{
+        .text = out_text.written(),
+        .details_json = out_json.written(),
+        .failed = any_failed,
+    };
+}
+
 pub fn query_with(
     coordination: *Coordination,
     arena: Allocator,
@@ -3616,6 +3719,10 @@ pub fn query_with(
         .ok => |obj| obj,
         .err => |alias_err| return .{ .failed = true, .text = alias_err },
     };
+    const root_has_db = if (normalized_root.get("db")) |db| db != .null else false;
+    if (try with_without_db_error(arena, normalized_root, false)) |with_err| {
+        return .{ .failed = true, .text = with_err };
+    }
     if (normalized_root.get("queries")) |qval| {
         switch (qval) {
             .object => |map| {
@@ -3623,6 +3730,11 @@ pub fn query_with(
                 var qit = map.iterator();
                 while (qit.next()) |entry| {
                     if (entry.value_ptr.* == .object) {
+                        if (try with_without_db_error(
+                            arena,
+                            entry.value_ptr.object,
+                            root_has_db,
+                        )) |with_err| return .{ .failed = true, .text = with_err };
                         const sub_norm = switch (try query_sql.normalize_top_aliases(
                             arena,
                             entry.value_ptr.object,
@@ -3642,6 +3754,11 @@ pub fn query_with(
                 var norm_arr: std.json.Array = .init(arena);
                 for (arr.items) |item| {
                     if (item == .object) {
+                        if (try with_without_db_error(
+                            arena,
+                            item.object,
+                            root_has_db,
+                        )) |with_err| return .{ .failed = true, .text = with_err };
                         const sub_norm = switch (try query_sql.normalize_top_aliases(
                             arena,
                             item.object,
@@ -3688,6 +3805,14 @@ pub fn query_with(
     const routed = try classify_query(coordination, arena, effective_val.object);
     const backend = switch (routed) {
         .backend => |b| b,
+        .split_batch => |entries| return run_split_batch(
+            coordination,
+            arena,
+            effective_val.object,
+            entries,
+            stop,
+            deadline_ms,
+        ),
         .err => |err_text| return .{ .failed = true, .text = err_text },
     };
 

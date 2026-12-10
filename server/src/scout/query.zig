@@ -1176,6 +1176,8 @@ fn load_tier_parallel(
 pub const Collected = struct {
     sources: []Source,
     partial: bool = false,
+    /// Partial for a cause other than a file over the load bound.
+    non_source_partial: bool = false,
     entries_out: bool = false,
     blocked: bool = false,
 };
@@ -1210,6 +1212,7 @@ pub fn collect_sources(
     return .{
         .sources = sources,
         .partial = scan.partial,
+        .non_source_partial = scan.non_source_partial,
         .entries_out = scan.entries_out,
         .blocked = scan.blocked,
     };

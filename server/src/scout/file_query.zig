@@ -13,6 +13,7 @@ const model_text = @import("../harness/model_text.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const db_read = @import("../runner/db_read.zig");
 const repo_query = @import("repo_query.zig");
+const query_next = @import("query_next.zig");
 
 pub const CellValue = repo_query.CellValue;
 pub const Row = repo_query.Row;
@@ -131,7 +132,12 @@ pub const QueryRequest = struct {
     grouped_output: ?bool = null,
 };
 
+/// Where the rows of a table come from; the summary line names it. Only rows read from files
+/// name a file count; the jobs of the session name that scope.
+pub const RowSource = enum { files, not_files, harness_jobs };
+
 pub const PipelineSpec = struct {
+    row_source: RowSource = .files,
     where: ?JsonValue = null,
     select: []const []const u8 = &.{},
     group: []const []const u8 = &.{},
@@ -153,6 +159,8 @@ pub const QueryResult = struct {
     truncated: bool = false,
     failed: bool = false,
     error_text: []const u8 = "",
+    /// A fault that the caller fixes in the model's own query for the Next step.
+    fault: ?query_next.Fault = null,
 };
 
 pub const DiscoveredFile = struct {
@@ -210,6 +218,7 @@ pub fn execute_json(
         ));
     };
 
+    const path_given = obj.get("path") != null or obj.get("files") != null;
     const path_spec = if (obj.get("path")) |v|
         (if (v == .string and v.string.len > 0) v.string else ".")
     else
@@ -231,7 +240,7 @@ pub fn execute_json(
     else
         null;
 
-    return execute(io, arena, root_dir, .{
+    var result = try execute(io, arena, root_dir, .{
         .table = table,
         .path = path_spec,
         .files = files,
@@ -244,6 +253,47 @@ pub fn execute_json(
         .offset = offset,
         .grouped_output = grouped_output,
     }, bounds);
+    if (!path_given and !result.failed) {
+        // The model gave no scope: name the one the walk used.
+        result.text = try std.fmt.allocPrint(
+            arena,
+            "{s}\nnote: no path; read the {s} files under \".\"",
+            .{ std.mem.trimEnd(u8, result.text, "\n"), table_files(table).scope },
+        );
+    }
+    return result;
+}
+
+/// The files a table reads when it walks a directory, and how a note names them.
+const TableFiles = struct {
+    extensions: []const []const u8,
+    scope: []const u8,
+};
+
+fn table_files(table: FileTable) TableFiles {
+    return switch (table) {
+        .json => .{ .extensions = &.{".json"}, .scope = "*.json" },
+        .jsonl => .{ .extensions = &.{ ".jsonl", ".ndjson" }, .scope = "*.jsonl, *.ndjson" },
+        .sections => .{
+            .extensions = &.{ ".md", ".markdown", ".mdx" },
+            .scope = "*.md, *.markdown, *.mdx",
+        },
+        .zon => .{ .extensions = &.{".zon"}, .scope = "*.zon" },
+        .toml => .{ .extensions = &.{".toml"}, .scope = "*.toml" },
+        .csv => .{ .extensions = &.{".csv"}, .scope = "*.csv" },
+        .env => .{ .extensions = &.{}, .scope = ".env*" },
+    };
+}
+
+/// True when a directory walk for `table` reads the file `name`.
+fn table_reads(table: FileTable, name: []const u8) bool {
+    if (table == .env) return is_env_basename(name);
+    for (table_files(table).extensions) |extension| {
+        if (name.len > extension.len and std.ascii.endsWithIgnoreCase(name, extension)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Executes a typed structured-file virtual table query.
@@ -260,7 +310,7 @@ pub fn execute(
         root_dir,
         req.path,
         req.files,
-        req.table == .env,
+        req.table,
         bounds,
     );
     if (discovered.error_text.len > 0) {
@@ -408,9 +458,11 @@ pub fn discover_files(
     root_dir: Io.Dir,
     path_spec: []const u8,
     explicit_files: []const []const u8,
-    allow_hidden_env: bool,
+    /// A table reads only its own file type in a directory walk; null reads every file.
+    table: ?FileTable,
     bounds: Bounds,
 ) Allocator.Error!DiscoveryResult {
+    const allow_hidden_env = table == .env;
     var out: std.ArrayList(DiscoveredFile) = .empty;
     var total_bytes: usize = 0;
     var truncated = false;
@@ -559,6 +611,8 @@ pub fn discover_files(
         start_dir,
         walk_rel,
         glob_pattern,
+        // A glob names the files itself.
+        if (is_glob) null else table,
         allow_hidden_env,
         &ignore,
         root_levels,
@@ -675,6 +729,7 @@ fn walk_directory(
     dir: Io.Dir,
     rel_dir: []const u8,
     glob_pattern: []const u8,
+    file_table: ?FileTable,
     allow_hidden_env: bool,
     ignore: *Ignore,
     parent_levels: Ignore.Levels,
@@ -746,6 +801,7 @@ fn walk_directory(
                 sub,
                 rel_path,
                 glob_pattern,
+                file_table,
                 allow_hidden_env,
                 ignore,
                 levels,
@@ -759,6 +815,9 @@ fn walk_directory(
         } else if (entry.kind == .file) {
             if (glob_pattern.len > 0 and !repo_query.glob_match(glob_pattern, rel_path)) {
                 continue;
+            }
+            if (file_table) |t| {
+                if (!table_reads(t, name)) continue;
             }
             const data = read_confined_file(
                 io,
@@ -1896,6 +1955,34 @@ pub fn run_pipeline(
     pipe: PipelineSpec,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    // 0. Columns: with rows to read, a `where`, `group` or `order` column that no row has
+    // fails instead of matching nothing.
+    if (raw_rows.len > 0) {
+        const valid = try row_columns(arena, default_columns, raw_rows);
+        var clauses: std.json.ObjectMap = .empty;
+        if (pipe.where) |w| try clauses.put(arena, "where", w);
+        try clauses.put(arena, "group", try string_array(arena, pipe.group));
+        try clauses.put(arena, "order", try string_array(arena, pipe.order));
+        var order_extra: std.ArrayList([]const u8) = .empty;
+        try order_extra.append(arena, "count");
+        try order_extra.appendSlice(arena, try query_next.agg_names(arena, pipe.agg));
+        if (query_next.find_unknown_column(
+            clauses,
+            valid,
+            &.{},
+            order_extra.items,
+            false,
+        )) |fault| {
+            var result = fail_result(try std.fmt.allocPrint(
+                arena,
+                "query: unknown column \"{s}\" in {t} on {s}",
+                .{ fault.name, fault.clause, table_label },
+            ));
+            result.fault = .{ .unknown_column = .{ .column = fault, .valid = valid } };
+            return result;
+        }
+    }
+
     // 1. Filter (`where`)
     var filtered: std.ArrayList(Row) = .empty;
     if (pipe.where) |w| {
@@ -2009,6 +2096,7 @@ pub fn run_pipeline(
         .{
             .inline_bytes_max = bounds.effective_inline_bytes(),
             .body_bytes_max = bounds.effective_body_bytes(),
+            .row_source = pipe.row_source,
         },
     );
 
@@ -2021,6 +2109,27 @@ pub fn run_pipeline(
         .files_scanned = files_scanned,
         .truncated = scan_truncated or end < total or rendered.trimmed,
     };
+}
+
+/// The default columns, then each other key that a row has, in first-seen order.
+fn row_columns(
+    arena: Allocator,
+    default_columns: []const []const u8,
+    rows: []const Row,
+) Allocator.Error![]const []const u8 {
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (default_columns) |name| try names.put(arena, name, {});
+    for (rows) |row| {
+        var it = row.iterator();
+        while (it.next()) |entry| try names.put(arena, entry.key_ptr.*, {});
+    }
+    return names.keys();
+}
+
+fn string_array(arena: Allocator, items: []const []const u8) Allocator.Error!JsonValue {
+    var array: std.json.Array = try .initCapacity(arena, items.len);
+    for (items) |item| array.appendAssumeCapacity(.{ .string = item });
+    return .{ .array = array };
 }
 
 const WhereError = error{UnknownOperator};
@@ -2486,6 +2595,7 @@ pub const RenderOptions = struct {
     inline_bytes_max: usize = 0,
     body_bytes_max: usize = 0,
     qid: []const u8 = "",
+    row_source: RowSource = .files,
 };
 
 pub const RenderResult = struct {
@@ -2553,10 +2663,13 @@ pub fn render_toon_bounded(
     const w = &aw.writer;
 
     // sum: summary line
-    w.print(
-        "summary: {d} {s} rows in {d} files",
-        .{ total, table_label, files_scanned },
-    ) catch return error.OutOfMemory;
+    w.print("summary: {d} {s} rows", .{ total, table_label }) catch return error.OutOfMemory;
+    switch (opts.row_source) {
+        .files => w.print(" in {d} files", .{files_scanned}) catch return error.OutOfMemory,
+        .not_files => {},
+        .harness_jobs => w.writeAll(" of the jobs of this session") catch
+            return error.OutOfMemory,
+    }
     if (truncated) w.writeAll(" (truncated)") catch return error.OutOfMemory;
     w.writeByte('\n') catch return error.OutOfMemory;
 
@@ -2826,7 +2939,7 @@ pub fn suggest_closest_name(input: []const u8, candidates: []const []const u8) [
     return best;
 }
 
-fn edit_distance_ci(a: []const u8, b: []const u8) usize {
+pub fn edit_distance_ci(a: []const u8, b: []const u8) usize {
     var prev: [65]usize = undefined;
     var curr: [65]usize = undefined;
     for (0..b.len + 1) |j| prev[j] = j;
