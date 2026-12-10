@@ -1503,6 +1503,123 @@ test "guide: a gate seen ended with exit 0 is done; a running one verifies nothi
     try testing.expect(!guide.phase.covers("./test.sh src/q"));
 }
 
+test "guide: a background start verifies nothing; its job seen ended with exit 0 does" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const doc_check: Context = .{
+        .io = testing.io,
+        .answer = &.{"Done when: `zig build doc_check`"},
+    };
+    const edit_doc: Call = .{ .name = "edit", .args = "{\"path\":\"docs/how-ymir-works.md\"}" };
+    const start: Call = .{
+        .name = "bash",
+        .args = "{\"command\":\"zig build doc_check\",\"background\":true}",
+        .text = "started background job b1 (pid 7); its output goes to /x\n",
+    };
+    const look = "{\"job\":\"b1\",\"wait\":60}";
+    const running: Call = .{
+        .name = "bash",
+        .args = look,
+        .text = "[job b1 · running · 3 s · whole output: /x]\n",
+    };
+    const ended: Call = .{
+        .name = "bash",
+        .args = look,
+        .text = "[job b1 · exit 0 · 9 s · whole output: /x]\n",
+    };
+    const text = phase_module.TEXT;
+    // The start and a look at the running job: no verification yet.
+    try testing.expectEqualStrings(text.get(.changed), gc_head(gc_line(
+        try turn_batch(&guide, &arena, doc_check, &.{script_of(&.{ edit_doc, start })}),
+    )));
+    _ = try turn_batch(&guide, &arena, doc_check, &.{script_of(&.{running})});
+    try testing.expectEqual(.changed, guide.phase.phase);
+    // A look at a job this session did not start verifies nothing.
+    var other = ended;
+    other.args = "{\"job\":\"b9\",\"wait\":60}";
+    other.text = "[job b9 · exit 0 · 9 s · whole output: /x]\n";
+    _ = try turn_batch(&guide, &arena, doc_check, &.{script_of(&.{other})});
+    try testing.expectEqual(.changed, guide.phase.phase);
+    try testing.expectEqualStrings(PREFIX ++ "Done: zig build doc_check passed after the last " ++
+        "edit of docs/how-ymir-works.md. Next: the steps the request still asks for, then " ++
+        "answer; a wider run repeats a passed check and costs a round trip.", try turn_batch(
+        &guide,
+        &arena,
+        doc_check,
+        &.{script_of(&.{ended})},
+    ));
+    const check: Context = .{ .io = testing.io, .answer = &.{"Done when: `zig build check`"} };
+    // An edit of another file and the check's background start: changed, the edit named.
+    const edit_actor: Call = .{ .name = "edit", .args = "{\"path\":\"src/actor.zig\"}" };
+    var start_check = start;
+    start_check.args = "{\"command\":\"zig build check\",\"background\":true}";
+    start_check.text = "started background job b2 (pid 8); its output goes to /y\n";
+    const changed = try turn_batch(&guide, &arena, check, &.{
+        script_of(&.{ edit_actor, start_check }),
+    });
+    try testing.expectEqualStrings(text.get(.changed), gc_head(gc_line(changed)));
+    try expect_hint_fragment("src/actor.zig", changed);
+    // A foreground command that its limit made a job: no verification either.
+    const promoted: Call = .{
+        .name = "bash",
+        .args = "{\"command\":\"zig build check\"}",
+        .text = "running after 120 s: job b3, 40 lines; the last: building\n",
+    };
+    _ = try turn_batch(&guide, &arena, check, &.{script_of(&.{promoted})});
+    try testing.expectEqual(.changed, guide.phase.phase);
+    var ended_check = ended;
+    ended_check.args = "{\"job\":\"b2\",\"wait\":60}";
+    ended_check.text = "[job b2 · exit 0 · 9 s · whole output: /y]\n";
+    try testing.expectEqualStrings(PREFIX ++ "Done: zig build check passed after the last edit " ++
+        "of src/actor.zig and 1 more. Next: the steps the request still asks for, then answer; " ++
+        "a wider run repeats a passed check and costs a round trip.", try turn_batch(
+        &guide,
+        &arena,
+        check,
+        &.{script_of(&.{ended_check})},
+    ));
+    // A job started before an edit: its pass says nothing of the edit.
+    var start_old = start_check;
+    start_old.text = "started background job b4 (pid 9); its output goes to /z\n";
+    _ = try turn_batch(&guide, &arena, check, &.{script_of(&.{start_old})});
+    _ = try turn_batch(&guide, &arena, check, &.{script_of(&.{edit_doc})});
+    var ended_old = ended;
+    ended_old.args = "{\"job\":\"b4\",\"wait\":60}";
+    ended_old.text = "[job b4 · exit 0 · 9 s · whole output: /z]\n";
+    _ = try turn_batch(&guide, &arena, check, &.{script_of(&.{ended_old})});
+    try testing.expectEqual(.changed, guide.phase.phase);
+}
+
+test "guide: no tests nudge when every changed file is a doc" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const edit_doc: Call = .{ .name = "edit", .args = "{\"path\":\"docs/a.md\"}" };
+    try testing.expectEqualStrings(PREFIX ++ "Changed since the last verification: docs/a.md. " ++
+        "Every changed file is a doc: no tests to run. If the request names a check for them, " ++
+        "run it once; else answer.", try turn_batch(
+        &guide,
+        &arena,
+        context,
+        &.{script_of(&.{edit_doc})},
+    ));
+    // A passing compile check after a doc edit: no C7 tests call.
+    const check: Call = .{ .name = "check", .args = "{\"paths\":[\"docs\"]}" };
+    const after_check = try turn_batch(&guide, &arena, context, &.{script_of(&.{check})});
+    try testing.expect(std.mem.find(u8, after_check, "tests{") == null);
+    try testing.expect(std.mem.find(u8, after_check, "steps{") == null);
+    // A source file among the changes: the tests are due again.
+    const edit_src: Call = .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" };
+    try expect_hint_fragment(
+        "src/a.zig. Next, one call that verifies and reads a failure in the same script:",
+        try turn_batch(&guide, &arena, context, &.{script_of(&.{edit_src})}),
+    );
+}
+
 test "guide: the line after a change holds the filled one-call template; guide off: no line" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

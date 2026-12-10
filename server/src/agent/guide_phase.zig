@@ -57,6 +57,9 @@ pub const FILES_SHOWN = 3;
 pub const CHANGED_MAX = 256;
 /// The start of the source block a failed verification may carry: its paths are no failures.
 pub const CONTEXT_HEAD = "Source at the failures:";
+/// The changed line when every changed file is a doc: no tests cover a doc.
+pub const DOCS_ONLY = "Every changed file is a doc: no tests to run. If the request names a " ++
+    "check for them, run it once; else answer.";
 
 pub const OpKind = enum { other, mutation, verify };
 
@@ -135,6 +138,8 @@ pub const State = struct {
     changed: std.ArrayList([]u8) = .empty,
     /// A change without a known file: no scope covers it.
     unknown: bool = false,
+    /// The file of the last change; empty when a command changed files without an edit.
+    last_path: []u8 = &.{},
     /// A pass covered every change: the next change starts a new list.
     all_verified: bool = false,
     /// The line the last batch got: the same line is not sent again.
@@ -168,6 +173,7 @@ pub const State = struct {
             state.report,
             state.tests_call,
             state.fail_locs,
+            state.last_path,
         }) |text| gpa.free(text);
         for (state.changed.items) |path| gpa.free(path);
         state.changed.deinit(gpa);
@@ -193,6 +199,7 @@ pub const State = struct {
             &state.fail_loc,
             &state.fail_locs,
             &state.report,
+            &state.last_path,
         }) |slot| {
             gpa.free(slot.*);
             slot.* = &.{};
@@ -234,6 +241,7 @@ pub const State = struct {
                 state.mutated = true;
                 state.phase = .changed;
                 if (state.fail_key.len > 0) state.fixed = true;
+                try state.set(&state.last_path, op.path);
                 if (op.path.len == 0) {
                     state.unknown = true;
                 } else if (!contains(state.changed.items, op.path) and
@@ -364,6 +372,8 @@ pub const State = struct {
                     WHY,
                     why_expect,
                 });
+                if (state.done_call.len == 0 and state.docs_only())
+                    return w.print(". {s}", .{DOCS_ONLY});
                 try w.print(". Next, one call that verifies and reads a failure in the same " ++
                     "script:\nlocal r = {s}\nif not r.ok then text(r); text(read{{path=", .{
                     verify,
@@ -391,7 +401,7 @@ pub const State = struct {
             },
             .checked => {
                 try w.print("{s} of ", .{TEXT.get(.checked)});
-                try state.write_files(w);
+                try state.write_recent(w);
                 try w.writeAll(
                     ". If it covers the request, answer; else run the one that does, once.",
                 );
@@ -402,12 +412,30 @@ pub const State = struct {
                 else
                     "a declared check that covers the changed files";
                 try w.print("{s}{s} passed after the last edit of ", .{ TEXT.get(.done), what });
-                try state.write_files(w);
+                try state.write_recent(w);
                 try w.writeAll(". Next: the steps the request still asks for, then answer; a " ++
                     "wider run repeats a passed check and costs a round trip.");
                 if (composite.len > 0) try w.print("\n{s}", .{composite});
             },
         }
+    }
+
+    /// Every changed file is a doc (.md); a change without a known file may be code.
+    pub fn docs_only(state: *const State) bool {
+        if (state.unknown or state.changed.items.len == 0) return false;
+        for (state.changed.items) |path| if (!std.mem.endsWith(u8, path, ".md")) return false;
+        return true;
+    }
+
+    /// The file of the last change, then a count of the other changed files: a line on a pass
+    /// after the last edit names that edit's file, not the first ones of the list.
+    fn write_recent(state: *const State, w: *Writer) Writer.Error!void {
+        if (state.last_path.len == 0) return state.write_files(w);
+        const files = state.changed.items;
+        try w.writeAll(state.last_path);
+        const listed: usize = @intFromBool(contains(files, state.last_path));
+        if (files.len > listed) try w.print(" and {d} more", .{files.len - listed});
+        if (state.unknown) try w.writeAll(", and files a command changed");
     }
 
     /// The changed files: up to FILES_SHOWN, then a count.
@@ -1370,9 +1398,11 @@ test "guide phase: each phase's line names the files, the verification and the f
     for ([_][]const u8{ "a.zig", "c.zig", "d.zig" }) |path|
         try state.step(arena, .{ .kind = .mutation, .path = path });
     try state.step(arena, .{ .kind = .verify, .key = "k" });
-    try testing.expectEqualStrings("A verification passed after the last edit of src/b.zig, " ++
-        "a.zig, c.zig and 1 more. If it covers the request, answer; else run the one that " ++
-        "does, once.", try state.line(arena, ""));
+    try testing.expectEqualStrings("A verification passed after the last edit of d.zig and 3 " ++
+        "more. If it covers the request, answer; else run the one that does, once.", try state.line(
+        arena,
+        "",
+    ));
     try state.read_done(arena, &.{"Plan.\nDone when: `zig build test -Dfilter=b`."});
     try testing.expectEqualStrings("zig build test -Dfilter=b", state.done_call);
     try state.step(arena, .{ .kind = .mutation });

@@ -340,6 +340,8 @@ fn write_c4(w: *Writer, path: []const u8, verify_call: []const u8) Writer.Error!
 }
 
 fn c7(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
+    // No tests cover a doc.
+    if (state.docs_only()) return "";
     // Once per session.
     if (!c7_due(state) or !try once(state, "C7")) return "";
     const tests = named(state);

@@ -67,6 +67,17 @@ runner_runs: u32 = 0,
 single_read_enabled: bool = false,
 /// The previous batch was a read-only call with one read op.
 prev_single_read: bool = false,
+/// The background jobs this session started, up to JOBS_MAX: a look that sees one end is the
+/// verification of its command.
+jobs: std.ArrayList(Job) = .empty,
+
+/// A background job of the session: its number (b1: 1) and its command.
+const Job = struct {
+    number: u32,
+    command: []u8,
+    /// An edit ran after its start: its pass says nothing of that edit.
+    stale: bool = false,
+};
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -134,6 +145,8 @@ pub const TEST_LINES_MAX = 400;
 /// The most calls of one batch, test files remembered and edit{find=...} files remembered.
 pub const CALLS_MAX = 256;
 pub const TRACKED_MAX = 256;
+/// The background jobs remembered: a job past it never verifies.
+pub const JOBS_MAX = 64;
 const TEST_BYTES_MAX = 4 * 1024 * 1024;
 
 pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
@@ -269,6 +282,8 @@ pub fn deinit(guide: *Guide) void {
     }) |text| gpa.free(text);
     free_list(gpa, &guide.tests_read);
     free_list(gpa, &guide.rw_files);
+    for (guide.jobs.items) |job| gpa.free(job.command);
+    guide.jobs.deinit(gpa);
     guide.route.deinit(gpa);
     guide.phase.deinit();
     guide.* = undefined;
@@ -1142,7 +1157,9 @@ fn ops_of(
                     if (std.mem.find(u8, nested.args, helpers.GATE_MARK) != null) {
                         gate = true;
                         op = .{ .shell = true };
-                    } else if (gate and std.mem.find(u8, nested.args, "\"job\"") != null) {
+                    } else if (!gate or std.mem.find(u8, nested.args, "\"job\"") == null) {
+                        op = try guide.job_op(arena, context, nested, op);
+                    } else {
                         const ended = std.mem.find(u8, nested.text, " · exit 0 · ") != null;
                         // Still running.
                         if (!nested.failed and !ended) op = .{ .shell = true } else op = .{
@@ -1160,18 +1177,91 @@ fn ops_of(
                         };
                     }
                 }
+                guide.stale_jobs(op);
                 try ops.append(arena, op);
             }
             continue;
         }
         var op = try guide.operation(arena, context, call);
+        if (tool_of(call) == .bash) op = try guide.job_op(arena, context, call, op);
         if (op.failed) {
             op.loc = loc;
             op.locs = found.locs;
         }
+        guide.stale_jobs(op);
         try ops.append(arena, op);
     }
     return ops;
+}
+
+/// A bash call's role when it starts a background job or looks at one. A start (also a
+/// foreground command its time limit made a job) and a look at a running job verify nothing.
+/// A look that sees a job of this session end is the verification of the job's command,
+/// unless an edit ran after the job started.
+fn job_op(
+    guide: *Guide,
+    arena: Allocator,
+    context: Context,
+    call: Call,
+    op: phase_module.Op,
+) error{OutOfMemory}!phase_module.Op {
+    const args = parse(arena, call.args) orelse return op;
+    const started = job_number(call.text, "started background job ") orelse
+        job_number(call.text, "running after ");
+    if (started) |number| {
+        try guide.add_job(number, text_of(args, "command"));
+        return .{ .shell = op.shell };
+    }
+    if (bool_of(args, "background")) return .{ .shell = op.shell };
+    const id = text_of(args, "job");
+    if (id.len == 0) return op;
+    const number = job_id(id) orelse return .{};
+    const index = for (guide.jobs.items, 0..) |job, index| {
+        if (job.number == number) break index;
+    } else return .{};
+    // A running, cancelled or timed out job: no exit to judge.
+    if (std.mem.find(u8, call.text, " · exit ") == null) return .{ .shell = true };
+    const job = guide.jobs.orderedRemove(index);
+    defer guide.gpa.free(job.command);
+    if (job.stale) return .{ .shell = true };
+    const job_args = try std.json.Stringify.valueAlloc(arena, .{ .command = job.command }, .{});
+    var ended = try phase_module.op_of(arena, context.cwd, "bash", job_args, call.failed);
+    if (ended.kind != .verify) return .{ .shell = true };
+    // The key and the scope are in the arena already; the command is freed below.
+    ended.text = try arena.dupe(u8, job.command);
+    ended.shell = true;
+    ended.loc = op.loc;
+    ended.locs = op.locs;
+    return ended;
+}
+
+fn add_job(guide: *Guide, number: u32, command: []const u8) error{OutOfMemory}!void {
+    if (guide.jobs.items.len == JOBS_MAX) return;
+    const copy = try guide.gpa.dupe(u8, command);
+    errdefer guide.gpa.free(copy);
+    try guide.jobs.append(guide.gpa, .{ .number = number, .command = copy });
+}
+
+/// A change makes every job started before it stale.
+fn stale_jobs(guide: *Guide, op: phase_module.Op) void {
+    if (op.kind != .mutation) return;
+    for (guide.jobs.items) |*job| job.stale = true;
+}
+
+/// The job number in the first line of `text` when it starts with `head`: "job b7" gives 7.
+fn job_number(text: []const u8, head: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, text, head)) return null;
+    const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    const at = std.mem.find(u8, line, "job b") orelse return null;
+    const digits = line[at + "job b".len ..];
+    const end = std.mem.findNone(u8, digits, "0123456789") orelse digits.len;
+    return std.fmt.parseInt(u32, digits[0..end], 10) catch null;
+}
+
+/// The number of a job id: "b7" gives 7; null for another form.
+fn job_id(id: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, id, "b")) return null;
+    return std.fmt.parseInt(u32, id[1..], 10) catch null;
 }
 
 /// The project declares its checks: .ymir/checks.json is in the working folder.
