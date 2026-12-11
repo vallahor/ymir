@@ -1681,16 +1681,74 @@ const Backend = struct {
         c.SDL_DestroyTexture(@ptrCast(@alignCast(handle)));
     }
 
+    fn atlas_tint(b: *Backend, rgba: Rgba) Backend.Error!void {
+        if (std.meta.eql(b.tint, rgba)) return;
+        if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
+            return sdl_error("SDL_SetTextureColorMod");
+        if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
+            return sdl_error("SDL_SetTextureAlphaMod");
+        if (b.calls) |calls| calls.tint += 2;
+        b.tint = rgba;
+    }
+
+    /// The glyphs of a text run as one geometry draw from the atlas: a quad per glyph, one
+    /// atlas pixel per physical pixel. A geometry draw takes its color from the vertices, not
+    /// from the texture tint: each vertex has the tint that `image` gives the atlas.
+    pub fn glyphs(b: *Backend, items: []const paint.Glyph, rgba: Rgba) Backend.Error!void {
+        assert(items.len <= paint.GLYPH_BATCH_MAX);
+        if (items.len == 0) return;
+        // The software renderer draws each quad as a texture copy and sets the atlas tint to
+        // the vertex color (SDL_SW_RenderGeometryRaw in SDL_render.c). Set the same tint first,
+        // so that `b.tint` stays the tint of the atlas on every renderer.
+        try b.atlas_tint(rgba);
+        // SDL_SetTextureColorMod and SDL_SetTextureAlphaMod store the same quotients.
+        const tint: c.SDL_FColor = .{
+            .r = @as(f32, @floatFromInt(rgba.r)) / 255.0,
+            .g = @as(f32, @floatFromInt(rgba.g)) / 255.0,
+            .b = @as(f32, @floatFromInt(rgba.b)) / 255.0,
+            .a = @as(f32, @floatFromInt(rgba.a)) / 255.0,
+        };
+        var vertices: [paint.GLYPH_BATCH_MAX * 4]c.SDL_Vertex = undefined;
+        var indices: [paint.GLYPH_BATCH_MAX * 6]c_int = undefined;
+        const side: f32 = @floatFromInt(font.ATLAS_SIDE);
+        for (items, 0..) |item, index| {
+            const left: f32 = @floatFromInt(item.target.x);
+            const top: f32 = @floatFromInt(item.target.y);
+            const right: f32 = @floatFromInt(item.target.x + item.target.width);
+            const bottom: f32 = @floatFromInt(item.target.y + item.target.height);
+            const area_left = @as(f32, @floatFromInt(item.area.x)) / side;
+            const area_top = @as(f32, @floatFromInt(item.area.y)) / side;
+            const area_right = @as(f32, @floatFromInt(item.area.x + item.area.width)) / side;
+            const area_bottom = @as(f32, @floatFromInt(item.area.y + item.area.height)) / side;
+            vertices[index * 4 ..][0..4].* = .{
+                vertex(left, top, area_left, area_top, tint),
+                vertex(right, top, area_right, area_top, tint),
+                vertex(right, bottom, area_right, area_bottom, tint),
+                vertex(left, bottom, area_left, area_bottom, tint),
+            };
+            const base: c_int = @intCast(index * 4);
+            indices[index * 6 ..][0..6].* = .{ base, base + 1, base + 2, base, base + 2, base + 3 };
+        }
+        const vertex_count: c_int = @intCast(items.len * 4);
+        const index_count: c_int = @intCast(items.len * 6);
+        if (!c.SDL_RenderGeometry(
+            b.renderer,
+            b.atlas,
+            &vertices,
+            vertex_count,
+            &indices,
+            index_count,
+        )) {
+            // The caller can discard the failed frame and retry on a valid device.
+            log.warn("SDL_RenderGeometry: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlFailed;
+        }
+        if (b.calls) |calls| calls.geometry += 1;
+    }
+
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
-        if (!std.meta.eql(b.tint, rgba)) {
-            if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
-                return sdl_error("SDL_SetTextureColorMod");
-            if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
-                return sdl_error("SDL_SetTextureAlphaMod");
-            if (b.calls) |calls| calls.tint += 2;
-            b.tint = rgba;
-        }
+        try b.atlas_tint(rgba);
         const from: c.SDL_FRect = .{
             .x = @floatFromInt(source.x),
             .y = @floatFromInt(source.y),
@@ -1705,6 +1763,10 @@ const Backend = struct {
         if (b.calls) |calls| calls.texture += 1;
     }
 };
+
+fn vertex(x: f32, y: f32, u: f32, v: f32, tint: c.SDL_FColor) c.SDL_Vertex {
+    return .{ .position = .{ .x = x, .y = y }, .color = tint, .tex_coord = .{ .x = u, .y = v } };
+}
 
 /// The crop of a ready image in its source pixels; null when the image cannot draw.
 fn source_crop(

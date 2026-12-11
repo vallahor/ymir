@@ -2,7 +2,8 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const Rgba = ymui.command.Rgba;
-const Rect = @import("paint.zig").PixelRect;
+const paint = @import("paint.zig");
+const Rect = paint.PixelRect;
 const Area = @import("font.zig").Area;
 const ScrollCache = @import("scroll.zig").Cache;
 const Shadow = @import("toast_shadow.zig").Shape;
@@ -205,16 +206,33 @@ pub fn replay(
 ) @TypeOf(backend.*).Error!void {
     std.debug.assert(!list.overflow);
     const s = list.storage;
+    // Consecutive atlas images of one color (the glyphs of a text run) draw in one call.
+    const batch = @hasDecl(@TypeOf(backend.*), "glyphs");
+    var glyphs: [paint.GLYPH_BATCH_MAX]paint.Glyph = undefined;
+    var glyph_count: u32 = 0;
+    var glyph_rgba: Rgba = .{};
     for (s.ink[0..list.op_count], 0..) |ink, i| {
         const hit = ink.intersect(region);
         if (hit.is_empty()) continue;
+        if (batch and glyph_count > 0) {
+            const joins = s.primitive[i] == .image and std.meta.eql(s.rgba[i], glyph_rgba) and
+                glyph_count < glyphs.len;
+            if (!joins) {
+                try backend.glyphs(glyphs[0..glyph_count], glyph_rgba);
+                glyph_count = 0;
+            }
+        }
         switch (s.primitive[i]) {
             .fill => {
                 try backend.fill(hit, s.rgba[i]);
                 stats.replay_fills += 1;
             },
             .image => |source| {
-                try backend.image(crop(source, ink, hit), hit, s.rgba[i]);
+                if (batch) {
+                    glyphs[glyph_count] = .{ .area = crop(source, ink, hit), .target = hit };
+                    glyph_count += 1;
+                    glyph_rgba = s.rgba[i];
+                } else try backend.image(crop(source, ink, hit), hit, s.rgba[i]);
                 stats.replay_images += 1;
             },
             .shadow => |shape| {
@@ -232,6 +250,7 @@ pub fn replay(
         }
         stats.replay_bounds = if (stats.replay_bounds) |r| join(r, hit) else hit;
     }
+    if (batch and glyph_count > 0) try backend.glyphs(glyphs[0..glyph_count], glyph_rgba);
 }
 
 fn join(a: Rect, b: Rect) Rect {

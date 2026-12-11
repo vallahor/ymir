@@ -47,6 +47,7 @@ const Totals = struct {
     total_tiles: u64 = 0,
     repaint_pixels: u64 = 0,
     texture_calls: u64 = 0,
+    geometry_calls: u64 = 0,
     fill_calls: u64 = 0,
     flush_calls: u64 = 0,
     fallbacks: u32 = 0,
@@ -114,7 +115,7 @@ fn report(out: *std.Io.Writer, scenario: Scenario, mode: Mode, t: Totals) !void 
     const n: f64 = @floatFromInt(t.frames);
     const ms = 1.0 / 1_000_000.0;
     try out.print("{t:<10} {t:<6} cpu_ms={d:.3} paint_ms={d:.3} delivered={d}/{d}" ++
-        " composites={d} dirty_tiles={d:.1}/{d:.0} repaint_px={d:.0} texture={d:.1}" ++
+        " composites={d} dirty_tiles={d:.1}/{d:.0} repaint_px={d:.0} texture={d:.1} geometry={d:.1}" ++
         " fill={d:.1} flush={d:.1} fallback={d} pixels={x:0>16}\n", .{
         scenario,
         mode,
@@ -127,6 +128,7 @@ fn report(out: *std.Io.Writer, scenario: Scenario, mode: Mode, t: Totals) !void 
         @as(f64, @floatFromInt(t.total_tiles)) / n,
         @as(f64, @floatFromInt(t.repaint_pixels)) / n,
         @as(f64, @floatFromInt(t.texture_calls)) / n,
+        @as(f64, @floatFromInt(t.geometry_calls)) / n,
         @as(f64, @floatFromInt(t.fill_calls)) / n,
         @as(f64, @floatFromInt(t.flush_calls)) / n,
         t.fallbacks,
@@ -257,6 +259,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, options: Run) !Totals {
         totals.total_tiles += if (options.mode == .full) 0 else work.total_tiles;
         totals.repaint_pixels += if (options.mode == .full) full_pixels() else work.repaint_pixels;
         totals.texture_calls += calls.texture;
+        totals.geometry_calls += calls.geometry;
         totals.fill_calls += calls.fill;
         totals.flush_calls += calls.flush;
         totals.fallbacks += @intFromBool(work.fallback);

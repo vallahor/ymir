@@ -22,13 +22,15 @@ pub const Calls = struct {
     clip: u32 = 0,
     flush: u32 = 0,
     texture: u32 = 0,
+    /// Geometry draws: each one draws the glyphs of a text run.
+    geometry: u32 = 0,
     tint: u32 = 0,
     upload: u32 = 0,
     upload_rgba_bytes: u64 = 0,
 
     pub fn total(calls: Calls) u32 {
         return calls.clear + calls.draw_color + calls.fill + calls.clip + calls.flush +
-            calls.texture + calls.tint + calls.upload;
+            calls.texture + calls.geometry + calls.tint + calls.upload;
     }
 };
 

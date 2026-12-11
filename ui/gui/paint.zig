@@ -544,13 +544,20 @@ pub fn source_rect(size: ImageStore.Dimensions, uv: Rect) ?Rect {
     };
 }
 
+/// The glyphs that one backend call can draw.
+pub const GLYPH_BATCH_MAX = 128;
+
+/// One atlas area drawn one atlas pixel per physical pixel.
+pub const Glyph = struct { area: font.Area, target: PixelRect };
+
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
 /// `clip(?PixelRect)`, `upload(*const font.Atlas, font.Area)` (the atlas area changed),
 /// `image(font.Area, PixelRect, Rgba)` (an atlas area as coverage in the color), `flush()`
 /// (draw every image sent so far) and an `Error` set. An image comes after the upload of every
 /// atlas change before it. When the atlas starts empty in a frame (more glyphs than it holds),
 /// `flush` comes before the upload of the empty atlas, so the images sent before it draw from
-/// the pixels they were sent with.
+/// the pixels they were sent with. A backend with `glyphs([]const Glyph, Rgba)` gets the glyphs
+/// of a text run in one call, at most GLYPH_BATCH_MAX at a time.
 pub fn paint(
     frame: *const Frame,
     backend: anytype,
@@ -1026,8 +1033,11 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        const GLYPH_BATCH_MAX = 128;
-        const QueuedGlyph = struct { area: font.Area, target: PixelRect };
+        fn draw_glyphs(p: *P, glyphs: []const Glyph, color: Rgba) Error!void {
+            assert(glyphs.len <= GLYPH_BATCH_MAX);
+            if (@hasDecl(Backend, "glyphs")) return p.backend.glyphs(glyphs, color);
+            for (glyphs) |item| try p.backend.image(item.area, item.target, color);
+        }
 
         fn paint_placed_slice(
             p: *P,
@@ -1101,7 +1111,7 @@ pub fn Painter(comptime Backend: type) type {
                 }
             }
             const atlas = p.resources.atlas;
-            var queued: [GLYPH_BATCH_MAX]QueuedGlyph = undefined;
+            var queued: [GLYPH_BATCH_MAX]Glyph = undefined;
             var queued_len: usize = 0;
             const gen_before = atlas.coverage_generation;
             var reset = false;
@@ -1128,10 +1138,7 @@ pub fn Painter(comptime Backend: type) type {
             if (!reset) {
                 if (queued_len == 0) return;
                 try p.upload();
-                for (queued[0..queued_len]) |item| {
-                    try p.backend.image(item.area, item.target, color);
-                }
-                return;
+                return p.draw_glyphs(queued[0..queued_len], color);
             }
             // The atlas reset mid-batch, clearing earlier batch slots before they uploaded.
             // Re-resolve the whole batch in the freshly cleared atlas, then flush and upload once.
@@ -1161,10 +1168,7 @@ pub fn Painter(comptime Backend: type) type {
             if (!second_reset) {
                 if (queued_len == 0) return;
                 try p.upload();
-                for (queued[0..queued_len]) |item| {
-                    try p.backend.image(item.area, item.target, color);
-                }
-                return;
+                return p.draw_glyphs(queued[0..queued_len], color);
             }
             for (batch) |placed| {
                 const pen = font.GlyphPen.at(left + placed.x);
