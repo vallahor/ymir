@@ -59,6 +59,8 @@ const Run = run_module.Run;
 
 db: db_module.Db,
 planner_db: db_module.Db,
+/// The state folder's ymir.db that db{} and query{db=} read; null: this run has none.
+ymir_db: ?db_module.Db = null,
 session_db: []const u8 = "",
 root: []const u8 = "",
 global_settings: ?[]const u8 = null,
@@ -4550,6 +4552,7 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .peer_resolver = coordinator.peer_resolver,
         .project_id = coordinator.project_id,
         .backlog_project = coordinator.backlog_project,
+        .ymir = coordinator.ymir_db,
     };
 }
 

@@ -231,7 +231,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
 
-    .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|id|path (project), sql:string, args?:any[], " ++
+    .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|\"ymir\"|id|path (project), " ++
+        "sql:string, args?:any[], " ++
         "limit?:integer (200, max 2000), schema?:boolean} -> {columns, rows={{col=value}}, " ++
         "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
         "id opens its session.db, also another session's unless its settings lock it. Tables " ++
@@ -239,6 +240,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "session tree (your session and its runs): run, event, mail, kv, run_result, " ++
         "run_test, run_summary and planner tables read through views of it; other tables of " ++
         "project.db and planner.db, main.<table> and EXPLAIN are refused (use query{}). " ++
+        "ymir is the state folder's ymir.db: kv (the values as text), model_price, and the " ++
+        "queue, ask_log and usage_ledger rows of your session tree. " ++
         "Cells past 4000 bytes are cut. tostring gives a tab table. schema=true (no sql): " ++
         "every table with its columns and the project's db notes (.ymir/notes.json); rows " ++
         "{table, columns, note}." },

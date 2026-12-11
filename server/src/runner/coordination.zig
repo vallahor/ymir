@@ -208,6 +208,7 @@ pub fn open(
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
+            .ymir_db = ymir_db,
             .session_db = options.session_db,
             .root = options.root,
             .global_settings = options.global_settings,
@@ -18663,7 +18664,8 @@ test "query reference: database classification by file" {
     );
     try testing.expect(copied.failed);
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file of this project or checkout",
+        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+            "\"session\", a session or run id, or a .db file in this checkout",
         copied.text,
     );
     for ([_][]const u8{ "two.db", "two_link.db" }) |name| {
@@ -18674,7 +18676,8 @@ test "query reference: database classification by file" {
         const want = if (std.mem.eql(u8, name, "two_link.db"))
             "is locked by its session settings (cross_read)"
         else
-            "not a readable SQLite file of this project or checkout";
+            "not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+                "\"session\", a session or run id, or a .db file in this checkout";
         const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
             std.debug.print("{s}: {s}\n", .{ name, result.text });

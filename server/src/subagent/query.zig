@@ -902,7 +902,13 @@ pub const Place = struct {
     project_id: []const u8 = "",
     /// Project key for planner.db backlog/request rows; empty falls back to `peer_root`.
     backlog_project: []const u8 = "",
+    /// The state folder's ymir.db, as the server opened it; null: this run has none.
+    ymir: ?sqlite.Db = null,
 };
+
+/// The databases that db{} and query{db=} read by name. Another name is a session or run id,
+/// or the path of a .db file.
+pub const NamedDb = enum { project, planner, session, ymir };
 
 pub const ROWS_MAX = 200;
 const FIELDS_MAX = 64;

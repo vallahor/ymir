@@ -1989,10 +1989,12 @@ fn powershell_fallback(
             const prefix = try arena.print("{s}/", .{std.mem.trimEnd(u8, normalized, "/")});
             if (!home_reference and !std.mem.endsWith(u8, low[0..at], prefix)) continue;
             const in_home = try arena.print("/home{s}", .{target});
-            if (try bash.state_name(arena, "/home", in_home)) |name| {
+            if (try bash.state_name(arena, "/home", in_home)) |file| {
                 return .{
                     .rule = HARD_LOCK,
-                    .why = try arena.print("touches {s}{s}", .{ name, bash.STATE_HINT }),
+                    .why = try arena.print("touches {s}{s}", .{
+                        try file.text(arena), file.hint(),
+                    }),
                     .lock = true,
                 };
             }
@@ -2043,7 +2045,6 @@ fn path_lock(
     const home = try bash.lock_path(arena, home_path);
     const secret = try secret_name(arena, home, low);
     const state = try bash.state_name(arena, home, low);
-    const hint = bash.STATE_HINT;
     const write = item.kind == .file_write;
     switch (class) {
         .read => {
@@ -2051,8 +2052,10 @@ fn path_lock(
                 .text = try std.mem.concat(arena, u8, &.{ "reads ", name }),
                 .rule = SECRETS_READ,
             };
-            if (state) |name| return .{
-                .text = try std.mem.concat(arena, u8, &.{ "reads ", name, hint }),
+            if (state) |file| return .{
+                .text = try std.mem.concat(arena, u8, &.{
+                    "reads ", try file.text(arena), file.hint(),
+                }),
                 .rule = HARD_LOCK,
             };
             return null;
@@ -2060,7 +2063,7 @@ fn path_lock(
         .write => {
             const secrets = rules.env_file(low) or secret != null;
             const name = if (rules.env_file(low)) ".env*" else secret orelse
-                settings_name(low) orelse state orelse return null;
+                settings_name(low) orelse if (state) |file| try file.text(arena) else return null;
             return .{
                 .text = try std.mem.concat(arena, u8, &.{ "writes to ", name }),
                 .rule = if (secrets) SECRETS_WRITE else STATE_WRITE,
@@ -2071,8 +2074,10 @@ fn path_lock(
                 .text = try std.mem.concat(arena, u8, &.{ "touches ", name }),
                 .rule = if (write) SECRETS_WRITE else SECRETS_READ,
             };
-            if (state) |name| return .{
-                .text = try std.mem.concat(arena, u8, &.{ "touches ", name, hint }),
+            if (state) |file| return .{
+                .text = try std.mem.concat(arena, u8, &.{
+                    "touches ", try file.text(arena), file.hint(),
+                }),
                 .rule = if (write) STATE_WRITE else HARD_LOCK,
             };
             if (!write) return null;

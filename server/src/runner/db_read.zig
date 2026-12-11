@@ -104,7 +104,7 @@ pub const Notes = struct {
         const path = switch (target) {
             .project => notes.project_path,
             .planner => notes.planner_path,
-            .cross_project => return &.{},
+            .cross_project, .ymir => return &.{},
             .session => |session| session.path,
             .external => |file| file,
         };
@@ -149,7 +149,9 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
     const why = switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         error.BadArguments => "bad arguments; give a SELECT or schema=true to db{}",
-        error.UnregisteredFile => "not a readable SQLite file of this project or checkout",
+        error.UnregisteredFile => "not a readable SQLite file; db{} reads name=\"project\", " ++
+            "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in " ++
+            "this checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
         error.Authorization, error.ReadOnly => "only one SELECT (or a read-only PRAGMA such as " ++
@@ -229,8 +231,13 @@ const Target = union(enum) {
     planner,
     cross_project: ProjectTarget,
     session: SessionTarget,
+    /// The state folder's ymir.db: the handle that `Query.Place.ymir` holds.
+    ymir: sqlite.Db,
     external: []const u8,
 };
+
+/// The refusal of the state database in a run that has none.
+const NO_STATE_DB: Result = .{ .text = "db: this run has no ymir.db", .failed = true };
 
 fn place_with_io(place: Query.Place, io: std.Io) Query.Place {
     var out = place;
@@ -266,7 +273,7 @@ fn t12_refusal(place: Query.Place, arena: Allocator, name: []const u8) Error!Res
     return .{
         .text = try arena.print(
             "db: no session or run {s} in {s} or in another project of this machine " ++
-                "(names: project, session, planner, an id, or a .db path)",
+                "(names: project, session, planner, ymir, an id, or a .db path)",
             .{ try quoted(arena, name), local },
         ),
         .failed = true,
@@ -508,26 +515,35 @@ fn target_of(
     name: []const u8,
     project_hint: []const u8,
 ) Error!union(enum) { target: Target, locked: peer.LockedBy, refused: Result } {
-    if (name.len == 0 or std.mem.eql(u8, name, "project")) {
-        if (project_hint.len > 0) {
-            return switch (try admit_cross_project(place, io, arena, .project, project_hint)) {
+    const named: ?Query.NamedDb = if (name.len == 0)
+        .project
+    else
+        std.meta.stringToEnum(Query.NamedDb, name);
+    if (named) |database| switch (database) {
+        .project, .planner => {
+            const kind: ScopedKind = if (database == .planner) .planner else .project;
+            if (project_hint.len == 0) {
+                return .{ .target = if (kind == .planner) .planner else .project };
+            }
+            return switch (try admit_cross_project(place, io, arena, kind, project_hint)) {
                 .target => |pt| .{ .target = .{ .cross_project = pt } },
                 .refused => |res| .{ .refused = res },
             };
-        }
-        return .{ .target = .project };
-    }
-    if (std.mem.eql(u8, name, "planner")) {
-        if (project_hint.len > 0) {
-            return switch (try admit_cross_project(place, io, arena, .planner, project_hint)) {
-                .target => |pt| .{ .target = .{ .cross_project = pt } },
-                .refused => |res| .{ .refused = res },
-            };
-        }
-        return .{ .target = .planner };
-    }
+        },
+        .ymir => {
+            // The state folder has one ymir.db for every project.
+            if (project_hint.len > 0) return error.UnregisteredFile;
+            const state = place.ymir orelse return .{ .refused = NO_STATE_DB };
+            return .{ .target = .{ .ymir = state } };
+        },
+        // The caller's own session: the session admission below resolves it.
+        .session => {},
+    };
     if (std.ascii.endsWithIgnoreCase(name, ".db")) {
         if (project_hint.len > 0) return error.UnregisteredFile;
+        if (try state_file(place, io, arena, name)) |state| {
+            return .{ .target = .{ .ymir = state } };
+        }
         return .{ .target = .{ .external = try external_path(arena, place.caller.cwd, name) } };
     }
     return switch (try admit_session_with_project(place, io, arena, "db", name, project_hint)) {
@@ -535,6 +551,34 @@ fn target_of(
         .locked => |layer| .{ .locked = layer },
         .refused => |res| .{ .refused = res },
     };
+}
+
+/// The state folder's ymir.db when `name` is a path of that file. Null: another file.
+fn state_file(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    name: []const u8,
+) Error!?sqlite.Db {
+    const state = place.ymir orelse return null;
+    const registered = state.filename();
+    if (registered.len == 0) return null;
+    if (std.mem.findScalar(u8, name, 0) != null) return null;
+    const path = std.fs.path;
+    if (!path.isAbsolute(name) and !path.isAbsolute(place.caller.cwd)) return null;
+    const parts: []const []const u8 = if (path.isAbsolute(name))
+        &.{name}
+    else
+        &.{ place.caller.cwd, name };
+    const paths = [_][]const u8{ try path.resolveAlloc(arena, parts), registered };
+    var files: [paths.len][]const u8 = undefined;
+    for (paths, &files) |given, *file| {
+        file.* = canonical_path(io, arena, given) catch |err| switch (err) {
+            error.UnregisteredFile => return null,
+            else => |rest| return rest,
+        };
+    }
+    return if (std.mem.eql(u8, files[0], files[1])) state else null;
 }
 
 // Accept only checkout paths. Screen both the request and the resolved path before opening.
@@ -608,7 +652,12 @@ fn open_file(io: std.Io, arena: Allocator, path: []const u8) Error!sqlite.Db {
     return connection;
 }
 
-const Rule = struct { name: []const u8, predicate: []const u8 = "1" };
+const Rule = struct {
+    name: []const u8,
+    predicate: []const u8 = "1",
+    /// The select list of the copy. Null: every readable column as it is.
+    columns: ?[]const u8 = null,
+};
 const IN_TREE = " IN (SELECT id FROM temp.ymir_scope)";
 const IN_PLAN = " IN (SELECT id FROM temp.ymir_plans)";
 const PROJECT_RULES: []const Rule = &.{
@@ -643,6 +692,16 @@ const PLANNER_RULES: []const Rule = &.{
     .{ .name = "entry", .predicate = "plan" ++ IN_PLAN },
     .{ .name = "run_verdict", .predicate = "author" ++ IN_TREE },
     .{ .name = "plan_seq" },
+};
+/// The tables of the state folder's ymir.db that db{} shows. kv values are stored as BLOBs
+/// and hold text: the copy gives them as text. queue_image (image bytes) stays out.
+const YMIR_RULES: []const Rule = &.{
+    .{ .name = "kv", .columns = "key, CAST(value AS TEXT) AS value, at" },
+    .{ .name = "queue", .predicate = "session" ++ IN_TREE },
+    .{ .name = "ask_log", .predicate = "session" ++ IN_TREE },
+    .{ .name = "model_price" },
+    .{ .name = "usage_ledger", .predicate = "session_id" ++ IN_TREE ++
+        " OR root_session_id" ++ IN_TREE ++ " OR run_id" ++ IN_TREE },
 };
 const SESSION_TABLES: []const []const u8 = &.{
     "agent_message", "provider_request", "setting", "policy_event", "meta", "event",
@@ -708,6 +767,25 @@ fn snapshot(
     if (kind == .planner) try connection.exec("DETACH DATABASE source");
     try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
         "DROP TABLE temp.ymir_plans");
+}
+
+/// Copies the caller's view of the state folder's ymir.db (`state`) into `connection`.
+fn snapshot_state(
+    connection: sqlite.Db,
+    place: Query.Place,
+    arena: Allocator,
+    state: sqlite.Db,
+    args: DbArgs,
+) Error!void {
+    const path = state.filename();
+    if (path.len == 0) return error.UnregisteredFile;
+    try connection.exec(SNAPSHOT_SIZE);
+    try snapshot_scope(connection, place);
+    try Query.attach(connection, "ATTACH DATABASE ? AS source", path);
+    try copy_tables_with_rules(connection, connection, arena, .source, YMIR_RULES, args);
+    // No source file or scope table remains accessible when the user prepares SQL.
+    try connection.exec("DETACH DATABASE source; DETACH DATABASE project; " ++
+        "DROP TABLE temp.ymir_scope; DROP TABLE temp.ymir_plans");
 }
 
 fn snapshot_cross_project(
@@ -878,7 +956,7 @@ fn materialize(
     const columns = try project_columns(source, arena, database, rule.name);
     if (columns.names.len == 0) return;
     const select_sql = try arena.print("SELECT {s} FROM {t}.\"{s}\" WHERE {s}", .{
-        columns.names, database, rule.name, rule.predicate,
+        rule.columns orelse columns.names, database, rule.name, rule.predicate,
     });
     const attached = source.handle == destination.handle;
     if (attached and columns.sequence_key_end == null) {
@@ -1125,7 +1203,7 @@ fn read_db(
         .name = args.name,
     };
     var connection = switch (target) {
-        .project, .planner, .cross_project => try sqlite.Db.open_workspace(),
+        .project, .planner, .cross_project, .ymir => try sqlite.Db.open_workspace(),
         .session => |session| try open_file(io, arena, session.path),
         .external => |path| return read_path(place, io, arena, path, args, budget, failing),
     };
@@ -1144,6 +1222,12 @@ fn read_db(
             connection.limit_value_bytes(VALUE_BYTES_MAX);
             try snapshot_cross_project(connection, io, arena, pt, args);
             break :cross_proj .snapshot;
+        },
+        .ymir => |state| state: {
+            try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
+            connection.limit_value_bytes(VALUE_BYTES_MAX);
+            try snapshot_state(connection, place, arena, state, args);
+            break :state .snapshot;
         },
         .session => |session| session: {
             try connection.exec("BEGIN");
@@ -1382,6 +1466,19 @@ pub fn open_admitted_db(
                 .cache_key = try arena.print("cross:{t}:{s}", .{ pt.kind, pt.local }),
             } };
         },
+        .ymir => |state| {
+            var connection = try sqlite.Db.open_workspace();
+            errdefer connection.close();
+            try budget.install(connection);
+            try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
+            connection.limit_value_bytes(VALUE_BYTES_MAX);
+            try snapshot_state(connection, place, arena, state, args);
+            return .{ .opened = .{
+                .connection = connection,
+                .policy = .snapshot,
+                .cache_key = "scoped:ymir",
+            } };
+        },
         .session => |session| {
             var connection = try open_file(io, arena, session.path);
             errdefer connection.close();
@@ -1521,7 +1618,7 @@ fn open_admitted_path(
 fn state_file_refusal(arena: Allocator, path: []const u8) Error!Result {
     return .{
         .text = try arena.print("db: {s} is one of ymir's own files that db{{}} does not " ++
-            "read (it reads project, planner and the session.db files of " ++
+            "read (it reads project, planner, ymir and the session.db files of " ++
             "your session tree)", .{path}),
         .failed = true,
     };
@@ -1606,19 +1703,20 @@ fn query_failure(
     const missing = message[kind.prefix().len..];
     // SQLite owns message; preserve the name before another call on the same handle.
     const name = arena.dupe(u8, missing) catch return failure;
-    const is_scoped = failing.target == .project or failing.target == .planner or
-        failing.target == .cross_project;
-    var names = switch (failing.target) {
-        .session, .external => connection,
-        .project, .planner, .cross_project => names_connection(failing.target) catch return failure,
+    const is_scoped = switch (failing.target) {
+        .project, .planner, .cross_project, .ymir => true,
+        .session, .external => false,
     };
+    var names = if (is_scoped)
+        names_connection(failing.target) catch return failure
+    else
+        connection;
     defer if (is_scoped) names.close();
     if (kind == .table and is_scoped) {
         if (left_out(names, arena, name)) |text| return .{ .text = text, .failed = true };
     }
     // No user statement runs after this point. Only the fixed metadata queries need access.
-    if (failing.target == .session or failing.target == .external)
-        names.set_authorizer(null, null) catch return failure;
+    if (!is_scoped) names.set_authorizer(null, null) catch return failure;
     const notes = failing.notes.of(io, arena, failing.name, failing.target) catch return failure;
     const hint = miss_hint(names, arena, failing, kind, name, notes) catch return failure;
     if (hint.len > 0) return .{
@@ -1659,8 +1757,7 @@ fn left_out(names: sqlite.Db, arena: Allocator, missing: []const u8) ?[]const u8
 /// Refusal of a session or run id: no session.db under sessions/ or runs/, or one locked by
 /// its settings. null: go on.
 fn name_refusal(place: Query.Place, io: std.Io, arena: Allocator, name: []const u8) Error!?Result {
-    if (name.len == 0 or std.mem.eql(u8, name, "project")) return null;
-    if (std.mem.eql(u8, name, "planner") or std.mem.eql(u8, name, "session")) return null;
+    if (name.len == 0 or std.meta.stringToEnum(Query.NamedDb, name) != null) return null;
     if (std.mem.findScalar(u8, name, '/') != null or std.mem.endsWith(u8, name, ".db")) return null;
     const local = std.fs.path.dirname(place.project.filename()) orelse return null;
     const found = for ([_][]const u8{ "sessions", "runs" }) |folder| {
@@ -1686,14 +1783,15 @@ fn quoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
 
 /// Build the declared layout for a project or planner miss; the snapshot has fewer names.
 fn names_connection(target: Target) Error!sqlite.Db {
-    assert(target == .project or target == .planner or target == .cross_project);
-    var connection = try sqlite.Db.open_workspace();
-    errdefer connection.close();
     const kind: schema.Kind = switch (target) {
+        .project => .project,
         .planner => .planner,
         .cross_project => |pt| if (pt.kind == .planner) .planner else .project,
-        else => .project,
+        .ymir => .ymir,
+        .session, .external => unreachable,
     };
+    var connection = try sqlite.Db.open_workspace();
+    errdefer connection.close();
     for (schema.of(kind).objects) |object| try connection.exec(object.sql);
     if (kind == .project) try connection.exec(schema.in_place.approval.sql);
     return connection;
@@ -2325,7 +2423,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     const state = std.fs.path.dirname(place.project.filename()).?;
     try testing.expectEqualStrings(try arena.print(
         "db: no session or run \"w0\" in {s} or in another project of this machine " ++
-            "(names: project, session, planner, an id, or a .db path)",
+            "(names: project, session, planner, ymir, an id, or a .db path)",
         .{state},
     ), invalid.text);
     const own = try transcript(
@@ -2760,6 +2858,121 @@ test "db read: external files cannot alias state or disclose credentials" {
     }
 }
 
+/// A state folder beside the checkout: `state/ymir.db` with the production schema, the GUI
+/// state under the key `state`, and one queued prompt of the caller and one of another session.
+fn fixture_state_db(dir: std.Io.Dir, arena: Allocator) !sqlite.Db {
+    try dir.createDirPath(testing.io, "state");
+    var state = try fixture_db(dir, arena, "state/ymir.db");
+    errdefer state.close();
+    for (schema.of(.ymir).objects) |object| {
+        try state.exec(try arena.dupeSentinel(u8, object.sql, 0));
+    }
+    try state.exec(
+        \\INSERT INTO kv VALUES ('state', CAST('{"version":2}' AS BLOB), 7);
+        \\INSERT INTO queue VALUES ('s_1', 0, 'own prompt', 1), ('s_2', 0, 'other prompt', 2);
+    );
+    return state;
+}
+
+test "db read: the state ymir.db reads by name and by its path, kv values as text" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    var project = try fixture_db(tmp.dir, arena, "repo/.ymir/local/project.db");
+    defer project.close();
+    try project.exec("CREATE TABLE run(id TEXT, session TEXT, plan TEXT)");
+    var state = try fixture_state_db(tmp.dir, arena);
+    defer state.close();
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = "",
+        .ymir = state,
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = try tmp.dir.realPathFileAlloc(io, "repo", arena),
+        },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const Args = struct { name: []const u8, sql: []const u8 };
+    const state_path = try tmp.dir.realPathFileAlloc(io, "state/ymir.db", arena);
+
+    // 1. The name and the file's path read the same row; the BLOB value shows as text.
+    for ([_][]const u8{ "ymir", state_path }) |name| {
+        const args: Args = .{ .name = name, .sql = "select value from kv where key='state'" };
+        const json = try std.json.Stringify.valueAlloc(arena, args, .{});
+        const rows = try db(place, io, arena, json, &stop, null, .{});
+        try testing.expectEqualStrings("value\n{\"version\":2}\n(1 row)", rows.text);
+        try testing.expect(!rows.failed);
+    }
+
+    // 2. The queue shows the caller's session tree only, as project and planner do.
+    try expect_db(place, arena,
+        \\{"name":"ymir","sql":"SELECT text FROM queue"}
+    , "text\nown prompt\n(1 row)");
+
+    // 3. Read-only: a write is refused and the file keeps its row.
+    const write = try db(place, io, arena,
+        \\{"name":"ymir","sql":"DELETE FROM kv"}
+    , &stop, null, .{});
+    try testing.expect(write.failed);
+    var kept = try state.prepare("SELECT count(*) FROM kv");
+    defer kept.finalize();
+    try testing.expect(try kept.step());
+    try testing.expectEqual(1, kept.column_int(0));
+
+    // 4. Another ymir.db is not the state database: the refusal names what db{} reads.
+    try tmp.dir.createDirPath(io, "elsewhere");
+    var other = try fixture_db(tmp.dir, arena, "elsewhere/ymir.db");
+    defer other.close();
+    try other.exec("CREATE TABLE kv(key, value, at)");
+    const other_args: Args = .{ .name = other.filename(), .sql = "SELECT 1" };
+    const refused = try db(
+        place,
+        io,
+        arena,
+        try std.json.Stringify.valueAlloc(arena, other_args, .{}),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expectEqualStrings(
+        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+            "\"session\", a session or run id, or a .db file in this checkout",
+        refused.text,
+    );
+    try testing.expect(refused.failed);
+
+    // 5. Another database in the project's state folder: the refusal names what db{} reads.
+    var stray = try fixture_db(tmp.dir, arena, "repo/.ymir/local/other.db");
+    defer stray.close();
+    try stray.exec("CREATE TABLE t(a)");
+    const stray_args: Args = .{ .name = stray.filename(), .sql = "SELECT a FROM t" };
+    try expect_db(
+        place,
+        arena,
+        try std.json.Stringify.valueAlloc(arena, stray_args, .{}),
+        try arena.print("db: {s} is one of ymir's own files that db{{}} does not read (it " ++
+            "reads project, planner, ymir and the session.db files of your session tree)", .{
+            stray.filename(),
+        }),
+    );
+
+    // 6. A run without the state database says so.
+    var bare = place;
+    bare.ymir = null;
+    const none = try db(bare, io, arena,
+        \\{"name":"ymir","sql":"SELECT 1"}
+    , &stop, null, .{});
+    try testing.expectEqualStrings("db: this run has no ymir.db", none.text);
+    try testing.expect(none.failed);
+}
+
 // no reference test: git grep -n db_query a0301b53d -- 'src/*_test.odin'
 // Refusal bytes: main 8e6be849, db_read.zig:133 and :517–520.
 test "db read: require the registered project file" {
@@ -2843,7 +3056,8 @@ fn expect_registered_file(
     const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
     const refused = try db(place, io, arena, other_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file of this project or checkout",
+        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+            "\"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
     try testing.expect(refused.failed);
@@ -2987,11 +3201,11 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     try expect_db(place, arena,
         \\{"name":"s_9","sql":"SELECT 1"}
     , try arena.print("db: no session or run \"s_9\" in {s} or in another project of this " ++
-        "machine (names: project, session, planner, an id, or a .db path)", .{root}));
+        "machine (names: project, session, planner, ymir, an id, or a .db path)", .{root}));
     try expect_db(place, arena,
         \\{"name":"a\"b\\c\td","sql":"SELECT 1"}
     , try arena.print("db: no session or run \"a\\\"b\\\\c\\td\" in {s} or in another " ++
-        "project of this machine (names: project, session, planner, an id, " ++
+        "project of this machine (names: project, session, planner, ymir, an id, " ++
         "or a .db path)", .{root}));
     try expect_db(place, arena,
         \\{"name":"yw_2","sql":"SELECT 1"}

@@ -511,14 +511,14 @@ fn derive_spec_paths(
         }
     }
 
-    const NamedDb = enum { project, planner, session };
+    const NamedDb = @import("query.zig").NamedDb;
     if (obj.get("db")) |dv| {
         switch (dv) {
             .null => {},
             .string => |db_str| {
                 if (db_str.len == 0) {} else if (std.meta.stringToEnum(NamedDb, db_str)) |named| {
                     switch (named) {
-                        .project, .planner => {},
+                        .project, .planner, .ymir => {},
                         .session => return try arena.print(
                             "scout clone {s} blocked: session database handle cannot be cloned",
                             .{short},
