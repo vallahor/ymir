@@ -804,7 +804,8 @@ test "git_query: commits name the window when the history has older commits" {
     // 6 commits; the needle commit is the oldest.
     var fx = try build_history(arena, io, 5);
     defer fx.deinit();
-    const window_note = "of the newest 3 commits (older commits not read; window=200 is the maximum)";
+    const window_note = "of the newest 3 commits " ++
+        "(older commits not read; window=200 is the maximum)";
 
     // A limit above the window does not read more commits: the summary names the window.
     const cut = try git_query.execute(io, arena, &fx.env, fx.root, .{
