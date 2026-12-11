@@ -17,7 +17,6 @@ const provider_types = @import("../providers/types.zig");
 const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
-pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 const guard = @import("../sandbox/guard.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const PolicyGate = @import("../policy/gate.zig");

@@ -4252,7 +4252,6 @@ test "bound write: leaf symlink to denied file is refused and target stays uncha
         .root = work_root,
         .home = base,
         .write_target = allowed.write_target,
-        .bound_mode = .required,
     };
     const write_res = try write(
         arena,

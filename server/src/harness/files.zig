@@ -156,10 +156,8 @@ pub const Context = struct {
     /// The call's spill file (`Spill.path`); the hit list goes next to it
     /// (`<spill without .txt>-hits.txt`). "": none, grep keeps its list.
     spill_file: []const u8 = "",
-    /// Policy-checked write target borrowed for the call; null when called unbound.
+    /// Optional write target borrowed for the call; null opens directly from the path.
     write_target: ?WriteTarget = null,
-    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
-    bound_mode: write_target.BoundMode = .optional,
     /// Notified after `write` or `edit` commits new bytes to disk; null: unobserved.
     write_observer: ?WriteObserver = null,
 };
@@ -1304,7 +1302,6 @@ const ActiveTarget = struct {
         full: []const u8,
     ) write_target.UnboundError!ActiveTarget {
         if (context.write_target) |bound| return .{ .target = bound, .owned = false };
-        if (context.bound_mode == .required) return error.CannotBind;
         return .{ .target = try write_target.open(arena, context.io, full), .owned = true };
     }
 

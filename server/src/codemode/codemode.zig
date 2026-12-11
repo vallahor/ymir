@@ -236,7 +236,6 @@ pub const Prerun = struct {
 };
 
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
-pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 
 /// Outcome of `Gate.check`: refusal text (empty when allowed), bound write target, and for
 /// single-path file reads, the exact path the gate evaluated.
@@ -265,8 +264,6 @@ pub const Gate = struct {
         args_json: []const u8,
         text: []const u8,
     ) void = null,
-    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
-    bound_mode: BoundMode = .optional,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -1362,8 +1359,7 @@ fn run_parsed(
         run_opts.context_window = context_budget.active_window();
     }
     const prefetch_allowed = run_opts.prefetched.len == 0 and
-        (run_opts.gate == null or
-            (run_opts.gate.?.bound_mode == .optional and run_opts.prerun != null));
+        (run_opts.gate == null or run_opts.prerun != null);
     var runner: Runner = .{
         .arena = arena,
         .gpa = gpa,
@@ -6417,7 +6413,6 @@ fn start_catalog(
             .parent_call_id = runner.options.parent_call_id,
             .line = line,
             .write_target = write_target,
-            .bound_mode = if (runner.options.gate) |g| g.bound_mode else .optional,
             .status = status: {
                 const kind = harness_catalog.kind_of(name) orelse break :status null;
                 if (harness_catalog.lane_of(kind) != .bash) break :status null;

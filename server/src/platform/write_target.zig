@@ -81,15 +81,7 @@ pub const WriteError = ParentError || error{
     PipeBusy,
 };
 
-/// Whether a native write caller must carry a policy-bound `WriteTarget`.
-pub const BoundMode = enum {
-    /// No policy gate ran: the harness may open an unbound target directly.
-    optional,
-    /// A policy gate ran: a missing `WriteTarget` must be refused instead of reopening by name.
-    required,
-};
-
-/// Errors when opening an unbound target directly from an absolute path.
+/// Errors when opening a target directly from an absolute path.
 pub const UnboundError = ParentError || error{
     OutOfMemory,
     UnresolvedLink,
@@ -186,8 +178,8 @@ pub const ResolveOptions = struct {
 };
 
 pub const BoundInfo = struct {
-    /// Canonical absolute path taken from the opened handle to check against policy rules.
-    policy_path: []const u8,
+    /// Canonical absolute path taken from the opened handle.
+    real_path: []const u8,
     /// Present when `keep_handle` is true.
     target: ?WriteTarget = null,
 };
@@ -208,7 +200,7 @@ pub const Resolved = union(enum) {
 
 /// Resolves `path` for a native write by walking from the volume root with open directory
 /// handles and querying the kernel real path of the opened handle before constructing
-/// `policy_path`. Leaf symlinks are followed (up to `LINK_HOPS_MAX`) so the returned handle binds
+/// `real_path`. Leaf symlinks are followed (up to `LINK_HOPS_MAX`) so the returned handle binds
 /// the real target's parent directory. When `options.keep_handle` is true, ownership of
 /// `bound.target.?.base_dir` transfers to the caller.
 pub fn resolve(
@@ -248,7 +240,7 @@ pub fn resolve(
                 .real_path = target_real,
             } else null;
             return .{ .bound = .{
-                .policy_path = target_real,
+                .real_path = target_real,
                 .target = target,
             } };
         },
@@ -1536,7 +1528,7 @@ test "write target: hard-linked leaf keeps its own entry name and unreadable lea
         const path = try arena.print("{s}/{s}", .{ base, name });
         const resolved = try resolve(arena, io, path, .{ .keep_handle = false });
         try testing.expect(resolved == .bound);
-        try testing.expectEqualStrings(path, resolved.bound.policy_path);
+        try testing.expectEqualStrings(path, resolved.bound.real_path);
     }
 
     // Write to hard link work/sub/b.txt must land in b.txt and never create work/sub/a.txt.
@@ -1557,7 +1549,7 @@ test "write target: hard-linked leaf keeps its own entry name and unreadable lea
         const z_real = try arena.print("{s}/work/z.txt", .{base});
         const z_res = try resolve(arena, io, z_upper, .{ .keep_handle = false });
         try testing.expect(z_res == .bound);
-        try testing.expectEqualStrings(z_real, z_res.bound.policy_path);
+        try testing.expectEqualStrings(z_real, z_res.bound.real_path);
 
         try tmp.dir.writeFile(io, .{ .sub_path = "work/locked.env", .data = "S=1\n" });
         const locked_z: [*:0]const u8 = @ptrCast(
@@ -1569,7 +1561,7 @@ test "write target: hard-linked leaf keeps its own entry name and unreadable lea
         const locked_real = try arena.print("{s}/work/locked.env", .{base});
         const l_res = try resolve(arena, io, locked_upper, .{ .keep_handle = false });
         try testing.expect(l_res == .bound);
-        try testing.expectEqualStrings(locked_real, l_res.bound.policy_path);
+        try testing.expectEqualStrings(locked_real, l_res.bound.real_path);
     } else |_| {}
 }
 

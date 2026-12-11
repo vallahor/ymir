@@ -781,7 +781,7 @@ pub fn actions_of_bound(
                         target_is_dir = true;
                     },
                     .bound => |info| {
-                        target = info.policy_path;
+                        target = info.real_path;
                         bound_target = info.target;
                     },
                 }
