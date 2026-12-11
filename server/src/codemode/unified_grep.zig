@@ -1272,7 +1272,7 @@ const FileLiteralScanner = struct {
 };
 
 /// The matcher of `pattern`. A regex of literal alternatives (printable ASCII; `\` before
-/// punctuation or `t`) matches as those literals: the same first column with no regex machine per line.
+/// punctuation or `t`) matches as those literals: the same first column without Pike VM per line.
 fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
     if (!use_regex) return .{ .literal = pattern };
     var alternatives: std.ArrayList([]const u8) = .empty;
@@ -2047,7 +2047,7 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
     }
 }
 
-test "unified_grep: whole-file literal scan matches line-by-line regex on CRLF, context, case, and alternatives" {
+test "unified_grep: whole-file literal scan matches regex on CRLF, context, case, and alts" {
     var fix: TestFixture = undefined;
     try fix.init();
     defer fix.deinit();

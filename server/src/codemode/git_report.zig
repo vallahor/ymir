@@ -1256,7 +1256,7 @@ test "git state: a show spec with no path or an option-like ref is refused befor
     try std.testing.expectEqualStrings("bad ref \"-x\"", (try show_spec(arena, "-x:a")).refused);
 }
 
-test "git state: the plain form starts log and status first, then diff only when tracked files changed" {
+test "git state: plain form runs status first and diffs only on tracked changes" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
