@@ -8454,3 +8454,41 @@ test "codemode grep: patterns groups hits by pattern and shares path, glob, and 
         try testing.expect(fail.is_error);
     }
 }
+
+test "codemode write: append adds to EOF and creates a missing file" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "first\n" });
+
+    // Append to existing file
+    const r1 = try tree.run("text(write{path='notes.txt', append='second\\n'})");
+    try testing.expect(!r1.is_error);
+    try testing.expect(std.mem.find(u8, r1.text, "Appended notes.txt") != null);
+    try tree.expect_text("first\nsecond\n", "text(read{path='notes.txt', whole=true})");
+
+    // Append creates missing file (and parent folders)
+    const r2 = try tree.run("text(write{path='sub/new.txt', append='hello\\n'})");
+    try testing.expect(!r2.is_error);
+    try testing.expect(std.mem.find(u8, r2.text, "Created sub/new.txt") != null);
+    try tree.expect_text("hello\n", "text(read{path='sub/new.txt', whole=true})");
+
+    // Structured write with append produces patch and revert works
+    const r3 = try tree.run(
+        "local w=write({path='notes.txt', append='third\\n'},{structured=true}); " ++
+            "w:revert(); text(read{path='notes.txt', whole=true})",
+    );
+    try testing.expect(!r3.is_error);
+    try testing.expect(std.mem.startsWith(u8, r3.text, "first\nsecond\n"));
+
+    // Invalid combinations fail cleanly
+    for ([_][]const u8{
+        "write{path='notes.txt'}",
+        "write{path='notes.txt', content='a', append='b'}",
+        "write{path='notes.txt', append=123}",
+    }) |bad| {
+        const fail = try tree.run(bad);
+        try testing.expect(fail.is_error);
+    }
+}

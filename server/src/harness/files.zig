@@ -1257,8 +1257,10 @@ pub fn write(
     if (try write_edit_problem(arena, args, .write)) |problem|
         return fail(arena, "invalid write arguments: {s}", .{problem});
     const path = args.string("path").?;
-    const content = args.string("content").?;
-    if (content.len > FILE_BYTES_MAX)
+    const append_text = args.string("append");
+    const is_append = append_text != null;
+    const given = append_text orelse args.string("content").?;
+    if (given.len > FILE_BYTES_MAX)
         return fail(arena, "content is larger than {d} MiB", .{FILE_BYTES_MAX >> 20});
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
@@ -1274,7 +1276,7 @@ pub fn write(
     defer parent.deinit(context.io);
     var existed = false;
     var old: []const u8 = "";
-    if (structured) {
+    if (is_append or structured) {
         if (write_target.open_read_nofollow_in(
             context.io,
             parent.dir,
@@ -1282,16 +1284,28 @@ pub fn write(
         )) |opened| {
             defer opened.file.close(context.io);
             existed = true;
-            // The old text for the patch; an unreadable old file shows as empty.
-            old = load_opened(
-                arena,
-                context,
-                full,
-                opened.file,
-                FILE_BYTES_MAX,
-                null,
-                opened.stat,
-            ) catch "";
+            if (is_append) {
+                old = load_opened(
+                    arena,
+                    context,
+                    full,
+                    opened.file,
+                    FILE_BYTES_MAX,
+                    null,
+                    opened.stat,
+                ) catch |err| return file_error(arena, shown_path, err);
+            } else {
+                // The old text for the patch; an unreadable old file shows as empty.
+                old = load_opened(
+                    arena,
+                    context,
+                    full,
+                    opened.file,
+                    FILE_BYTES_MAX,
+                    null,
+                    opened.stat,
+                ) catch "";
+            }
         } else |err| switch (err) {
             error.FileNotFound => {},
             error.SymLinkLeaf, error.IsDir, error.NotRegularFile => return file_error(
@@ -1300,6 +1314,7 @@ pub fn write(
                 err,
             ),
             else => {
+                if (is_append) return file_error(arena, shown_path, err);
                 existed = (write_target.stat_leaf_nofollow(
                     context.io,
                     parent.dir,
@@ -1315,6 +1330,11 @@ pub fn write(
         ) catch |err| return file_error(arena, shown_path, err);
         existed = before != null;
     }
+    const content: []const u8 = if (is_append and existed) blk: {
+        if (old.len +| given.len > FILE_BYTES_MAX)
+            return fail(arena, "content is larger than {d} MiB", .{FILE_BYTES_MAX >> 20});
+        break :blk try std.mem.concat(arena, u8, &.{ old, given });
+    } else given;
     write_target.write_atomic_in(
         context.io,
         parent.dir,
@@ -1322,15 +1342,20 @@ pub fn write(
         content,
     ) catch |err| return file_error(arena, shown_path, err);
     if (context.write_observer) |observer| observer.record(full, content);
+    const counted = if (is_append and existed) given else content;
     const lines = std.mem.count(
         u8,
-        content,
+        counted,
         "\n",
-    ) + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
-    const text = try arena.print("{s} {s} ({d} lines)", .{ if (existed)
-        "Wrote"
+    ) + @intFromBool(counted.len > 0 and counted[counted.len - 1] != '\n');
+    const text = if (is_append and existed)
+        try arena.print("Appended {s} (+{d} lines)", .{ shown_path, lines })
     else
-        "Created", shown_path, lines });
+        try arena.print("{s} {s} ({d} lines)", .{
+            if (existed) "Wrote" else "Created",
+            shown_path,
+            lines,
+        });
     const change = if (structured) try change_patch(arena, old, content) else ChangePatch{};
     const details = if (structured) try change_details(arena, WriteDetails, .{
         .path = shown_path,
@@ -1358,6 +1383,13 @@ fn write_edit_problem(
     const keys = [_][]const u8{ "old", "new" };
     switch (tool) {
         .write => {
+            const has_content = object.get("content") != null;
+            const has_append = object.get("append") != null;
+            if (has_content and has_append) return "pass content or append, not both";
+            if (has_append) {
+                if (args.string("append") == null) return "append must be a string";
+                return null;
+            }
             if (args.string("content") == null) return "content must be a string";
             return null;
         },

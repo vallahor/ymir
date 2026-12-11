@@ -70,7 +70,8 @@ const HEAD_FAILURES =
     "tail?, region?, " ++
     "symbol?, outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and " ++
     "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
-    "write{path, content}. old must match once; include enough exact surrounding context. " ++
+    "write{path, content|append}. old must match once; include enough exact surrounding " ++
+    "context. " ++
     "edits={{old,new},...} validates ordered edits before writing that file.\n" ++
     "  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?, format?} " ++
     "-> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, " ++
@@ -463,7 +464,7 @@ test "reference: codemode payload failure contract" {
         "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
             "tail?, region?, symbol?, outline?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
-        "write{path, content}",
+        "write{path, content|append}",
         "grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, expand?, " ++
             "body?} -> {rows,paths,qid,text}",
         "body=true returns those definitions whole, in the same call",
