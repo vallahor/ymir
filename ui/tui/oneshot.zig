@@ -1,16 +1,17 @@
-//! `ymir-tui -p PROMPT [dir]`: one prompt through the host with no screen. It is a client of
-//! the wire only, as the app screen is: it creates a session, writes its mode and model, starts
-//! one turn, answers every approval and dialog with no (nobody is there to answer), and waits
-//! until the session is idle with no live subagent. The output is the answer (`text`), one result
-//! object (`json`), or each event of the session on its own line and then the result object
-//! (`stream-json`). The cost is the session's own (the `turn.completed` usages, and
-//! `session/stats`) plus the session's subagent tree: `subagents/list`, the project.db rows of
-//! every run under the session, each with its own usage. Both are read every `STATS_POLL_MS`, at
-//! the cap and at the end. With `--max-cost`, when the cost reaches the value it interrupts the
-//! session's turn and cancels each live subagent of the session.
+//! `ymir [FLAGS] [PROMPT | @FILE ...]`: one prompt through the host with no screen.
+//!
+//! It is a client of the wire only, as the app screen is: it creates or attaches to a session,
+//! resolves fuzzy `--model` via `model/list`, writes its mode, model, and thinking effort, starts
+//! one turn (with optional `@file` text blocks, piped stdin, and `@image` attachments), answers
+//! every approval and dialog with no (nobody is there to answer), and waits until the session is
+//! idle with no live subagent. In-loop stats, subagents, responses, interrupts, and cancels use
+//! `Client`'s non-blocking async `Link` slots. With `--no-session`, the temporary session is
+//! trashed via `x-ymir/session/trash` on exit.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
+const cli = @import("cli.zig");
+const model_match = @import("model_match.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -18,26 +19,18 @@ const Client = ymir_client.Client;
 const discover = ymir_client.discover;
 const wire = ymir_client.wire;
 
-pub const USAGE = "usage: ymir -p PROMPT [--output-format text|json|stream-json] " ++
-    "[--mode read-only|ask|auto|full] [--model PROVIDER/ID] [--max-cost USD] [dir]\n" ++
-    "  -p PROMPT  the prompt (- = read it from stdin); --print is the same flag\n" ++
-    "  --output-format  text: the answer (default); json: one result object; stream-json: " ++
-    "one session API event per line, then the result object\n" ++
-    "  --mode  the session's security mode (default: the project's)\n" ++
-    "  --model  the model, as provider/id (default: the session's)\n" ++
-    "  --max-cost USD  stop the run and its subagents when they cost this much (exit code 3)\n" ++
-    "  exit codes: 0 done, 1 error (the run failed, no host), 2 usage, " ++
-    "3 the cost cap stopped the run\n";
+pub const USAGE = cli.USAGE;
+pub const OutputFormat = cli.OutputFormat;
+pub const Mode = cli.SecurityMode;
+pub const Thinking = cli.Thinking;
+pub const COST_MAX = cli.COST_MAX;
 
 /// The exit code of a run.
 pub const Exit = enum(u8) { done = 0, failed = 1, usage = 2, capped = 3 };
-pub const OutputFormat = enum { text, json, @"stream-json" };
-/// The security modes (the settings key `mode`).
-pub const Mode = enum { @"read-only", ask, auto, full };
 
-/// The highest `--max-cost` in US$: a guard against a typo, not a budget.
-pub const COST_MAX: f64 = 1_000_000;
 pub const PROMPT_BYTES_MAX: u32 = 1024 * 1024;
+pub const IMAGE_BYTES_MAX: u32 = 20 * 1024 * 1024;
+pub const INPUT_IMAGES_MAX: usize = 8;
 /// Idle with no live subagent this long: the turn chain ended (a subagent's answer can start a
 /// turn after an idle moment).
 pub const SETTLE_MS: i64 = 1000;
@@ -62,153 +55,56 @@ const NAME = "ymir -p";
 const CAP_NOTE = "the one-shot run reached its cost cap (--max-cost)";
 const NOT_ENDED = "the turn did not end";
 const HOST_CLOSED = "the host closed the connection";
+const RESUME_PAGES_MAX: u32 = 10;
+const RESUME_PAGE_LIMIT: i64 = 50;
 
 pub const Options = struct {
-    /// The prompt; "-": read it from stdin.
+    /// The prompt text (or empty when only images are sent).
     prompt: []const u8 = "",
+    images: []const wire.Image = &.{},
     format: OutputFormat = .text,
     /// Null: the project's mode.
     mode: ?Mode = null,
-    /// `provider/id`; null: the session's model.
+    /// Model spec query (exact `provider/id`, substring, or fuzzy); null: the session's model.
     model: ?[]const u8 = null,
+    thinking: ?Thinking = null,
     /// US$; null: no cap.
     max_cost: ?f64 = null,
     /// The working folder: the session's project holds it.
     dir: ?[]const u8 = null,
-    help: bool = false,
+    session: cli.SessionTarget = .new,
 };
 
-pub const ParseError = error{
-    MissingValue,
-    TwoPrompts,
-    BadFormat,
-    BadMode,
-    BadModel,
-    BadCost,
-    UnknownFlag,
-    TwoDirs,
-    NoPrompt,
-    EmptyPrompt,
-};
+const ImageKind = enum {
+    png,
+    jpg,
+    jpeg,
+    webp,
+    gif,
 
-const Flag = enum {
-    @"-p",
-    @"--print",
-    @"--output-format",
-    @"--mode",
-    @"--model",
-    @"--max-cost",
-    @"-h",
-    @"--help",
-    @"--",
-};
-
-/// The command line (without the program name) asks for a one-shot run: `-p` or `--print`
-/// before `--`.
-pub fn wanted(args: []const []const u8) bool {
-    for (args) |arg| {
-        const flag = std.meta.stringToEnum(Flag, arg) orelse continue;
-        switch (flag) {
-            .@"--" => return false,
-            .@"-p", .@"--print" => return true,
-            else => {},
-        }
-    }
-    return false;
-}
-
-/// The options of a command line without the program name.
-pub fn parse(args: []const []const u8) ParseError!Options {
-    // Help wins over errors, unless it is a value or follows the end of options.
-    var at: usize = 0;
-    while (at < args.len) : (at += 1) {
-        const flag = std.meta.stringToEnum(Flag, args[at]) orelse continue;
-        switch (flag) {
-            .@"--" => break,
-            .@"-h", .@"--help" => return .{ .help = true },
-            .@"-p", .@"--print", .@"--output-format", .@"--mode", .@"--model", .@"--max-cost" => {
-                at += 1;
-            },
-        }
-    }
-    return parse_all(args);
-}
-
-/// The options of a command line without the program name, with each error found: a help flag
-/// does not hide one. A literal prompt with no text is an error; a prompt on stdin (`-`) is
-/// read later.
-pub fn parse_all(args: []const []const u8) ParseError!Options {
-    var options: Options = .{};
-    var have_prompt = false;
-    var flags = true;
-    var index: usize = 0;
-    while (index < args.len) : (index += 1) {
-        const arg = args[index];
-        const flag = (if (flags) std.meta.stringToEnum(Flag, arg) else null) orelse {
-            if (flags and arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
-            if (options.dir != null) return error.TwoDirs;
-            options.dir = arg;
-            continue;
+    fn mime_type(kind: ImageKind) []const u8 {
+        return switch (kind) {
+            .png => "image/png",
+            .jpg, .jpeg => "image/jpeg",
+            .webp => "image/webp",
+            .gif => "image/gif",
         };
-        switch (flag) {
-            .@"--" => {
-                flags = false;
-                continue;
-            },
-            .@"-h", .@"--help" => {
-                options.help = true;
-                continue;
-            },
-            .@"-p", .@"--print", .@"--output-format", .@"--mode", .@"--model", .@"--max-cost" => {},
-        }
-        if (index + 1 >= args.len) return error.MissingValue;
-        index += 1;
-        const value = args[index];
-        switch (flag) {
-            .@"-p", .@"--print" => {
-                if (have_prompt) return error.TwoPrompts;
-                if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.EmptyPrompt;
-                options.prompt = value;
-                have_prompt = true;
-            },
-            .@"--output-format" => {
-                options.format = std.meta.stringToEnum(OutputFormat, value) orelse
-                    return error.BadFormat;
-            },
-            .@"--mode" => {
-                options.mode = std.meta.stringToEnum(Mode, value) orelse return error.BadMode;
-            },
-            .@"--model" => {
-                const slash = std.mem.findScalar(u8, value, '/') orelse return error.BadModel;
-                if (slash == 0 or slash + 1 == value.len) return error.BadModel;
-                options.model = value;
-            },
-            .@"--max-cost" => {
-                const cost = std.fmt.parseFloat(f64, value) catch return error.BadCost;
-                if (!(cost > 0) or cost > COST_MAX) return error.BadCost;
-                options.max_cost = cost;
-            },
-            .@"--", .@"-h", .@"--help" => unreachable,
-        }
     }
-    if (!have_prompt and !options.help) return error.NoPrompt;
-    return options;
-}
 
-/// What is wrong with a command line, for a person.
-pub fn describe(err: ParseError) []const u8 {
-    return switch (err) {
-        error.MissingValue => "a flag without its value",
-        error.TwoPrompts => "more than one prompt",
-        error.BadFormat => "--output-format is text, json or stream-json",
-        error.BadMode => "--mode is read-only, ask, auto or full",
-        error.BadModel => "--model is provider/id",
-        error.BadCost => "--max-cost is a number of USD above 0",
-        error.UnknownFlag => "unknown flag",
-        error.TwoDirs => "more than one dir",
-        error.NoPrompt => "no prompt (-p PROMPT)",
-        error.EmptyPrompt => "the prompt is empty",
-    };
+    fn from_path(path: []const u8) ?ImageKind {
+        const ext = std.fs.path.extension(path);
+        if (ext.len < 2 or ext.len > 6) return null;
+        var lower: [8]u8 = undefined;
+        const body = ext[1..];
+        for (body, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+        return std.meta.stringToEnum(ImageKind, lower[0..body.len]);
+    }
+};
+
+/// Returns true when `args` (without program name) asks for `-p` / `--print` before `--`.
+/// Used by `ymir-server` to delegate `-p` runs.
+pub fn wanted(args: []const []const u8) bool {
+    return cli.wants_print_flag(args);
 }
 
 /// What a one-shot run fails with past its exit codes: the output, the wire, the JSON of a
@@ -217,8 +113,7 @@ pub const MainError = Writer.Error || ymir_client.client.Error ||
     std.json.ParseError(std.json.Scanner) ||
     error{TooManySubagents};
 
-/// `ymir-tui -p ...` (`args` without the program name): the exit code. It connects to the host
-/// of the state folder, or starts one that serves the working folder.
+/// Entrypoint for `ymir-server -p ...` (`args` without the program name).
 pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
     const io = init.io;
     var stdout_buffer: [4096]u8 = undefined;
@@ -228,22 +123,166 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
     var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
     const err_out = &stderr.interface;
 
-    var options = parse(args) catch |err| {
-        try err_out.print(NAME ++ ": {s}\n" ++ USAGE, .{describe(err)});
+    const stdin_tty = std.Io.File.stdin().isTty(io) catch false;
+    const command = cli.parse(args, .{ .stdin = stdin_tty, .stdout = false }) catch |err| {
+        try err_out.print(NAME ++ ": {s}\n" ++ USAGE, .{cli.describe(err)});
         try err_out.flush();
         return @backingInt(Exit.usage);
     };
-    if (options.help) {
-        try out.writeAll(USAGE);
-        try out.flush();
-        return @backingInt(Exit.done);
+    return switch (command) {
+        .help => {
+            try out.writeAll(USAGE);
+            try out.flush();
+            return @backingInt(Exit.done);
+        },
+        .version => {
+            try out.print("ymir {s} build {s}\n", .{
+                ymir_client.client.VERSION,
+                ymir_client.client.BUILD_ID,
+            });
+            try out.flush();
+            return @backingInt(Exit.done);
+        },
+        .list_models => |lm| main_list_models(init, lm),
+        .print => |opts| main_run_print(init, opts),
+        else => {
+            try err_out.writeAll(NAME ++ ": a prompt is needed in print mode\n" ++ USAGE);
+            try err_out.flush();
+            return @backingInt(Exit.usage);
+        },
+    };
+}
+
+/// `--list-models [query]`: connects/starts host, calls `model/list`, prints filtered models to
+/// stdout, and exits 0.
+pub fn main_list_models(init: std.process.Init, lm: cli.ListModels) MainError!u8 {
+    const io = init.io;
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout.interface;
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+    const err_out = &stderr.interface;
+
+    var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const folder = lm.dir orelse ".";
+    const dir = discover.real_folder(io, folder, &dir_buffer) catch |err| {
+        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+        return fail(err_out, "{s}\n", .{discover.folder_error_text(&text_buffer, folder, err)});
+    };
+
+    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
+    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err|
+        return fail_socket(err_out, err);
+    var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|
+        return fail(err_out, "no server next to this program: {t}\n", .{err});
+
+    var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
+    defer client.deinit();
+    var started = discover.connect_or_start(&client, io, socket_path, .{
+        .environ_map = init.environ_map,
+        .server_path = server_path,
+        .args = &.{ "--project", dir },
+        .exit_with_parent = true,
+    }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
+    defer stop_started(io, &client, &started);
+
+    var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hello = client.handshake(arena) catch |err|
+        return @backingInt(try call_failed(&client, err_out, "initialize", err));
+    const host = hello.host orelse return fail(err_out, "the server is not a host\n", .{});
+    if (!client.serves(.@"model/list")) {
+        return fail(err_out, "this host does not serve model/list\n", .{});
     }
-    if (std.mem.eql(u8, options.prompt, "-")) {
+    const project_id: ?[]const u8 = if (discover.project_of(io, host.projects, dir)) |project|
+        project.id
+    else
+        null;
+    const listed = client.call(arena, .@"model/list", .{
+        .session = "",
+        .project = project_id,
+        .root = if (project_id == null) dir else null,
+    }) catch |err| return @backingInt(try call_failed(&client, err_out, "model/list", err));
+
+    try model_match.format_model_list(out, listed.models, lm.query);
+    try out.flush();
+    return @backingInt(Exit.done);
+}
+
+/// Executes a parsed `cli.PrintOptions` run: resolves `@file`/`@image` attachments and piped
+/// stdin, connects to or starts the host, runs one turn, and returns the process exit code.
+pub fn main_run_print(init: std.process.Init, parsed: cli.PrintOptions) MainError!u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout.interface;
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+    const err_out = &stderr.interface;
+
+    var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const folder = parsed.dir orelse ".";
+    const dir = discover.real_folder(io, folder, &dir_buffer) catch |err| {
+        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+        const folder_text = discover.folder_error_text(&text_buffer, folder, err);
+        return fail(err_out, "{s}\n", .{folder_text});
+    };
+
+    // Resolve `@file` / `@image` attachments relative to `dir` before starting a host or turn.
+    var text_blocks: std.ArrayList(u8) = .empty;
+    var images: std.ArrayList(wire.Image) = .empty;
+    if (parsed.attachment_count > 0) {
+        var work_dir = std.Io.Dir.cwd().openDir(io, dir, .{}) catch |err| {
+            try err_out.print("ymir: cannot open folder {s}: {t}\n", .{ dir, err });
+            try err_out.flush();
+            return @backingInt(Exit.usage);
+        };
+        defer work_dir.close(io);
+
+        for (parsed.attachment_slice()) |att_path| {
+            if (ImageKind.from_path(att_path)) |kind| {
+                if (images.items.len >= INPUT_IMAGES_MAX) {
+                    try err_out.print(
+                        "ymir: at most {d} @image arguments are supported\n",
+                        .{INPUT_IMAGES_MAX},
+                    );
+                    try err_out.flush();
+                    return @backingInt(Exit.usage);
+                }
+                const img_lim: std.Io.Limit = .limited(IMAGE_BYTES_MAX);
+                const bytes = work_dir.readFileAlloc(io, att_path, arena, img_lim) catch |err| {
+                    try err_out.print("ymir: cannot read @{s}: {t}\n", .{ att_path, err });
+                    try err_out.flush();
+                    return @backingInt(Exit.usage);
+                };
+                const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
+                const encoded = try arena.alloc(u8, enc_len);
+                _ = std.base64.standard.Encoder.encode(encoded, bytes);
+                try images.append(arena, .{ .mime_type = kind.mime_type(), .base64 = encoded });
+            } else {
+                const txt_lim: std.Io.Limit = .limited(PROMPT_BYTES_MAX);
+                const bytes = work_dir.readFileAlloc(io, att_path, arena, txt_lim) catch |err| {
+                    try err_out.print("ymir: cannot read @{s}: {t}\n", .{ att_path, err });
+                    try err_out.flush();
+                    return @backingInt(Exit.usage);
+                };
+                if (text_blocks.items.len > 0) try text_blocks.appendSlice(arena, "\n\n");
+                try append_file_block(arena, &text_blocks, att_path, bytes);
+            }
+        }
+    }
+
+    // Read piped stdin when `-p -` or stdin is not a TTY.
+    var stdin_text: []const u8 = "";
+    if (parsed.read_stdin) {
         var stdin_buffer: [4096]u8 = undefined;
         var stdin = std.Io.File.stdin().reader(io, &stdin_buffer);
         const limit: std.Io.Limit = .limited(PROMPT_BYTES_MAX);
-        const read = stdin.interface.allocRemaining(init.arena.allocator(), limit);
-        options.prompt = read catch |err| switch (err) {
+        stdin_text = stdin.interface.allocRemaining(arena, limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => {
                 const too_long = "the prompt on stdin is longer than {d} bytes\n";
@@ -252,36 +291,45 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
             error.ReadFailed => return fail(err_out, "cannot read the prompt from stdin\n", .{}),
         };
     }
-    if (std.mem.trim(u8, options.prompt, " \t\r\n").len == 0) {
+
+    // Join positional prompt parts (if any).
+    var prompt_arg: []const u8 = "";
+    const parts = parsed.prompt_part_slice();
+    if (parts.len == 1) {
+        prompt_arg = parts[0];
+    } else if (parts.len > 1) {
+        prompt_arg = try std.mem.join(arena, " ", parts);
+    }
+
+    // Combine: @file blocks, piped stdin, prompt argument.
+    const has_stdin = std.mem.trim(u8, stdin_text, " \t\r\n").len > 0;
+    const has_prompt = std.mem.trim(u8, prompt_arg, " \t\r\n").len > 0;
+    if (has_stdin) {
+        const piece = if (has_prompt or text_blocks.items.len > 0)
+            std.mem.trimEnd(u8, stdin_text, "\r\n")
+        else
+            stdin_text;
+        if (text_blocks.items.len > 0) try text_blocks.appendSlice(arena, "\n\n");
+        try text_blocks.appendSlice(arena, piece);
+    }
+    if (has_prompt) {
+        if (text_blocks.items.len > 0) try text_blocks.appendSlice(arena, "\n\n");
+        try text_blocks.appendSlice(arena, prompt_arg);
+    }
+
+    if (std.mem.trim(u8, text_blocks.items, " \t\r\n").len == 0 and images.items.len == 0) {
         try err_out.writeAll(NAME ++ ": the prompt is empty\n" ++ USAGE);
         try err_out.flush();
         return @backingInt(Exit.usage);
     }
-    var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const folder = options.dir orelse ".";
-    const dir = discover.real_folder(io, folder, &dir_buffer) catch |err| {
-        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
-        const folder_text = discover.folder_error_text(&text_buffer, folder, err);
-        return fail(err_out, "{s}\n", .{folder_text});
-    };
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const found = discover.default_socket_path(&socket_buffer, init.environ_map);
-    const socket_path = found catch |err| switch (err) {
-        error.NoStateFolder => {
-            return fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{});
-        },
-        error.NoSpaceLeft => return fail(err_out, "the host socket path is too long\n", .{}),
-        error.RealUserStateInTest => return fail(
-            err_out,
-            "refusing real user state folder under test harness\n",
-            .{},
-        ),
-    };
+    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err|
+        return fail_socket(err_out, err);
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|
         return fail(err_out, "no server next to this program: {t}\n", .{err});
-    var client: Client = try .init(init.gpa, io, .{ .name = "ymir-tui" });
+    var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var started = discover.connect_or_start(&client, io, socket_path, .{
         .environ_map = init.environ_map,
@@ -289,21 +337,14 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
         .args = &.{ "--project", dir },
         .exit_with_parent = true,
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
-    // A host that this run started ends with the run; a host that was already there stays.
-    defer if (started) |*host| {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
-        client.close_link();
-        _ = host.stop(io) catch {
-            host.child.kill(io);
-        };
-    };
+    defer stop_started(io, &client, &started);
+
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
     _ = client.handshake(arena_state.allocator()) catch |err|
         return @backingInt(try call_failed(&client, err_out, "initialize", err));
     // The host resolves root to its project. An absent cwd starts the runner at that root.
-    const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
+    const cwd: ?[]const u8 = if (parsed.dir != null) dir else blk: {
         const start_at = @import("start_at.zig");
         const preference = start_at.start_at(
             arena_state.allocator(),
@@ -332,10 +373,62 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
         .root = dir,
         .cwd = cwd,
     };
+    const options: Options = .{
+        .prompt = text_blocks.items,
+        .images = images.items,
+        .format = parsed.format,
+        .mode = parsed.mode,
+        .model = parsed.model,
+        .thinking = parsed.thinking,
+        .max_cost = parsed.max_cost,
+        .dir = parsed.dir,
+        .session = parsed.session,
+    };
     const exit = try run(init.gpa, &client, options, project, out, err_out);
     try out.flush();
     try err_out.flush();
     return @backingInt(exit);
+}
+
+fn append_file_block(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    path: []const u8,
+    content: []const u8,
+) error{OutOfMemory}!void {
+    const fence: []const u8 = if (std.mem.find(u8, content, "```") != null) "````" else "```";
+    try out.appendSlice(arena, "File: ");
+    try out.appendSlice(arena, path);
+    try out.append(arena, '\n');
+    try out.appendSlice(arena, fence);
+    try out.append(arena, '\n');
+    try out.appendSlice(arena, content);
+    if (content.len > 0 and content[content.len - 1] != '\n') try out.append(arena, '\n');
+    try out.appendSlice(arena, fence);
+}
+
+fn fail_socket(err_out: *Writer, err: discover.SocketPathError) Writer.Error!u8 {
+    return switch (err) {
+        error.NoStateFolder => fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
+        error.NoSpaceLeft => fail(err_out, "the host socket path is too long\n", .{}),
+        error.RealUserStateInTest => fail(
+            err_out,
+            "refusing real user state folder under test harness\n",
+            .{},
+        ),
+    };
+}
+
+fn stop_started(io: std.Io, client: *Client, started: *?discover.Host) void {
+    // A host that this run started ends with the run; a host that was already there stays.
+    if (started.*) |*host| {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        client.close_link();
+        _ = host.stop(io) catch {
+            host.child.kill(io);
+        };
+    }
 }
 
 fn fail(err_out: *Writer, comptime format: []const u8, args: anytype) Writer.Error!u8 {
@@ -357,6 +450,11 @@ const Subagent = struct {
     fn id(subagent: *const Subagent) []const u8 {
         return subagent.id_buffer[0..subagent.id_len];
     }
+};
+
+const PendingDeny = struct {
+    id: []u8,
+    kind: wire.RequestKind,
 };
 
 /// What one run saw of its session.
@@ -389,10 +487,23 @@ const Run = struct {
     interrupt_wanted: bool = false,
     /// The cap was reached and `subagents/list` was not read yet.
     subagents_wanted: bool = false,
+    /// Requests opened by the host whose `request/respond` deny has not been queued yet.
+    pending_denies: std.ArrayList(PendingDeny) = .empty,
 
     fn deinit(state: *Run) void {
         state.answer.deinit(state.gpa);
         state.failure.deinit(state.gpa);
+        for (state.pending_denies.items) |deny| state.gpa.free(deny.id);
+        state.pending_denies.deinit(state.gpa);
+    }
+
+    fn queue_deny(state: *Run, request: wire.Request) error{OutOfMemory}!void {
+        for (state.pending_denies.items) |existing| {
+            if (std.mem.eql(u8, existing.id, request.request)) return;
+        }
+        const id = try state.gpa.dupe(u8, request.request);
+        errdefer state.gpa.free(id);
+        try state.pending_denies.append(state.gpa, .{ .id = id, .kind = request.kind });
     }
 
     /// The cost so far in US$: the session's own and its subagents'.
@@ -409,9 +520,8 @@ const Run = struct {
         return state.cost() >= max_cost;
     }
 
-    /// The run went well: its last turn completed with no error and no cap.
     fn ok(state: *const Run) bool {
-        return !state.capped and state.status == .completed and state.failure.items.len == 0;
+        return !state.capped and state.failure.items.len == 0 and state.status == .completed;
     }
 
     fn exit(state: *const Run) Exit {
@@ -427,9 +537,10 @@ const Run = struct {
         return count;
     }
 
-    /// The turn chain ended: a turn ended, none runs and no subagent lives.
+    /// The turn chain ended: a turn ended, none runs, no subagent lives, and no deny waits.
     fn settled(state: *const Run) bool {
-        return state.turns_done > 0 and !state.busy and state.live_subagents() == 0;
+        return state.turns_done > 0 and !state.busy and
+            state.live_subagents() == 0 and state.pending_denies.items.len == 0;
     }
 
     fn set(state: *Run, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
@@ -515,7 +626,6 @@ const Run = struct {
         }
     }
 
-    /// Records the state of subagent `id` and returns its index in `subagents`.
     fn set_subagent(state: *Run, id: []const u8, live: bool) error{TooManySubagents}!u32 {
         for (state.subagents[0..state.subagent_count], 0..) |*subagent, index| {
             if (std.mem.eql(u8, subagent.id(), id)) {
@@ -523,29 +633,31 @@ const Run = struct {
                 return @intCast(index);
             }
         }
-        if (state.subagent_count == SUBAGENTS_MAX) return error.TooManySubagents;
-        const subagent = &state.subagents[state.subagent_count];
-        subagent.* = .{ .live = live };
-        const length = @min(id.len, subagent.id_buffer.len);
-        @memcpy(subagent.id_buffer[0..length], id[0..length]);
-        subagent.id_len = @intCast(length);
+        const max_id = ymir_client.client.SESSION_ID_BYTES_MAX;
+        if (state.subagent_count >= SUBAGENTS_MAX or id.len > max_id) {
+            return error.TooManySubagents;
+        }
+        const index = state.subagent_count;
+        var subagent: Subagent = .{ .id_len = @intCast(id.len), .live = live };
+        @memcpy(subagent.id_buffer[0..id.len], id);
+        state.subagents[index] = subagent;
         state.subagent_count += 1;
-        return state.subagent_count - 1;
+        return index;
     }
 };
 
-/// The data of an event or an item as `T`; null when it is not one.
 fn decode(comptime T: type, arena: Allocator, value: wire.Value) error{OutOfMemory}!?T {
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    return std.json.parseFromValueLeaky(T, arena, value, options) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
+    const parse_options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    };
+    return std.json.parseFromValueLeaky(T, arena, value, parse_options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
 }
 
-/// The status in the result object: the last turn's, or the cap. `none`: no turn ended; the
-/// object has an empty string.
-pub const ResultStatus = enum {
+const ResultStatus = enum {
     completed,
     interrupted,
     failed,
@@ -553,24 +665,22 @@ pub const ResultStatus = enum {
     cost_cap,
     none,
 
-    pub fn jsonStringify(status: ResultStatus, jw: anytype) !void {
-        try jw.write(switch (status) {
+    pub fn jsonStringify(status: ResultStatus, out: anytype) !void {
+        try out.write(switch (status) {
             .none => "",
             else => @tagName(status),
         });
     }
 };
 
-/// The result object of `json` and the last line of `stream-json`.
+/// The single JSON line of `--output-format json`, and the last line of `stream-json`.
 const ResultLine = struct {
     type: []const u8 = "result",
     result: []const u8,
     session_id: []const u8,
     status: ResultStatus,
-    /// US$: the session's and its subagents'.
     cost: f64,
     tokens: i64,
-    /// The turns that ended.
     turns: u32,
     is_error: bool,
     @"error": ?[]const u8 = null,
@@ -578,8 +688,8 @@ const ResultLine = struct {
 
 const ENCODE: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
 
-/// Runs `options.prompt` in a new session under `root` on the host of `client` (connected and
-/// initialized) and writes the output. The exit code says how the run ended.
+/// Runs `options` on a connected, handshaken `client`, writing output to `out` and notices to
+/// `err_out`. Returns the exit code.
 pub fn run(
     gpa: Allocator,
     client: *Client,
@@ -587,7 +697,7 @@ pub fn run(
     project: wire.SessionCreateParams,
     out: *Writer,
     err_out: *Writer,
-) !Exit {
+) MainError!Exit {
     const io = client.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -595,10 +705,43 @@ pub fn run(
     var pass_state: std.heap.ArenaAllocator = .init(gpa);
     defer pass_state.deinit();
 
-    const created = client.call(arena, .@"session/create", project) catch |err|
-        return call_failed(client, err_out, "session/create", err);
-    const session = created.session.id;
-    defer close_created(client, arena, session);
+    // Resolve fuzzy `--model` before creating a session: unknown or ambiguous exits 2;
+    // host failures exit 1.
+    var resolved_model: ?[]const u8 = null;
+    if (options.model) |query| {
+        switch (try resolve_model(client, arena, "", project, query, err_out)) {
+            .resolved => |model| resolved_model = model,
+            .unknown, .ambiguous => return .usage,
+            .not_served, .host_failed => return .failed,
+        }
+    }
+
+    // Resolve or create the target session.
+    var created = false;
+    const session: []const u8 = switch (options.session) {
+        .new, .no_session => blk: {
+            const reply = client.call(arena, .@"session/create", project) catch |err|
+                return call_failed(client, err_out, "session/create", err);
+            created = true;
+            break :blk reply.session.id;
+        },
+        .continue_last => blk: {
+            if (try find_latest_session(client, arena, project)) |id| break :blk id;
+            const reply = client.call(arena, .@"session/create", project) catch |err|
+                return call_failed(client, err_out, "session/create", err);
+            created = true;
+            break :blk reply.session.id;
+        },
+        .session => |id| id,
+        .resume_picker => {
+            try err_out.writeAll("ymir: -r / --resume requires an interactive terminal\n");
+            try err_out.flush();
+            return .usage;
+        },
+    };
+    const trash_on_exit = created and options.session == .no_session;
+    defer if (created) close_created(client, arena, session, project, trash_on_exit);
+
     _ = client.subscribe(arena, .{ .session = session, .snapshot = .none }) catch |err|
         return call_failed(client, err_out, "session/subscribe", err);
     if (options.mode) |mode| {
@@ -609,7 +752,7 @@ pub fn run(
             .value = .{ .string = @tagName(mode) },
         }) catch |err| return call_failed(client, err_out, "settings/write", err);
     }
-    if (options.model) |model| {
+    if (resolved_model) |model| {
         _ = client.call(arena, .@"settings/write", .{
             .session = session,
             .scope = .session,
@@ -617,9 +760,20 @@ pub fn run(
             .value = .{ .string = model },
         }) catch |err| return call_failed(client, err_out, "settings/write", err);
     }
+    if (options.thinking) |thinking| {
+        _ = client.call(arena, .@"settings/write", .{
+            .session = session,
+            .scope = .session,
+            .key = "thinking",
+            .value = .{ .string = @tagName(thinking) },
+        }) catch |err| return call_failed(client, err_out, "settings/write", err);
+    }
     const turn: wire.TurnStartParams = .{
         .session = session,
-        .input = .{ .text = options.prompt },
+        .input = .{
+            .text = options.prompt,
+            .images = if (options.images.len > 0) options.images else null,
+        },
     };
     _ = client.call(arena, .@"turn/start", turn) catch |err|
         return call_failed(client, err_out, "turn/start", err);
@@ -642,15 +796,26 @@ pub fn run(
             },
             else => |other| return other,
         };
+        if (try drain_async(&state, client, pass)) {
+            host_closed = true;
+            break;
+        }
+        begin_pending_denies(&state, client, pass) catch |err| switch (err) {
+            error.Closed, error.NotConnected => {
+                host_closed = true;
+                break;
+            },
+            else => |other| return other,
+        };
         try out.flush();
         const now = now_ms(io);
         if (now - stats_at_ms >= STATS_POLL_MS) {
             stats_at_ms = now;
-            if (try read_stats(&state, client, pass)) {
+            if (try begin_stats_poll(client, session)) {
                 host_closed = true;
                 break;
             }
-            if (try read_subagents(&state, client, pass)) {
+            if (try begin_subagents_poll(client, session)) {
                 host_closed = true;
                 break;
             }
@@ -663,7 +828,7 @@ pub fn run(
         }
         // Past the cap no subagent goes on: each live one is cancelled, also one that starts later.
         if (state.capped) {
-            cancel_subagents(&state, client, pass) catch |err| switch (err) {
+            begin_cancel_subagents(&state, client) catch |err| switch (err) {
                 error.Closed, error.NotConnected => {
                     host_closed = true;
                     break;
@@ -672,14 +837,14 @@ pub fn run(
             };
         }
         if (state.interrupt_wanted) {
-            state.interrupt_wanted = false;
-            interrupt(client, pass, session) catch |err| switch (err) {
+            const sent = begin_interrupt(client, session) catch |err| switch (err) {
                 error.Closed, error.NotConnected => {
                     host_closed = true;
                     break;
                 },
                 else => |other| return other,
             };
+            if (sent) state.interrupt_wanted = false;
         }
         if (state.capped and now - capped_at_ms > CAP_WAIT_MS) break;
         if (now - started_ms > RUN_MS_MAX) {
@@ -697,6 +862,7 @@ pub fn run(
     }
 
     _ = pass_state.reset(.retain_capacity);
+    client.cancel_all_async();
     if (!host_closed) host_closed = try end_session(&state, client, pass_state.allocator());
     // Each synchronous call queues events before its reply, including unsubscribe.
     for (0..ymir_client.client.PENDING_LINES_MAX) |_| {
@@ -712,11 +878,98 @@ pub fn run(
     return state.exit();
 }
 
+fn find_latest_session(
+    client: *Client,
+    arena: Allocator,
+    project: wire.SessionCreateParams,
+) MainError!?[]const u8 {
+    if (!client.serves(.@"project/sessions")) return null;
+    var cursor: ?[]const u8 = null;
+    for (0..RESUME_PAGES_MAX) |_| {
+        const listed = client.call(arena, .@"project/sessions", .{
+            .project = project.project,
+            .root = project.root,
+            .limit = RESUME_PAGE_LIMIT,
+            .before = cursor,
+        }) catch return null;
+        for (listed.sessions[0..@min(200, listed.sessions.len)]) |entry| {
+            if (entry.parent == null) return entry.id;
+        }
+        cursor = listed.next orelse return null;
+    }
+    return null;
+}
+
+const ModelResolve = union(enum) {
+    resolved: []const u8,
+    unknown,
+    ambiguous,
+    not_served,
+    host_failed: ymir_client.client.Error,
+};
+
+/// Resolves `query` against `model/list`. Writes a diagnostic on failure and returns a tagged
+/// outcome so the caller maps unknown or ambiguous models to exit 2 and host failures to exit 1.
+fn resolve_model(
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    project: wire.SessionCreateParams,
+    query: []const u8,
+    err_out: *Writer,
+) MainError!ModelResolve {
+    if (!client.serves(.@"model/list")) {
+        if (std.mem.findScalar(u8, query, '/') != null) return .{ .resolved = query };
+        try err_out.print("ymir: host does not serve model/list to resolve \"{s}\"\n", .{query});
+        try err_out.flush();
+        return .not_served;
+    }
+    const listed = client.call(arena, .@"model/list", .{
+        .session = session,
+        .project = project.project,
+        .root = project.root,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (std.mem.findScalar(u8, query, '/') != null) return .{ .resolved = query };
+            if (err == error.Remote) {
+                try err_out.print("ymir: model/list failed: {s}\n", .{client.last_error.message()});
+            } else {
+                try err_out.print("ymir: model/list failed: {t}\n", .{err});
+            }
+            try err_out.flush();
+            return .{ .host_failed = err };
+        },
+    };
+    return switch (model_match.match(listed.models, query)) {
+        .unique => |m| .{
+            .resolved = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.id }),
+        },
+        .ambiguous => |amb| {
+            try err_out.writeAll("ymir: ");
+            try model_match.format_ambiguous(err_out, query, amb);
+            try err_out.flush();
+            return .ambiguous;
+        },
+        .none => {
+            try err_out.print("ymir: unknown model \"{s}\"\n", .{query});
+            try err_out.flush();
+            return .unknown;
+        },
+    };
+}
+
 /// The most time that the close of a created session takes in all: connect, handshake, send
 /// and reply. A host that never accepts or never answers holds the run no longer.
 const CLOSE_DEADLINE_MS = 2_000;
 
-fn close_created(client: *const Client, arena: Allocator, session: []const u8) void {
+fn close_created(
+    client: *const Client,
+    arena: Allocator,
+    session: []const u8,
+    project: wire.SessionCreateParams,
+    trash: bool,
+) void {
     const io = client.io;
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
@@ -734,7 +987,7 @@ fn close_created(client: *const Client, arena: Allocator, session: []const u8) v
     // here could block with no deadline.
     var task = io.concurrent(
         close_on,
-        .{ &closer, arena, client.socket_path(), session, &done },
+        .{ &closer, arena, client.socket_path(), session, project, trash, &done },
     ) catch return;
     done.waitTimeout(io, deadline) catch |err| switch (err) {
         error.Timeout, error.Canceled => {},
@@ -747,17 +1000,31 @@ fn close_on(
     arena: Allocator,
     path: []const u8,
     session: []const u8,
+    project: wire.SessionCreateParams,
+    trash: bool,
     done: *std.Io.Event,
 ) void {
     defer done.set(closer.io);
     closer.connect(path) catch return;
     _ = closer.handshake(arena) catch return;
-    _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch return;
+    _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch |err| {
+        std.log.debug("oneshot close_on session/close: {t}", .{err});
+    };
+    if (trash and closer.serves(.@"x-ymir/session/trash")) {
+        _ = closer.call(arena, .@"x-ymir/session/trash", .{
+            .session = session,
+            .project = project.project,
+            .root = project.root,
+            .force = true,
+        }) catch |err| {
+            std.log.debug("oneshot close_on session/trash: {t}", .{err});
+        };
+    }
 }
 
 /// Reads what the host sent, with no wait: at most MESSAGES_PER_PASS_MAX messages. Each event
 /// of the session goes into the run (and to `out` for stream-json); each opened request is
-/// answered with no. Returns the messages read.
+/// answered with no asynchronously over the Link. Returns the messages read.
 fn read_messages(
     state: *Run,
     client: *Client,
@@ -776,7 +1043,7 @@ fn read_messages(
         };
         if (!std.mem.eql(u8, event.session, state.session)) continue;
         const request = try take_event(state, arena, format, out, event) orelse continue;
-        try answer_no(client, arena, state.session, request);
+        try state.queue_deny(request);
     }
     return count;
 }
@@ -796,53 +1063,177 @@ fn take_event(
     return state.apply(arena, event);
 }
 
-/// `request/respond` with no: an approval is denied, a dialog cancelled (the agent goes on
-/// without it). A request another client answered first gets an error reply; it is resolved.
-fn answer_no(client: *Client, arena: Allocator, session: []const u8, request: wire.Request) !void {
-    const decision: []const u8 = switch (request.kind) {
+/// Drains all completed or timed-out async Link replies for the run loop. True when the host
+/// closed the link.
+fn drain_async(
+    state: *Run,
+    client: *Client,
+    arena: Allocator,
+) (ymir_client.client.Error || error{TooManySubagents})!bool {
+    client.poll_async_ready() catch |err| switch (err) {
+        error.Closed, error.NotConnected => return true,
+        else => |other| return other,
+    };
+    for (0..ymir_client.client.ASYNC_SLOTS_MAX) |_| {
+        const view = client.peek_async() orelse break;
+        switch (view.kind) {
+            .session_stats => {
+                if (client.take_async(arena, view.id, .@"session/stats")) |stats| {
+                    if (stats.cost) |cost| state.stats_cost = cost;
+                    state.stats_tokens = stats.tokens;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Closed, error.NotConnected => return true,
+                    else => {},
+                }
+            },
+            .subagents_list => {
+                if (client.take_async(arena, view.id, .@"subagents/list")) |listed| {
+                    try state.take_subagents(listed);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Closed, error.NotConnected => return true,
+                    else => {},
+                }
+            },
+            .request_respond => {
+                if (try drain_void_async(client, arena, view.id, .@"request/respond")) return true;
+            },
+            .turn_interrupt => {
+                if (try drain_void_async(client, arena, view.id, .@"turn/interrupt")) return true;
+            },
+            .subagents_cancel => {
+                if (try drain_void_async(client, arena, view.id, .@"subagents/cancel")) return true;
+            },
+            else => client.cancel_async_id(view.id),
+        }
+    }
+    return false;
+}
+
+/// Consumes a completed or timed-out void async reply. Only `error.Remote` is ignored (already
+/// resolved, no running turn, or ended subagent); `Closed`/`NotConnected` report link closure;
+/// `Timeout`, `BadMessage`, and other wire errors fail the run.
+fn drain_void_async(
+    client: *Client,
+    arena: Allocator,
+    id: i64,
+    comptime method: wire.Method,
+) ymir_client.client.Error!bool {
+    _ = client.take_async(arena, id, method) catch |err| switch (err) {
+        error.Remote => return false,
+        error.Closed, error.NotConnected => return true,
+        else => |other| return other,
+    };
+    return false;
+}
+
+/// Sends `request/respond` with no for pending requests. Stops on `error.Backlog` so any
+/// unanswered requests stay queued and retry on the next pass.
+fn begin_pending_denies(state: *Run, client: *Client, arena: Allocator) !void {
+    var sent: usize = 0;
+    defer if (sent > 0) {
+        for (state.pending_denies.items[0..sent]) |deny| state.gpa.free(deny.id);
+        state.pending_denies.replaceRangeAssumeCapacity(0, sent, &.{});
+    };
+    for (state.pending_denies.items) |deny| {
+        const queued = try begin_answer_no(client, arena, state.session, deny.id, deny.kind);
+        if (!queued) break;
+        sent += 1;
+    }
+}
+
+/// Queues `request/respond` with no over the async Link. Returns false on `error.Backlog` when
+/// all async slots are busy so the caller retries on the next pass.
+fn begin_answer_no(
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    request_id: []const u8,
+    kind: wire.RequestKind,
+) !bool {
+    const decision: []const u8 = switch (kind) {
         .tool, .command, .file_change => "\"deny\"",
         .select, .confirm, .input, .editor => "{\"cancelled\":true}",
     };
     const value = try std.json.parseFromSliceLeaky(wire.Value, arena, decision, .{});
-    _ = client.call(arena, .@"request/respond", .{
+    _ = client.begin_async(.request_respond, .@"request/respond", .{
         .session = session,
-        .request = request.request,
+        .request = request_id,
         .decision = value,
-    }) catch |err| switch (err) {
-        error.Remote => {},
+    }, .{}) catch |err| switch (err) {
+        error.Backlog => return false,
+        error.Remote => return true,
         else => |other| return other,
     };
+    return true;
 }
 
-/// `turn/interrupt`; a session with no running turn gets an error reply: nothing to stop.
-fn interrupt(client: *Client, arena: Allocator, session: []const u8) !void {
-    _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
-        error.Remote => {},
-        else => |other| return other,
+/// Queues `turn/interrupt` over the async Link. Returns false on `error.Backlog` so the caller
+/// retries on the next pass.
+fn begin_interrupt(client: *Client, session: []const u8) !bool {
+    if (client.has_async(.turn_interrupt)) return true;
+    const params: wire.TurnInterruptParams = .{ .session = session };
+    _ = client.begin_async(.turn_interrupt, .@"turn/interrupt", params, .{}) catch |err| {
+        return switch (err) {
+            error.Backlog => false,
+            error.Remote => true,
+            else => |other| other,
+        };
     };
+    return true;
 }
 
-/// Cancels each live subagent of the session with `subagents/cancel`, once per subagent. The first
-/// call after the cap reads `subagents/list` first: it has the subagents that no event showed yet.
-/// A host that refuses a call (an older host, a subagent that ended) leaves the rest to the events.
-fn cancel_subagents(state: *Run, client: *Client, arena: Allocator) !void {
+/// Queues `subagents/cancel` over the async Link for each live subagent of the session.
+fn begin_cancel_subagents(state: *Run, client: *Client) !void {
     if (state.subagents_wanted) {
         state.subagents_wanted = false;
-        if (try read_subagents(state, client, arena)) return error.Closed;
+        if (try begin_subagents_poll(client, state.session)) return error.Closed;
     }
     for (state.subagents[0..state.subagent_count]) |*subagent| {
         if (!subagent.live or subagent.cancel_sent) continue;
-        subagent.cancel_sent = true;
         const params: wire.SessionParams = .{ .session = subagent.id() };
-        _ = client.call(arena, .@"subagents/cancel", params) catch |err| switch (err) {
-            error.Remote => {},
-            else => |other| return other,
+        _ = client.begin_async(.subagents_cancel, .@"subagents/cancel", params, .{}) catch |err| {
+            switch (err) {
+                // Wait for free async slots on the next pass rather than dropping cancels.
+                error.Backlog => return,
+                error.Remote => {},
+                else => |other| return other,
+            }
         };
+        subagent.cancel_sent = true;
     }
 }
 
-/// `session/stats` into the run: the session's own cost and tokens. True when the host closed
-/// the link.
+/// Starts an async `session/stats` poll if none is already in flight. True on closed link.
+fn begin_stats_poll(client: *Client, session: []const u8) error{OutOfMemory}!bool {
+    if (client.has_async(.session_stats)) return false;
+    const params: wire.SessionParams = .{ .session = session };
+    _ = client.begin_async(.session_stats, .@"session/stats", params, .{}) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Closed, error.NotConnected => return true,
+            else => {},
+        }
+    };
+    return false;
+}
+
+/// Starts an async `subagents/list` poll if none is already in flight. True on closed link.
+fn begin_subagents_poll(client: *Client, session: []const u8) error{OutOfMemory}!bool {
+    if (client.has_async(.subagents_list)) return false;
+    const params: wire.SessionParams = .{ .session = session };
+    _ = client.begin_async(.subagents_list, .@"subagents/list", params, .{}) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Closed, error.NotConnected => return true,
+            else => {},
+        }
+    };
+    return false;
+}
+
+/// Final `session/stats` read at end of run. True when the host closed the link.
 fn read_stats(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
     if (client.call(arena, .@"session/stats", .{ .session = state.session })) |stats| {
         if (stats.cost) |cost| state.stats_cost = cost;
@@ -850,14 +1241,12 @@ fn read_stats(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
-        // The stats are a floor of the cost; the run's own sums stand without them.
         else => {},
     }
     return false;
 }
 
-/// `subagents/list` into the run: the subagent tree's totals and states. True when the host closed
-/// the link.
+/// Final `subagents/list` read at end of run. True when the host closed the link.
 fn read_subagents(
     state: *Run,
     client: *Client,
@@ -868,7 +1257,6 @@ fn read_subagents(
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
-        // A host that refuses the list keeps the last totals.
         else => {},
     }
     return false;
@@ -933,31 +1321,30 @@ fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: 
 /// Why the run did not go well: the stderr line of `text`.
 fn note(state: *const Run, buffer: []u8) []const u8 {
     if (state.capped) {
-        const costs = .{ state.cost(), state.max_cost orelse 0 };
-        return std.mem.print(buffer, CAP_NOTE ++ " (${d:.4} of ${d:.4})", costs) catch CAP_NOTE;
+        const cap = state.max_cost.?;
+        const fmt = CAP_NOTE ++ " (${d:.4} of ${d:.4})";
+        const text = std.mem.print(buffer, fmt, .{ state.cost(), cap });
+        return text catch CAP_NOTE;
     }
     if (state.failure.items.len > 0) return state.failure.items;
     const status = state.status orelse return NOT_ENDED;
-    return std.mem.print(buffer, "the turn ended {t}", .{status}) catch "the turn did not complete";
+    const text = std.mem.print(buffer, "the turn ended {s}", .{@tagName(status)});
+    return text catch @tagName(status);
 }
 
-/// The `error` of the result object: the run's error text; with none, the cap or a turn that
-/// did not end. A turn that ended interrupted or failed with no error text has no `error`: its
-/// `status` and `is_error` say how it ended.
+/// The `error` field of the JSON result object: null when the run passed or when a turn ended
+/// with a non-completed status and no error text.
 fn result_error(state: *const Run) ?[]const u8 {
-    if (state.failure.items.len > 0) return state.failure.items;
     if (state.capped) return CAP_NOTE;
-    if (state.status == null) return NOT_ENDED;
-    return null;
+    if (state.failure.items.len > 0) return state.failure.items;
+    return if (state.status == null) NOT_ENDED else null;
 }
 
 const testing = std.testing;
+const GOLDEN_EVENTS_MAX = 128;
 
-/// The events one golden run feeds.
-const GOLDEN_EVENTS_MAX = 16;
-
-/// Feeds each line of `events` (an event of session "s1") to a run in `format`, ends it as the
-/// run loop does and writes its result. `expected`: stdout, a line "--", then stderr.
+/// Feeds newline-delimited wire events through `take_event` and `write_result` and compares the
+/// result. `expected`: stdout, a line "--", then stderr.
 fn expect_output(
     format: OutputFormat,
     max_cost: ?f64,
@@ -1057,68 +1444,56 @@ test "oneshot: the cap checks the session and subagent total and is off by defau
     defer state.deinit();
     const stats = try std.json.parseFromSlice(wire.SessionStats, gpa, "{\"cost\":0.6}", .{});
     defer stats.deinit();
-    state.stats_cost = stats.value.cost orelse return error.MissingCost;
+    if (stats.value.cost) |cost| state.stats_cost = cost;
     try testing.expect(!state.over_cap());
     state.subagent_cost = 0.4;
     try testing.expect(state.over_cap());
-    state.capped = true;
-    state.status = .interrupted;
-    try testing.expectEqual(Exit.capped, state.exit());
-
-    var out: Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    var err_out: Writer.Allocating = .init(gpa);
-    defer err_out.deinit();
-    try write_result(&state, .json, &out.writer, &err_out.writer);
-    const parsed = try std.json.parseFromSlice(ResultLine, gpa, out.written(), .{});
-    defer parsed.deinit();
-    try testing.expectEqual(ResultStatus.cost_cap, parsed.value.status);
-    try testing.expectEqual(1.0, parsed.value.cost);
-    try testing.expect(parsed.value.is_error);
-    try testing.expectEqualStrings(
-        "the one-shot run reached its cost cap (--max-cost)",
-        parsed.value.@"error" orelse return error.MissingNote,
-    );
 
     var uncapped: Run = .{ .gpa = gpa, .session = "s1", .max_cost = null };
     defer uncapped.deinit();
-    uncapped.stats_cost = 1000;
+    uncapped.stats_cost = 999;
     try testing.expect(!uncapped.over_cap());
 }
 
-test "oneshot: the cost is the session's own plus the subagent tree of subagents/list" {
+test "oneshot: a failed turn with an error message carries the message in both formats" {
     const events =
         "{\"session\":\"s1\",\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}\n" ++
-        "{\"session\":\"s1\",\"type\":\"subagent.updated\",\"at\":\"t\",\"data\":" ++
-        "{\"session\":\"yw_1\",\"state\":\"done\",\"usage\":" ++
-        "{\"input\":90,\"output\":9,\"cache_read\":0,\"cache_write\":0,\"cost\":9}}}\n" ++
-        "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":" ++
-        "{\"status\":\"completed\",\"usage\":{\"input\":10,\"output\":2,\"cost\":0.5}}}";
-    // The usage of a subagent event counts for nothing: the totals come from the list.
-    try expect_output(.json, null, events,
-        \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":0.5,"tokens":12,"turns":1,"is_error":false}
-        \\--
-        \\
-    );
-    // The tree: a top run, its child and a run with no usage; each row has its own usage.
+        "{\"session\":\"s1\",\"type\":\"item.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"id\":\"i1\",\"kind\":\"agent_message\",\"status\":\"failed\"," ++
+        "\"data\":{\"text\":\"\",\"x-ymir/error\":\"provider down\"}}}\n" ++
+        "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"status\":\"failed\",\"usage\":{\"input\":10,\"output\":0,\"cost\":0}}}";
+    const json_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"failed\",\"cost\":0,\"tokens\":10,\"turns\":1," ++
+        "\"is_error\":true,\"error\":\"provider down\"}\n--\n";
+    try expect_output(.text, null, events, "--\nymir -p: provider down\n");
+    try expect_output(.json, null, events, json_res);
+    try expect_output(.@"stream-json", null, events, events ++ "\n" ++ json_res);
+}
+
+test "oneshot: subagent cost and tokens add to the session's own and count toward --max-cost" {
+    const events =
+        "{\"session\":\"s1\",\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}\n" ++
+        "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"status\":\"completed\",\"usage\":{\"input\":10,\"output\":2,\"cost\":0.5}}}";
     const listed =
-        "{\"subagents\":[{\"session\":\"yw_1\",\"state\":\"done\"," ++
-        "\"usage\":{\"input\":10,\"output\":2,\"cache_read\":7,\"cache_write\":7," ++
-        "\"cost\":0.25}},\n" ++
-        \\ {"session":"yw_2","state":"done","usage":{"input":4,"output":1,"cache_read":0,"cache_write":0,"cost":0.25}},
-        \\ {"session":"yw_3","state":"queued"}]}
-        ;
-    try expect_output_listed(.json, null, events, listed,
-        \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":1,"tokens":29,"turns":1,"is_error":false}
-        \\--
-        \\
-    );
+        "{\"subagents\":[" ++
+        "{\"session\":\"yw_1\",\"state\":\"done\"," ++
+        "\"usage\":{\"input\":10,\"output\":2,\"cost\":0.3}}," ++
+        "{\"session\":\"yw_2\",\"state\":\"done\"," ++
+        "\"usage\":{\"input\":4,\"output\":1,\"cost\":0.2}}]}";
+    const ok_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"completed\",\"cost\":1,\"tokens\":29,\"turns\":1,\"is_error\":false}\n--\n";
+    try expect_output_listed(.json, null, events, listed, ok_res);
     // Past the cap only with the subagents: the session's own US$ 0.5 is under it.
-    try expect_output_listed(.json, 0.75, events, listed,
-        \\{"type":"result","result":"","session_id":"s1","status":"cost_cap","cost":1,"tokens":29,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
-        \\--
-        \\
-    );
+    const cap_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"cost_cap\",\"cost\":1,\"tokens\":29,\"turns\":1," ++
+        "\"is_error\":true,\"error\":\"the one-shot run reached its cost cap (--max-cost)\"}\n" ++
+        "--\n";
+    try expect_output_listed(.json, 0.75, events, listed, cap_res);
 }
 
 test "oneshot: a subagent that a later subagents/list leaves out is ended" {

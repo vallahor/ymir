@@ -240,7 +240,7 @@ fn absolute(ctx: *Ctx, path: []const u8) Fatal![]const u8 {
 fn smoke(ctx: *Ctx, bin: []const u8, tui: ?[]const u8, gui: ?[]const u8) Fatal!u8 {
     ctx.bin = try absolute(ctx, bin);
     const dir = common.dir_name(ctx.bin);
-    ctx.tui = try absolute(ctx, tui orelse try ctx.join(&.{ dir, "ymir-tui" }));
+    ctx.tui = try absolute(ctx, tui orelse try ctx.join(&.{ dir, "ymir" }));
     ctx.gui = try absolute(ctx, gui orelse try ctx.join(&.{ dir, "ymir" }));
     ctx.harness = try ctx.arena.print("{d}", .{own_pid()});
 
@@ -1243,15 +1243,15 @@ fn print_client(
     const arena = ctx.arena;
     const Refusal = struct { args: []const []const u8, why: []const u8 };
     const refusals = [_]Refusal{
-        .{ .args = &.{"-p"}, .why = "a flag without its value" },
+        .{ .args = &.{"--not-a-flag"}, .why = "unknown flag" },
         .{
             .args = &.{ "-p", "x", "--output-format", "yaml" },
-            .why = "--output-format is text, json or stream-json",
+            .why = "--output-format is text, json, or stream-json",
         },
     };
     for (refusals) |case| {
         const refused = try client_run(ctx, ctx.gui, print_vars, case.args, plain);
-        const prefix = try arena.print("ymir -p: {s}\nusage: ymir -p PROMPT", .{case.why});
+        const prefix = try arena.print("ymir: {s}\nusage: ymir", .{case.why});
         try ctx.check(
             try arena.print("print usage: {s}", .{case.why}),
             refused.exit == 2 and refused.stdout.len == 0 and std.mem.startsWith(
@@ -1263,11 +1263,11 @@ fn print_client(
         );
     }
     const print_help = try client_run(ctx, ctx.gui, print_vars, &.{ "-p", "x", "-h" }, plain);
-    const tui_help = try tui_run(ctx, vars, &.{ "-p", "x", "-h" });
+    const tui_help = try tui_run(ctx, vars, &.{"-h"});
     try ctx.check(
-        "print help: matches ymir-tui",
+        "print help: matches ymir -h",
         print_help.exit == 0 and print_help.stderr.len == 0 and
-            std.mem.startsWith(u8, print_help.stdout, "usage: ymir -p PROMPT") and
+            std.mem.startsWith(u8, print_help.stdout, "usage: ymir") and
             std.mem.eql(u8, print_help.stdout, tui_help.stdout),
         try std.mem.concat(arena, u8, &.{ print_help.stdout, print_help.stderr }),
     );

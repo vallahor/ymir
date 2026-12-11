@@ -25,7 +25,7 @@ var log_file: ?std.Io.File = null;
 var log_io: std.Io = undefined;
 /// The bytes written to `log_file` in this run.
 var log_bytes: usize = 0;
-const LOG_NAME = "ymir-tui.log";
+const LOG_NAME = "ymir.log";
 /// The most bytes of the log file in one run: past it the lines are dropped.
 const LOG_BYTES_MAX: usize = 1 << 20;
 /// The longest log line; a longer one is cut.
@@ -33,36 +33,96 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [-c | --continue | -r | --resume | --session ID] [FOLDER]\n" ++
-    "       ymir-tui (--inspect-events | -p PROMPT ...)\n" ++
-    "       ymir-tui usage [--scope S] [--window W] [--provider NAME] [--group G] [--json]\n" ++
-    "FOLDER: the project folder; the working folder by default.\n";
 const READ_BYTES_MAX = 4096;
 /// The working folder and the server binary's path.
 const PATH_BYTES_MAX = 4096;
 
 pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
-    if (tui.usage_cli.wanted(args[1..])) return tui.usage_cli.main_run(init, args[2..]);
-    const launch = App.parse_launch(args[1..]) catch |err| {
-        var stderr_buffer: [512]u8 = undefined;
-        var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
-        const why: []const u8 = switch (err) {
-            error.ConflictingMode => "only one of -c, -r, --session, or --inspect-events",
-            error.MissingSessionId => "--session requires a session id",
-            error.UnknownFlag => "unknown flag",
-            error.TooManyFolders => "at most one folder may be given",
-        };
-        try stderr.interface.print("ymir-tui: {s}\n{s}", .{ why, USAGE });
+    const rest = if (args.len > 0) args[1..] else args;
+    const tty_state: tui.cli.Tty = .{
+        .stdin = std.Io.File.stdin().isTty(io) catch false,
+        .stdout = std.Io.File.stdout().isTty(io) catch false,
+    };
+    const command = tui.cli.parse(rest, tty_state) catch |err| {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+        try stderr.interface.print("ymir: {s}\n{s}", .{ tui.cli.describe(err), tui.cli.USAGE });
         try stderr.interface.flush();
         return 2;
     };
-    if (launch.inspect_events) {
-        try inspect_events(init.gpa, init.io);
-        return 0;
+    return switch (command) {
+        .help => {
+            var stdout_buffer: [2048]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+            try stdout.interface.writeAll(tui.cli.USAGE);
+            try stdout.interface.flush();
+            return 0;
+        },
+        .version => {
+            var stdout_buffer: [256]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+            try stdout.interface.print("ymir {s} build {s}\n", .{
+                ymir_client.client.VERSION,
+                ymir_client.client.BUILD_ID,
+            });
+            try stdout.interface.flush();
+            return 0;
+        },
+        .inspect_events => {
+            try inspect_events(init.gpa, io);
+            return 0;
+        },
+        .subcommand => |sub| run_subcommand(init, sub),
+        .list_models => |lm| tui.oneshot.main_list_models(init, lm),
+        .print => |opts| tui.oneshot.main_run_print(init, opts),
+        .tui => |launch| app_screen(init, launch),
+    };
+}
+
+fn run_subcommand(init: std.process.Init, sub: tui.cli.SubcommandCall) !u8 {
+    const io = init.io;
+    switch (sub.kind) {
+        .usage => return tui.usage_cli.main_run(init, sub.args),
+        .auth => {
+            var stderr_buffer: [256]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+            try stderr.interface.writeAll("ymir auth: not available yet\n");
+            try stderr.interface.flush();
+            return 2;
+        },
+        .vault, .mcp, .pool, .plugin, .update, .script => {
+            var stderr_buffer: [512]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+            const err_out = &stderr.interface;
+            var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
+            const server_path = discover.server_next_to_self(io, &server_buffer) catch |err| {
+                return fail(err_out, "ymir: cannot find ymir-server next to ymir: {t}\n", .{err});
+            };
+            const arena = init.arena.allocator();
+            const argv = try arena.alloc([]const u8, 2 + sub.args.len);
+            argv[0] = server_path;
+            argv[1] = @tagName(sub.kind);
+            @memcpy(argv[2..], sub.args);
+            var child = std.process.spawn(io, .{
+                .argv = argv,
+                .stdin = .inherit,
+                .stdout = .inherit,
+                .stderr = .inherit,
+            }) catch |err| {
+                return fail(err_out, "ymir: cannot start {s}: {t}\n", .{ server_path, err });
+            };
+            const term = child.wait(io) catch |err| {
+                return fail(err_out, "ymir: failed waiting for ymir-server: {t}\n", .{err});
+            };
+            return switch (term) {
+                .exited => |code| code,
+                .signal => |sig| 128 +% @as(u8, @truncate(@backingInt(sig))),
+                else => 1,
+            };
+        },
     }
-    return app_screen(init, launch);
 }
 
 const RefusalKind = enum { home, state };
@@ -98,7 +158,7 @@ fn check_refused_folder(
 
 /// The app screen until Ctrl+C or the end of the terminal. It connects to the host of the state
 /// folder, or starts one that serves `launch.folder`.
-fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
+fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var stderr_buffer: [1024]u8 = undefined;
@@ -107,11 +167,15 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
     const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
-        error.NoStateFolder => return fail(err_out, "ymir-tui: no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
-        error.NoSpaceLeft => return fail(err_out, "ymir-tui: the host socket path is too long\n", .{}),
+        error.NoStateFolder => return fail(
+            err_out,
+            "ymir: no state folder: set HOME or YMIR_STATE_DIR\n",
+            .{},
+        ),
+        error.NoSpaceLeft => return fail(err_out, "ymir: the host socket path is too long\n", .{}),
         error.RealUserStateInTest => return fail(
             err_out,
-            "ymir-tui: refusing real user state folder under test harness\n",
+            "ymir: refusing real user state folder under test harness\n",
             .{},
         ),
     };
@@ -119,18 +183,18 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     const cwd = discover.real_folder(io, launch.folder, &cwd_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
         const text = discover.folder_error_text(&text_buffer, launch.folder, err);
-        return fail(err_out, "ymir-tui: {s}\n", .{text});
+        return fail(err_out, "ymir: {s}\n", .{text});
     };
     if (check_refused_folder(io, init.environ_map, cwd)) |refusal| {
         return switch (refusal) {
             .home => fail(
                 err_out,
-                "ymir-tui: cannot run in the home folder ({s}); run inside a project folder\n",
+                "ymir: cannot run in the home folder ({s}); run inside a project folder\n",
                 .{cwd},
             ),
             .state => fail(
                 err_out,
-                "ymir-tui: cannot run in the state folder ({s}); run inside a project folder\n",
+                "ymir: cannot run in the state folder ({s}); run inside a project folder\n",
                 .{cwd},
             ),
         };
@@ -138,7 +202,7 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
 
-    var client: Client = try .init(gpa, io, .{ .name = "ymir-tui" });
+    var client: Client = try .init(gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var diagnostics: discover.StartDiagnostics = .{};
     _ = discover.connect_or_start(&client, io, socket_path, .{
@@ -149,18 +213,22 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     }) catch |err| {
         const detail = diagnostics.tail();
         if (detail.len > 0) {
-            return fail(err_out, "ymir-tui: {s}\n", .{detail});
+            return fail(err_out, "ymir: {s}\n", .{detail});
         }
         return fail(
             err_out,
-            "ymir-tui: cannot connect to host at {s}: {t}\n",
+            "ymir: cannot connect to host at {s}: {t}\n",
             .{ socket_path, err },
         );
     };
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
-    const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
+    const host = hello.host orelse return fail(
+        err_out,
+        "ymir: the server at {s} is not a host\n",
+        .{socket_path},
+    );
     // A host that another client started for another folder: the folder goes as `root`, and
     // the host registers it. Always pass `cwd` so a subfolder of a Git repo keeps its cwd.
     const project: ymir_client.wire.SessionCreateParams =
@@ -171,10 +239,24 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     const home = init.environ_map.get("HOME") orelse "";
     var app = App.init(gpa, project, cwd, home);
     defer app.deinit();
-    app.start(&client, arena_state.allocator(), launch.mode) catch |err| {
+    const outcome = app.start(&client, arena_state.allocator(), launch) catch |err| {
         const message = if (err == error.Remote) client.last_error.message() else @errorName(err);
         return fail_start(err_out, message);
     };
+    switch (outcome) {
+        .ok => {},
+        .unknown_model => |query| {
+            try err_out.print("ymir: unknown model \"{s}\"\n", .{query});
+            try err_out.flush();
+            return 2;
+        },
+        .ambiguous_model => |amb| {
+            try err_out.writeAll("ymir: ");
+            try tui.model_match.format_ambiguous(err_out, amb.query, amb.matches);
+            try err_out.flush();
+            return 2;
+        },
+    }
     _ = arena_state.reset(.retain_capacity);
 
     const env_depth = tui.diff.depth_from_environment(
@@ -201,15 +283,15 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     return switch (try app_loop(&renderer, &app, &client, &arena_state, external)) {
         .quit => 0,
         .start_failed => fail_start(err_out, app.notice()),
-        .host_lost => fail(err_out, "ymir-tui: lost the link to the host at {s}\n", .{socket_path}),
+        .host_lost => fail(err_out, "ymir: lost the link to the host at {s}\n", .{socket_path}),
     };
 }
 
 fn fail_start(err_out: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!u8 {
     if (std.mem.find(u8, message, "not a project folder") != null) {
-        return fail(err_out, "ymir-tui: {s}; run inside a project folder\n", .{message});
+        return fail(err_out, "ymir: {s}; run inside a project folder\n", .{message});
     }
-    return fail(err_out, "ymir-tui: {s}\n", .{message});
+    return fail(err_out, "ymir: {s}\n", .{message});
 }
 
 /// The log goes to `ymir-tui.log` next to the host's socket while the screen is up; a run

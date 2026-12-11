@@ -11,7 +11,7 @@ const discover = ymir_client.discover;
 const wire = ymir_client.wire;
 const format = ymir_client.usage_format;
 
-pub const USAGE = "usage: ymir-tui usage [--scope global|project|session] " ++
+pub const USAGE = "usage: ymir usage [--scope global|project|session] " ++
     "[--window 24h|7d|30d|90d|all] [--provider NAME] " ++
     "[--group model|day|project|session|provider] [--json]\n" ++
     "  --scope   the records to count (default: global)\n" ++
@@ -21,7 +21,7 @@ pub const USAGE = "usage: ymir-tui usage [--scope global|project|session] " ++
     "  --json    the reply of the host as JSON\n" ++
     "  --usage is the same command\n";
 
-const NAME = "ymir-tui usage";
+const NAME = "ymir usage";
 const PATH_BYTES_MAX = 4096;
 /// The sessions that one list reads to find a top-level session.
 const SESSIONS_MAX = 200;
@@ -157,7 +157,7 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|
         return fail(err_out, "no server next to this program: {t}\n", .{err});
-    var client: Client = try .init(init.gpa, io, .{ .name = "ymir-tui" });
+    var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var started = discover.connect_or_start(&client, io, socket_path, .{
         .environ_map = init.environ_map,

@@ -9,6 +9,8 @@ const popup = @import("popup.zig");
 const renderer = @import("renderer.zig");
 const Subagents = @import("subagents.zig");
 const Pastes = @import("pastes.zig");
+const cli = @import("cli.zig");
+const model_match = @import("model_match.zig");
 const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
@@ -77,76 +79,11 @@ const RESUME_INITIAL_PAGES_MAX: u32 = 8;
 const RESUME_INITIAL_ROWS_TARGET: u32 = 20;
 const CONTINUE_PAGES_MAX: u32 = 10;
 
-pub const StartMode = union(enum) {
-    new,
-    continue_last,
-    resume_picker,
-    session: []const u8,
+pub const StartOutcome = union(enum) {
+    ok,
+    unknown_model: []const u8,
+    ambiguous_model: struct { query: []const u8, matches: model_match.Ambiguous },
 };
-
-pub const Launch = struct {
-    mode: StartMode = .new,
-    folder: []const u8 = ".",
-    inspect_events: bool = false,
-};
-
-pub const LaunchError = error{
-    ConflictingMode,
-    MissingSessionId,
-    UnknownFlag,
-    TooManyFolders,
-};
-
-const LaunchFlag = enum {
-    @"-c",
-    @"--continue",
-    @"-r",
-    @"--resume",
-    @"--session",
-    @"--inspect-events",
-};
-
-pub fn parse_launch(args: []const []const u8) LaunchError!Launch {
-    var result: Launch = .{};
-    var has_mode = false;
-    var has_folder = false;
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.meta.stringToEnum(LaunchFlag, arg)) |flag| {
-            switch (flag) {
-                .@"--inspect-events" => {
-                    if (args.len != 1) return error.ConflictingMode;
-                    result.inspect_events = true;
-                    return result;
-                },
-                .@"-c", .@"--continue" => {
-                    if (has_mode) return error.ConflictingMode;
-                    result.mode = .continue_last;
-                    has_mode = true;
-                },
-                .@"-r", .@"--resume" => {
-                    if (has_mode) return error.ConflictingMode;
-                    result.mode = .resume_picker;
-                    has_mode = true;
-                },
-                .@"--session" => {
-                    if (has_mode) return error.ConflictingMode;
-                    idx += 1;
-                    if (idx >= args.len or args[idx].len == 0) return error.MissingSessionId;
-                    result.mode = .{ .session = args[idx] };
-                    has_mode = true;
-                },
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "-")) return error.UnknownFlag;
-        if (has_folder) return error.TooManyFolders;
-        result.folder = arg;
-        has_folder = true;
-    }
-    return result;
-}
 
 pub const ToolsMode = enum(u8) { all, codemode };
 const Command = popup.Command;
@@ -521,28 +458,117 @@ pub fn report(app: *App, client: *const Client, err: Error) void {
     app.set_notice(if (err == error.Remote) client.last_error.message() else @errorName(err));
 }
 
-pub fn start(app: *App, client: *Client, arena: Allocator, mode: StartMode) Error!void {
-    switch (mode) {
-        .new => {
-            if (!client.serves(.@"session/create")) return;
-            try app.create(client, arena);
+pub fn start(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    launch: cli.TuiLaunch,
+) Error!StartOutcome {
+    if (launch.theme) |preset| {
+        app.theme_preset = switch (preset) {
+            .targino => .targino,
+            .terminal => .terminal,
+        };
+    }
+    var started_fresh_notice = false;
+    const target_id: ?[]const u8 = switch (launch.session) {
+        .new, .no_session => blk: {
+            if (!client.serves(.@"session/create")) break :blk null;
+            const created = try client.call(arena, .@"session/create", app.project);
+            break :blk created.session.id;
         },
-        .continue_last => {
-            if (try app.find_latest_session(client, arena)) |id| {
-                return app.open(client, id);
-            }
-            if (!client.serves(.@"session/create")) return;
-            try app.create(client, arena);
-            app.set_notice("No previous session; started new session");
+        .continue_last => blk: {
+            if (try app.find_latest_session(client, arena)) |id| break :blk id;
+            if (!client.serves(.@"session/create")) break :blk null;
+            const created = try client.call(arena, .@"session/create", app.project);
+            started_fresh_notice = true;
+            break :blk created.session.id;
         },
-        .resume_picker => {
+        .resume_picker => blk: {
             try app.open_resume(client, arena);
+            break :blk null;
         },
-        .session => |id| {
-            try app.open(client, id);
-        },
+        .session => |id| id,
+    };
+    if (target_id) |id| {
+        const outcome = try app.apply_launch_settings(client, arena, id, launch);
+        if (outcome != .ok) return outcome;
+        try app.open(client, id);
+        if (started_fresh_notice) app.set_notice("No previous session; started new session");
     }
     if (app.loading_session()) app.start_state = .opening;
+    return .ok;
+}
+
+fn apply_launch_settings(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session_id: []const u8,
+    launch: cli.TuiLaunch,
+) Error!StartOutcome {
+    var resolved_model: ?[]const u8 = null;
+    if (launch.model) |query| {
+        if (client.serves(.@"model/list")) {
+            const listed = try client.call(arena, .@"model/list", .{
+                .session = session_id,
+                .project = app.project.project,
+                .root = app.project.root,
+            });
+            switch (model_match.match(listed.models, query)) {
+                .unique => |m| {
+                    resolved_model = try std.fmt.allocPrint(
+                        arena,
+                        "{s}/{s}",
+                        .{ m.provider, m.id },
+                    );
+                },
+                .ambiguous => |amb| return .{
+                    .ambiguous_model = .{ .query = query, .matches = amb },
+                },
+                .none => return .{ .unknown_model = query },
+            }
+        } else if (std.mem.findScalar(u8, query, '/') != null) {
+            resolved_model = query;
+        } else {
+            return .{ .unknown_model = query };
+        }
+    }
+    if (client.serves(.@"settings/write")) {
+        if (resolved_model) |model| {
+            _ = try client.call(arena, .@"settings/write", .{
+                .session = session_id,
+                .scope = .session,
+                .key = "model",
+                .value = .{ .string = model },
+            });
+        }
+        if (launch.thinking) |thinking| {
+            _ = try client.call(arena, .@"settings/write", .{
+                .session = session_id,
+                .scope = .session,
+                .key = "thinking",
+                .value = .{ .string = @tagName(thinking) },
+            });
+        }
+        if (launch.mode) |mode| {
+            _ = try client.call(arena, .@"settings/write", .{
+                .session = session_id,
+                .scope = .session,
+                .key = "mode",
+                .value = .{ .string = @tagName(mode) },
+            });
+        }
+        if (launch.theme) |preset| {
+            _ = try client.call(arena, .@"settings/write", .{
+                .session = session_id,
+                .scope = .session,
+                .key = "theme",
+                .value = .{ .string = @tagName(preset) },
+            });
+        }
+    }
+    return .ok;
 }
 
 fn find_latest_session(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
@@ -2127,39 +2153,4 @@ test "tui: workflow line formats from subagent info and drops empty parts" {
         .state = "done",
     });
     try std.testing.expectEqualStrings("", app.workflow_text());
-}
-
-test "tui session: parse_launch handles session flags, folder, and errors" {
-    const testing = std.testing;
-
-    const def = try parse_launch(&.{});
-    try testing.expectEqual(StartMode.new, def.mode);
-    try testing.expectEqualStrings(".", def.folder);
-
-    const cont = try parse_launch(&.{ "-c", "/proj" });
-    try testing.expectEqual(StartMode.continue_last, cont.mode);
-    try testing.expectEqualStrings("/proj", cont.folder);
-
-    const cont_long = try parse_launch(&.{"--continue"});
-    try testing.expectEqual(StartMode.continue_last, cont_long.mode);
-
-    const res = try parse_launch(&.{ "/proj", "-r" });
-    try testing.expectEqual(StartMode.resume_picker, res.mode);
-    try testing.expectEqualStrings("/proj", res.folder);
-
-    const res_long = try parse_launch(&.{"--resume"});
-    try testing.expectEqual(StartMode.resume_picker, res_long.mode);
-
-    const sess = try parse_launch(&.{ "--session", "s_123", "/proj" });
-    try testing.expectEqualStrings("s_123", sess.mode.session);
-    try testing.expectEqualStrings("/proj", sess.folder);
-
-    const insp = try parse_launch(&.{"--inspect-events"});
-    try testing.expect(insp.inspect_events);
-
-    try testing.expectError(error.ConflictingMode, parse_launch(&.{ "-c", "-r" }));
-    try testing.expectError(error.ConflictingMode, parse_launch(&.{ "-c", "--session", "s_1" }));
-    try testing.expectError(error.MissingSessionId, parse_launch(&.{"--session"}));
-    try testing.expectError(error.UnknownFlag, parse_launch(&.{"--bogus"}));
-    try testing.expectError(error.TooManyFolders, parse_launch(&.{ "a", "b" }));
 }

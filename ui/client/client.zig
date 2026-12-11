@@ -52,6 +52,9 @@ pub const AsyncKind = enum(u8) {
     session_subscribe,
     files_find,
     symbols_find,
+    request_respond,
+    turn_interrupt,
+    subagents_cancel,
 };
 
 pub const AsyncMeta = struct {

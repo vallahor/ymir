@@ -415,7 +415,6 @@ pub fn files(arena: std.mem.Allocator, release: Release) std.mem.Allocator.Error
         .source = .{ .built = .server },
     });
     if (!windows) {
-        try list.append(arena, .{ .dest = "ymir-tui", .source = .{ .built = .tui } });
         try list.append(arena, .{ .dest = "ymir", .source = .{ .built = .ymir } });
     }
     if (release.fff) {
@@ -531,11 +530,11 @@ test "release plan: the macOS folder has the binaries, fff and the server and TU
     );
     const list = try files(arena, release);
     try expect_dests(&.{
-        "ymir-server",    "ymir-tui",                     "ymir",
-        "libfff_c.dylib", "libfff_c-LICENSE",             "LICENSE",
-        "THIRD_PARTY.md", "licenses/tree-sitter-LICENSE", "licenses/tree-sitter-icu-LICENSE",
-    }, list[0..9]);
-    try testing.expectEqual(Source.fff, list[3].source);
+        "ymir-server",                  "ymir",                             "libfff_c.dylib",
+        "libfff_c-LICENSE",             "LICENSE",                          "THIRD_PARTY.md",
+        "licenses/tree-sitter-LICENSE", "licenses/tree-sitter-icu-LICENSE",
+    }, list[0..8]);
+    try testing.expectEqual(Source.fff, list[2].source);
     var names: std.ArrayList([]const u8) = .empty;
     for (list) |file| try names.append(arena, file.dest);
     const all = try std.mem.join(arena, "\n", names.items);

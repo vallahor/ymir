@@ -829,10 +829,9 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     }
 }
 
-/// The wire client (`ui/client`) and the TUI client (`ui/tui`, binary `ymir-tui`) plus the
-/// print-only `ymir` (`ui/print_main.zig`). They never import server code: a client talks to
-/// the server only through the wire. `zig build ui_test` runs their tests, and `zig build test`
-/// runs them too.
+/// The wire client (`ui/client`) and the unified TUI/CLI binary (`ui/tui`, binary `ymir`).
+/// They never import server code: a client talks to the server only through the wire.
+/// `zig build ui_test` runs their tests, and `zig build test` runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -902,16 +901,6 @@ fn add_ui(
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
-    const print_main = b.createModule(.{
-        .root_source_file = b.path("ui/print_main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{.{ .name = "oneshot", .module = oneshot }},
-    });
-    b.installArtifact(b.addExecutable(.{ .name = "ymir", .root_module = print_main }));
-    const check_print = b.addExecutable(.{ .name = "ymir", .root_module = print_main });
-    check.dependOn(&check_print.step);
 
     // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
     // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
@@ -952,7 +941,7 @@ fn add_ui(
         }),
     });
     const exe = b.addExecutable(.{
-        .name = "ymir-tui",
+        .name = "ymir",
         .root_module = b.createModule(.{
             .root_source_file = b.path("ui/tui/main.zig"),
             .target = target,
@@ -981,26 +970,26 @@ fn add_ui(
     // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
     // library it builds its tables from (MIT and Unicode-3.0).
     b.getInstallStep().dependOn(
-        &b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step,
+        &b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir/ghostty-LICENSE").step,
     );
     const uucode = ghostty.builder.dependency("uucode", .{});
     b.getInstallStep().dependOn(
         &b.addInstallFile(
             uucode.path("LICENSE.md"),
-            "share/licenses/ymir-tui/uucode-LICENSE.md",
+            "share/licenses/ymir/uucode-LICENSE.md",
         ).step,
     );
     // The two files uucode's LICENSE.md names, which its package does not hold: copies in
     // licenses/.
     for ([_][]const u8{ "uucode-LICENSE_unicode", "uucode-LICENSE_Bjoern_Hoehrmann" }) |name| {
         const source = b.path(b.fmt("licenses/{s}", .{name}));
-        const licence = b.addInstallFile(source, b.fmt("share/licenses/ymir-tui/{s}", .{name}));
+        const licence = b.addInstallFile(source, b.fmt("share/licenses/ymir/{s}", .{name}));
         b.getInstallStep().dependOn(&licence.step);
     }
     // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
     if (ghostty.builder.lazyDependency("wuffs", .{})) |ghostty_wuffs| {
         if (ghostty_wuffs.builder.lazyDependency("wuffs", .{})) |wuffs| {
-            const installed = "share/licenses/ymir-tui/wuffs-LICENSE-MIT";
+            const installed = "share/licenses/ymir/wuffs-LICENSE-MIT";
             const licence = b.addInstallFile(wuffs.path("LICENSE-MIT"), installed);
             b.getInstallStep().dependOn(&licence.step);
         }
@@ -1008,12 +997,12 @@ fn add_ui(
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
-    b.step("run_tui", "Run ymir-tui").dependOn(&run_tui.step);
+    b.step("run_tui", "Run ymir").dependOn(&run_tui.step);
 
     ui_test.dependOn(
         &b.addRunArtifact(b.addTest(.{ .root_module = tui_test, .filters = test_filters })).step,
     );
-    check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
+    check.dependOn(&b.addExecutable(.{ .name = "ymir", .root_module = exe.root_module }).step);
     check.dependOn(&b.addTest(.{ .root_module = tui }).step);
 }
 

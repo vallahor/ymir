@@ -235,7 +235,7 @@
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "oneshot",
-            .code = .{ "ui/tui/", "ui/print_main.zig" },
+            .code = .{"ui/tui/"},
             .docs = .{"docs/quickstart.md"},
         },
 

@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymir_client = @import("ymir_client");
 const test_options = @import("test_options");
+const cli = @import("cli.zig");
+const model_match = @import("model_match.zig");
 const oneshot = @import("oneshot.zig");
 
 const testing = std.testing;
@@ -719,47 +721,65 @@ test "oneshot: the command line" {
     try testing.expect(!oneshot.wanted(&.{"--help"}));
     try testing.expect(oneshot.wanted(&.{ "-p", "x", "--help" }));
 
-    const options = try oneshot.parse(&.{ "-p", "-", "--output-format", "stream-json", "--mode", "read-only", "--model", "fake/m", "--max-cost", "0.5", "work" });
-    try testing.expectEqualStrings("-", options.prompt);
+    const tty: cli.Tty = .{ .stdin = true, .stdout = true };
+    const full_args: []const []const u8 = &.{
+        "-p",         "-",         "--output-format", "stream-json",
+        "--mode",     "read-only", "--model",         "fake/m",
+        "--max-cost", "0.5",       "work",
+    };
+    const options = (try cli.parse(full_args, tty)).print;
+    try testing.expect(options.read_stdin);
     try testing.expectEqual(oneshot.OutputFormat.@"stream-json", options.format);
     try testing.expectEqual(@as(?oneshot.Mode, .@"read-only"), options.mode);
     try testing.expectEqualStrings("fake/m", options.model.?);
     try testing.expectEqual(@as(?f64, 0.5), options.max_cost);
     try testing.expectEqualStrings("work", options.dir.?);
 
-    const defaults = try oneshot.parse(&.{ "-p", "hi" });
+    const defaults = (try cli.parse(&.{ "-p", "hi" }, tty)).print;
     try testing.expectEqual(oneshot.OutputFormat.text, defaults.format);
     try testing.expectEqual(null, defaults.mode);
     try testing.expectEqual(null, defaults.model);
     try testing.expectEqual(null, defaults.max_cost);
     try testing.expectEqual(null, defaults.dir);
-    try testing.expect((try oneshot.parse(&.{"--help"})).help);
-    try testing.expect((try oneshot.parse(&.{ "--bad", "-p", "hi", "--help" })).help);
-    try testing.expect(!(try oneshot.parse(&.{ "-p", "--help" })).help);
-    // After `--` a word that starts with a dash is the dir.
-    const escaped = try oneshot.parse(&.{ "-p", "hi", "--", "-dir" });
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"--help"}, tty));
+    try testing.expectEqual(
+        cli.Command.help,
+        try cli.parse(&.{ "--bad", "-p", "hi", "--help" }, tty),
+    );
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{ "-p", "--help" }, tty));
+    // After `--` a word that starts with a dash is the dir when `-p` already took a prompt.
+    const escaped = (try cli.parse(&.{ "-p", "hi", "--", "-dir" }, tty)).print;
     try testing.expectEqualStrings("-dir", escaped.dir.?);
 
-    try testing.expectError(error.MissingValue, oneshot.parse(&.{"-p"}));
-    try testing.expectError(error.TwoPrompts, oneshot.parse(&.{ "-p", "a", "--print", "b" }));
-    try testing.expectError(error.BadFormat, oneshot.parse(&.{ "-p", "a", "--output-format", "yaml" }));
-    try testing.expectError(error.BadMode, oneshot.parse(&.{ "-p", "a", "--mode", "yolo" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "m" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "/m" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "fake/" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "0" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "x" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "2000000" }));
-    try testing.expectError(error.UnknownFlag, oneshot.parse(&.{ "-p", "a", "--fast" }));
-    try testing.expectError(error.TwoDirs, oneshot.parse(&.{ "-p", "a", "x", "y" }));
-    try testing.expectError(error.NoPrompt, oneshot.parse(&.{"x"}));
-    try testing.expectError(error.EmptyPrompt, oneshot.parse(&.{ "-p", " \t" }));
-    try testing.expect(std.mem.eql(u8, "-", (try oneshot.parse(&.{ "-p", "-" })).prompt));
+    try testing.expectError(error.NoPrompt, cli.parse(&.{"-p"}, tty));
+    try testing.expectError(error.TwoPrompts, cli.parse(&.{ "-p", "a", "--print", "b" }, tty));
+    try testing.expectError(
+        error.BadFormat,
+        cli.parse(&.{ "-p", "a", "--output-format", "yaml" }, tty),
+    );
+    try testing.expectError(error.BadMode, cli.parse(&.{ "-p", "a", "--mode", "yolo" }, tty));
+    const fuzzy_m = (try cli.parse(&.{ "-p", "a", "--model", "m" }, tty)).print.model.?;
+    try testing.expectEqualStrings("m", fuzzy_m);
+    try testing.expectError(error.BadModel, cli.parse(&.{ "-p", "a", "--model", "/m" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "-p", "a", "--model", "fake/" }, tty));
+    try testing.expectError(error.BadCost, cli.parse(&.{ "-p", "a", "--max-cost", "0" }, tty));
+    try testing.expectError(error.BadCost, cli.parse(&.{ "-p", "a", "--max-cost", "x" }, tty));
+    try testing.expectError(
+        error.BadCost,
+        cli.parse(&.{ "-p", "a", "--max-cost", "2000000" }, tty),
+    );
+    try testing.expectError(error.UnknownFlag, cli.parse(&.{ "-p", "a", "--fast" }, tty));
+    try testing.expectError(error.TwoDirs, cli.parse(&.{ "-p", "a", "x", "y" }, tty));
+    try testing.expectError(error.EmptyPrompt, cli.parse(&.{ "-p", " \t" }, tty));
+    try testing.expect((try cli.parse(&.{ "-p", "-" }, tty)).print.read_stdin);
     // The full check finds an error that a help flag hides.
-    try testing.expect((try oneshot.parse(&.{ "-p", "hi", "-h", "--bogus" })).help);
+    try testing.expectEqual(
+        cli.Command.help,
+        try cli.parse(&.{ "-p", "hi", "-h", "--bogus" }, tty),
+    );
     try testing.expectError(
         error.UnknownFlag,
-        oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }),
+        cli.parse_all(&.{ "-p", "hi", "-h", "--bogus" }, tty),
     );
 }
 
@@ -982,4 +1002,858 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     try std.posix.kill(warm_child.id.?, .INT);
     _ = try warm_child.wait(io);
     try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
+}
+
+test "oneshot: cli parse routes no args to TUI, args to CLI, flags, subcommands, and errors" {
+    const tty: cli.Tty = .{ .stdin = true, .stdout = true };
+
+    // No args in a TTY -> interactive TUI.
+    const def = try cli.parse(&.{}, tty);
+    try testing.expect(def == .tui);
+    try testing.expectEqual(cli.SessionTarget.new, def.tui.session);
+    try testing.expectEqualStrings(".", def.tui.folder);
+
+    // -h / --help and -v / --version.
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"-h"}, tty));
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"--help"}, tty));
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{ "-p", "hi", "-h" }, tty));
+    try testing.expectEqual(cli.Command.version, try cli.parse(&.{"-v"}, tty));
+    try testing.expectEqual(cli.Command.version, try cli.parse(&.{"--version"}, tty));
+
+    // Subcommand routing preserves trailing flags (including -h).
+    const sub_usage = try cli.parse(&.{ "usage", "--json" }, tty);
+    try testing.expectEqual(cli.Subcommand.usage, sub_usage.subcommand.kind);
+    try testing.expectEqual(@as(usize, 1), sub_usage.subcommand.args.len);
+    try testing.expectEqualStrings("--json", sub_usage.subcommand.args[0]);
+
+    const sub_vault = try cli.parse(&.{ "vault", "--help" }, tty);
+    try testing.expectEqual(cli.Subcommand.vault, sub_vault.subcommand.kind);
+    try testing.expectEqualStrings("--help", sub_vault.subcommand.args[0]);
+
+    const sub_auth = try cli.parse(&.{"auth"}, tty);
+    try testing.expectEqual(cli.Subcommand.auth, sub_auth.subcommand.kind);
+
+    // Positional prompt triggers CLI print mode.
+    const pos = try cli.parse(&.{"fix tests"}, tty);
+    try testing.expect(pos == .print);
+    try testing.expectEqualStrings("fix tests", pos.print.prompt.?);
+    try testing.expect(!pos.print.read_stdin);
+
+    // Non-TTY stdout triggers auto-print; non-TTY stdin reads stdin automatically.
+    const piped = try cli.parse(&.{"review"}, .{ .stdin = false, .stdout = true });
+    try testing.expect(piped == .print);
+    try testing.expect(piped.print.read_stdin);
+    try testing.expectEqualStrings("review", piped.print.prompt.?);
+
+    const stdin_only = try cli.parse(&.{}, .{ .stdin = false, .stdout = false });
+    try testing.expect(stdin_only == .print);
+    try testing.expect(stdin_only.print.read_stdin);
+    try testing.expectEqual(@as(?[]const u8, null), stdin_only.print.prompt);
+
+    try testing.expectError(error.NoPrompt, cli.parse(&.{}, .{ .stdin = true, .stdout = false }));
+
+    // @file and @image tokens before `--`; after `--` treated as literal prompt.
+    const att = try cli.parse(&.{ "@notes.md", "@shot.png", "explain" }, tty);
+    try testing.expect(att == .print);
+    try testing.expectEqual(@as(usize, 2), att.print.attachment_slice().len);
+    try testing.expectEqualStrings("notes.md", att.print.attachment_slice()[0]);
+    try testing.expectEqualStrings("shot.png", att.print.attachment_slice()[1]);
+    try testing.expectEqualStrings("explain", att.print.prompt.?);
+
+    const escaped = try cli.parse(&.{ "--", "@literal" }, tty);
+    try testing.expect(escaped == .print);
+    try testing.expectEqual(@as(usize, 0), escaped.print.attachment_slice().len);
+    try testing.expectEqualStrings("@literal", escaped.print.prompt.?);
+
+    // Fuzzy --model with :thinking suffix, --thinking override, --no-session, --dir.
+    const mod_tui = try cli.parse(&.{ "--model", "sonnet:high", "--dir", "/proj" }, tty);
+    try testing.expect(mod_tui == .tui);
+    try testing.expectEqualStrings("sonnet", mod_tui.tui.model.?);
+    try testing.expectEqual(@as(?cli.Thinking, .high), mod_tui.tui.thinking);
+    try testing.expectEqualStrings("/proj", mod_tui.tui.folder);
+
+    const mod_override = try cli.parse(&.{ "--model", "sonnet:high", "--thinking", "low" }, tty);
+    try testing.expect(mod_override == .tui);
+    try testing.expectEqual(@as(?cli.Thinking, .low), mod_override.tui.thinking);
+
+    const no_sess = try cli.parse(&.{ "--no-session", "hi" }, tty);
+    try testing.expect(no_sess == .print);
+    try testing.expectEqual(cli.SessionTarget.no_session, no_sess.print.session);
+
+    // --list-models with optional query.
+    const lm_all = try cli.parse(&.{"--list-models"}, tty);
+    try testing.expect(lm_all == .list_models);
+    try testing.expectEqual(@as(?[]const u8, null), lm_all.list_models.query);
+
+    const lm_q = try cli.parse(&.{ "--list-models", "sonnet" }, tty);
+    try testing.expect(lm_q == .list_models);
+    try testing.expectEqualStrings("sonnet", lm_q.list_models.query.?);
+
+    // Error cases (exit 2).
+    try testing.expectError(error.UnknownFlag, cli.parse(&.{"--bogus"}, tty));
+    try testing.expectError(error.BadThinking, cli.parse(&.{ "--thinking", "turbo" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", "/m" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", "fake/" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", ":high" }, tty));
+    try testing.expectError(error.ConflictingSession, cli.parse(&.{ "-c", "-r" }, tty));
+    try testing.expectError(
+        error.ConflictingSession,
+        cli.parse(&.{ "--no-session", "-c", "hi" }, tty),
+    );
+    try testing.expectError(error.ResumeNotInteractive, cli.parse(&.{ "-r", "hi" }, tty));
+    try testing.expectError(
+        error.ResumeNotInteractive,
+        cli.parse(&.{"-r"}, .{ .stdin = false, .stdout = true }),
+    );
+    try testing.expectError(error.EmptyAttachment, cli.parse(&.{"@"}, tty));
+}
+
+test "oneshot: cli model_match resolves exact, substring, fuzzy, :thinking suffix, and ambiguity" {
+    const models = [_]ymir_client.wire.ModelInfo{
+        .{
+            .provider = "anthropic",
+            .id = "claude-sonnet-4-6",
+            .name = "Claude Sonnet 4.6",
+            .context_window = 200_000,
+        },
+        .{
+            .provider = "anthropic",
+            .id = "claude-opus-4-6",
+            .name = "Claude Opus 4.6",
+            .context_window = 200_000,
+        },
+        .{ .provider = "openai", .id = "gpt-5", .name = "GPT-5", .context_window = 128_000 },
+    };
+
+    const s1 = try model_match.parse_spec("sonnet:high");
+    try testing.expectEqualStrings("sonnet", s1.query);
+    try testing.expectEqual(@as(?model_match.Thinking, .high), s1.thinking);
+
+    const s2 = try model_match.parse_spec("anthropic/claude-opus-4-6:off");
+    try testing.expectEqualStrings("anthropic/claude-opus-4-6", s2.query);
+    try testing.expectEqual(@as(?model_match.Thinking, .off), s2.thinking);
+
+    try testing.expectError(error.BadModel, model_match.parse_spec(""));
+    try testing.expectError(error.BadModel, model_match.parse_spec(":high"));
+    try testing.expectError(error.BadModel, model_match.parse_spec("/m"));
+    try testing.expectError(error.BadModel, model_match.parse_spec("p/"));
+
+    // Exact provider/id.
+    const exact = model_match.match(&models, "openai/gpt-5");
+    try testing.expectEqualStrings("gpt-5", exact.unique.id);
+
+    // Unique substring.
+    const sub = model_match.match(&models, "sonnet");
+    try testing.expectEqualStrings("claude-sonnet-4-6", sub.unique.id);
+
+    // Ambiguous substring ("claude" matches both sonnet and opus).
+    const amb = model_match.match(&models, "claude");
+    try testing.expect(amb == .ambiguous);
+    try testing.expectEqual(@as(usize, 2), amb.ambiguous.total);
+
+    // Fuzzy subsequence ("cop46" -> claude-opus-4-6).
+    const fz = model_match.match(&models, "cop46");
+    try testing.expectEqualStrings("claude-opus-4-6", fz.unique.id);
+
+    // No match.
+    try testing.expectEqual(model_match.Match.none, model_match.match(&models, "nonexistent"));
+
+    // Ambiguous formatting and --list-models formatting.
+    var amb_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer amb_out.deinit();
+    try model_match.format_ambiguous(&amb_out.writer, "claude", amb.ambiguous);
+    try testing.expect(std.mem.find(u8, amb_out.written(), "anthropic/claude-sonnet-4-6") != null);
+    try testing.expect(std.mem.find(u8, amb_out.written(), "anthropic/claude-opus-4-6") != null);
+
+    var list_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer list_out.deinit();
+    try model_match.format_model_list(&list_out.writer, &models, "sonnet");
+    try testing.expect(std.mem.find(u8, list_out.written(), "anthropic/claude-sonnet-4-6") != null);
+    try testing.expect(std.mem.find(u8, list_out.written(), "200k") != null);
+    const listed_text = list_out.written();
+    try testing.expect(std.mem.find(u8, listed_text, "adaptive,off,low,medium,high") != null);
+    try testing.expect(std.mem.find(u8, list_out.written(), "gpt-5") == null);
+}
+
+fn spawn_ymir_binary(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    fixture: *const Fixture,
+    bin_path: []const u8,
+    extra_args: []const []const u8,
+    stdin_bytes: ?[]const u8,
+) !struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 } {
+    const safe_root = ymir_client.fixture.safe_root;
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const home = try std.fs.path.join(arena, &.{ fixture.root(), "h" });
+    var pid_buf: [24]u8 = undefined;
+    const env_cfg: safe_root.IsolatedEnv = .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .harness = try std.mem.print(&pid_buf, "{d}", .{ymir_client.fixture.self_pid()}),
+    };
+    var environ_map = try safe_root.build_isolated_env(arena, io, env_cfg);
+    defer environ_map.deinit();
+    var sock_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const socket = try ymir_client.discover.default_socket_path(&sock_buf, &environ_map);
+    var checked_cfg = env_cfg;
+    checked_cfg.extra_paths = &.{socket};
+
+    const argv = try arena.alloc([]const u8, 1 + extra_args.len);
+    argv[0] = bin_path;
+    @memcpy(argv[1..], extra_args);
+
+    var child = try safe_root.spawn_isolated(arena, io, checked_cfg, .{
+        .argv = argv,
+        .cwd = .{ .path = project },
+        .stdin = if (stdin_bytes != null) .pipe else .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+    if (stdin_bytes) |bytes| {
+        try child.stdin.?.writeStreamingAll(io, bytes);
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+    var out_buf: [4096]u8 = undefined;
+    var out_reader = child.stdout.?.reader(io, &out_buf);
+    const stdout = try out_reader.interface.allocRemaining(arena, .limited(OUTPUT_BYTES_MAX));
+    var err_buf: [4096]u8 = undefined;
+    var err_reader = child.stderr.?.reader(io, &err_buf);
+    const stderr = try err_reader.interface.allocRemaining(arena, .limited(OUTPUT_BYTES_MAX));
+    const term = try child.wait(io);
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
+}
+
+test "oneshot: cli binary -h, -v, bad flag exit 2, and subcommand dispatch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+
+    const cwd = std.Io.Dir.cwd();
+    const real_bin = try cwd.realPathFileAlloc(io, test_options.ymir_tui, arena);
+    const real_srv = try cwd.realPathFileAlloc(io, fixture.server_path(), arena);
+    // Place ymir and ymir-server side by side so discover.server_next_to_self finds ymir-server.
+    const bin_dir = try std.fs.path.join(arena, &.{ fixture.root(), "bin" });
+    try cwd.createDir(io, bin_dir, .default_dir);
+    const ymir_link = try std.fs.path.join(arena, &.{ bin_dir, "ymir" });
+    const srv_link = try std.fs.path.join(arena, &.{ bin_dir, "ymir-server" });
+    try cwd.copyFile(real_bin, cwd, ymir_link, io, .{});
+    try cwd.copyFile(real_srv, cwd, srv_link, io, .{});
+
+    // -h prints USAGE to stdout and exits 0.
+    const help = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"-h"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, help.term);
+    try testing.expectEqualStrings(cli.USAGE, help.stdout);
+    try testing.expectEqualStrings("", help.stderr);
+
+    // -v prints one line `ymir <version> build <build_id>` to stdout and exits 0.
+    const ver = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"-v"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ver.term);
+    try testing.expectEqualStrings("", ver.stderr);
+    try testing.expect(std.mem.startsWith(u8, ver.stdout, "ymir "));
+    try testing.expect(std.mem.find(u8, ver.stdout, " build ") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ver.stdout, "\n"));
+
+    // Bad flag prints error to stderr and exits 2.
+    const bad = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{"--not-a-real-flag"},
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, bad.term);
+    try testing.expectEqualStrings("", bad.stdout);
+    try testing.expect(bad.stderr.len > 0);
+
+    // Subcommand `usage --help` runs in-process.
+    const usage = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "usage", "--help" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, usage.term);
+    try testing.expect(std.mem.find(u8, usage.stdout, "usage: ymir usage") != null);
+
+    // Subcommand `vault help` spawns ymir-server next to self and forwards stdout and exit 0.
+    const vault_help = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "vault", "help" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, vault_help.term);
+    try testing.expect(std.mem.find(u8, vault_help.stdout, "usage: ymir-server vault") != null);
+
+    // Non-zero exit codes from ymir-server subcommands are forwarded verbatim.
+    const vault_bad = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "vault", "--bogus" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, vault_bad.term);
+
+    // Reserved subcommand `auth` reports not available yet on stderr.
+    const auth = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"auth"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, auth.term);
+    try testing.expect(std.mem.find(u8, auth.stderr, "not available") != null);
+}
+
+test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-models, --no-session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const real_bin = try cwd.realPathFileAlloc(io, test_options.ymir_tui, arena);
+
+    // 1) Positional prompt, piped stdin, @file, @image, fuzzy --model:thinking, and --no-session.
+    {
+        var fixture: Fixture = .{ .capture_body = true };
+        defer fixture.stop(io);
+        try fixture.start(arena, io, &.{ "--text", "answered" });
+        const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "note.txt" }),
+            .data = "hello from note file",
+        });
+        // Minimal 1x1 PNG header bytes.
+        const tiny_png = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "pic.png" }),
+            .data = &tiny_png,
+        });
+
+        // Missing @file fails fast with exit 2.
+        const missing = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "@no_such.txt", "hi" },
+            null,
+        );
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, missing.term);
+        try testing.expect(std.mem.find(u8, missing.stderr, "no_such.txt") != null);
+
+        // Unknown model fails fast with exit 2.
+        const bad_mod = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "--model", "does-not-exist", "hi" },
+            null,
+        );
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, bad_mod.term);
+
+        // Piped stdin + prompt + @file + @image + fuzzy --model m:high + --no-session.
+        const res = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "--no-session", "--model", "m:high", "@note.txt", "@pic.png", "ask this" },
+            "piped context\n",
+        );
+        if (!res.term.success()) std.log.err("cli run stderr: {s}", .{res.stderr});
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try testing.expectEqualStrings("answered\n", res.stdout);
+
+        const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
+        const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
+        try testing.expect(std.mem.find(u8, body, "hello from note file") != null);
+        try testing.expect(std.mem.find(u8, body, "piped context") != null);
+        try testing.expect(std.mem.find(u8, body, "ask this") != null);
+        // Base64 of tiny_png: "iVBORw0KGgo="
+        try testing.expect(std.mem.find(u8, body, "iVBORw0KGgo=") != null);
+
+        // --no-session trashed the temporary session: project/sessions lists none.
+        var client: Client = try .init(testing.allocator, io, .{ .name = "check-no-session" });
+        defer client.deinit();
+        try client.connect(fixture.host.?.socket_path());
+        _ = try client.handshake(arena);
+        const listed = try client.call(arena, .@"project/sessions", .{ .root = project });
+        try testing.expectEqual(@as(usize, 0), listed.sessions.len);
+    }
+
+    // 2) --list-models lists models with context and efforts, exits 0.
+    {
+        var fixture: Fixture = .{};
+        defer fixture.stop(io);
+        try fixture.start(arena, io, &.{ "--text", "ok" });
+        const lm = try spawn_ymir_binary(arena, io, &fixture, real_bin, &.{"--list-models"}, null);
+        if (!lm.term.success()) std.log.err("list-models stderr: {s}", .{lm.stderr});
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lm.term);
+        try testing.expect(std.mem.find(u8, lm.stdout, "fake/m") != null);
+    }
+}
+
+fn send_error(peer: Stream, call: WireCall, code: i64, message: []const u8) !void {
+    var out = peer.writer(testing.io, &.{});
+    try out.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n",
+        .{ call.id, code, message },
+    );
+}
+
+fn send_raw(peer: Stream, line: []const u8) !void {
+    var out = peer.writer(testing.io, &.{});
+    try out.interface.writeAll(line);
+}
+
+fn serve_handshake(peer: Stream, arena: std.mem.Allocator, methods_json: []const u8) !void {
+    const init = try next_call(peer, arena);
+    try testing.expectEqualStrings("initialize", init.method);
+    const body = try std.fmt.allocPrint(
+        arena,
+        "{{\"protocol_version\":1,\"server_info\":{{\"name\":\"test\",\"version\":\"1\"}}," ++
+            "\"client\":{{\"id\":\"c\",\"level\":\"drive\"}}," ++
+            "\"capabilities\":{{\"methods\":[{s}]}}}}",
+        .{methods_json},
+    );
+    try send_result(peer, init, body);
+    try testing.expectEqualStrings("initialized", (try next_call(peer, arena)).method);
+}
+
+fn serve_close_within(listener: *Listener, wait_ms: i32) !void {
+    const io = testing.io;
+    if (!ready(listener.socket.handle, wait_ms)) return error.NoCloseConnection;
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try serve_handshake(peer, arena, "\"session/close\"");
+    const close = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/close", close.method);
+    try send_result(peer, close, "{\"closed\":true}");
+}
+
+fn run_mock_client(
+    client: *Client,
+    options: oneshot.Options,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !Exit {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    _ = try client.handshake(memory.allocator());
+    return oneshot.run(testing.allocator, client, options, .{ .root = "." }, out, err_out);
+}
+
+const ALL_MOCK_METHODS =
+    "\"session/create\",\"session/subscribe\",\"session/unsubscribe\",\"session/close\"," ++
+    "\"session/stats\",\"subagents/list\",\"subagents/cancel\",\"turn/start\"," ++
+    "\"turn/interrupt\",\"request/respond\",\"model/list\",\"settings/write\"";
+
+test "oneshot: async backlog retries unanswered request/respond denies instead of dropping them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = 3000 });
+    defer client.deinit();
+    try client.connect(path);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+    const opts: oneshot.Options = .{ .prompt = "test", .format = .json };
+    var run_task = try io.concurrent(
+        run_mock_client,
+        .{ &client, opts, &out.writer, &err_out.writer },
+    );
+    defer _ = run_task.cancel(io) catch null;
+
+    try serve_handshake(peer, arena, ALL_MOCK_METHODS);
+    const create = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/create", create.method);
+    try send_result(peer, create, "{\"session\":\"s_created\"}");
+    const sub = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/subscribe", sub.method);
+    try send_result(peer, sub, "{\"last_seq\":0}");
+    const turn = try next_call(peer, arena);
+    try testing.expectEqualStrings("turn/start", turn.method);
+
+    // Burst 18 request.opened events (more than ASYNC_SLOTS_MAX = 16) before answering any.
+    const burst: usize = ymir_client.client.ASYNC_SLOTS_MAX + 2;
+    for (0..burst) |i| {
+        const ev = try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_created\"," ++
+                "\"type\":\"request.opened\",\"data\":{{\"request\":\"r_{d}\"," ++
+                "\"session\":\"s_created\",\"kind\":\"tool\"}}}}}}\n",
+            .{i},
+        );
+        try send_raw(peer, ev);
+    }
+    try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+
+    // Collect the first 16 denies without replying so all async slots saturate and hit Backlog.
+    var first_batch: [ymir_client.client.ASYNC_SLOTS_MAX]WireCall = undefined;
+    var received: [burst]bool = @splat(false);
+    var first_count: usize = 0;
+    for (0..burst * 2) |_| {
+        if (first_count == first_batch.len) break;
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"request/respond" => {
+                first_batch[first_count] = call;
+                first_count += 1;
+                const req_id = call.params.object.get("request").?.string;
+                const idx = try std.fmt.parseInt(usize, req_id[2..], 10);
+                received[idx] = true;
+            },
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            else => return error.UnexpectedRequest,
+        }
+    }
+    try testing.expectEqual(first_batch.len, first_count);
+    // Now release the 16 slots and require the remaining 2 denies to be retried and arrive.
+    for (first_batch) |call| try send_result(peer, call, "{\"seq\":1}");
+
+    var remaining: usize = burst - first_batch.len;
+    for (0..6) |_| {
+        if (remaining == 0) break;
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"request/respond" => {
+                const req_id = call.params.object.get("request").?.string;
+                const idx = try std.fmt.parseInt(usize, req_id[2..], 10);
+                received[idx] = true;
+                try send_result(peer, call, "{\"seq\":1}");
+                remaining -= 1;
+            },
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            else => return error.UnexpectedRequest,
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), remaining);
+    for (received) |seen| try testing.expect(seen);
+
+    try send_raw(
+        peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_created\"," ++
+            "\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n",
+    );
+    for (0..20) |_| {
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            .@"session/unsubscribe" => {
+                try send_result(peer, call, "{}");
+                break;
+            },
+            else => return error.UnexpectedRequest,
+        }
+    } else return error.NoUnsubscribe;
+
+    var closer = try io.concurrent(serve_close_within, .{ &listener, 3000 });
+    defer closer.cancel(io) catch |err| std.log.debug("close responder: {t}", .{err});
+    const exit = try run_task.await(io);
+    try closer.await(io);
+    try testing.expectEqual(Exit.done, exit);
+}
+
+const AsyncVoidCase = enum {
+    respond_bad_message,
+    respond_timeout,
+    respond_remote_ignored,
+    interrupt_bad_message,
+    cancel_bad_message,
+};
+
+test "oneshot: async void RPCs ignore Remote and fail on Timeout or BadMessage" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    for (std.enums.values(AsyncVoidCase)) |case| {
+        const timeout_ms: u32 = if (case == .respond_timeout) 100 else 3000;
+        var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = timeout_ms });
+        defer client.deinit();
+        try client.connect(path);
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_out.deinit();
+        const opts: oneshot.Options = .{
+            .prompt = "test",
+            .format = .json,
+            .max_cost = switch (case) {
+                .interrupt_bad_message, .cancel_bad_message => 0.01,
+                else => null,
+            },
+        };
+        var run_task = try io.concurrent(
+            run_mock_client,
+            .{ &client, opts, &out.writer, &err_out.writer },
+        );
+        defer _ = run_task.cancel(io) catch null;
+
+        try serve_handshake(peer, arena, ALL_MOCK_METHODS);
+        const create = try next_call(peer, arena);
+        try send_result(peer, create, "{\"session\":\"s_created\"}");
+        const sub = try next_call(peer, arena);
+        try send_result(peer, sub, "{\"last_seq\":0}");
+        const turn = try next_call(peer, arena);
+
+        switch (case) {
+            .respond_bad_message, .respond_timeout, .respond_remote_ignored => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"request.opened\"," ++
+                        "\"data\":{\"request\":\"r1\",\"session\":\"s_created\"," ++
+                        "\"kind\":\"tool\"}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                const req = blk: for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "request/respond")) break :blk call;
+                    try send_result(peer, call, "{}");
+                } else return error.UnexpectedRequest;
+                switch (case) {
+                    .respond_bad_message => {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{req.id},
+                        );
+                        try send_raw(peer, bad);
+                    },
+                    .respond_timeout => {},
+                    .respond_remote_ignored => {
+                        try send_error(peer, req, -32000, "already resolved");
+                        try send_raw(
+                            peer,
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                                "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                                "\"data\":{\"status\":\"completed\"}}}\n",
+                        );
+                        for (0..20) |_| {
+                            const call = try next_call(peer, arena);
+                            if (std.mem.eql(u8, call.method, "session/unsubscribe")) {
+                                try send_result(peer, call, "{}");
+                                break;
+                            }
+                            try send_result(peer, call, "{}");
+                        } else return error.NoUnsubscribe;
+                    },
+                    else => unreachable,
+                }
+            },
+            .interrupt_bad_message => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                        "\"data\":{\"status\":\"completed\"," ++
+                        "\"usage\":{\"input\":1,\"output\":1,\"cost\":0.05}}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "turn/interrupt")) {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{call.id},
+                        );
+                        try send_raw(peer, bad);
+                        break;
+                    }
+                    try send_result(peer, call, "{}");
+                } else return error.UnexpectedRequest;
+            },
+            .cancel_bad_message => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"subagent.updated\"," ++
+                        "\"data\":{\"session\":\"yw_1\",\"state\":\"running\"}}}\n" ++
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                        "\"data\":{\"status\":\"completed\"," ++
+                        "\"usage\":{\"input\":1,\"output\":1,\"cost\":0.05}}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "subagents/cancel")) {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{call.id},
+                        );
+                        try send_raw(peer, bad);
+                        break;
+                    }
+                    if (std.mem.eql(u8, call.method, "turn/interrupt")) {
+                        try send_result(peer, call, "{\"seq\":1}");
+                    } else if (std.mem.eql(u8, call.method, "subagents/list")) {
+                        try send_result(
+                            peer,
+                            call,
+                            "{\"subagents\":[{\"session\":\"yw_1\",\"state\":\"running\"}]}",
+                        );
+                    } else {
+                        try send_result(peer, call, "{}");
+                    }
+                } else return error.UnexpectedRequest;
+            },
+        }
+
+        const wait_ms: i32 = if (case == .respond_timeout) 600 else 1500;
+        var closer = try io.concurrent(serve_close_within, .{ &listener, wait_ms });
+        defer closer.cancel(io) catch |err| std.log.debug("close responder: {t}", .{err});
+        try closer.await(io);
+        const result = run_task.await(io);
+        switch (case) {
+            .respond_bad_message, .interrupt_bad_message, .cancel_bad_message => {
+                try testing.expectError(error.BadMessage, result);
+            },
+            .respond_timeout => try testing.expectError(error.Timeout, result),
+            .respond_remote_ignored => try testing.expectEqual(Exit.done, try result),
+        }
+    }
+}
+
+const ModelResolveCase = enum { not_served, host_error, ambiguous, unknown };
+
+test "oneshot: resolve_model host failures exit 1 while unknown and ambiguous models exit 2" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    for (std.enums.values(ModelResolveCase)) |case| {
+        var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = 3000 });
+        defer client.deinit();
+        try client.connect(path);
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_out.deinit();
+        const query: []const u8 = if (case == .unknown) "nonexistent" else "sonnet";
+        const opts: oneshot.Options = .{ .prompt = "test", .model = query };
+        var run_task = try io.concurrent(
+            run_mock_client,
+            .{ &client, opts, &out.writer, &err_out.writer },
+        );
+        defer _ = run_task.cancel(io) catch null;
+
+        const methods = if (case == .not_served)
+            "\"session/create\",\"session/subscribe\",\"turn/start\""
+        else
+            ALL_MOCK_METHODS;
+        try serve_handshake(peer, arena, methods);
+
+        switch (case) {
+            .not_served => {},
+            .host_error => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_error(peer, call, -32000, "catalog offline");
+            },
+            .ambiguous => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_result(
+                    peer,
+                    call,
+                    "{\"models\":[{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4\"}," ++
+                        "{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4-5\"}]}",
+                );
+            },
+            .unknown => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_result(
+                    peer,
+                    call,
+                    "{\"models\":[{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4\"}]}",
+                );
+            },
+        }
+
+        const exit = try run_task.await(io);
+        switch (case) {
+            .not_served, .host_error => {
+                try testing.expectEqual(Exit.failed, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "model/list") != null);
+            },
+            .ambiguous => {
+                try testing.expectEqual(Exit.usage, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "ambiguous") != null);
+            },
+            .unknown => {
+                try testing.expectEqual(Exit.usage, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "unknown model") != null);
+            },
+        }
+    }
 }

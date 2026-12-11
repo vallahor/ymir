@@ -146,6 +146,20 @@ pub fn mode_highlight(
 
 pub const Thinking = enum(u8) { adaptive, off, low, medium, high, xhigh };
 pub const ThinkingSet = std.EnumSet(Thinking);
+
+pub fn thinking_options_for(provider: []const u8, model_id: []const u8) ThinkingSet {
+    return switch (THINKING_PROVIDERS.get(provider) orelse return .initOne(.adaptive)) {
+        .anthropic => if (std.mem.startsWith(u8, model_id, "claude-opus-4-6") or
+            std.mem.startsWith(u8, model_id, "claude-sonnet-4-6"))
+            .initMany(&.{ .adaptive, .off, .low, .medium, .high })
+        else
+            .full,
+        .responses => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
+        .chat => .initMany(&.{ .adaptive, .low, .medium, .high }),
+        .glm => .initMany(&.{ .adaptive, .off }),
+        .child => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
+    };
+}
 const ThinkingProvider = enum { anthropic, responses, chat, glm, child };
 const THINKING_PROVIDERS = std.StaticStringMap(ThinkingProvider).initComptime(.{
     .{ "anthropic", .anthropic },
@@ -353,17 +367,7 @@ pub const Status = struct {
     pub fn thinking_options(status: *const Status) ThinkingSet {
         const provider, const model_id = std.mem.cutScalar(u8, status.model(), '/') orelse
             return .empty;
-        return switch (THINKING_PROVIDERS.get(provider) orelse return .initOne(.adaptive)) {
-            .anthropic => if (std.mem.startsWith(u8, model_id, "claude-opus-4-6") or
-                std.mem.startsWith(u8, model_id, "claude-sonnet-4-6"))
-                .initMany(&.{ .adaptive, .off, .low, .medium, .high })
-            else
-                .full,
-            .responses => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
-            .chat => .initMany(&.{ .adaptive, .low, .medium, .high }),
-            .glm => .initMany(&.{ .adaptive, .off }),
-            .child => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
-        };
+        return thinking_options_for(provider, model_id);
     }
 
     pub fn set_setting(status: *Status, setting: wire.SettingValue) void {
