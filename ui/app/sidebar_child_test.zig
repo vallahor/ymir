@@ -1216,18 +1216,20 @@ test "sidebar subagent tree: lines run from each parent's icon into each child's
     const pyramid = try row_icon_box(&s, "session_0", .pyramid);
     const session = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
     const trunk = pyramid.x + pyramid.width / 2;
-    // The session row: one line from the pyramid's bottom half to the row's bottom.
+    // The session row: one line from the pyramid's bottom half on through the row gap (rule
+    // A11) to the lead's row.
+    const lead_row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try T.expect(lead_row.y > session.y + session.height);
     const session_lines = try tree_lines(&s, "session_0", &buffer);
     try T.expectEqual(1, session_lines.len);
     const leave = session_lines[0];
     try T.expectApproxEqAbs(trunk, leave.x + leave.width / 2, 0.01);
     try T.expect(leave.y > pyramid.y + pyramid.height / 2);
     try T.expect(leave.y < pyramid.y + pyramid.height);
-    try T.expectApproxEqAbs(session.y + session.height, leave.y + leave.height, 0.01);
+    try T.expectApproxEqAbs(lead_row.y, leave.y + leave.height, 0.01);
     // The lead: the trunk down to the square's middle and an elbow into its left edge; no
     // sibling follows, so the trunk stops there; a line leaves the square's bottom.
     const lead = try row_icon_box(&s, "child_0_0", .square);
-    const lead_row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
     const lead_middle = lead.y + lead.height / 2;
     const lead_x = lead.x + lead.width / 2;
     const lead_lines = try tree_lines(&s, "child_0_0", &buffer);

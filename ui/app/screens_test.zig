@@ -386,6 +386,67 @@ test "sidebar: the Oracle and /btw rows of a session, at rest and on hover" {
     }
 }
 
+/// The tag of a sidebar line that draws a row fill; null for other lines.
+fn fill_row_tag(line: sidebar.Line, buffer: []u8) ?[]const u8 {
+    return switch (line) {
+        .project => |head| std.mem.print(buffer, "project_{d}", .{head.project}) catch null,
+        .session => |session| std.mem.print(buffer, "session_{d}", .{session.index}) catch null,
+        else => null,
+    };
+}
+
+// no reference test: rule A11 of the ymir-ui skill (user reports 12-03/04, queue item GUI-DROPPED):
+// adjacent sidebar rows keep Space.menu_row_gap between them and the hover fill stays
+// Space.menu_hover_inset from the card edges.
+test "sidebar: rows keep the menu row gap and the hover fill keeps the card inset" {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    for ([_]Metrics{
+        .pixels(.{ .width = 1400, .height = 900 }, 1),
+        .pixels(.{ .width = 2800, .height = 1800 }, 2),
+    }) |m| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        const gap = m.gap(.menu_row_gap);
+        const inset = m.gap(.menu_hover_inset);
+        var pairs: u32 = 0;
+        var above: ?ymui.metrics.Rect = null;
+        for (app.side.lines()) |item| {
+            var buffer: [32]u8 = undefined;
+            const tag = fill_row_tag(item.line, &buffer) orelse {
+                above = null;
+                continue;
+            };
+            const box = try box_of(ctx, tag);
+            if (above) |previous| {
+                try testing.expect(box.y - (previous.y + previous.height) >= gap);
+                pairs += 1;
+            }
+            above = box;
+        }
+        try testing.expect(pairs >= 3);
+        // The hover fill is the row's box, inset from the card's sides.
+        try t.move_to(ctx, "session_2");
+        _ = try t.settle(ctx, &app);
+        const row = try box_of(ctx, "session_2");
+        const list = try box_of(ctx, "sessions");
+        var fills: u32 = 0;
+        for (ctx.commands.items) |c| {
+            if (c.kind != .rectangle or c.data == .none) continue;
+            if (ctx.data.items[@backingInt(c.data)].color != .hover) continue;
+            if (!std.meta.eql(c.box, row)) continue;
+            fills += 1;
+            try testing.expect(c.box.x - list.x >= inset);
+            try testing.expect(list.x + list.width - (c.box.x + c.box.width) >= inset);
+        }
+        try testing.expectEqual(1, fills);
+    }
+}
+
 test "sidebar: asking Oracle row and card show needs you, title and description" {
     var app: App = .init(gpa);
     defer app.deinit();
@@ -680,7 +741,8 @@ test "app frame: three cards, breadcrumb and toggles" {
     try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
     try testing.expectEqual(sidebar_card.width - 2 * (8 + 4), selected.width);
     try testing.expectEqual(30, selected.height);
-    try testing.expectEqual(search.y + search.height + 6 + 32 + 30, selected.y);
+    // The project row and session_0, each with the menu row gap after it (rule A11).
+    try testing.expectEqual(search.y + search.height + 6 + 32 + 2 + 30 + 2, selected.y);
     var selected_rows: usize = 0;
     var records = std.mem.splitScalar(u8, t.recorded(), '\n');
     while (records.next()) |record| {

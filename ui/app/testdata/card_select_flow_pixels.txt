@@ -18,19 +18,19 @@ text 179,55 14x14 role=ui color=muted "◉" icon=eye
 text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 240x370
-rectangle 10,84 240x82 color=background radius=card
+rectangle 10,84 240x84 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 162x16
 text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-rectangle 14,116 232x46 color=selection radius=round tag=session_0
-text 33,132 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,124 142x30
-text 58,124 112x16 role=medium color=strong "Fix the parser"
-text 58,140 140x14 role=small color=muted "Awaiting: Pick a br…"
+rectangle 14,118 232x46 color=selection radius=round tag=session_0
+text 33,134 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,126 142x30
+text 58,126 112x16 role=medium color=strong "Fix the parser"
+text 58,142 140x14 role=small color=muted "Awaiting: Pick a br…"
 scissor_end 0,0 0x0
-text 210,132 28x14 role=small color=warning "idle"
+text 210,134 28x14 role=small color=warning "idle"
 scissor_end 0,0 0x0
 text 13,469 14x14 role=ui color=muted "⚙" icon=oct_gear
 text 233,469 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column

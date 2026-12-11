@@ -122,8 +122,9 @@ const Sizes = struct {
     subagent_indent: f32,
     /// The width of a tree line; cells draw none.
     tree_line: f32,
-    /// The gap between two subagent rows, so their fills never touch (user decision 2026-12-05).
-    subagent_gap: f32,
+    /// The gap between two adjacent row fills, so they never touch (rule A11, user decision
+    /// 2026-12-05): `Space.menu_row_gap`, which `of` sets.
+    row_gap: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -150,7 +151,7 @@ const Sizes = struct {
         .subagent_title_left = 6,
         .subagent_indent = SUBAGENT_INDENT,
         .tree_line = 1,
-        .subagent_gap = 2,
+        .row_gap = 0,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -178,14 +179,16 @@ const Sizes = struct {
         .subagent_title_left = 1,
         .subagent_indent = 2,
         .tree_line = 0,
-        .subagent_gap = 0,
+        .row_gap = 0,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
-        return switch (frame_metrics.unit) {
+        var sizes = switch (frame_metrics.unit) {
             .cell => CELLS,
             .pixel => scaled(frame_metrics.line / PIXEL_LINE),
         };
+        sizes.row_gap = frame_metrics.gap(.menu_row_gap);
+        return sizes;
     }
 
     fn scaled(scale: f32) Sizes {
@@ -320,8 +323,6 @@ pub const Child = struct {
     index: u32,
     depth: u8 = 0,
     has_detail: bool = false,
-    /// A subagent row follows: the subagent gap parts the two rows (`link_tree` sets it).
-    gap_after: bool = false,
     tree: TreeLines = .{},
 };
 
@@ -386,6 +387,8 @@ pub const Item = struct {
     card: bool = false,
     /// The card's last line: the card's bottom room follows it.
     card_last: bool = false,
+    /// A row with a fill follows this row with a fill: the row gap parts them (`mark_row_gaps`).
+    gap_after: bool = false,
 };
 
 /// Ordered nested subagent entry returned by `side_subagents` and `nest_reviews`
@@ -1427,6 +1430,22 @@ pub fn plan(app: *App) void {
         std.log.warn("sidebar plan failed: {t}", .{err});
     };
     link_tree(app.side.items[0..app.side.item_count]);
+    mark_row_gaps(app.side.items[0..app.side.item_count]);
+}
+
+/// A line that draws a row fill when hot or selected.
+fn fills(line: Line) bool {
+    return switch (line) {
+        .project, .loose, .session, .child, .btw => true,
+        .pinned_head, .rest, .more, .gap, .divider => false,
+    };
+}
+
+/// Parts each two adjacent rows with fills by the row gap (rule A11).
+fn mark_row_gaps(items: []Item) void {
+    for (items, 0..) |*item, at| {
+        item.gap_after = at + 1 < items.len and fills(item.line) and fills(items[at + 1].line);
+    }
 }
 
 /// The tree level of a line: a subagent's clamped depth, 0 for a `/btw` row; null for a line
@@ -1443,13 +1462,10 @@ fn tree_level(line: Line) ?u3 {
 fn link_tree(items: []Item) void {
     // Bit k: a later row at level k under the same parent follows the current row.
     var below: u8 = 0;
-    var next_child = false;
     var i = items.len;
     while (i > 0) {
         i -= 1;
         const item = &items[i];
-        const follows_child = next_child;
-        next_child = item.line == .child;
         const level = tree_level(item.line) orelse {
             if (item.line == .session) item.line.session.tree_children = below & 1 != 0;
             below = 0;
@@ -1462,10 +1478,7 @@ fn link_tree(items: []Item) void {
             .rails = @intCast(below & (bit - 1)),
         };
         switch (item.line) {
-            .child => |*child| {
-                child.tree = lines;
-                child.gap_after = follows_child;
-            },
+            .child => |*child| child.tree = lines,
             .btw => |*btw| btw.tree = lines,
             else => unreachable,
         }
@@ -2693,8 +2706,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project, .loose => sizes.folder,
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
-        .child => |c| sizes.subagent + (if (c.has_detail) sizes.reason else 0) +
-            (if (c.gap_after) sizes.subagent_gap else 0),
+        .child => |c| sizes.subagent + (if (c.has_detail) sizes.reason else 0),
         .btw => sizes.row,
         .rest, .more => sizes.more,
         .divider => sizes.divider,
@@ -2704,7 +2716,8 @@ fn line_height(sizes: Sizes, item: Item) f32 {
         },
     };
     const head = item.line == .project or item.line == .loose;
-    return if (item.card_last and !head) height + sizes.card_pad else height;
+    const gapped = if (item.gap_after) height + sizes.row_gap else height;
+    return if (item.card_last and !head) gapped + sizes.card_pad else gapped;
 }
 
 /// The first line in view: the wheel over the list moves it, and the cursor's row stays in
@@ -2802,6 +2815,8 @@ fn draw_line(
     at: usize,
     clip_bottom: f32,
 ) Error!void {
+    // The row gap under a row with a fill; a tree row's lines run on through it.
+    const gap = if (item.gap_after) sizes.row_gap else 0;
     switch (item.line) {
         .pinned_head => {
             var line: PlainLine = .{ .sizes = sizes, .line = .pinned, .at = at };
@@ -2817,6 +2832,7 @@ fn draw_line(
             item.card,
             frame,
             clip_bottom,
+            gap,
         ),
         .child => |child| try draw_child(
             app,
@@ -2826,8 +2842,9 @@ fn draw_line(
             child,
             item.card,
             clip_bottom,
+            gap,
         ),
-        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card, clip_bottom),
+        .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card, clip_bottom, gap),
         .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at, frame),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
@@ -2840,6 +2857,13 @@ fn draw_line(
             var line: PlainLine = .{ .sizes = sizes, .line = .divider, .at = at };
             try elements.mount(ctx, PlainLine, &line, PlainLine.render);
         },
+    }
+    // A subagent row holds its gap in its own box, with the tree lines.
+    if (gap > 0 and item.line != .child) {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const id = try ctx.make_id(@src(), .{ .number = at });
+        try tree.lower(ctx, kit.Gap.h(gap).with_id(id));
     }
 }
 
@@ -3153,6 +3177,7 @@ fn draw_session(
     card: bool,
     frame: Frame,
     clip_bottom: f32,
+    row_gap: f32,
 ) Error!void {
     const index = session.index;
     const session_id = app.session_id(index);
@@ -3257,15 +3282,16 @@ fn draw_session(
     var row = try tree.begin(ctx, kit.SideRow.new(id, hit, look).tag(tag)
         .gap(if (ctx.metrics.unit == .pixel) .none else .md));
     if (session.tree_children and sizes.tree_line > 0) {
-        // The tree's first line leaves the pyramid's bottom (lesson 205).
+        // The tree's first line leaves the pyramid's bottom (lesson 205) and runs on through
+        // the row gap to the first child.
         const pyramid = ink_half(.pyramid, ymui.command.IconSize.medium.pixels(.pyramid));
         const bottom = look.height / 2 + pyramid.y;
         try tree_segment(ctx, 0, .{
             .x = tree_trunk_x(sizes, card) - sizes.tree_line / 2,
             .y = bottom,
             .width = sizes.tree_line,
-            .height = look.height - bottom,
-        }, @min(look.height, clip_bottom));
+            .height = look.height + row_gap - bottom,
+        }, @min(look.height + row_gap, clip_bottom));
     }
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try row.lower(ctx, kit.Gap.w(left));
@@ -3797,6 +3823,7 @@ fn draw_child(
     child: Child,
     card: bool,
     clip_bottom: f32,
+    gap: f32,
 ) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
@@ -3931,7 +3958,6 @@ fn draw_child(
         .selected = selected,
     };
     // The row and the gap under it; the tree lines run through both.
-    const gap = if (child.gap_after) sizes.subagent_gap else 0;
     var tree = elements.open(ctx);
     defer tree.close();
     var outer = try tree.begin(ctx, div().key(@backingInt(id)).flex_col()
@@ -4154,6 +4180,7 @@ fn draw_btw(
     btw: SideChild,
     card: bool,
     clip_bottom: f32,
+    gap: f32,
 ) Error!void {
     const owner = btw.owner;
     const session_id = app.session_id(owner);
@@ -4181,10 +4208,11 @@ fn draw_btw(
     else
         "/btw";
     if (!btw.oracle and sizes.tree_line > 0) {
-        // A tree row at level 0: its line takes the arrow's place (lesson 205).
+        // A tree row at level 0: its line takes the arrow's place (lesson 205); its lines run
+        // on through the row gap.
         const center_x = tree_trunk_x(sizes, card) + sizes.subagent_indent;
         const icon_size = ymui.command.IconSize.medium.pixels(.message_square);
-        try draw_tree_lines(ctx, sizes, card, sizes.row, clip_bottom, 0, btw.tree, .{
+        try draw_tree_lines(ctx, sizes, card, sizes.row + gap, clip_bottom, 0, btw.tree, .{
             .center = .{ .x = center_x, .y = sizes.row / 2 },
             .half = ink_half(.message_square, icon_size),
         });
