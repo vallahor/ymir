@@ -1434,7 +1434,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
         .root_module = headless_check_mod,
     }).step);
 
-    const icon_glyphs_mod = gui_tool_module(b, "icon_glyphs", host_shared.safe_root);
+    const icon_glyphs_mod = gui_tool_module(b, .icon_glyphs, host_shared.safe_root);
     const icon_glyphs = b.addRunArtifact(b.addExecutable(.{
         .name = "icon_glyphs",
         .root_module = icon_glyphs_mod,
@@ -1443,19 +1443,22 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     icon_glyphs.has_side_effects = true;
     icon_step.dependOn(&icon_glyphs.step);
 
-    for ([_][]const u8{
-        "gui_pacing_probe",
-        "gui_scroll_probe",
-        "gui_idle",
-        "icon_glyphs",
-    }) |tool_name| {
-        const mod = gui_tool_module(b, tool_name, host_shared.safe_root);
+    for ([_]GuiTool{
+        .gui_pacing_probe,
+        .gui_scroll_probe,
+        .gui_idle,
+        .icon_glyphs,
+    }) |tool| {
+        const mod = gui_tool_module(b, tool, host_shared.safe_root);
         gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = mod,
             .filters = opt.test_filters,
         })).step);
         opt.check.dependOn(&b.addTest(.{ .root_module = mod }).step);
-        opt.check.dependOn(&b.addExecutable(.{ .name = tool_name, .root_module = mod }).step);
+        opt.check.dependOn(&b.addExecutable(.{
+            .name = @tagName(tool),
+            .root_module = mod,
+        }).step);
     }
 
     // Elements benchmark
@@ -1557,7 +1560,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
     const probe_run = b.addRunArtifact(b.addExecutable(.{
         .name = "gui_scroll_probe",
-        .root_module = gui_tool_module(b, "gui_scroll_probe", host_shared.safe_root),
+        .root_module = gui_tool_module(b, .gui_scroll_probe, host_shared.safe_root),
     }));
     probe_run.addArtifactArg(probe);
     probe_run.has_side_effects = true;
@@ -1578,7 +1581,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     });
     const pacing_run = b.addRunArtifact(b.addExecutable(.{
         .name = "gui_pacing_probe",
-        .root_module = gui_tool_module(b, "gui_pacing_probe", host_shared.safe_root),
+        .root_module = gui_tool_module(b, .gui_pacing_probe, host_shared.safe_root),
     }));
     pacing_run.addArtifactArg(pacing);
     pacing_run.has_side_effects = true;
@@ -1627,7 +1630,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
 
     const idle = b.addRunArtifact(b.addExecutable(.{
         .name = "gui_idle",
-        .root_module = gui_tool_module(b, "gui_idle", host_shared.safe_root),
+        .root_module = gui_tool_module(b, .gui_idle, host_shared.safe_root),
     }));
     idle.addArtifactArg(opt.server_exe);
     idle.addArtifactArg(exe);
@@ -1852,22 +1855,29 @@ fn build_clay_library(
     return library;
 }
 
+const GuiTool = enum { gui_pacing_probe, gui_scroll_probe, gui_idle, icon_glyphs };
+
 fn gui_tool_module(
     b: *std.Build,
-    name: []const u8,
+    tool: GuiTool,
     safe_root: *std.Build.Module,
 ) *std.Build.Module {
     const module = b.createModule(.{
-        .root_source_file = b.path(b.fmt("tools/{s}.zig", .{name})),
+        .root_source_file = b.path(b.fmt("tools/{s}.zig", .{@tagName(tool)})),
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    if (std.mem.eql(u8, name, "gui_idle")) {
-        module.addImport("safe_root", safe_root);
-        module.link_libc = true;
-    }
-    if (std.mem.eql(u8, name, "gui_scroll_probe") and b.graph.host.result.os.tag == .macos) {
-        module.linkFramework("ApplicationServices", .{});
+    switch (tool) {
+        .gui_idle => {
+            module.addImport("safe_root", safe_root);
+            module.link_libc = true;
+        },
+        .gui_scroll_probe => {
+            if (b.graph.host.result.os.tag == .macos) {
+                module.linkFramework("ApplicationServices", .{});
+            }
+        },
+        .gui_pacing_probe, .icon_glyphs => {},
     }
     return module;
 }
