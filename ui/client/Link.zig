@@ -72,8 +72,16 @@ io: Io,
 transport: Transport,
 wake: Wake,
 mutex: Io.Mutex = .init,
-/// Signaled on each change of the queues or of `state`.
-changed: Io.Condition = .init,
+/// One condition per waiter, so that no waiter takes a wake that another one needs: a take with
+/// a passed deadline consumes a pending signal of the condition it waits on.
+/// `take` waits here for a line or the end.
+lines_changed: Io.Condition = .init,
+/// The reader (`push`) waits here for room in the queue or the end.
+room_changed: Io.Condition = .init,
+/// The writer (`next_batch`) waits here for a request, `closing` or the end.
+out_changed: Io.Condition = .init,
+/// `flush` waits here for the end.
+ended_changed: Io.Condition = .init,
 state: State = .open,
 /// Why the link ended, when a read or a write failed; the type of `Client.link_error`.
 failure: ?anyerror = null,
@@ -141,14 +149,14 @@ fn flush(link: *Link) void {
     defer link.mutex.unlock(io);
     if (link.state != .open) return;
     link.state = .closing;
-    link.changed.broadcast(io);
+    link.out_changed.broadcast(io);
     const timeout: Io.Timeout = .{
         .duration = .{ .raw = .fromMilliseconds(CLOSE_FLUSH_MS), .clock = .awake },
     };
     const deadline = timeout.toDeadline(io);
     for (0..WAKES_MAX) |_| {
         if (link.state == .ended) return;
-        link.changed.waitTimeout(io, &link.mutex, deadline) catch |err| switch (err) {
+        link.ended_changed.waitTimeout(io, &link.mutex, deadline) catch |err| switch (err) {
             error.Timeout, error.Canceled => return,
         };
     }
@@ -158,7 +166,7 @@ fn stop_tasks(link: *Link, tasks: enum { reader, both }) void {
     const io = link.io;
     link.mutex.lockUncancelable(io);
     link.state = .ended;
-    link.changed.broadcast(io);
+    link.wake_waiters();
     link.mutex.unlock(io);
     // A read that waits on the socket ends at once with no bytes.
     switch (link.transport) {
@@ -182,7 +190,7 @@ pub fn send(link: *Link, line: []const u8) error{ Closed, Backlog, OutOfMemory }
     if (link.state != .open) return error.Closed;
     if (link.out_bytes.items.len + line.len > SEND_BYTES_MAX) return error.Backlog;
     try link.out_bytes.appendSlice(link.gpa, line);
-    link.changed.broadcast(io);
+    link.out_changed.broadcast(io);
 }
 
 /// Moves the oldest line into `line` (without its CR LF). It waits for one until `deadline`;
@@ -209,11 +217,11 @@ pub fn take(
                 // An ended link stays ready: the next take gives the end.
                 if (link.state == .open) link.wake.clear();
             }
-            link.changed.broadcast(io);
+            link.room_changed.broadcast(io);
             return .line;
         }
         if (link.state == .ended) return .ended;
-        link.changed.waitTimeout(io, &link.mutex, deadline) catch |err| switch (err) {
+        link.lines_changed.waitTimeout(io, &link.mutex, deadline) catch |err| switch (err) {
             error.Timeout => return .empty,
             error.Canceled => return error.Canceled,
         };
@@ -252,7 +260,16 @@ fn end(link: *Link, failure: anyerror) void {
     link.state = .ended;
     link.failure = failure;
     link.wake.set();
-    link.changed.broadcast(io);
+    link.wake_waiters();
+}
+
+/// After `state` changed to `.ended`: every waiter stops. The caller holds the mutex.
+fn wake_waiters(link: *Link) void {
+    const io = link.io;
+    link.lines_changed.broadcast(io);
+    link.room_changed.broadcast(io);
+    link.out_changed.broadcast(io);
+    link.ended_changed.broadcast(io);
 }
 
 fn read_loop(link: *Link) void {
@@ -284,14 +301,14 @@ fn push(link: *Link, line: []const u8) error{ Canceled, Closed, OutOfMemory }!vo
     for (0..WAKES_MAX) |_| {
         if (link.state == .ended) return error.Closed;
         if (link.has_room(line.len)) break;
-        try link.changed.wait(io, &link.mutex);
+        try link.room_changed.wait(io, &link.mutex);
     } else return error.Closed;
     link.compact();
     try link.in_ends.ensureUnusedCapacity(link.gpa, 1);
     try link.in_bytes.appendSlice(link.gpa, line);
     link.in_ends.appendAssumeCapacity(@intCast(link.in_bytes.items.len));
     if (link.in_ends.items.len - link.in_head == 1) link.wake.set();
-    link.changed.broadcast(io);
+    link.lines_changed.broadcast(io);
 }
 
 /// An empty queue takes any line: one line is at most READ_BYTES_MAX.
@@ -420,10 +437,10 @@ fn next_batch(link: *Link, batch: *std.ArrayList(u8)) error{ Canceled, Closed }!
         if (link.state == .closing) {
             // All that `send` accepted went out: `close` may end the tasks.
             link.state = .ended;
-            link.changed.broadcast(io);
+            link.wake_waiters();
             return error.Closed;
         }
-        try link.changed.wait(io, &link.mutex);
+        try link.out_changed.wait(io, &link.mutex);
     } else return error.Closed;
     std.mem.swap(std.ArrayList(u8), batch, &link.out_bytes);
 }
