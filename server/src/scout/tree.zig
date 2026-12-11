@@ -221,7 +221,11 @@ pub const DiskTree = struct {
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         const location = disk.locate(path) orelse return .{ .missing = true, .refused = true };
-        const file = confine.open_regular_path(disk.io, location.dir, location.path) catch |err| return .{
+        const file = confine.open_regular_path(
+            disk.io,
+            location.dir,
+            location.path,
+        ) catch |err| return .{
             .missing = true,
             .refused = err != error.Missing,
         };

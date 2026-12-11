@@ -437,7 +437,12 @@ const Walk = struct {
                         error.FileNotFound => error.Missing,
                         else => error.Refused,
                     };
-                return .{ .opened = .{ .folder = top }, .path = path, .above = above, .parts_len = 0 };
+                return .{
+                    .opened = .{ .folder = top },
+                    .path = path,
+                    .above = above,
+                    .parts_len = 0,
+                };
             }
             var dir = root;
             var owned = false;
@@ -1019,7 +1024,12 @@ test "symbols: the rules above a nested scope come from the descent that opened 
     try tmp.dir.createDirPath(io, "a/b/c");
     try tmp.dir.writeFile(io, .{ .sub_path = "a/.gitignore", .data = "/b/c/shown.zig\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/.gitignore", .data = "\n" });
-    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, scope.parts_len);
+    const found = try walk.discover(
+        scope.opened.folder,
+        scope.path,
+        scope.above.?,
+        scope.parts_len,
+    );
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings("a/b/c/shown.zig", found[0].path);
 }
@@ -1046,7 +1056,12 @@ test "symbols: discovery walks the held scope handle, never the scope's name aga
     // After the open, the scope's name moves to a link that leads to another folder.
     try tmp.dir.rename("src", tmp.dir, "moved", io);
     try tmp.dir.symLink(io, "outside", "src", .{ .is_directory = true });
-    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, scope.parts_len);
+    const found = try walk.discover(
+        scope.opened.folder,
+        scope.path,
+        scope.above.?,
+        scope.parts_len,
+    );
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings("src/own.zig", found[0].path);
     // The bytes come from the handle that selected the file: no second open by its path.
@@ -1315,7 +1330,10 @@ test "symbols: the discovery deadline and the search deadline end a file mention
     // The search deadline: the descent ends before any open, with error.Timeout.
     var late_budget: Budget = .{};
     var late: Walk = try .init(arena, io, .{ .io = io }, "own", &late_budget);
-    try testing.expectError(error.Timeout, late.open_scope(tmp.dir, "src/own.zig", passed_stop(io)));
+    try testing.expectError(
+        error.Timeout,
+        late.open_scope(tmp.dir, "src/own.zig", passed_stop(io)),
+    );
     try testing.expectEqual(0, late.rules.files_read);
 }
 

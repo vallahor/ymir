@@ -1054,19 +1054,20 @@ fn discover_log_files(
     const glob_pattern = if (is_glob) trim_leading_dot_slash(spec) else "";
 
     const target_dir = if (walk_rel.len == 0) "." else walk_rel;
-    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .files = &.{} },
-        error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "obs_query: log path is not a directory: \"{s}\"",
-            .{spec},
-        ) },
-        else => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "obs_query: log path refused: \"{s}\"",
-            .{spec},
-        ) },
-    };
+    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err|
+        switch (err) {
+            error.FileNotFound => return .{ .files = &.{} },
+            error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "obs_query: log path is not a directory: \"{s}\"",
+                .{spec},
+            ) },
+            else => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "obs_query: log path refused: \"{s}\"",
+                .{spec},
+            ) },
+        };
     defer start_dir.close(io);
 
     var dirs_visited: usize = 0;

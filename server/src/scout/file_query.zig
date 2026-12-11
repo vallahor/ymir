@@ -604,19 +604,20 @@ pub fn discover_files(
     var dirs_visited: usize = 0;
 
     const target_dir = if (walk_rel.len == 0) "." else walk_rel;
-    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .files = &.{} },
-        error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "path is not a directory: \"{s}\"",
-            .{spec},
-        ) },
-        else => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "path refused: \"{s}\"",
-            .{spec},
-        ) },
-    };
+    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err|
+        switch (err) {
+            error.FileNotFound => return .{ .files = &.{} },
+            error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "path is not a directory: \"{s}\"",
+                .{spec},
+            ) },
+            else => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "path refused: \"{s}\"",
+                .{spec},
+            ) },
+        };
     defer start_dir.close(io);
 
     // Load root .gitignore if walking from a subdirectory
@@ -803,7 +804,11 @@ fn walk_directory(
             {
                 continue;
             }
-            const sub = dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true }) catch continue;
+            const sub = dir.openDir(
+                io,
+                name,
+                .{ .follow_symlinks = false, .iterate = true },
+            ) catch continue;
             defer sub.close(io);
             try walk_directory(
                 io,
