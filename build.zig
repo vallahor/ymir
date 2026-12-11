@@ -615,6 +615,21 @@ pub fn build(b: *std.Build) void {
     b.step("bench_paint", "Replay frames in full and cached paint (FRAMES and window after --)")
         .dependOn(&bench_paint_run.step);
 
+    var bench_redraw_options = main_options;
+    bench_redraw_options.root_source_file = b.path("ui/gui/redraw_bench.zig");
+    const bench_redraw_module = b.createModule(bench_redraw_options);
+    bench_redraw_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const bench_redraw = b.addExecutable(.{
+        .name = "bench-redraw",
+        .root_module = bench_redraw_module,
+    });
+    check.dependOn(&bench_redraw.step);
+    const bench_redraw_run = b.addRunArtifact(bench_redraw);
+    bench_redraw_run.addPassthruArgs();
+    bench_redraw_run.has_side_effects = true;
+    b.step("bench_redraw", "Play host bursts and pointer sweeps in the frame loop (EVENTS MOTIONS)")
+        .dependOn(&bench_redraw_run.step);
+
     const exe = install_gui(b, gui_step, .{
         .main_options = main_options,
         .strip = strip,
