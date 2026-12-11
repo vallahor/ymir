@@ -81,6 +81,10 @@ pub const PaintStats = struct {
     total_tiles: u32 = 0,
     replay_fills: u32 = 0,
     replay_images: u32 = 0,
+    /// Rectangles of dirty pixels that were cleared and painted again.
+    replay_regions: u32 = 0,
+    /// Paint operations that the replay of those rectangles looked at.
+    replay_visits: u64 = 0,
     replay_bounds: ?PixelRect = null,
     composites: u32 = 0,
     /// Pixels copied into dirty destinations instead of cleared and painted.
@@ -88,6 +92,10 @@ pub const PaintStats = struct {
     scroll_copies: u32 = 0,
     repaint_pixels: u64 = 0,
     fallback: bool = false,
+    /// How the frame reached the output: a window present, or a flush to the offscreen surface.
+    output: Output = .none,
+
+    pub const Output = enum { none, present, flush };
 };
 
 /// The highest density of an offscreen target.
@@ -129,6 +137,8 @@ pub const Renderer = struct {
     scratch_width: i32 = 0,
     scratch_height: i32 = 0,
     primitives: replay.List,
+    /// The dirty rectangles of a cached frame and the primitives that touch each one.
+    bins: replay.Bins,
     cached_generation: u32 = 0,
     cached_coverage_generation: u64 = 0,
     last_paint: PaintStats = .{},
@@ -258,12 +268,15 @@ pub const Renderer = struct {
         errdefer para_cache.deinit(gpa);
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
+        var bins: replay.Bins = undefined;
         var cells: scroll.Cache = undefined;
         if (options.paint_mode == .cached) {
             grid = try .init(gpa);
             errdefer grid.deinit(gpa);
             cells = try .init(gpa);
             errdefer cells.deinit(gpa);
+            bins = try .init(gpa);
+            errdefer bins.deinit(gpa);
             primitives = try .init(gpa);
         }
         r.* = .{
@@ -271,6 +284,7 @@ pub const Renderer = struct {
             .grid = grid,
             .cells = cells,
             .primitives = primitives,
+            .bins = bins,
             .para_cache = para_cache,
             .placed_runs = placed_runs,
             .gpa = gpa,
@@ -356,6 +370,7 @@ pub const Renderer = struct {
         if (r.paint_mode == .cached) {
             r.invalidate_target();
             r.primitives.deinit();
+            r.bins.deinit(r.gpa);
             r.grid.deinit(r.gpa);
             r.cells.deinit(r.gpa);
         }
@@ -620,6 +635,7 @@ pub const Renderer = struct {
             .atlas = r.atlas_texture,
             .shadow_painter = &r.shadow_painter,
             .upload_buffer = r.upload_buffer,
+            .images = .{ .store = &r.images, .gpa = r.gpa },
         };
         r.last_paint = .{};
         const resources: paint.Resources = .{
@@ -629,13 +645,7 @@ pub const Renderer = struct {
             .images = .{ .store = &r.images, .gpa = r.gpa },
             .placed_runs = &r.placed_runs,
         };
-        const source_images = r.paint_mode == .cached and has_source_images(frame);
-        if (source_images) {
-            // Replay tracks atlas masks only. The next cached frame must redraw its target.
-            r.grid.invalidate();
-            r.last_paint.fallback = true;
-        }
-        const cached = if (r.paint_mode == .full or source_images) false else r.repaint(
+        const cached = if (r.paint_mode == .full) false else r.repaint(
             frame,
             &backend,
             resources,
@@ -656,26 +666,35 @@ pub const Renderer = struct {
         }
         r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
-        if (cached) {
-            const start = r.zone_start();
-            // The backbuffer does not survive present. Copy the complete retained target.
-            try r.composite(r.target_texture.?);
-            r.zone_end(.composite, start);
-        }
-        if (r.surface == null) {
+        if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending) {
+            // The output already shows the retained target. The background floor of the
+            // pacing counts this frame like a presented one.
+            r.last_present_ms = r.now_ms();
+        } else if (r.surface == null) {
+            if (cached) try r.composite_target();
             const start = r.zone_start();
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.zone_end(.present, start);
             r.presents += 1;
             r.last_present_ms = r.now_ms();
             r.expose_pending = false;
+            r.last_paint.output = .present;
         } else {
+            if (cached) try r.composite_target();
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
+            r.last_paint.output = .flush;
         }
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
         r.event_list.clear();
+    }
+
+    fn composite_target(r: *Renderer) Error!void {
+        const start = r.zone_start();
+        // The backbuffer does not survive present. Copy the complete retained target.
+        try r.composite(r.target_texture.?);
+        r.zone_end(.composite, start);
     }
 
     /// The device cannot retain pixels across a lost render target.
@@ -781,11 +800,17 @@ pub const Renderer = struct {
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
             try b.clip(null);
-            if (result.dirty_count == result.total_count and copied == null) {
-                r.last_paint.repaint_pixels = pixel_count(view);
-                try b.clear(background);
-                try replay.replay(&r.primitives, b, view, &r.last_paint);
-            } else try r.update_dirty(b, background, copied);
+            const whole = result.dirty_count == result.total_count and copied == null;
+            if (!r.bins.reset(@intCast(height), damage.TILE_SIZE)) return r.give_up(b);
+            const binned = if (whole) r.bins.add(view) else try r.copy_dirty(copied);
+            if (!binned or !r.bins.fill(&r.primitives)) return r.give_up(b);
+            if (whole) try b.clear(background);
+            for (r.bins.regions(), 0..) |region, index| {
+                if (!whole) try b.clear_part(region, background);
+                const ops = r.bins.ops(@intCast(index));
+                try replay.replay(&r.primitives, b, region, ops, &r.last_paint);
+                r.last_paint.repaint_pixels += pixel_count(region);
+            }
         }
         try r.grid.submit(result, b);
         r.cached_generation = r.measure_state.generation;
@@ -858,7 +883,19 @@ pub const Renderer = struct {
         return .{ .source = source };
     }
 
-    fn update_dirty(r: *Renderer, b: *Backend, background: Rgba, copied: ?Copy) Error!void {
+    /// Too many dirty rectangles for the bins: paint the whole frame on the output and keep
+    /// no comparison base. The copies already in the target are stale.
+    fn give_up(r: *Renderer, b: *Backend) Error!bool {
+        r.grid.invalidate();
+        r.cells.invalidate();
+        r.last_paint.fallback = true;
+        try b.restore_output();
+        return false;
+    }
+
+    /// Copy the reusable scroll pixels of the dirty tiles and add the rest to the bins.
+    /// False at the limit of the bins.
+    fn copy_dirty(r: *Renderer, copied: ?Copy) Error!bool {
         for (0..r.grid.rows) |row| {
             const tile_y: u32 = @intCast(row);
             const first = r.grid.tile_rect(0, tile_y);
@@ -904,17 +941,14 @@ pub const Renderer = struct {
                             )) return sdl_error("restore scroll pixels");
                             r.last_paint.scroll_pixels += pixel_count(dst);
                             r.last_paint.scroll_copies += 1;
-                        } else {
-                            try b.clear_part(dst, background);
-                            try replay.replay(&r.primitives, b, dst, &r.last_paint);
-                            r.last_paint.repaint_pixels += pixel_count(dst);
-                        }
+                        } else if (!r.bins.add(dst)) return false;
                         dst.x = edge;
                     }
                 }
                 top = end;
             }
         }
+        return true;
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
@@ -1455,6 +1489,19 @@ const Recorder = struct {
     ) Recorder.Error!void {
         r.list.add_image(source, target, color);
     }
+    pub fn draw_source(
+        r: *Recorder,
+        images: paint.Images,
+        id: ImageStore.ImageId,
+        uv: ymui.metrics.Rect,
+        target: PixelRect,
+    ) Recorder.Error!bool {
+        const crop = source_crop(images, id, uv) orelse return false;
+        // Upload now: the replay only draws, and a failed decode paints the fallback here.
+        _ = r.backend.source_texture(images, id) orelse return false;
+        r.list.add_source(.{ .id = id, .crop = crop, .target = target });
+        return true;
+    }
     pub fn shadow(
         r: *Recorder,
         shape: ToastShape,
@@ -1481,6 +1528,8 @@ const Backend = struct {
     shadow_painter: ?*ShadowPainter = null,
     local_shadow: ShadowPainter = .{},
     calls: ?*frame_stats.Calls,
+    /// The store that a replayed source image draws from.
+    images: ?paint.Images = null,
 
     pub const Error = error{SdlFailed};
 
@@ -1582,14 +1631,32 @@ const Backend = struct {
         uv: ymui.metrics.Rect,
         target: PixelRect,
     ) Backend.Error!bool {
-        const info = images.store.info(id) orelse return false;
-        if (info == .failed) return false;
-        const crop = paint.source_rect(info.ready, uv) orelse return false;
-        const view = images.store.resolve(images.gpa, id) orelse return false;
-        const texture: *c.SDL_Texture = switch (view.texture) {
+        const crop = source_crop(images, id, uv) orelse return false;
+        const texture = b.source_texture(images, id) orelse return false;
+        try b.render_source(texture, crop, target);
+        return true;
+    }
+
+    /// Replay a recorded source image in `hit`: the whole image under the clip of the hit,
+    /// as the direct paint draws it under its scissor.
+    pub fn replay_source(b: *Backend, item: replay.Source, hit: PixelRect) Backend.Error!void {
+        const images = b.images.?;
+        const texture = b.source_texture(images, item.id) orelse {
+            log.warn("image {d} has no texture at replay", .{@backingInt(item.id)});
+            return error.SdlFailed;
+        };
+        try b.clip(hit);
+        try b.render_source(texture, item.crop, item.target);
+        try b.clip(null);
+    }
+
+    /// The device texture of a decoded image. The first use uploads its pixels.
+    fn source_texture(b: *Backend, images: paint.Images, id: ImageStore.ImageId) ?*c.SDL_Texture {
+        const view = images.store.resolve(images.gpa, id) orelse return null;
+        return switch (view.texture) {
             .native => |native| @ptrCast(@alignCast(native.handle)),
             .rgba => |pixels| blk: {
-                const texture = b.upload_source(view.dimensions, pixels) orelse return false;
+                const texture = b.upload_source(view.dimensions, pixels) orelse return null;
                 images.store.promote(images.gpa, id, .{
                     .handle = texture,
                     .destroy = destroy_source,
@@ -1597,11 +1664,18 @@ const Backend = struct {
                 break :blk texture;
             },
         };
+    }
+
+    fn render_source(
+        b: *Backend,
+        texture: *c.SDL_Texture,
+        crop: ymui.metrics.Rect,
+        target: PixelRect,
+    ) Backend.Error!void {
         const from: c.SDL_FRect = .{ .x = crop.x, .y = crop.y, .w = crop.width, .h = crop.height };
         if (!c.SDL_RenderTexture(b.renderer, texture, &from, &frect(target)))
             return sdl_error("SDL_RenderTexture image");
         if (b.calls) |calls| calls.texture += 1;
-        return true;
     }
 
     fn upload_source(b: *Backend, size: ImageStore.Dimensions, pixels: []const u8) ?*c.SDL_Texture {
@@ -1633,16 +1707,74 @@ const Backend = struct {
         c.SDL_DestroyTexture(@ptrCast(@alignCast(handle)));
     }
 
+    fn atlas_tint(b: *Backend, rgba: Rgba) Backend.Error!void {
+        if (std.meta.eql(b.tint, rgba)) return;
+        if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
+            return sdl_error("SDL_SetTextureColorMod");
+        if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
+            return sdl_error("SDL_SetTextureAlphaMod");
+        if (b.calls) |calls| calls.tint += 2;
+        b.tint = rgba;
+    }
+
+    /// The glyphs of a text run as one geometry draw from the atlas: a quad per glyph, one
+    /// atlas pixel per physical pixel. A geometry draw takes its color from the vertices, not
+    /// from the texture tint: each vertex has the tint that `image` gives the atlas.
+    pub fn glyphs(b: *Backend, items: []const paint.Glyph, rgba: Rgba) Backend.Error!void {
+        assert(items.len <= paint.GLYPH_BATCH_MAX);
+        if (items.len == 0) return;
+        // The software renderer draws each quad as a texture copy and sets the atlas tint to
+        // the vertex color (SDL_SW_RenderGeometryRaw in SDL_render.c). Set the same tint first,
+        // so that `b.tint` stays the tint of the atlas on every renderer.
+        try b.atlas_tint(rgba);
+        // SDL_SetTextureColorMod and SDL_SetTextureAlphaMod store the same quotients.
+        const tint: c.SDL_FColor = .{
+            .r = @as(f32, @floatFromInt(rgba.r)) / 255.0,
+            .g = @as(f32, @floatFromInt(rgba.g)) / 255.0,
+            .b = @as(f32, @floatFromInt(rgba.b)) / 255.0,
+            .a = @as(f32, @floatFromInt(rgba.a)) / 255.0,
+        };
+        var vertices: [paint.GLYPH_BATCH_MAX * 4]c.SDL_Vertex = undefined;
+        var indices: [paint.GLYPH_BATCH_MAX * 6]c_int = undefined;
+        const side: f32 = @floatFromInt(font.ATLAS_SIDE);
+        for (items, 0..) |item, index| {
+            const left: f32 = @floatFromInt(item.target.x);
+            const top: f32 = @floatFromInt(item.target.y);
+            const right: f32 = @floatFromInt(item.target.x + item.target.width);
+            const bottom: f32 = @floatFromInt(item.target.y + item.target.height);
+            const area_left = @as(f32, @floatFromInt(item.area.x)) / side;
+            const area_top = @as(f32, @floatFromInt(item.area.y)) / side;
+            const area_right = @as(f32, @floatFromInt(item.area.x + item.area.width)) / side;
+            const area_bottom = @as(f32, @floatFromInt(item.area.y + item.area.height)) / side;
+            vertices[index * 4 ..][0..4].* = .{
+                vertex(left, top, area_left, area_top, tint),
+                vertex(right, top, area_right, area_top, tint),
+                vertex(right, bottom, area_right, area_bottom, tint),
+                vertex(left, bottom, area_left, area_bottom, tint),
+            };
+            const base: c_int = @intCast(index * 4);
+            indices[index * 6 ..][0..6].* = .{ base, base + 1, base + 2, base, base + 2, base + 3 };
+        }
+        const vertex_count: c_int = @intCast(items.len * 4);
+        const index_count: c_int = @intCast(items.len * 6);
+        if (!c.SDL_RenderGeometry(
+            b.renderer,
+            b.atlas,
+            &vertices,
+            vertex_count,
+            &indices,
+            index_count,
+        )) {
+            // The caller can discard the failed frame and retry on a valid device.
+            log.warn("SDL_RenderGeometry: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlFailed;
+        }
+        if (b.calls) |calls| calls.geometry += 1;
+    }
+
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
-        if (!std.meta.eql(b.tint, rgba)) {
-            if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
-                return sdl_error("SDL_SetTextureColorMod");
-            if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
-                return sdl_error("SDL_SetTextureAlphaMod");
-            if (b.calls) |calls| calls.tint += 2;
-            b.tint = rgba;
-        }
+        try b.atlas_tint(rgba);
         const from: c.SDL_FRect = .{
             .x = @floatFromInt(source.x),
             .y = @floatFromInt(source.y),
@@ -1658,13 +1790,20 @@ const Backend = struct {
     }
 };
 
-fn has_source_images(frame: *const Frame) bool {
-    // Context bounds this list by commands_max.
-    for (frame.commands) |item| switch (item.kind) {
-        .image => |image| if (image.source != null) return true,
-        else => {},
+fn vertex(x: f32, y: f32, u: f32, v: f32, tint: c.SDL_FColor) c.SDL_Vertex {
+    return .{ .position = .{ .x = x, .y = y }, .color = tint, .tex_coord = .{ .x = u, .y = v } };
+}
+
+/// The crop of a ready image in its source pixels; null when the image cannot draw.
+fn source_crop(
+    images: paint.Images,
+    id: ImageStore.ImageId,
+    uv: ymui.metrics.Rect,
+) ?ymui.metrics.Rect {
+    return switch (images.store.info(id) orelse return null) {
+        .failed => null,
+        .ready => |dimensions| paint.source_rect(dimensions, uv),
     };
-    return false;
 }
 
 const Copy = struct { source: PixelRect };

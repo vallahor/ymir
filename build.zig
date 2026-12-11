@@ -604,6 +604,18 @@ pub fn build(b: *std.Build) void {
     pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
     pacing_step.dependOn(&pacing_run.step);
 
+    var bench_paint_options = main_options;
+    bench_paint_options.root_source_file = b.path("ui/gui/paint_bench.zig");
+    const bench_paint_module = b.createModule(bench_paint_options);
+    bench_paint_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const bench_paint = b.addExecutable(.{ .name = "bench-paint", .root_module = bench_paint_module });
+    check.dependOn(&bench_paint.step);
+    const bench_paint_run = b.addRunArtifact(bench_paint);
+    bench_paint_run.addPassthruArgs();
+    bench_paint_run.has_side_effects = true;
+    b.step("bench_paint", "Replay frames in full and cached paint (FRAMES and window after --)")
+        .dependOn(&bench_paint_run.step);
+
     const exe = install_gui(b, gui_step, .{
         .main_options = main_options,
         .strip = strip,
