@@ -58,6 +58,7 @@ const workflow_opening = @import("workflow_opening.zig");
 pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
+const SnapshotJob = @import("SnapshotJob.zig");
 
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
@@ -719,6 +720,8 @@ pub const App = struct {
     open_details: ?session_views.Id = null,
     /// The session a sidebar open subscribed to; it shows when the subscribe reply comes.
     opening: ?session_views.Id = null,
+    /// The decode of the subscribe reply of `opening`, off the UI thread.
+    snapshot_job: ?SnapshotJob = null,
     open_palette_due: bool = false,
     palette_load: PaletteLoad = .{},
     subagents_refresh_due: bool = false,
@@ -845,6 +848,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        if (app.snapshot_job) |*job| job.deinit();
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
         for (app.session_panel_keeps.items) |*entry| entry.choices.deinit(app.gpa);
@@ -2942,13 +2946,27 @@ pub const App = struct {
         session_kind: SessionKind,
     ) (ymir_client.timeline.Error || queue_file.Error ||
         error{ SessionIdTooLong, WrongSession })!void {
+        var built: Timeline = .init(app.gpa);
+        defer built.deinit();
+        try built.load(scratch, snapshot.*);
+        try app.show_current(id, snapshot, &built, session_kind);
+    }
+
+    /// Shows `id` with `built`, the timeline of `snapshot`; `built` gets the timeline shown
+    /// before (the caller frees it).
+    pub fn show_current(
+        app: *App,
+        id: []const u8,
+        snapshot: *const wire.Snapshot,
+        built: *Timeline,
+        session_kind: SessionKind,
+    ) (queue_file.Error || error{ SessionIdTooLong, WrongSession })!void {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
-        // An edited queue row is kept for the old session before the new timeline loads.
+        // An edited queue row is kept for the old session before the new timeline shows.
         try app.switch_session(id, session_kind);
         app.agent_exited = false;
         app.session_up = true;
-        app.release_timeline();
-        try app.timeline.load(scratch, snapshot.*);
+        std.mem.swap(Timeline, &app.timeline, built);
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);
         for (app.timeline.rows.items(.kind), 0..) |kind, index| {

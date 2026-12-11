@@ -368,6 +368,66 @@ fn expect_folds_fresh(
     try testing.expectEqualSlices(u32, fresh.line_starts.items, incremental.line_starts.items);
 }
 
+// reference: src/virtual_list/virtual_list.odin:11-12 (a lazy list measures the items it
+// shows and settles the rest over later frames)
+test "timeline_view: an open lays out the rows in view first and settles the rest later" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, ROWS_BIG);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 40));
+    defer t.deinit();
+    const visible: u16 = 38;
+
+    // The reference: a view whose first build lays out every row.
+    var full: timeline_view.View = .{ .vbar_redo_pending = true };
+    defer full.deinit(gpa);
+    try frame(&t, ctx, .{ .view = &full, .timeline = &timeline, .lines = visible });
+    try testing.expectEqual(ROWS_BIG, full.stats.rows_laid_out);
+    try frame(&t, ctx, .{ .view = &full, .timeline = &timeline, .lines = visible });
+    const want = try gpa.dupe(u8, t.recorded());
+    defer gpa.free(want);
+
+    // A clock that steps 50 us a read: the fill budget ends after 80 reads.
+    var clock_ns: u64 = 0;
+    var view: timeline_view.View = .{
+        .fill_clock = step_clock,
+        .fill_clock_ctx = &clock_ns,
+    };
+    defer view.deinit(gpa);
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = visible };
+    try frame(&t, ctx, probe);
+    try testing.expect(view.stats.rows_laid_out < ROWS_BIG / 4);
+    try testing.expect(view.has_stale_width());
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 1999") != null);
+    for (0..ROWS_BIG) |_| {
+        if (!view.has_stale_width()) break;
+        try frame(&t, ctx, probe);
+    } else return error.NotSettled;
+    try frame(&t, ctx, probe);
+    try testing.expectEqualStrings(want, t.recorded());
+    try testing.expectEqual(full.line_count(), view.line_count());
+    for (0..timeline.row_count()) |row_usize| {
+        const row: u32 = @intCast(row_usize);
+        const want_lines = full.row_lines(row);
+        const have_lines = view.row_lines(row);
+        try testing.expectEqual(want_lines.len, have_lines.len);
+        for (want_lines, have_lines) |want_line, have_line| {
+            try testing.expect(std.meta.eql(want_line, have_line));
+        }
+    }
+}
+
+fn step_clock(state: ?*anyopaque) u64 {
+    const clock_ns: *u64 = @ptrCast(@alignCast(state.?));
+    clock_ns.* += 50 * std.time.ns_per_us;
+    return clock_ns.*;
+}
+
 fn count_kind(view: *const timeline_view.View, row: u32, kind: timeline_view.LineKind) u32 {
     var count: u32 = 0;
     for (view.row_lines(row)) |line| count += @intFromBool(line.kind == kind);

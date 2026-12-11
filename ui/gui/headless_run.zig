@@ -62,6 +62,7 @@ pub const Options = struct {
 };
 
 const HostConnection = @import("HostConnection.zig");
+const StorageJob = @import("StorageJob.zig");
 
 /// The project folder's real path.
 const PATH_BYTES_MAX = 4096;
@@ -82,6 +83,9 @@ const SENT_MAX = 10_000;
 const POLL_MS = 16;
 /// The pause between the frames of a settle.
 const SETTLE_POLL_MS = 4;
+/// The longest wait for one worker job (an image read and decode, a Storage walk) in a
+/// scripted step.
+const JOB_TIMEOUT_MS = 10_000;
 /// Starting virtual clock for scripted runs: above zero so `0` keeps its unset meaning in timers.
 const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
 /// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
@@ -446,6 +450,11 @@ fn models_of(arena: Allocator, data: []const u8) Allocator.Error!wire.ModelListR
         };
 }
 
+test {
+    _ = @import("ImageJobs.zig");
+    _ = @import("StorageJob.zig");
+}
+
 test "headless run: a get_available_models response lists its models; other data lists none" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -591,6 +600,8 @@ const Runner = struct {
     project_root: []const u8,
     github: ymir_app.GitHubSource,
     terminals: @import("TerminalRuntime.zig") = .{},
+    image_jobs: @import("ImageJobs.zig") = .{},
+    storage_job: ?StorageJob = null,
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -656,6 +667,8 @@ const Runner = struct {
     };
 
     fn deinit(runner: *Runner) void {
+        runner.image_jobs.deinit(runner.gpa, runner.io);
+        if (runner.storage_job) |*job| job.deinit(runner.io);
         runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
         if (runner.host_state) |*parsed| parsed.deinit();
@@ -1817,7 +1830,15 @@ const Runner = struct {
             );
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
-        const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        const preview_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        // A scripted step waits for the image jobs: its next frame shows the images.
+        const images_pumped = runner.image_jobs.pump(runner.app, &runner.screen.inner);
+        const images_settled = try runner.image_jobs.settle(
+            runner.app,
+            &runner.screen.inner,
+            JOB_TIMEOUT_MS,
+        );
+        const image_opened = preview_opened or images_pumped or images_settled;
         const composer = &runner.app.composer;
         const mic_clicked = composer.mic_clicked;
         composer.mic_clicked = false;
@@ -1864,8 +1885,21 @@ const Runner = struct {
             storage_dropped = true;
         }
         _ = runner.app.storage_page.take_show();
-        const storage_changed = Persistence
-            .refresh_storage(runner.io, runner.app, runner.state_dir) or storage_dropped;
+        const storage_started = StorageJob.pump(
+            &runner.storage_job,
+            runner.io,
+            runner.app,
+            runner.state_dir,
+            runner.screen.inner.wake_type,
+        );
+        // A scripted step waits for the walk: its next frame shows the sizes.
+        const storage_settled = try StorageJob.settle(
+            &runner.storage_job,
+            runner.io,
+            runner.app,
+            JOB_TIMEOUT_MS,
+        );
+        const storage_changed = storage_started or storage_settled or storage_dropped;
         // Browser requests are never dispatched by the offscreen runner.
         _ = runner.app.pulls.take_url();
         var work: ymir_app.github.Work = undefined;
@@ -3301,6 +3335,9 @@ const Runner = struct {
             const format = "density: 1 to {d} here";
             return runner.fail(try runner.scratch().print(format, .{gui.window.DENSITY_MAX}));
         }
+        // A job's texture id names an image of this store.
+        runner.image_jobs.deinit(runner.gpa, runner.io);
+        runner.image_jobs = .{};
         runner.screen.inner.deinit();
         try runner.screen.inner.init(runner.gpa, runner.io, .{
             .title = "ymir headless",

@@ -1,11 +1,9 @@
-//! Resolve composer image previews and queued ImagePipeline loads on the window thread.
+//! Resolve the composer's image preview on the window thread: the user opened it, and its
+//! bytes are in memory. Queued ImagePipeline loads run in `ImageJobs`.
 const std = @import("std");
 const ymir_app = @import("ymir_app");
 const App = ymir_app.App;
 const Renderer = @import("gui").window.Renderer;
-const Timeline = @FieldType(App, "timeline");
-
-const LOADS_PER_FRAME_MAX: u32 = 4;
 
 pub fn open(app: *App, renderer: *Renderer) bool {
     var changed = false;
@@ -42,55 +40,6 @@ pub fn open(app: *App, renderer: *Renderer) bool {
             std.log.warn("Could not store memory image: {t}", .{err});
         }
         app.show_image();
-        changed = true;
-    }
-
-    const timelines = [_]*const Timeline{ &app.timeline, &app.subagent_timeline };
-    for (0..LOADS_PER_FRAME_MAX) |_| {
-        const read = app.images.read_next(
-            app.gpa,
-            renderer.io,
-            &timelines,
-            renderer.now_ms(),
-        ) catch |err| {
-            std.log.warn("Image load state error: {t}", .{err});
-            changed = true;
-            break;
-        } orelse break;
-        changed = true;
-        const loaded = switch (read) {
-            .ready => |loaded| loaded,
-            .completed => continue,
-        };
-        const src = loaded.src;
-        const bytes = loaded.bytes;
-        defer app.gpa.free(src);
-        defer app.gpa.free(bytes);
-        if (renderer.register_image(bytes)) |source| {
-            if (renderer.image_size(source)) |size| {
-                app.images.complete_load(app.gpa, src, .{ .ready = .{
-                    .source = source,
-                    .width = @intFromFloat(@max(1, size.width)),
-                    .height = @intFromFloat(@max(1, size.height)),
-                } }, renderer.now_ms()) catch |err| {
-                    std.log.warn("Image cache error: {t}", .{err});
-                };
-            } else {
-                app.images.complete_load(
-                    app.gpa,
-                    src,
-                    .{ .failed = .{ .reason = renderer.images.info(source).?.failed } },
-                    renderer.now_ms(),
-                ) catch |err| std.log.warn("Image load state error: {t}", .{err});
-            }
-        } else |_| {
-            app.images.complete_load(
-                app.gpa,
-                src,
-                .{ .failed = .{ .retryable = false } },
-                renderer.now_ms(),
-            ) catch |err| std.log.warn("Image load state error: {t}", .{err});
-        }
         changed = true;
     }
     return changed;

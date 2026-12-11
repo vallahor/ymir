@@ -884,7 +884,7 @@ const MEASURE_FRAMES_MAX = 20_000;
 const MEASURE_WAIT_MS = 20;
 
 /// Sleeps as the frame loop does: until the attach ends, the link has lines, or a short wait.
-fn measure_wait(connection: *HostConnection) !void {
+fn measure_wait(connection: *HostConnection, app: *const App) !void {
     const io = connection.client.io;
     if (connection.future != null) {
         connection.ready.waitTimeout(io, .{
@@ -895,7 +895,7 @@ fn measure_wait(connection: *HostConnection) !void {
         };
         return;
     }
-    const handle = connection.client.wait_handle() orelse return;
+    const handle = link.wait_handle(app, &connection.client) orelse return;
     _ = try ymir_client.Wake.wait_ready(handle, MEASURE_WAIT_MS);
 }
 
@@ -926,7 +926,7 @@ test "host connection: the longest frame block in an attach, an open, a turn and
     for (0..MEASURE_FRAMES_MAX) |_| {
         attach.frame(&connection, &app, arena);
         if (online(&app)) break;
-        try measure_wait(&connection);
+        try measure_wait(&connection, &app);
     } else return error.NotOnline;
 
     try app.direct_prompt.appendSlice(gpa, "measure");
@@ -935,7 +935,7 @@ test "host connection: the longest frame block in an attach, an open, a turn and
     for (0..MEASURE_FRAMES_MAX) |_| {
         open.frame(&connection, &app, arena);
         if (app.current() != null and app.open_details == null) break;
-        try measure_wait(&connection);
+        try measure_wait(&connection, &app);
     } else return error.NoSession;
 
     var turn: FrameBlock = .{};
@@ -947,7 +947,7 @@ test "host connection: the longest frame block in an attach, an open, a turn and
             .running => running = true,
             .idle, .interrupted => if (running) break,
         }
-        try measure_wait(&connection);
+        try measure_wait(&connection, &app);
     } else return error.TurnNotEnded;
 
     // A sidebar click on the session: its subscribe, then the catalog of the open.
@@ -956,7 +956,7 @@ test "host connection: the longest frame block in an attach, an open, a turn and
     for (0..MEASURE_FRAMES_MAX) |_| {
         reopen.frame(&connection, &app, arena);
         if (app.opening == null and app.open_details == null) break;
-        try measure_wait(&connection);
+        try measure_wait(&connection, &app);
     } else return error.NoSession;
     std.debug.print("frame block: attach {d} us in {d} frames, open {d} us in {d} frames, " ++
         "turn {d} us in {d} frames, sidebar open {d} us in {d} frames\n", .{

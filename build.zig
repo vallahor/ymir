@@ -644,6 +644,20 @@ pub fn build(b: *std.Build) void {
     b.step("bench_redraw", "Play host bursts and pointer sweeps in the frame loop (EVENTS MOTIONS)")
         .dependOn(&bench_redraw_run.step);
 
+    var bench_block_options = main_options;
+    bench_block_options.root_source_file = b.path("ui/gui/block_bench.zig");
+    const bench_block_module = b.createModule(bench_block_options);
+    bench_block_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const bench_block = b.addExecutable(.{
+        .name = "bench-block",
+        .root_module = bench_block_module,
+    });
+    check.dependOn(&bench_block.step);
+    const bench_block_run = b.addRunArtifact(bench_block);
+    bench_block_run.has_side_effects = true;
+    b.step("bench_block", "Report the longest UI-thread frame of a session open, images, Storage")
+        .dependOn(&bench_block_run.step);
+
     const exe = install_gui(b, gui_step, .{
         .main_options = main_options,
         .strip = strip,

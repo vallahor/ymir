@@ -798,6 +798,9 @@ pub fn dims_of(pipeline: *const ImagePipeline, src: []const u8) ?Dims {
 pub const Read = union(enum) {
     /// The bytes of `src`, both owned by the caller: it decodes them and calls `complete_load`.
     ready: Loaded,
+    /// A local file `src` (owned by the caller): it reads the file with `read_file` off the UI
+    /// thread, decodes it and calls `complete_load`.
+    file: []u8,
     /// The load ended in the pipeline: the source cannot be read, or its message is not in a
     /// timeline yet and the pipeline asks for it again later.
     completed,
@@ -805,14 +808,14 @@ pub const Read = union(enum) {
     pub const Loaded = struct { src: []u8, bytes: []u8 };
 };
 
-/// Take the next queued load and read its bytes: a file, a `mem:` copy, or a sent image of a
-/// user message in `timelines` ("entry:<id>#<n>"). A sent image whose message is not there yet
-/// is read again with backoff, as the message comes after the send.
+/// Take the next queued load and read its bytes: a `mem:` copy, or a sent image of a user
+/// message in `timelines` ("entry:<id>#<n>"); a local file goes to the caller (`.file`). A
+/// sent image whose message is not there yet is read again with backoff, as the message comes
+/// after the send.
 /// reference: src/gui/app_img_load.odin:131 (`img_pump`), src/gui/app_images.odin:401 (`img_read`)
 pub fn read_next(
     pipeline: *ImagePipeline,
     gpa: Allocator,
-    io: std.Io,
     timelines: []const *const Timeline,
     now_ms: u64,
 ) Allocator.Error!?Read {
@@ -820,10 +823,11 @@ pub fn read_next(
     var taken = false;
     defer if (!taken) gpa.free(src);
     const sent = std.mem.startsWith(u8, src, "entry:") or std.mem.startsWith(u8, src, "ts:");
-    const found = if (sent)
-        read_sent(gpa, src, timelines)
-    else
-        pipeline.read_bytes(io, gpa, src);
+    if (!sent and std.mem.startsWith(u8, src, "/")) {
+        taken = true;
+        return .{ .file = src };
+    }
+    const found = if (sent) read_sent(gpa, src, timelines) else pipeline.read_memory(gpa, src);
     const maybe_bytes = found catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooLarge, error.Unreadable => {
@@ -868,19 +872,18 @@ fn read_sent(
     return null;
 }
 
-/// Read bounded image bytes from `mem:` store or a regular local file up to `FILE_BYTES_MAX`.
+/// A copy of the bytes of the `mem:` source `src`; null: no such source.
+fn read_memory(pipeline: *const ImagePipeline, gpa: Allocator, src: []const u8) ReadError!?[]u8 {
+    if (!std.mem.startsWith(u8, src, "mem:")) return null;
+    const bytes = pipeline.mem.get(src) orelse return null;
+    return try gpa.dupe(u8, bytes);
+}
+
+/// Read the regular local file `src` up to `FILE_BYTES_MAX`. It touches no pipeline: a worker
+/// thread calls it.
 /// reference: src/gui/app_images.odin:401 (`img_read`)
-pub fn read_bytes(
-    pipeline: *const ImagePipeline,
-    io: std.Io,
-    gpa: Allocator,
-    src: []const u8,
-) ReadError!?[]u8 {
-    if (std.mem.startsWith(u8, src, "mem:")) {
-        const bytes = pipeline.mem.get(src) orelse return null;
-        return try gpa.dupe(u8, bytes);
-    }
-    if (!std.mem.startsWith(u8, src, "/")) return null;
+pub fn read_file(io: std.Io, gpa: Allocator, src: []const u8) ReadError![]u8 {
+    if (!std.mem.startsWith(u8, src, "/")) return error.Unreadable;
     if (src.len > SRC_BYTES_MAX) return error.Unreadable;
     if (std.mem.findScalar(u8, src, 0) != null) return error.Unreadable;
     const file = Images.open_regular_file(io, src) catch return error.Unreadable;

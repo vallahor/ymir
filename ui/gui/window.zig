@@ -1461,6 +1461,15 @@ fn create_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
     return texture;
 }
 
+/// Ends the frame loop's wait from any thread with the event `wake_type` (`Renderer.wake_type`):
+/// SDL_PushEvent is safe from any thread. A queue that refuses the event is full of events
+/// already, each of which ends the wait.
+pub fn push_wake(wake_type: u32) void {
+    var event = std.mem.zeroes(c.SDL_Event);
+    event.type = wake_type;
+    _ = c.SDL_PushEvent(&event);
+}
+
 fn sdl_error(what: []const u8) Error {
     log.err("{s}: {s}", .{ what, std.mem.span(c.SDL_GetError()) });
     return error.SdlFailed;
@@ -1683,7 +1692,7 @@ const Backend = struct {
 
     /// The device texture of a decoded image. The first use uploads its pixels.
     fn source_texture(b: *Backend, images: paint.Images, id: ImageStore.ImageId) ?*c.SDL_Texture {
-        const view = images.store.resolve(images.gpa, id) orelse return null;
+        const view = images.store.resolve(id) orelse return null;
         return switch (view.texture) {
             .native => |native| @ptrCast(@alignCast(native.handle)),
             .rgba => |pixels| blk: {

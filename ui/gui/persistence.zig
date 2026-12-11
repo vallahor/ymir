@@ -7,7 +7,6 @@ const draft_images = @import("draft_images.zig");
 const DRAFTS_MAX = @import("ymir_app").composer.DRAFTS_MAX;
 const App = @import("ymir_app").App;
 const subagents = @import("ymir_app").subagents;
-const storage_scan = @import("storage_scan.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 
@@ -117,15 +116,6 @@ pub const Persistence = struct {
     pub fn restore_subagents(p: *const Persistence, io: Io, app: *App) Allocator.Error!void {
         const dir = p.directory() orelse return;
         try subagents.load(&app.subagent_profiles.config, io, dir, subagents.FILE);
-    }
-
-    pub fn refresh_storage(io: Io, app: *App, directory_handle: ?Dir) bool {
-        if (app.storage_page.state != .requested) return false;
-        app.storage_page.state = .{ .ready = if (directory_handle) |dir| .{
-            .state = storage_scan.measure(io, dir, "."),
-            .pastes = storage_scan.measure(io, dir, "pastes"),
-        } else .{ .state = .unreadable, .pastes = .unreadable } };
-        return true;
     }
 
     /// reference: src/gui/app_storage.odin:44 (storage_drop_pastes): the pasted texts older than
