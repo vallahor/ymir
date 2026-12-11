@@ -1821,7 +1821,7 @@ fn has_text(s: []const u8) bool {
 
 // ---- data
 
-/// pick(r, fields, max): the named fields of each item of a result, a list or one record.
+/// pick(r, fields, max): the named fields of each item or row of a result, a list or one record.
 fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
     const keep_usage = PICK_USAGE ++ "; give the fields to keep";
@@ -1854,7 +1854,9 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         );
         max = max_value.u.i;
     }
-    const items_value = get(ev, r.u.t, "items");
+    // A structured result holds its items in `items`; a grep{} or query{} result in `rows`.
+    var items_value = get(ev, r.u.t, "items");
+    if (items_value.kind != .table) items_value = get(ev, r.u.t, "rows");
     const result = items_value.kind == .table;
     var all = r.u.t;
     var single = false;
