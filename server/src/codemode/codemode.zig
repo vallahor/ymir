@@ -6470,7 +6470,8 @@ fn call_args(
     if (direct and target == .builtin) {
         switch (target.builtin) {
             .read => copy = try structured_read_fields(ev, copy, form),
-            .grep => {
+            // A count has no lines to parse: its value is the details of the search.
+            .grep => if (!value.truthy(value.raw_get_str(&ev.o, copy, "count"))) {
                 form.grep_fields = t;
                 form.grep_body = try structured_grep_fields(ev, copy);
             },
@@ -8816,23 +8817,15 @@ fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     return false;
 }
 
-/// The native search gives lines, not a count for each file.
-const COUNT_ON_NATIVE_ROUTE = text: {
-    var keys: []const u8 = "";
-    for (NATIVE_GREP_KEYS, 0..) |key, index| keys = keys ++ (if (index > 0) ", " else "") ++ key;
-    break :text "grep: count=true does not act on the native search route, which " ++ keys ++
-        " or an options table selects; remove count or those";
-};
-
 /// The request fields that the native search takes under another name, in another place or
 /// not at all.
 const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth" };
 
 /// The fields for the native search. It has literal and ignoreCase, not regex and case:
-/// regex=false is literal=true, and case gives ignoreCase. It takes ext and depth as they
-/// are, and it has no count. The values are checked as on the other route. The script's
-/// table does not change.
-fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
+/// regex=false is literal=true, and case gives ignoreCase. It takes ext, depth and a true
+/// count as they are. The values are checked as on the other route. The script's table does
+/// not change.
+fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
     const changed = try value.new_table(&ev.o, ev.arena, 0, .object);
     var given = false;
     for (NATIVE_GREP_CHANGED) |name| {
@@ -8841,7 +8834,7 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
         try set_val(ev, changed, name, field);
         given = true;
     }
-    if (!given) return value.table_value(fields);
+    if (!given) return .{ .fields = fields, .count = false };
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(changed)}));
     const request = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -8850,7 +8843,6 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
             try unified_grep.format_error(ev.arena, err, ""),
         ),
     };
-    if (request.count) return eval.throw(ev, COUNT_ON_NATIVE_ROUTE);
     const kind = ev.o.tables.items(.meta)[@backingInt(fields)];
     const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
     var key = NIL;
@@ -8860,9 +8852,10 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
         key = next.k;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    for ([_][]const u8{ "regex", "case", "count" }) |name| {
+    for ([_][]const u8{ "regex", "case" }) |name| {
         try value.raw_set_str(&ev.o, ev.arena, copy, name, NIL);
     }
+    if (!request.count) try value.raw_set_str(&ev.o, ev.arena, copy, "count", NIL);
     if (!request.regex) try set_val(ev, copy, "literal", value.bool_value(true));
     if (value.raw_get_str(&ev.o, fields, "case").kind != .nil) {
         const pattern = value.raw_get_str(&ev.o, fields, "pattern");
@@ -8872,7 +8865,49 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
         );
         try set_val(ev, copy, "ignoreCase", value.bool_value(ignore_case));
     }
-    return value.table_value(copy);
+    return .{ .fields = copy, .count = request.count };
+}
+
+/// The fields of a grep{} for the native search. `count`: the call counts, and `fields` is
+/// then a table of its own.
+const NativeGrep = struct { fields: TableId, count: bool };
+
+/// The count of the native search as the other route gives one: a result that prints as its
+/// text, with a qid that names its paths. A value with no count in it (a failed call that
+/// the script expects, a text that the script asked for) stays as it is.
+fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailure!Value {
+    if (given.kind != .table) return given;
+    const o = &ev.o;
+    const counted = given.u.t;
+    const rows = value.raw_get_str(o, counted, "rows");
+    const paths_given = value.raw_get_str(o, counted, "paths");
+    const text = value.raw_get_str(o, counted, "text");
+    if (rows.kind != .table or paths_given.kind != .table or text.kind != .string) return given;
+    // The search stops at its file limit: the paths are no more than that.
+    const paths = try ev.arena.alloc([]const u8, @intCast(value.raw_len(o, paths_given.u.t)));
+    for (paths, 1..) |*path, index| {
+        const item = value.raw_get(o, paths_given.u.t, value.int_value(@intCast(index)));
+        if (item.kind != .string) return given;
+        path.* = value.as_str(o, item);
+    }
+    const runner = runner_of(ev);
+    runner.grep_qid_seq += 1;
+    const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
+    const returned: u32 = @intCast(value.raw_len(o, rows.u.t));
+    _ = try runner.handle_store().save_with_id(
+        qid,
+        .repo,
+        spec_json,
+        value.as_str(o, text),
+        "{}",
+        0,
+        returned,
+        returned,
+        value.truthy(value.raw_get_str(o, counted, "truncated")),
+        paths,
+    );
+    try set_str(ev, counted, "qid", qid);
+    return helpers.text_result(ev, counted);
 }
 
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -8897,12 +8932,22 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 if (grep_fn.kind == .function) {
                     var fwd: [3]Value = undefined;
                     var n: usize = 1;
-                    fwd[0] = try native_grep_fields(ev, fields_val.u.t);
+                    const native = try native_grep_fields(ev, fields_val.u.t);
+                    fwd[0] = value.table_value(native.fields);
                     for (args[1..@min(args.len, 3)]) |a| {
                         fwd[n] = a;
                         n += 1;
                     }
-                    return eval.call_value(ev, grep_fn, fwd[0..n]);
+                    if (!native.count) return eval.call_value(ev, grep_fn, fwd[0..n]);
+                    // A count is a table on both routes: the native search gives its details
+                    // when the call asks for them.
+                    const options = lib.arg(args, 1);
+                    const asked = options.kind == .table and
+                        value.raw_get_str(&ev.o, options.u.t, "structured").kind != .nil;
+                    if (!asked) try set_val(ev, native.fields, "structured", value.TRUE);
+                    const spec = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+                    const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
+                    return lib.ret1(ev, try native_count_result(ev, lib.arg(out, 0), spec));
                 }
             }
         }

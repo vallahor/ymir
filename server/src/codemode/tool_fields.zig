@@ -62,13 +62,13 @@ pub const Intent = enum { msg, plan, claim };
 const Refuses = enum { plan, read, edit };
 
 /// The tools that take fields their schema does not name. The schema is the model's request
-/// text and stays as it is; grep{} of a script sends these two on the native search route.
+/// text and stays as it is; grep{} of a script sends these on the native search route.
 const Unlisted = enum {
     grep,
 
     fn fields(tool: Unlisted) []const []const u8 {
         return switch (tool) {
-            .grep => &.{ "ext", "depth" },
+            .grep => &.{ "ext", "depth", "count" },
         };
     }
 };
