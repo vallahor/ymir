@@ -67,8 +67,11 @@ pub fn child_status(
     if (step) |state| {
         if (state != .active) try text.print(arena, " · step {d} {t}", .{ run.step, state });
     }
-    if (open_call != 0)
-        try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
+    if (open_call != 0) try text.print(
+        arena,
+        " · asks you #{d}: msg{{reply={d}, text=\"...\"}}",
+        .{ open_call, open_call },
+    );
     const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and
         now_ms - run.heard_ms > IDLE_MS));
     const long = run.state == .running and run.long_running;
@@ -238,7 +241,7 @@ pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64
     }
     if (more > 0) {
         if (out.items.len > 0) try out.append(arena, '\n');
-        try out.print(arena, "[ymir status] {d} more changed: subagent list", .{more});
+        try out.print(arena, "[ymir status] {d} more changed: subagent.list{{}}", .{more});
     }
     return out.items;
 }
@@ -329,8 +332,8 @@ test "status push: the step, the hold, the call to this agent and idle are in th
         5,
     );
     const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n" ++
-        "[ymir status] yw_s: running · step 2 todo · asks you #{d} (msg reply id={d}) · idle " ++
-        "8 min", .{ call, call });
+        "[ymir status] yw_s: running · step 2 todo · asks you #{d}: " ++
+        "msg{{reply={d}, text=\"...\"}} · idle 8 min", .{ call, call });
     try testing.expectEqualStrings(want, try push.lines(arena, db, planner_db, now));
 }
 
@@ -351,7 +354,7 @@ test "status push: past the lines of one push one line counts the rest; an ended
     try testing.expect(std.mem.endsWith(
         u8,
         text,
-        "\n[ymir status] 2 more changed: subagent list",
+        "\n[ymir status] 2 more changed: subagent.list{}",
     ));
     // An ended child gets no line and leaves the push state.
     try put(db, .{ .id = "yw_1", .parent = ME, .state = .done });

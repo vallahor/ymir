@@ -25,6 +25,12 @@ pub const Test = struct {
 pub const Check = struct {
     cmd: []const u8 = "",
     exit: i64 = 0,
+    /// A stored row with no origin is a claim.
+    origin: Origin = .claim,
+
+    /// `recorded`: a steps{}, tests{} or check{} call of the run gave this command this exit.
+    /// `claim`: the model typed the row and the run holds no such call.
+    pub const Origin = enum { recorded, claim };
 };
 
 pub const TextChange = struct {

@@ -10666,7 +10666,7 @@ test "runner process: done{} in subagent codemode checks result and sends status
     try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is " ++
         "not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
         "|[string \"codemode\"]:2: done{}: pass needs at least one passing check: this run " ++
-        "changed files; pass checks={{cmd=\"./test.sh\", exit=0}} or report " ++
+        "changed files; run steps{} or tests{} and pass checks=\"from_run\", or report " ++
         "status=\"issues\" with not_checked. Form: " ++ CODE_HINT ++
         "|[string \"codemode\"]:3: done{}: pass needs at least one passing check: check " ++
         "\"make test\" exited 2; fix it and run it again, or report status=\"issues\" " ++

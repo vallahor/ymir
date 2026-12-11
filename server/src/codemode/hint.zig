@@ -954,27 +954,6 @@ pub fn timeout_advice(
     };
 }
 
-/// Formats a Lua syntax error into an actionable `Error:` + `Next step:` block.
-pub fn syntax_error_prompt(
-    arena: Allocator,
-    message: []const u8,
-    hint_text: []const u8,
-) Allocator.Error![]const u8 {
-    const first_nl = std.mem.findScalar(u8, message, '\n') orelse message.len;
-    const headline = std.mem.trim(u8, message[0..first_nl], " \t\r");
-    const step = if (hint_text.len > 0)
-        hint_text
-    else
-        "fix the syntax at the marked line (check matching ()/{}/[=[...]=], Lua keywords " ++
-            "then/do/end/not/~=/and/or, and quote reserved table keys as [\"key\"] = val), " ++
-            "then retry.";
-    return std.fmt.allocPrint(
-        arena,
-        "Error: Lua syntax error (no code ran): {s}\nNext step: {s}",
-        .{ headline, step },
-    );
-}
-
 const testing = std.testing;
 
 fn hint(arena: Allocator, code: []const u8, msg: []const u8) ![]const u8 {
@@ -2582,14 +2561,6 @@ test "codemode hint: syntax Error/Next step guidance and stat/disk_free typo hin
     );
     try testing.expect(std.mem.startsWith(u8, arrow, "Error: "));
     try testing.expect(std.mem.find(u8, arrow, "function(x)") != null);
-
-    const prompt = try syntax_error_prompt(
-        arena,
-        "[string \"codemode\"]:2: syntax error near 'end'",
-        "",
-    );
-    try testing.expect(std.mem.startsWith(u8, prompt, "Error: Lua syntax error (no code ran): "));
-    try testing.expect(std.mem.find(u8, prompt, "\nNext step: ") != null);
 
     const stat_typo = try hint(
         arena,

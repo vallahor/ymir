@@ -5841,7 +5841,11 @@ fn validate_and_build_report(
                 ) };
             }
             for (recorded.ran) |item| {
-                try checks.append(arena, .{ .cmd = try clip(arena, item.cmd), .exit = item.exit });
+                try checks.append(arena, .{
+                    .cmd = try clip(arena, item.cmd),
+                    .exit = item.exit,
+                    .origin = .recorded,
+                });
             }
         } else if (steps_field) |steps_val| {
             checks_mode = .steps_table;
@@ -5948,6 +5952,10 @@ fn validate_and_build_report(
             return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
         }
     }
+    // A typed row is recorded only when the run holds its call with the same exit.
+    for (checks.items) |*check| {
+        if (recorded.matches_ran(check.cmd, check.exit)) check.origin = .recorded;
+    }
     if (notes.items.len > 0) summary = try arena.print(
         "{s}\nCheck notes: {s}",
         .{ summary, try std.mem.join(arena, "; ", notes.items) },
@@ -6002,7 +6010,7 @@ fn validate_and_build_report(
             return .{ .refused = try pass_refusal(
                 arena,
                 .no_checks,
-                "this run changed files; pass checks={{cmd=\"./test.sh\", exit=0}} " ++
+                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
                     "or report status=\"issues\" with not_checked",
                 task_kind,
             ) };
@@ -15520,7 +15528,75 @@ test "runner coordination: done{} accepts recorded steps checks and refuses unru
     const loose: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const saved = try std.json.parseFromSliceLeaky(Saved, arena, data, loose);
     try testing.expectEqual(3, saved.checks.len);
-    for (saved.checks) |c| try testing.expectEqual(@as(i64, 0), c.exit);
+    for (saved.checks) |c| {
+        try testing.expectEqual(@as(i64, 0), c.exit);
+        try testing.expectEqual(ResultCheck.Origin.recorded, c.origin);
+    }
+}
+
+test "runner coordination: a done{} check row is recorded when the run holds its call" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    try evidence_commit(arena, tree, "init");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v2\n" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 7000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_origin", .session = "s_origin", .cwd = tree, .role = .subagent },
+    });
+    defer coordination.deinit();
+    const h = coordination.helpers();
+
+    // A tests{} call, not a steps{} call: done{} does not compare a typed row with the record.
+    try h.test_record.?(h.context, arena, .{
+        .kind = .tests,
+        .cmd = "make test",
+        .ok = true,
+        .exit = 0,
+    });
+    const args = try parse_args(
+        DoneArgs,
+        arena,
+        "{\"status\":\"pass\",\"summary\":\"edited\",\"checks\":[" ++
+            "{\"cmd\":\"make test\",\"exit\":0},{\"cmd\":\"./test.sh\",\"exit\":0}]}",
+    );
+    const built = switch (try coordination.validate_and_build_report(
+        arena,
+        .report,
+        .code,
+        args,
+        "",
+        "",
+        null,
+        &stop,
+    )) {
+        .ok => |value| value,
+        .refused => |why| {
+            std.debug.print("refused: {s}\n", .{why.text});
+            return error.Refused;
+        },
+    };
+    // The row and its copy in the typed result carry the same origin.
+    const rows = "\"checks\":[{\"cmd\":\"make test\",\"exit\":0,\"origin\":\"recorded\"}," ++
+        "{\"cmd\":\"./test.sh\",\"exit\":0,\"origin\":\"claim\"}]";
+    errdefer std.debug.print("data: {s}\n", .{built.data});
+    try testing.expectEqual(2, std.mem.count(u8, built.data, rows));
 }
 
 fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {
@@ -24050,7 +24126,7 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         try result_module.refusal_text(
             arena,
             .no_checks,
-            "this run changed files; pass checks={{cmd=\"./test.sh\", exit=0}} " ++
+            "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
                 "or report status=\"issues\" with not_checked",
             .code,
         ),
@@ -24113,6 +24189,11 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     try lookup_run.set(gpa, "id", "sup:s_flow/main/5000");
     const saved = (try db_module.result_get(main_coord.db, arena, &lookup_run)).?;
     try testing.expect(std.mem.find(u8, saved, "\"summary\":\"updated a.txt\"") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        saved,
+        "\"checks\":[{\"cmd\":\"make\",\"exit\":0,\"origin\":\"recorded\"}]",
+    ) != null);
 
     const q = try Coordination.helper_call(
         &main_coord,
