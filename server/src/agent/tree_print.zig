@@ -1819,7 +1819,7 @@ fn build_v4_index(
 }
 
 fn append_v4_entry_header(out: *std.ArrayList(u8), gpa: Allocator, mode: u32) !void {
-    // 24 bytes stat fields, 4 bytes mode, 12 bytes uid/gid/size, 20 bytes sha1, 2 bytes flags = 62 bytes.
+    // 24 stat bytes + 4 mode + 12 uid/gid/size + 20 sha1 + 2 flags = 62 bytes.
     try out.appendNTimes(gpa, 0, 24);
     var m: [4]u8 = undefined;
     std.mem.writeInt(u32, &m, mode, .big);
@@ -1869,7 +1869,7 @@ test "tree print: index_entries_safe rejects v4 varint overflow and non-optional
     try testing.expect(!try index_entries_safe(arena, zero_idx, 20, &attrs));
 }
 
-test "tree print: proof blocks on global attributes, valueless autocrlf, dotted/process filters, relative/tilde attributesfile, and gitignored root .gitattributes" {
+test "tree print: proof blocks on global attrs, valueless autocrlf, filters, and ignored root" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
