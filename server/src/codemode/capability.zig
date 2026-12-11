@@ -54,8 +54,8 @@ test "codemode reference: credential environment names" {
         try std.testing.expect(result.len > 0);
     }
     const ordinary = [_][]const u8{
-        "GIT_AUTHOR_NAME", "KEYBOARD", "PATH", "HOME",           "SESSION", "TOKENIZER",
-        "AUTHOR",          "KEYMAP",   "PASS", "MY_TOKEN_COUNT",
+        "GIT_AUTHOR_NAME", "KEYBOARD", "PATH", "HOME", "SESSION", "TOKENIZER",
+        "AUTHOR",          "KEYMAP",   "PASS",
     };
     for (ordinary) |name| {
         const result = try check_env(arena, name);

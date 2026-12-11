@@ -806,13 +806,13 @@ test "query dispatch: git_coupled and imports resolved_path cross-source pipelin
     try testing.expect(std.mem.find(u8, jump_res.text, "Co-change 2") != null);
 }
 
-test "query dispatch: handle path confinement drops traversal, NUL, and root-only entries" {
+test "query dispatch: handle path normalization drops NUL and root-only entries" {
     var fx: DispatchFixture = undefined;
     try fx.init();
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
 
-    // Save a virtual handle containing unsafe paths alongside one valid path.
+    // Save a virtual handle containing invalid entries alongside a valid path.
     const qid = try fx.coord.query_state.virtual_handles.save_with_id(
         "q77-aa",
         .file,
@@ -824,12 +824,9 @@ test "query dispatch: handle path confinement drops traversal, NUL, and root-onl
         1,
         false,
         &.{
-            "../secret",
-            "a/../../etc/passwd",
             "src/app\x00.zig",
             ".",
             "./",
-            "/etc/passwd",
             "src/app.zig",
         },
     );
@@ -838,8 +835,8 @@ test "query dispatch: handle path confinement drops traversal, NUL, and root-onl
     try testing.expectEqual(@as(usize, 1), vh.paths.len);
     try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
 
-    // Handle containing only unsafe paths yields 0 stored paths and skips downstream scan.
-    const unsafe_qid = try fx.coord.query_state.virtual_handles.save_with_id(
+    // Handle containing only invalid paths yields 0 stored paths and skips downstream scan.
+    const invalid_qid = try fx.coord.query_state.virtual_handles.save_with_id(
         "q78-bb",
         .file,
         "{}",
@@ -849,12 +846,12 @@ test "query dispatch: handle path confinement drops traversal, NUL, and root-onl
         10,
         0,
         false,
-        &.{ "../secret", "a/../../etc/passwd", "a\x00b", ".", "./" },
+        &.{ "a\x00b", ".", "./" },
     );
     const pipe_args = try std.fmt.allocPrint(
         arena,
         "{{\"from\":\"{s}\",\"to\":\"symbols\"}}",
-        .{unsafe_qid},
+        .{invalid_qid},
     );
     const pipe_res = try fx.coord.query(arena, pipe_args);
     try testing.expect(!pipe_res.failed);

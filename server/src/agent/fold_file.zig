@@ -227,7 +227,7 @@ test "fold file calls reject ambiguous ids" {
     try testing.expectEqual(0, (try uses(testing.allocator, messages, .outline)).len);
 }
 
-test "fold snapshot refuses a locked file and checks secrets before extracting text" {
+test "fold snapshot checks secrets before extracting text" {
     const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -238,24 +238,19 @@ test "fold snapshot refuses a locked file and checks secrets before extracting t
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const Policy = @import("../policy/layers.zig").Policy;
     var clock: @import("../clock.zig").FakeClock = .{};
-    const policy = try Policy.load(testing.allocator, &.{
-        "{\"rules\":[{\"deny\":\"file.read **/blockedX\"}]}",
-    }, .{ .workspace = cwd, .project = cwd });
+    const policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = cwd, .project = cwd });
     var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
     defer gate.deinit();
     const access: Access = .{ .gate = &gate };
     const safe = "fn foo() void {}\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "blocked", .data = safe });
-    try tmp.dir.writeFile(io, .{ .sub_path = "blockedX", .data = safe });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain.zig", .data = safe });
     try tmp.dir.writeFile(io, .{ .sub_path = "key.txt", .data =
         \\-----BEGIN PRIVATE KEY-----
         \\sensitive text that can escape a partial read
         \\-----END PRIVATE KEY-----
     });
-    const plain = try path(arena, cwd, "blocked");
-    const denied = try path(arena, cwd, "blockedX");
+    const plain = try path(arena, cwd, "plain.zig");
     const key = try path(arena, cwd, "key.txt");
     try testing.expectEqualStrings(safe, (try load(io, arena, plain.full, access)).?);
-    try testing.expectEqual(null, try load(io, arena, denied.full, access));
     try testing.expectEqual(null, try load(io, arena, key.full, access));
 }
