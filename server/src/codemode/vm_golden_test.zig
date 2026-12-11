@@ -306,7 +306,7 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
                 "\"text\":\"w1 · ended\\n\\nthe report\\nline 2\"," ++
                 "\"verdict\":\"approve\",\"verdict_by\":\"rv\"}}",
         },
-        .consult => .{ .text = "Use the bell." },
+        .agent => .{ .text = "Use the bell." },
         .ask_user => .{
             .text = "ask_user: the user's question card is not built in this server yet; ask in " ++
                 "your final answer.",

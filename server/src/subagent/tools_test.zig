@@ -684,7 +684,6 @@ test "subagents tools: coordination tools are strict: misspelt taken, missing re
         const name = std.meta.stringToEnum(Coordinator.Name, tool.name) orelse
             return error.UnknownTool;
         const harness = switch (name) {
-            .consult,
             .ask_user,
             .wait,
             .db_query,
@@ -724,9 +723,8 @@ test "subagents tools: agent.oracle takes consult arguments and refuses with con
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    // The consult tool is no longer in the catalog a script reads: agent.oracle calls it.
-    const consult = tool_named("consult") orelse return error.TestUnexpectedResult;
-    try testing.expect(!consult.listed);
+    const agent = tool_named("agent") orelse return error.TestUnexpectedResult;
+    try testing.expect(!agent.listed);
     // A missing question is an empty one.
     const no_question = try rig.go("return select(2, pcall(agent.oracle, {handoff=\"x\"}))");
     try testing.expectEqualStrings("consult: the question is empty", no_question.text);
@@ -779,20 +777,20 @@ test "subagents tools: a native consult refuses the removed budget keys with the
     const arena = rig.arena.allocator();
     const cases = [_]struct { args: []const u8, text: []const u8 }{
         .{
-            .args = "{\"question\":\"x\",\"max_cost\":-1}",
+            .args = "{\"action\":\"oracle\",\"question\":\"x\",\"max_cost\":-1}",
             .text = "consult: max_cost has been removed with subagent budgets",
         },
         .{
-            .args = "{\"question\":\"x\",\"max_minutes\":5}",
+            .args = "{\"action\":\"oracle\",\"question\":\"x\",\"max_minutes\":5}",
             .text = "consult: max_minutes has been removed with subagent budgets",
         },
         .{
-            .args = "{\"max_cost\":1,\"max_minutes\":5}",
+            .args = "{\"action\":\"oracle\",\"max_cost\":1,\"max_minutes\":5}",
             .text = "consult: max_minutes has been removed with subagent budgets",
         },
     };
     for (cases) |case| {
-        const result = try rig.coordinator.call(arena, .consult, case.args);
+        const result = try rig.coordinator.call(arena, .agent, case.args);
         try testing.expect(result.failed);
         try testing.expectEqualStrings(case.text, result.text);
     }
@@ -836,9 +834,9 @@ test "subagents tools: consult timeout cancels the running child; an answer at t
     rig.direct.advance_clock = &rig.fake_clock;
     rig.direct.end = null;
     const arena = rig.arena.allocator();
-    const args = "{\"question\":\"which?\"}";
+    const args = "{\"action\":\"oracle\",\"question\":\"which?\"}";
 
-    const timed_out = try rig.coordinator.call(arena, .consult, args);
+    const timed_out = try rig.coordinator.call(arena, .agent, args);
     const child = rig.scheduler.actor.get(0);
     try testing.expect(timed_out.failed);
     try testing.expectEqualStrings(try arena.print(
@@ -851,7 +849,7 @@ test "subagents tools: consult timeout cancels the running child; an answer at t
     try testing.expectEqual(run_module.State.cancelled, rows[0].state);
 
     rig.direct.end = .{ .done = "on time" };
-    const answered = try rig.coordinator.call(arena, .consult, args);
+    const answered = try rig.coordinator.call(arena, .agent, args);
     try testing.expect(!answered.failed);
     try testing.expect(std.mem.startsWith(u8, answered.text, "on time\n\n[consultant "));
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(1).state);
@@ -862,12 +860,12 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const args = "{\"question\":\"which?\"}";
+    const args = "{\"action\":\"oracle\",\"question\":\"which?\"}";
 
     rig.direct.end = null;
     rig.direct.stop_caller = &rig.stop;
     rig.coordinator.stop = &rig.stop;
-    const stopped = try rig.coordinator.call(arena, .consult, args);
+    const stopped = try rig.coordinator.call(arena, .agent, args);
     try testing.expect(stopped.failed);
     try testing.expect(std.mem.startsWith(
         u8,
@@ -879,7 +877,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     rig.stop.store(false, .release);
     rig.direct.stop_caller = null;
     rig.direct.end = .{ .failed = .{ .cause = .provider, .@"error" = "provider refused" } };
-    const failed = try rig.coordinator.call(arena, .consult, args);
+    const failed = try rig.coordinator.call(arena, .agent, args);
     try testing.expect(failed.failed);
     const child_error = "ended failed: provider refused\n[consultant ";
     try testing.expect(std.mem.find(u8, failed.text, child_error) != null);
@@ -888,7 +886,7 @@ test "subagents tools: stopped consult cancels the child; a failed child returns
     // A temporary consultant whose process dies ends the consult once, with no restart.
     rig.direct.end = null;
     rig.direct.die = true;
-    const died = try rig.coordinator.call(arena, .consult, args);
+    const died = try rig.coordinator.call(arena, .agent, args);
     try testing.expect(died.failed);
     const child = rig.scheduler.actor.get(2);
     try testing.expect(std.mem.find(u8, died.text, try arena.print(
@@ -2602,20 +2600,17 @@ test "coordination tools: each description and schema has the expected bytes" {
         try testing.expectEqualStrings(schema, tool.schema_json);
         seen += 1;
     }
-    try testing.expectEqual(6, seen);
+    try testing.expectEqual(5, seen);
 }
 
 test "coordination tools: a script sees the reference names and flags; helpers keep the rest" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    // consult is unlisted: scripts reach it only as agent.oracle{}.
     for ([_][]const u8{ "ask_user", "decisions", "msg", "claim", "plan" }) |name| {
         const tool = tool_named(name) orelse return error.TestUnexpectedResult;
         try testing.expect(tool.listed);
     }
-    const consult = tool_named("consult") orelse return error.TestUnexpectedResult;
-    try testing.expect(!consult.listed);
     // start and start_subagent are removed: subagent.* starts runs.
     const got = try rig.go("return type(start) .. ' ' .. type(query) .. ' ' .. " ++
         "type(start_subagent) .. ' ' .. type(wait)");
@@ -4764,4 +4759,98 @@ test "forge target: conflicting, malformed, and 404 targets fail cleanly without
     try testing.expect(std.mem.find(u8, not_found.text, "404") != null);
     try testing.expect(std.mem.find(u8, not_found.text, "Next step:") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+}
+
+test "coord catalog: listing matches main while route enforces role matrix at call time" {
+    // Listing stays identical to main for every role (agent is unlisted); route enforces calls.
+    for (std.enums.values(run_module.Role)) |role| {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.coordinator.caller.role = role;
+        rig.coordinator.caller.id = if (role == .main) "sup:s1" else "yw_child";
+        var inner_ctx: u8 = 0;
+        const inner: catalog_module.Catalog = .{
+            .context = &inner_ctx,
+            .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+        };
+        var gated: Coordinator.CoordCatalog = try .init(testing.allocator, inner, &rig.coordinator);
+        defer gated.deinit();
+        const cat = gated.catalog();
+        try testing.expect(cat.find("subagent") != null);
+        try testing.expect(cat.find("subagent").?.listed);
+        try testing.expect(cat.find("workflow") != null);
+        try testing.expect(cat.find("workflow").?.listed);
+        try testing.expect(cat.find("agent") != null);
+        try testing.expect(!cat.find("agent").?.listed);
+        try testing.expect(cat.find("msg") != null);
+        try testing.expect(cat.find("wait") != null);
+    }
+
+    // Subagent, reviewer and specialist may ask agent.oracle, while agent.summarize is refused.
+    for ([_]run_module.Role{ .subagent, .reviewer, .specialist }) |role| {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.coordinator.caller.role = role;
+        rig.coordinator.caller.id = "yw_child";
+        rig.direct.end = .{ .done = "consultant reply" };
+        const oracle = try rig.go("return agent.oracle{question='q'}");
+        try testing.expect(!oracle.failed);
+        try testing.expect(std.mem.startsWith(u8, oracle.text, "consultant reply\n\n[consultant "));
+        const sum = try rig.go("return select(2, pcall(agent.summarize, {of='session'}))");
+        try testing.expectEqualStrings(
+            "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
+            sum.text,
+        );
+    }
+
+    // Consultant and oracle keep exact main refusal texts on agent.oracle.
+    {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.coordinator.caller.role = .consultant;
+        rig.coordinator.caller.id = "yw_consult";
+        const c_oracle = try rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
+        try testing.expectEqualStrings(
+            "consult: a consultant asks no consultant (no recursion)",
+            c_oracle.text,
+        );
+
+        rig.coordinator.caller.role = .oracle;
+        rig.coordinator.caller.id = "yw_oracle";
+        const o_oracle = try rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
+        try testing.expectEqualStrings(
+            "consult: an oracle only answers the subagents' calls",
+            o_oracle.text,
+        );
+    }
+
+    // Orchestrator keeps main's refusal bytes on agent.summarize and agent.orchestrator,
+    // and standalone Coordinator without agent_status_fn refuses agent.status cleanly.
+    var orch_rig: Rig = undefined;
+    try orch_rig.init();
+    defer orch_rig.deinit();
+    orch_rig.coordinator.caller.role = .orchestrator;
+    orch_rig.coordinator.caller.id = "yw_orch";
+    const orch_sum = try orch_rig.go(
+        "return select(2, pcall(agent.summarize, {of='session'}))",
+    );
+    try testing.expectEqualStrings(
+        "orchestrator: start subagents inside workflow.run{...}.",
+        orch_sum.text,
+    );
+    const orch_nested = try orch_rig.go(
+        "return select(2, pcall(agent.orchestrator, {goal='g', accept={'a'}}))",
+    );
+    try testing.expectEqualStrings(
+        "agent.orchestrator: only main starts an orchestrator",
+        orch_nested.text,
+    );
+    const no_hook = try orch_rig.go("return select(2, pcall(agent.status, {}))");
+    try testing.expectEqualStrings(
+        "agent.status: not available in this server yet",
+        no_hook.text,
+    );
 }

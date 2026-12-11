@@ -127,6 +127,89 @@ pub const SUBAGENT_TOOL: Tool = .{
     .strict = true,
 };
 
+/// Closed set of native `agent` tool actions (matching `agent.*` in codemode).
+pub const AgentAction = enum {
+    orchestrator,
+    oracle,
+    summarize,
+    status,
+
+    pub fn parse(text: []const u8) error{UnknownAction}!AgentAction {
+        return std.meta.stringToEnum(AgentAction, text) orelse error.UnknownAction;
+    }
+};
+
+pub const AGENT_FIELDS = [_][]const u8{
+    "action",   "question",  "handoff",      "context",    "model",      "goal",
+    "accept",   "limits",    "query_skip",   "query",      "name",       "effort",
+    "worktree", "group",     "lessons",      "policy",     "step",       "plan",
+    "of",       "since",     "audience",     "ids",        "id",         "state",
+    "match",    "merged",    "has_worktree", "has_branch", "older_than", "tree",
+    "orphans",  "leftovers", "offset",
+};
+
+pub const AGENT_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
+    "\"action\":{\"description\":\"agent action\"," ++
+    "\"enum\":[\"orchestrator\",\"oracle\",\"summarize\",\"status\"],\"type\":\"string\"}," ++
+    "\"question\":{\"description\":\"oracle: question for the read-only consultant\"," ++
+    "\"type\":\"string\"}," ++
+    "\"handoff\":{\"description\":" ++
+    "\"oracle: what it needs: decisions, constraints, paths and lines\"," ++
+    "\"type\":\"string\"}," ++
+    "\"context\":{\"description\":\"oracle: full starts from your context; default handoff\"," ++
+    "\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
+    "\"model\":{\"description\":\"provider/id[:thinking]\",\"type\":\"string\"}," ++
+    "\"goal\":{\"description\":\"orchestrator: goal the orchestrator owns\"," ++
+    "\"type\":\"string\"}," ++
+    "\"accept\":{\"description\":\"orchestrator: acceptance criteria\"," ++
+    "\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"limits\":{\"description\":\"orchestrator: optional constraints\",\"type\":\"string\"}," ++
+    "\"query_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
+    "\"query\":{\"type\":\"array\"}," ++
+    "\"name\":{\"type\":\"string\"}," ++
+    "\"effort\":{\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\"," ++
+    "\"xhigh\"],\"type\":\"string\"}," ++
+    "\"worktree\":{\"type\":\"boolean\"}," ++
+    "\"group\":{\"type\":\"string\"}," ++
+    "\"lessons\":{\"type\":\"string\"}," ++
+    "\"policy\":{\"type\":\"object\"}," ++
+    "\"step\":{\"type\":\"integer\"}," ++
+    "\"plan\":{\"type\":[\"string\",\"integer\"]}," ++
+    "\"of\":{\"description\":\"summarize: session or project\"," ++
+    "\"enum\":[\"session\",\"project\"],\"type\":\"string\"}," ++
+    "\"since\":{\"type\":[\"string\",\"integer\"]}," ++
+    "\"audience\":{\"enum\":[\"user\",\"agent\"],\"type\":\"string\"}," ++
+    "\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"id\":{\"type\":\"string\"}," ++
+    "\"state\":{\"type\":\"string\"}," ++
+    "\"match\":{\"type\":\"string\"}," ++
+    "\"merged\":{\"type\":\"boolean\"}," ++
+    "\"has_worktree\":{\"type\":\"boolean\"}," ++
+    "\"has_branch\":{\"type\":\"boolean\"}," ++
+    "\"older_than\":{\"type\":[\"string\",\"integer\"]}," ++
+    "\"tree\":{\"type\":\"boolean\"}," ++
+    "\"orphans\":{\"type\":\"boolean\"}," ++
+    "\"leftovers\":{\"type\":\"boolean\"}," ++
+    "\"offset\":{\"type\":\"integer\"}}}";
+
+pub const AGENT_DESCRIPTION =
+    "Top-level agent operations (action: orchestrator, oracle, summarize, or status). " ++
+    "orchestrator (main only): start an orchestrator that owns the goal; " ++
+    "oracle: ask a read-only consultant one question and block until it ends; " ++
+    "summarize: start a read-only summarize subagent on a cheap model; " ++
+    "status: read-only list of your subagents, starts nothing.";
+
+pub const AGENT_TOOL: Tool = .{
+    .name = "agent",
+    .listed = false,
+    .description = AGENT_DESCRIPTION,
+    .schema_json = AGENT_SCHEMA,
+    .effect = .agents,
+    .fields = &AGENT_FIELDS,
+    .strict = true,
+};
+
 const SINGLE_TOOLS = [_]Tool{SUBAGENT_TOOL};
 
 pub fn tool_specs() []const Tool {

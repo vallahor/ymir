@@ -226,6 +226,7 @@ pub fn open(
                 .seed_fn = seed_context,
                 .claim_fn = native_claim,
                 .workflow_fn = native_workflow,
+                .agent_status_fn = native_agent_status,
                 .msg_fn = native_msg,
                 .decisions_fn = decisions,
                 .ask_user_fn = native_ask_user,
@@ -446,6 +447,7 @@ fn owner_helper_call(
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
         .subagent => coordination.subagent(arena, args_json),
+        .agent => coordination.agent_call(arena, args_json, stop),
         .subagent_list,
         .subagent_status,
         .subagent_cancel,
@@ -503,7 +505,6 @@ fn owner_helper_call(
         .deliver => coordination.deliver(arena, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
-        .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
         .request => coordination.request_call(arena, args_json),
@@ -1144,12 +1145,6 @@ fn bad_args(
 }
 
 const ForwardArgs = union(enum) {
-    consult: struct {
-        question: []const u8,
-        handoff: []const u8,
-        context: []const u8,
-        model: []const u8,
-    },
     start: struct {
         task: []const u8,
         kind: ?[]const u8 = null,
@@ -1184,7 +1179,6 @@ const ForwardArgs = union(enum) {
         return switch (args) {
             .start => .subagent,
             .plan_step, .plan_show => .plan,
-            inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
         };
     }
 };
@@ -1229,36 +1223,6 @@ fn with_text(
         }),
     };
     return .{ .text = result.text, .details_json = json };
-}
-
-const ConsultArgs = struct { question: ?[]const u8 = null, handoff: []const u8 =
-    "",
-    context: []const u8 = "", model: []const u8 = "" };
-
-/// consult{question, handoff?, context?, model?}: asks a read-only consultant and waits
-/// for its answer (the consult tool); a stop cancels the consultant. The answer is the text.
-fn consult(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-    stop: *const std.atomic.Value(bool),
-) Allocator.Error!catalog_module.Result {
-    const args = parse_args(ConsultArgs, arena, args_json) catch |err|
-        return bad_args(arena, .consult, err);
-    // A missing field takes precedence over the coordinator's role check.
-    const question = args.question orelse return .{
-        .text = "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
-        .failed = true,
-    };
-    const before = coordination.coordinator.stop;
-    coordination.coordinator.stop = stop;
-    defer coordination.coordinator.stop = before;
-    return coordination.forward(arena, .{ .consult = .{
-        .question = question,
-        .handoff = args.handoff,
-        .context = args.context,
-        .model = args.model,
-    } });
 }
 
 test "runner coordination: the policy reads the run rows, so a deny rule refuses a resume" {
@@ -1446,39 +1410,6 @@ test "msg_send_each: in a script, msg send to an array sends once per id; a bad 
     try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
 }
 
-test "runner coordination: consult requires a question before it checks the caller's role" {
-    const gpa = testing.allocator;
-    var clock: clock_module.FakeClock = .{};
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, testing.io, clock.clock(), .{
-        .project_db = ":memory:",
-        .planner_db = ":memory:",
-        .caller = .{ .id = "yw_consult", .session = "s_1", .cwd = "/p", .role = .consultant },
-    });
-    defer coordination.deinit();
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const stop: std.atomic.Value(bool) = .init(false);
-
-    const missing = try coordination.consult(arena.allocator(), "{}", &stop);
-    try testing.expect(missing.failed);
-    try testing.expectEqualStrings(
-        "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
-        missing.text,
-    );
-
-    const recursion = try coordination.consult(
-        arena.allocator(),
-        "{\"question\":\"Which file?\"}",
-        &stop,
-    );
-    try testing.expect(recursion.failed);
-    try testing.expectEqualStrings(
-        "consult: a consultant asks no consultant (no recursion)",
-        recursion.text,
-    );
-}
-
 /// C6: a subagent, a reviewer or a specialist starts nothing; the route gives the text. A
 /// consultant and an oracle keep the start refusals of their own paths.
 fn subagent_start_refusal(
@@ -1637,6 +1568,71 @@ fn subagent(
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
+}
+
+fn native_agent_status(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    return coordination.subagent_facts(arena, .subagent_list, .find, args_json);
+}
+
+/// agent.*{...}: delegates all actions to `Coordinator.Name.agent`, applying plan/step binding
+/// for summarize/orchestrator starts and wrapping `Started` details.
+fn agent_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    var forwarded = args_json;
+    const parsed_opt = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch null;
+    if (parsed_opt) |parsed_val| {
+        if (parsed_val == .object) {
+            var obj = parsed_val.object;
+            const step_num: i64 = if (obj.get("step")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            const plan_num: i64 = if (obj.get("plan")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            const action_str = if (obj.get("action")) |v| switch (v) {
+                .string => |s| s,
+                else => "",
+            } else "";
+            const action = subagent_module.AgentAction.parse(action_str) catch null;
+            const is_subagent_start = action == .summarize or action == .orchestrator;
+            if (step_num != 0 and is_subagent_start) {
+                coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
+            }
+            // status keeps plan: it is the subagent list's plan filter.
+            if (is_subagent_start and obj.swapRemove("plan")) {
+                forwarded = try std.json.Stringify.valueAlloc(
+                    arena,
+                    std.json.Value{ .object = obj },
+                    .{},
+                );
+            }
+        }
+    }
+    const before = coordination.coordinator.stop;
+    coordination.coordinator.stop = stop;
+    defer coordination.coordinator.stop = before;
+    const result = try coordination.coordinator.call(arena, .agent, forwarded);
+    if (result.failed) return result;
+    const started = try read_details(Started, arena, result.details_json) orelse return result;
+    return with_text(arena, result, .{
+        .started = .{ .run = started.run, .text = result.text },
+    });
 }
 
 /// start{task, kind?, step?, of?, scout or query_skip, name?, ...}: starts a subagent run; a

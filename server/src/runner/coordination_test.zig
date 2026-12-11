@@ -262,3 +262,213 @@ test "runner coordination: msg to a paused child resumes it and updates policy R
     try testing.expectEqual(run_module.WaitKind.none, host.scheduler.actor.get(idx).wait_kind);
     try testing.expectEqualStrings("resume via msg", host.scheduler.actor.get(idx).resume_text);
 }
+
+test "runner coordination: agent.oracle refuses consultant recursion and empty question" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_consult", .session = "s_1", .cwd = "/p", .role = .consultant },
+    });
+    defer coordination.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const helpers = coordination.helpers();
+
+    const recursion = try helpers.call(
+        helpers.context,
+        arena.allocator(),
+        .agent,
+        "{\"action\":\"oracle\",\"question\":\"Which file?\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(recursion.failed);
+    try testing.expectEqualStrings(
+        "consult: a consultant asks no consultant (no recursion)",
+        recursion.text,
+    );
+
+    coordination.coordinator.caller.role = .main;
+    const missing = try helpers.call(
+        helpers.context,
+        arena.allocator(),
+        .agent,
+        "{\"action\":\"oracle\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("consult: the question is empty", missing.text);
+}
+
+test "route: helper_call admits wait, list, agent.status and pins use_plan failure" {
+    const gpa = testing.allocator;
+    const stop: std.atomic.Value(bool) = .init(false);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (std.enums.values(run_module.Role)) |role| {
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "yw_role", .session = "s_wait", .cwd = "/p", .role = role },
+        });
+        defer coordination.deinit();
+        const helpers = coordination.helpers();
+
+        const waited = try helpers.call(
+            helpers.context,
+            arena,
+            .subagent_wait,
+            "{\"ids\":[]}",
+            &stop,
+            null,
+        );
+        try testing.expect(!waited.failed);
+        try testing.expectEqualStrings("{}", waited.text);
+
+        const listed = try helpers.call(
+            helpers.context,
+            arena,
+            .subagent_list,
+            "{}",
+            &stop,
+            null,
+        );
+        try testing.expect(!listed.failed);
+        try testing.expectEqualStrings("No subagents match.", listed.text);
+
+        // Production agent.status path via Coordination.open (native_agent_status).
+        const status = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"status\"}",
+            &stop,
+            null,
+        );
+        try testing.expect(!status.failed);
+        try testing.expectEqualStrings("No subagents match.", status.text);
+    }
+
+    // agent.summarize and agent.orchestrator with step= run use_plan for every role and keep
+    // "subagent failed: <err>" on error; without step=, a non-starter hits the route refusal.
+    {
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "sup:s_plan", .session = "s_plan", .cwd = "/p", .role = .main },
+        });
+        defer coordination.deinit();
+        try coordination.planner_db.exec("DROP TABLE plan");
+        const helpers = coordination.helpers();
+
+        const sum_err = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(sum_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", sum_err.text);
+
+        const orch_err = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"orchestrator\",\"goal\":\"g\",\"accept\":[\"a\"],\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(orch_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", orch_err.text);
+
+        coordination.coordinator.caller.role = .subagent;
+        coordination.coordinator.caller.id = "yw_sub";
+        const sub_plan_err = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(sub_plan_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", sub_plan_err.text);
+
+        const sub_res = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"summarize\",\"of\":\"session\"}",
+            &stop,
+            null,
+        );
+        try testing.expect(sub_res.failed);
+        try testing.expectEqualStrings(
+            "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
+            sub_res.text,
+        );
+    }
+}
+
+test "route: agent.status keeps the plan filter of subagent.list" {
+    const gpa = testing.allocator;
+    const stop: std.atomic.Value(bool) = .init(false);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    for ([_][]const u8{ "yw_seven", "yw_eight" }, [_]i64{ 7, 8 }) |id, plan| {
+        const run: run_module.Run = .{
+            .id = id,
+            .parent = "sup:s_one",
+            .name = id,
+            .cwd = "/p",
+            .state = .running,
+            .plan = plan,
+            .step = 1,
+        };
+        try db_module.run_put(coordination.db, gpa, &run, "s_one", null);
+    }
+    const helpers = coordination.helpers();
+    const listed = try helpers.call(
+        helpers.context,
+        arena,
+        .subagent_list,
+        "{\"plan\":7}",
+        &stop,
+        null,
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_seven") != null);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_eight") == null);
+    const status = try helpers.call(
+        helpers.context,
+        arena,
+        .agent,
+        "{\"action\":\"status\",\"plan\":7}",
+        &stop,
+        null,
+    );
+    try testing.expect(!status.failed);
+    try testing.expectEqualStrings(listed.text, status.text);
+}

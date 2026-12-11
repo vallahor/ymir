@@ -100,7 +100,7 @@ pub const Name = enum {
     plan,
     msg,
     wait,
-    consult,
+    agent,
     query,
     changes,
     handoff,
@@ -240,18 +240,7 @@ pub const TOOLS = [_]Tool{
         .effect = .agents,
         .fields = &.{ "for", "arg", "seconds" },
     },
-    .{
-        .name = "consult",
-        // Scripts reach it only as agent.oracle{}.
-        .listed = false,
-        .description = "Ask a read-only consultant one question; its answer is this call's " ++
-            "result. Blocks until it ends or you are stopped. No recursion.",
-        .schema_json = CONSULT_SCHEMA,
-        .effect = .agents,
-        .fields = &.{ "question", "handoff", "context", "model" },
-        // Not a harness tool: an unknown field is ignored and a missing question is empty.
-        .strict = false,
-    },
+    subagent.AGENT_TOOL,
     .{
         .name = "query",
         .listed = false,
@@ -539,6 +528,12 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    agent_status_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     decisions_fn: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -733,14 +728,7 @@ fn dispatch(
                 .failed = res.failed,
             };
         },
-        .consult => {
-            if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
-                arena,
-                "consult: {s} has been removed with subagent budgets",
-                .{key},
-            );
-            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json));
-        },
+        .agent => coordinator.agent_dispatch(arena, args_json),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -794,11 +782,11 @@ fn route_call(name: Name) ?route_module.CoordCall {
         .plan => .plan,
         .msg => .msg,
         .wait => .wait,
-        .consult => .consult,
         .handoff => .handoff,
         .approval => .approval,
         .decisions => .decision,
         .subagent,
+        .agent,
         .query,
         .changes,
         .claim,
@@ -858,14 +846,104 @@ pub const DecisionsArgs = struct {
     offset: i64 = 0,
 };
 
-/// The consult tool's schema, in the bytes the model reads.
-const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it starts from " ++
-    "your context; default handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
-    "\"handoff\":{\"description\":\"what it needs: decisions, constraints, paths and lines, " ++
-    "what you tried; a few thousand tokens at most\",\"type\":\"string\"},\"model\":" ++
-    "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
-    "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
-    "\"type\":\"object\"}";
+/// Dispatches the native `agent` tool by closed `AgentAction` enum (`orchestrator`, `oracle`,
+/// `summarize`, `status`). `orchestrator` is main only; `oracle` checks `agent_start`;
+/// `summarize` routes through `start_with_options` (`may_call(.start)`); `status` checks
+/// `agent_read`.
+fn agent_dispatch(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+) CallError!Result {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "agent: the arguments are not JSON", .{}),
+    };
+    if (parsed != .object) {
+        return coordinator.refuse(arena, "agent: arguments must be an object", .{});
+    }
+    const obj = &parsed.object;
+    const action_val = obj.get("action") orelse return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    if (action_val != .string) return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    const action = subagent.AgentAction.parse(action_val.string) catch return coordinator.refuse(
+        arena,
+        "agent: action must be one of orchestrator, oracle, summarize, status",
+        .{},
+    );
+    _ = obj.orderedRemove("action");
+    const stripped = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+    return switch (action) {
+        .orchestrator => {
+            const decoded = try subagent.decode_agent_orchestrator(arena, stripped);
+            const role_payload = switch (decoded) {
+                .refused => |why| return .{ .text = why, .failed = true },
+                .ok => |payload| payload,
+            };
+            return switch (try subagent.decode_orchestrator_start(arena, role_payload)) {
+                .not_orchestrator => .{
+                    .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
+                    .failed = true,
+                },
+                .refused => |why| .{ .text = why, .failed = true },
+                .ok => |payload| {
+                    if (coordinator.caller.role != .main) {
+                        return .{
+                            .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
+                            .failed = true,
+                        };
+                    }
+                    return coordinator.start_with_options(
+                        arena,
+                        try parse(StartArgs, arena, payload),
+                        .{},
+                    );
+                },
+            };
+        },
+        .oracle => {
+            if (removed_consult_key(arena, stripped)) |key| return coordinator.refuse(
+                arena,
+                "consult: {s} has been removed with subagent budgets",
+                .{key},
+            );
+            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
+        },
+        .summarize => {
+            return switch (try subagent.decode_agent_summarize(arena, stripped)) {
+                .refused => |why| .{ .text = why, .failed = true },
+                .inline_stage => .{
+                    .text = "agent.summarize: inline=true is not supported",
+                    .failed = true,
+                },
+                .ok => |dec| coordinator.start_with_options(
+                    arena,
+                    try parse(StartArgs, arena, dec.payload_json),
+                    .{ .subagent_role = dec.role, .subagent_specialist = dec.specialist },
+                ),
+            };
+        },
+        .status => {
+            try coordinator.may_call(arena, .agent_read);
+            if (coordinator.control.agent_status_fn) |status_fn| {
+                return status_fn(coordinator.control.context, arena, stripped);
+            }
+            return .{ .text = "agent.status: not available in this server yet", .failed = true };
+        },
+    };
+}
 
 /// The removed budget key a consult call gives, in the order the reference checks them;
 /// a codemode call refuses them before the call (`removed_control`).
