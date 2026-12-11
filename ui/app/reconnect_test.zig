@@ -5,6 +5,7 @@ const Client = @import("ymir_client").Client;
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const FakeHost = @import("link_test.zig").FakeHost;
+const settle_open_in = @import("link_test.zig").settle_open_in;
 const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
@@ -592,6 +593,7 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
     // A sidebar switch needs only this snapshot. The previous view stays subscribed.
     s.app.intent = .{ .open = index };
     try link.perform(&s.app, &s.client, arena, PROJECT);
+    try settle_open_in(&s.app, &s.client, arena, PROJECT);
     s.reset();
     try testing.expectEqualStrings(id, s.app.current() orelse return error.NotOpen);
     try testing.expectEqual(1, s.app.timeline.rows.len);
