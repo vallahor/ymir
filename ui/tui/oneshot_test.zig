@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ymir_client = @import("ymir_client");
 const test_options = @import("test_options");
+const cli = @import("cli.zig");
+const model_match = @import("model_match.zig");
 const oneshot = @import("oneshot.zig");
 
 const testing = std.testing;
@@ -982,4 +984,158 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     try std.posix.kill(warm_child.id.?, .INT);
     _ = try warm_child.wait(io);
     try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
+}
+
+test "oneshot: cli parse routes no args to TUI, args to CLI, flags, subcommands, and errors" {
+    const tty: cli.Tty = .{ .stdin = true, .stdout = true };
+
+    // No args in a TTY -> interactive TUI.
+    const def = try cli.parse(&.{}, tty);
+    try testing.expect(def == .tui);
+    try testing.expectEqual(cli.SessionTarget.new, def.tui.session);
+    try testing.expectEqualStrings(".", def.tui.folder);
+
+    // -h / --help and -v / --version.
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"-h"}, tty));
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"--help"}, tty));
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{ "-p", "hi", "-h" }, tty));
+    try testing.expectEqual(cli.Command.version, try cli.parse(&.{"-v"}, tty));
+    try testing.expectEqual(cli.Command.version, try cli.parse(&.{"--version"}, tty));
+
+    // Subcommand routing preserves trailing flags (including -h).
+    const sub_usage = try cli.parse(&.{ "usage", "--json" }, tty);
+    try testing.expectEqual(cli.Subcommand.usage, sub_usage.subcommand.kind);
+    try testing.expectEqual(@as(usize, 1), sub_usage.subcommand.args.len);
+    try testing.expectEqualStrings("--json", sub_usage.subcommand.args[0]);
+
+    const sub_vault = try cli.parse(&.{ "vault", "--help" }, tty);
+    try testing.expectEqual(cli.Subcommand.vault, sub_vault.subcommand.kind);
+    try testing.expectEqualStrings("--help", sub_vault.subcommand.args[0]);
+
+    const sub_auth = try cli.parse(&.{"auth"}, tty);
+    try testing.expectEqual(cli.Subcommand.auth, sub_auth.subcommand.kind);
+
+    // Positional prompt triggers CLI print mode.
+    const pos = try cli.parse(&.{"fix tests"}, tty);
+    try testing.expect(pos == .print);
+    try testing.expectEqualStrings("fix tests", pos.print.prompt.?);
+    try testing.expect(!pos.print.read_stdin);
+
+    // Non-TTY stdout triggers auto-print; non-TTY stdin reads stdin automatically.
+    const piped = try cli.parse(&.{"review"}, .{ .stdin = false, .stdout = true });
+    try testing.expect(piped == .print);
+    try testing.expect(piped.print.read_stdin);
+    try testing.expectEqualStrings("review", piped.print.prompt.?);
+
+    const stdin_only = try cli.parse(&.{}, .{ .stdin = false, .stdout = false });
+    try testing.expect(stdin_only == .print);
+    try testing.expect(stdin_only.print.read_stdin);
+    try testing.expectEqual(@as(?[]const u8, null), stdin_only.print.prompt);
+
+    try testing.expectError(error.NoPrompt, cli.parse(&.{}, .{ .stdin = true, .stdout = false }));
+
+    // @file and @image tokens before `--`; after `--` treated as literal prompt.
+    const att = try cli.parse(&.{ "@notes.md", "@shot.png", "explain" }, tty);
+    try testing.expect(att == .print);
+    try testing.expectEqual(@as(usize, 2), att.print.attachment_slice().len);
+    try testing.expectEqualStrings("notes.md", att.print.attachment_slice()[0]);
+    try testing.expectEqualStrings("shot.png", att.print.attachment_slice()[1]);
+    try testing.expectEqualStrings("explain", att.print.prompt.?);
+
+    const escaped = try cli.parse(&.{ "--", "@literal" }, tty);
+    try testing.expect(escaped == .print);
+    try testing.expectEqual(@as(usize, 0), escaped.print.attachment_slice().len);
+    try testing.expectEqualStrings("@literal", escaped.print.prompt.?);
+
+    // Fuzzy --model with :thinking suffix, --thinking override, --no-session, --dir.
+    const mod_tui = try cli.parse(&.{ "--model", "sonnet:high", "--dir", "/proj" }, tty);
+    try testing.expect(mod_tui == .tui);
+    try testing.expectEqualStrings("sonnet", mod_tui.tui.model.?);
+    try testing.expectEqual(@as(?cli.Thinking, .high), mod_tui.tui.thinking);
+    try testing.expectEqualStrings("/proj", mod_tui.tui.folder);
+
+    const mod_override = try cli.parse(&.{ "--model", "sonnet:high", "--thinking", "low" }, tty);
+    try testing.expect(mod_override == .tui);
+    try testing.expectEqual(@as(?cli.Thinking, .low), mod_override.tui.thinking);
+
+    const no_sess = try cli.parse(&.{ "--no-session", "hi" }, tty);
+    try testing.expect(no_sess == .print);
+    try testing.expectEqual(cli.SessionTarget.no_session, no_sess.print.session);
+
+    // --list-models with optional query.
+    const lm_all = try cli.parse(&.{"--list-models"}, tty);
+    try testing.expect(lm_all == .list_models);
+    try testing.expectEqual(@as(?[]const u8, null), lm_all.list_models.query);
+
+    const lm_q = try cli.parse(&.{ "--list-models", "sonnet" }, tty);
+    try testing.expect(lm_q == .list_models);
+    try testing.expectEqualStrings("sonnet", lm_q.list_models.query.?);
+
+    // Error cases (exit 2).
+    try testing.expectError(error.UnknownFlag, cli.parse(&.{"--bogus"}, tty));
+    try testing.expectError(error.BadThinking, cli.parse(&.{ "--thinking", "turbo" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", "/m" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", "fake/" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "--model", ":high" }, tty));
+    try testing.expectError(error.ConflictingSession, cli.parse(&.{ "-c", "-r" }, tty));
+    try testing.expectError(error.ConflictingSession, cli.parse(&.{ "--no-session", "-c", "hi" }, tty));
+    try testing.expectError(error.ResumeNotInteractive, cli.parse(&.{ "-r", "hi" }, tty));
+    try testing.expectError(error.ResumeNotInteractive, cli.parse(&.{"-r"}, .{ .stdin = false, .stdout = true }));
+    try testing.expectError(error.EmptyAttachment, cli.parse(&.{"@"}, tty));
+}
+
+test "oneshot: cli model_match resolves exact, substring, fuzzy, :thinking suffix, and ambiguity" {
+    const models = [_]ymir_client.wire.ModelInfo{
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6", .context_window = 200_000 },
+        .{ .provider = "anthropic", .id = "claude-opus-4-6", .name = "Claude Opus 4.6", .context_window = 200_000 },
+        .{ .provider = "openai", .id = "gpt-5", .name = "GPT-5", .context_window = 128_000 },
+    };
+
+    const s1 = try model_match.parse_spec("sonnet:high");
+    try testing.expectEqualStrings("sonnet", s1.query);
+    try testing.expectEqual(@as(?model_match.Thinking, .high), s1.thinking);
+
+    const s2 = try model_match.parse_spec("anthropic/claude-opus-4-6:off");
+    try testing.expectEqualStrings("anthropic/claude-opus-4-6", s2.query);
+    try testing.expectEqual(@as(?model_match.Thinking, .off), s2.thinking);
+
+    try testing.expectError(error.BadModel, model_match.parse_spec(""));
+    try testing.expectError(error.BadModel, model_match.parse_spec(":high"));
+    try testing.expectError(error.BadModel, model_match.parse_spec("/m"));
+    try testing.expectError(error.BadModel, model_match.parse_spec("p/"));
+
+    // Exact provider/id.
+    const exact = model_match.match(&models, "openai/gpt-5");
+    try testing.expectEqualStrings("gpt-5", exact.unique.id);
+
+    // Unique substring.
+    const sub = model_match.match(&models, "sonnet");
+    try testing.expectEqualStrings("claude-sonnet-4-6", sub.unique.id);
+
+    // Ambiguous substring ("claude" matches both sonnet and opus).
+    const amb = model_match.match(&models, "claude");
+    try testing.expect(amb == .ambiguous);
+    try testing.expectEqual(@as(usize, 2), amb.ambiguous.total);
+
+    // Fuzzy subsequence ("cop46" -> claude-opus-4-6).
+    const fz = model_match.match(&models, "cop46");
+    try testing.expectEqualStrings("claude-opus-4-6", fz.unique.id);
+
+    // No match.
+    try testing.expectEqual(model_match.Match.none, model_match.match(&models, "nonexistent"));
+
+    // Ambiguous formatting and --list-models formatting.
+    var amb_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer amb_out.deinit();
+    try model_match.format_ambiguous(&amb_out.writer, "claude", amb.ambiguous);
+    try testing.expect(std.mem.find(u8, amb_out.written(), "anthropic/claude-sonnet-4-6") != null);
+    try testing.expect(std.mem.find(u8, amb_out.written(), "anthropic/claude-opus-4-6") != null);
+
+    var list_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer list_out.deinit();
+    try model_match.format_model_list(&list_out.writer, &models, "sonnet");
+    try testing.expect(std.mem.find(u8, list_out.written(), "anthropic/claude-sonnet-4-6") != null);
+    try testing.expect(std.mem.find(u8, list_out.written(), "200k") != null);
+    try testing.expect(std.mem.find(u8, list_out.written(), "adaptive,off,low,medium,high") != null);
+    try testing.expect(std.mem.find(u8, list_out.written(), "gpt-5") == null);
 }
