@@ -13,6 +13,7 @@ const cells = @import("cells.zig");
 const diff = @import("diff.zig");
 const theme = @import("theme.zig");
 const tty = @import("tty.zig");
+const activity = @import("activity.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Color = cells.Color;
@@ -1768,32 +1769,61 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
     return cursor;
 }
 
+/// The clock of a running turn, on the awake clock: the rule shows its activity.
+const Running = struct { started_ms: i64, now_ms: i64 };
+
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
-    busy: bool,
+    running: ?Running,
     overflow_lines: usize,
 ) !void {
     const border_color = if (focused) lines.palette.border_focus else lines.palette.border;
     const rule_style: Style = .{ .fg = border_color };
-    var label_buf: [64]u8 = undefined;
-    const label: []const u8 = if (busy and overflow_lines > 0)
-        std.mem.print(
-            &label_buf,
-            "… Working · ↑ {d} more",
-            .{overflow_lines},
-        ) catch "… Working"
-    else if (busy)
-        "… Working"
+    var label_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
+    const label: []const u8 = if (running) |turn|
+        activity.label(&label_buf, turn.started_ms, turn.now_ms, overflow_lines)
     else if (overflow_lines > 0)
         std.mem.print(&label_buf, "↑ {d} more", .{overflow_lines}) catch ""
     else
         "";
-    const label_style: Style = if (busy)
+    const label_style: Style = if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else
         .{ .fg = lines.palette.muted, .mods = .{ .dim = true } };
     try lines.put_rule(label, label_style, rule_style, .default);
+}
+
+/// The queued prompts the strip shows at most; a count stands for the older ones.
+const QUEUE_ROWS_MAX = 3;
+
+/// The strip over the editor: the newest queued prompts with their badge, then the key.
+fn layout_queue(lines: *Lines, queue: []const wire.QueueEntry, max_rows: u16) !void {
+    assert(queue.len > 0);
+    assert(max_rows > 0);
+    const hint_rows: u16 = @intFromBool(max_rows > 1);
+    const shown = @min(queue.len, QUEUE_ROWS_MAX, max_rows - hint_rows);
+    const older = queue.len - shown;
+    for (queue[older..]) |entry| {
+        const badge: []const u8, const color = switch (entry.mode) {
+            .steer => .{ "[steer] ", lines.palette.tool },
+            .queue => .{ "[follow-up] ", lines.palette.accent },
+        };
+        try lines.put("  ", .{}, false);
+        try lines.put(badge, .{ .fg = color, .mods = .{ .bold = true } }, false);
+        const first_line = std.mem.cutScalar(u8, entry.text, '\n');
+        const shown_text = if (first_line) |cut| cut[0] else entry.text;
+        try lines.put(shown_text, lines.s_normal(), false);
+        try lines.newline();
+    }
+    if (hint_rows == 0) return;
+    var buffer: [64]u8 = undefined;
+    const hint = if (older > 0)
+        std.mem.print(&buffer, "  {d} more · Alt+Up: edit the last one", .{older}) catch ""
+    else
+        "  Alt+Up: edit the last one";
+    try lines.put(hint, lines.s_dim(), false);
+    try lines.newline();
 }
 
 fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height: u16) !void {
@@ -2419,6 +2449,7 @@ pub fn draw(
     method: cells.WidthMethod,
     depth: diff.Depth,
     now_s: i64,
+    awake_ms: i64,
 ) !void {
     assert(front.cols == back.cols);
     assert(front.rows == back.rows);
@@ -2460,6 +2491,9 @@ pub fn draw(
         }
     } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
         try layout_command_popup(&cmd_lines, &app.command_popup, area_above_prompt);
+        popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
+    } else if (app.queue.len > 0 and area_above_prompt > 0 and !overlay_open) {
+        try layout_queue(&cmd_lines, app.queue, area_above_prompt);
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     }
     const chat_rows = area_above_prompt - popup_rows;
@@ -2543,10 +2577,14 @@ pub fn draw(
             const focused = !app.command_popup.open and card == null;
             const overflow = prompt.lines.items.len -| PROMPT_ROWS_MAX;
             var top_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&top_rule, focused, app.busy, overflow);
+            const running: ?Running = if (app.turn_started_ms) |started_ms|
+                .{ .started_ms = started_ms, .now_ms = awake_ms }
+            else
+                null;
+            try layout_editor_rule(&top_rule, focused, running, overflow);
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, false, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         paint_lines(back, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);

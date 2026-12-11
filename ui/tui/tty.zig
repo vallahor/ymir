@@ -225,6 +225,32 @@ pub fn stop_process() void {
     if (enter()) wake_resize();
 }
 
+/// The keys of a cooked terminal that signal the whole foreground process group.
+const INTERRUPT_SIGNALS = [_]posix.SIG{ .INT, .QUIT };
+
+/// Ctrl+G: a child in this process group has the terminal that `restore` gave back. Its
+/// Ctrl+C and Ctrl+\ reach this process too and must not end it. Call it after the spawn:
+/// an ignored signal stays ignored across exec.
+pub fn ignore_interrupts() void {
+    const ignore: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    for (INTERRUPT_SIGNALS) |sig| {
+        if (handled[signal_index(sig).?]) posix.sigaction(sig, &ignore, null);
+    }
+}
+
+/// After the child: handle the interrupts again and enter raw mode; false when the termios
+/// change failed.
+pub fn take_back() bool {
+    for (INTERRUPT_SIGNALS) |sig| {
+        if (handled[signal_index(sig).?]) install(sig);
+    }
+    return enter();
+}
+
 /// True while the terminal is in raw mode on the alternate screen.
 pub fn active() bool {
     return entered.load(.acquire);

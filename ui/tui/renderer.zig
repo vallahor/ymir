@@ -67,16 +67,6 @@ pub const ProbeReport = struct {
     }
 };
 
-/// Ctrl+C ends the frame loop; the app does not get it.
-pub fn is_quit(data: event.Data) bool {
-    const key = switch (data) {
-        .key => |key| key,
-        else => return false,
-    };
-    if (key.code != .codepoint) return false;
-    return key.codepoint == 'c' and key.mods.ctrl and !key.mods.alt and !key.mods.super;
-}
-
 /// Ctrl+Z stops the process; the app does not get it.
 pub fn is_stop(data: event.Data) bool {
     const key = switch (data) {

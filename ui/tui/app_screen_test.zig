@@ -354,6 +354,13 @@ fn readable(fd: posix.fd_t) !void {
 }
 
 fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Method) !Request {
+    const message = try request_any(peer, arena);
+    try testing.expectEqual(method, message.method);
+    return message;
+}
+
+/// Reads the next call of the client, whatever its method.
+fn request_any(peer: std.Io.net.Stream, arena: std.mem.Allocator) !Request {
     // The client may send more requests before a reply: the read takes one byte at a time, so
     // the bytes after the line stay on the socket for the next call.
     var buffer: [16 << 10]u8 = undefined;
@@ -365,12 +372,10 @@ fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Metho
         if (buffer[len] == '\n') break buffer[0..len];
         len += 1;
     } else return error.LineTooLong;
-    const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
+    return std.json.parseFromSliceLeaky(Request, arena, line, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
-    try testing.expectEqual(method, message.method);
-    return message;
 }
 
 fn send(peer: std.Io.net.Stream, bytes: []const u8) !void {
@@ -1520,10 +1525,10 @@ test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Keymap");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Editor");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Navigation");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
 
-    // Scroll down to verify Session group, then Esc closes overlay.
+    // Scroll down to verify the Overlays and Session groups, then Esc closes overlay.
     try write_all(pty.master, "\x1b[6~");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Session");
     try write_all(pty.master, "\x1b");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
@@ -2563,9 +2568,26 @@ const RequestRig = struct {
     peer: std.Io.net.Stream,
     arena_state: std.heap.ArenaAllocator,
     seq: i64 = 1,
+    /// More methods the host serves, after `REQUEST_METHODS`.
+    extra_methods: []const u8 = "",
+
+    /// What a rig starts with beyond the defaults.
+    const Options = struct {
+        /// More variables in the program's environment.
+        env: []const [:0]const u8 = &.{},
+        /// More quoted method names, each after a comma.
+        methods: []const u8 = "",
+    };
+
+    /// A reply to a call that the rig answers in any order.
+    const Reply = struct { method: wire.Method, result: []const u8 };
 
     fn start(rig: *RequestRig) !void {
-        try rig.connect();
+        try rig.start_with(.{});
+    }
+
+    fn start_with(rig: *RequestRig, options: Options) !void {
+        try rig.connect_with(options);
         const arena = rig.arena_state.allocator();
         try exchange(
             rig.peer,
@@ -2586,7 +2608,17 @@ const RequestRig = struct {
 
     /// Starts ymir-tui and answers the calls up to `session/create`.
     fn connect(rig: *RequestRig) !void {
+        try rig.connect_with(.{});
+    }
+
+    fn connect_with(rig: *RequestRig, options: Options) !void {
+        const extra_env = options.env;
+        rig.extra_methods = options.methods;
         const io = testing.io;
+        var env_buffer: [8][:0]const u8 = undefined;
+        std.debug.assert(extra_env.len < env_buffer.len);
+        env_buffer[0] = "COLORTERM=truecolor";
+        @memcpy(env_buffer[1..][0..extra_env.len], extra_env);
         const gpa = testing.allocator;
         rig.h = try TestHarness.init();
         errdefer rig.h.deinit();
@@ -2607,7 +2639,7 @@ const RequestRig = struct {
             rig.h.state_path(),
             .default,
             &.{},
-            &.{"COLORTERM=truecolor"},
+            env_buffer[0 .. extra_env.len + 1],
         );
         errdefer rig.tui.stop(&rig.pty);
         try readable(rig.h.listener.socket.handle);
@@ -2630,11 +2662,14 @@ const RequestRig = struct {
     /// Answers `initialize` and reads `initialized` on the link.
     fn initialize(rig: *RequestRig) !void {
         const arena = rig.arena_state.allocator();
-        const init_reply =
-            "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
-            "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
-            "\"host\":{\"id\":\"h\",\"projects\":[]}," ++
-            "\"capabilities\":{\"methods\":[" ++ REQUEST_METHODS ++ "]}}";
+        const init_reply = try std.fmt.allocPrint(
+            arena,
+            "{{\"protocol_version\":1,\"server_info\":{{\"name\":\"test host\"," ++
+                "\"version\":\"1\"}},\"client\":{{\"id\":\"c\",\"level\":\"drive\"}}," ++
+                "\"host\":{{\"id\":\"h\",\"projects\":[]}}," ++
+                "\"capabilities\":{{\"methods\":[" ++ REQUEST_METHODS ++ "{s}]}}}}",
+            .{rig.extra_methods},
+        );
         try exchange(rig.peer, arena, .initialize, init_reply);
         const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
         var initialized: [notification.len]u8 = undefined;
@@ -2721,6 +2756,43 @@ const RequestRig = struct {
         }
         rig.seq += 1;
         const reply = try std.fmt.allocPrint(arena, "{{\"seq\":{d}}}", .{rig.seq});
+        try respond(rig.peer, message.id, reply);
+    }
+
+    /// Answers the next `replies.len` calls, each method once, in the order they come.
+    fn answer_each(rig: *RequestRig, replies: []const Reply) !void {
+        const arena = rig.arena_state.allocator();
+        var answered: [8]bool = @splat(false);
+        std.debug.assert(replies.len <= answered.len);
+        for (replies) |_| {
+            const message = try request_any(rig.peer, arena);
+            const index = for (replies, answered[0..replies.len], 0..) |reply, done, at| {
+                if (reply.method == message.method and !done) break at;
+            } else {
+                std.debug.print("unexpected call: {t}\n", .{message.method});
+                return error.UnexpectedCall;
+            };
+            answered[index] = true;
+            try respond(rig.peer, message.id, replies[index].result);
+        }
+    }
+
+    /// Reads a `turn/start` call, checks its text and mode, and replies that it was queued.
+    fn expect_turn(rig: *RequestRig, text: []const u8, mode: []const u8) !void {
+        const arena = rig.arena_state.allocator();
+        const message = try request(rig.peer, arena, .@"turn/start");
+        const params = message.params.object;
+        try testing.expectEqualStrings(REQUEST_SESSION, params.get("session").?.string);
+        const input = params.get("input") orelse return error.MissingInput;
+        try testing.expectEqualStrings(text, input.object.get("text").?.string);
+        const sent = params.get("mode") orelse return error.MissingMode;
+        try testing.expectEqualStrings(mode, sent.string);
+        rig.seq += 1;
+        const reply = try std.fmt.allocPrint(
+            arena,
+            "{{\"item\":\"u_{d}\",\"queued\":true,\"seq\":{d}}}",
+            .{ rig.seq, rig.seq },
+        );
         try respond(rig.peer, message.id, reply);
     }
 
@@ -3180,5 +3252,266 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     );
     try rig.wait_for("Built after the reconnect.");
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
+    try rig.quit();
+}
+/// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
+const EDITOR_GRID =
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> first and more\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+/// Waits until the prompt row is `> ` and `shown`.
+fn expect_prompt(rig: *RequestRig, shown: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const row = try std.mem.print(&buffer, ">{s}{s}\n", .{
+        if (shown.len > 0) " " else "",
+        shown,
+    });
+    for (0..POLLS_MAX) |_| {
+        if (std.mem.eql(u8, row, try rig.card_rows(19, 19))) return;
+        try settle(rig, 50);
+    }
+    std.debug.print("prompt row: {s}\nwanted: {s}", .{ try rig.card_rows(19, 19), row });
+    return error.PromptNotSeen;
+}
+
+test "tui editor: 80x24 word keys, kill ring, undo, Ctrl+C, Ctrl+G and Ctrl+D" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    // The shell runs `$EDITOR "$1"`: the "editor" appends to the prompt file.
+    try rig.start_with(.{ .env = &.{"EDITOR=printf ' and more' >>"} });
+    defer rig.deinit();
+    const master = rig.pty.master;
+    try write_all(master, "one two three");
+    try expect_prompt(&rig, "one two three");
+    // Ctrl+W, then Ctrl+A and a key at the start.
+    try write_all(master, "\x17");
+    try expect_prompt(&rig, "one two");
+    try write_all(master, "\x01X");
+    try expect_prompt(&rig, "Xone two");
+    // Ctrl+E, Alt+Backspace, then Ctrl+Y and Alt+Y cycle the two kills.
+    try write_all(master, "\x05\x1b\x7f");
+    try expect_prompt(&rig, "Xone");
+    try write_all(master, "\x19");
+    try expect_prompt(&rig, "Xone two");
+    try write_all(master, "\x1by");
+    try expect_prompt(&rig, "Xone three");
+    // Alt+B, then Alt+D erases the word after the cursor.
+    try write_all(master, "\x1bb\x1bd");
+    try expect_prompt(&rig, "Xone");
+    // Ctrl+_ undoes it; Ctrl+K erases to the line end, Ctrl+U to its start.
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "Xone three");
+    try write_all(master, "\x05\x1b[D\x1b[D\x1b[D\x0b");
+    try expect_prompt(&rig, "Xone th");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "Xone th");
+    // Ctrl+C clears a draft and the program goes on.
+    try write_all(master, "\x03");
+    try expect_prompt(&rig, "");
+    try testing.expect(!rig.tui.poll_end());
+    // Ctrl+G: the editor gets the draft and the prompt gets what it wrote.
+    try write_all(master, "first\x07");
+    try expect_prompt(&rig, "first and more");
+    try testing.expectEqualStrings(EDITOR_GRID, try rig.card_rows(18, 21));
+    // Ctrl+D erases the next character; on an empty prompt it ends the program.
+    try write_all(master, "\x01\x04");
+    try expect_prompt(&rig, "irst and more");
+    try write_all(master, "\x15\x0b\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
+}
+
+/// Rows 15 to 21 while a turn runs with a steer and a follow-up in the queue.
+const QUEUE_GRID =
+    "  [steer] nudge\n" ++
+    "  [follow-up] later\n" ++
+    "  Alt+Up: edit the last one\n" ++
+    ACTIVITY_RULE ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+/// Rows 15 to 21 after Alt+Up took the follow-up back into the editor.
+const DEQUEUED_GRID =
+    "\n" ++
+    "  [steer] nudge\n" ++
+    "  Alt+Up: edit the last one\n" ++
+    ACTIVITY_RULE ++ "\n" ++
+    "> later\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+/// A `queue.updated` event with `entries`, the JSON objects of the queue.
+fn send_queue(rig: *RequestRig, seq: u32, entries: []const u8) !void {
+    var buffer: [1024]u8 = undefined;
+    const line = try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"queue.updated\",\"data\":[{s}]}}}}\n",
+        .{ seq, entries },
+    );
+    try send(rig.peer, line);
+}
+
+const QUEUED_STEER =
+    "{\"id\":\"q_1\",\"text\":\"nudge\",\"mode\":\"steer\",\"at\":\"2026-12-11T08:00:00.000Z\"}";
+const QUEUED_FOLLOW_UP =
+    "{\"id\":\"q_2\",\"text\":\"later\",\"mode\":\"queue\",\"at\":\"2026-12-11T08:00:01.000Z\"}";
+
+test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect_with(.{ .methods = ",\"queue/list\",\"queue/cancel\"" });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    // The subscribe brings the queue of the session with `queue/list`.
+    try rig.answer_each(&.{
+        .{
+            .method = .@"session/subscribe",
+            .result = try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"queue/list", .result = "{\"queue\":[]}" },
+        .{
+            .method = .@"session/read",
+            .result = try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        },
+        .{ .method = .@"settings/read", .result = REQUEST_SETTINGS },
+        .{ .method = .@"commands/list", .result = U1_COMMANDS_LIST },
+    });
+    try rig.wait_for("Asks");
+    const master = rig.pty.master;
+    // Enter starts the turn; while it runs, Enter steers and Alt+Enter queues a follow-up.
+    try write_all(master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for("Working");
+    try write_all(master, "nudge\r");
+    try rig.expect_turn("nudge", "steer");
+    try write_all(master, "later\x1b\r");
+    try rig.expect_turn("later", "queue");
+    try send_queue(&rig, 2, QUEUED_STEER ++ "," ++ QUEUED_FOLLOW_UP);
+    try rig.wait_for("[follow-up] later");
+    try expect_prompt(&rig, "");
+    const queued = try rig.card_rows(15, 21);
+    try testing.expectEqualStrings(QUEUE_GRID, try mask_activity(arena, queued));
+    // Alt+Up cancels the newest entry and puts its text in the editor.
+    try write_all(master, "\x1b[1;3A");
+    const cancel = try request(rig.peer, arena, .@"queue/cancel");
+    try testing.expectEqualStrings(REQUEST_SESSION, cancel.params.object.get("session").?.string);
+    try testing.expectEqualStrings("q_2", cancel.params.object.get("id").?.string);
+    try respond(rig.peer, cancel.id, "{\"seq\":3}");
+    try send_queue(&rig, 3, QUEUED_STEER);
+    try expect_prompt(&rig, "later");
+    try rig.wait_gone("[follow-up]");
+    const dequeued = try rig.card_rows(15, 21);
+    try testing.expectEqualStrings(DEQUEUED_GRID, try mask_activity(arena, dequeued));
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+/// Rows 18 to 21 with a large paste in the prompt: one token on one row.
+const PASTE_GRID =
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> [Pasted 40 lines] tail\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter sends it all" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+    var body: std.Io.Writer.Allocating = .init(arena);
+    for (1..41) |line| {
+        if (line > 1) try body.writer.writeByte('\n');
+        try body.writer.print("line {d} of the paste", .{line});
+    }
+    const pasted = body.written();
+    try write_all(master, "\x1b[200~");
+    try write_all(master, pasted);
+    try write_all(master, "\x1b[201~");
+    try expect_prompt(&rig, "[Pasted 40 lines]");
+    // Backspace erases the whole token; undo brings it back with its text.
+    try write_all(master, "\x7f");
+    try expect_prompt(&rig, "");
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "[Pasted 40 lines]");
+    try write_all(master, " tail");
+    try expect_prompt(&rig, "[Pasted 40 lines] tail");
+    try testing.expectEqualStrings(PASTE_GRID, try rig.card_rows(18, 21));
+    try write_all(master, "\r");
+    try rig.expect_turn(try std.mem.concat(arena, u8, &.{ pasted, " tail" }), "steer");
+    try expect_prompt(&rig, "");
+    // Without bracketed paste, a line break inside one burst of keys does not send.
+    try write_all(master, "one\rtwo");
+    try settle(&rig, 100);
+    try write_all(master, "\r");
+    try rig.expect_turn("one\ntwo", "steer");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+/// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
+const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt";
+
+/// `rows` with each busy rule shown as `ACTIVITY_RULE`.
+fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try out.writer.writeByte('\n');
+        first = false;
+        const working = std.mem.find(u8, line, " Working ") != null;
+        const interrupt = std.mem.find(u8, line, " · Esc to interrupt ─") != null;
+        if (working and interrupt and std.mem.startsWith(u8, line, "── ")) {
+            try out.writer.writeAll(ACTIVITY_RULE);
+        } else {
+            try out.writer.writeAll(line);
+        }
+    }
+    return out.written();
+}
+
+/// The row of the busy rule over the framed editor.
+const ACTIVITY_ROW = 18;
+
+test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.completed" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for("Esc to interrupt");
+    const first = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
+    try testing.expect(std.mem.startsWith(u8, first, "── "));
+    try testing.expect(std.mem.find(u8, first, " Working 0s · Esc to interrupt ─") != null);
+    // No key and no event comes: only the tick of the turn draws the next frame.
+    try rig.wait_gone(first[0 .. first.len - 1]);
+    try rig.wait_for(" Working 1s · Esc to interrupt ─");
+    rig.seq += 1;
+    var buffer: [256]u8 = undefined;
+    try send(rig.peer, try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+            "\"data\":{{\"status\":\"completed\"}}}}}}\n",
+        .{rig.seq},
+    ));
+    // A completed turn reads the session totals again.
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+    try rig.wait_gone("Esc to interrupt");
+    const idle = RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n";
+    try testing.expectEqualStrings(idle, try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW));
     try rig.quit();
 }

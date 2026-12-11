@@ -7,6 +7,7 @@ const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
 const Subagents = @import("subagents.zig");
+const Pastes = @import("pastes.zig");
 const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
@@ -15,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const App = @This();
 pub const Error = client_file.timeline.Error || client_file.client.Error || error{NoSnapshot};
 
-pub const PROMPT_BYTES_MAX = 64 << 10;
+pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
 const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" };
 
@@ -49,6 +50,8 @@ const EFFORT_NAMES = status_file.SETTINGS[EFFORT].values;
 const MODELS_MAX = 4096;
 const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
+/// The queued prompts the client keeps; the host's queue is shorter.
+const QUEUE_ENTRIES_MAX = 64;
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 /// The open approvals and dialogs the TUI keeps; the oldest one shows as a card.
 pub const OPEN_REQUESTS_MAX = 16;
@@ -200,60 +203,7 @@ pub const OpenRequest = struct {
     }
 };
 
-pub const Editor = struct {
-    bytes: [PROMPT_BYTES_MAX]u8 = undefined,
-    len: u32 = 0,
-    cursor: u32 = 0,
-
-    pub fn text(editor: *const Editor) []const u8 {
-        return editor.bytes[0..editor.len];
-    }
-
-    fn insert(editor: *Editor, bytes: []const u8) bool {
-        if (bytes.len > editor.bytes.len - editor.len) return false;
-        const size: u32 = @intCast(bytes.len);
-        const tail = editor.text()[editor.cursor..];
-        @memmove(editor.bytes[editor.cursor + size ..][0..tail.len], tail);
-        @memcpy(editor.bytes[editor.cursor..][0..size], bytes);
-        editor.cursor += size;
-        editor.len += size;
-        return true;
-    }
-
-    fn replace(editor: *Editor, bytes: []const u8) bool {
-        if (bytes.len > editor.bytes.len) return false;
-        const size: u32 = @intCast(bytes.len);
-        @memcpy(editor.bytes[0..size], bytes);
-        editor.len = size;
-        editor.cursor = size;
-        return true;
-    }
-
-    fn erase(editor: *Editor, first: u32, end: u32) void {
-        @memmove(editor.bytes[first..][0 .. editor.len - end], editor.text()[end..]);
-        editor.len -= end - first;
-        editor.cursor = first;
-    }
-
-    fn left(editor: *const Editor) u32 {
-        var at = editor.cursor -| 1;
-        for (0..3) |_| {
-            if (at == 0 or editor.bytes[at] & 0xc0 != 0x80) break;
-            at -= 1;
-        }
-        return at;
-    }
-
-    fn right(editor: *const Editor) u32 {
-        if (editor.cursor == editor.len) return editor.len;
-        var at = editor.cursor + 1;
-        for (0..3) |_| {
-            if (at == editor.len or editor.bytes[at] & 0xc0 != 0x80) break;
-            at += 1;
-        }
-        return at;
-    }
-};
+pub const Editor = @import("editor.zig");
 
 timeline: Timeline,
 models_arena: std.heap.ArenaAllocator,
@@ -279,8 +229,14 @@ workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 workflow_session_len: u8 = 0,
 status: status_file.Status = .{},
 busy: bool = false,
+/// When the client saw the running turn start, on the awake clock; null while none runs.
+turn_started_ms: ?i64 = null,
 editor: Editor = .{},
 draft: Editor = .{},
+/// The kills of the prompt and the dialog editors; it outlives a prompt.
+kill_ring: Editor.KillRing = .{},
+/// The text of the large pastes that the prompt shows as tokens.
+pastes: Pastes = .{},
 recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
@@ -310,6 +266,9 @@ request_choice: u32 = 0,
 request_editor: Editor = .{},
 /// The host sent `x-ymir/host/closing`: the frame loop ends.
 host_closing: bool = false,
+/// The prompts the host holds for the running turn, oldest first; the arena owns the text.
+queue_arena: std.heap.ArenaAllocator,
+queue: []const wire.QueueEntry = &.{},
 
 pub fn init(
     gpa: Allocator,
@@ -323,6 +282,7 @@ pub fn init(
         .resume_picker = .init(gpa),
         .command_popup = .init(gpa),
         .subagents = .init(gpa),
+        .queue_arena = .init(gpa),
         .project = project,
         .folder = std.fs.path.basename(cwd),
         .cwd = cwd,
@@ -337,6 +297,8 @@ pub fn deinit(app: *App) void {
     app.subagents.deinit();
     app.resume_picker.deinit();
     app.models_arena.deinit();
+    app.queue_arena.deinit();
+    app.pastes.deinit(app.gpa);
     app.timeline.deinit();
     app.* = undefined;
 }
@@ -703,6 +665,55 @@ fn take_snapshot(
     app.page_offset = 0;
     for (snapshot.subagents) |subagent| app.update_subagent(subagent);
     try app.refresh_vcs(client, arena);
+    try app.refresh_queue(client, arena);
+}
+
+/// The queue of a session that the client did not follow: `queue.updated` keeps it after.
+fn refresh_queue(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"queue/list")) return app.set_queue(&.{});
+    const result = client.call(arena, .@"queue/list", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
+        error.Remote => return app.set_queue(&.{}),
+        else => |rest| return rest,
+    };
+    try app.set_queue(result.queue);
+}
+
+/// Copies the entries the strip shows; the copies of the queue before go.
+fn set_queue(app: *App, entries: []const wire.QueueEntry) Error!void {
+    _ = app.queue_arena.reset(.retain_capacity);
+    const arena = app.queue_arena.allocator();
+    const count = @min(entries.len, QUEUE_ENTRIES_MAX);
+    const copies = try arena.alloc(wire.QueueEntry, count);
+    for (entries[0..count], copies) |entry, *copy| copy.* = .{
+        .id = try arena.dupe(u8, entry.id),
+        .text = try arena.dupe(u8, entry.text),
+        .mode = entry.mode,
+        .image_count = entry.image_count,
+    };
+    app.queue = copies;
+}
+
+/// Alt+Up: the newest queued prompt leaves the queue and goes back into the editor.
+fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.queue.len == 0) return;
+    if (!client.serves(.@"queue/cancel")) {
+        app.set_notice("This host does not support taking back a queued prompt");
+        return;
+    }
+    const newest = app.queue[app.queue.len - 1];
+    // A `queue.updated` during the call replaces the copies.
+    const text = try arena.dupe(u8, newest.text);
+    _ = client.call(arena, .@"queue/cancel", .{
+        .session = app.session(),
+        .id = newest.id,
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |rest| return rest,
+    };
+    app.queue = app.queue[0 .. app.queue.len - 1];
+    app.insert(text, .block);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -721,6 +732,15 @@ fn apply_setting(app: *App, value: wire.SettingValue) void {
 fn take_settings(app: *App, values: []const wire.SettingValue) void {
     for (values[0..@min(values.len, 256)]) |value| {
         app.apply_setting(value);
+    }
+}
+
+/// Starts or stops the clock of the running turn; the editor rule shows it.
+pub fn track_turn(app: *App, now_ms: i64) void {
+    if (!app.busy) {
+        app.turn_started_ms = null;
+    } else if (app.turn_started_ms == null) {
+        app.turn_started_ms = now_ms;
     }
 }
 
@@ -874,6 +894,15 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 options,
             ) catch return error.BadMessage;
             app.remove_request(data.request);
+        },
+        .@"queue.updated" => {
+            const entries = std.json.parseFromValueLeaky(
+                []const wire.QueueEntry,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            try app.set_queue(entries);
         },
         else => {},
     }
@@ -1056,28 +1085,28 @@ fn request_input(
         },
         .input, .editor => {
             const editor = &app.request_editor;
+            if (Editor.Action.of(key)) |action| return editor.apply(&app.kill_ring, action);
             switch (key.code) {
                 .escape => try app.answer_dialog(client, arena, null),
                 .enter => if (form == .input or key.mods.alt or key.mods.ctrl) {
                     try app.answer_dialog(client, arena, .{ .string = editor.text() });
-                } else if (!editor.insert("\n")) app.set_notice("Answer is too long"),
-                .codepoint => if (key.text.len > 0 and !editor.insert(events.text(key.text))) {
+                } else if (!editor.insert("\n", .typed)) app.set_notice("Answer is too long"),
+                .codepoint => if (key.text.len > 0 and
+                    !editor.insert(events.text(key.text), .typed))
+                {
                     app.set_notice("Answer is too long");
                 },
-                .left => editor.cursor = editor.left(),
-                .right => editor.cursor = editor.right(),
-                .backspace => editor.erase(editor.left(), editor.cursor),
-                .delete => editor.erase(editor.cursor, editor.right()),
-                .home => editor.cursor = 0,
-                .end => editor.cursor = editor.len,
+                .up => _ = editor.move_line(.up),
+                .down => _ = editor.move_line(.down),
                 else => {},
             }
         },
     }
 }
 
-fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
-    const prompt = app.editor.text();
+/// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
+fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!bool {
+    const prompt = try app.pastes.expand(arena, app.editor.text());
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0) return false;
     if (commands.get(trimmed)) |command| {
@@ -1112,11 +1141,12 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
         const started = try client.call(arena, .@"turn/start", .{
             .session = app.session(),
             .input = .{ .text = prompt },
-            .mode = .queue,
+            .mode = mode,
         });
         if (started.item.len > 0 or started.queued) app.busy = true;
     }
     app.editor = .{};
+    app.pastes.clear(app.gpa);
     app.recall_index = null;
     app.page_offset = 0;
     try app.command_popup.sync_editor("");
@@ -1156,7 +1186,7 @@ fn recall(app: *App, direction: enum { older, newer }) void {
         if (row.kind != .user_message or row.body.len > PROMPT_BYTES_MAX) continue;
         if (app.recall_index == null) app.draft = app.editor;
         app.editor = .{};
-        if (!app.editor.insert(row.body)) unreachable;
+        if (!app.editor.insert(row.body, .block)) unreachable;
         app.recall_index = index;
         return;
     }
@@ -1166,11 +1196,77 @@ fn recall(app: *App, direction: enum { older, newer }) void {
     }
 }
 
-fn insert(app: *App, bytes: []const u8) void {
-    if (!app.editor.insert(bytes)) app.set_notice("Prompt is too long");
+/// A large paste goes into the prompt as a token; a small one as its text.
+fn insert_paste(app: *App, text: []const u8) Error!void {
+    if (!Pastes.is_large(text)) return app.insert(text, .block);
+    const token = try app.pastes.add(app.gpa, text) orelse {
+        app.set_notice("Too many large pastes in the prompt");
+        return;
+    };
+    app.insert(token, .block);
+}
+
+/// An editor action on the prompt; a paste token goes, or the cursor passes it, whole.
+fn edit_prompt(app: *App, action: Editor.Action) void {
+    const editor = &app.editor;
+    const token = switch (action) {
+        .delete_back, .left => app.pastes.token_before(editor.text(), editor.cursor),
+        .delete_forward, .right => app.pastes.token_after(editor.text(), editor.cursor),
+        else => null,
+    } orelse return editor.apply(&app.kill_ring, action);
+    switch (action) {
+        .delete_back, .delete_forward => editor.erase_span(token.start, token.end),
+        .left => editor.move_to(token.start),
+        .right => editor.move_to(token.end),
+        else => unreachable,
+    }
+}
+
+fn insert(app: *App, bytes: []const u8, kind: Editor.InsertKind) void {
+    if (!app.editor.insert(bytes, kind)) app.set_notice("Prompt is too long");
     app.recall_index = null;
     app.page_offset = 0;
 }
+
+/// How a Ctrl+G edit ended.
+pub const ExternalEdit = union(enum) {
+    /// The editor wrote the new prompt.
+    done: []const u8,
+    /// Neither `$VISUAL` nor `$EDITOR` is set.
+    no_editor,
+    /// The editor did not start, or it ended with an error.
+    failed,
+};
+
+pub fn end_external_edit(app: *App, edit: ExternalEdit) Error!void {
+    switch (edit) {
+        .done => |text| if (!app.editor.replace(text)) app.set_notice("Prompt is too long"),
+        .no_editor => app.set_notice("Set $VISUAL or $EDITOR to edit the prompt in an editor"),
+        .failed => app.set_notice("The editor failed; the prompt did not change"),
+    }
+    try app.command_popup.sync_editor(app.editor.text());
+}
+
+/// What the loop does after a key.
+pub const InputOutcome = enum {
+    stay,
+    quit,
+    /// Ctrl+G: the loop gives the terminal to `$VISUAL` or `$EDITOR` on the prompt.
+    edit_externally,
+
+    fn of_quit(quit: bool) InputOutcome {
+        return if (quit) .quit else .stay;
+    }
+};
+
+fn is_ctrl(key: event.Key, codepoint: u21) bool {
+    return key.code == .codepoint and key.codepoint == codepoint and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super;
+}
+
+/// Whether more keys came in the same read as this event. A terminal without bracketed
+/// paste sends a paste as keys, faster than a person types them.
+pub const Batch = enum { last, more_keys };
 
 pub fn input(
     app: *App,
@@ -1178,13 +1274,17 @@ pub fn input(
     arena: Allocator,
     data: event.Data,
     events: *const event.EventList,
-) Error!bool {
+    batch: Batch,
+) Error!InputOutcome {
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
             if (app.open_request()) |head| {
                 switch (head.form()) {
-                    .input, .editor => if (!app.request_editor.insert(events.text(paste.text))) {
+                    .input, .editor => if (!app.request_editor.insert(
+                        events.text(paste.text),
+                        .block,
+                    )) {
                         app.set_notice("Answer is too long");
                     },
                     .approval, .select, .confirm => {},
@@ -1192,73 +1292,82 @@ pub fn input(
             } else if (app.setting == null and !app.status.usage.shown and
                 !app.resume_picker.open and !app.help_overlay.open and !app.subagents.open)
             {
-                app.insert(events.text(paste.text));
+                try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
             }
-            return false;
+            return .stay;
         },
-        else => return false,
+        else => return .stay,
     };
+    // Ctrl+C clears a draft first; on an empty prompt it ends the program.
+    if (is_ctrl(key, 'c')) {
+        if (app.editor.len == 0) return .quit;
+        app.editor.discard();
+        app.pastes.clear(app.gpa);
+        app.recall_index = null;
+        try app.command_popup.sync_editor("");
+        return .stay;
+    }
     const usage = &app.status.usage;
     if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
         !app.help_overlay.open and !app.subagents.open and usage.available())
     {
         if (key.action == .press) usage.shown = !usage.shown;
-        return false;
+        return .stay;
     }
     if (usage.shown) {
         if (key.code == .escape) usage.shown = false;
-        return false;
+        return .stay;
     }
     if (app.help_overlay.open) {
         _ = app.help_overlay.handle_key(key, app.page_rows);
-        return false;
+        return .stay;
     }
     if (app.subagents.open) {
         try app.subagents_input(client, arena, key);
-        return false;
+        return .stay;
     }
     if (app.resume_picker.open) {
-        return app.resume_input(client, arena, key, events);
+        return .of_quit(try app.resume_input(client, arena, key, events));
     }
     if (app.setting) |setting| {
         if (key.code == .escape) {
             app.setting = null;
-            return false;
+            return .stay;
         }
         try app.settings_input(client, arena, setting, key);
-        return false;
+        return .stay;
     }
     if (app.request_count > 0) {
         try app.request_input(client, arena, key, events);
-        return false;
+        return .stay;
     }
     if (app.command_popup.open) {
         switch (key.code) {
             .escape => {
                 app.command_popup.dismiss();
-                return false;
+                return .stay;
             },
             .up => {
                 app.command_popup.move_up();
-                return false;
+                return .stay;
             },
             .down => {
                 app.command_popup.move_down();
-                return false;
+                return .stay;
             },
             .tab => {
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
                 }
-                return false;
+                return .stay;
             },
-            .enter => if (!key.mods.shift and !key.mods.alt) {
+            .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
-                    return app.submit(client, arena);
+                    return .of_quit(try app.submit(client, arena, .steer));
                 }
             },
             else => {},
@@ -1268,55 +1377,56 @@ pub fn input(
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.tools_expanded = !app.tools_expanded;
-        return false;
+        return .stay;
     }
     if (key.code == .codepoint and key.codepoint == 't' and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.thinking_shown = !app.thinking_shown;
-        return false;
+        return .stay;
     }
     if (key.code == .codepoint and key.codepoint == 's' and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) try app.open_subagents(client, arena);
-        return false;
+        return .stay;
     }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
-        return false;
+        return .stay;
     }
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
     if (app.editor.len == 0 and plain and key.code == .codepoint and key.codepoint == '?') {
         app.open_help();
-        return false;
+        return .stay;
     }
     const editor = &app.editor;
-    switch (key.code) {
-        .enter => if (key.mods.shift or key.mods.alt) {
-            app.insert("\n");
-        } else return app.submit(client, arena),
-        .codepoint => if (key.text.len > 0) app.insert(events.text(key.text)),
-        .up => app.recall(.older),
-        .down => app.recall(.newer),
-        .left => editor.cursor = editor.left(),
-        .right => editor.cursor = editor.right(),
-        .backspace => editor.erase(editor.left(), editor.cursor),
-        .delete => editor.erase(editor.cursor, editor.right()),
-        .home => {
-            const line_end = std.mem.findScalarLast(u8, editor.text()[0..editor.cursor], '\n');
-            editor.cursor = if (line_end) |at| @intCast(at + 1) else 0;
-        },
-        .end => {
-            const rest = editor.text()[editor.cursor..];
-            editor.cursor += @intCast(std.mem.findScalar(u8, rest, '\n') orelse rest.len);
-        },
+    if (is_ctrl(key, 'd')) {
+        if (editor.len == 0) return .quit;
+        app.edit_prompt(.delete_forward);
+    } else if (is_ctrl(key, 'g')) {
+        return .edit_externally;
+    } else if (Editor.Action.of(key)) |action| {
+        app.edit_prompt(action);
+    } else switch (key.code) {
+        // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
+        // Keys that follow in the same read are a paste: its line breaks do not send.
+        .enter => if (key.mods.alt and app.busy) {
+            return .of_quit(try app.submit(client, arena, .queue));
+        } else if (key.mods.shift or key.mods.alt or batch == .more_keys) {
+            app.insert("\n", .typed);
+        } else return .of_quit(try app.submit(client, arena, .steer)),
+        .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
+        .up => if (key.mods.alt) {
+            try app.dequeue(client, arena);
+        } else if (!editor.move_line(.up)) app.recall(.older),
+        .down => if (!editor.move_line(.down)) app.recall(.newer),
         .page_up => app.page_offset +|= app.page_rows,
         .page_down => app.page_offset -|= app.page_rows,
         else => {},
     }
     try app.command_popup.sync_editor(app.editor.text());
-    return false;
+    return .stay;
 }
 
 fn open_help(app: *App) void {

@@ -194,7 +194,11 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     try open_log(io, socket_path);
     defer close_log();
     try renderer.probe();
-    return switch (try app_loop(&renderer, &app, &client, &arena_state)) {
+    const external: ExternalEditor = .{
+        .command = init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR"),
+        .folder = std.fs.path.dirname(socket_path) orelse return error.NoLogFolder,
+    };
+    return switch (try app_loop(&renderer, &app, &client, &arena_state, external)) {
         .quit => 0,
         .start_failed => fail_start(err_out, app.notice()),
         .host_lost => fail(err_out, "ymir-tui: lost the link to the host at {s}\n", .{socket_path}),
@@ -273,6 +277,7 @@ fn draw_frame(
         renderer.options.method,
         renderer.options.depth,
         @divFloor(clock.unix_ms, 1000),
+        clock.elapsed_ms,
     );
 }
 
@@ -289,6 +294,77 @@ fn leave(
 }
 
 const LoopEnd = enum { quit, start_failed, host_lost };
+
+/// Ctrl+G: the program that edits the prompt, and the folder of the prompt file.
+const ExternalEditor = struct {
+    /// `$VISUAL`, else `$EDITOR`: a shell command, the file path is its last argument.
+    command: ?[]const u8,
+    /// The host's run folder, next to the log: only the owner reads it.
+    folder: []const u8,
+};
+
+const PROMPT_FILE_PREFIX = "ymir-tui-prompt-";
+
+/// Ctrl+G: the prompt goes to a file, the editor gets the terminal, and the file it wrote
+/// becomes the prompt. The wait has no timeout: the editor ends when the user ends it.
+fn edit_externally(
+    renderer: *Renderer,
+    app: *App,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    external: ExternalEditor,
+) !void {
+    const command = external.command orelse return app.end_external_edit(.no_editor);
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}{c}" ++ PROMPT_FILE_PREFIX ++ "{x}.md", .{
+        external.folder,
+        std.fs.path.sep,
+        &random,
+    });
+    const dir = std.Io.Dir.cwd();
+    try dir.writeFile(io, .{
+        .sub_path = path,
+        .data = app.editor.text(),
+        .flags = .{ .exclusive = true, .permissions = LOG_PERMISSIONS },
+    });
+    defer dir.deleteFile(io, path) catch |err| std.log.warn("prompt file: {t}", .{err});
+    // `sh` splits the command as a shell does: `$VISUAL` may hold arguments.
+    const script = try std.mem.concat(arena, u8, &.{ command, " \"$1\"" });
+    const term = run: {
+        tui.tty.restore();
+        // The editor may draw anywhere: the next frame draws the whole screen.
+        defer renderer.clear_next = true;
+        defer if (!tui.tty.take_back()) std.log.warn("raw mode after the editor failed", .{});
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", script, "ymir-tui", path },
+        }) catch |err| {
+            std.log.warn("editor: {t}", .{err});
+            break :run null;
+        };
+        tui.tty.ignore_interrupts();
+        break :run child.wait(io) catch |err| {
+            std.log.warn("editor: {t}", .{err});
+            break :run null;
+        };
+    };
+    const ok = if (term) |end| switch (end) {
+        .exited => |code| code == 0,
+        else => false,
+    } else false;
+    if (!ok) return app.end_external_edit(.failed);
+    const limit: std.Io.Limit = .limited(App.PROMPT_BYTES_MAX + 2);
+    const text = try dir.readFileAlloc(io, path, arena, limit);
+    // An editor ends the file with a line break; the prompt does not.
+    const trimmed = if (std.mem.endsWith(u8, text, "\r\n"))
+        text[0 .. text.len - 2]
+    else if (std.mem.endsWith(u8, text, "\n"))
+        text[0 .. text.len - 1]
+    else
+        text;
+    try app.end_external_edit(.{ .done = trimmed });
+}
 
 /// The tries to link to the host again after the link ended; then the loop ends.
 const RECONNECT_TRIES_MAX = 5;
@@ -355,7 +431,8 @@ fn relink(app: *App, client: *Client, arena: std.mem.Allocator, link: *Link) !bo
     return true;
 }
 
-/// Draw on key, resize and host events. Ctrl+C and the end of the terminal exit the loop; so
+/// Draw on key, resize and host events. Ctrl+C or Ctrl+D on an empty prompt and the end of
+/// the terminal exit the loop; so
 /// do the failed load of the session the launch opened, the host when it closes, and a link
 /// that stays lost after `RECONNECT_TRIES_MAX` tries.
 fn app_loop(
@@ -363,10 +440,13 @@ fn app_loop(
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
+    external: ExternalEditor,
 ) !LoopEnd {
     var screen: tui.Screen = .{};
     const terminal = &renderer.terminal.?;
     var link: Link = .up;
+    // The activity frame drawn last: a new tick of the running turn draws again.
+    var drawn_tick: ?u64 = null;
     while (!renderer.input_ended) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
@@ -388,18 +468,23 @@ fn app_loop(
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
         const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
-        for (events.events.items) |item| {
-            if (tui.renderer.is_quit(item.data)) {
-                try tui.Screen.finish(terminal, renderer.front.rows);
-                return .quit;
-            }
-            const quit = app.input(client, arena, item.data, events) catch |err| failed: {
+        const items = events.events.items;
+        for (items, 0..) |item, index| {
+            const batch: App.Batch = if (index + 1 < items.len) switch (items[index + 1].data) {
+                .key => .more_keys,
+                else => .last,
+            } else .last;
+            const outcome = app.input(client, arena, item.data, events, batch) catch |err| failed: {
                 app.report(client, err);
-                break :failed false;
+                break :failed .stay;
             };
-            if (quit) {
-                try tui.Screen.finish(terminal, renderer.front.rows);
-                return .quit;
+            switch (outcome) {
+                .stay => {},
+                .quit => {
+                    try tui.Screen.finish(terminal, renderer.front.rows);
+                    return .quit;
+                },
+                .edit_externally => try edit_externally(renderer, app, client.io, arena, external),
             }
         }
         events.clear();
@@ -415,9 +500,16 @@ fn app_loop(
         }
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = link == .up and try app.update_usage(client, clock);
-        if (redraw or updated or usage_changed) {
+        app.track_turn(clock.elapsed_ms);
+        const turn_tick = if (app.turn_started_ms) |started_ms|
+            tui.activity.tick(started_ms, clock.elapsed_ms)
+        else
+            null;
+        const ticked = turn_tick != drawn_tick;
+        if (redraw or updated or usage_changed or ticked) {
             try draw_frame(&screen, arena, renderer, app, clock);
             renderer.clear_next = false;
+            drawn_tick = turn_tick;
         }
         var handles: [1]u32 = undefined;
         const ready: []const u32 = if (client.wait_handle()) |handle| ready: {
@@ -430,10 +522,19 @@ fn app_loop(
             .up => client.async_wait_ms(),
             .lost => |lost| std.math.lossyCast(u32, @max(0, lost.at_ms - clock_ms(client.io))),
         };
-        const delay = if (reply_delay) |reply_ms|
+        const link_delay = if (reply_delay) |reply_ms|
             @min(reply_ms, usage_delay orelse reply_ms)
         else
             usage_delay;
+        // The tick of a running turn wakes the loop; it stops when the turn completes.
+        const tick_delay = if (app.turn_started_ms) |started_ms|
+            tui.activity.wait_ms(started_ms, clock.elapsed_ms)
+        else
+            null;
+        const delay = if (tick_delay) |tick_ms|
+            @min(tick_ms, link_delay orelse tick_ms)
+        else
+            link_delay;
         _ = try renderer.wait(if (again) 0 else delay, ready);
     }
     return .quit;
