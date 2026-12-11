@@ -10224,12 +10224,158 @@ fn commitment_check_call(
     };
 }
 
+const ResolvedQueuePath = struct {
+    disk_path: []const u8,
+    key_path: []const u8,
+};
+
+fn normalize_slashes(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, raw, '\\') == null) return raw;
+    const out = try arena.dupe(u8, raw);
+    std.mem.replaceScalar(u8, out, '\\', '/');
+    return out;
+}
+
+fn resolve_queue_file_path(
+    coordination: *Coordination,
+    arena: Allocator,
+    raw_path: []const u8,
+) Allocator.Error!ResolvedQueuePath {
+    const base = if (coordination.root.len > 0)
+        coordination.root
+    else
+        coordination.coordinator.caller.cwd;
+    const disk_path = if (std.fs.path.isAbsolute(raw_path) or base.len == 0)
+        try std.fs.path.resolve(arena, &.{raw_path})
+    else
+        try std.fs.path.resolve(arena, &.{ base, raw_path });
+    if (base.len > 0) {
+        const res_base = try std.fs.path.resolve(arena, &.{base});
+        if (disk_path.len > res_base.len and
+            std.mem.startsWith(u8, disk_path, res_base) and
+            disk_path[res_base.len] == std.fs.path.sep)
+        {
+            const rel = try normalize_slashes(arena, disk_path[res_base.len + 1 ..]);
+            return .{ .disk_path = disk_path, .key_path = rel };
+        }
+    }
+    return .{
+        .disk_path = disk_path,
+        .key_path = try normalize_slashes(arena, disk_path),
+    };
+}
+
+fn commitment_file_path_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args: CommitmentArgs,
+    raw_path: []const u8,
+    now_ms: i64,
+) Allocator.Error!catalog_module.Result {
+    const valid_kinds = comptime commitments.enum_list(commitments.Kind);
+    const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+    if (trimmed.len == 0) {
+        return .{ .text = "commitment: file path must not be empty", .failed = true };
+    }
+    const kind_override: ?commitments.Kind = if (args.kind) |raw_kind|
+        std.meta.stringToEnum(commitments.Kind, raw_kind) orelse return .{
+            .text = try arena.print(
+                "commitment: invalid kind \"{s}\" (use " ++ valid_kinds ++ ")",
+                .{raw_kind},
+            ),
+            .failed = true,
+        }
+    else
+        null;
+    const source_override: ?commitments.Source = if (args.source) |raw_source|
+        switch (try parse_commitment_source(arena, "commitment: ", raw_source)) {
+            .ok => |v| v,
+            .err => |err_text| return .{ .text = err_text, .failed = true },
+        }
+    else
+        null;
+
+    const resolved = try resolve_queue_file_path(coordination, arena, trimmed);
+    const content = std.Io.Dir.cwd().readFileAlloc(
+        coordination.io,
+        resolved.disk_path,
+        arena,
+        .limited(commitments.QUEUE_FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{
+            .text = try arena.print(
+                "commitment: cannot read file \"{s}\": {t}",
+                .{ trimmed, err },
+            ),
+            .failed = true,
+        },
+    };
+
+    const entries = try commitments.parse_queue_markdown(
+        arena,
+        content,
+        resolved.key_path,
+        kind_override,
+        source_override,
+    );
+    if (entries.len == 0) {
+        return .{
+            .text = try arena.print(
+                "commitment: no queue items found in \"{s}\"",
+                .{resolved.key_path},
+            ),
+            .failed = true,
+        };
+    }
+
+    const res = commitments.import_entries(coordination.db, arena, entries, now_ms) catch |err|
+        return commitment_failed(arena, err);
+    const report = switch (res) {
+        .ok => |v| v,
+        .refused => |r| return commitment_refused(arena, null, null, null, r),
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        arena,
+        "commitment file {s}: {d} added, {d} already imported",
+        .{ resolved.key_path, report.added_ids.len, report.existing_ids.len },
+    );
+    var items_json = try arena.alloc(CommitmentItemJson, report.added_ids.len);
+    for (report.added_ids, 0..) |id, i| {
+        const found = commitments.get(coordination.db, arena, id) catch |err|
+            return commitment_failed(arena, err);
+        const item = found orelse return commitment_refused(arena, id, null, null, .no_commitment);
+        try out.appendSlice(arena, "\n");
+        try out.appendSlice(arena, try format_commitment_line(arena, item, "added"));
+        items_json[i] = try item_to_json(arena, item);
+    }
+    const text = out.items;
+    return .{
+        .text = text,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .file = resolved.key_path,
+            .added = report.added_ids.len,
+            .skipped = report.existing_ids.len,
+            .ids = report.added_ids,
+            .existing_ids = report.existing_ids,
+            .commitments = items_json,
+            .text = text,
+        }, .{ .emit_null_optional_fields = false }),
+    };
+}
+
 fn commitment_file_call(
     coordination: *Coordination,
     arena: Allocator,
+    args: CommitmentArgs,
     file_val: std.json.Value,
     now_ms: i64,
 ) Allocator.Error!catalog_module.Result {
+    if (file_val == .string) {
+        return commitment_file_path_call(coordination, arena, args, file_val.string, now_ms);
+    }
     const valid_kinds = comptime commitments.enum_list(commitments.Kind);
     const valid_sources = comptime commitments.enum_list(commitments.SourceTag);
     if (file_val != .array or file_val.array.items.len == 0) {
@@ -10385,7 +10531,7 @@ fn commitment_call(
 
     const now = coordination.clock.wall_ms();
     if (do_check) return commitment_check_call(coordination, arena);
-    if (do_file) return commitment_file_call(coordination, arena, args.file.?, now);
+    if (do_file) return commitment_file_call(coordination, arena, args, args.file.?, now);
 
     if (do_add) {
         const raw_kind = args.kind orelse return .{

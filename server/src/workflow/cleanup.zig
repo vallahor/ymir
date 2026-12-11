@@ -50,6 +50,7 @@ const CleanupResponse = struct {
     removed: []const []const u8,
     kept: []const []const u8,
     reason: []const u8,
+    text: ?[]const u8 = null,
 };
 
 fn encode_response(
@@ -58,17 +59,19 @@ fn encode_response(
     removed: []const []const u8,
     kept: []const []const u8,
     reason: []const u8,
+    text: ?[]const u8,
 ) Allocator.Error![]const u8 {
     return std.json.Stringify.valueAlloc(arena, CleanupResponse{
         .ok = ok,
         .removed = removed,
         .kept = kept,
         .reason = reason,
-    }, .{});
+        .text = text,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 fn refuse_outcome(arena: Allocator, reason: []const u8) Allocator.Error!journal.Outcome {
-    const json = try encode_response(arena, false, &.{}, &.{}, reason);
+    const json = try encode_response(arena, false, &.{}, &.{}, reason, null);
     return .{ .failed = .{ .cause = .refused, .result = json } };
 }
 
@@ -505,9 +508,11 @@ pub fn run_cleanup(
         };
         try append_unique(arena, &removed, br.path);
     }
+    var unowned_notice: []const u8 = "";
     if (is_merged) {
-        commitments.on_lane_merge_from_roots(
+        unowned_notice = commitments.on_lane_merge_from_roots(
             db,
+            arena,
             io,
             scheduler.options.state_root,
             project_root,
@@ -580,7 +585,8 @@ pub fn run_cleanup(
         }
     }
 
-    const json = try encode_response(arena, true, removed.items, kept.items, "");
+    const notice: ?[]const u8 = if (unowned_notice.len > 0) unowned_notice else null;
+    const json = try encode_response(arena, true, removed.items, kept.items, "", notice);
     return .{ .done = json };
 }
 
@@ -616,6 +622,7 @@ pub const MergedLaneCleanupResult = struct {
     branch_removed: bool = false,
     run_row_removed: bool = false,
     reason: []const u8 = "",
+    unowned_commitments_text: []const u8 = "",
 };
 
 pub const MergedLaneCleanupError = Allocator.Error || subagents_db.Error ||
@@ -883,7 +890,8 @@ pub fn cleanup_merged_lane(
 
     const merge_project = if (opts.project_id.len > 0) opts.project_id else project_root;
     const merge_commit = if (opts.commit.len > 0) opts.commit else target.wt_tip;
-    _ = commitments.on_lane_merge(
+    var unowned_text: []const u8 = "";
+    if (commitments.on_lane_merge(
         opts.db,
         opts.planner_db,
         arena,
@@ -891,12 +899,14 @@ pub fn cleanup_merged_lane(
         opts.run_id,
         merge_commit,
         opts.now_ms,
-    ) catch |err| {
+    )) |rep| {
+        unowned_text = try commitments.format_unowned_open_summary(arena, rep.unowned_open);
+    } else |err| {
         std.log.warn("merged lane cleanup: commitment close failed for {s}: {t}", .{
             opts.run_id,
             err,
         });
-    };
+    }
 
     // Step 5: delete the ephemeral `run` row ONLY after stats, archive, and worktree removal.
     const removed_row = try run_summary.delete_ephemeral_run(opts.db, opts.run_id);
@@ -909,6 +919,7 @@ pub fn cleanup_merged_lane(
         .worktree_removed = did_remove_wt,
         .branch_removed = did_remove_br,
         .run_row_removed = removed_row,
+        .unowned_commitments_text = unowned_text,
     };
 }
 
