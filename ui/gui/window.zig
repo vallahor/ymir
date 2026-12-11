@@ -683,6 +683,8 @@ pub const Renderer = struct {
             if (cached) try r.composite_target();
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
+            // The flush shows the frame, like a present: the pacing of host frames counts it.
+            r.last_present_ms = r.now_ms();
             r.last_paint.output = .flush;
         }
         r.text_input_at(frame.extras.caret);
@@ -1075,7 +1077,11 @@ pub const Renderer = struct {
         return if (flags & c.SDL_WINDOW_INPUT_FOCUS == 0) .background else .focused;
     }
 
-    pub fn frame_delay(r: *Renderer, schedule: ymui.renderer.Schedule, pending: bool) ?u32 {
+    pub fn frame_delay(
+        r: *Renderer,
+        schedule: ymui.renderer.Schedule,
+        pending: pacing.Pending,
+    ) ?u32 {
         return pacing.delay(r.visibility(), r.last_present_ms, r.now_ms(), schedule, pending);
     }
 
@@ -1102,7 +1108,7 @@ pub const Renderer = struct {
         }
         var timeout = timeout_ms;
         if (r.expose_pending) {
-            if (r.frame_delay(.{}, true)) |delay| timeout = @min(timeout orelse delay, delay);
+            if (r.frame_delay(.{}, .now)) |delay| timeout = @min(timeout orelse delay, delay);
         }
         if (handles.len == 1) try r.watch_handle(handles[0]);
         var woke = false;
@@ -1130,7 +1136,7 @@ pub const Renderer = struct {
         }
         // Preserve an expose across the background floor. A regular frame satisfies it too.
         r.expose_pending = r.expose_pending or (exposed and r.surface == null);
-        if (r.expose_pending and r.frame_delay(.{}, true) == 0) {
+        if (r.expose_pending and r.frame_delay(.{}, .now) == 0) {
             r.expose_pending = false;
             const texture = r.target_texture orelse return .input;
             if (r.paint_mode != .cached or r.grid.phase != .finished or
@@ -1959,7 +1965,8 @@ pub fn run(
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
-        if (r.frame_delay(schedule, frames_max != null) == 0) {
+        const pending: pacing.Pending = if (frames_max != null) .now else .none;
+        if (r.frame_delay(schedule, pending) == 0) {
             const reason: frame_stats.Reason = if (frames == 0)
                 .initial
             else if (frames_max != null)
@@ -1973,7 +1980,7 @@ pub fn run(
             }
         }
         // A smoke run draws its frames one after the other.
-        const timeout_ms = r.frame_delay(schedule, frames_max != null);
+        const timeout_ms = r.frame_delay(schedule, pending);
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
         if (report) |item| try item.wake(wake, r.wait_events, r.presents);

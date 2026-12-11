@@ -42,15 +42,17 @@ const RUN_MS_MAX = 120_000;
 const DELTA_TEXT = "token ";
 const LIVE = "a_live";
 const SESSION = "s_bench";
+/// The key presses of a keyed scenario: enough for a median and a maximum.
+const KEYS = 16;
 
 const Scenario = enum {
     /// EVENTS deltas of the streamed reply, written at once.
     burst,
-    /// The burst, with a key press after half of it.
+    /// The burst, with KEYS key presses spread over it.
     burst_key,
     /// EVENTS deltas, one each STREAM_SPACING_US.
     stream,
-    /// The stream, with a key press after half of it.
+    /// The stream, with KEYS key presses spread over it.
     stream_key,
     /// EVENTS / 4 new tool rows, written at once.
     rows,
@@ -80,9 +82,17 @@ const Totals = struct {
     builds: u32 = 0,
     drawn: u32 = 0,
     cpu_ns: u64 = 0,
+    /// The wall time of the frame builds and their paint.
+    draw_ns: u64 = 0,
     wall_ns: u64 = 0,
-    key_ns: ?u64 = null,
+    /// Per key press: the time to the end of the frame that shows it.
+    key_ns: [KEYS]u64 = @splat(0),
+    /// Per key press: the part of `key_ns` before that frame began.
+    key_wait_ns: [KEYS]u64 = @splat(0),
+    keys_shown: u32 = 0,
     pixels: u64 = 0,
+    /// The waits that ended, by their cause.
+    wakes: std.enums.EnumArray(std.meta.Tag(ymui.renderer.Wake), u32) = .initFill(0),
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -94,7 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (args.len > 3) return usage();
     if (args.len > 1) {
         events = std.fmt.parseInt(u32, args[1], 10) catch return usage();
-        if (events < 4 or events > EVENTS_MAX) return usage();
+        if (events < 2 * KEYS or events > EVENTS_MAX) return usage();
     }
     if (args.len > 2) {
         motions = std.fmt.parseInt(u32, args[2], 10) catch return usage();
@@ -124,24 +134,34 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: bench_redraw [EVENTS 4..{d}] [MOTIONS 2..{d}]\n", .{
-        EVENTS_MAX, MOTIONS_MAX,
+    std.debug.print("usage: bench_redraw [EVENTS {d}..{d}] [MOTIONS 2..{d}]\n", .{
+        2 * KEYS, EVENTS_MAX, MOTIONS_MAX,
     });
     return 2;
 }
 
 fn report(out: *Io.Writer, scenario: Scenario, t: Totals) !void {
     const ms = 1.0 / 1_000_000.0;
-    try out.print("{t:<13} events={d} builds={d} drawn={d} cpu_ms={d:.1} wall_ms={d:.1}", .{
+    try out.print("{t:<13} events={d} builds={d} drawn={d} draw_ms={d:.1} cpu_ms={d:.1} " ++
+        "wall_ms={d:.1}", .{
         scenario,
         t.events,
         t.builds,
         t.drawn,
+        @as(f64, @floatFromInt(t.draw_ns)) * ms,
         @as(f64, @floatFromInt(t.cpu_ns)) * ms,
         @as(f64, @floatFromInt(t.wall_ns)) * ms,
     });
-    if (t.key_ns) |key| try out.print(" key_ms={d:.2}", .{@as(f64, @floatFromInt(key)) * ms});
-    try out.print(" pixels={x:0>16}\n", .{t.pixels});
+    if (t.keys_shown > 0) {
+        const key_p50, const key_max = spread_ms(t.key_ns);
+        const wait_p50, const wait_max = spread_ms(t.key_wait_ns);
+        try out.print(" key_ms(p50/max)={d:.2}/{d:.2} key_wait_ms(p50/max)={d:.2}/{d:.2}", .{
+            key_p50, key_max, wait_p50, wait_max,
+        });
+    }
+    try out.print(" wakes(input/handle/timeout)={d}/{d}/{d} pixels={x:0>16}\n", .{
+        t.wakes.get(.input), t.wakes.get(.handle), t.wakes.get(.timeout), t.pixels,
+    });
 }
 
 /// Alternating user prompts and agent answers, then the reply that streams.
@@ -153,9 +173,8 @@ fn make_snapshot(arena: std.mem.Allocator) !wire.Snapshot {
     for (0..ITEMS) |i| {
         if (i % 2 == 0) {
             try w.print("{{\"id\":\"i_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-                "\"data\":{{\"text\":\"Question {d}: why does the parser stop at line {d}?\"}}}},", .{
-                i, i, i * 7,
-            });
+                "\"data\":{{\"text\":\"Question {d}: why does the parser stop at " ++
+                "line {d}?\"}}}},", .{ i, i, i * 7 });
         } else {
             try w.print("{{\"id\":\"i_{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
                 "\"data\":{{\"text\":\"The parser reads **{d} tokens** before it stops. " ++
@@ -164,8 +183,8 @@ fn make_snapshot(arena: std.mem.Allocator) !wire.Snapshot {
                 "file.\"}}}},", .{ i, i * 13 });
         }
     }
-    try w.writeAll("{\"id\":\"" ++ LIVE ++ "\",\"kind\":\"agent_message\",\"status\":\"running\"," ++
-        "\"data\":{\"text\":\"\"}}]}");
+    try w.writeAll("{\"id\":\"" ++ LIVE ++ "\",\"kind\":\"agent_message\"," ++
+        "\"status\":\"running\",\"data\":{\"text\":\"\"}}]}");
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     return std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), options);
 }
@@ -177,8 +196,8 @@ const Feed = struct {
     window_id: c.SDL_WindowID,
     from: Point = .{ .x = 0, .y = 0 },
     to: Point = .{ .x = 0, .y = 0 },
-    /// The awake clock at the key press, in ns; 0 before it.
-    key_at_ns: std.atomic.Value(u64) = .init(0),
+    /// The awake clock at each key press, in ns; 0 before it.
+    key_at_ns: [KEYS]std.atomic.Value(u64) = @splat(.init(0)),
     done: std.atomic.Value(bool) = .init(false),
 };
 
@@ -194,10 +213,14 @@ fn write_host(io: Io, peer: Io.net.Stream, feed: *Feed) !void {
     var buffer: [4096]u8 = undefined;
     var writer = peer.writer(io, &buffer);
     const w = &writer.interface;
+    var key: u32 = 0;
     for (0..feed.count) |index| {
-        if (feed.scenario.keyed() and index == feed.count / 2) {
+        if (feed.scenario.keyed() and key < KEYS and
+            index == (2 * key + 1) * feed.count / (2 * KEYS))
+        {
             try w.flush();
-            try push_key(io, feed);
+            try push_key(io, feed, key);
+            key += 1;
         }
         switch (feed.scenario) {
             .rows => try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{" ++
@@ -218,12 +241,12 @@ fn write_host(io: Io, peer: Io.net.Stream, feed: *Feed) !void {
     try w.flush();
 }
 
-fn push_key(io: Io, feed: *Feed) !void {
+fn push_key(io: Io, feed: *Feed, key: u32) !void {
     var sdl_event: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
     sdl_event.text.type = c.SDL_EVENT_TEXT_INPUT;
     sdl_event.text.windowID = feed.window_id;
     sdl_event.text.text = "x";
-    feed.key_at_ns.store(now_ns(io), .release);
+    feed.key_at_ns[key].store(now_ns(io), .release);
     if (!c.SDL_PushEvent(&sdl_event)) return error.PushEvent;
 }
 
@@ -334,17 +357,24 @@ fn run(
     var pending = false;
     // The steps of `app_loop`: a frame when it is due, the host's lines, then the wait.
     while (true) {
-        if (renderer.frame_delay(schedule, pending) == 0) {
+        if (renderer.frame_delay(schedule, if (pending) .host else .none) == 0) {
             _ = frame_arena.reset(.retain_capacity);
-            const keyed = has_key(&renderer.event_list);
+            const keys = count_keys(&renderer.event_list);
+            const frame_start_ns = now_ns(io);
             const reason: gui.frame_stats.Reason = if (pending) .host else .input;
             const frame = try renderer.draw(ctx, &app, null, reason);
             schedule = .after_frame(&frame, renderer.now_ms());
             pending = false;
             totals.builds += 1;
+            totals.draw_ns += now_ns(io) - frame_start_ns;
             totals.drawn += @intFromBool(renderer.last_paint.output != .none);
-            if (keyed and totals.key_ns == null) {
-                totals.key_ns = now_ns(io) - feed.key_at_ns.load(.acquire);
+            const end_ns = now_ns(io);
+            for (0..keys) |_| {
+                if (totals.keys_shown == KEYS) return error.ExtraKey;
+                const at = feed.key_at_ns[totals.keys_shown].load(.acquire);
+                totals.key_ns[totals.keys_shown] = end_ns - at;
+                totals.key_wait_ns[totals.keys_shown] = frame_start_ns - at;
+                totals.keys_shown += 1;
             }
         }
         const project: ymir_app.link.Project = .{ .root = "/bench" };
@@ -357,12 +387,13 @@ fn run(
                 !c.SDL_HasEvent(c.SDL_EVENT_MOUSE_MOTION) and
                 renderer.event_list.events.items.len == 0,
         };
-        const keyed_done = !scenario.keyed() or totals.key_ns != null;
+        const keyed_done = !scenario.keyed() or totals.keys_shown == KEYS;
         if (fed and keyed_done and !pending and !schedule.input) break;
         if (wall_start.untilNow(io, .awake).toMilliseconds() > RUN_MS_MAX) return error.Timeout;
-        var timeout = renderer.frame_delay(schedule, pending);
+        var timeout = renderer.frame_delay(schedule, if (pending) .host else .none);
         if (scenario.source() == .pointer) timeout = @min(timeout orelse END_POLL_MS, END_POLL_MS);
         const wake = try renderer.wait(timeout, &.{handle});
+        totals.wakes.getPtr(wake).* += 1;
         if (wake == .input) schedule.input = true;
     }
     totals.cpu_ns = @intCast(cpu_start.untilNow(io, .cpu_process).toNanoseconds());
@@ -374,9 +405,19 @@ fn run(
     return totals;
 }
 
-fn has_key(list: *const ymui.EventList) bool {
-    for (list.events.items) |item| {
-        if (item.data == .key) return true;
-    }
-    return false;
+fn count_keys(list: *const ymui.EventList) u32 {
+    var count: u32 = 0;
+    for (list.events.items) |item| count += @intFromBool(item.data == .key);
+    return count;
+}
+
+/// The median and the maximum of `values`, in ms.
+fn spread_ms(values: [KEYS]u64) struct { f64, f64 } {
+    var sorted = values;
+    std.mem.sort(u64, &sorted, {}, std.sort.asc(u64));
+    const ms = 1.0 / 1_000_000.0;
+    return .{
+        @as(f64, @floatFromInt(sorted[KEYS / 2])) * ms,
+        @as(f64, @floatFromInt(sorted[KEYS - 1])) * ms,
+    };
 }

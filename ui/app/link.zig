@@ -41,8 +41,15 @@ const Change = ymir_client.timeline.Change;
 
 /// The sessions one `project/sessions` call asks for.
 pub const SESSIONS_PAGE: u32 = 200;
-/// The host's messages one `read_host` reads; the rest wait for the next pass, after a frame.
-const MESSAGES_PER_PASS_MAX = 256;
+/// The host's messages one `read_host` pass reads before it checks READ_BUDGET_MS.
+const MESSAGES_PER_PASS_MIN = 256;
+/// After MESSAGES_PER_PASS_MIN, a pass reads the ready messages until this time has passed; the
+/// rest wait for the next pass. About the time of the 256 deltas before it (`bench_redraw`,
+/// ReleaseFast): a key press waits no longer behind a pass than behind the old fixed cap. The
+/// frame gate of the pacing collapses the passes of one burst into one frame.
+pub const READ_BUDGET_MS = 1;
+/// The messages one pass reads at most: the lines that the client's link can hold.
+const MESSAGES_PER_PASS_MAX = ymir_client.Link.LINES_MAX;
 /// The paths one `x-ymir/files/find` asks for.
 const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 /// The project setting that hides the grammar card on open (`ask` or `never`).
@@ -5261,10 +5268,13 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
     return changed;
 }
 
-/// Read at most MESSAGES_PER_PASS_MAX messages without waiting for another event.
+/// Read MESSAGES_PER_PASS_MIN ready messages, then more until READ_BUDGET_MS has passed,
+/// without waiting for another event.
 pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     var changed = false;
-    for (0..MESSAGES_PER_PASS_MAX) |_| {
+    const start = std.Io.Timestamp.now(client.io, .awake);
+    for (0..MESSAGES_PER_PASS_MAX) |index| {
+        if (!pass_reads(index, start.untilNow(client.io, .awake).toMilliseconds())) break;
         const polled = try client.poll_message(arena);
         if (finish_diff(app, client, arena)) |finished| {
             changed = changed or finished;
@@ -5317,6 +5327,20 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         }
     }
     return true;
+}
+
+/// Whether a read pass reads its message `index` after `elapsed_ms`.
+fn pass_reads(index: usize, elapsed_ms: i64) bool {
+    if (index < MESSAGES_PER_PASS_MIN) return true;
+    return elapsed_ms < READ_BUDGET_MS;
+}
+
+test "link: a read pass reads 256 messages, then more until its time budget" {
+    try std.testing.expect(pass_reads(0, 50));
+    try std.testing.expect(pass_reads(MESSAGES_PER_PASS_MIN - 1, 50));
+    try std.testing.expect(pass_reads(MESSAGES_PER_PASS_MIN, 0));
+    try std.testing.expect(pass_reads(MESSAGES_PER_PASS_MIN + 1000, READ_BUDGET_MS - 1));
+    try std.testing.expect(!pass_reads(MESSAGES_PER_PASS_MIN, READ_BUDGET_MS));
 }
 
 // The host sends the token totals on request only: stats.updated has no token counts

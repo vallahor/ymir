@@ -995,7 +995,7 @@ fn app_loop(
         const origin = renderer.place();
         app.window_origin = .{ .x = @floatFromInt(origin.x), .y = @floatFromInt(origin.y) };
         if (app.take_dock_redraw()) pending = pending orelse .intent;
-        const main_drew = renderer.frame_delay(schedule, pending != null) == 0;
+        const main_drew = renderer.frame_delay(schedule, .of(pending)) == 0;
         if (main_drew) drew: {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
@@ -1171,7 +1171,7 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        const due = renderer.frame_delay(schedule, pending != null);
+        const due = renderer.frame_delay(schedule, .of(pending));
         const poll_ms = @TypeOf(terminals).POLL_MS;
         var timeout_ms = if (github.future != null or terminals.running() or
             mic.stream != null or mic.future != null or app.composer.voice == .permission)

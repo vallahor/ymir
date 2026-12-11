@@ -141,7 +141,8 @@ pub fn delay(windows: *FloatWindows) ?u32 {
     for (windows.slots) |maybe_item| {
         const item = maybe_item orelse continue;
         const pending = item.renderer.expose_pending;
-        const due = item.renderer.frame_delay(item.schedule, pending) orelse continue;
+        const due = item.renderer.frame_delay(item.schedule, if (pending) .now else .none) orelse
+            continue;
         result = @min(result orelse due, due);
     }
     return result;
@@ -162,7 +163,7 @@ pub fn draw(
         const renderer = &item.renderer;
         if (renderer.event_list.events.items.len > 0) item.schedule.input = true;
         const pending = changed or renderer.expose_pending;
-        if (renderer.frame_delay(item.schedule, pending) != 0) continue;
+        if (renderer.frame_delay(item.schedule, if (pending) .now else .none) != 0) continue;
         item.ctx.options.theme = main_ctx.options.theme;
         const ui = renderer.fonts.set_family(false, app.fonts.family(.ui));
         const code = renderer.fonts.set_family(true, app.fonts.family(.code));
