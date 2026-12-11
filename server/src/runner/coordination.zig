@@ -3836,6 +3836,9 @@ fn dispatch_query(
 
     switch (backend) {
         .sql => {
+            if (query_reads_commitments(effective_val.object)) {
+                sync_green_gates_for_coordination(coordination, arena);
+            }
             coordination.coordinator.backlog_project = coordination.backlog_project;
             return query_sql.run_sql_query_value(
                 coordination.coordinator.query_place(),
@@ -10063,10 +10066,44 @@ fn commitment_result(
     };
 }
 
+const GreenSyncTable = enum {
+    commitments,
+    commitment,
+    commitment_part,
+    requests,
+    backlog,
+};
+
+fn query_reads_commitments(obj: std.json.ObjectMap) bool {
+    const from_val = obj.get("from") orelse obj.get("table") orelse return false;
+    if (from_val != .string) return false;
+    return std.meta.stringToEnum(GreenSyncTable, from_val.string) != null;
+}
+
+fn sync_green_gates_for_coordination(coordination: *Coordination, arena: Allocator) void {
+    const repo_root = if (coordination.root.len > 0)
+        coordination.root
+    else
+        coordination.coordinator.caller.cwd;
+    if (repo_root.len == 0) return;
+    _ = commitments.sync_green_gates(
+        coordination.db,
+        coordination.planner_db,
+        arena,
+        coordination.io,
+        repo_root,
+        request_project(coordination),
+        coordination.clock.wall_ms(),
+    ) catch |err| {
+        std.log.warn("commitments: green gate sync failed: {t}", .{err});
+    };
+}
+
 fn commitment_check_call(
     coordination: *Coordination,
     arena: Allocator,
 ) Allocator.Error!catalog_module.Result {
+    sync_green_gates_for_coordination(coordination, arena);
     const report = commitments.check(coordination.db, arena) catch |err|
         return commitment_failed(arena, err);
     const project = request_project(coordination);

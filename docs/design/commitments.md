@@ -51,7 +51,7 @@ lanes become items automatically (queue item 1).
 | answer | none | an `open`, untriaged row with no `run` and no open commitment becomes `done` (the answer's message id) | `runner.zig:close_answered_turn_said` -> `close_answered_request` |
 | lane start | no host step; the model sets `owned` or `in_lane` | no host step; the model sets `in_lane` with `run` | `commitment{id, state}`, `request{id, state, run}` |
 | merge | the lane's parts become `merged`; a commitment that the lane owns and that has no open part becomes `merged{commit}`; one with an open part goes back to `open` | the linked row and each open row with `run` = lane become `done{commit}`, unless an open commitment links to them | `subagent/cleanup.zig:finish`, `workflow/cleanup.zig:run_cleanup` -> `on_lane_merge` |
-| verify | no host step; the model sets `verified{commit, test}` | the linked row becomes `done` | `commitment{id, state}` -> `close_request` |
+| verify | each `merged{commit C}` (and merged part) whose `C` is an ancestor of or equal to a `green/S` tag becomes `verified{commit C, test="green/S"}` when no unverified part remains; the model can also set `verified{commit, test}` | the linked row becomes `done` | `coordination.zig:commitment_check_call`, `coordination.zig:dispatch_query` -> `commitments.zig:sync_green_gates` (`on_green_gate`) -> `close_request`; `commitment{id, state}` -> `close_request` |
 | drop | `dropped{reason, by_user}`; the model needs a reason that quotes a verified user message id | the linked row becomes `dropped` | `commitment{id, state}`, `request{id, state, decision}` |
 
 ## Why item #86 stays queued
@@ -79,7 +79,9 @@ that fixed it started, so its merge closed nothing. The model can close the row 
    `run`, a lane started with `request=N`, the lane merges, the row is `done{commit}`. This adds
    model-visible text (a field in the subagent usage line), so it is not a host-only slice.
 3. Verify on gate (host only): a green gate on commit S moves each `merged{commit C}` with C an
-   ancestor of S to `verified{commit C, test="green/S"}`.
+   ancestor of or equal to S to `verified{commit C, test="green/S"}` and closes its linked request
+   row via `close_request`. Done (`commitments.zig:on_green_gate`, `sync_green_gates`, invoked on
+   first sight in `coordination.zig:commitment_check_call` and `dispatch_query`).
 4. The queue file moves to the db: each queue item becomes a commitment through
    `commitment{file=...}`, and the check at each main merge lists the open items with no owner
    (`commitment{check=true}` exists).
