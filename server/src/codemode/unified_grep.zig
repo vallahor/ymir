@@ -2055,11 +2055,16 @@ test "unified_grep: whole-file literal scan matches regex on CRLF, context, case
     try fix.write("crlf.txt", "zero\r\nalpha beta\r\n\r\nALPHA gamma\r\nomega\r\n");
     try fix.write("notrail.txt", "first\nfoo.bar and foo_bar\nlast line");
     try fix.write("blank_end.txt", "head\nalpha\n\n");
+    try fix.write("edge.txt", "alpha at byte zero\nomega before alpha\ncol1\tcol2\n");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ctx = fix.ctx();
+
+    const tab_alt = try matcher_of(arena, "alpha|col1\\tcol2", true);
+    try testing.expectEqual(@as(usize, 2), tab_alt.literals.len);
+    try testing.expectEqualStrings("col1\tcol2", tab_alt.literals[1]);
 
     const cases = [_]struct {
         pattern: []const u8,
@@ -2072,9 +2077,12 @@ test "unified_grep: whole-file literal scan matches regex on CRLF, context, case
         .{ .pattern = "alpha", .case = .smart, .context = 1, .count = false },
         .{ .pattern = "ALPHA", .case = .smart, .context = 1, .count = false },
         .{ .pattern = "foo\\.bar", .case = .sensitive, .context = 1, .count = false },
+        .{ .pattern = "alpha|omega", .case = .sensitive, .context = 1, .count = false },
         .{ .pattern = "alpha|omega", .case = .insensitive, .context = 2, .count = false },
         .{ .pattern = "alpha|omega", .case = .sensitive, .context = 0, .count = true },
         .{ .pattern = "foo\\.bar|last", .case = .sensitive, .context = 2, .count = false },
+        .{ .pattern = "alpha|col1\\tcol2", .case = .sensitive, .context = 1, .count = false },
+        .{ .pattern = "col1\\tcol2|omega", .case = .sensitive, .context = 0, .count = true },
     };
 
     for (cases) |c| {
@@ -2085,6 +2093,7 @@ test "unified_grep: whole-file literal scan matches regex on CRLF, context, case
             .context = c.context,
             .count = c.count,
         });
+        try testing.expect(fast_res.total > 0);
         // Force the regex path with a non-capturing group `(?:...)` around the same pattern.
         const forced_regex = try arena.print("(?:{s})", .{c.pattern});
         const slow_res = try execute(arena, &ctx, .{
