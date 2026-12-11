@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const client_module = @import("client.zig");
 const Wake = @import("Wake.zig");
+const Link = @import("Link.zig");
 
 const testing = std.testing;
 const Io = std.Io;
@@ -246,6 +247,50 @@ fn write_events(io: Io, peer: Io.net.Stream, written: *Io.Event) !void {
     @memcpy(line[head.len + EVENT_TEXT_BYTES ..], tail);
     var writer = peer.writer(io, &.{});
     for (0..EVENTS) |_| try writer.interface.writeAll(&line);
+}
+
+/// Reads `count` lines from `peer` and sets `got` after each one.
+fn read_lines(io: Io, peer: Io.net.Stream, count: u32, got: *Io.Event) !void {
+    var read_buffer: [256]u8 = undefined;
+    var reader = peer.reader(io, &read_buffer);
+    for (0..count) |_| {
+        _ = (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+        got.set(io);
+    }
+}
+
+const WAKE_ROUNDS: u32 = 2000;
+
+test "client link: a poll with no wait takes no wake from the writer" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    const address: Io.net.UnixAddress = try .init(host.path());
+    const stream = try address.connect(io);
+    const link = Link.open(gpa, io, .{ .socket = stream }) catch |err| {
+        stream.close(io);
+        return err;
+    };
+    defer link.close();
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var got: Io.Event = .unset;
+    var task = try io.concurrent(read_lines, .{ io, peer, WAKE_ROUNDS, &got });
+    defer task.cancel(io) catch |err| std.log.debug("link test: read task: {t}", .{err});
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    // Each round: a request wakes the writer, and the frame polls the link at once. The poll
+    // must not take the writer's wake, or the request never leaves.
+    for (0..WAKE_ROUNDS) |_| {
+        got.reset();
+        try link.send("{}\n");
+        const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
+        try testing.expectEqual(.empty, try link.take(&line, now.toDeadline(io)));
+        try wait_for(io, &got);
+    }
 }
 
 test "client link: lines that come while the frame does not poll leave the socket" {
