@@ -441,8 +441,37 @@ pub fn close_column(name: []const u8, valid: []const []const u8) ?[]const u8 {
 
 const TWO_EDITS_LEN_MIN = 6;
 
+const NAME_COLUMN = "name";
+const PATH_COLUMN = "path";
+
+/// `obj` with the column `name` read from `path`, for a table that has `path` and no `name`:
+/// a file name is the last part of its path. A plain `where` value becomes `contains`,
+/// because no path is equal to a file name. Null when the fault is not that column.
+fn path_for_name(
+    arena: Allocator,
+    obj: ObjectMap,
+    fault: ColumnFault,
+    valid: []const []const u8,
+) Allocator.Error!?ObjectMap {
+    if (!std.mem.eql(u8, fault.name, NAME_COLUMN)) return null;
+    if (!contains(valid, PATH_COLUMN)) return null;
+    const fixed = try fix_column(arena, obj, fault.clause, fault.name, PATH_COLUMN);
+    if (fault.clause != .where) return fixed;
+    const asked = obj.get("where") orelse return fixed;
+    // A where that has `path` too keeps its own `path` filter.
+    if (asked != .object or asked.object.get(PATH_COLUMN) != null) return fixed;
+    const value = asked.object.get(NAME_COLUMN) orelse return fixed;
+    if (value != .string) return fixed;
+    var filter: ObjectMap = .empty;
+    try filter.put(arena, "contains", value);
+    const where = try rename_arg(arena, asked.object, NAME_COLUMN, PATH_COLUMN);
+    return try with_arg(arena, fixed, "where", .{
+        .object = try with_arg(arena, where, PATH_COLUMN, .{ .object = filter }),
+    });
+}
+
 /// The error for `fault`: it names the valid columns, and its Next step is `obj` with the
-/// column replaced by a close name or removed.
+/// column replaced by a close name, read from `path` when it is `name`, or removed.
 pub fn unknown_column_error(
     arena: Allocator,
     table: []const u8,
@@ -450,10 +479,11 @@ pub fn unknown_column_error(
     fault: ColumnFault,
     valid: []const []const u8,
 ) Allocator.Error![]const u8 {
-    const fixed = try fix_column(arena, obj, fault.clause, fault.name, close_column(
-        fault.name,
-        valid,
-    ));
+    const fixed = if (close_column(fault.name, valid)) |close|
+        try fix_column(arena, obj, fault.clause, fault.name, close)
+    else
+        try path_for_name(arena, obj, fault, valid) orelse
+            try fix_column(arena, obj, fault.clause, fault.name, null);
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.print("Error: query: unknown column \"{s}\" in {t} on {s}; valid columns: ", .{
