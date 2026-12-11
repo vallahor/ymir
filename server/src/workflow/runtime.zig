@@ -1589,9 +1589,15 @@ pub fn deliver_inline_stage(
 pub const StageSpec = struct { title: []const u8, kind: run_module.TaskKind };
 
 const StageField = enum { kind, name, task };
+const StageTable = enum { subagent };
+const StageVerb = enum { start };
 
 /// Parses `code` and extracts up to `PLAN_STEPS_MAX` `subagent.start{...}` stages in source order.
-pub fn extract_stages(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error![]const StageSpec {
+pub fn extract_stages(
+    gpa: Allocator,
+    arena: Allocator,
+    code: []const u8,
+) Allocator.Error![]const StageSpec {
     var parser: lua_parser = undefined;
     parser.init(gpa);
     defer parser.deinit();
@@ -1605,8 +1611,9 @@ pub fn extract_stages(gpa: Allocator, arena: Allocator, code: []const u8) Alloca
         const callee = ast.full(call.a);
         if (callee.kind != .index or callee.v == 0) continue;
         const base = ast.full(callee.a);
-        if (base.kind != .global or !std.mem.eql(u8, ast.name_text(base.name), "subagent") or
-            !std.mem.eql(u8, ast.str_text(@intCast(callee.v)), "start")) continue;
+        if (base.kind != .global) continue;
+        if (std.meta.stringToEnum(StageTable, ast.name_text(base.name)) != .subagent) continue;
+        if (std.meta.stringToEnum(StageVerb, ast.str_text(@intCast(callee.v))) != .start) continue;
         const args = ast.span_ids(call.list);
         var kind: run_module.TaskKind = .code;
         var name: []const u8 = "";
@@ -1617,7 +1624,8 @@ pub fn extract_stages(gpa: Allocator, arena: Allocator, code: []const u8) Alloca
                 if (key_id == 0) continue;
                 const kn = ast.full(key_id);
                 if (kn.kind != .string) continue;
-                const field = std.meta.stringToEnum(StageField, ast.str_text(@intCast(kn.v))) orelse continue;
+                const key = ast.str_text(@intCast(kn.v));
+                const field = std.meta.stringToEnum(StageField, key) orelse continue;
                 const text = stage_expr_str(ast, val_id, 0) orelse continue;
                 switch (field) {
                     .kind => kind = run_module.TaskKind.parse(text) catch .code,
@@ -1644,10 +1652,12 @@ fn stage_expr_str(ast: *const lua_ast.Ast, id: lua_ast.NodeId, depth: u8) ?[]con
         .paren => stage_expr_str(ast, node.a, depth + 1),
         .local => blk: {
             const v = ast.vars.items[@intCast(node.v)];
-            break :blk if (v.flags.assigned or v.value == 0) null else stage_expr_str(ast, v.value, depth + 1);
+            if (v.flags.assigned or v.value == 0) break :blk null;
+            break :blk stage_expr_str(ast, v.value, depth + 1);
         },
         .binary => switch (node.op) {
-            .@"or" => stage_expr_str(ast, node.a, depth + 1) orelse stage_expr_str(ast, node.b, depth + 1),
+            .@"or" => stage_expr_str(ast, node.a, depth + 1) orelse
+                stage_expr_str(ast, node.b, depth + 1),
             .concat => stage_expr_str(ast, node.a, depth + 1),
             else => null,
         },

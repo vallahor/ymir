@@ -349,7 +349,13 @@ test "subagent start: start_child_json links request=N and refuses a row that is
     }
     try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
 
-    const started = try rig.coordinator.start_child_json(arena, try arena.print(args, .{row}), "", 0);
+    const started = try rig.coordinator.start_child_json(
+        arena,
+        try arena.print(args, .{row}),
+        "",
+        0,
+    );
+
     errdefer std.debug.print("{s}\n", .{started.text});
     try testing.expect(!started.failed);
     try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);

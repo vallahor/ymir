@@ -548,10 +548,12 @@ fn call_with_host(
 
 fn workflow_run_of(arena: std.mem.Allocator, db: db_module.Db, json: []const u8) !run_module.Run {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-    return (try db_module.run_get(db, arena, parsed.object.get("run").?.string)) orelse error.TestUnexpectedResult;
+    const id = parsed.object.get("run").?.string;
+    return (try db_module.run_get(db, arena, id)) orelse error.TestUnexpectedResult;
 }
 
 test "workflow plan: workflow.start writes plan steps with kind and child done{} closes them" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -575,7 +577,10 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     defer host.bell.close(io);
     try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
     host.scheduler = .init(gpa, host.db, clock.clock(), .{
-        .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
         .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
         .ring = .{ .context = &host, .ring_fn = TestHost.ring },
         .state_root = root,
@@ -593,14 +598,18 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     });
     defer main.deinit();
 
-    // 1. Two-stage workflow (code then fix): plan written with TaskKinds; child done{} closes each step.
+    // 1. Two-stage workflow (code then fix): plan has TaskKinds; child done{} closes each step.
+    const wf_code =
+        "local a = subagent.start{kind=\"code\", name=\"part-a\", task=\"Add a\"," ++
+        " query_skip=\"test\", worktree=false}\n" ++
+        "local wa = wait{runs={a.run}}\n" ++
+        "local b = subagent.start{kind=\"fix\", name=\"part-b\", task=\"Fix b\"," ++
+        " query_skip=\"test\", worktree=false}\n" ++
+        "local wb = wait{runs={b.run}}\nreturn wa.runs[1].result .. wb.runs[1].result";
     const start_args = try std.json.Stringify.valueAlloc(arena, .{
         .action = "start",
         .name = "two-edit",
-        .code = "local a = subagent.start{kind=\"code\", name=\"part-a\", task=\"Add a\", query_skip=\"test\", worktree=false}\n" ++
-            "local wa = wait{runs={a.run}}\n" ++
-            "local b = subagent.start{kind=\"fix\", name=\"part-b\", task=\"Fix b\", query_skip=\"test\", worktree=false}\n" ++
-            "local wb = wait{runs={b.run}}\nreturn wa.runs[1].result .. wb.runs[1].result",
+        .code = wf_code,
     }, .{});
     const started = try call_with_host(&host, &main, arena, .workflow, start_args);
     try testing.expect(!started.failed);
@@ -610,7 +619,8 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
         planner.Work{ .open = .{ .plan = wf_row.plan, .edit_steps = 2 } },
         try planner.open_work(main.planner_db, "s_wf_plan"),
     );
-    const plan1 = (try planner.load(main.planner_db, arena, wf_row.plan)) orelse return error.TestUnexpectedResult;
+    const plan1 = (try planner.load(main.planner_db, arena, wf_row.plan)) orelse
+        return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 2), plan1.steps.len);
     try testing.expectEqual(@as(?run_module.TaskKind, .code), plan1.steps[0].kind);
     try testing.expectEqual(@as(?run_module.TaskKind, .fix), plan1.steps[1].kind);
@@ -625,7 +635,13 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
         .project_db = project_db,
         .planner_db = planner_db_path,
         .root = tree,
-        .caller = .{ .id = c1.id, .session = "s_wf_plan", .cwd = tree, .role = .subagent, .plan = c1.plan },
+        .caller = .{
+            .id = c1.id,
+            .session = "s_wf_plan",
+            .cwd = tree,
+            .role = .subagent,
+            .plan = c1.plan,
+        },
         .reply_timeout_ms = 2_000,
     });
     defer child1.deinit();
@@ -676,7 +692,13 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
         .project_db = project_db,
         .planner_db = planner_db_path,
         .root = tree,
-        .caller = .{ .id = c2.id, .session = "s_wf_plan", .cwd = tree, .role = .subagent, .plan = c2.plan },
+        .caller = .{
+            .id = c2.id,
+            .session = "s_wf_plan",
+            .cwd = tree,
+            .role = .subagent,
+            .plan = c2.plan,
+        },
         .reply_timeout_ms = 2_000,
     });
     defer child2.deinit();
@@ -690,24 +712,44 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     );
     try testing.expect(!d2.failed);
     try testing.expectEqual(planner.Work.none, try planner.open_work(main.planner_db, "s_wf_plan"));
-    const plan_done = (try planner.load(main.planner_db, arena, wf_row.plan)) orelse return error.TestUnexpectedResult;
+    const plan_done = (try planner.load(main.planner_db, arena, wf_row.plan)) orelse
+        return error.TestUnexpectedResult;
     try testing.expectEqual(planner.PlanState.done, plan_done.state);
     try testing.expectEqual(planner.StepState.done, plan_done.steps[0].state);
     try testing.expectEqual(planner.StepState.done, plan_done.steps[1].state);
-    try host.scheduler.send(.{ .turn_ended = .{ .run = host.scheduler.actor.find(c2.id).?, .end = .{ .done = "ok" } } });
+    const c2_idx = host.scheduler.actor.find(c2.id).?;
+    try host.scheduler.send(.{ .turn_ended = .{ .run = c2_idx, .end = .{ .done = "ok" } } });
 
-    // 2. Dry-run failure and 0-stage workflow write no plan; untaken branch closes on workflow end.
-    try testing.expect((try call_with_host(&host, &main, arena, .workflow, "{\"action\":\"start\",\"code\":\"error('boom')\"}")).failed);
-    const zero = try call_with_host(&host, &main, arena, .workflow, "{\"action\":\"start\",\"code\":\"return 1\"}");
-    try testing.expectEqual(@as(i64, 0), (try workflow_run_of(arena, host.db, zero.details_json)).plan);
+    // 2. Dry-run failure and 0-stage workflow write no plan; untaken branch closes on end.
+    const dry_fail = try call_with_host(
+        &host,
+        &main,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"code\":\"error('boom')\"}",
+    );
+    try testing.expect(dry_fail.failed);
+    const zero = try call_with_host(
+        &host,
+        &main,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"code\":\"return 1\"}",
+    );
+    const zero_row = try workflow_run_of(arena, host.db, zero.details_json);
+    try testing.expectEqual(@as(i64, 0), zero_row.plan);
 
+    const br_code =
+        "local a = subagent.start{kind=\"code\", task=\"Impl\"," ++
+        " query_skip=\"test\", worktree=false}\n" ++
+        "local wa = wait{runs={a.run}}\n" ++
+        "if wa.runs[1].result == 'changes' then subagent.start{kind=\"fix\", task=\"Fix\"," ++
+        " query_skip=\"test\", worktree=false} end\n" ++
+        "return wa.runs[1].result";
     const br_args = try std.json.Stringify.valueAlloc(arena, .{
         .action = "start",
         .name = "branch-wf",
-        .code = "local a = subagent.start{kind=\"code\", task=\"Impl\", query_skip=\"test\", worktree=false}\n" ++
-            "local wa = wait{runs={a.run}}\n" ++
-            "if wa.runs[1].result == 'changes' then subagent.start{kind=\"fix\", task=\"Fix\", query_skip=\"test\", worktree=false} end\n" ++
-            "return wa.runs[1].result",
+        .code = br_code,
     }, .{});
     const br = try call_with_host(&host, &main, arena, .workflow, br_args);
     const br_row = try workflow_run_of(arena, host.db, br.details_json);
@@ -716,7 +758,8 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     try host.scheduler.send(.{ .report = .{ .run = br_idx, .status = .pass } });
     try host.scheduler.send(.{ .turn_ended = .{ .run = br_idx, .end = .{ .done = "ok" } } });
     try testing.expectEqual(planner.Work.none, try planner.open_work(main.planner_db, "s_wf_plan"));
-    const br_plan = (try planner.load(main.planner_db, arena, br_row.plan)) orelse return error.TestUnexpectedResult;
+    const br_plan = (try planner.load(main.planner_db, arena, br_row.plan)) orelse
+        return error.TestUnexpectedResult;
     try testing.expectEqual(planner.StepState.done, br_plan.steps[0].state);
     try testing.expectEqual(planner.StepState.skipped, br_plan.steps[1].state);
 }

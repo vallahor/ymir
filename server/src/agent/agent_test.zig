@@ -1378,8 +1378,14 @@ const WorkflowStageTool = struct {
                 \\{"verb":"code","status":"pass","summary":"stage done","checks":"from_run"}
             ;
             const helpers = tool.coordination.helpers();
-            const res = helpers.call(helpers.context, arena, .deliver, payload, &tool.stop, null) catch
-                return .{ .text = "deliver failed", .is_error = true };
+            const res = helpers.call(
+                helpers.context,
+                arena,
+                .deliver,
+                payload,
+                &tool.stop,
+                null,
+            ) catch return .{ .text = "deliver failed", .is_error = true };
             if (res.failed) return .{ .text = res.text, .is_error = true };
         }
         return .{ .text = "clean" };

@@ -500,25 +500,6 @@ fn run_batch(
     return guide.hints(arena_state.allocator(), context, calls, false);
 }
 
-test "guide: a plan create result gives the plan id to the delegation hint" {
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const context: Context = .{ .io = testing.io };
-    const calls = [_]Call{.{
-        .name = "plan",
-        .args = "{\"action\":\"create\",\"steps\":[{\"title\":\"s\"}]}",
-        .created_plan = 1,
-    }};
-    try testing.expectEqualStrings(
-        PREFIX ++ (comptime TEXT.get(.delegate)) ++
-            "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=1, " ++
-            "step=1, query={{path=\"<the folder step 1 changes>\"}}})",
-        try run_batch(&guide, &arena, context, &calls),
-    );
-}
-
 test "guide: Subagents fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
@@ -749,94 +730,6 @@ test "guide hint reference clone" {
         "\"task\":\"Fix src/a.odin\",\"query\":[{\"clone\":\"s1-ab\"}]}" };
     const known = try hint_batch(&d, &arena, HINT_CONTEXT, &.{start});
     try testing.expect(!has(known, "clone=\"s1-ab\"}}}"));
-}
-
-test "guide hint reference delegate" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var a: Guide = .init(testing.allocator);
-    defer a.deinit();
-    const create: Call = .{ .name = "plan", .args = "{\"action\":\"create\",\"title\":\"x\"," ++
-        "\"steps\":[{\"title\":\"a\"},{\"title\":\"b\",\"needs\":[1]},{\"title\":\"c\"}]}" };
-    var context = HINT_CONTEXT;
-    context.plan = 912;
-    const prefix = "If you delegate steps of this plan: " ++
-        "one script starts the subagents of the steps " ++
-        "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
-        "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
-        "plan id.";
-    try testing.expectEqualStrings(
-        prefix ++
-            "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++
-            "query={{path=\"<the folder step 1 changes>\"}}})" ++
-            "\ntext(subagent.code{task=[=[<the brief of step 3>]=], plan=912, step=3, " ++
-            "query={{path=\"<the folder step 3 changes>\"}}})",
-        try hint_batch(&a, &arena, context, &.{create}),
-    );
-    var c: Guide = .init(testing.allocator);
-    defer c.deinit();
-    var clone_context = HINT_CONTEXT;
-    clone_context.plan = 7;
-    _ = try hint_batch(&c, &arena, clone_context, &.{.{
-        .name = "query",
-        .args = "{\"path\":\"src\"}",
-        .text = "Evidence s1-ab (scope: src; files as of now).",
-    }});
-    const cloned = try hint_batch(&c, &arena, clone_context, &.{.{
-        .name = "plan",
-        .args = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[\"a\"]}",
-    }});
-    try expect_hint_fragment("plan=7, step=1, query={{clone=\"s1-ab\"}}})", cloned);
-    const no = [_]struct { plan: i64, subagent: bool, calls: []const Call }{
-        .{
-            .plan = 912,
-            .subagent = false,
-            .calls = &.{ create, .{
-                .name = "subagent",
-                .args = "{\"action\":\"start\",\"task\":\"t\",\"plan\":912,\"step\":1}",
-            } },
-        },
-        .{ .plan = 912, .subagent = true, .calls = &.{create} },
-        .{ .plan = 0, .subagent = false, .calls = &.{create} },
-        .{
-            .plan = 912,
-            .subagent = false,
-            .calls = &.{.{
-                .name = "plan",
-                .args = "{\"action\":\"create\",\"title\":\"x\"," ++
-                    "\"steps\":[{\"title\":\"a\",\"needs\":[2]}]}",
-            }},
-        },
-    };
-    for (no) |case| {
-        var b: Guide = .init(testing.allocator);
-        defer b.deinit();
-        context.plan = case.plan;
-        context.subagent = case.subagent;
-        try expect_no_hint_prefix(prefix, try hint_batch(&b, &arena, context, case.calls));
-    }
-}
-test "guide: Delegate starts the ready steps of a new plan; never in a subagent" {
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const create = [_]Call{.{ .name = "plan", .args = "{\"action\":\"create\",\"steps\":[{\"titl" ++
-        "e\":\"a\"},{\"title\":\"b\",\"needs\":[1]},{\"title\":\"c\"}]}" }};
-    try testing.expectEqualStrings(
-        "",
-        try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7, .subagent = true }, &create),
-    );
-    const text = try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &create);
-    try testing.expect(std.mem.find(u8, text, "plan=7, step=1,") != null);
-    try testing.expect(std.mem.find(u8, text, "step=2,") == null);
-    try testing.expect(std.mem.find(u8, text, "plan=7, step=3,") != null);
-    const started = [_]Call{ create[0], .{ .name = "subagent", .args = "{\"action\":\"start\"}" } };
-    try testing.expectEqualStrings(
-        "",
-        try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &started),
-    );
 }
 
 test "guide: Edits fills one edit{steps} call for one pair in 2 files; edit{steps} stops it" {

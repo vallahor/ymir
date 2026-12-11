@@ -96,8 +96,6 @@ pub const Kind = enum {
     single_read,
     /// A subagent start with query_skip while a session scout id covers its task: the clone.
     clone,
-    /// A main session created a plan and started no subagent: the starts of its ready steps.
-    delegate,
     /// A read of a source file before the first edit whose sibling test file is not read: name it.
     tests,
     /// One change repeated in several files: edit{steps=...} (an extra line).
@@ -138,8 +136,6 @@ pub const WAIT_MIN = 120;
 /// Search: a literal pattern has at least 3 bytes; hits in one file need at least 3.
 pub const TERM_MIN = 3;
 pub const SEARCH_HITS_MIN = 3;
-/// Delegate: the ready steps the snippet starts at most.
-pub const STEPS_MAX = 3;
 /// Tests: a longer test file is read as its outline.
 pub const TEST_LINES_MAX = 400;
 /// The most calls of one batch, test files remembered and edit{find=...} files remembered.
@@ -172,12 +168,6 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "without a " ++
         "rerun. Limit: a clone is the stored result; the subagent sees which files changed " ++
         "since.",
-    .delegate = "If you delegate steps of this plan: one script starts the subagents of " ++
-        "the steps that can run now, and the turn can end after it; each report arrives as " ++
-        "mail, so a " ++
-        "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
-        "plan id.",
     .tests = "If you will change %s: its tests are in %s. One call reads them with your next " ++
         "reads; read alone later, they cost a round. Reads change nothing.",
     .edits = "If these edits are one change repeated in several files (a call replaced, plus " ++
@@ -588,8 +578,6 @@ pub fn hint(
         }
     };
 
-    const delegate = try guide.hint_delegate(arena, context, calls);
-    if (delegate.len > 0 and guide.pick(.delegate)) return delegate;
     const search = try guide.hint_search(arena, context, calls, explored);
     if (search.len > 0 and guide.pick(.search)) return search;
     if (consecutive_single_read and guide.single_read_enabled and guide.pick(.single_read)) {
@@ -627,62 +615,6 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
     const end = std.mem.findAny(u8, scope, ";)") orelse return;
     try guide.set(&guide.scout_id, rest[0..space]);
     try guide.set(&guide.scope, scope[0..end]);
-}
-
-/// Delegate: a main session's batch created a plan and started no subagent: one start per
-/// ready step (no needs), at most `STEPS_MAX`.
-fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
-    OutOfMemory,
-}![]const u8 {
-    if (context.subagent) return "";
-    var plan = context.plan;
-    var steps: []const Value = &.{};
-    var created = false;
-    for (calls) |call| {
-        const tool = tool_of(call) orelse continue;
-        switch (tool) {
-            .subagent => return "",
-            .plan => {},
-            else => continue,
-        }
-        const args = parse(arena, call.args) orelse continue;
-        const action = action_of(args);
-        if (call.failed) continue;
-        if (tool == .plan and action == .create and call.created_plan > 0) {
-            plan = call.created_plan;
-        }
-        if (tool == .plan and action == .create) {
-            created = true;
-            steps = array_of(args, "steps");
-        }
-    }
-    if (!created or plan == 0) return "";
-    var out: Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.writeAll(TEXT.get(.delegate)) catch return error.OutOfMemory;
-    var count: usize = 0;
-    for (steps, 1..) |step, number| {
-        if (array_of(step, "needs").len > 0) continue;
-        if (count == STEPS_MAX) break;
-        w.print(
-            "\ntext(subagent.code{{task=[=[<the brief of step {d}>]=], " ++
-                "plan={d}, step={d}, query={{",
-            .{ number, plan, number },
-        ) catch return error.OutOfMemory;
-        w.writeByte('{') catch return error.OutOfMemory;
-        if (guide.scout_id.len > 0) {
-            w.writeAll("clone=") catch return error.OutOfMemory;
-            quote(w, guide.scout_id) catch return error.OutOfMemory;
-        } else {
-            w.print(
-                "path=\"<the folder step {d} changes>\"",
-                .{number},
-            ) catch return error.OutOfMemory;
-        }
-        w.writeAll("}}})") catch return error.OutOfMemory;
-        count += 1;
-    }
-    return if (count > 0) out.written() else "";
 }
 
 /// Search: the batch's literal greps (at most 2) whose hits need reading, when the batch
@@ -1318,7 +1250,6 @@ const Tool = enum {
     grep,
     query,
     lsp,
-    plan,
     codemode,
     subagent,
 };
@@ -1350,7 +1281,7 @@ fn is_single_read(calls: []const Call) bool {
 }
 
 /// The `action` arguments that the hints read.
-const Action = enum { status, activity, start, create };
+const Action = enum { status, activity, start };
 
 fn action_of(args: Value) ?Action {
     return std.meta.stringToEnum(Action, text_of(args, "action"));

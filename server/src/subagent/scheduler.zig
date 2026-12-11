@@ -2937,7 +2937,11 @@ fn open_planner_rw(arena: std.mem.Allocator, root: []const u8) ?Db {
     };
 }
 
-fn workflow_session(scheduler: *Scheduler, arena: std.mem.Allocator, parent: []const u8) []const u8 {
+fn workflow_session(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    parent: []const u8,
+) []const u8 {
     if (std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX))
         return parent[actor_module.SESSION_PREFIX.len..];
     if (scheduler.actor.find(parent)) |pi| {
@@ -2952,15 +2956,25 @@ fn create_workflow_plan(scheduler: *Scheduler, arena: std.mem.Allocator, run: *c
     if (scheduler.options.state_root.len == 0 or run.workflow_code.len == 0) return 0;
     const session = scheduler.workflow_session(arena, run.parent);
     if (session.len == 0) return 0;
-    const stages = workflow_runtime.extract_stages(scheduler.gpa, arena, run.workflow_code) catch return 0;
+    const stages = workflow_runtime.extract_stages(
+        scheduler.gpa,
+        arena,
+        run.workflow_code,
+    ) catch return 0;
     if (stages.len == 0) return 0;
     var pdb = open_planner_rw(arena, scheduler.options.state_root) orelse return 0;
     defer pdb.close();
     const steps = arena.alloc(planner.StepIn, stages.len) catch return 0;
     for (stages, steps) |stage, *out| out.* = .{ .title = stage.title, .kind = stage.kind };
-    const title = if (run.workflow_name.len > 0) run.workflow_name else if (run.name.len > 0) run.name else "workflow";
+    const title = if (run.workflow_name.len > 0)
+        run.workflow_name
+    else if (run.name.len > 0)
+        run.name
+    else
+        "workflow";
     const cwd = if (run.cwd.len > 0) run.cwd else scheduler.options.project_root;
-    const created = planner.create(pdb, cwd, session, title, "", steps, scheduler.clock.wall_ms()) catch |err| {
+    const now_ms = scheduler.clock.wall_ms();
+    const created = planner.create(pdb, cwd, session, title, "", steps, now_ms) catch |err| {
         std.log.warn("subagents: workflow plan create for {s} failed: {t}", .{ run.id, err });
         return 0;
     };
@@ -2979,7 +2993,12 @@ fn drop_workflow_plan(scheduler: *Scheduler, arena: std.mem.Allocator, plan_id: 
     };
 }
 
-fn pick_workflow_stage_step(scheduler: *Scheduler, plan_id: i64, stage_index: u32, kind: run_module.TaskKind) u32 {
+fn pick_workflow_stage_step(
+    scheduler: *Scheduler,
+    plan_id: i64,
+    stage_index: u32,
+    kind: run_module.TaskKind,
+) u32 {
     if (plan_id == 0 or scheduler.options.state_root.len == 0) return 0;
     var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer scratch.deinit();
@@ -3011,7 +3030,10 @@ fn close_workflow_step(
     };
     if (step_n == 0) return;
     _ = planner.close_step(pdb, arena, plan_id, step_n, state, checker, note, now_ms) catch |err| {
-        std.log.warn("subagents: workflow step {d} of plan {d} failed: {t}", .{ step_n, plan_id, err });
+        std.log.warn(
+            "subagents: workflow step {d} of plan {d} failed: {t}",
+            .{ step_n, plan_id, err },
+        );
         return;
     };
 }
@@ -3033,15 +3055,46 @@ fn close_ended_plan_steps(scheduler: *Scheduler, index: u32) void {
             if (planner.ended(step.state)) continue;
             if (step.who.len > 0) if (scheduler.actor.find(step.who)) |oi|
                 if (scheduler.actor.get(oi).state.live()) continue;
-            _ = planner.close_step(pdb, arena, run.plan, step.n, .skipped, run.id, "workflow ended", now_ms) catch {};
+            _ = planner.close_step(
+                pdb,
+                arena,
+                run.plan,
+                step.n,
+                .skipped,
+                run.id,
+                "workflow ended",
+                now_ms,
+            ) catch |err| {
+                std.log.warn(
+                    "subagents: workflow end close step {d} of plan {d}: {t}",
+                    .{ step.n, run.plan, err },
+                );
+            };
         }
         return;
     }
     if (run.step == 0) return;
-    const parent_is_wf = if (scheduler.actor.find(run.parent)) |pi| scheduler.actor.get(pi).role == .workflow else false;
+    const parent_is_wf = if (scheduler.actor.find(run.parent)) |pi|
+        scheduler.actor.get(pi).role == .workflow
+    else
+        false;
     if (!parent_is_wf) return;
     const st: planner.StepState = if (run.state == .done) .done else .skipped;
-    _ = planner.close_step(pdb, arena, run.plan, run.step, st, run.id, "workflow stage ended", now_ms) catch {};
+    _ = planner.close_step(
+        pdb,
+        arena,
+        run.plan,
+        run.step,
+        st,
+        run.id,
+        "workflow stage ended",
+        now_ms,
+    ) catch |err| {
+        std.log.warn(
+            "subagents: child end close step {d} of plan {d}: {t}",
+            .{ run.step, run.plan, err },
+        );
+    };
 }
 
 fn clear_inline_stage(scheduler: *Scheduler, workflow_id: []const u8) void {
