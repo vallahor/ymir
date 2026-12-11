@@ -14,13 +14,10 @@ const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
 const Store = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
-const PolicyGate = @import("../policy/gate.zig");
 
 gpa: std.mem.Allocator,
 io: std.Io,
 searcher: ?*Searcher,
-/// Policy gate for path-query read checks; outlives the finds (threads join in `destroy`).
-gate: ?*PolicyGate,
 /// The project folder; owned.
 root: []const u8,
 /// User home folder for `@~/` queries; owned.
@@ -83,7 +80,6 @@ pub fn create(
     store: ?*Store,
     root: []const u8,
     home: []const u8,
-    gate: ?*PolicyGate,
 ) error{OutOfMemory}!*Finds {
     assert(root.len > 0);
     const finds = try gpa.create(Finds);
@@ -96,7 +92,6 @@ pub fn create(
         .gpa = gpa,
         .io = io,
         .searcher = searcher,
-        .gate = gate,
         .root = root_copy,
         .home = home_copy,
         .trees = .{ .io = io, .store = store },
@@ -197,7 +192,6 @@ fn run(finds: *Finds, index: u32) void {
                 .searcher = finds.searcher,
                 .stop = slot.stop,
                 .home = finds.home,
-                .policy_gate = finds.gate,
                 .path_query = request.path_query,
             };
             break :files if (harness_files.ranked_files(

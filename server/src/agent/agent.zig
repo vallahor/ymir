@@ -4511,7 +4511,6 @@ fn admit_result(native: *Native, slot: *Slot, bound: seam.BoundResult) TurnError
     switch (owned.result) {
         .allow => {
             slot.call.write_target = owned.write_target;
-            slot.call.bound_mode = if (native.gate.check_fn != null) .required else .optional;
             owned.write_target = null;
             return true;
         },
@@ -4527,7 +4526,6 @@ fn admit_result(native: *Native, slot: *Slot, bound: seam.BoundResult) TurnError
             // A stop during the wait refuses the call, as a deny: the user did not allow it.
             if (try native.wait_approval(approval)) {
                 slot.call.write_target = owned.write_target;
-                slot.call.bound_mode = if (native.gate.check_fn != null) .required else .optional;
                 owned.write_target = null;
                 return true;
             }

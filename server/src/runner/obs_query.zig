@@ -975,7 +975,7 @@ fn discover_log_files(
             }
             const rem = bounds.total_bytes_max - total_bytes;
             const cap = @min(bounds.file_bytes_max, rem);
-            const read_res = read_confined_log(io, arena, root_dir, clean, cap, tail_mode) catch |e|
+            const read_res = read_log_file(io, arena, root_dir, clean, cap, tail_mode) catch |e|
                 switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
@@ -1009,11 +1009,11 @@ fn discover_log_files(
     if (!is_glob) {
         const clean = trim_leading_dot_slash(spec);
         if (clean.len > 0 and !std.mem.eql(u8, clean, ".")) {
-            const kind = confine.kind_of(io, root_dir, clean) catch |err| switch (err) {
+            const opened = confine.open_entry_path(io, root_dir, clean) catch |err| switch (err) {
                 error.Missing => return .{ .files = &.{} },
                 error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
                     arena,
-                    "obs_query: log path is a symlink or unsupported file type: \"{s}\"",
+                    "obs_query: log path is an unsupported file type: \"{s}\"",
                     .{spec},
                 ) },
                 else => return .{ .error_text = try std.fmt.allocPrint(
@@ -1022,9 +1022,13 @@ fn discover_log_files(
                     .{spec},
                 ) },
             };
-            if (kind == .file) {
+            switch (opened) {
+                .file => |f| f.close(io),
+                .folder => |d| d.close(io),
+            }
+            if (opened == .file) {
                 const cap = @min(bounds.file_bytes_max, bounds.total_bytes_max);
-                const read_res = read_confined_log(
+                const read_res = read_log_file(
                     io,
                     arena,
                     root_dir,
@@ -1049,19 +1053,21 @@ fn discover_log_files(
     const walk_rel = if (std.mem.eql(u8, walk_prefix, ".")) "" else walk_prefix;
     const glob_pattern = if (is_glob) trim_leading_dot_slash(spec) else "";
 
-    const start_dir = confine.open_dir(io, root_dir, walk_rel) catch |err| switch (err) {
-        error.Missing => return .{ .files = &.{} },
-        error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "obs_query: log path is a symlink or not a directory: \"{s}\"",
-            .{spec},
-        ) },
-        else => return .{ .error_text = try std.fmt.allocPrint(
-            arena,
-            "obs_query: log path refused: \"{s}\"",
-            .{spec},
-        ) },
-    };
+    const target_dir = if (walk_rel.len == 0) "." else walk_rel;
+    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err|
+        switch (err) {
+            error.FileNotFound => return .{ .files = &.{} },
+            error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "obs_query: log path is not a directory: \"{s}\"",
+                .{spec},
+            ) },
+            else => return .{ .error_text = try std.fmt.allocPrint(
+                arena,
+                "obs_query: log path refused: \"{s}\"",
+                .{spec},
+            ) },
+        };
     defer start_dir.close(io);
 
     var dirs_visited: usize = 0;
@@ -1125,7 +1131,11 @@ fn walk_log_dir(
             try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel_dir, entry.name });
 
         if (entry.kind == .directory) {
-            const child_dir = confine.open_dir(io, root_dir, child_rel) catch continue;
+            const child_dir = dir.openDir(
+                io,
+                entry.name,
+                .{ .follow_symlinks = false, .iterate = true },
+            ) catch continue;
             defer child_dir.close(io);
             try walk_log_dir(
                 io,
@@ -1146,7 +1156,7 @@ fn walk_log_dir(
             if (glob_pattern.len > 0 and !repo_query.glob_match(glob_pattern, child_rel)) continue;
             const rem = bounds.total_bytes_max - total_bytes.*;
             const cap = @min(bounds.file_bytes_max, rem);
-            const read_res = read_confined_log(
+            const read_res = read_log_file(
                 io,
                 arena,
                 root_dir,
@@ -1174,7 +1184,7 @@ const BoundedRead = struct {
     skipped_prefix: bool = false,
 };
 
-fn read_confined_log(
+fn read_log_file(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
@@ -1182,16 +1192,9 @@ fn read_confined_log(
     max_bytes: usize,
     tail_mode: bool,
 ) (Allocator.Error || error{ Skipped, Missing })!BoundedRead {
-    const opened = confine.open_entry(io, root_dir, rel_path) catch |err| switch (err) {
+    const file = confine.open_regular_path(io, root_dir, rel_path) catch |err| switch (err) {
         error.Missing => return error.Missing,
         else => return error.Skipped,
-    };
-    const file = switch (opened) {
-        .file => |f| f,
-        .folder => |d| {
-            d.close(io);
-            return error.Skipped;
-        },
     };
     defer file.close(io);
 
@@ -1231,16 +1234,6 @@ fn read_confined_log(
 fn validate_log_path_text(spec: []const u8) ?[]const u8 {
     if (spec.len > confine.PATH_BYTES_MAX) return "path too long";
     if (std.mem.findScalar(u8, spec, 0) != null) return "path contains NUL byte";
-    if (spec.len > 0 and (spec[0] == '/' or spec[0] == '\\')) {
-        return "absolute paths are not allowed";
-    }
-    var parts = std.mem.splitAny(u8, spec, "/\\");
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return "parent traversal (..) is not allowed";
-        if (confine.NATIVE == .windows and std.mem.findScalar(u8, part, ':') != null) {
-            return "drive paths are not allowed";
-        }
-    }
     return null;
 }
 

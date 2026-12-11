@@ -313,7 +313,6 @@ pub const SessionCatalog = struct {
                 .list = PluginCatalog.list,
                 .start = PluginCatalog.start,
                 .wait = PluginCatalog.wait,
-                .access = session_access,
             },
         } else session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
@@ -368,7 +367,6 @@ pub const SessionCatalog = struct {
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
         // A missing file's recovery search passes the same hard lock as grep.
-        inputs.harness.context.policy_gate = inputs.policy;
         inputs.harness.context.search_scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = search_read_refusal,
@@ -398,28 +396,6 @@ pub const SessionCatalog = struct {
         return session.install.run(arena, argv, writable, diagnostics, profile);
     }
 
-    fn session_access(
-        context: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error!?catalog_module.Access {
-        const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
-        const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
-        const gate = session.policy_hooks.gate;
-        const procs = &session.harness.procs;
-        var profile: @import("../codemode/capability.zig").Profile = .{
-            .cwd = procs.root,
-            .io = session.io,
-            .sandbox = if (procs.profiles.len > 0) procs.profiles[0] else null,
-            .on = if (procs.sandbox) |setting| setting.on() else false,
-        };
-        if (procs.secret_set) |set| {
-            profile.policy = try set.policy(arena);
-            profile.policy.home = set.home;
-            profile.policy.keep = set.keep;
-        }
-        return .{ .profile = profile, .offer = gate.secret_offer };
-    }
-
     /// Cancels and joins the background tooling census if it is still running.
     /// Call before freeing any table passed to `set_table`.
     pub fn stop_tooling_census(session: *SessionCatalog) void {
@@ -434,7 +410,6 @@ pub const SessionCatalog = struct {
         session.stop_tooling_census();
         session.gpa.free(session.tooling_root);
         session.harness.context.finder = null;
-        session.harness.context.policy_gate = null;
         session.harness.context.search_scope = null;
         session.harness.context.read_scope = null;
         session.file_types_arena.deinit();

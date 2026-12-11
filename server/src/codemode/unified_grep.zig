@@ -1,6 +1,6 @@
 //! Unified composable native Zig `grep{}` engine: content search, file finding and listing.
 //! Runs entirely in-process (zero subprocess spawning): prefers in-process `libfff_c` via
-//! `Searcher` when indexed, and falls back to a strictly confined native Zig directory walk
+//! `Searcher` when indexed, and falls back to a native Zig directory walk
 //! with `search/ignore.zig` rules, `regex/regex.zig`, and `line_finder.zig` / `read_defs.zig`
 //! enclosing symbol enrichment.
 
@@ -37,7 +37,7 @@ pub const CONTEXT_MAX: u32 = 10;
 pub const FILE_BYTES_MAX: usize = 4 << 20;
 /// Maximum bytes probed for binary NUL detection.
 pub const BINARY_PROBE_BYTES: usize = 8192;
-/// Maximum directories visited during a single confined walk.
+/// Maximum directories visited during a single walk.
 pub const WALK_DIRS_MAX: u32 = 16_384;
 /// Maximum candidate files visited during a single walk.
 pub const WALK_FILES_MAX: u32 = 50_000;
@@ -95,7 +95,6 @@ pub const GrepError = Allocator.Error || error{
     InvalidRequest,
     InvalidEnum,
     InvalidRegex,
-    ConfinedPath,
     MissingPath,
     Canceled,
     Timeout,
@@ -297,12 +296,6 @@ pub fn format_error(
     target_path: []const u8,
 ) Allocator.Error![]const u8 {
     return switch (err) {
-        error.ConfinedPath => std.fmt.allocPrint(
-            arena,
-            "Error: path escapes workspace root: {s}\n" ++
-                "Next step: pass a relative path inside the workspace root.",
-            .{target_path},
-        ),
         error.MissingPath => std.fmt.allocPrint(
             arena,
             "Error: path not found: {s}\n" ++
@@ -361,29 +354,18 @@ pub fn execute(
     const mode = req.resolve_mode();
     if (req.count and mode == .files) return error.InvalidRequest;
 
-    var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
-    const parts = confine.parts_of(req.path, confine.NATIVE, &parts_buf) catch {
-        return error.ConfinedPath;
-    };
-    const norm_base = try join_parts(arena, parts);
+    if (std.mem.findScalar(u8, req.path, 0) != null) return error.MissingPath;
+    const norm_base = normalize_base_path(req.path);
 
     var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
         return error.IoError;
     };
     defer root_dir.close(ctx.io);
 
-    const opened = confine.open_entry(ctx.io, root_dir, norm_base) catch |err| switch (err) {
-        error.Missing => return error.MissingPath,
-        error.Absolute,
-        error.Drive,
-        error.Parent,
-        error.NulByte,
-        error.TooLong,
-        error.TooDeep,
-        error.Skipped,
-        => return error.ConfinedPath,
+    const opened = confine.open_entry_path(ctx.io, root_dir, norm_base) catch |err| switch (err) {
+        error.Missing, error.NulByte => return error.MissingPath,
         error.Canceled => return error.Canceled,
-        error.Refused => return error.IoError,
+        else => return error.IoError,
     };
 
     const max_rows = resolve_max_rows(mode, req.max);
@@ -547,21 +529,22 @@ fn validate_regex(
     };
 }
 
-fn join_parts(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
-    if (parts.len == 0) return "";
-    var total_len: usize = parts.len - 1;
-    for (parts) |p| total_len += p.len;
-    const buf = try arena.alloc(u8, total_len);
-    var pos: usize = 0;
-    for (parts, 0..) |p, idx| {
-        if (idx > 0) {
-            buf[pos] = '/';
-            pos += 1;
-        }
-        @memcpy(buf[pos .. pos + p.len], p);
-        pos += p.len;
+fn normalize_base_path(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    if (s.len > 1) s = std.mem.trimEnd(u8, s, "/\\");
+    if (std.mem.eql(u8, s, ".")) return "";
+    return s;
+}
+
+fn is_workspace_relative(path: []const u8) bool {
+    if (path.len == 0) return true;
+    if (std.fs.path.isAbsolute(path)) return false;
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
     }
-    return buf;
+    return true;
 }
 
 fn join_rel(arena: Allocator, base: []const u8, child: []const u8) Allocator.Error![]const u8 {
@@ -625,7 +608,7 @@ fn discover_files(
             return found;
         }
     }
-    return walk_confined(arena, ctx, root_dir, norm_base, req);
+    return walk_dir(arena, ctx, root_dir, norm_base, req);
 }
 
 /// Fast path over in-process `libfff_c` (`Searcher.search_files`). Zero subprocesses.
@@ -636,6 +619,7 @@ fn try_fff_discover(
     norm_base: []const u8,
     req: GrepRequest,
 ) GrepError!?[]const CandidateFile {
+    if (!is_workspace_relative(norm_base)) return null;
     const start_abs = if (norm_base.len == 0)
         ctx.root_path
     else
@@ -659,8 +643,6 @@ fn try_fff_discover(
     var out: std.ArrayList(CandidateFile) = .empty;
     for (found.files) |hit| {
         const rel = try join_rel(arena, norm_base, hit.relative_path);
-        var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
-        _ = confine.parts_of(rel, confine.NATIVE, &parts_buf) catch continue;
         if (req.depth) |max_depth| {
             if (relative_depth(norm_base, rel) > max_depth) continue;
         }
@@ -682,7 +664,7 @@ fn is_skipped_dir_name(name: []const u8) bool {
     return std.meta.stringToEnum(Skipped, name) != null;
 }
 
-fn walk_confined(
+fn walk_dir(
     arena: Allocator,
     ctx: *const GrepContext,
     root_dir: Io.Dir,
@@ -693,6 +675,8 @@ fn walk_confined(
 
     const start_abs = if (norm_base.len == 0)
         ctx.root_path
+    else if (std.fs.path.isAbsolute(norm_base))
+        norm_base
     else
         try std.fs.path.join(arena, &.{ ctx.root_path, norm_base });
     const in_git = try Ignore.in_repository(arena, ctx.io, start_abs);
@@ -713,7 +697,8 @@ fn walk_confined(
         dirs_visited += 1;
 
         const frame = stack.pop().?;
-        var dir = confine.open_dir(ctx.io, root_dir, frame.rel_dir) catch continue;
+        const target_dir = if (frame.rel_dir.len == 0) "." else frame.rel_dir;
+        var dir = root_dir.openDir(ctx.io, target_dir, .{ .iterate = true }) catch continue;
         defer dir.close(ctx.io);
 
         var folder = frame.folder;
@@ -873,7 +858,7 @@ fn run_content_mode(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_confined_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -995,7 +980,7 @@ fn run_count_mode(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_confined_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
@@ -1044,13 +1029,13 @@ fn run_count_mode(
     };
 }
 
-fn read_confined_text(
+fn read_text(
     arena: Allocator,
     io: Io,
     root_dir: Io.Dir,
     rel_path: []const u8,
 ) (Allocator.Error || error{ Canceled, IoError })!?[]const u8 {
-    var file = confine.open_file(io, root_dir, rel_path) catch |err| switch (err) {
+    var file = confine.open_regular_path(io, root_dir, rel_path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
     };
@@ -1570,16 +1555,18 @@ test "unified_grep: content and file texts are fx2 rows grouped per path" {
     );
 }
 
-test "unified_grep: confinement rejection, invalid enums, and invalid regex" {
+test "unified_grep: unconfined paths, invalid enums, and invalid regex" {
     var fx: TestFixture = undefined;
     try fx.init();
     defer fx.deinit();
-    try fx.write("ok.txt", "hello\n");
+    try fx.write("workspace/ok.txt", "hello\n");
+    try fx.write("outside/ext.txt", "external_needle\n");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const c = fx.ctx();
+    const ws_root = try fx.tmp.dir.realPathFileAlloc(testing.io, "workspace", arena);
+    const c: GrepContext = .{ .io = testing.io, .root_path = ws_root };
 
     // Invalid closed enums rejected strictly.
     try testing.expectError(error.InvalidEnum, CaseMode.parse("bogus"));
@@ -1593,15 +1580,12 @@ test "unified_grep: confinement rejection, invalid enums, and invalid regex" {
         parse_request_json(arena, "{\"unknown_key\":true}"),
     );
 
-    // Confinement rejects traversal and absolute paths.
-    try testing.expectError(
-        error.ConfinedPath,
-        execute(arena, &c, .{ .path = "../outside" }),
-    );
-    try testing.expectError(
-        error.ConfinedPath,
-        execute(arena, &c, .{ .path = "/etc/passwd" }),
-    );
+    // Relative parent and absolute paths outside the workspace are allowed.
+    const rel_res = try execute(arena, &c, .{ .path = "../outside", .pattern = "external_needle" });
+    try testing.expectEqual(@as(u32, 1), rel_res.total);
+    const abs_outside = try fx.tmp.dir.realPathFileAlloc(testing.io, "outside", arena);
+    const abs_res = try execute(arena, &c, .{ .path = abs_outside, .pattern = "external_needle" });
+    try testing.expectEqual(@as(u32, 1), abs_res.total);
 
     // Missing path returns error.MissingPath and actionable formatted error.
     try testing.expectError(

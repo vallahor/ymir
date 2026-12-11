@@ -87,37 +87,6 @@ fn deny(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
     return "reads it (test lock)";
 }
 
-const MoveRoot = struct {
-    dir: Io.Dir,
-    swapped: bool = false,
-
-    fn check(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
-        const state: *MoveRoot = @ptrCast(@alignCast(context));
-        if (state.swapped) return "";
-        state.dir.rename("lib", state.dir, "old", testing.io) catch return "cannot move root";
-        state.dir.rename("other", state.dir, "lib", testing.io) catch return "cannot replace root";
-        state.swapped = true;
-        return "";
-    }
-};
-
-test "library roots: a replacement during admission cannot supply returned bytes" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init(false);
-    defer fixture.deinit();
-    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"lib\":\"../lib\"}}");
-    try fixture.put("lib/a.txt", "original\n");
-    try fixture.put("other/a.txt", "replacement\n");
-    var state: MoveRoot = .{ .dir = fixture.tmp.dir };
-    fixture.harness.library_roots.scope = .{ .context = &state, .check = MoveRoot.check };
-    const result = fixture.call(.read, "{\"path\":\"lib:a.txt\",\"raw\":true}");
-    try testing.expect(state.swapped);
-    try testing.expect(result.failed);
-    try testing.expectEqualStrings("cannot read lib:a.txt: Permission_Denied", result.text);
-}
-
 test "library roots: only the outside user file can run a command" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

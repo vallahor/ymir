@@ -2923,7 +2923,7 @@ fn collect_input_path(
     raw: []const u8,
     out: *std.ArrayList([]const u8),
     seen: *std.StringHashMapUnmanaged(void),
-    cloneable: *bool,
+    _: *bool,
 ) Allocator.Error!void {
     switch (try query_session.confine_checkout_path(arena, io, cwd, raw)) {
         .empty, .root => {},
@@ -2933,7 +2933,6 @@ fn collect_input_path(
                 try out.append(arena, rel);
             }
         },
-        .unconfined => cloneable.* = false,
     }
 }
 
@@ -3012,7 +3011,7 @@ fn extract_virtual_handle_meta(
                         try out.append(arena, rel);
                     }
                 },
-                .empty, .root, .unconfined => {},
+                .empty, .root => {},
             }
         }
     }

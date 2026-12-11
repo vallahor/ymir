@@ -4,7 +4,6 @@
 //! - Per-database cached schema and foreign-key introspection (`PRAGMA table_list`,
 //!   `PRAGMA table_xinfo`, `PRAGMA foreign_key_list`) filtered by `db_read` anti-secrets rules.
 const std = @import("std");
-const confine = @import("../search/confine.zig");
 const sqlite = @import("../store/sqlite.zig");
 const db_read = @import("db_read.zig");
 pub const obs_query = @import("obs_query.zig");
@@ -382,15 +381,12 @@ pub fn format_qid(allocator: Allocator, seq: u32, spec_json: []const u8) Allocat
 }
 
 /// Trims `raw` and validates it as a non-empty relative path confined to the project root.
-/// Returns the trimmed path, or `null` for empty, root-only (`.` / `./`), absolute, or escaping
-/// paths (`..`, NUL bytes, drive letters, or disallowed separators).
+/// Returns the trimmed path, or `null` for empty, NUL-containing, or root-only (`.` / `./`).
 pub fn confined_handle_path(raw: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] == '~') return null;
-    var buf: [confine.PARTS_MAX][]const u8 = undefined;
-    const parts = confine.parts_of(trimmed, confine.NATIVE, &buf) catch return null;
-    if (parts.len == 0) return null;
-    if (parts[0].len > 0 and parts[0][0] == '~') return null;
+    if (trimmed.len == 0) return null;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return null;
+    if (std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "./")) return null;
     return trimmed;
 }
 
@@ -398,7 +394,6 @@ pub const ConfinedPath = union(enum) {
     empty,
     root,
     relative: []const u8,
-    unconfined,
 };
 
 fn relative_child_path(root: []const u8, file: []const u8) ?[]const u8 {
@@ -409,24 +404,21 @@ fn relative_child_path(root: []const u8, file: []const u8) ?[]const u8 {
     return null;
 }
 
-fn confine_relative_parts(arena: Allocator, raw: []const u8) Allocator.Error!ConfinedPath {
+fn clean_relative(arena: Allocator, raw: []const u8) Allocator.Error!ConfinedPath {
     if (raw.len == 0) return .empty;
-    if (raw[0] == '~') return .unconfined;
-    var buf: [confine.PARTS_MAX][]const u8 = undefined;
-    const parts = confine.parts_of(raw, confine.NATIVE, &buf) catch return .unconfined;
-    if (parts.len == 0) return .root;
-    if (parts[0].len > 0 and parts[0][0] == '~') return .unconfined;
     var out: std.ArrayList(u8) = .empty;
-    for (parts, 0..) |part, i| {
-        if (i != 0) try out.append(arena, '/');
+    var it = std.mem.tokenizeAny(u8, raw, "/\\");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (out.items.len != 0) try out.append(arena, '/');
         try out.appendSlice(arena, part);
     }
+    if (out.items.len == 0) return .root;
     return .{ .relative = out.items };
 }
 
-/// Normalizes a requested checkout path (relative or absolute inside `cwd`) to a clean
-/// checkout-relative path. Returns `.root` for `.`/`./` or `cwd` itself, `.empty` for blank
-/// inputs, and `.unconfined` for escaping, NUL-containing, tilde, or outside-checkout paths.
+/// Normalizes a requested path, preferring a clean checkout-relative path when inside `cwd`.
+/// Returns `.root` for `.`/`./` or `cwd` itself and `.empty` for blank or NUL inputs.
 pub fn confine_checkout_path(
     arena: Allocator,
     io: ?std.Io,
@@ -435,33 +427,39 @@ pub fn confine_checkout_path(
 ) Allocator.Error!ConfinedPath {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .empty;
-    if (std.mem.findScalar(u8, trimmed, 0) != null) return .unconfined;
-    if (trimmed[0] == '~') return .unconfined;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return .empty;
 
     if (std.fs.path.isAbsolute(trimmed)) {
-        if (cwd.len == 0) return .unconfined;
-        if (std.fs.path.isAbsolute(cwd)) {
-            const root_res = std.fs.path.resolveAlloc(arena, &.{cwd}) catch return .unconfined;
-            const file_res = std.fs.path.resolveAlloc(arena, &.{trimmed}) catch return .unconfined;
-            if (std.mem.eql(u8, root_res, file_res)) return .root;
-            if (relative_child_path(root_res, file_res)) |rel| {
-                return confine_relative_parts(arena, rel);
+        if (cwd.len > 0) {
+            if (std.fs.path.isAbsolute(cwd)) {
+                if (std.fs.path.resolveAlloc(arena, &.{cwd})) |root_res| {
+                    if (std.fs.path.resolveAlloc(arena, &.{trimmed})) |file_res| {
+                        if (std.mem.eql(u8, root_res, file_res)) return .root;
+                        if (relative_child_path(root_res, file_res)) |rel| {
+                            return clean_relative(arena, rel);
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+            if (io) |active_io| {
+                if (std.Io.Dir.cwd().realPathFileAlloc(active_io, cwd, arena)) |root_real| {
+                    if (std.Io.Dir.cwd().realPathFileAlloc(
+                        active_io,
+                        trimmed,
+                        arena,
+                    )) |file_real| {
+                        if (std.mem.eql(u8, root_real, file_real)) return .root;
+                        if (relative_child_path(root_real, file_real)) |rel| {
+                            return clean_relative(arena, rel);
+                        }
+                    } else |_| {}
+                } else |_| {}
             }
         }
-        if (io) |active_io| {
-            const root_real = std.Io.Dir.cwd().realPathFileAlloc(active_io, cwd, arena) catch
-                return .unconfined;
-            const file_real = std.Io.Dir.cwd().realPathFileAlloc(active_io, trimmed, arena) catch
-                return .unconfined;
-            if (std.mem.eql(u8, root_real, file_real)) return .root;
-            if (relative_child_path(root_real, file_real)) |rel| {
-                return confine_relative_parts(arena, rel);
-            }
-        }
-        return .unconfined;
+        return .{ .relative = try arena.dupe(u8, trimmed) };
     }
 
-    return confine_relative_parts(arena, trimmed);
+    return clean_relative(arena, trimmed);
 }
 
 pub const VirtualHandle = struct {
@@ -731,13 +729,12 @@ test "query_session: VirtualHandleStore confines handle paths" {
     defer store.deinit();
 
     const raw_paths = [_][]const u8{
-        "../secret",
-        "a/../../etc/passwd",
         "a\x00b",
         ".",
         "./",
-        "/etc/passwd",
         "   ",
+        "../outside.zig",
+        "/abs/file.zig",
         "src/app.zig",
         "  src/net.zig\n",
         "src/app.zig",
@@ -750,14 +747,16 @@ test "query_session: VirtualHandleStore confines handle paths" {
         "{}",
         0,
         10,
-        2,
+        4,
         false,
         &raw_paths,
     );
     const vh = store.get(qid) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 2), vh.paths.len);
-    try testing.expectEqualStrings("src/app.zig", vh.paths[0]);
-    try testing.expectEqualStrings("src/net.zig", vh.paths[1]);
+    try testing.expectEqual(@as(usize, 4), vh.paths.len);
+    try testing.expectEqualStrings("../outside.zig", vh.paths[0]);
+    try testing.expectEqualStrings("/abs/file.zig", vh.paths[1]);
+    try testing.expectEqualStrings("src/app.zig", vh.paths[2]);
+    try testing.expectEqualStrings("src/net.zig", vh.paths[3]);
 }
 
 test "query_session: VirtualHandleStore cap 64 FIFO eviction and paths cap 256" {

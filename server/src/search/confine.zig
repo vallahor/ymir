@@ -157,18 +157,9 @@ pub fn open_file(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File {
 /// A new handle of the folder `path` under `root`, opened part by part with no link followed;
 /// a new handle of the root itself for an empty path. The caller closes it.
 pub fn open_dir(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.Dir {
-    return open_dir_report(io, root, path, null);
-}
-
-pub fn open_dir_report(
-    io: Io,
-    root: Io.Dir,
-    path: []const u8,
-    cause: ?*?Io.Dir.OpenError,
-) OpenError!Io.Dir {
     var buffer: [PARTS_MAX][]const u8 = undefined;
     const parts = try parts_of(path, NATIVE, &buffer);
-    return open_folders_report(io, root, parts, cause);
+    return open_folders(io, root, parts);
 }
 
 /// Open a canonical absolute folder from its volume, with no linked component.
@@ -198,22 +189,12 @@ pub fn open_absolute_dir(io: Io, path: []const u8) OpenError!Io.Dir {
 
 /// The folder `name` (one part) in `dir`, not followed when it is a link. The caller closes it.
 pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
-    return open_folder_report(io, dir, name, null);
-}
-
-fn open_folder_report(
-    io: Io,
-    dir: Io.Dir,
-    name: []const u8,
-    cause: ?*?Io.Dir.OpenError,
-) OpenError!Io.Dir {
     assert(name.len > 0);
     const opened = dir.openDir(
         io,
         name,
         .{ .follow_symlinks = false, .iterate = true },
     ) catch |err| {
-        if (cause) |out| out.* = err;
         return switch (err) {
             error.Canceled => error.Canceled,
             error.FileNotFound => error.Missing,
@@ -230,6 +211,82 @@ fn open_folder_report(
     };
     if (stat.kind != .directory) return error.Skipped;
     return opened;
+}
+
+/// Opens any regular file at `path` (relative to `dir`, including `..` or absolute paths,
+/// following symlinks) without blocking on a FIFO or device. Refuses non-regular files.
+pub fn open_regular_path(io: Io, dir: Io.Dir, path: []const u8) OpenError!Io.File {
+    if (path.len == 0) return error.Missing;
+    if (std.mem.findScalar(u8, path, 0) != null) return error.NulByte;
+    const file = switch (builtin.os.tag) {
+        .windows => dir.openFile(io, path, .{}) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.FileNotFound, error.NotDir => error.Missing,
+            error.IsDir => error.Skipped,
+            else => error.Refused,
+        },
+        else => try open_path_nonblocking(dir, path),
+    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return error.Refused,
+    };
+    if (stat.kind != .file) return error.Skipped;
+    switch (builtin.os.tag) {
+        .windows => {},
+        else => try set_blocking(file.handle),
+    }
+    return file;
+}
+
+/// Opens any regular file or directory at `path` (relative to `dir`, including `..` or absolute
+/// paths, following symlinks) without blocking on a FIFO or device.
+pub fn open_entry_path(io: Io, dir: Io.Dir, path: []const u8) OpenError!Opened {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.NulByte;
+    const target = if (path.len == 0) "." else path;
+    switch (builtin.os.tag) {
+        .windows => {
+            if (dir.openDir(io, target, .{ .iterate = true })) |folder| {
+                return .{ .folder = folder };
+            } else |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound => return error.Missing,
+                error.NotDir => {},
+                else => return error.Refused,
+            }
+            return .{ .file = try open_regular_path(io, dir, target) };
+        },
+        else => {
+            const file = try open_path_nonblocking(dir, target);
+            errdefer file.close(io);
+            const stat = file.stat(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.Refused,
+            };
+            switch (stat.kind) {
+                .file => {
+                    try set_blocking(file.handle);
+                    return .{ .file = file };
+                },
+                .directory => return .{ .folder = .{ .handle = file.handle } },
+                else => return error.Skipped,
+            }
+        },
+    }
+}
+
+fn open_path_nonblocking(dir: Io.Dir, path: []const u8) OpenError!Io.File {
+    const c = std.c;
+    const path_z = std.posix.toPosixPath(path) catch return error.Refused;
+    const flags: c.O = .{ .CLOEXEC = true, .NONBLOCK = true };
+    const fd = c.openat(dir.handle, &path_z, flags);
+    if (fd < 0) return switch (c.errno(fd)) {
+        .NOENT, .NOTDIR => error.Missing,
+        .LOOP, .MLINK => error.Skipped,
+        else => error.Refused,
+    };
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
 /// The regular file `name` (one part) in `dir`, opened for reading, not followed when it is a
@@ -331,20 +388,10 @@ fn set_blocking(fd: Io.File.Handle) OpenError!void {
 
 /// A new handle of the folder `parts` under `root`, opened part by part with no link followed.
 fn open_folders(io: Io, root: Io.Dir, parts: []const []const u8) OpenError!Io.Dir {
-    return open_folders_report(io, root, parts, null);
-}
-
-/// Preserve the first open failure for callers that report it. Use the same confined walk.
-fn open_folders_report(
-    io: Io,
-    root: Io.Dir,
-    parts: []const []const u8,
-    cause: ?*?Io.Dir.OpenError,
-) OpenError!Io.Dir {
     assert(parts.len <= PARTS_MAX);
-    var dir = try open_folder_report(io, root, ".", cause);
+    var dir = try open_folder(io, root, ".");
     for (parts) |part| {
-        const next = open_folder_report(io, dir, part, cause) catch |err| {
+        const next = open_folder(io, dir, part) catch |err| {
             dir.close(io);
             return err;
         };
@@ -461,6 +508,9 @@ test "search confine: a FIFO is refused at once, never opened for a blocking rea
     const fifo = try std.posix.toPosixPath(full);
     try testing.expectEqual(0, mkfifo(&fifo, 0o600));
     // No writer opens the FIFO: a blocking open would hold this thread forever.
+    try testing.expectError(error.Skipped, open_regular(io, tmp.dir, "pipe.zig"));
+    try testing.expectError(error.Skipped, open_regular_path(io, tmp.dir, "pipe.zig"));
+    try testing.expectError(error.Skipped, open_entry_path(io, tmp.dir, "pipe.zig"));
     try testing.expectError(error.Skipped, open_file(io, tmp.dir, "pipe.zig"));
     try testing.expectError(error.Skipped, open_entry(io, tmp.dir, "pipe.zig"));
     try testing.expectEqual(Io.File.Kind.named_pipe, try kind_of(io, tmp.dir, "pipe.zig"));

@@ -73,7 +73,7 @@ pub const Query = union(enum) {
     /// Every visible file (grep and find tools).
     list,
     /// Every file for the `@` file finder, including hidden files and dot-folders
-    /// (except `.git`, `.ymir/local`, and `.env` floor).
+    /// (except `.git` and `.ymir/local`).
     finder,
 
     pub const Grep = struct { pattern: []const u8, literal: bool, ignore_case: bool };
@@ -101,16 +101,6 @@ const RG_READS_MAX: u32 = 1_000_000;
 const RG_ARGS_MAX = 32;
 /// Confine each batch of explicit paths to the process argument budget.
 const RG_ARGV_BYTES_MAX = 128 << 10;
-
-// Exclude the complement of the four sample suffixes. Unlike positive globs, these
-// cannot add hidden files that the original pattern did not select.
-const ENV_FLOOR = [_][]const u8{
-    "-g", "!.env", "-g", "!.env.", "-g",
-    "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
-        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
-        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
-        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}",
-};
 /// The most folders between the root and a scoped rg search; a deeper scope goes to the walk.
 const RG_SCOPE_DEPTH_MAX = 256;
 /// The most search folders whose fff coverage verdict is kept.
@@ -987,7 +977,6 @@ pub fn rg_lines(
     });
     if (!request.one and request.glob.len > 0)
         argv.appendSliceAssumeCapacity(&.{ "-g", request.glob, "-g", "!.git" });
-    if (!request.one) argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     for (excludes) |glob| argv.appendSliceAssumeCapacity(&.{ "-g", glob });
     argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
     const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
@@ -1083,7 +1072,7 @@ pub fn rg_paths(
         "!.git",
         "-g",
         "!.ymir/local",
-    } ++ ENV_FLOOR;
+    };
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &base);
     for (excludes) |glob| try argv.appendSlice(arena, &.{ "-g", glob });
@@ -1177,7 +1166,6 @@ fn by_rg(
             });
         },
     }
-    argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     argv.appendSliceAssumeCapacity(&.{ "--", path });
     var child = std.process.spawn(io, .{
         .argv = argv.items,

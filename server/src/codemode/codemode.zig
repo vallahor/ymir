@@ -236,7 +236,6 @@ pub const Prerun = struct {
 };
 
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
-pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 
 /// Outcome of `Gate.check`: refusal text (empty when allowed), bound write target, and for
 /// single-path file reads, the exact path the gate evaluated.
@@ -265,8 +264,6 @@ pub const Gate = struct {
         args_json: []const u8,
         text: []const u8,
     ) void = null,
-    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
-    bound_mode: BoundMode = .optional,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -1359,8 +1356,7 @@ fn run_parsed(
         run_opts.context_window = context_budget.active_window();
     }
     const prefetch_allowed = run_opts.prefetched.len == 0 and
-        (run_opts.gate == null or
-            (run_opts.gate.?.bound_mode == .optional and run_opts.prerun != null));
+        (run_opts.gate == null or run_opts.prerun != null);
     var runner: Runner = .{
         .arena = arena,
         .gpa = gpa,
@@ -2721,37 +2717,17 @@ fn effects_store(
     return if (result.failed) result.text else "";
 }
 
-/// The profile of the checks now: the session's, else the run's folder only.
-fn cap_profile(runner: *Runner, arena: Allocator) Allocator.Error!capability.Profile {
-    const options = runner.options;
-    if (try runner.catalog.access(arena)) |access| return access.profile;
-    return .{ .cwd = options.root, .io = options.io };
-}
-
 /// The capability check of op on arg: "" allowed, else the refusal line.
 fn effects_cap(
-    context: *anyopaque,
+    _: *anyopaque,
     arena: Allocator,
     op: support_io.CapOp,
     arg: []const u8,
 ) support_io.Effects.Error![]const u8 {
-    const ev: *Eval = @ptrCast(@alignCast(context));
-    const runner = runner_of(ev);
-    const access = try runner.catalog.access(arena);
-    const profile = if (access) |a| a.profile else capability.Profile{
-        .cwd = runner.options.root,
-        .io = runner.options.io,
+    return switch (op) {
+        .env => capability.check_env(arena, arg),
+        .read, .write, .process => "",
     };
-    const first = try capability.check(arena, profile, op, arg);
-    if (first.secret.len == 0) return first.line;
-    const card = (access orelse return first.line).offer orelse return first.line;
-    const reply = try card.offer(arena, first.secret, @tagName(op), arg);
-    if (!reply.granted) return arena.print(
-        "ymir: {s} is hidden by the sandbox (only its owner can read it); {s}.\n",
-        .{ first.secret, reply.note },
-    );
-    // The card saved the grant before answering. Recheck once with the live policy.
-    return (try capability.check(arena, try cap_profile(runner, arena), op, arg)).line;
 }
 
 /// command run by the bash tool, as data: its text and exit code. A refused or failed call
@@ -2812,6 +2788,15 @@ fn file_op(
     };
 }
 
+fn effect_abs_path(
+    runner: *const Runner,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const given = std.mem.trim(u8, path, &std.ascii.whitespace);
+    return @import("../platform/paths.zig").tool_path(arena, runner.options.root, "", given);
+}
+
 /// remove(3) of path by bash on the absolute path: a file or an empty folder.
 fn effects_remove(
     context: *anyopaque,
@@ -2819,8 +2804,7 @@ fn effects_remove(
     path: []const u8,
 ) support_io.Effects.Error!?support_io.Fail {
     const ev: *Eval = @ptrCast(@alignCast(context));
-    const profile = try cap_profile(runner_of(ev), arena);
-    const q = try shell_quote(arena, try capability.absolute(arena, profile, path));
+    const q = try shell_quote(arena, try effect_abs_path(runner_of(ev), arena, path));
     const command = try arena.print(
         "if [ -d {s} ] && [ ! -L {s} ]; then rmdir -- {s}; else rm -- {s}; fi 2>&1",
         .{ q, q, q, q },
@@ -2836,26 +2820,9 @@ fn effects_rename(
     to: []const u8,
 ) support_io.Effects.Error!?support_io.Fail {
     const ev: *Eval = @ptrCast(@alignCast(context));
-    const profile = try cap_profile(runner_of(ev), arena);
-    const source = try capability.absolute(arena, profile, from);
-    const dest = try capability.absolute(arena, profile, to);
-    if (profile.io) |io| {
-        const stat = std.Io.Dir.cwd().statFile(io, dest, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => null,
-            else => return .{
-                .msg = "cannot check rename destination",
-                .errno = support_io.EACCES,
-            },
-        };
-        if (stat != null and stat.?.kind == .directory) {
-            const child = try std.fs.path.join(arena, &.{ to, std.fs.path.basename(source) });
-            const line = try effects_cap(context, arena, .write, child);
-            if (line.len > 0) return .{
-                .msg = try arena.print("{s}: {s}", .{ child, std.mem.trimEnd(u8, line, "\n") }),
-                .errno = support_io.EACCES,
-            };
-        }
-    }
+    const runner = runner_of(ev);
+    const source = try effect_abs_path(runner, arena, from);
+    const dest = try effect_abs_path(runner, arena, to);
     const command = try arena.print("mv -f -- {s} {s} 2>&1", .{
         try shell_quote(arena, source),
         try shell_quote(arena, dest),
@@ -6679,7 +6646,6 @@ fn start_catalog(
             .parent_call_id = runner.options.parent_call_id,
             .line = line,
             .write_target = write_target,
-            .bound_mode = if (runner.options.gate) |g| g.bound_mode else .optional,
             .status = status: {
                 const kind = harness_catalog.kind_of(name) orelse break :status null;
                 if (harness_catalog.lane_of(kind) != .bash) break :status null;

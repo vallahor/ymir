@@ -57,7 +57,6 @@ pub const proc_stacks = @import("platform/proc_stacks.zig");
 /// Process hardening: no core files, no loader injection variables, no debugger in release.
 pub const harden = @import("platform/harden.zig");
 pub const file_lock = @import("platform/file_lock.zig");
-pub const home_secrets = @import("platform/secrets.zig");
 pub const write_target = @import("platform/write_target.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
@@ -180,7 +179,6 @@ test {
     _ = workflow;
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
-    _ = home_secrets;
     _ = store;
     _ = search.index;
     _ = search.sources;

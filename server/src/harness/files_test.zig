@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const files_mod = @import("files.zig");
 const catalog = @import("catalog.zig");
-const PolicyGate = @import("../policy/gate.zig");
 const cap = @import("cap.zig");
 const rules = @import("../policy/rules.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
@@ -1979,191 +1978,6 @@ test "harness files: grep falls back to the walk when the selected rg cannot sta
     try testing.expectEqualStrings("{\"search\":\"odin\",\"wanted\":\"rg\"}", result.details_json);
 }
 
-fn search_gate_refusal(
-    ptr: *anyopaque,
-    scratch: std.mem.Allocator,
-    path: []const u8,
-) error{OutOfMemory}![]const u8 {
-    const gate: *PolicyGate = @ptrCast(@alignCast(ptr));
-    return if (try gate.allows_read(scratch, path)) "" else "denied";
-}
-
-test "harness files: a floor-only directory grep tries fff then launches rg once" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const io = testing.io;
-    const arena = fixture.arena_state.allocator();
-    const root = fixture.context.root;
-    const Gate = @import("../policy/gate.zig");
-    const Policy = @import("../policy/check.zig").Policy;
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: Gate = .init(testing.allocator, io, try Policy.load(testing.allocator, &.{}, .{
-        .project = root,
-        .workspace = root,
-    }), .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    try fixture.tmp.dir.writeFile(io, .{
-        .sub_path = "rg",
-        .flags = .{ .permissions = .fromMode(0o700) },
-        .data =
-        \\#!/bin/sh
-        \\printf 'launch\n' >> ../launches
-        \\printf './hit.txt\0001:needle\n'
-        \\
-        ,
-    });
-    try fixture.put("src/hit.txt", "needle\n");
-    for (0..40) |number| try fixture.put(try arena.print("src/file{d}", .{number}), "nothing\n");
-    var searcher: Searcher = .init(testing.allocator, io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{
-        .path_env = root,
-        .fff = .{ .override = @import("test_options").fake_fff },
-    });
-    const result = try grep(arena, &fixture.context, Args.parse(arena,
-        \\{"path":"src","pattern":"needle","expand":"none"}
-    ), false, .{ .searcher = &searcher, .stop = .after_ms(io, null, 5000) });
-    try testing.expectEqualStrings("src/hit.txt:1:needle\n", result.text);
-    try testing.expectEqualStrings("launch\n", try disk(&fixture, "launches"));
-    try testing.expect(searcher.fff_state == .absent);
-}
-
-test "harness files: grep admits ignore inputs before applying them" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const root = fixture.context.root;
-    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
-        \\{"rules":[{"deny":"file.read @workspace/src/.ignore"}]}
-    }, .{ .project = root, .workspace = root });
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    try fixture.put("src/.ignore", "hit.txt\n");
-    try fixture.put("src/hit.txt", "123\n");
-    var searcher: Searcher = .init(testing.allocator, testing.io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{
-        .order = .rg,
-        .path_env = try testing.environ.getAlloc(arena, "PATH"),
-    });
-    // skip: missing rg binary on PATH.
-    if (searcher.rg == null) return error.SkipZigTest;
-    const args = Args.parse(arena,
-        \\{"path":"src","pattern":"123","expand":"none"}
-    );
-    const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
-    const with = try grep(arena, &fixture.context, args, false, search);
-    try testing.expectEqualStrings("src/hit.txt:1:123\n", with.text);
-    try fixture.tmp.dir.deleteFile(testing.io, "src/.ignore");
-    const without = try grep(arena, &fixture.context, args, false, search);
-    try testing.expectEqualStrings(without.text, with.text);
-}
-
-test "harness files: a nested recursive exclusion starts one directory search" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const root = fixture.context.root;
-    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
-        \\{"rules":[{"deny":"file.read @workspace/**/private.txt"}]}
-    }, .{ .project = root, .workspace = root });
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    try fixture.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "rg",
-        .flags = .{ .permissions = .fromMode(0o700) },
-        .data =
-        \\#!/bin/sh
-        \\printf '%s\n' "$@" >> ../arguments
-        \\printf './hit.txt\0001:needle\n'
-        \\
-        ,
-    });
-    try fixture.put("src/private.txt", "needle\n");
-    try fixture.put("src/hit.txt", "needle\n");
-    var searcher: Searcher = .init(testing.allocator, testing.io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{ .order = .rg, .path_env = root });
-    const args = Args.parse(arena,
-        \\{"path":"src","pattern":"needle","expand":"none","limit":1}
-    );
-    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
-    const with = try grep(arena, &fixture.context, args, true, search);
-    try testing.expectEqualStrings("src/hit.txt:1:needle\n", with.text);
-    const argv = try disk(&fixture, "arguments");
-    try testing.expectEqualStrings("--no-config\n--line-number\n" ++
-        "--with-filename\n--no-heading\n--color\nnever\n--null\n-g\n!.env\n-g\n!.env.\n-g\n" ++
-        "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
-        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
-        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
-        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}" ++
-        "\n-g\n!/**/private.txt\n-e\nneedle\n.\n", argv);
-}
-
-test "harness files: a refused rg hit changes no count" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const root = fixture.context.root;
-    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
-        \\{"rules":[{"deny":"file.read @workspace/src/private.txt"}]}
-    }, .{ .project = root, .workspace = root });
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    try fixture.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "rg",
-        .flags = .{ .permissions = .fromMode(0o700) },
-        .data =
-        \\#!/bin/sh
-        \\printf '%s\n' "$@" > ../arguments
-        \\if test -f private.txt; then printf './private.txt\0001:needle\n'; fi
-        \\printf './hit.txt\0001:needle\n'
-        \\
-        ,
-    });
-    try fixture.put("src/private.txt", "needle\n");
-    try fixture.put("src/hit.txt", "needle\n");
-    var searcher: Searcher = .init(testing.allocator, testing.io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{ .order = .rg, .path_env = root });
-    const args = Args.parse(arena,
-        \\{"path":"src","pattern":"needle","expand":"none","limit":1}
-    );
-    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
-    const with = try grep(arena, &fixture.context, args, true, search);
-    try testing.expectEqualStrings("src/hit.txt:1:needle\n", with.text);
-    const argv = try disk(&fixture, "arguments");
-    try testing.expect(std.mem.find(u8, argv, "-g\n!/private.txt\n") != null);
-    try testing.expect(std.mem.endsWith(u8, argv, "-e\nneedle\n.\n"));
-    try fixture.tmp.dir.deleteFile(testing.io, "src/private.txt");
-    const without = try grep(arena, &fixture.context, args, true, search);
-    try testing.expectEqualStrings(without.text, with.text);
-    try testing.expectEqualStrings(without.details_json, with.details_json);
-}
-
 test "harness files: structured plain hits have an enclosing end without expansion" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -2533,199 +2347,6 @@ test "harness files: find failures report the backend that answered" {
     try testing.expectEqualStrings("{\"search\":\"rg\"}", nested_rg.details_json);
 }
 
-/// The results of the three routes that check each listed path: walk grep, walk find, rg find.
-const RouteResults = struct { walk_grep: Result, walk_find: Result, rg_find: Result };
-
-fn route_results(
-    fixture: *Fixture,
-    searcher: *Searcher,
-    grep_json: []const u8,
-    find_json: []const u8,
-) !RouteResults {
-    const arena = fixture.arena_state.allocator();
-    const io = fixture.context.io;
-    const walk_only: Search = .{ .stop = .{ .io = io } };
-    const rg: Search = .{ .searcher = searcher, .stop = .after_ms(io, null, 5000) };
-    const find_args = Args.parse(arena, find_json);
-    const grep_args = Args.parse(arena, grep_json);
-    return .{
-        .walk_grep = try grep(arena, &fixture.context, grep_args, false, walk_only),
-        .walk_find = try find(arena, &fixture.context, find_args, false, walk_only),
-        .rg_find = try find(arena, &fixture.context, find_args, false, rg),
-    };
-}
-
-/// No route shows a byte of a file it must leave out.
-fn expect_no_hidden_bytes(results: RouteResults) !void {
-    const words = [_][]const u8{ "OUTSIDE", "DENIED", "ENVBYTE", "out_link", "deny", "loop" };
-    for ([_]Result{ results.walk_grep, results.walk_find, results.rg_find }) |result| {
-        for (words) |word| try testing.expect(std.mem.find(u8, result.text, word) == null);
-        try testing.expect(std.mem.find(u8, result.text, ".env") == null);
-    }
-    try testing.expectEqualStrings("{\"search\":\"odin\"}", results.walk_find.details_json);
-    try testing.expectEqualStrings("{\"search\":\"rg\"}", results.rg_find.details_json);
-}
-
-test "harness files: search routes leave out links, denied files and link loops" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const io = testing.io;
-    const root = fixture.context.root;
-    var outside = testing.tmpDir(.{});
-    defer outside.cleanup();
-    try outside.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "needle OUTSIDE\n" });
-    var outside_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const outside_root = outside_buffer[0..try outside.dir.realPath(io, &outside_buffer)];
-    const outside_file = try std.fs.path.join(arena, &.{ outside_root, "outside.txt" });
-    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
-        \\{"rules":[{"deny":"file.read @workspace/**/deny*.txt"}]}
-    }, .{ .project = root, .workspace = root });
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    try fixture.put("src/ok.txt", "needle ok\n");
-    try fixture.put("src/deny.txt", "needle DENIED\n");
-    try fixture.put("src/.env", "needle ENVBYTE\n");
-    try fixture.put("src/swap.txt", "needle swap\n");
-    // A link to a file outside the root, a link to a denied file, a folder link loop.
-    try fixture.tmp.dir.symLink(io, outside_file, "src/out_link.txt", .{});
-    try fixture.tmp.dir.symLink(io, "deny.txt", "src/deny_link.txt", .{});
-    try fixture.tmp.dir.symLink(io, ".", "src/loop", .{});
-    var searcher: Searcher = .init(testing.allocator, io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{
-        .order = .rg,
-        .path_env = try testing.environ.getAlloc(arena, "PATH"),
-    });
-    // skip: missing rg binary on PATH.
-    if (searcher.rg == null) return error.SkipZigTest;
-    const grep_json =
-        \\{"path":"src","pattern":"needle","glob":"*","expand":"none"}
-    ;
-    const find_json =
-        \\{"path":"src","pattern":"*"}
-    ;
-    const first = try route_results(&fixture, &searcher, grep_json, find_json);
-    try expect_no_hidden_bytes(first);
-    try testing.expectEqualStrings(
-        "src/ok.txt:1:needle ok\nsrc/swap.txt:1:needle swap\n",
-        first.walk_grep.text,
-    );
-    const both = "summary: 2 files in 1 folder\n\"src/\"[2]: ok.txt,swap.txt\n";
-    try testing.expectEqualStrings(both, first.walk_find.text);
-    try testing.expectEqualStrings(both, first.rg_find.text);
-    // A file replaced by a link between two calls: the second call admits it again or not.
-    try fixture.tmp.dir.deleteFile(io, "src/swap.txt");
-    try fixture.tmp.dir.symLink(io, outside_file, "src/swap.txt", .{});
-    const second = try route_results(&fixture, &searcher, grep_json, find_json);
-    try expect_no_hidden_bytes(second);
-    try testing.expect(std.mem.find(u8, second.walk_grep.text, "swap") == null);
-    try testing.expectEqualStrings("src/ok.txt:1:needle ok\n", second.walk_grep.text);
-    const one = "summary: 1 file in 1 folder\n\"src/\"[1]: ok.txt\n";
-    try testing.expectEqualStrings(one, second.walk_find.text);
-    try testing.expectEqualStrings(one, second.rg_find.text);
-    // Only left-out files match: the skip text of each route.
-    const none = try route_results(
-        &fixture,
-        &searcher,
-        "{\"path\":\"src\",\"pattern\":\"DENIED\",\"glob\":\"*\",\"expand\":\"none\"}",
-        "{\"path\":\"src\",\"pattern\":\"deny*\"}",
-    );
-    try testing.expectEqualStrings("No matches", none.walk_grep.text);
-    try testing.expectEqualStrings("No files", none.walk_find.text);
-    try testing.expectEqualStrings("No files", none.rg_find.text);
-}
-
-test "harness files: a search resolves the policy roots once per call" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const Probe = struct {
-        threadlocal var paths: u32 = 0;
-
-        fn path(p: ?*anyopaque, f: Io.File, buf: []u8) Io.File.RealPathError!usize {
-            paths += 1;
-            return testing.io.vtable.fileRealPath(p, f, buf);
-        }
-
-        fn name_path(
-            p: ?*anyopaque,
-            d: Io.Dir,
-            name: []const u8,
-            buf: []u8,
-        ) Io.Dir.RealPathFileError!usize {
-            paths += 1;
-            return testing.io.vtable.dirRealPathFile(p, d, name, buf);
-        }
-    };
-    var vtable = testing.io.vtable.*;
-    vtable.fileRealPath = Probe.path;
-    vtable.dirRealPathFile = Probe.name_path;
-    fixture.context.io.vtable = &vtable;
-    const io = fixture.context.io;
-    const root = fixture.context.root;
-    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{}, .{
-        .project = root,
-        .workspace = root,
-    });
-    var clock: @import("../clock.zig").FakeClock = .{};
-    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
-    defer gate.deinit();
-    fixture.context.policy_gate = &gate;
-    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
-    var searcher: Searcher = .init(testing.allocator, testing.io, root);
-    defer searcher.deinit();
-    try searcher.configure(.{
-        .order = .rg,
-        .path_env = try testing.environ.getAlloc(arena, "PATH"),
-    });
-    // skip: missing rg binary on PATH.
-    if (searcher.rg == null) return error.SkipZigTest;
-    const counts = [_]u32{ 2, 6 };
-    var resolved: [counts.len][3]u32 = undefined;
-    for (counts, &resolved) |count, *calls| {
-        for (0..count) |n| try fixture.put(try arena.print("c{d}/f{d}.txt", .{ count, n }), "x\n");
-        const grep_json = try arena.print(
-            \\{{"path":"c{d}","pattern":"x","expand":"none"}}
-        , .{count});
-        const find_json = try arena.print(
-            \\{{"path":"c{d}","pattern":"*.txt"}}
-        , .{count});
-        const walk_only: Search = .{ .stop = .{ .io = io } };
-        const rg: Search = .{ .searcher = &searcher, .stop = .after_ms(io, null, 5000) };
-        const Route = struct {
-            tool: *const Fixture.SearchTool,
-            args: []const u8,
-            search: Search,
-        };
-        const routes = [_]Route{
-            .{ .tool = grep, .args = grep_json, .search = walk_only },
-            .{ .tool = find, .args = find_json, .search = walk_only },
-            .{ .tool = find, .args = find_json, .search = rg },
-        };
-        for (routes, calls) |route, *paths| {
-            Probe.paths = 0;
-            const args = Args.parse(arena, route.args);
-            const result = try route.tool(arena, &fixture.context, args, false, route.search);
-            try testing.expect(!result.failed);
-            paths.* = Probe.paths;
-        }
-    }
-    // The walk grep keeps one real path per opened file: its fd against the checked path.
-    try testing.expectEqual(resolved[0][0] + 4, resolved[1][0]);
-    try testing.expectEqual(resolved[0][1], resolved[1][1]);
-    try testing.expectEqual(resolved[0][2], resolved[1][2]);
-}
-
 test "harness files: find resolves no real path per file that rg lists" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -2884,57 +2505,22 @@ test "harness files: walk grep skips a file gone before its open under a held fo
     const Probe = struct {
         threadlocal var gone: ?[]const u8 = null;
 
-        fn path(p: ?*anyopaque, f: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+        fn stat(p: ?*anyopaque, f: Io.File) Io.File.StatError!Io.File.Stat {
             if (gone) |name| {
                 gone = null;
                 Io.Dir.cwd().deleteFile(testing.io, name) catch return error.Unexpected;
             }
-            return testing.io.vtable.fileRealPath(p, f, buffer);
+            return testing.io.vtable.fileStat(p, f);
         }
     };
     var vtable = testing.io.vtable.*;
-    vtable.fileRealPath = Probe.path;
+    vtable.fileStat = Probe.stat;
     fixture.context.io.vtable = &vtable;
     Probe.gone = try std.fs.path.join(arena, &.{ fixture.context.root, "src/b.txt" });
     const args = "{\"path\":\"src\",\"pattern\":\"needle\",\"expand\":\"none\"}";
     const walked = try fixture.search(grep, args, false);
     try testing.expect(Probe.gone == null);
     try testing.expectEqualStrings("src/a.txt:1:needle\n", walked.text);
-}
-
-test "harness files: real rg keeps sample names and excludes protected names" {
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
-    defer searcher.deinit();
-    try searcher.configure(.{
-        .order = .rg,
-        .path_env = try testing.environ.getAlloc(arena, "PATH"),
-    });
-    // skip: missing rg binary on PATH.
-    if (searcher.rg == null) return error.SkipZigTest;
-    const keep = [_][]const u8{
-        ".env.sample",
-        ".env.dist",
-        ".env.example",
-        ".env.template",
-        ".env.local.sample",
-        ".environment",
-    };
-    const omit = [_][]const u8{ ".env", ".env.", ".env.secret", ".env.samplex", ".env.xtemplate" };
-    for (keep ++ omit) |name| try fixture.put(name, "a\n");
-    const stop: Stop = .{ .io = testing.io };
-    const output = (try searcher.rg_paths(arena, fixture.context.root, "*", &.{}, stop)).?;
-    try testing.expect(output == .bytes);
-    for (keep ++ omit, 0..) |name, index| {
-        var paths = std.mem.splitScalar(u8, output.bytes, 0);
-        const listed = while (paths.next()) |path| {
-            if (std.mem.eql(u8, name, std.fs.path.basename(path))) break true;
-        } else false;
-        try testing.expectEqual(index < keep.len, listed);
-    }
 }
 
 test "harness files: rg supplies the matched lines and its errors" {
@@ -2973,12 +2559,7 @@ test "harness files: rg supplies the matched lines and its errors" {
     const arguments = try disk(&fixture, "arguments");
     try testing.expectEqualStrings("--no-config\n--line-number\n" ++
         "--with-filename\n--no-heading\n--color\nnever\n--null\n-i\n-F\n-g\n*.txt\n" ++
-        "-g\n!.git\n-g\n!.env\n-g\n!.env.\n-g\n" ++
-        "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
-        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
-        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
-        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}" ++
-        "\n-e\na.b\n.\n", arguments);
+        "-g\n!.git\n-e\na.b\n.\n", arguments);
     const missed = try grep(arena, &fixture.context, Args.parse(arena,
         \\{"pattern":"000"}
     ), false, search);
@@ -3363,7 +2944,7 @@ test "harness files: the file finder leaves out a link outside and a file under 
 
 // no reference test: git grep -n 'config\|zshrc\|hidden' a0301b53d -- src/fff/ finds no dotfile
 // finder test (in a0301b53d, fff and git ls-files include dotfiles and dot-folders by default).
-test "harness files: file finder lists dotfiles, excludes .git, .ymir/local, .env" {
+test "harness files: file finder lists dotfiles, excludes .git, .ymir/local" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3401,7 +2982,6 @@ test "harness files: file finder lists dotfiles, excludes .git, .ymir/local, .en
                 if (std.mem.eql(u8, p, ".env.example")) has_env_example = true;
                 try testing.expect(!std.mem.startsWith(u8, p, ".git/"));
                 try testing.expect(!std.mem.startsWith(u8, p, ".ymir/local/"));
-                try testing.expect(!std.mem.eql(u8, p, ".env"));
                 try testing.expect(!std.mem.eql(u8, p, "nushell/ignored.txt"));
                 try testing.expect(!std.mem.startsWith(u8, p, "node_modules/"));
             }
@@ -4193,145 +3773,6 @@ test "harness files: ranked_files handles ../ path queries folders-first without
     try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
 }
 
-test "bound write: leaf symlink to denied file is refused and target stays unchanged" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const Policy = @import("../policy/layers.zig").Policy;
-    const Clock = @import("../clock.zig");
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "work");
-    try tmp.dir.createDirPath(io, "denied");
-    try tmp.dir.writeFile(io, .{ .sub_path = "denied/secret.txt", .data = "keep\n" });
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
-    const secret = try std.fs.path.join(arena, &.{ base, "denied/secret.txt" });
-    try tmp.dir.symLink(io, secret, "work/link.txt", .{});
-
-    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
-    policy.role = .subagent;
-    var fake_clock: Clock.FakeClock = .{};
-    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, fake_clock.clock());
-    defer gate.deinit();
-
-    // 1. Existing leaf symlink to denied file is refused by policy gate (no handle returned).
-    var denied_w = gate.agent_gate().check_bound(arena, .{
-        .id = "l1",
-        .name = "write",
-        .args = "{\"path\":\"link.txt\",\"content\":\"pwned\\n\"}",
-    });
-    defer denied_w.deinit(io);
-    try testing.expect(denied_w.result == .deny);
-    try testing.expect(denied_w.write_target == null);
-
-    var denied_e = gate.agent_gate().check_bound(arena, .{
-        .id = "l2",
-        .name = "edit",
-        .args = "{\"path\":\"link.txt\",\"old\":\"keep\",\"new\":\"pwned\"}",
-    });
-    defer denied_e.deinit(io);
-    try testing.expect(denied_e.result == .deny);
-    try testing.expect(denied_e.write_target == null);
-
-    // 2. Leaf swapped for a symlink to denied file AFTER check is refused by bound write/edit.
-    var allowed = gate.agent_gate().check_bound(arena, .{
-        .id = "l3",
-        .name = "write",
-        .args = "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}",
-    });
-    defer allowed.deinit(io);
-    try testing.expect(allowed.result == .allow);
-    try testing.expect(allowed.write_target != null);
-    try tmp.dir.symLink(io, secret, "work/swapped.txt", .{});
-    const ctx: Context = .{
-        .io = io,
-        .root = work_root,
-        .home = base,
-        .write_target = allowed.write_target,
-        .bound_mode = .required,
-    };
-    const write_res = try write(
-        arena,
-        &ctx,
-        Args.parse(arena, "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}"),
-        false,
-    );
-    try testing.expect(write_res.failed);
-    const edit_res = try edit(
-        arena,
-        &ctx,
-        Args.parse(arena, "{\"path\":\"swapped.txt\",\"old\":\"keep\",\"new\":\"pwned\"}"),
-        false,
-    );
-    try testing.expect(edit_res.failed);
-    var buf: [32]u8 = undefined;
-    try testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "denied/secret.txt", &buf));
-}
-
-test "bound write: parent folder swapped for link to denied folder after check" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "work/sub");
-    try tmp.dir.createDirPath(io, "denied");
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
-    const denied_dir = try std.fs.path.join(arena, &.{ base, "denied" });
-    const Policy = @import("../policy/layers.zig").Policy;
-    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
-    policy.role = .subagent;
-    const Clock = @import("../clock.zig");
-    var fake_clock: Clock.FakeClock = .{};
-    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, fake_clock.clock());
-    defer gate.deinit();
-    const args_json = "{\"path\":\"sub/out.txt\",\"content\":\"hello\\n\"}";
-    var bound = gate.agent_gate().check_bound(arena, .{
-        .id = "c1",
-        .name = "write",
-        .args = args_json,
-    });
-    defer bound.deinit(io);
-    try testing.expect(bound.result == .allow);
-    try testing.expect(bound.write_target != null);
-    // Swap the checked parent folder for a link to the denied folder after check.
-    try tmp.dir.rename("work/sub", tmp.dir, "work/sub_old", io);
-    try tmp.dir.symLink(io, denied_dir, "work/sub", .{ .is_directory = true });
-    const ctx: Context = .{
-        .io = io,
-        .root = work_root,
-        .home = base,
-        .write_target = bound.write_target,
-    };
-    const res = try write(arena, &ctx, Args.parse(arena, args_json), false);
-    try testing.expect(!res.failed);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
-    var buf: [32]u8 = undefined;
-    const got = try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf);
-    try testing.expectEqualStrings("hello\n", got);
-
-    // Edit through the bound handle after parent swap also reads old text and keeps mode 0o755.
-    try tmp.dir.setFilePermissions(io, "work/sub_old/out.txt", .fromMode(0o755), .{});
-    const edit_json = "{\"path\":\"sub/out.txt\",\"old\":\"hello\",\"new\":\"edited\"}";
-    const edited = try edit(arena, &ctx, Args.parse(arena, edit_json), false);
-    try testing.expect(!edited.failed);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
-    try testing.expectEqualStrings(
-        "edited\n",
-        try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf),
-    );
-    const st = try tmp.dir.statFile(io, "work/sub_old/out.txt", .{});
-    try testing.expectEqual(@as(u32, 0o755), @as(u32, st.permissions.toMode() & 0o777));
-}
-
 test "pw3 bad path: over 128 parts or NUL refuses with path error, not is a folder" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4727,4 +4168,112 @@ test "files G03+G09: native fallback grep parity, ordering, context, caps, and c
     );
     try testing.expect(stop_res.failed);
     try testing.expectEqualStrings(files_mod.GREP_CANCELED.text, stop_res.text);
+}
+
+test "harness files: worktree lane refuses edit and write outside worktree, main session allows" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "wt");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ext.txt", .data = "orig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/in.txt", .data = "old\n" });
+
+    const wt_root = try tmp.dir.realPathFileAlloc(io, "wt", arena);
+    const scratch_root = try tmp.dir.realPathFileAlloc(io, "scratch", arena);
+    const out_root = try tmp.dir.realPathFileAlloc(io, "out", arena);
+    const outside_file = try tmp.dir.realPathFileAlloc(io, "outside/ext.txt", arena);
+
+    // 1. Worktree lane refuses write and edit targeting outside its worktree.
+    const lane_ctx: Context = .{
+        .io = io,
+        .root = wt_root,
+        .home = wt_root,
+        .worktree_guard = .{ .root = wt_root, .scratch = scratch_root, .run_out = out_root },
+    };
+    const w_rel = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"content\":\"bad\\n\"}"),
+        false,
+    );
+    try testing.expect(w_rel.failed);
+    const abs_write_json = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = outside_file, .content = "bad\n" },
+        .{},
+    );
+    const w_abs = try write(arena, &lane_ctx, Args.parse(arena, abs_write_json), false);
+    try testing.expect(w_abs.failed);
+    const e_rel = try edit(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"old\":\"orig\",\"new\":\"bad\"}"),
+        false,
+    );
+    try testing.expect(e_rel.failed);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("orig\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
+
+    // Symlink inside the worktree pointing outside is also refused on POSIX.
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, outside_file, "wt/escape.txt", .{});
+        const w_link = try write(
+            arena,
+            &lane_ctx,
+            Args.parse(arena, "{\"path\":\"escape.txt\",\"content\":\"bad\\n\"}"),
+            false,
+        );
+        try testing.expect(w_link.failed);
+        try testing.expectEqualStrings("orig\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
+    }
+
+    // Writes inside the worktree, scratch, and run output folder succeed in a worktree lane.
+    const e_in = try edit(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"in.txt\",\"old\":\"old\",\"new\":\"new\"}"),
+        false,
+    );
+    try testing.expect(!e_in.failed);
+    const scratch_file = try std.fs.path.join(arena, &.{ scratch_root, "tmp.txt" });
+    const w_scratch = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = scratch_file, .content = "ok\n" },
+            .{},
+        )),
+        false,
+    );
+    try testing.expect(!w_scratch.failed);
+    const out_file = try std.fs.path.join(arena, &.{ out_root, "res.txt" });
+    const w_out = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = out_file, .content = "ok\n" },
+            .{},
+        )),
+        false,
+    );
+    try testing.expect(!w_out.failed);
+
+    // 2. Main session (no worktree_guard) writes and edits outside the project freely.
+    const main_ctx: Context = .{ .io = io, .root = wt_root, .home = wt_root };
+    const main_edit = try edit(
+        arena,
+        &main_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"old\":\"orig\",\"new\":\"main\"}"),
+        false,
+    );
+    try testing.expect(!main_edit.failed);
+    try testing.expectEqualStrings("main\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
 }

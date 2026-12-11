@@ -1,6 +1,6 @@
 //! Unified & batch native Zig `read{}` engine absorbing `read_all`, `read_lines`, `read_json`,
 //! `jsonl`, `outline`, `region`, `tail`, and batch `paths={...}` / `qid` reading in one call.
-//! Enforces strict path confinement via `search/confine.zig`, bounds output via `ContextBudget`,
+//! Opens regular files safely via `search/confine.zig`, bounds output via `ContextBudget`,
 //! and emits actionable `Error:` / `Next step:` guidance without leaking absolute host roots.
 
 const std = @import("std");
@@ -66,7 +66,6 @@ pub const ReadError = Allocator.Error || error{
     InvalidCombination,
     InvalidEnum,
     UnknownHandle,
-    ConfinedPath,
     MissingFile,
     BinaryFile,
     FileTooLarge,
@@ -174,7 +173,6 @@ pub const ReadRequest = struct {
 pub const ReadContext = struct {
     io: Io,
     root_path: []const u8,
-    allowed_roots: []const []const u8 = &.{},
     handles: ?*const query_session.VirtualHandleStore = null,
     finder: ?Finder = null,
     max_output_bytes: ?usize = null,
@@ -248,12 +246,6 @@ pub fn format_error(
             arena,
             "Error: unknown or expired handle: {s}\n" ++
                 "Next step: re-run grep{{}} or query{{}} to obtain a fresh qid.",
-            .{target},
-        ),
-        error.ConfinedPath => std.fmt.allocPrint(
-            arena,
-            "Error: path escapes workspace confinement: {s}\n" ++
-                "Next step: pass a relative path inside the workspace root.",
             .{target},
         ),
         error.MissingFile => blk: {
@@ -333,7 +325,7 @@ pub fn execute(
     }
 
     const raw_path = req.path.?;
-    const loaded = try load_confined_file(arena, ctx, root_dir, raw_path);
+    const loaded = try load_file(arena, ctx, root_dir, raw_path);
     return switch (mode) {
         .slice => run_slice(arena, loaded, req, budget),
         .whole => run_whole(arena, loaded, budget),
@@ -365,76 +357,34 @@ fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
     return @max(chosen, 128);
 }
 
-fn load_confined_file(
+fn load_file(
     arena: Allocator,
     ctx: *const ReadContext,
     root_dir: Io.Dir,
     raw_path: []const u8,
 ) ReadError!LoadedFile {
-    if (raw_path.len == 0) return error.ConfinedPath;
-
-    // Fast path: relative path confined to workspace root.
-    if (!std.fs.path.isAbsolute(raw_path)) {
-        var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
-        const parts = confine.parts_of(raw_path, confine.NATIVE, &parts_buf) catch {
-            return error.ConfinedPath;
-        };
-        if (parts.len == 0) return error.ConfinedPath;
-        const norm = try join_parts(arena, parts);
-        const bytes = try read_file_under_dir(arena, ctx.io, root_dir, norm);
-        const lines = try line_finder.split_lines(arena, bytes);
-        return .{ .display_path = norm, .bytes = bytes, .lines = lines };
-    }
-
-    // Absolute path: allowed ONLY when strictly inside one of `ctx.allowed_roots`.
-    for (ctx.allowed_roots) |allowed_root| {
-        if (relative_under_allowed(allowed_root, raw_path)) |rel| {
-            var parts_buf: [confine.PARTS_MAX][]const u8 = undefined;
-            const parts = confine.parts_of(rel, confine.NATIVE, &parts_buf) catch {
-                return error.ConfinedPath;
-            };
-            if (parts.len == 0) return error.ConfinedPath;
-            const norm = try join_parts(arena, parts);
-            var allowed_dir = Io.Dir.openDirAbsolute(ctx.io, allowed_root, .{}) catch {
-                return error.IoError;
-            };
-            defer allowed_dir.close(ctx.io);
-            const bytes = try read_file_under_dir(arena, ctx.io, allowed_dir, norm);
-            const lines = try line_finder.split_lines(arena, bytes);
-            return .{ .display_path = norm, .bytes = bytes, .lines = lines };
-        }
-    }
-    return error.ConfinedPath;
+    if (raw_path.len == 0) return error.MissingFile;
+    const display_path = clean_display_path(raw_path);
+    const bytes = try read_file_at(arena, ctx.io, root_dir, raw_path);
+    const lines = try line_finder.split_lines(arena, bytes);
+    return .{ .display_path = display_path, .bytes = bytes, .lines = lines };
 }
 
-fn relative_under_allowed(allowed_root: []const u8, abs_path: []const u8) ?[]const u8 {
-    if (allowed_root.len == 0) return null;
-    const trimmed_root = std.mem.trimEnd(u8, allowed_root, "/\\");
-    if (trimmed_root.len == 0) return null;
-    if (!std.mem.startsWith(u8, abs_path, trimmed_root)) return null;
-    if (abs_path.len <= trimmed_root.len) return null;
-    const sep = abs_path[trimmed_root.len];
-    if (sep != '/' and sep != '\\') return null;
-    return abs_path[trimmed_root.len + 1 ..];
+fn clean_display_path(raw_path: []const u8) []const u8 {
+    var out = raw_path;
+    while (std.mem.startsWith(u8, out, "./")) out = out[2..];
+    return out;
 }
 
-fn read_file_under_dir(
+fn read_file_at(
     arena: Allocator,
     io: Io,
     base_dir: Io.Dir,
-    rel_path: []const u8,
+    path: []const u8,
 ) ReadError![]const u8 {
-    var file = confine.open_file(io, base_dir, rel_path) catch |err| switch (err) {
-        error.Missing => return error.MissingFile,
-        error.Absolute,
-        error.Drive,
-        error.Parent,
-        error.NulByte,
-        error.TooLong,
-        error.TooDeep,
-        error.Skipped,
-        => return error.ConfinedPath,
-        error.Refused, error.Canceled => return error.IoError,
+    var file = confine.open_regular_path(io, base_dir, path) catch |err| switch (err) {
+        error.Missing, error.NulByte => return error.MissingFile,
+        else => return error.IoError,
     };
     defer file.close(io);
 
@@ -453,22 +403,6 @@ fn read_file_under_dir(
     const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
     if (std.mem.findScalar(u8, probe, 0) != null) return error.BinaryFile;
     return bytes;
-}
-
-fn join_parts(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
-    var total_len: usize = parts.len - 1;
-    for (parts) |p| total_len += p.len;
-    const buf = try arena.alloc(u8, total_len);
-    var pos: usize = 0;
-    for (parts, 0..) |p, idx| {
-        if (idx > 0) {
-            buf[pos] = '/';
-            pos += 1;
-        }
-        @memcpy(buf[pos .. pos + p.len], p);
-        pos += p.len;
-    }
-    return buf;
 }
 
 fn format_numbered_range(
@@ -1164,7 +1098,7 @@ fn run_batch(
             truncated = true;
             break;
         }
-        const loaded = try load_confined_file(arena, ctx, root_dir, raw_path);
+        const loaded = try load_file(arena, ctx, root_dir, raw_path);
         const remaining = soft_cap -| out.items.len;
 
         if (req.outline) {
@@ -1579,37 +1513,32 @@ test "unified_read: batch multi-file read with budget cap and qid handle resolut
     );
 }
 
-test "unified_read: confinement rejection, missing file Next step, and invalid combinations" {
+test "unified_read: unconfined reads, missing file Next step, and invalid combinations" {
     var fx: TestFixture = undefined;
     try fx.init();
     defer fx.deinit();
     try fx.write_ws("inside.txt", "safe\n");
-    try fx.write_outside("outside.txt", "secret\n");
+    try fx.write_outside("outside.txt", "outside_ok\n");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const c = fx.ctx();
 
-    // Traversal and absolute paths rejected.
-    try testing.expectError(
-        error.ConfinedPath,
-        execute(arena, &c, .{ .path = "../outside.txt" }),
-    );
-    try testing.expectError(
-        error.ConfinedPath,
-        execute(arena, &c, .{ .path = "/etc/passwd" }),
-    );
+    // Relative parent and absolute paths outside the workspace are allowed.
+    const rel_res = try execute(arena, &c, .{ .path = "../outside.txt", .whole = true });
+    try testing.expectEqualStrings("outside_ok\n", rel_res.entries[0].payload.text);
+    const abs_outside = try fx.tmp.dir.realPathFileAlloc(testing.io, "outside.txt", arena);
+    const abs_res = try execute(arena, &c, .{ .path = abs_outside, .whole = true });
+    try testing.expectEqualStrings("outside_ok\n", abs_res.entries[0].payload.text);
 
-    // Symlink escaping workspace rejected on POSIX.
+    // Symlinks to files outside the workspace are followed on POSIX.
     if (builtin.os.tag != .windows) {
         var ws = try fx.tmp.dir.openDir(testing.io, "workspace", .{});
         defer ws.close(testing.io);
         try ws.symLink(testing.io, "../outside.txt", "escape.txt", .{});
-        try testing.expectError(
-            error.ConfinedPath,
-            execute(arena, &c, .{ .path = "escape.txt" }),
-        );
+        const link_res = try execute(arena, &c, .{ .path = "escape.txt", .whole = true });
+        try testing.expectEqualStrings("outside_ok\n", link_res.entries[0].payload.text);
     }
 
     // Missing file returns MissingFile and formatted Next step without leaking root_path.

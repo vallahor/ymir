@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const file_query = @import("file_query.zig");
 
@@ -365,7 +366,7 @@ test "file_query: env masks all secrets via db_read anti-secret policy and never
     }
 }
 
-test "file_query: path containment, bounds truncation, and execute_json" {
+test "file_query: unconfined reads, bounds truncation, and execute_json" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -378,26 +379,12 @@ test "file_query: path containment, bounds truncation, and execute_json" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Parent traversal rejected
-    const esc1 = try file_query.execute(io, arena, tmp.dir, .{
+    // NUL byte rejected
+    const nul_res = try file_query.execute(io, arena, tmp.dir, .{
         .table = .json,
-        .path = "../outside.json",
+        .path = "a\x00.json",
     }, .{});
-    try testing.expect(esc1.failed);
-
-    // Absolute path rejected
-    const esc2 = try file_query.execute(io, arena, tmp.dir, .{
-        .table = .json,
-        .path = "/etc/passwd",
-    }, .{});
-    try testing.expect(esc2.failed);
-
-    // Explicit files traversal rejected
-    const esc3 = try file_query.execute(io, arena, tmp.dir, .{
-        .table = .json,
-        .files = &.{"../secret.json"},
-    }, .{});
-    try testing.expect(esc3.failed);
+    try testing.expect(nul_res.failed);
 
     // Bounded files_max
     const bounded = try file_query.execute(io, arena, tmp.dir, .{
@@ -885,4 +872,82 @@ test "query: sections where heading icontains matches any case" {
     const res_int = try file_query.execute_json(io, arena, tmp.dir, req_int, .{});
     try testing.expect(!res_int.failed);
     try testing.expectEqual(@as(usize, 0), res_int.total);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "file_query: FIFO path fails as non-regular entry" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var full_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const full = try std.mem.print(&full_buf, "{s}/pipe.json", .{path_buf[0..dir_len]});
+    const fifo = try std.posix.toPosixPath(full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo, 0o600));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "pipe.json",
+    }, .{});
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings("path is a non-regular entry: \"pipe.json\"", res.error_text);
+}
+
+test "file_query: NUL byte in path or explicit files fails with exact message" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const by_path = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "a\x00.json",
+    }, .{});
+    try testing.expect(by_path.failed);
+    try testing.expectEqualStrings("path contains NUL byte", by_path.error_text);
+
+    const by_files = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .files = &.{"a\x00.json"},
+    }, .{});
+    try testing.expect(by_files.failed);
+    try testing.expectEqualStrings("path contains NUL byte", by_files.error_text);
+}
+
+test "file_query: reads symlink inside root to regular file" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_file(io, tmp.dir, "real.json", "{\"answer\": 42}");
+    try tmp.dir.symLink(io, "real.json", "link.json", .{});
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try file_query.execute(io, arena, tmp.dir, .{
+        .table = .json,
+        .path = "link.json",
+    }, .{});
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.files_scanned);
+    try testing.expectEqual(@as(usize, 1), res.rows.len);
+    try testing.expectEqualStrings("answer", res.rows[0].get("key").?.string);
+    try testing.expectEqual(@as(i64, 42), res.rows[0].get("value").?.int);
 }

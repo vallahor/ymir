@@ -58,10 +58,8 @@ pub const Call = struct {
     /// Shows a streamed call whose run still runs when its answer ends, before the join.
     /// Null: the call shows with its batch.
     show: ?Show = null,
-    /// Policy-checked write target borrowed for the duration of synchronous `run`.
+    /// Optional write target borrowed for the duration of synchronous `run`.
     write_target: ?seam.WriteTarget = null,
-    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
-    bound_mode: seam.BoundMode = .optional,
     /// The values known to be secret: a standalone JSON result is masked with them before
     /// its cut (`shaped`). Null: only the key shapes.
     secrets: ?*secret_mask.Known = null,

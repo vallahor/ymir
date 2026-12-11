@@ -2648,7 +2648,7 @@ fn extract_sql_handle_paths(
                     try seen.put(arena, clean, {});
                     try out.append(arena, clean);
                 },
-                .empty, .root, .unconfined => cloneable = false,
+                .empty, .root => cloneable = false,
             }
         } else {
             // Non-.db targets other than project/planner resolve to session or cross-session DBs.
@@ -2675,7 +2675,7 @@ fn extract_sql_handle_paths(
                             try out.append(arena, clean);
                         }
                     },
-                    .empty, .root, .unconfined => {},
+                    .empty, .root => {},
                 }
             }
         }
@@ -2969,7 +2969,7 @@ test "query_sql: safe aliases, grouped TOON fx2 without col, and ContextBudget b
     try testing.expect(std.mem.find(u8, dup_toon, "src/a.zig,src/a.zig") != null);
 }
 
-test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects session/unconfined" {
+test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects session targets" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2989,8 +2989,8 @@ test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects ses
     try testing.expectEqual(@as(usize, 1), abs_ok.paths.len);
     try testing.expectEqualStrings("secrets/app.db", abs_ok.paths[0]);
 
-    // 2. Outside-checkout absolute DB path is marked non-cloneable.
-    const abs_bad = try extract_sql_handle_paths(
+    // 2. Outside-checkout absolute DB path stays cloneable with its path preserved.
+    const abs_ext = try extract_sql_handle_paths(
         arena,
         null,
         "/repo/root",
@@ -2999,7 +2999,9 @@ test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects ses
         "",
         "{}",
     );
-    try testing.expect(!abs_bad.cloneable);
+    try testing.expect(abs_ext.cloneable);
+    try testing.expectEqual(@as(usize, 1), abs_ext.paths.len);
+    try testing.expectEqualStrings("/other/outside.db", abs_ext.paths[0]);
 
     // 3. Parent-only `session` and cross-session id DB targets are marked non-cloneable.
     const sess = try extract_sql_handle_paths(arena, null, "/repo/root", "session", "", "", "{}");

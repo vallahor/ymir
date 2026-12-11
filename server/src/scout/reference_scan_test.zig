@@ -399,7 +399,7 @@ fn expect_cancelled_inventory(
 }
 
 // reference: src/harness/scout_scan_io_test.odin:48
-test "scout scan inventory: ignore limit and linked roots" {
+test "scout scan inventory: ignore limit" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -410,21 +410,10 @@ test "scout scan inventory: ignore limit and linked roots" {
         .{ "rules", "hidden.py\n" },             .{ "huge", huge }, .{ ".ignore", huge },
         .{ "git-control", "gitdir: nowhere\n" },
     });
-    try fixture.tmp.dir.symLink(testing.io, "rules", ".gitignore", .{});
-    try fixture.tmp.dir.symLink(testing.io, ".", "link", .{ .is_directory = true });
     var receiver = try fixture.scout();
     const page = try scan_page(arena, &receiver, "{\"json\":true}");
     try expect(page.scan_partial);
     try expect(contains(page.text, "ignore limit"));
-    try expect_link_refused(&receiver, arena, "{\"path\":\"link\"}");
-    try fixture.put("nested/code.py", "def target(): pass\n");
-    try expect_link_refused(&receiver, arena, "{\"path\":\"link/nested\"}");
-}
-
-fn expect_link_refused(receiver: *scout_tool.Scout, arena: Allocator, args: []const u8) !void {
-    const denied = try receiver.call(arena, args, false);
-    try expect(denied.failed);
-    try expect(contains(denied.text, "non-symlink"));
 }
 
 // reference: src/harness/scout_query_fit_test.odin:90
@@ -658,12 +647,6 @@ test "scout scan core: file bounds and guards" {
     try expect(contains(denied.failure, "blocked"));
     receiver.read_scope = null;
     try expect_scan_cancelled(&f, &receiver, args);
-
-    const target = try f.tmp.dir.realPathFileAlloc(testing.io, "a.py", arena);
-    try f.tmp.dir.symLink(testing.io, target, "link.py", .{});
-    const link = try receiver.call(arena, "{\"path\":\"link.py\"}", false);
-    try expect(link.failed);
-    try expect(contains(link.text, "non-symlink"));
 
     receiver.bounds.source_bytes_max = 1;
     const p = try scan_page(arena, &receiver, "{\"path\":\"a.py\",\"json\":true}");

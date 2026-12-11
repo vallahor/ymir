@@ -18,7 +18,6 @@ const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../subagent/run.zig");
-const secrets_module = @import("../platform/secrets.zig");
 const write_target = @import("../platform/write_target.zig");
 const git_ops = @import("../git/ops.zig");
 
@@ -110,9 +109,6 @@ pub const Resolver = struct {
     context: ?*anyopaque = null,
     real_path: ?*const fn (context: ?*anyopaque, arena: std.mem
         .Allocator, path: []const u8) Error![]const u8 = null,
-    /// The session's secrets (`platform/secrets.zig`): the walk's items and the user's
-    /// grants. The check fills the home and adds the session's trees to `keep`.
-    secrets: secrets_module.Policy = .{},
 
     fn resolve(resolver: Resolver, arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
         if (resolver.io) |io| return bash.real_path(arena, io, path);
@@ -817,7 +813,7 @@ pub fn actions_of_bound(
                         target_is_dir = true;
                     },
                     .bound => |info| {
-                        target = info.policy_path;
+                        target = info.real_path;
                         bound_target = info.target;
                     },
                 }
@@ -834,8 +830,7 @@ pub fn actions_of_bound(
                 if (try protected.matches(arena, lexical, target))
                     return .{ .actions = out.items, .refusal = ROOTS_LOCK };
             }
-            const scope = try secret_scope(arena, policy, resolver, home);
-            const refusal = try path_refusal(arena, home, tool, known, item, &scope) orelse
+            const refusal = try path_refusal(arena, home, tool, known, item, resolver.io) orelse
                 if (other_home)
                     try path_refusal(arena, account, tool, known, item, null)
                 else
@@ -1040,8 +1035,7 @@ pub fn scout_read_lock(
 ) Error![]const u8 {
     const item: Action = .{ .kind = .file_read, .target = target };
     const home = try resolver.resolve(arena, policy.roots.home);
-    const scope = try secret_scope(arena, policy, resolver, home);
-    if (try path_refusal(arena, home, "grep", .read, item, &scope)) |lock| return lock.why;
+    if (try path_refusal(arena, home, "grep", .read, item, resolver.io)) |lock| return lock.why;
     if (policy.roots.account_home.len == 0) return "";
     const account = try resolver.resolve(arena, policy.roots.account_home);
     if (std.mem.eql(u8, home, account)) return "";
@@ -1055,8 +1049,6 @@ pub const ReadRoots = struct {
     home: []const u8,
     /// Null: the policy has no account home.
     account: ?[]const u8,
-    /// The session's trees (workspace, project, temp folder): never secret to the check.
-    trees: []const []const u8,
 };
 
 /// The roots of `allows_read_in` as `allows_canonical_read` resolves them for one target.
@@ -1066,12 +1058,11 @@ pub fn read_roots(
     resolver: Resolver,
 ) Error!ReadRoots {
     const home = try resolver.resolve(arena, policy.roots.home);
-    const trees = try resolved_trees(arena, policy, resolver);
     const account = if (policy.roots.account_home.len == 0)
         null
     else
         try resolver.resolve(arena, policy.roots.account_home);
-    return .{ .home = home, .account = account, .trees = trees };
+    return .{ .home = home, .account = account };
 }
 
 /// Check the exact path a background read will open. Do not parse or rewrite the target.
@@ -1091,15 +1082,14 @@ pub fn allows_read_in(
     arena: std.mem.Allocator,
     policy: *const Policy,
     target: []const u8,
-    resolver: Resolver,
+    _: Resolver,
     roots: *const ReadRoots,
     grants: Grants,
 ) Error!bool {
     const item: Action = .{ .kind = .file_read, .target = target };
-    const scope = try scope_of(arena, resolver, roots.home, roots.trees);
-    if (try path_lock(arena, roots.home, .read, item, &scope) != null) return false;
+    if (try path_lock(arena, roots.home, .read, item) != null) return false;
     if (roots.account) |account| {
-        if (try path_lock(arena, account, .read, item, null) != null) return false;
+        if (try path_lock(arena, account, .read, item) != null) return false;
     }
     return switch (policy.decide(item).decision) {
         .allow => true,
@@ -1256,7 +1246,7 @@ fn decide_actions(
                 if (verdict.decision != .deny or verdict.layer != .floor) continue;
                 if (verdict.lock.len > 0) continue;
                 const class = TOOL_CLASSES.get(call.tool) orelse continue;
-                const lock = try path_lock(arena, policy.roots.home, class, item, null);
+                const lock = try path_lock(arena, policy.roots.home, class, item);
                 verdict.lock = if (lock) |named| named.text else "";
             }
             outcome.verdict = verdicts[index];
@@ -1383,79 +1373,21 @@ pub fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) 
     return null;
 }
 
-/// What the owner-only rule reads: the session's set (`Resolver.secrets`) with the home and
-/// the kept trees as the targets are, and the file system to read the modes now.
-const SecretScope = struct { io: ?std.Io, policy: secrets_module.Policy };
-
-/// The scope of a check whose targets resolve as `home` did. The session's trees (the
-/// workspace, the project and the temp folder) are never secret to it.
-fn secret_scope(
-    arena: std.mem.Allocator,
-    policy: *const Policy,
-    resolver: Resolver,
-    home: []const u8,
-) Error!SecretScope {
-    return scope_of(arena, resolver, home, try resolved_trees(arena, policy, resolver));
-}
-
-/// The real paths of the session's trees: the workspace, the project and the temp folder.
-fn resolved_trees(
-    arena: std.mem.Allocator,
-    policy: *const Policy,
-    resolver: Resolver,
-) Error![]const []const u8 {
-    var trees: std.ArrayList([]const u8) = .empty;
-    const roots = policy.roots;
-    for ([_][]const u8{ roots.workspace, roots.project, roots.tmp }) |tree| {
-        if (tree.len != 0) try trees.append(arena, try resolver.resolve(arena, tree));
-    }
-    return trees.items;
-}
-
-/// `secret_scope` with the trees resolved already.
-fn scope_of(
-    arena: std.mem.Allocator,
-    resolver: Resolver,
-    home: []const u8,
-    trees: []const []const u8,
-) Error!SecretScope {
-    var keep: std.ArrayList([]const u8) = .empty;
-    try keep.appendSlice(arena, trees);
-    try keep.appendSlice(arena, resolver.secrets.keep);
-    var found = resolver.secrets;
-    found.home = home;
-    found.keep = keep.items;
-    return .{ .io = resolver.io, .policy = found };
-}
-
-/// The reason of a path that only its owner can read: the hidden path, then WHY. Null:
-/// none, or no scope.
-fn private_name(
-    arena: std.mem.Allocator,
-    scope: ?*const SecretScope,
-    target: []const u8,
-) Error!?[]const u8 {
-    const found = scope orelse return null;
-    const path = secrets_module.private_of(found.io, found.policy, target) orelse return null;
-    return try std.mem.concat(arena, u8, &.{ path, secrets_module.WHY });
-}
-
-/// The first secret under the folder `target` that a search from it would read: a floor
-/// path that exists (`~/.ssh`), else an item of the set that is not allowed. Null: none.
+/// The first floor secret under the folder `target` that a search from it would read.
 fn secret_under(
     arena: std.mem.Allocator,
-    scope: *const SecretScope,
+    io: std.Io,
+    home: []const u8,
     target: []const u8,
 ) Error!?[]const u8 {
-    const home = scope.policy.home;
     if (home.len == 0) return null;
-    if (scope.io) |io| for (SECRET_FLOOR) |entry| {
+    for (SECRET_FLOOR) |entry| {
         const path = try std.fs.path.join(arena, &.{ home, std.mem.trimEnd(u8, entry, "*") });
         if (std.mem.eql(u8, path, target) or !inside(path, target)) continue;
         std.Io.Dir.cwd().access(io, path, .{}) catch continue;
         return try std.mem.concat(arena, u8, &.{ "~/", entry });
-    };
-    return secrets_module.item_under(scope.policy, target);
+    }
+    return null;
 }
 
 /// The settings files of a project and of its sessions: they hold the security settings.
@@ -1522,7 +1454,6 @@ fn bash_actions(
         try RootsProtection.init(arena, policy, resolver)
     else
         null;
-    const scope = try secret_scope(arena, policy, resolver, homes.home);
     var write_index: usize = 0;
     for (out.items) |item| {
         if (item.kind == .file_write) {
@@ -1532,8 +1463,8 @@ fn bash_actions(
             if (try protected.?.matches(arena, lexical, item.target))
                 return .{ .actions = out.items, .refusal = ROOTS_LOCK };
         }
-        const lock = try path_lock(arena, homes.home, .bash, item, &scope) orelse
-            if (homes.other()) try path_lock(arena, homes.account, .bash, item, null) else null;
+        const lock = try path_lock(arena, homes.home, .bash, item) orelse
+            if (homes.other()) try path_lock(arena, homes.account, .bash, item) else null;
         const found = lock orelse continue;
         const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
         return .{ .actions = out.items, .refusal = refusal };
@@ -2084,13 +2015,11 @@ fn path_lock(
     home_path: []const u8,
     class: ToolClass,
     item: Action,
-    scope: ?*const SecretScope,
 ) Error!?PathLock {
     if (!action.is_file(item.kind)) return null;
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
-    const secret = try secret_name(arena, home, low) orelse
-        try private_name(arena, scope, item.target);
+    const secret = try secret_name(arena, home, low);
     const state = try bash.state_name(arena, home, low);
     const hint = bash.STATE_HINT;
     const write = item.kind == .file_write;
@@ -2144,9 +2073,9 @@ fn path_refusal(
     tool: []const u8,
     class: ToolClass,
     item: Action,
-    scope: ?*const SecretScope,
+    io: ?std.Io,
 ) Error!?Refusal {
-    if (try path_lock(arena, home_path, class, item, scope)) |found| {
+    if (try path_lock(arena, home_path, class, item)) |found| {
         return .{ .rule = found.rule, .why = found.text, .lock = true };
     }
     if (class != .read or std.mem.eql(u8, tool, "read") or home_path.len == 0) return null;
@@ -2160,10 +2089,9 @@ fn path_refusal(
     }
     // A search from a folder that holds a secret reads it.
     if (!std.mem.eql(u8, tool, "grep")) return null;
-    const found_scope = scope orelse return null;
-    const secret = try secret_under(arena, found_scope, item.target) orelse return null;
-    const end = if (std.mem.startsWith(u8, secret, "~/")) "" else secrets_module.WHY;
-    const why = try arena.print("grep on {s} reads {s}{s}", .{ item.target, secret, end });
+    const found_io = io orelse return null;
+    const secret = try secret_under(arena, found_io, home_path, item.target) orelse return null;
+    const why = try arena.print("grep on {s} reads {s}", .{ item.target, secret });
     return .{ .rule = SECRETS_READ, .why = why, .lock = true };
 }
 

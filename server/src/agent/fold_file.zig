@@ -7,7 +7,6 @@ const ToolResult = types.ToolResult;
 const Args = @import("../harness/files.zig").Args;
 const PolicyGate = @import("../policy/gate.zig");
 const confine = @import("../search/confine.zig");
-const paths = @import("../platform/paths.zig");
 const secret_mask = @import("secret_mask.zig");
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
@@ -47,30 +46,11 @@ pub fn load(
     access: Access,
 ) Error!?[]const u8 {
     if (mem.findScalar(u8, full, 0) != null) return null;
-    const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, full, arena) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |failure| return failure,
-        else => return null,
-    };
-    const target = paths.display_path(arena, paths.Os.native, resolved) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-    if (!try access.gate.allows_read(arena, target)) return null;
-    const root_size = std.fs.path.diskDesignator(target).len + 1;
-    if (target.len <= root_size or !std.fs.path.isSep(target[root_size - 1])) return null;
-    const root = std.Io.Dir.openDirAbsolute(io, target[0..root_size], .{}) catch |err|
-        switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return null,
-        };
-    defer root.close(io);
-    const file = confine.open_file(io, root, target[root_size..]) catch |err| switch (err) {
+    const file = confine.open_regular_path(io, std.Io.Dir.cwd(), full) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
     };
     defer file.close(io);
-    if (!try at_target(io, arena, file, target)) return null;
     const stat = file.stat(io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
@@ -87,26 +67,10 @@ pub fn load(
             },
             error.StreamTooLong => return null,
         };
-    if (!try at_target(io, arena, file, target)) return null;
     if (mem.findScalar(u8, data[0..@min(data.len, SNIFF_BYTES_MAX)], 0) != null) return null;
     // A slice can hide the context needed to detect a secret. Check the complete snapshot.
     if ((try secret_mask.replace(arena, data, access.secrets)).count != 0) return null;
     return data;
-}
-
-// Use the identity of the open handle. A handle with no verified path contributes nothing.
-fn at_target(io: std.Io, arena: Allocator, file: std.Io.File, target: []const u8) Error!bool {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const size = file.realPath(io, &buffer) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return false,
-    };
-    const actual = paths.display_path(arena, paths.Os.native, buffer[0..size]) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return false,
-        };
-    return mem.eql(u8, actual, target);
 }
 
 pub fn cut_text(
@@ -263,7 +227,7 @@ test "fold file calls reject ambiguous ids" {
     try testing.expectEqual(0, (try uses(testing.allocator, messages, .outline)).len);
 }
 
-test "fold snapshot refuses a locked file and checks secrets before extracting text" {
+test "fold snapshot checks secrets before extracting text" {
     const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -274,24 +238,19 @@ test "fold snapshot refuses a locked file and checks secrets before extracting t
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const Policy = @import("../policy/layers.zig").Policy;
     var clock: @import("../clock.zig").FakeClock = .{};
-    const policy = try Policy.load(testing.allocator, &.{
-        "{\"rules\":[{\"deny\":\"file.read **/blockedX\"}]}",
-    }, .{ .workspace = cwd, .project = cwd });
+    const policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = cwd, .project = cwd });
     var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
     defer gate.deinit();
     const access: Access = .{ .gate = &gate };
     const safe = "fn foo() void {}\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "blocked", .data = safe });
-    try tmp.dir.writeFile(io, .{ .sub_path = "blockedX", .data = safe });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain.zig", .data = safe });
     try tmp.dir.writeFile(io, .{ .sub_path = "key.txt", .data =
         \\-----BEGIN PRIVATE KEY-----
         \\sensitive text that can escape a partial read
         \\-----END PRIVATE KEY-----
     });
-    const plain = try path(arena, cwd, "blocked");
-    const denied = try path(arena, cwd, "blockedX");
+    const plain = try path(arena, cwd, "plain.zig");
     const key = try path(arena, cwd, "key.txt");
     try testing.expectEqualStrings(safe, (try load(io, arena, plain.full, access)).?);
-    try testing.expectEqual(null, try load(io, arena, denied.full, access));
     try testing.expectEqual(null, try load(io, arena, key.full, access));
 }

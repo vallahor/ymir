@@ -163,15 +163,15 @@ pub const DiskTree = struct {
                 relative(pin.prefix, path);
             if (tail) |sub_path| return .{ .dir = pin.dir, .path = sub_path };
         }
-        if (std.fs.path.isAbsolute(path)) return null;
         return .{ .dir = disk.root, .path = path };
     }
 
     fn kind(context: *anyopaque, path: []const u8) ?Kind {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         const location = disk.locate(path) orelse return null;
-        const opened = confine.kind_of(disk.io, location.dir, location.path) catch return null;
-        return switch (opened) {
+        if (location.path.len == 0 or std.mem.eql(u8, location.path, ".")) return .directory;
+        const st = location.dir.statFile(disk.io, location.path, .{}) catch return null;
+        return switch (st.kind) {
             .file => .file,
             .directory => .directory,
             else => null,
@@ -186,14 +186,9 @@ pub const DiskTree = struct {
     ) Allocator.Error!Listing {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         const location = disk.locate(path) orelse return .{ .failure = error.Missing };
-        var cause: ?std.Io.Dir.OpenError = null;
-        const dir = confine.open_dir_report(
-            disk.io,
-            location.dir,
-            location.path,
-            &cause,
-        ) catch |err|
-            return .{ .failure = if (cause) |open| open else err };
+        const target = if (location.path.len == 0) "." else location.path;
+        const dir = location.dir.openDir(disk.io, target, .{ .iterate = true }) catch |err|
+            return .{ .failure = err };
         defer dir.close(disk.io);
         var out: std.ArrayList(Entry) = .empty;
         var it = dir.iterate();
@@ -208,12 +203,7 @@ pub const DiskTree = struct {
             }
             examined += 1;
             if (entry.name.len == 0) continue;
-            // Directory enumeration alone need not distinguish Windows reparse points.
-            const entry_kind = if (builtin.os.tag == .windows)
-                confine.kind_of(disk.io, dir, entry.name) catch continue
-            else
-                entry.kind;
-            const visible: Kind = switch (entry_kind) {
+            const visible: Kind = switch (entry.kind) {
                 .file => .file,
                 .directory => .directory,
                 else => continue,
@@ -231,7 +221,11 @@ pub const DiskTree = struct {
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         const location = disk.locate(path) orelse return .{ .missing = true, .refused = true };
-        const file = confine.open_file(disk.io, location.dir, location.path) catch |err| return .{
+        const file = confine.open_regular_path(
+            disk.io,
+            location.dir,
+            location.path,
+        ) catch |err| return .{
             .missing = true,
             .refused = err != error.Missing,
         };

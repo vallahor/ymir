@@ -3289,8 +3289,6 @@ test "reference scout inventory: ignore inputs charge only admitted reads" {
         .{ "rules", "hidden.py\n" },             .{ "huge", huge }, .{ ".ignore", huge },
         .{ "git-control", "gitdir: nowhere\n" },
     }) |entry| try tmp.dir.writeFile(io, .{ .sub_path = entry[0], .data = entry[1] });
-    try tmp.dir.symLink(io, "rules", ".gitignore", .{});
-    try tmp.dir.symLink(io, ".", "link", .{ .is_directory = true });
     var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
     var denied = false;
     var source = disk.tree();
@@ -3305,7 +3303,7 @@ test "reference scout inventory: ignore inputs charge only admitted reads" {
         .source_left = bounds.source_bytes_max,
     };
     var rules: Rules = .{};
-    for ([_][]const u8{ "huge", ".ignore", ".gitignore", "link/rules" }) |name| {
+    for ([_][]const u8{ "huge", ".ignore" }) |name| {
         scan.partial = false;
         try testing.expectEqual(null, try rules.read_input(&scan, name));
         try testing.expectEqual(bounds.source_bytes_max, scan.source_left);

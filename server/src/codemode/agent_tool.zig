@@ -1020,7 +1020,6 @@ pub const NestedPolicy = struct {
             .context = policy,
             .check = check,
             .ended = ended,
-            .bound_mode = if (policy.gate.check_fn != null) .required else .optional,
         };
     }
 

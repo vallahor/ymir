@@ -4746,7 +4746,6 @@ pub const CoordCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{
         .list = list,
-        .access = access,
         .start = CoordCatalog.start,
         .wait = CoordCatalog.wait,
     };
@@ -4784,11 +4783,6 @@ pub const CoordCatalog = struct {
         for (&coord.slots) |*slot| slot.memory.deinit();
         coord.gpa.free(coord.tools);
         coord.* = undefined;
-    }
-
-    fn access(context: *anyopaque, arena: Allocator) Allocator.Error!?catalog_module.Access {
-        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
-        return coord.inner.access(arena);
     }
 
     pub fn catalog(coord: *CoordCatalog) Catalog {

@@ -618,7 +618,6 @@ fn run_main(stream: *Stream) void {
             .context = stream,
             .check = check_gate,
             .ended = ended_gate,
-            .bound_mode = if (stream.config.gate.check_fn != null) .required else .optional,
         },
         .coordination = stream.config.coordination,
         .virtual_handles = stream.config.virtual_handles,

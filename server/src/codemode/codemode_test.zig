@@ -6350,7 +6350,7 @@ test "codemode run prefetch: parallelizes independent reads, stops at writes, dr
         "local a = read{path=\"a.zig\"}\nlocal b = read{path=\"b.zig\"}\n",
         .{
             .stop = &stop,
-            .gate = .{ .context = &dummy, .check = DenyGate.check, .bound_mode = .required },
+            .gate = .{ .context = &dummy, .check = DenyGate.check },
         },
     );
     try testing.expect(res3.failed);

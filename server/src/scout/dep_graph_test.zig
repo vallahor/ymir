@@ -205,10 +205,4 @@ test "dep_graph: callers supports glob, explicit files slice, and TOON fx2 group
     try testing.expect(!jres.failed);
     try testing.expectEqual(@as(usize, 1), jres.total);
     try testing.expectEqualStrings("other_fn", jres.rows[0].get("callee").?.string);
-
-    const bad = try dep_graph.execute(io, arena, tmp.dir, .{
-        .table = .imports,
-        .path = "../escape",
-    }, .{});
-    try testing.expect(bad.failed);
 }
