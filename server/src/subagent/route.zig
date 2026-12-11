@@ -617,7 +617,10 @@ test "route: agent_read allowed for every role while agent_start gates non-start
     }
     for ([_]Role{ .subagent, .reviewer, .specialist }) |role| {
         try testing.expect(!allowed(role, .agent_start));
-        try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(role, .agent_start));
+        try testing.expectEqual(
+            @as(?RouteRefusal, .subagent_starts_nothing),
+            check(role, .agent_start),
+        );
     }
     try testing.expectEqual(
         @as(?RouteRefusal, .consultant_starts_nothing),
