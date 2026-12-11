@@ -3331,7 +3331,7 @@ const QUEUE_GRID =
     "  [steer] nudge\n" ++
     "  [follow-up] later\n" ++
     "  Alt+Up: edit the last one\n" ++
-    "── … Working " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "───────\n" ++
+    ACTIVITY_RULE ++ "\n" ++
     ">\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     U1_HINT_LINE ++ "\n";
@@ -3341,7 +3341,7 @@ const DEQUEUED_GRID =
     "\n" ++
     "  [steer] nudge\n" ++
     "  Alt+Up: edit the last one\n" ++
-    "── … Working " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "───────\n" ++
+    ACTIVITY_RULE ++ "\n" ++
     "> later\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     U1_HINT_LINE ++ "\n";
@@ -3397,7 +3397,8 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     try send_queue(&rig, 2, QUEUED_STEER ++ "," ++ QUEUED_FOLLOW_UP);
     try rig.wait_for("[follow-up] later");
     try expect_prompt(&rig, "");
-    try testing.expectEqualStrings(QUEUE_GRID, try rig.card_rows(15, 21));
+    const queued = try rig.card_rows(15, 21);
+    try testing.expectEqualStrings(QUEUE_GRID, try mask_activity(arena, queued));
     // Alt+Up cancels the newest entry and puts its text in the editor.
     try write_all(master, "\x1b[1;3A");
     const cancel = try request(rig.peer, arena, .@"queue/cancel");
@@ -3407,7 +3408,8 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     try send_queue(&rig, 3, QUEUED_STEER);
     try expect_prompt(&rig, "later");
     try rig.wait_gone("[follow-up]");
-    try testing.expectEqualStrings(DEQUEUED_GRID, try rig.card_rows(15, 21));
+    const dequeued = try rig.card_rows(15, 21);
+    try testing.expectEqualStrings(DEQUEUED_GRID, try mask_activity(arena, dequeued));
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
     try rig.quit();
@@ -3455,5 +3457,61 @@ test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter se
     try write_all(master, "\r");
     try rig.expect_turn("one\ntwo", "steer");
     try expect_prompt(&rig, "");
+    try rig.quit();
+}
+/// The busy rule with its spinner frame and elapsed time masked: they change with the clock.
+const ACTIVITY_RULE = "── * Working Ns · Esc to interrupt";
+
+/// `rows` with each busy rule shown as `ACTIVITY_RULE`.
+fn mask_activity(arena: std.mem.Allocator, rows: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try out.writer.writeByte('\n');
+        first = false;
+        const working = std.mem.find(u8, line, " Working ") != null;
+        const interrupt = std.mem.find(u8, line, " · Esc to interrupt ─") != null;
+        if (working and interrupt and std.mem.startsWith(u8, line, "── ")) {
+            try out.writer.writeAll(ACTIVITY_RULE);
+        } else {
+            try out.writer.writeAll(line);
+        }
+    }
+    return out.written();
+}
+
+/// The row of the busy rule over the framed editor.
+const ACTIVITY_ROW = 18;
+
+test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.completed" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    try write_all(rig.pty.master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try rig.wait_for("Esc to interrupt");
+    const first = try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW);
+    try testing.expect(std.mem.startsWith(u8, first, "── "));
+    try testing.expect(std.mem.find(u8, first, " Working 0s · Esc to interrupt ─") != null);
+    // No key and no event comes: only the tick of the turn draws the next frame.
+    try rig.wait_gone(first[0 .. first.len - 1]);
+    try rig.wait_for(" Working 1s · Esc to interrupt ─");
+    rig.seq += 1;
+    var buffer: [256]u8 = undefined;
+    try send(rig.peer, try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+            "\"data\":{{\"status\":\"completed\"}}}}}}\n",
+        .{rig.seq},
+    ));
+    // A completed turn reads the session totals again.
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+    try rig.wait_gone("Esc to interrupt");
+    const idle = RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n";
+    try testing.expectEqualStrings(idle, try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW));
     try rig.quit();
 }

@@ -13,6 +13,7 @@ const cells = @import("cells.zig");
 const diff = @import("diff.zig");
 const theme = @import("theme.zig");
 const tty = @import("tty.zig");
+const activity = @import("activity.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Color = cells.Color;
@@ -1768,28 +1769,25 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
     return cursor;
 }
 
+/// The clock of a running turn, on the awake clock: the rule shows its activity.
+const Running = struct { started_ms: i64, now_ms: i64 };
+
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
-    busy: bool,
+    running: ?Running,
     overflow_lines: usize,
 ) !void {
     const border_color = if (focused) lines.palette.border_focus else lines.palette.border;
     const rule_style: Style = .{ .fg = border_color };
-    var label_buf: [64]u8 = undefined;
-    const label: []const u8 = if (busy and overflow_lines > 0)
-        std.mem.print(
-            &label_buf,
-            "… Working · ↑ {d} more",
-            .{overflow_lines},
-        ) catch "… Working"
-    else if (busy)
-        "… Working"
+    var label_buf: [activity.LABEL_BYTES_MAX]u8 = undefined;
+    const label: []const u8 = if (running) |turn|
+        activity.label(&label_buf, turn.started_ms, turn.now_ms, overflow_lines)
     else if (overflow_lines > 0)
         std.mem.print(&label_buf, "↑ {d} more", .{overflow_lines}) catch ""
     else
         "";
-    const label_style: Style = if (busy)
+    const label_style: Style = if (running != null)
         .{ .fg = lines.palette.tool, .mods = .{ .bold = true } }
     else
         .{ .fg = lines.palette.muted, .mods = .{ .dim = true } };
@@ -2451,6 +2449,7 @@ pub fn draw(
     method: cells.WidthMethod,
     depth: diff.Depth,
     now_s: i64,
+    awake_ms: i64,
 ) !void {
     assert(front.cols == back.cols);
     assert(front.rows == back.rows);
@@ -2578,10 +2577,14 @@ pub fn draw(
             const focused = !app.command_popup.open and card == null;
             const overflow = prompt.lines.items.len -| PROMPT_ROWS_MAX;
             var top_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&top_rule, focused, app.busy, overflow);
+            const running: ?Running = if (app.turn_started_ms) |started_ms|
+                .{ .started_ms = started_ms, .now_ms = awake_ms }
+            else
+                null;
+            try layout_editor_rule(&top_rule, focused, running, overflow);
             paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
-            try layout_editor_rule(&bottom_rule, focused, false, 0);
+            try layout_editor_rule(&bottom_rule, focused, null, 0);
             paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
         paint_lines(back, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);

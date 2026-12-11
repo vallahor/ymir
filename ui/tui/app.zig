@@ -229,6 +229,8 @@ workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 workflow_session_len: u8 = 0,
 status: status_file.Status = .{},
 busy: bool = false,
+/// When the client saw the running turn start, on the awake clock; null while none runs.
+turn_started_ms: ?i64 = null,
 editor: Editor = .{},
 draft: Editor = .{},
 /// The kills of the prompt and the dialog editors; it outlives a prompt.
@@ -730,6 +732,15 @@ fn apply_setting(app: *App, value: wire.SettingValue) void {
 fn take_settings(app: *App, values: []const wire.SettingValue) void {
     for (values[0..@min(values.len, 256)]) |value| {
         app.apply_setting(value);
+    }
+}
+
+/// Starts or stops the clock of the running turn; the editor rule shows it.
+pub fn track_turn(app: *App, now_ms: i64) void {
+    if (!app.busy) {
+        app.turn_started_ms = null;
+    } else if (app.turn_started_ms == null) {
+        app.turn_started_ms = now_ms;
     }
 }
 

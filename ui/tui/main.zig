@@ -277,6 +277,7 @@ fn draw_frame(
         renderer.options.method,
         renderer.options.depth,
         @divFloor(clock.unix_ms, 1000),
+        clock.elapsed_ms,
     );
 }
 
@@ -444,6 +445,8 @@ fn app_loop(
     var screen: tui.Screen = .{};
     const terminal = &renderer.terminal.?;
     var link: Link = .up;
+    // The activity frame drawn last: a new tick of the running turn draws again.
+    var drawn_tick: ?u64 = null;
     while (!renderer.input_ended) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
@@ -497,9 +500,16 @@ fn app_loop(
         }
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = link == .up and try app.update_usage(client, clock);
-        if (redraw or updated or usage_changed) {
+        app.track_turn(clock.elapsed_ms);
+        const turn_tick = if (app.turn_started_ms) |started_ms|
+            tui.activity.tick(started_ms, clock.elapsed_ms)
+        else
+            null;
+        const ticked = turn_tick != drawn_tick;
+        if (redraw or updated or usage_changed or ticked) {
             try draw_frame(&screen, arena, renderer, app, clock);
             renderer.clear_next = false;
+            drawn_tick = turn_tick;
         }
         var handles: [1]u32 = undefined;
         const ready: []const u32 = if (client.wait_handle()) |handle| ready: {
@@ -512,10 +522,19 @@ fn app_loop(
             .up => client.async_wait_ms(),
             .lost => |lost| std.math.lossyCast(u32, @max(0, lost.at_ms - clock_ms(client.io))),
         };
-        const delay = if (reply_delay) |reply_ms|
+        const link_delay = if (reply_delay) |reply_ms|
             @min(reply_ms, usage_delay orelse reply_ms)
         else
             usage_delay;
+        // The tick of a running turn wakes the loop; it stops when the turn completes.
+        const tick_delay = if (app.turn_started_ms) |started_ms|
+            tui.activity.wait_ms(started_ms, clock.elapsed_ms)
+        else
+            null;
+        const delay = if (tick_delay) |tick_ms|
+            @min(tick_ms, link_delay orelse tick_ms)
+        else
+            link_delay;
         _ = try renderer.wait(if (again) 0 else delay, ready);
     }
     return .quit;

@@ -6,6 +6,7 @@ const std = @import("std");
 pub const cells = @import("cells.zig");
 pub const diff = @import("diff.zig");
 pub const event = @import("event.zig");
+pub const activity = @import("activity.zig");
 pub const renderer = @import("renderer.zig");
 pub const input = @import("input.zig");
 pub const tty = @import("tty.zig");
