@@ -415,6 +415,59 @@ test "obs_query: procs match keeps the commands that hold one of its parts" {
     try testing.expect(std.mem.find(u8, res.text, "12,") == null);
 }
 
+test "obs_query: procs takes rss_kb in where and order, also with no rows" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]obs_query.ProcEntry{
+        .{ .pid = 11, .cmd = "zig build test", .rss_kb = 512 },
+        .{ .pid = 12, .cmd = "sleep 30", .rss_kb = 64 },
+        .{ .pid = 13, .cmd = "run-battery x", .rss_kb = 2048 },
+    };
+    const by_size = "{\"from\":\"procs\",\"where\":{\"rss_kb\":{\"gte\":512}}," ++
+        "\"order\":[\"-rss_kb\"],\"select\":[\"pid\",\"rss_kb\"]}";
+    const full = try obs_query.execute_json(
+        testing.io,
+        arena,
+        .{ .proc_entries = &entries },
+        try parse_json(arena, by_size),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!full.failed);
+    try testing.expectEqual(2, full.rows.len);
+    try testing.expectEqual(13, cell_int(full.rows[0], "pid"));
+    try testing.expectEqual(11, cell_int(full.rows[1], "pid"));
+
+    // A session with no job has no rows: the column is known all the same.
+    const empty = try obs_query.execute_json(
+        testing.io,
+        arena,
+        .{},
+        try parse_json(arena, by_size),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!empty.failed);
+    try testing.expectEqual(0, empty.rows.len);
+
+    // The error of an unknown column names rss_kb with the other columns.
+    const bad = try obs_query.execute_json(
+        testing.io,
+        arena,
+        .{},
+        try parse_json(arena, "{\"from\":\"procs\",\"order\":[\"nope\"]}"),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(bad.failed);
+    const valid = switch (bad.fault orelse return error.TestUnexpectedResult) {
+        .unknown_column => |unknown| unknown.valid,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqualStrings(
+        "pid, ppid, pgid, state, etime, name, cmd, job, owned, rss_kb",
+        try std.mem.join(arena, ", ", valid),
+    );
+}
+
 test "obs_query: procs supports deterministic provider, where, select, group, order, limit, TOON" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

@@ -272,6 +272,55 @@ pub const Verb = enum {
     }
 };
 
+/// A key that is not a field of the verb, and that the verb reads as one of its fields when
+/// the call does not give that field. One vocabulary for the verbs: a count is `limit` or `n`,
+/// a commit is `rev` or `ref`.
+pub const Alias = enum {
+    n,
+    rev,
+    ref,
+    abort,
+
+    /// A field that an alias stands for.
+    pub const Field = enum { limit, rev, ref, mode };
+
+    pub const Target = union(enum) {
+        /// The field takes the value of the alias: `n=5` is `limit=5`.
+        value: Field,
+        /// The alias is a flag, and `mode` takes its name: `abort=true` is `mode="abort"`.
+        mode,
+
+        pub fn field(read_as: Target) Field {
+            return switch (read_as) {
+                .value => |named| named,
+                .mode => .mode,
+            };
+        }
+    };
+
+    /// What the verb reads for the alias; null when the verb does not take it.
+    pub fn target(alias: Alias, verb: Verb) ?Target {
+        return switch (alias) {
+            .n => switch (verb) {
+                .log, .branches, .tags, .stashes, .branch, .tag, .stash => .{ .value = .limit },
+                else => null,
+            },
+            .rev => switch (verb) {
+                .rev_parse, .merge, .reset => .{ .value = .ref },
+                else => null,
+            },
+            .ref => switch (verb) {
+                .diff, .log, .show, .blame, .cherry_pick => .{ .value = .rev },
+                else => null,
+            },
+            .abort => switch (verb) {
+                .cherry_pick, .merge, .rebase => .mode,
+                else => null,
+            },
+        };
+    }
+};
+
 pub const ResetMode = enum { soft, mixed, hard, merge, keep };
 pub const MergeMode = enum { default, ff_only, no_ff, squash, abort, @"continue" };
 pub const CherryPickMode = enum { pick, abort, @"continue", skip };
@@ -2599,6 +2648,10 @@ test "git ops: closed enum validation and flag-injection rejection" {
     const bad_add = try validate(arena, .{ .verb = .add, .paths = &.{".git/config"} });
     try testing.expect(bad_add == .err);
     try testing.expect(std.mem.find(u8, bad_add.err, ".git/") != null);
+}
+
+test {
+    _ = @import("ops_test.zig");
 }
 
 test "git ops: policy classification matches bash git actions and hard locks" {

@@ -2237,6 +2237,19 @@ const VirtualArgKey = enum {
     };
 };
 
+/// A key that one table reads and no other, besides the keys of `VirtualArgKey`.
+const TableArgKey = enum {
+    /// `procs`: the processes whose command holds this text.
+    match,
+
+    fn takes(from_name: []const u8, key: []const u8) bool {
+        const own = std.meta.stringToEnum(TableArgKey, key) orelse return false;
+        return switch (own) {
+            .match => std.meta.stringToEnum(obs_query.ObsTable, from_name) == .procs,
+        };
+    }
+};
+
 fn validate_virtual_keys(
     arena: Allocator,
     obj: std.json.ObjectMap,
@@ -2245,7 +2258,9 @@ fn validate_virtual_keys(
     var it = obj.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (std.meta.stringToEnum(VirtualArgKey, key) == null) {
+        if (std.meta.stringToEnum(VirtualArgKey, key) == null and
+            !TableArgKey.takes(from_name, key))
+        {
             const sug = file_query.suggest_closest_name(key, VirtualArgKey.ALL_NAMES);
             const tbl = if (from_name.len > 0) from_name else "files";
             const next = try query_next.render_call(
@@ -8870,6 +8885,50 @@ test "runner coordination: stacks reads a process in a running job's group, not 
     }
     try testing.expect(ended.failed);
     try testing.expectEqualStrings(refusal, ended.text);
+}
+
+test "runner coordination: procs{match} passes the field check of the procs query" {
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    for ([_]struct { source: []const u8, text: []const u8 }{
+        // No job runs in this session: the process list is empty, and the helper says so.
+        .{
+            .source = "return tostring(procs{match='no-such-command'})",
+            .text = "no process holds no-such-command",
+        },
+        .{
+            .source = "return tostring(query{from='procs', match='no-such-command'}.count)",
+            .text = "0",
+        },
+        // The session has no row: rss_kb is a column of the table all the same.
+        .{
+            .source = "return tostring(query{from='procs', where={rss_kb={gte=1}}, " ++
+                "order={'-rss_kb'}}.count)",
+            .text = "0",
+        },
+        // `match` stays a field of procs only.
+        .{
+            .source = "local ok, why = pcall(query, {from='logs', path='.', match='x'})\n" ++
+                "return tostring(ok)..' '..tostring(tostring(why):find(" ++
+                "\"unknown field 'match'; did you mean 'path'?\", 1, true) ~= nil)",
+            .text = "false true",
+        },
+    }) |case| {
+        const result = try codemode.run(testing.allocator, arena, tools_catalog, case.source, .{
+            .io = testing.io,
+            .stop = &stop,
+            .coordination = coordination.helpers(),
+        });
+        try testing.expectEqualStrings(case.text, result.text);
+    }
 }
 
 // reference: src/agent_core/db_query_test.odin:102
