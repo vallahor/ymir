@@ -744,27 +744,34 @@ fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Err
     }
 }
 
-/// Tests: a batch that edits, with no verification after the edit, read or edited 1 or 2
-/// source files whose sibling test file this session has not read: the test file's name and
-/// its read; more files is exploration. A batch that only reads gets none: a question needs
-/// no tests. A verification's line already names what comes next.
+/// Tests: a batch that edits, with no verification after the edit, read 1 or 2 source files
+/// whose sibling test file this session has not read: the test file's name and its read; more
+/// files is exploration. A file the batch changed gets none: the line says "If you will
+/// change". A batch that only reads gets none: a question needs no tests. A verification's
+/// line already names what comes next.
 fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
     if (!guide.phase.batch_edit or guide.phase.phase != .changed) return "";
+    var changed_buffer: [CALLS_MAX][]const u8 = undefined;
+    var changed_count: usize = 0;
+    for (calls) |call| {
+        const tool = tool_of(call) orelse continue;
+        if (tool != .edit and tool != .write) continue;
+        if (call.failed or changed_count == CALLS_MAX) continue;
+        const args = parse(arena, call.args) orelse continue;
+        changed_buffer[changed_count] = relative(text_of(args, "path"), context.cwd);
+        changed_count += 1;
+    }
+    const changed = changed_buffer[0..changed_count];
     var source: []const u8 = "";
     var test_path: []const u8 = "";
     var count: usize = 0;
     for (calls) |call| {
-        const tool = tool_of(call) orelse continue;
-        switch (tool) {
-            .read => {},
-            .edit, .write => if (call.failed) continue,
-            else => continue,
-        }
+        if (tool_of(call) != .read) continue;
         const args = parse(arena, call.args) orelse continue;
         const path = relative(text_of(args, "path"), context.cwd);
-        if (path.len == 0 or test_file(path)) continue;
+        if (path.len == 0 or test_file(path) or contains(changed, path)) continue;
         const sibling = try sibling_test(arena, context, path);
         if (sibling.len == 0) continue;
         if (contains(guide.tests_read.items, sibling)) continue;

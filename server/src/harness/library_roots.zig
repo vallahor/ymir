@@ -277,6 +277,8 @@ pub const Snapshot = struct {
         const logical = try arena.print("{s}:{s}", .{ root.name, normalized });
         const answer = try state.resolve(arena, logical);
         if (answer != .path) return "";
+        // A path that does not exist gets no hint: the call would fail with "path not found".
+        Io.Dir.cwd().access(state.options.io, answer.path.full, .{}) catch return "";
         if (state.scope) |scope| {
             const reason = try scope.check(scope.context, arena, answer.path.full);
             if (reason.len > 0) return "";

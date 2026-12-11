@@ -1123,13 +1123,14 @@ const GIT_SUBCMDS = std.StaticStringMap(GitSubcmd).initComptime(.{
     .{ "worktree", .worktree },
 });
 
-const GitGlobalOpt = enum { value, flag };
+/// `elsewhere`: the option names another repository, so a git{} call would read the wrong one.
+const GitGlobalOpt = enum { value, flag, elsewhere };
 
 const GIT_GLOBAL_OPTS = std.StaticStringMap(GitGlobalOpt).initComptime(.{
-    .{ "-C", .value },
+    .{ "-C", .elsewhere },
     .{ "-c", .value },
-    .{ "--git-dir", .value },
-    .{ "--work-tree", .value },
+    .{ "--git-dir", .elsewhere },
+    .{ "--work-tree", .elsewhere },
     .{ "--namespace", .value },
     .{ "--super-prefix", .value },
     .{ "--attr-source", .value },
@@ -1281,6 +1282,12 @@ fn nudge_segment(arena: Allocator, segment: []const u8) Allocator.Error!?BashNud
     if (start >= raw.len) return null;
     const words = raw[start..];
     const bin = SHELL_BINS.get(base_name(words[0])) orelse return null;
+    // A word outside the workspace: the tools refuse that path, so the next step would fail.
+    // `git worktree` names a folder to make, not a path to read: its hint holds for any path.
+    const worktree = bin == .git and words.len > 1 and std.mem.eql(u8, words[1], "worktree");
+    if (!worktree) {
+        for (words[1..]) |word| if (outside_word(word)) return null;
+    }
     return switch (bin) {
         .cat => nudge_cat(arena, words),
         .head => nudge_head(arena, words),
@@ -1297,6 +1304,23 @@ fn nudge_segment(arena: Allocator, segment: []const u8) Allocator.Error!?BashNud
         .sqlite3 => nudge_sqlite3(arena, words),
         .git => nudge_git(arena, words),
     };
+}
+
+/// A path word that leaves the workspace: absolute, from home, or up from it.
+fn outside_word(word: []const u8) bool {
+    if (word.len == 0) return false;
+    if (word[0] == '/' or word[0] == '~') return true;
+    return std.mem.eql(u8, word, "..") or std.mem.startsWith(u8, word, "../");
+}
+
+fn changes_folder(arena: Allocator, segment: []const u8) Allocator.Error!bool {
+    const words = try bash_words(arena, segment);
+    for (words) |word| {
+        if (is_env_assign(word)) continue;
+        const name = base_name(word);
+        return std.mem.eql(u8, name, "cd") or std.mem.eql(u8, name, "pushd");
+    }
+    return false;
 }
 
 fn first_positional(words: []const []const u8, value_flags: []const []const u8) []const u8 {
@@ -1420,14 +1444,14 @@ fn nudge_sed(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
         }
     }
     if (in_place) {
-        const target = if (path.len > 0) path else "src/file.zig";
+        if (path.len == 0) return null;
         return .{
             .kind = .sed,
             .text = try arena.print(
                 "hint: avoid sed -i in run{{}}. Next step: edit{{path={f}, " ++
                     "old=[=[...]=], new=[=[...]=]}} or " ++
                     "edit{{glob=..., find=..., with=...}}",
-                .{std.json.fmt(target, .{})},
+                .{std.json.fmt(path, .{})},
             ),
         };
     }
@@ -1490,13 +1514,8 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
         if (std.mem.eql(u8, w, "-c") or std.mem.eql(u8, w, "--bytes")) bytes_only = true;
     }
     const path = first_positional(words, &.{});
-    if (path.len == 0) {
-        return .{
-            .kind = .wc,
-            .text = "hint: avoid wc in run{}. Next step: " ++
-                "text(read({path=\"src/file.zig\", limit=1}, {structured=true}).total)",
-        };
-    }
+    // No file: wc counts a pipe's output, which no read{} replaces.
+    if (path.len == 0) return null;
     if (bytes_only) {
         return .{
             .kind = .wc,
@@ -1518,12 +1537,12 @@ fn nudge_wc(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNu
 
 fn nudge_stat(arena: Allocator, words: []const []const u8) Allocator.Error!?BashNudge {
     const path = first_positional(words, &.{ "-f", "-c", "--format", "--printf" });
-    const target = if (path.len > 0) path else "src/file.zig";
+    if (path.len == 0) return null;
     return .{
         .kind = .stat,
         .text = try arena.print(
             "hint: avoid stat in run{{}}. Next step: text(stat{{path={f}}}.text)",
-            .{std.json.fmt(target, .{})},
+            .{std.json.fmt(path, .{})},
         ),
     };
 }
@@ -1646,13 +1665,17 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
     var i: usize = 1;
     while (i < words.len) : (i += 1) {
         const w = words[i];
-        if (GIT_GLOBAL_OPTS.get(w)) |opt| {
-            if (opt == .value and i + 1 < words.len) i += 1;
-            continue;
-        }
+        if (GIT_GLOBAL_OPTS.get(w)) |opt| switch (opt) {
+            .elsewhere => return null,
+            .value => {
+                if (i + 1 < words.len) i += 1;
+                continue;
+            },
+            .flag => continue,
+        };
         if (std.mem.startsWith(u8, w, "--git-dir=") or
             std.mem.startsWith(u8, w, "--work-tree=") or
-            (std.mem.startsWith(u8, w, "-C") and w.len > 2)) continue;
+            (std.mem.startsWith(u8, w, "-C") and w.len > 2)) return null;
         break;
     }
     if (i >= words.len) return null;
@@ -1730,13 +1753,13 @@ fn nudge_git(arena: Allocator, words: []const []const u8) Allocator.Error!?BashN
                 path = safe_path_arg(arg);
                 break;
             }
-            const target = if (path.len > 0) path else "src/file.zig";
+            if (path.len == 0) break :blk null;
             break :blk .{
                 .kind = .git_blame,
                 .text = try arena.print(
                     "hint: avoid git blame in run{{}}. Next step: " ++
                         "text(query{{from=\"blame\", path={f}}})",
-                    .{std.json.fmt(target, .{})},
+                    .{std.json.fmt(path, .{})},
                 ),
             };
         },
@@ -1835,7 +1858,10 @@ pub fn bash_wrapper_nudge(arena: Allocator, command: []const u8) Allocator.Error
     var parts: usize = 0;
     while (parts < BASH_PARTS_MAX and start < command.len) : (parts += 1) {
         const seg = bash_seg_end(command, start);
-        if (try nudge_segment(arena, command[start..seg.end])) |nudge| return nudge;
+        const segment = command[start..seg.end];
+        // After a cd the paths are relative to another folder: a next step would miss them.
+        if (try changes_folder(arena, segment)) return null;
+        if (try nudge_segment(arena, segment)) |nudge| return nudge;
         if (seg.width == 0) break;
         start = seg.end + seg.width;
     }
@@ -3479,11 +3505,7 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
             .kind = .sqlite3,
             .expect_sub = "query{db=\"app.db\"",
         },
-        .{
-            .cmd = "git -C repo status -sb",
-            .kind = .git_status,
-            .expect_sub = "query{from=\"status\"}",
-        },
+        .{ .cmd = "git status -sb", .kind = .git_status, .expect_sub = "query{from=\"status\"}" },
         .{ .cmd = "git diff HEAD", .kind = .git_diff, .expect_sub = "query{from=\"diff\"" },
         .{
             .cmd = "git log -n 5 --oneline",
@@ -3562,6 +3584,15 @@ test "codemode hint: bash_wrapper_nudge covers read-only shell wrappers and skip
         "cat <<EOF\nhello\nEOF",
         "tail -f run.log",
         "make test",
+        // The next step names no path the command reads: another folder or repository, or none.
+        "cd logs && wc -l run.log",
+        "git -C ../other show 7ffb7970c:src/a.zig",
+        "git --git-dir=/x/.git log -n 3",
+        "printf x | wc -l",
+        "stat -f %z",
+        "rg TODO /opt/lib/json",
+        "cat ../other/README.md",
+        "ls ~/lib",
     };
     for (negative) |cmd| {
         try testing.expectEqual(@as(?BashNudge, null), try bash_wrapper_nudge(arena, cmd));

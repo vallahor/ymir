@@ -439,15 +439,28 @@ test "guide hint reference tests" {
         read_b,
         edit_n,
     }), hint) == null);
-    // The edited file names the test file too.
-    var edited: Guide = .init(testing.allocator);
-    defer edited.deinit();
-    try expect_hint_fragment(hint ++ " b.odin: its tests are in src/b_test.odin.", try hint_batch(
-        &edited,
-        &arena,
-        context,
-        &.{.{ .name = "edit", .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}" }},
-    ));
+    // A file the batch changed is no "If you will change": its read or edit names no tests.
+    const edit_b: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}",
+    };
+    for ([_][]const Call{ &.{edit_b}, &.{ read_b, edit_b } }) |calls| {
+        var edited: Guide = .init(testing.allocator);
+        defer edited.deinit();
+        try testing.expect(std.mem.find(u8, try hint_batch(&edited, &arena, context, calls), hint) ==
+            null);
+    }
+    // A whole read of the test file in an earlier script counts as read.
+    var whole: Guide = .init(testing.allocator);
+    defer whole.deinit();
+    _ = try hint_batch(&whole, &arena, context, &.{.{
+        .name = "read",
+        .args = "{\"path\":\"src/a_test.odin\",\"whole\":true}",
+    }});
+    try testing.expect(std.mem.find(u8, try hint_batch(&whole, &arena, context, &.{
+        read_a,
+        edit_n,
+    }), hint) == null);
     var py: Guide = .init(testing.allocator);
     defer py.deinit();
     const outline = "\ntext(read{path=\"src/test_big.py\", outline=true})\n<your next reads>";

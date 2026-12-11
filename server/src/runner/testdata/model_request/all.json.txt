@@ -191,7 +191,7 @@ ded child: resumes); wait{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"mai
 oracle{question,handoff}, agent.status{}, decisions, ask_user; checkpoint/rewind act after scrip
 t.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failur
 e the script does not read (r.ok, r.exit, check's ok) stops the run before the next call with ef
-fects; reads still run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A 
+fects; reads still run. An uncaught error stops the whole script, reads too: give a read that can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A 
 call with always=true runs even after a stop (a restore).","parameters":{"type":"object","proper
 ties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-l
 ine text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"requ

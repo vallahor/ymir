@@ -132,7 +132,7 @@ p=N,state=?,brief=?}; plan{}. done{status=pass|issues|blocked,summary,checks={{c
 om=\"steps\"|\"runs\"|\"mail\"|...}; decisions, ask_user; checkpoint/rewind act after script.\nO
 utcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the
  script does not read (r.ok, r.exit, check's ok) stops the run before the next call with effects
-; reads still run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call 
+; reads still run. An uncaught error stops the whole script, reads too: give a read that can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A call 
 with always=true runs even after a stop (a restore).","parameters":{"type":"object","properties"
 :{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line t
 ext in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required"

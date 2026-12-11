@@ -208,9 +208,10 @@ pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 /// The `expect` piece, before the other outcome lines.
 pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
     "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
-    "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
-    "raising call's error as its value. A call with always=true runs even after a stop (a " ++
-    "restore).";
+    "before the next call with effects; reads still run. An uncaught error stops the whole " ++
+    "script, reads too: give a read that can miss expect=\"any\". expect=\"fail\" or \"any\" " ++
+    "gives a raising call's error as its value. A call with always=true runs even after a " ++
+    "stop (a restore).";
 
 const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or local " ++
     "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
