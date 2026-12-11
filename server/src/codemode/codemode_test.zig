@@ -7624,7 +7624,7 @@ test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
     try testing.expectEqualStrings("1:1", grep_res.text);
 }
 
-test "agent.oracle routes through native agent tool and records consult trace" {
+test "agent.oracle routes through native agent tool" {
     const AGENT_TOOLS = [_]Tool{
         .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .agents },
     };
@@ -7645,10 +7645,9 @@ test "agent.oracle routes through native agent tool and records consult trace" {
         "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
         r.fake.calls.items[0],
     );
+    // A consult that passed and changed nothing has no trace.
     try testing.expectEqualStrings(
-        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}\n\n" ++
-            "trace[1]{line,call,outcome,effect:raw}:\n  1,consult,ok,-\n" ++
-            "net: no file changed\nverified: none in this run",
+        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
         res.text,
     );
 }
@@ -7673,6 +7672,9 @@ test "agent start actions record nested trace rows and stop after unread read er
             {
                 return .{ .text = "status boom", .failed = true };
             }
+            if (helper == .agent and std.mem.find(u8, args_json, "\"goal\":\"fail\"") != null) {
+                return .{ .text = "orchestrator boom", .failed = true };
+            }
             return .{ .text = "ok" };
         }
     };
@@ -7681,7 +7683,8 @@ test "agent start actions record nested trace rows and stop after unread read er
     };
 
     // Coordination-backed oracle records "consult"; summarize and orchestrator record "coord";
-    // status adds no trace row and throws plainly on failure.
+    // status adds no trace row and throws plainly on failure. The orchestrator call fails inside
+    // pcall, so the trace is shown.
     {
         var r: Run = .init();
         defer r.deinit();
@@ -7693,7 +7696,7 @@ test "agent start actions record nested trace rows and stop after unread read er
             r.fake.catalog(),
             \\agent.oracle{question='q'}
             \\agent.summarize{of='session'}
-            \\agent.orchestrator{goal='g', accept={'a'}, query_skip='s'}
+            \\assert(not pcall(agent.orchestrator, {goal='fail', accept={'a'}, query_skip='s'}))
             \\agent.status{}
             \\return 'done'
         ,
@@ -7703,13 +7706,14 @@ test "agent start actions record nested trace rows and stop after unread read er
                 .coordination = .{ .context = &coord, .call = Coord.call },
             },
         );
+        errdefer std.debug.print("codemode output:\n{s}\n", .{res.text});
         try testing.expect(!res.failed);
         try testing.expectEqual(@as(u32, 4), coord.calls);
         try testing.expectEqualStrings(
             "done\n\ntrace[3]{line,call,outcome,effect:raw}:\n" ++
                 "  1,consult,ok,-\n" ++
                 "  2,coord,ok,-\n" ++
-                "  3,coord,ok,-\n" ++
+                "  3,coord,failed,-\n" ++
                 "net: no file changed\nverified: none in this run",
             res.text,
         );
