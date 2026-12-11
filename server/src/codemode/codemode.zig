@@ -8889,7 +8889,7 @@ fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailur
         path.* = value.as_str(o, item);
     }
     const runner = runner_of(ev);
-    const qid = try ev.arena.print("q{d}-gr", .{runner.handle_store().next_grep_seq()});
+    const qid = try ev.arena.print("q{d}-gr", .{runner.handle_store().next_seq()});
     const returned: u32 = @intCast(value.raw_len(o, rows.u.t));
     _ = try runner.handle_store().save_with_id(
         qid,
@@ -9004,7 +9004,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             });
         }
         const store = runner.handle_store();
-        const qid = try ev.arena.print("q{d}-gr", .{store.next_grep_seq()});
+        const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
         _ = try res.register_handle(store, qid, encoded);
         return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
     }
@@ -9019,7 +9019,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 const out = try value.new_table(&ev.o, ev.arena, 0, .object);
                 const qid = try ev.arena.print(
                     "q{d}-gr",
-                    .{runner.handle_store().next_grep_seq()},
+                    .{runner.handle_store().next_seq()},
                 );
                 try set_str(ev, out, "qid", qid);
                 try set_val(ev, out, "text", res_val);

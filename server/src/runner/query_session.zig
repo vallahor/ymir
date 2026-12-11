@@ -300,7 +300,6 @@ pub const QidEntry = struct {
 pub const QidStore = struct {
     allocator: Allocator,
     entries: std.ArrayList(QidEntry) = .empty,
-    next_seq: u32 = 1,
 
     pub fn init(allocator: Allocator) QidStore {
         return .{ .allocator = allocator };
@@ -314,8 +313,9 @@ pub const QidStore = struct {
         store.entries.deinit(store.allocator);
     }
 
-    pub fn save(
+    pub fn save_with_seq(
         store: *QidStore,
+        seq: u32,
         spec_json: []const u8,
         offset: u32,
         limit: u32,
@@ -327,8 +327,6 @@ pub const QidStore = struct {
             store.allocator.free(oldest.qid);
             store.allocator.free(oldest.spec_json);
         }
-        const seq = store.next_seq;
-        store.next_seq += 1;
         const qid = try format_qid(store.allocator, seq, spec_json);
         errdefer store.allocator.free(qid);
         const spec_copy = try store.allocator.dupe(u8, spec_json);
@@ -479,18 +477,19 @@ pub const VirtualHandle = struct {
 pub const VirtualHandleStore = struct {
     allocator: Allocator,
     entries: std.ArrayList(VirtualHandle) = .empty,
-    /// The `grep{}` handles made in this store: the number in the last `q<N>-gr`.
-    grep_seq: u32 = 0,
+    /// Monotonic sequence shared by all `query{}` and `grep{}` handles in this store.
+    seq: u32 = 0,
 
     pub fn init(allocator: Allocator) VirtualHandleStore {
         return .{ .allocator = allocator };
     }
 
-    /// The number of the next `grep{}` handle. No two are equal in one store, so a later
-    /// script does not replace the handle of an earlier one.
-    pub fn next_grep_seq(store: *VirtualHandleStore) u32 {
-        store.grep_seq += 1;
-        return store.grep_seq;
+    /// The next sequence number for a `query{}` or `grep{}` handle in this session store.
+    /// Sharing one sequence ensures no new handle can collide with or replace a live handle
+    /// of another kind.
+    pub fn next_seq(store: *VirtualHandleStore) u32 {
+        store.seq += 1;
+        return store.seq;
     }
 
     pub fn deinit(store: *VirtualHandleStore) void {
@@ -720,15 +719,32 @@ pub const Session = struct {
         session.schemas.deinit();
     }
 
-    /// Allocates a unique session handle id (`q<N>-<xx>`) sharing sequence numbers with `qids`.
+    /// Allocates a unique session handle id (`q<N>-<xx>`) from the shared handle sequence.
     pub fn next_qid(
         session: *Session,
         arena: Allocator,
         spec_json: []const u8,
     ) Allocator.Error![]u8 {
-        const seq = session.qids.next_seq;
-        session.qids.next_seq += 1;
-        return format_qid(arena, seq, spec_json);
+        return format_qid(arena, session.virtual_handles.next_seq(), spec_json);
+    }
+
+    /// Saves a SQL query entry using the next id from the shared handle sequence.
+    pub fn save_qid(
+        session: *Session,
+        spec_json: []const u8,
+        offset: u32,
+        limit: u32,
+        returned_count: u32,
+        has_more: bool,
+    ) Allocator.Error![]const u8 {
+        return session.qids.save_with_seq(
+            session.virtual_handles.next_seq(),
+            spec_json,
+            offset,
+            limit,
+            returned_count,
+            has_more,
+        );
     }
 };
 
@@ -798,6 +814,108 @@ test "query_session: VirtualHandleStore cap 64 FIFO eviction and paths cap 256" 
     try testing.expectEqual(HANDLE_PATHS_MAX, vh.paths.len);
     try testing.expectEqualStrings("src/file_0.zig", vh.paths[0]);
     try testing.expectEqualStrings("src/file_255.zig", vh.paths[HANDLE_PATHS_MAX - 1]);
+}
+
+test "query_session: query and grep qids share one sequence and never collide" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Fnv1a_32("{\"from\":\"files\",\"i\":506}") hashes to the suffix "gr".
+    const colliding_spec = "{\"from\":\"files\",\"i\":506}";
+    const probe = try format_qid(arena, 1, colliding_spec);
+    try testing.expectEqualStrings("q1-gr", probe);
+
+    // 1. Virtual query first, then grep: the grep handle must not overwrite the query handle.
+    {
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        const query_qid = try session.next_qid(arena, colliding_spec);
+        _ = try session.virtual_handles.save_with_id(
+            query_qid,
+            .file,
+            colliding_spec,
+            "query rows",
+            "{}",
+            0,
+            10,
+            1,
+            false,
+            &.{"src/query.zig"},
+        );
+        const grep_qid = try std.fmt.allocPrint(
+            arena,
+            "q{d}-gr",
+            .{session.virtual_handles.next_seq()},
+        );
+        _ = try session.virtual_handles.save_with_id(
+            grep_qid,
+            .repo,
+            "{}",
+            "grep rows",
+            "{}",
+            0,
+            10,
+            1,
+            false,
+            &.{"src/grep.zig"},
+        );
+        try testing.expect(!std.mem.eql(u8, query_qid, grep_qid));
+        const qh = session.virtual_handles.get(query_qid) orelse
+            return error.TestUnexpectedResult;
+        const gh = session.virtual_handles.get(grep_qid) orelse
+            return error.TestUnexpectedResult;
+        try testing.expectEqual(VirtualBackend.file, qh.backend);
+        try testing.expectEqualStrings("src/query.zig", qh.paths[0]);
+        try testing.expectEqual(VirtualBackend.repo, gh.backend);
+        try testing.expectEqualStrings("src/grep.zig", gh.paths[0]);
+    }
+
+    // 2. Grep first, then SQL query: the SQL handle must not overwrite the grep handle.
+    {
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        const grep_qid = try std.fmt.allocPrint(
+            arena,
+            "q{d}-gr",
+            .{session.virtual_handles.next_seq()},
+        );
+        _ = try session.virtual_handles.save_with_id(
+            grep_qid,
+            .repo,
+            "{}",
+            "grep rows",
+            "{}",
+            0,
+            10,
+            1,
+            false,
+            &.{"src/grep.zig"},
+        );
+        const sql_qid = try session.save_qid(colliding_spec, 0, 10, 1, false);
+        _ = try session.virtual_handles.save_with_id(
+            sql_qid,
+            .sql,
+            colliding_spec,
+            "sql rows",
+            "{}",
+            0,
+            10,
+            1,
+            false,
+            &.{"src/sql.zig"},
+        );
+        try testing.expect(!std.mem.eql(u8, grep_qid, sql_qid));
+        const gh = session.virtual_handles.get(grep_qid) orelse
+            return error.TestUnexpectedResult;
+        const sh = session.virtual_handles.get(sql_qid) orelse
+            return error.TestUnexpectedResult;
+        try testing.expectEqual(VirtualBackend.repo, gh.backend);
+        try testing.expectEqualStrings("src/grep.zig", gh.paths[0]);
+        try testing.expectEqual(VirtualBackend.sql, sh.backend);
+        try testing.expectEqualStrings("src/sql.zig", sh.paths[0]);
+    }
 }
 
 test {
