@@ -522,7 +522,7 @@ test "settings window: a select pads its value 8 px and ends with a chevron 6 px
 }
 
 // reference: src/gui/app_settings_test.odin:17 (test_settings_index_rows_exist)
-test "settings window: search lands on security and subagent fields in their actual pages" {
+test "settings window: search lands on security fields in their actual pages" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -531,7 +531,6 @@ test "settings window: search lands on security and subagent fields in their act
         // src/i18n/i18n.odin:1862 and :1864 (set_sandbox, set_sandbox_net)
         .{ "OS sandbox for bash", "Security", "sandbox" },
         .{ "Sandbox network", "Security", "sandbox_net" },
-        .{ "Review risky changes", "Subagents", "review_risky" },
     };
     inline for (destinations) |place| {
         try s.query(place[0]);
@@ -1153,7 +1152,8 @@ test "settings window: page edits keep boolean number text model theme and choic
         .{ .provider = "fake", .id = "primary", .name = "Primary", .context_window = 1000 },
     } }, &.{
         .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
-        .{ .key = "review_timeout", .type = .integer, .scopes = &.{.global} },
+        // A key that Settings does not know by name shows under Host settings.
+        .{ .key = "retry_limit", .type = .integer, .scopes = &.{.global} },
         .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
         .{ .key = "model", .type = .string, .scopes = &.{.session} },
         .{ .key = "theme", .type = .string, .scopes = &.{.project} },
@@ -1165,18 +1165,6 @@ test "settings window: page edits keep boolean number text model theme and choic
     const toggle = try s.take_write();
     try testing.expectEqual(.project, toggle.scope);
     try testing.expect(toggle.value.bool);
-    try s.click("subagents");
-    try s.click("review_timeout");
-    try s.renderer.type_char('0');
-    try s.press(.enter);
-    try testing.expect(s.has("palette_note"));
-    try testing.expectEqual(.none, s.app.take_intent());
-    try s.press(.backspace);
-    try s.renderer.type_char('5');
-    try s.press(.enter);
-    const number = try s.take_write();
-    try testing.expectEqual(.global, number.scope);
-    try testing.expectEqual(5, number.value.integer);
     // A model select lists "None" or "Last used" first, then the session's models.
     try s.click("models");
     try s.click("fallback");
@@ -1205,6 +1193,20 @@ test "settings window: page edits keep boolean number text model theme and choic
     try s.press(.enter);
     try testing.expectEqualStrings("ask", (try s.take_write()).value.string);
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
+    // The search brings the row on screen below the Advanced page's own settings.
+    try s.query("retry_limit");
+    try s.press(.enter);
+    try s.click("retry_limit");
+    try s.renderer.type_char('0');
+    try s.press(.enter);
+    try testing.expect(s.has("palette_note"));
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.press(.backspace);
+    try s.renderer.type_char('5');
+    try s.press(.enter);
+    const number = try s.take_write();
+    try testing.expectEqual(.global, number.scope);
+    try testing.expectEqual(5, number.value.integer);
 }
 
 // reference: src/gui/app_settings_nav.odin:436 (settings_confirm): Restore defaults first names

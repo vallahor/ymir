@@ -121,7 +121,6 @@ const Section = enum(u8) {
     model_tools,
     permissions,
     isolation,
-    reviews,
     libraries,
     grammars,
     host,
@@ -131,7 +130,6 @@ const Section = enum(u8) {
             .defaults, .reasoning, .invocation, .files => .general,
             .inference, .model_tools => .models,
             .permissions, .isolation => .security,
-            .reviews => .subagents,
             .libraries => .projects,
             .colors => .appearance,
             .grammars, .host => .advanced,
@@ -150,7 +148,6 @@ const Section = enum(u8) {
             .isolation => "Shell isolation",
             .invocation => "Tool calls",
             .files => "Search",
-            .reviews => "Subagent review",
             .colors => "Colors",
             .host => "Host settings",
         };
@@ -172,9 +169,6 @@ pub const Field = enum {
     codemode_preferred,
     codemode_stream,
     search,
-    review_risky,
-    review_model,
-    review_timeout,
     theme,
     session_start,
     roots_file,
@@ -194,7 +188,6 @@ pub const Field = enum {
             .codemode_preferred, .codemode_stream => .invocation,
             .search => .files,
             .auto_download, .grammar_offer => .grammars,
-            .review_risky, .review_model, .review_timeout => .reviews,
             .theme => .colors,
             .other => .host,
         };
@@ -219,9 +212,6 @@ pub const Field = enum {
             .roots_file => "Library roots file",
             .auto_download => "Download missing grammars",
             .grammar_offer => "Offer grammar installation",
-            .review_risky => "Review risky changes",
-            .review_model => "Review model",
-            .review_timeout => "Review timeout",
             .theme => "Color theme",
             .other => key,
         };
@@ -275,10 +265,6 @@ pub const Field = enum {
                 "needs it. Off, nothing downloads or compiles by itself.",
             .grammar_offer => "Whether the client offers the missing tree-sitter grammars of " ++
                 "the project's languages when it opens the project.",
-            .review_risky => "A risky diff in a subagent's report gets an independent review.",
-            .review_model => "The model of that review; unset: the next model of the subagent's " ++
-                "provider, else the subagent's own model.",
-            .review_timeout => "Minutes before a review counts as failed.",
             .theme => "The color theme of the clients.",
             .other => "",
         };

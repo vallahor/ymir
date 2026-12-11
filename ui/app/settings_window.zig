@@ -1568,7 +1568,7 @@ pub const Window = struct {
         defer SettingsRow.end(ctx);
         if (anchored) window.anchor_id = line.id;
         const picked = switch (field) {
-            .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
+            .model, .fallback => try window.model_select(ctx, palette, row, .{}),
             .thinking => try window.thinking_choice(ctx, entry, row),
             .tools_mode => if (palette.model_tools.supported) blk: {
                 const tools = &palette.model_tools;
@@ -2252,7 +2252,6 @@ fn value_index(values: []const []const u8, value: ?[]const u8) ?u32 {
 fn unset_text(field: index.Field) []const u8 {
     return switch (field) {
         .model => "Last used",
-        .review_model => "The subagent's provider",
         else => "None",
     };
 }

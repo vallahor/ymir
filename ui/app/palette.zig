@@ -144,8 +144,8 @@ pub const Chosen = union(enum) {
     /// The setting at this index of the schema list loses its value at `scope`: the layers
     /// below count again.
     reset: struct { entry: u8, scope: wire.WriteScope },
-    /// The model setting at this index of the schema list (`model`, `fallback`,
-    /// `review_model`) takes the model at entry `model`, at `scope`.
+    /// The model setting at this index of the schema list (`model`, `fallback`) takes the
+    /// model at entry `model`, at `scope`.
     model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
     /// Change one member of the global context object.
     context: schema_file.ContextEdit,
