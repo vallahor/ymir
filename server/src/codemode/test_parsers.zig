@@ -544,9 +544,8 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
         const block = switch (open) {
             .none => false,
             .build_runner => starts(s, " ") or starts(s, "\t"),
-            // The plain runner's frames, each with its source line and caret line.
-            .plain_runner => starts(s, " ") or starts(s, "\t") or zig_frame(trim(s)) != null or
-                std.mem.eql(u8, trim(s), "^"),
+            // The plain runner's frames, each with its indented source line and caret line.
+            .plain_runner => starts(s, " ") or starts(s, "\t") or zig_frame(trim(s)) != null,
         };
         if (block) {
             const t = trim(s);
@@ -568,50 +567,39 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
             continue;
         }
         open = .none;
+        // The plain runner's step: a test's result line, or the next line of the running test.
+        var step: ?ZigResult = null;
         if (zig_plain(s)) |plain| {
-            running = null;
-            if (std.mem.eql(u8, plain.rest, "OK")) {
-                try list_zig_pass(arena, &listed, plain.full);
-                r.listed = listed.items;
-                continue;
-            }
-            if (std.mem.eql(u8, plain.rest, "SKIP")) continue;
             message = .empty;
-            if (zig_plain_fail(plain.rest)) |err| {
-                if (try add_plain_failure(arena, &failures, plain, message.items, err)) {
-                    frames = .empty;
-                    framed = false;
-                    open = .plain_runner;
-                }
-                continue;
-            }
-            try add_message(arena, &message, trim(plain.rest));
             running = plain;
-            continue;
-        }
-        if (zig_counts(s)) |counts| {
+            step = plain.result;
+        } else if (zig_counts(s)) |counts| {
             counted = true;
             r.passed +|= counts.passed;
             r.failed +|= counts.failed;
             r.skipped +|= counts.skipped;
             continue;
+        } else if (running != null) {
+            step = zig_result(s) orelse .{ .output = s };
         }
-        if (running) |plain| {
-            if (std.mem.eql(u8, s, "OK")) {
-                running = null;
-                try list_zig_pass(arena, &listed, plain.full);
-                r.listed = listed.items;
-            } else if (std.mem.eql(u8, s, "SKIP")) {
-                running = null;
-            } else if (zig_plain_fail(s)) |err| {
-                running = null;
-                if (try add_plain_failure(arena, &failures, plain, message.items, err)) {
-                    frames = .empty;
-                    framed = false;
-                    open = .plain_runner;
-                }
-            } else {
-                try add_message(arena, &message, trim(s));
+        if (step) |result| {
+            const plain = running.?;
+            switch (result) {
+                .output => |line| try add_message(arena, &message, trim(line)),
+                .ok => {
+                    running = null;
+                    try list_zig_pass(arena, &listed, plain.full);
+                    r.listed = listed.items;
+                },
+                .skip => running = null,
+                .fail => |err| {
+                    running = null;
+                    if (try add_plain_failure(arena, &failures, plain, message.items, err)) {
+                        frames = .empty;
+                        framed = false;
+                        open = .plain_runner;
+                    }
+                },
             }
             continue;
         }
@@ -651,9 +639,30 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
     return r;
 }
 
-/// A line of the plain test runner, "N/M FULL...REST": REST is OK, SKIP, "FAIL (ERROR)" or the
-/// test's first output line, whose result comes on a later line.
-const ZigPlain = struct { full: []const u8, rest: []const u8, line: []const u8 };
+/// What the plain test runner printed for a test after its "N/M FULL..." start.
+const ZigResult = union(enum) {
+    ok,
+    skip,
+    /// "FAIL (ERROR)": the error's name.
+    fail: []const u8,
+    /// A line of the test's own output; the result comes on a later line.
+    output: []const u8,
+};
+
+const ZIG_RESULTS = std.StaticStringMap(ZigResult).initComptime(.{
+    .{ "OK", ZigResult.ok },
+    .{ "SKIP", ZigResult.skip },
+});
+
+/// The result that line `s` is; null: the test's output.
+fn zig_result(s: []const u8) ?ZigResult {
+    if (ZIG_RESULTS.get(s)) |result| return result;
+    if (!starts(s, "FAIL (") or !ends(s, ")")) return null;
+    return .{ .fail = s["FAIL (".len .. s.len - 1] };
+}
+
+/// A line of the plain test runner, "N/M FULL...REST".
+const ZigPlain = struct { full: []const u8, result: ZigResult, line: []const u8 };
 
 fn zig_plain(s: []const u8) ?ZigPlain {
     const count, const after = std.mem.cutScalar(u8, s, ' ') orelse return null;
@@ -662,18 +671,14 @@ fn zig_plain(s: []const u8) ?ZigPlain {
     if (leading_int(right).len != right.len or right.len == 0) return null;
     // A name with "..." in it: a result at the line's end follows the last one.
     const last = std.mem.findLast(u8, after, "...") orelse return null;
-    const tail = after[last + "...".len ..];
-    const result = std.mem.eql(u8, tail, "OK") or std.mem.eql(u8, tail, "SKIP") or
-        zig_plain_fail(tail) != null;
-    const at = if (result) last else std.mem.find(u8, after, "...").?;
-    if (at == 0) return null;
-    return .{ .full = after[0..at], .rest = after[at + "...".len ..], .line = s };
-}
-
-/// The error of a plain runner's "FAIL (ERROR)" result; null: not one.
-fn zig_plain_fail(s: []const u8) ?[]const u8 {
-    if (!starts(s, "FAIL (") or !ends(s, ")")) return null;
-    return s["FAIL (".len .. s.len - 1];
+    if (zig_result(after[last + "...".len ..])) |result| {
+        if (last == 0) return null;
+        return .{ .full = after[0..last], .result = result, .line = s };
+    }
+    const first = std.mem.find(u8, after, "...").?;
+    if (first == 0) return null;
+    const rest = after[first + "...".len ..];
+    return .{ .full = after[0..first], .result = .{ .output = rest }, .line = s };
 }
 
 /// The failure of a plain runner's test: its output as the message, else its error. False: the
