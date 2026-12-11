@@ -635,7 +635,8 @@ pub fn is_field(helper: Helper, key: []const u8) bool {
     return FIELD_SETS.get(helper).has(key);
 }
 
-const GitAlias = enum { cwd, show, limit };
+/// The keys of git{} that `git_aliases` reads: an alias, or a field that an alias replaces.
+const GitAlias = enum { cwd, show, limit, log };
 
 /// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
 /// git, and limit= is its log=.
@@ -643,8 +644,8 @@ pub fn is_alias(helper: Helper, key: []const u8) bool {
     return switch (helper) {
         .git => switch (std.meta.stringToEnum(GitAlias, key) orelse return false) {
             .cwd, .limit => true,
-            // A field of git: only its value is read as another field.
-            .show => false,
+            // A field of git: its value is read as another field, or limit= replaces it.
+            .show, .log => false,
         },
         else => false,
     };
@@ -7160,10 +7161,10 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
         var k = next.k;
         if (k.kind == .string) {
             const name = value.as_str(&ev.o, k);
-            // The count takes the place of a log that is a flag.
-            if (limit_as_log and std.mem.eql(u8, name, "log")) continue;
             const field = std.meta.stringToEnum(GitAlias, name);
             if (field) |known| switch (known) {
+                // The count takes the place of a log that is a flag.
+                .log => if (limit_as_log) continue,
                 .cwd => if (cwd_as_dir) {
                     k = try value.str_copy(&ev.o, ev.arena, "dir");
                 },

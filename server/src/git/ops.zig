@@ -2650,38 +2650,8 @@ test "git ops: closed enum validation and flag-injection rejection" {
     try testing.expect(std.mem.find(u8, bad_add.err, ".git/") != null);
 }
 
-test "git ops: an alias stands for a field that the verb has, and is no field itself" {
-    const has = struct {
-        fn has(fields: []const []const u8, name: []const u8) bool {
-            for (fields) |field| {
-                if (std.mem.eql(u8, field, name)) return true;
-            }
-            return false;
-        }
-    }.has;
-    var taken: u32 = 0;
-    for (std.enums.values(Verb)) |verb| {
-        const fields = verb.allowed_fields();
-        for (std.enums.values(Alias)) |alias| {
-            const target = alias.target(verb) orelse continue;
-            errdefer std.debug.print("git.{t}: {t}\n", .{ verb, alias });
-            try testing.expect(has(fields, @tagName(target.field())));
-            try testing.expect(!has(fields, @tagName(alias)));
-            taken += 1;
-        }
-    }
-    // 7 verbs with limit, 3 with ref, 5 with rev, 3 with an abort mode.
-    try testing.expectEqual(18, taken);
-    try testing.expectEqual(Alias.Target{ .value = .limit }, Alias.n.target(.log).?);
-    try testing.expectEqual(Alias.Target{ .value = .ref }, Alias.rev.target(.rev_parse).?);
-    try testing.expectEqual(Alias.Target{ .value = .rev }, Alias.ref.target(.show).?);
-    try testing.expectEqual(Alias.Target.mode, Alias.abort.target(.merge).?);
-    // A verb with neither a count nor a commit takes none of them.
-    for (std.enums.values(Alias)) |alias| try testing.expectEqual(null, alias.target(.status));
-    // Each mode that the flag names is a mode of its verb.
-    try testing.expect(std.meta.stringToEnum(MergeMode, @tagName(Alias.abort)) != null);
-    try testing.expect(std.meta.stringToEnum(CherryPickMode, @tagName(Alias.abort)) != null);
-    try testing.expect(std.meta.stringToEnum(RebaseMode, @tagName(Alias.abort)) != null);
+test {
+    _ = @import("ops_test.zig");
 }
 
 test "git ops: policy classification matches bash git actions and hard locks" {

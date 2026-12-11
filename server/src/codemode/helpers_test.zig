@@ -6848,7 +6848,8 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\assert(short.sha == plain.sha and short.text == "(took shrt as short)\n" .. plain.text)
         \\local two = git.log{lmit=1, fils=true}
         \\assert(two.text:find("(took ", 1, true) == 1, two.text)
-        \\assert(two.text:find("lmit as limit", 1, true) and two.text:find("fils as files", 1, true))
+        \\assert(two.text:find("lmit as limit", 1, true))
+        \\assert(two.text:find("fils as files", 1, true))
         \\assert(#two.commits == 1 and two.commits[1].files[1] == "a.txt")
         \\local function err_of(fn, arg)
         \\  local ok, e = pcall(fn, arg)
