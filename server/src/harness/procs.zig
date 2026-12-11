@@ -976,6 +976,8 @@ const Slot = struct {
     launch_key: u64 = 0,
     profile: u8 = 0,
     job: bool = false,
+    /// The build slot of a heavy job (`hold_build_slot`); freed when the program ends.
+    build_slot: ?build_gate_module.Slot = null,
     keep_group: bool = false,
     /// See `Request.plain`.
     plain: bool = false,
@@ -2174,6 +2176,24 @@ pub fn promote_to_job(procs: *Procs, id: SlotId) PromoteResult {
     return .{ .promoted = slot.job_number };
 }
 
+/// Gives the build slot of a heavy command that runs as a job to its process slot: the slot is
+/// freed when the program ends. A program that already ended frees it now.
+pub fn hold_build_slot(procs: *Procs, id: SlotId, build_slot: build_gate_module.Slot) void {
+    const slot = &procs.slots[@backingInt(id)];
+    var held = build_slot;
+    procs.mutex.lockUncancelable(procs.io);
+    const live = switch (slot.phase) {
+        .start_pending, .command_pending, .running => true,
+        .free, .warming, .warm, .ended, .releasing => false,
+    };
+    if (live) {
+        assert(slot.build_slot == null);
+        slot.build_slot = held;
+    }
+    procs.mutex.unlock(procs.io);
+    if (!live) held.release(procs.io);
+}
+
 pub fn job_number(procs: *Procs, id: SlotId) u32 {
     return procs.slots[@backingInt(id)].job_number;
 }
@@ -3061,7 +3081,11 @@ fn finish(procs: *Procs, index: usize) void {
     if (!slot.add_stderr) finish_streams(procs, slot);
     slot.ended_ns = procs.clock.monotonic_ns();
     slot.phase = .ended;
+    var build_slot = slot.build_slot;
+    slot.build_slot = null;
     procs.mutex.unlock(procs.io);
+    // Free the build slot before a waiter sees the end, so that it can take it at once.
+    if (build_slot) |*held| held.release(procs.io);
     slot.job_sent.store(true, .release);
     slot.done.set(procs.io);
 }
@@ -3113,7 +3137,10 @@ fn release(procs: *Procs, index: usize) void {
     slot.recovery_mask.deinit(procs.gpa);
     slot.recovery_mask = .{};
     slot.recovery_failed = false;
+    var build_slot = slot.build_slot;
+    slot.build_slot = null;
     procs.mutex.unlock(procs.io);
+    if (build_slot) |*held| held.release(procs.io);
     slot.cwd.deinit(procs.gpa);
     slot.cwd = .empty;
     if (slot.proxy_shell) |shell| {

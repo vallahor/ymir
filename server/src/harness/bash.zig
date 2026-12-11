@@ -1270,8 +1270,8 @@ pub fn run(
         result.text = try TestReuse.append_note(arena, result.text, hit.note);
         return result;
     };
-    // A heavy build: the disk floor first, then a build slot for a foreground run. The slot
-    // is freed when this call returns, whether the build passed or failed.
+    // A heavy build: the disk floor first, then a build slot. A foreground run frees it when
+    // this call returns, whether the build passed or failed; a job holds it until it ends.
     var build_slot: ?build_gate.Slot = null;
     defer if (build_slot) |*slot| slot.release(io);
     if (build_gate.is_heavy(command)) {
@@ -1281,14 +1281,14 @@ pub fn run(
                 return files.fail(arena, "{s}", .{text});
         }
         const wait_ms = limit.ns() / std.time.ns_per_ms;
-        if (!background) switch (build_gate.take(io, gate, stop, wait_ms, want.status)) {
+        switch (build_gate.take(io, gate, stop, wait_ms, want.status)) {
             .slot => |slot| build_slot = slot,
             .unlimited => {},
             .stopped => return interrupted(),
             .timed_out => return files.fail(arena, "{s}", .{
                 try build_gate.wait_refusal(arena, gate.slots, wait_ms),
             }),
-        };
+        }
     }
 
     const known_test = switch (options.bash_purpose) {
@@ -1348,7 +1348,11 @@ pub fn run(
         ),
         error.BadCommand => files.fail(arena, "the command has a NUL byte", .{}),
     };
-    if (background) return job_started(arena, shells, id, job_limit_s, structured, stop);
+    if (background) {
+        if (build_slot) |slot| shells.hold_build_slot(id, slot);
+        build_slot = null;
+        return job_started(arena, shells, id, job_limit_s, structured, stop);
+    }
     const stack = switch (try wait_foreground(
         arena,
         shells,
@@ -1362,6 +1366,8 @@ pub fn run(
     )) {
         .ended => |s| s,
         .promoted => |number| {
+            if (build_slot) |slot| shells.hold_build_slot(id, slot);
+            build_slot = null;
             const peek = try shells.peek(id, arena);
             return promoted_job_result(
                 arena,
