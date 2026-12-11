@@ -1364,11 +1364,13 @@ pub const App = struct {
     }
 
     /// Merges one row from a stale `subagents/list` reply into the open owner's roster without
-    /// advancing `subagent_event_epoch`, overwriting existing rows, or re-showing dismissed rows.
+    /// advancing `subagent_event_epoch` or re-showing dismissed rows. It replaces an existing
+    /// row only when the open read that row from the roster cache: an event may be newer than
+    /// the reply, the cache is not.
     pub fn merge_stale_subagent(app: *App, row: wire.SubagentInfo) subagent_tabs.Error!void {
-        if (app.subagents.find(row.session) != null or
-            app.subagents.find_need_you(row.session) != null)
-        {
+        if (app.subagents.find(row.session)) |found| {
+            if (!app.subagents.cached[@backingInt(found)]) return;
+        } else if (app.subagents.find_need_you(row.session) != null) {
             return;
         }
         const dismissed = app.current_subagent_dismissed();

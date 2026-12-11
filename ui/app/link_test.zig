@@ -5080,7 +5080,7 @@ test "link: async palette_load discards stale replies after session and project 
     try testing.expectEqual(@as(usize, 0), app.palette.entries.items.len);
 }
 
-fn find_async_id(
+pub fn find_async_id(
     client: *const Client,
     kind: ymir_client.client.AsyncKind,
     tag: []const u8,
