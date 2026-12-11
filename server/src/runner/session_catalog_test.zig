@@ -1252,7 +1252,8 @@ test "codemode reference: missing read path spelling" {
                 .{ quoted, structured },
             );
             const result = try project.run("read-missing", code, false);
-            try testing.expect(result.is_error);
+            // The first read printed: the miss is a part of the text, not an error result.
+            try testing.expect(!result.is_error);
             try reference_contains(result.text, "cannot read " ++ missing ++ ": ");
             try reference_contains(result.text, "Nearest folder that exists: src/gui.");
             try reference_contains(result.text, "Close names there: app_md_view.odin");

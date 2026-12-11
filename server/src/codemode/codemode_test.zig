@@ -923,7 +923,8 @@ test "codemode: a failed structured call raises its tool error; a structured bas
         \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
-    try testing.expect(r.result.failed);
+    // The script printed before the read missed: the result is no error.
+    try testing.expect(!r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
     try testing.expectEqual(2, r.result.nested.len);
@@ -996,7 +997,8 @@ test "codemode: failed calls include the note for an ignored field" {
         \\print(err)
         \\look({path="gone.txt", fail=true, colour="blue"}, {structured=true})
     , r.opts());
-    try testing.expect(r.result.failed);
+    // The script printed before the read missed: the result is no error.
+    try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
         \\look {"fail":true,"path":"x"}
         \\(ignored unknown field colour; fields: fail, path)
@@ -7813,7 +7815,7 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
         \\  5,write{path='c.txt', content='x'}
     , whole.text);
     // The git state call failed; the read after it does not depend on it.
-    try testing.expect(git.is_error);
+    try testing.expect(!git.is_error);
     try testing.expectEqualStrings(
         "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tfn alpha() void {}\n\n\n" ++
             "[script error]\ngit: not available in this run\n" ++
@@ -7821,4 +7823,32 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
             "calls[1]{n,status,tool,arg:raw}:\n  1,failed,git_state,",
         git.text,
     );
+}
+
+test "codemode: a read miss among reads that printed is no error result; its text stays" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "text(read{path='a'})\ntext(read{path='missing', fail=true})\ntext(read{path='b'})",
+        r.opts(),
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(
+        "read {\"path\":\"a\"}\nread {\"path\":\"b\"}\n\n[tool error: read]\n" ++
+            "read {\"fail\":true,\"path\":\"missing\"}\n" ++
+            "summary: call 2 failed (line 2): read missing; 2 ok (2 read-only); 0 not run",
+        r.result.text,
+    );
+    // The only read failed: the result has nothing but the error.
+    try r.go("text(read{path='missing', fail=true})", r.opts());
+    try testing.expect(r.result.failed);
+    // A read ended well and the script printed nothing.
+    try r.go("local a = read{path='a'}\nread{path='missing', fail=true}", r.opts());
+    try testing.expect(r.result.failed);
+    // A call with an effect did not run after the miss.
+    try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nwrite{path='c'}", r.opts());
+    try testing.expect(r.result.failed);
+    // A stop is not a read miss.
+    try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nerror('stop')", r.opts());
+    try testing.expect(r.result.failed);
 }

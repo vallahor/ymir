@@ -793,7 +793,8 @@ test "codemode summary counts the outline of structured grep hits" {
         \\text(type(g.items))
         \\read{path='missing'}
     , path_env);
-    try testing.expect(got.is_error);
+    // The script printed before the read missed: the result is no error.
+    try testing.expect(!got.is_error);
     try testing.expect(std.mem.startsWith(u8, got.text, "table\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, got.text, "; 2 ok (2 read-only); 0 not run") != null);
     const no_outline = try run_case(arena, fixture.object,

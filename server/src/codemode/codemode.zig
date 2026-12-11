@@ -601,6 +601,9 @@ const Runner = struct {
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
     kept_read_error: ?KeptReadError = null,
+    /// The script ran to its end and its only errors are of reads: no call with an effect was
+    /// refused, and no other error or limit ended it.
+    read_miss: bool = false,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
@@ -751,8 +754,18 @@ const KeptReadError = struct {
     message: []const u8,
     /// The index of the statement that failed.
     stmt: u32,
+    after: After = .reads,
     tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
     ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    /// What came after the kept error.
+    const After = enum {
+        /// Each later statement ran, failed as a read, or was skipped for a value of a failed
+        /// read.
+        reads,
+        /// A call with an effect was refused, or the script raised an error of its own.
+        stopped,
+    };
 
     fn taint(kept: *KeptReadError, arena: Allocator, statement: *const failure_module.Stmt) Allocator.Error!void {
         for (statement.writes) |binding| try kept.tainted.put(arena, binding, {});
@@ -3381,9 +3394,10 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
     if (runner.gate_err.len == 0 and ev.stmt_index < runner.statements.len) {
         const statement = &runner.statements[ev.stmt_index];
         if (statement.bindings_complete and statement.effect != .write) {
-            if (runner.kept_read_error == null) {
-                runner.kept_read_error = try failed_read(ev, runner, statement);
-            }
+            const read_error = try failed_read(ev, runner, statement);
+            if (runner.kept_read_error) |*kept| {
+                if (read_error == null) kept.after = .stopped;
+            } else runner.kept_read_error = read_error;
             if (runner.kept_read_error) |*kept| {
                 try kept.taint(runner.arena, statement);
                 runner.miss = .{};
@@ -3391,7 +3405,10 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
             }
         }
     }
-    if (runner.kept_read_error != null) return false;
+    if (runner.kept_read_error) |*kept| {
+        kept.after = .stopped;
+        return false;
+    }
     if (!runner.options.outcome.contains(.expect)) return false;
     return recover_cleanup(ev, runner);
 }
@@ -3439,8 +3456,9 @@ fn failed_read(
 }
 
 /// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
-fn refuse_after_read_error(ev: *Eval, runner: *const Runner) LuaFailure!void {
-    const kept = runner.kept_read_error orelse return;
+fn refuse_after_read_error(ev: *Eval, runner: *Runner) LuaFailure!void {
+    const kept = if (runner.kept_read_error) |*kept| kept else return;
+    kept.after = .stopped;
     ev.unsupported = true;
     return eval.throw(ev, kept.message);
 }
@@ -7295,6 +7313,9 @@ fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
 fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.kept_read_error) |kept| {
         if (end == .stopped) return end;
+        // The chunk that reaches its end fails with its first kept error; a limit has its own.
+        runner.read_miss = end == .failed and kept.after == .reads and
+            std.mem.eql(u8, runner.err, kept.message);
         runner.failed_tool = kept.name;
         runner.failed_err = kept.message;
         runner.err = kept.message;
@@ -7942,7 +7963,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     return .{
         .text = text,
         .details_json = details,
-        .failed = end != .done,
+        // A read missed and the script printed: the output is valid and the error is a part
+        // of the text. The result is an error only when it has nothing else.
+        .failed = end != .done and !(runner.read_miss and runner.texts.items.len > 0),
         .state_changed = runner.state_changed,
         .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,

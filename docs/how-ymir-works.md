@@ -251,7 +251,9 @@ run(source):
 - A plain call that fails under `"ok"` raises its text as a Lua error. `pcall` catches it.
 - An error that a statement with only reads does not catch is kept as the run's error. The later
   statements that only read and do not use a value of the failed one still run; a call with an
-  effect after it does not (`codemode.zig:recover_statement`).
+  effect after it does not (`codemode.zig:recover_statement`). When the script ran to its end,
+  printed text and has no other error, the result is not flagged as an error: the read error
+  stays in its text (`codemode.zig:gate_end`).
 - A structured call (`X(args, {structured=true})`) returns a table with `ok=false`. When the script does not
   read an outcome field of that table (`ok`, `exit`, `failures` and the others of
   `server/src/codemode/codemode.zig:OUTCOME_FIELDS`) before its next call with an effect, the run stops before that
