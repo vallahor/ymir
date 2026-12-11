@@ -2636,6 +2636,8 @@ const RequestRig = struct {
 
     /// What a rig starts with beyond the defaults.
     const Options = struct {
+        /// Extra command-line arguments for the TUI binary.
+        args: []const [:0]const u8 = &.{},
         /// More variables in the program's environment.
         env: []const [:0]const u8 = &.{},
         /// More quoted method names, each after a comma.
@@ -2701,7 +2703,7 @@ const RequestRig = struct {
             rig.h.project_path(),
             rig.h.state_path(),
             .default,
-            &.{},
+            options.args,
             env_buffer[0 .. extra_env.len + 1],
         );
         errdefer rig.tui.stop(&rig.pty);
@@ -3896,5 +3898,78 @@ test "tui notify: title, progress, BEL and OSC 9 while unfocused, none while foc
     try complete_turn(&rig, "failed");
     try wait_signal(&rig, PROGRESS_OFF);
     try testing.expectEqualStrings(PROGRESS_ON ++ PROGRESS_OFF, rig.screen.signals());
+    try rig.quit();
+}
+
+test "tui cli: 80x24 --model and --thinking open TUI with applied settings in footer" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect_with(.{
+        .args = &.{ "--model", "sonnet", "--thinking", "high" },
+        .methods = ",\"model/list\",\"settings/write\"",
+    });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+
+    // TUI resolves fuzzy --model via model/list and writes model and thinking via settings/write.
+    try exchange(
+        rig.peer,
+        arena,
+        .@"model/list",
+        "{\"models\":[" ++
+            "{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4-6\"," ++
+            "\"name\":\"Sonnet 4.6\",\"context_window\":200000}," ++
+            "{\"provider\":\"openai\",\"id\":\"gpt-5\"," ++
+            "\"name\":\"GPT-5\",\"context_window\":128000}]}",
+    );
+
+    var wrote_model = false;
+    var wrote_thinking = false;
+    for (0..2) |_| {
+        const call = try request(rig.peer, arena, .@"settings/write");
+        const key = call.params.object.get("key").?.string;
+        const val = call.params.object.get("value").?.string;
+        if (std.mem.eql(u8, key, "model")) {
+            try testing.expectEqualStrings("anthropic/claude-sonnet-4-6", val);
+            wrote_model = true;
+        } else if (std.mem.eql(u8, key, "thinking")) {
+            try testing.expectEqualStrings("high", val);
+            wrote_thinking = true;
+        }
+        try respond(rig.peer, call.id, "{\"rev\":1,\"seq\":1}");
+    }
+    try testing.expect(wrote_model and wrote_thinking);
+
+    const applied_settings =
+        "{\"settings\":[" ++
+        "{\"key\":\"model\",\"value\":\"anthropic/claude-sonnet-4-6\"}," ++
+        "{\"key\":\"thinking\",\"value\":\"high\"}," ++
+        "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+        "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+        "{\"key\":\"theme\",\"value\":\"targino\"}]}";
+    try exchange(
+        rig.peer,
+        arena,
+        .@"session/subscribe",
+        try empty_snapshot_json(arena, REQUEST_SESSION, "CliStart"),
+    );
+    try exchange(
+        rig.peer,
+        arena,
+        .@"session/read",
+        try empty_read_json(arena, REQUEST_SESSION, "CliStart"),
+    );
+    try exchange(rig.peer, arena, .@"settings/read", applied_settings);
+    try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+
+    // 80x24 footer shows the resolved provider, model, and thinking level.
+    try rig.wait_for("high");
+    const grid = try rig.screen.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(grid);
+    try testing.expect(std.mem.find(u8, grid, "(anthropic)") != null);
+    try testing.expect(std.mem.find(u8, grid, "claude-sonnet-4-6") != null or
+        std.mem.find(u8, grid, "Sonnet 4.6") != null);
+    try testing.expect(std.mem.find(u8, grid, "high") != null);
     try rig.quit();
 }

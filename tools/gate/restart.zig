@@ -38,8 +38,7 @@ const USAGE =
 const GIT_SECONDS_MAX = 600;
 const CURRENT = "current";
 const GUI_CURRENT = "gui-current";
-const TUI_NAME = "ymir-tui";
-const PRINT_NAME = "ymir";
+const YMIR_NAME = "ymir";
 const INSTALLED_GUI_NAME = if (builtin.os.tag == .windows) "ymir-gui.exe" else "ymir-gui";
 const SERVER_NAME = discover.SERVER_NAME;
 const STOP_POLL_MS: u32 = 50;
@@ -762,8 +761,7 @@ fn release_complete(io: Io, release_dir: []const u8) bool {
     defer dir.close(io);
     dir.access(io, SERVER_NAME, .{}) catch return false;
     if (builtin.os.tag != .windows) {
-        dir.access(io, TUI_NAME, .{}) catch return false;
-        dir.access(io, PRINT_NAME, .{}) catch return false;
+        dir.access(io, YMIR_NAME, .{}) catch return false;
     }
     return true;
 }
@@ -1081,9 +1079,7 @@ test "restart: release_complete checks ymir-server and POSIX TUI binaries" {
         try testing.expect(release_complete(io, root));
     } else {
         try testing.expect(!release_complete(io, root));
-        try tmp.dir.writeFile(io, .{ .sub_path = TUI_NAME, .data = "tui" });
-        try testing.expect(!release_complete(io, root));
-        try tmp.dir.writeFile(io, .{ .sub_path = PRINT_NAME, .data = "print" });
+        try tmp.dir.writeFile(io, .{ .sub_path = YMIR_NAME, .data = "ymir" });
         try testing.expect(release_complete(io, root));
     }
 }

@@ -214,7 +214,7 @@ pub fn parse(args: []const []const u8, tty: Tty) ParseError!Command {
             .@"--max-cost",
             => at += 1,
             .@"-p", .@"--print" => {
-                if (at + 1 < args.len and is_p_value(args[at + 1])) at += 1;
+                if (at + 1 < args.len and !is_flag_token(args[at + 1])) at += 1;
             },
             else => {},
         }
@@ -330,10 +330,10 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
             .@"-p", .@"--print" => {
                 if (p_consumed_prompt) return error.TwoPrompts;
                 print_mode = true;
-                if (idx + 1 < args.len and is_p_value(args[idx + 1])) {
+                if (idx + 1 < args.len and !is_flag_token(args[idx + 1])) {
                     idx += 1;
                     const value = args[idx];
-                    if (std.mem.eql(u8, value, "-")) {
+                    if (value.len == 1 and value[0] == '-') {
                         read_stdin = true;
                     } else {
                         if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.EmptyPrompt;
@@ -435,11 +435,6 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
 
 fn is_flag_token(arg: []const u8) bool {
     return arg.len > 1 and arg[0] == '-';
-}
-
-fn is_p_value(arg: []const u8) bool {
-    if (std.mem.eql(u8, arg, "-")) return true;
-    return !is_flag_token(arg);
 }
 
 pub fn describe(err: ParseError) []const u8 {

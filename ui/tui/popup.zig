@@ -643,7 +643,7 @@ pub const Command = enum {
             .method = .@"x-ymir/providers/signin",
         },
         .hotkeys = .{ .name = "/hotkeys", .description = "Show the key bindings" },
-        .quit = .{ .name = "/quit", .description = "Exit ymir-tui" },
+        .quit = .{ .name = "/quit", .description = "Exit ymir" },
     });
 
     const BY_NAME: std.StaticStringMap(Command) = .initComptime(pairs: {
@@ -1252,10 +1252,10 @@ pub const HelpOverlay = struct {
         .{ .group = .overlays, .keys = "Ctrl+S", .description = "Show subagents" },
         .{ .group = .session, .keys = "/new", .description = "Start a new session" },
         .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
-        .{ .group = .session, .keys = "/quit", .description = "Exit ymir-tui" },
+        .{ .group = .session, .keys = "/quit", .description = "Exit ymir" },
         .{ .group = .session, .keys = "Ctrl+C", .description = "Clear prompt; exit when empty" },
         .{ .group = .session, .keys = "Ctrl+D", .description = "Exit when prompt is empty" },
-        .{ .group = .session, .keys = "Ctrl+Z", .description = "Suspend ymir-tui" },
+        .{ .group = .session, .keys = "Ctrl+Z", .description = "Suspend ymir" },
     };
 
     open: bool = false,

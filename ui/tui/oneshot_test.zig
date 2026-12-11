@@ -721,47 +721,65 @@ test "oneshot: the command line" {
     try testing.expect(!oneshot.wanted(&.{"--help"}));
     try testing.expect(oneshot.wanted(&.{ "-p", "x", "--help" }));
 
-    const options = try oneshot.parse(&.{ "-p", "-", "--output-format", "stream-json", "--mode", "read-only", "--model", "fake/m", "--max-cost", "0.5", "work" });
-    try testing.expectEqualStrings("-", options.prompt);
+    const tty: cli.Tty = .{ .stdin = true, .stdout = true };
+    const full_args: []const []const u8 = &.{
+        "-p",         "-",         "--output-format", "stream-json",
+        "--mode",     "read-only", "--model",         "fake/m",
+        "--max-cost", "0.5",       "work",
+    };
+    const options = (try cli.parse(full_args, tty)).print;
+    try testing.expect(options.read_stdin);
     try testing.expectEqual(oneshot.OutputFormat.@"stream-json", options.format);
     try testing.expectEqual(@as(?oneshot.Mode, .@"read-only"), options.mode);
     try testing.expectEqualStrings("fake/m", options.model.?);
     try testing.expectEqual(@as(?f64, 0.5), options.max_cost);
     try testing.expectEqualStrings("work", options.dir.?);
 
-    const defaults = try oneshot.parse(&.{ "-p", "hi" });
+    const defaults = (try cli.parse(&.{ "-p", "hi" }, tty)).print;
     try testing.expectEqual(oneshot.OutputFormat.text, defaults.format);
     try testing.expectEqual(null, defaults.mode);
     try testing.expectEqual(null, defaults.model);
     try testing.expectEqual(null, defaults.max_cost);
     try testing.expectEqual(null, defaults.dir);
-    try testing.expect((try oneshot.parse(&.{"--help"})).help);
-    try testing.expect((try oneshot.parse(&.{ "--bad", "-p", "hi", "--help" })).help);
-    try testing.expect(!(try oneshot.parse(&.{ "-p", "--help" })).help);
-    // After `--` a word that starts with a dash is the dir.
-    const escaped = try oneshot.parse(&.{ "-p", "hi", "--", "-dir" });
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{"--help"}, tty));
+    try testing.expectEqual(
+        cli.Command.help,
+        try cli.parse(&.{ "--bad", "-p", "hi", "--help" }, tty),
+    );
+    try testing.expectEqual(cli.Command.help, try cli.parse(&.{ "-p", "--help" }, tty));
+    // After `--` a word that starts with a dash is the dir when `-p` already took a prompt.
+    const escaped = (try cli.parse(&.{ "-p", "hi", "--", "-dir" }, tty)).print;
     try testing.expectEqualStrings("-dir", escaped.dir.?);
 
-    try testing.expectError(error.MissingValue, oneshot.parse(&.{"-p"}));
-    try testing.expectError(error.TwoPrompts, oneshot.parse(&.{ "-p", "a", "--print", "b" }));
-    try testing.expectError(error.BadFormat, oneshot.parse(&.{ "-p", "a", "--output-format", "yaml" }));
-    try testing.expectError(error.BadMode, oneshot.parse(&.{ "-p", "a", "--mode", "yolo" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "m" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "/m" }));
-    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "fake/" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "0" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "x" }));
-    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "2000000" }));
-    try testing.expectError(error.UnknownFlag, oneshot.parse(&.{ "-p", "a", "--fast" }));
-    try testing.expectError(error.TwoDirs, oneshot.parse(&.{ "-p", "a", "x", "y" }));
-    try testing.expectError(error.NoPrompt, oneshot.parse(&.{"x"}));
-    try testing.expectError(error.EmptyPrompt, oneshot.parse(&.{ "-p", " \t" }));
-    try testing.expect(std.mem.eql(u8, "-", (try oneshot.parse(&.{ "-p", "-" })).prompt));
+    try testing.expectError(error.NoPrompt, cli.parse(&.{"-p"}, tty));
+    try testing.expectError(error.TwoPrompts, cli.parse(&.{ "-p", "a", "--print", "b" }, tty));
+    try testing.expectError(
+        error.BadFormat,
+        cli.parse(&.{ "-p", "a", "--output-format", "yaml" }, tty),
+    );
+    try testing.expectError(error.BadMode, cli.parse(&.{ "-p", "a", "--mode", "yolo" }, tty));
+    const fuzzy_m = (try cli.parse(&.{ "-p", "a", "--model", "m" }, tty)).print.model.?;
+    try testing.expectEqualStrings("m", fuzzy_m);
+    try testing.expectError(error.BadModel, cli.parse(&.{ "-p", "a", "--model", "/m" }, tty));
+    try testing.expectError(error.BadModel, cli.parse(&.{ "-p", "a", "--model", "fake/" }, tty));
+    try testing.expectError(error.BadCost, cli.parse(&.{ "-p", "a", "--max-cost", "0" }, tty));
+    try testing.expectError(error.BadCost, cli.parse(&.{ "-p", "a", "--max-cost", "x" }, tty));
+    try testing.expectError(
+        error.BadCost,
+        cli.parse(&.{ "-p", "a", "--max-cost", "2000000" }, tty),
+    );
+    try testing.expectError(error.UnknownFlag, cli.parse(&.{ "-p", "a", "--fast" }, tty));
+    try testing.expectError(error.TwoDirs, cli.parse(&.{ "-p", "a", "x", "y" }, tty));
+    try testing.expectError(error.EmptyPrompt, cli.parse(&.{ "-p", " \t" }, tty));
+    try testing.expect((try cli.parse(&.{ "-p", "-" }, tty)).print.read_stdin);
     // The full check finds an error that a help flag hides.
-    try testing.expect((try oneshot.parse(&.{ "-p", "hi", "-h", "--bogus" })).help);
+    try testing.expectEqual(
+        cli.Command.help,
+        try cli.parse(&.{ "-p", "hi", "-h", "--bogus" }, tty),
+    );
     try testing.expectError(
         error.UnknownFlag,
-        oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }),
+        cli.parse_all(&.{ "-p", "hi", "-h", "--bogus" }, tty),
     );
 }
 
@@ -1078,16 +1096,32 @@ test "oneshot: cli parse routes no args to TUI, args to CLI, flags, subcommands,
     try testing.expectError(error.BadModel, cli.parse(&.{ "--model", "fake/" }, tty));
     try testing.expectError(error.BadModel, cli.parse(&.{ "--model", ":high" }, tty));
     try testing.expectError(error.ConflictingSession, cli.parse(&.{ "-c", "-r" }, tty));
-    try testing.expectError(error.ConflictingSession, cli.parse(&.{ "--no-session", "-c", "hi" }, tty));
+    try testing.expectError(
+        error.ConflictingSession,
+        cli.parse(&.{ "--no-session", "-c", "hi" }, tty),
+    );
     try testing.expectError(error.ResumeNotInteractive, cli.parse(&.{ "-r", "hi" }, tty));
-    try testing.expectError(error.ResumeNotInteractive, cli.parse(&.{"-r"}, .{ .stdin = false, .stdout = true }));
+    try testing.expectError(
+        error.ResumeNotInteractive,
+        cli.parse(&.{"-r"}, .{ .stdin = false, .stdout = true }),
+    );
     try testing.expectError(error.EmptyAttachment, cli.parse(&.{"@"}, tty));
 }
 
 test "oneshot: cli model_match resolves exact, substring, fuzzy, :thinking suffix, and ambiguity" {
     const models = [_]ymir_client.wire.ModelInfo{
-        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6", .context_window = 200_000 },
-        .{ .provider = "anthropic", .id = "claude-opus-4-6", .name = "Claude Opus 4.6", .context_window = 200_000 },
+        .{
+            .provider = "anthropic",
+            .id = "claude-sonnet-4-6",
+            .name = "Claude Sonnet 4.6",
+            .context_window = 200_000,
+        },
+        .{
+            .provider = "anthropic",
+            .id = "claude-opus-4-6",
+            .name = "Claude Opus 4.6",
+            .context_window = 200_000,
+        },
         .{ .provider = "openai", .id = "gpt-5", .name = "GPT-5", .context_window = 128_000 },
     };
 
@@ -1136,6 +1170,245 @@ test "oneshot: cli model_match resolves exact, substring, fuzzy, :thinking suffi
     try model_match.format_model_list(&list_out.writer, &models, "sonnet");
     try testing.expect(std.mem.find(u8, list_out.written(), "anthropic/claude-sonnet-4-6") != null);
     try testing.expect(std.mem.find(u8, list_out.written(), "200k") != null);
-    try testing.expect(std.mem.find(u8, list_out.written(), "adaptive,off,low,medium,high") != null);
+    const listed_text = list_out.written();
+    try testing.expect(std.mem.find(u8, listed_text, "adaptive,off,low,medium,high") != null);
     try testing.expect(std.mem.find(u8, list_out.written(), "gpt-5") == null);
+}
+
+fn spawn_ymir_binary(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    fixture: *const Fixture,
+    bin_path: []const u8,
+    extra_args: []const []const u8,
+    stdin_bytes: ?[]const u8,
+) !struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 } {
+    const safe_root = ymir_client.fixture.safe_root;
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const home = try std.fs.path.join(arena, &.{ fixture.root(), "h" });
+    var pid_buf: [24]u8 = undefined;
+    const env_cfg: safe_root.IsolatedEnv = .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = project,
+        .harness = try std.mem.print(&pid_buf, "{d}", .{ymir_client.fixture.self_pid()}),
+    };
+    var environ_map = try safe_root.build_isolated_env(arena, io, env_cfg);
+    defer environ_map.deinit();
+    var sock_buf: [PATH_BYTES_MAX]u8 = undefined;
+    const socket = try ymir_client.discover.default_socket_path(&sock_buf, &environ_map);
+    var checked_cfg = env_cfg;
+    checked_cfg.extra_paths = &.{socket};
+
+    const argv = try arena.alloc([]const u8, 1 + extra_args.len);
+    argv[0] = bin_path;
+    @memcpy(argv[1..], extra_args);
+
+    var child = try safe_root.spawn_isolated(arena, io, checked_cfg, .{
+        .argv = argv,
+        .cwd = .{ .path = project },
+        .stdin = if (stdin_bytes != null) .pipe else .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+    if (stdin_bytes) |bytes| {
+        try child.stdin.?.writeStreamingAll(io, bytes);
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+    var out_buf: [4096]u8 = undefined;
+    var out_reader = child.stdout.?.reader(io, &out_buf);
+    const stdout = try out_reader.interface.allocRemaining(arena, .limited(OUTPUT_BYTES_MAX));
+    var err_buf: [4096]u8 = undefined;
+    var err_reader = child.stderr.?.reader(io, &err_buf);
+    const stderr = try err_reader.interface.allocRemaining(arena, .limited(OUTPUT_BYTES_MAX));
+    const term = try child.wait(io);
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
+}
+
+test "oneshot: cli binary -h, -v, bad flag exit 2, and subcommand dispatch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+
+    const cwd = std.Io.Dir.cwd();
+    const real_bin = try cwd.realPathFileAlloc(io, test_options.ymir_tui, arena);
+    const real_srv = try cwd.realPathFileAlloc(io, fixture.server_path(), arena);
+    // Place ymir and ymir-server side by side so discover.server_next_to_self finds ymir-server.
+    const bin_dir = try std.fs.path.join(arena, &.{ fixture.root(), "bin" });
+    try cwd.createDir(io, bin_dir, .default_dir);
+    const ymir_link = try std.fs.path.join(arena, &.{ bin_dir, "ymir" });
+    const srv_link = try std.fs.path.join(arena, &.{ bin_dir, "ymir-server" });
+    try cwd.copyFile(real_bin, cwd, ymir_link, io, .{});
+    try cwd.copyFile(real_srv, cwd, srv_link, io, .{});
+
+    // -h prints USAGE to stdout and exits 0.
+    const help = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"-h"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, help.term);
+    try testing.expectEqualStrings(cli.USAGE, help.stdout);
+    try testing.expectEqualStrings("", help.stderr);
+
+    // -v prints one line `ymir <version> build <build_id>` to stdout and exits 0.
+    const ver = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"-v"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ver.term);
+    try testing.expectEqualStrings("", ver.stderr);
+    try testing.expect(std.mem.startsWith(u8, ver.stdout, "ymir "));
+    try testing.expect(std.mem.find(u8, ver.stdout, " build ") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ver.stdout, "\n"));
+
+    // Bad flag prints error to stderr and exits 2.
+    const bad = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{"--not-a-real-flag"},
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, bad.term);
+    try testing.expectEqualStrings("", bad.stdout);
+    try testing.expect(bad.stderr.len > 0);
+
+    // Subcommand `usage --help` runs in-process.
+    const usage = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "usage", "--help" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, usage.term);
+    try testing.expect(std.mem.find(u8, usage.stdout, "usage: ymir usage") != null);
+
+    // Subcommand `vault help` spawns ymir-server next to self and forwards stdout and exit 0.
+    const vault_help = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "vault", "help" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, vault_help.term);
+    try testing.expect(std.mem.find(u8, vault_help.stdout, "usage: ymir-server vault") != null);
+
+    // Non-zero exit codes from ymir-server subcommands are forwarded verbatim.
+    const vault_bad = try spawn_ymir_binary(
+        arena,
+        io,
+        &fixture,
+        ymir_link,
+        &.{ "vault", "--bogus" },
+        null,
+    );
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, vault_bad.term);
+
+    // Reserved subcommand `auth` reports not available yet on stderr.
+    const auth = try spawn_ymir_binary(arena, io, &fixture, ymir_link, &.{"auth"}, null);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, auth.term);
+    try testing.expect(std.mem.find(u8, auth.stderr, "not available") != null);
+}
+
+test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-models, --no-session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const real_bin = try cwd.realPathFileAlloc(io, test_options.ymir_tui, arena);
+
+    // 1) Positional prompt, piped stdin, @file, @image, fuzzy --model:thinking, and --no-session.
+    {
+        var fixture: Fixture = .{ .capture_body = true };
+        defer fixture.stop(io);
+        try fixture.start(arena, io, &.{ "--text", "answered" });
+        const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "note.txt" }),
+            .data = "hello from note file",
+        });
+        // Minimal 1x1 PNG header bytes.
+        const tiny_png = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+        try cwd.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "pic.png" }),
+            .data = &tiny_png,
+        });
+
+        // Missing @file fails fast with exit 2.
+        const missing = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "@no_such.txt", "hi" },
+            null,
+        );
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, missing.term);
+        try testing.expect(std.mem.find(u8, missing.stderr, "no_such.txt") != null);
+
+        // Unknown model fails fast with exit 2.
+        const bad_mod = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "--model", "does-not-exist", "hi" },
+            null,
+        );
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, bad_mod.term);
+
+        // Piped stdin + prompt + @file + @image + fuzzy --model m:high + --no-session.
+        const res = try spawn_ymir_binary(
+            arena,
+            io,
+            &fixture,
+            real_bin,
+            &.{ "--no-session", "--model", "m:high", "@note.txt", "@pic.png", "ask this" },
+            "piped context\n",
+        );
+        if (!res.term.success()) std.log.err("cli run stderr: {s}", .{res.stderr});
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+        try testing.expectEqualStrings("answered\n", res.stdout);
+
+        const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
+        const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
+        try testing.expect(std.mem.find(u8, body, "hello from note file") != null);
+        try testing.expect(std.mem.find(u8, body, "piped context") != null);
+        try testing.expect(std.mem.find(u8, body, "ask this") != null);
+        // Base64 of tiny_png: "iVBORw0KGgo="
+        try testing.expect(std.mem.find(u8, body, "iVBORw0KGgo=") != null);
+
+        // --no-session trashed the temporary session: project/sessions lists none.
+        var client: Client = try .init(testing.allocator, io, .{ .name = "check-no-session" });
+        defer client.deinit();
+        try client.connect(fixture.host.?.socket_path());
+        _ = try client.handshake(arena);
+        const listed = try client.call(arena, .@"project/sessions", .{ .root = project });
+        try testing.expectEqual(@as(usize, 0), listed.sessions.len);
+    }
+
+    // 2) --list-models lists models with context and efforts, exits 0.
+    {
+        var fixture: Fixture = .{};
+        defer fixture.stop(io);
+        try fixture.start(arena, io, &.{ "--text", "ok" });
+        const lm = try spawn_ymir_binary(arena, io, &fixture, real_bin, &.{"--list-models"}, null);
+        if (!lm.term.success()) std.log.err("list-models stderr: {s}", .{lm.stderr});
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lm.term);
+        try testing.expect(std.mem.find(u8, lm.stdout, "fake/m") != null);
+    }
 }
