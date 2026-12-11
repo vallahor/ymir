@@ -1945,7 +1945,7 @@ test "reference scout: clone evidence into a subagent session" {
     const received_big = try subagent.receive_bounded(arena, receiver, trimmed.text, "", 0);
     try reference_contains(received_big, "trimmed to fit subagent start budget");
 
-    // Un-trimmable oversize clones (metadata alone exceeds budget) keep the exact oversize refusal.
+    // Clones whose cited files pass the budget keep the files that fit and set files_cut.
     var many_files: std.ArrayList(RecallStore.File) = .empty;
     for (0..45) |i| {
         try many_files.append(arena, .{
@@ -1976,7 +1976,37 @@ test "reference scout: clone evidence into a subagent session" {
         four_clones_json,
         .{},
     );
-    const too_large = try subagent.prepare(arena, sender, four_clones, null, "");
+    const files_cut = try subagent.prepare(arena, sender, four_clones, null, "");
+    try testing.expect(!files_cut.failed);
+    try testing.expect(files_cut.text.len + 256 <= 8192);
+    try reference_contains(files_cut.text, "\"files_cut\":true");
+
+    // Un-trimmable oversize clones (metadata with no file exceeds budget) keep the exact refusal.
+    const long_scope: [3000]u8 = @splat('s');
+    const scope_id = (try sender.scout.store.?.put(
+        arena,
+        .{
+            .session = sender.scout.session,
+            .text = "Evidence summary",
+            .scope = &long_scope,
+            .roots = &.{"src"},
+            .files = many_files.items[0..1],
+        },
+        sender.scout.now_ms(),
+    )).?;
+    const scope_clones_json = try std.json.Stringify.valueAlloc(arena, .{
+        .{ .clone = scope_id },
+        .{ .clone = scope_id },
+        .{ .clone = scope_id },
+        .{ .clone = scope_id },
+    }, .{});
+    const scope_clones = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        scope_clones_json,
+        .{},
+    );
+    const too_large = try subagent.prepare(arena, sender, scope_clones, null, "");
     try testing.expect(too_large.failed);
     try reference_contains(too_large.text, "query clones encode to");
     try reference_contains(too_large.text, "clone a narrower result");
