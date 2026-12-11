@@ -587,12 +587,15 @@ fn start_subagent_notice(
     return join_subagent_notice(arena, &.{ head, map, if (named.len > 0) named else evidence });
 }
 
-/// Opens the coordination tools of the runner: always for a subagent, for a session when its
-/// project has project.db (the host serves the requests of a project whose scheduler is
-/// open). An oracle session acts for its main session (`sup:<main>`) with the oracle role:
-/// its replies come from main and main hears them. False: a session's project has no
-/// project.db, so the runner has none. `own_db` is the runner's session.db: the caller's
-/// context of a consult with `context=full`.
+const CoordinationMode = enum { hosted, standalone };
+
+/// Opens the coordination tools of the runner for every admitted project, hosted or standalone
+/// (`--run` without a host). In hosted mode the runner registers a bell row so the host scheduler
+/// can wake it; in standalone mode it creates project.db if absent (just as Runner.open does)
+/// without registering a bell row so standalone claims keep seeing an empty bell table. An oracle
+/// session acts for its main session (`sup:<main>`) with the oracle role: its replies come from
+/// main and main hears them. `own_db` is the runner's session.db: the caller's context of a
+/// consult with `context=full`.
 fn open_coordination(
     coordination: *Coordination,
     gpa: std.mem.Allocator,
@@ -605,14 +608,15 @@ fn open_coordination(
     session_id: []const u8,
     own_db: []const u8,
     subagent_run: ?SubagentRun,
-) OpenCoordinationError!bool {
+    mode: CoordinationMode,
+) OpenCoordinationError!void {
     const os = paths.Os.native;
+    if (subagent_run == null) {
+        _ = try project_module.ensure_id(gpa, io, root);
+        const project_state = try paths.project_file(arena, os, root, .state);
+        try std.Io.Dir.cwd().createDirPath(io, project_state);
+    }
     const project_db = try paths.project_file(arena, os, root, .project_db);
-    if (subagent_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch |err|
-        switch (err) {
-            error.FileNotFound => return false,
-            else => |other| return other,
-        };
     const planner_db = try layout.file(arena, os, "planner.db");
     // The open of planner.db below reports a folder that is not there.
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn(
@@ -644,12 +648,12 @@ fn open_coordination(
         .root = root,
         .session_db = own_db,
         .global_settings = layout.settings_file,
+        .register_bell = mode == .hosted,
     });
-    return true;
 }
 
-const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError ||
-    Coordination.OpenError;
+const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || project_module.Error ||
+    std.Io.Dir.CreateDirPathError || Coordination.OpenError;
 
 /// The prompt role of a runner's agent: reads the run's canonical role directly
 /// (no re-derivation from `of`), else oracle or main.
@@ -1056,7 +1060,9 @@ pub fn run(
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
-    const coordination_opened: ?bool = open_coordination(
+    // Fix this mode at startup: a one-shot `--run` has no host owner in the environment.
+    const standalone = subagent_run == null and !init.environ_map.contains(lifeline.OWNER_ENV);
+    const coordinated = if (open_coordination(
         &coordination,
         gpa,
         io,
@@ -1068,15 +1074,13 @@ pub fn run(
         session_id,
         own_db,
         subagent_run,
-    ) catch |err| no_tools: {
+        if (standalone) .standalone else .hosted,
+    )) |_| true else |err| no_tools: {
         std.log.warn("coordination: the tools did not open: {t}", .{err});
-        break :no_tools null;
+        break :no_tools false;
     };
-    const coordinated = coordination_opened == true;
     defer if (coordinated) coordination.deinit();
-    // Fix this mode at startup. A missing catalog alone does not tell us who owns the run.
-    const standalone_process = if (coordination_opened == false and
-        !init.environ_map.contains(lifeline.OWNER_ENV)) lifeline.self(io) else null;
+    const standalone_process = if (standalone) lifeline.self(io) else null;
     // A subagent's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
     if (coordinated) coordination.policy_gate = &gate;
@@ -5600,7 +5604,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     };
     for (cases) |case| {
         var coordination: Coordination = undefined;
-        try testing.expect(try open_coordination(
+        try open_coordination(
             &coordination,
             gpa,
             io,
@@ -5612,7 +5616,8 @@ test "runner process: the coordination caller has the role of the run's agent; a
             "yw_1",
             "",
             .{ .id = "yw_1", .role = case.agent },
-        ));
+            .hosted,
+        );
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
@@ -5621,7 +5626,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
-    try testing.expect(try open_coordination(
+    try open_coordination(
         &coordination,
         gpa,
         io,
@@ -5633,7 +5638,8 @@ test "runner process: the coordination caller has the role of the run's agent; a
         "s_1",
         "",
         null,
-    ));
+        .hosted,
+    );
     defer coordination.deinit();
     try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
@@ -5703,7 +5709,7 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         .settings_file = "",
     };
     var coordination: Coordination = undefined;
-    try std.testing.expect(try open_coordination(
+    try open_coordination(
         &coordination,
         gpa,
         std.testing.io,
@@ -5715,7 +5721,8 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         "yw_1",
         "",
         .{ .id = "yw_1", .role = .subagent },
-    ));
+        .hosted,
+    );
     defer coordination.deinit();
     const waiting = try coordination.coordinator.call(
         arena,
@@ -8901,7 +8908,7 @@ const CoordinationRig = struct {
         rig.session_id = run_row.id;
         rig.bash = "";
         rig.policy = "";
-        if (!try open_coordination(
+        try open_coordination(
             &rig.coordination,
             testing.allocator,
             io,
@@ -8913,7 +8920,8 @@ const CoordinationRig = struct {
             rig.session_id,
             "",
             run_row,
-        )) return error.NoCoordination;
+            .hosted,
+        );
     }
 
     fn deinit(rig: *CoordinationRig) void {

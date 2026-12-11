@@ -1301,3 +1301,66 @@ test "runner process: a bare project root is refused before any state is made" {
         try std.testing.expectEqual(null, try entries.next(io));
     }
 }
+
+test "runner process: --run query, lessons and db work without a host" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteTree(io, root) catch |err| std.log.warn("query fixture: {t}", .{err});
+    const home = try arena.print("{s}/home", .{root});
+    const state = try arena.print("{s}/state", .{root});
+    const temp = try arena.print("{s}/tmp", .{root});
+    const src = try arena.print("{s}/src", .{root});
+    for ([_][]const u8{ home, state, temp, src }) |path| try dir.createDir(io, path, .default_dir);
+    try dir.writeFile(io, .{
+        .sub_path = try arena.print("{s}/sample.zig", .{src}),
+        .data = "pub fn greet_runner(x: i32) i32 {\n    return x + 1;\n}\n",
+    });
+    try safe_root.init_git(gpa, io, root, root);
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try testing.expectError(error.FileNotFound, dir.access(io, db_path, .{}));
+
+    const binary = try dir.realPathFileAlloc(io, exe, arena);
+    const script =
+        \\local f = query{from="files", path="src", limit=1}
+        \\assert(f.count == 1 and f.rows[1].path == "src/sample.zig", tostring(f.text))
+        \\local s = query{from="symbols", path="src", where={name="greet_runner"}}
+        \\assert(s.count == 1 and s.rows[1].name == "greet_runner", tostring(s.text))
+        \\local st = query{from="status", limit=5}
+        \\assert(type(st) == "table" and type(st.text) == "string", tostring(st))
+        \\local l = lessons{limit=1}
+        \\assert(type(l) == "string", tostring(l))
+        \\local d = db{name="project", sql="SELECT 1 AS n"}
+        \\assert(type(d) == "table" and d.rows[1].n == 1, tostring(d.text))
+        \\return f.rows[1].path .. "|" .. s.rows[1].name
+    ;
+    var driver: ClaimTestRunner = undefined;
+    try driver.start(&.{
+        binary, "--run", "--root", root, "--session", "s_query", "--backend", "ymir",
+    }, root, .{
+        .root = root,
+        .home = home,
+        .tmp = temp,
+        .state_dir = state,
+        .project = root,
+        .extra_env = &.{.{ .name = "YMIR_MODEL", .value = "fake/m" }},
+    }, script);
+    defer driver.deinit();
+    try driver.read("\"method\":\"runner/ready\"");
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_query\",\"input\":{\"text\":\"query\"}}}\n";
+    try driver.child.stdin.?.writeStreamingAll(io, request);
+    try driver.read("\"type\":\"turn.completed\"");
+    try driver.expect_result(arena, "src/sample.zig|greet_runner");
+    try driver.close();
+}
