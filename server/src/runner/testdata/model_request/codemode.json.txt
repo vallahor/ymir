@@ -152,10 +152,11 @@ t{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{q
 , agent.status{}, decisions, ask_user; checkpoint/rewind act after script.\nOutcomes: every call
  and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not re
 ad (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. 
-An uncaught error stops the whole script, reads too: give a read that can miss expect=\"any\". e
-xpect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true run
-s even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"st
-ring","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets
-: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":
-false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"
-],"prompt_cache_key":"s_request","reasoning":{"summary":"auto"}}
+A read that raises stops only the calls with effects after it and the statements that use its va
+lue: the other reads still run. Any other uncaught error stops the whole script. Give a read tha
+t can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value.
+ A call with always=true runs even after a stop (a restore).","parameters":{"type":"object","pro
+perties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and mult
+i-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"r
+equired":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["
+reasoning.encrypted_content"],"prompt_cache_key":"s_request","reasoning":{"summary":"auto"}}

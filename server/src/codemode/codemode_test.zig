@@ -7767,3 +7767,58 @@ test "agent start actions record nested trace rows and stop after unread read er
         try testing.expect(std.mem.find(u8, res.text, "[tool error: read]") != null);
     }
 }
+test "codemode: a failed read-only helper call keeps its error; the independent reads run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\nbeta x\ngamma\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "fn alpha() void {}\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const whole = try run_session_cm(arena, tools, &stop,
+        \\text(read{path='missing.txt', whole=true})
+        \\local hits = grep{pattern='alpha', path='nope'}
+        \\text(hits)
+        \\text(read{path='b.zig', whole=true})
+        \\write{path='c.txt', content='x'}
+    );
+    const git = try run_session_cm(arena, tools, &stop,
+        \\text(git{})
+        \\text(read{path='b.zig'})
+    );
+    try testing.expect(whole.is_error);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "c.txt", .{}));
+    try testing.expectEqualStrings(
+        \\fn alpha() void {}
+        \\
+        \\
+        \\[script error]
+        \\[string "codemode"]:1: Error: file not found: missing.txt
+        \\Next step: run grep{} to list files in the workspace.
+        \\>    1 | text(read{path='missing.txt', whole=true})
+        \\summary: the script failed at line 1 after 0 calls; 0 ok; 1 not run
+        \\not_run[1]{line,code:raw}:
+        \\  5,write{path='c.txt', content='x'}
+    , whole.text);
+    // The git state call failed; the read after it does not depend on it.
+    try testing.expect(git.is_error);
+    try testing.expectEqualStrings(
+        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tfn alpha() void {}\n\n\n" ++
+            "[script error]\ngit: not available in this run\n" ++
+            "summary: the script failed at line 1 after 2 calls; 1 ok (1 read-only); 0 not run\n" ++
+            "calls[1]{n,status,tool,arg:raw}:\n  1,failed,git_state,",
+        git.text,
+    );
+}

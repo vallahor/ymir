@@ -600,7 +600,6 @@ const Runner = struct {
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
-    failed_read_can_continue: bool = false,
     kept_read_error: ?KeptReadError = null,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
@@ -745,9 +744,13 @@ const Runner = struct {
 
 /// After a read fails, later reads can run without replacing the original failure.
 const KeptReadError = struct {
+    /// The index + 1 of the failed call in `calls`; 0: the error has no call of its own.
     call: u32,
+    /// The tool whose error it is; "": the script's error.
     name: []const u8,
     message: []const u8,
+    /// The index of the statement that failed.
+    stmt: u32,
     tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
     ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
@@ -3378,7 +3381,9 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
     if (runner.gate_err.len == 0 and ev.stmt_index < runner.statements.len) {
         const statement = &runner.statements[ev.stmt_index];
         if (statement.bindings_complete and statement.effect != .write) {
-            if (runner.kept_read_error == null) runner.kept_read_error = failed_read(ev, runner);
+            if (runner.kept_read_error == null) {
+                runner.kept_read_error = try failed_read(ev, runner, statement);
+            }
             if (runner.kept_read_error) |*kept| {
                 try kept.taint(runner.arena, statement);
                 runner.miss = .{};
@@ -3391,19 +3396,46 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
     return recover_cleanup(ev, runner);
 }
 
-fn failed_read(ev: *const Eval, runner: *const Runner) ?KeptReadError {
-    if (!runner.failed_read_can_continue or ev.err.kind != .string) return null;
-    if (!std.mem.eql(u8, value.as_str(&ev.o, ev.err), runner.failed_err)) return null;
+/// The error of the statement that failed, when the statement only reads: the failed read call
+/// of a tool, or the error a read helper raised itself (a missing path, a git timeout, a
+/// refused field). Null: a statement without a read call stops the script.
+fn failed_read(
+    ev: *Eval,
+    runner: *const Runner,
+    statement: *const failure_module.Stmt,
+) LuaFailure!?KeptReadError {
+    assert(statement.effect != .write);
+    if (ev.err.kind != .string) return null;
+    const message = value.as_str(&ev.o, ev.err);
+    const by_tool = runner.failed_tool.len > 0 and std.mem.eql(u8, message, runner.failed_err);
     var index = runner.calls.items.len;
-    while (index > 0) {
+    while (by_tool and index > 0) {
         index -= 1;
         const call = runner.calls.items[index];
         if (call.stmt != ev.stmt_index) break;
         if (!call.read or !call.failed) continue;
         if (!std.mem.eql(u8, call.name, runner.failed_tool)) continue;
-        return .{ .call = @intCast(index + 1), .name = runner.failed_tool, .message = runner.failed_err };
+        return .{
+            .call = @intCast(index + 1),
+            .name = runner.failed_tool,
+            .message = runner.failed_err,
+            .stmt = ev.stmt_index,
+        };
     }
-    return null;
+    if (statement.effect != .read) return null;
+    if (by_tool) return .{
+        .call = 0,
+        .name = runner.failed_tool,
+        .message = runner.failed_err,
+        .stmt = ev.stmt_index,
+    };
+    const noted = try @import("../lua/origin.zig").with_note(ev, message);
+    return .{
+        .call = 0,
+        .name = "",
+        .message = try runner.arena.dupe(u8, noted),
+        .stmt = ev.stmt_index,
+    };
 }
 
 /// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
@@ -4998,9 +5030,6 @@ fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     const runner = runner_of(ev);
     runner.failed_tool = try runner.arena.dupe(u8, name);
     runner.failed_err = try runner.arena.dupe(u8, text);
-    // A helper takes its tool result before returning. Its own error does not enter
-    // the direct read recovery path, but the summary still names the failed tool.
-    runner.failed_read_can_continue = runner.helper_depth == 0;
     return eval.throw(ev, text);
 }
 
@@ -7497,7 +7526,13 @@ fn syntax_text(
 fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_module.Failure {
     const calls = runner.calls.items;
     const stmts = runner.statements;
-    if (calls.len == 0 or stmts.len == 0) return null;
+    if (stmts.len == 0) return null;
+    // With no call that ended, only a kept read error with statements that ran after it has
+    // more to say than the lists of the script's call sites.
+    if (calls.len == 0) {
+        const kept = runner.kept_read_error orelse return null;
+        if (kept.ran.count() == 0) return null;
+    }
     var failed: u32 = 0;
     if (tool_failed) {
         var i = calls.len;
@@ -7513,9 +7548,11 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     // call or the error line, with the last call as a fallback.
     if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
     if (runner.kept_read_error) |kept| failed = kept.call;
-    var at: usize = calls[calls.len - 1].stmt;
+    var at: usize = if (calls.len > 0) calls[calls.len - 1].stmt else 0;
     if (runner.refused_statement) |refused| {
         at = refused;
+    } else if (runner.kept_read_error) |kept| {
+        at = kept.stmt;
     } else if (failed > 0) {
         at = calls[failed - 1].stmt;
     } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
