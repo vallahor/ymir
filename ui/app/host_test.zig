@@ -233,15 +233,16 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     }
     {
         // The census counts the tracked files only (`git ls-files`): add both to the index.
-        var env: std.process.Environ.Map = .init(gpa);
-        defer env.deinit();
-        try env.put("HOME", fixture.root());
-        try env.put("TMPDIR", fixture.root());
-        try env.put("GIT_CONFIG_NOSYSTEM", "1");
-        const run = try std.process.run(gpa, io, .{
+        const run = try ymir_client.fixture.safe_root.run_isolated(gpa, io, .{
+            .root = fixture.root(),
+            .home = fixture.root(),
+            .tmp = fixture.root(),
+            .state_dir = fixture.state_dir(),
+            .project = fixture.project(),
+            .extra_env = &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }},
+        }, .{
             .argv = &.{ "/usr/bin/git", "add", "a.zig", "b.swift" },
             .cwd = .{ .path = fixture.project() },
-            .environ_map = &env,
             .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
         });
         defer gpa.free(run.stdout);
@@ -1130,11 +1131,23 @@ test "app: shell context at a real host in cells" {
     try shell_context(.cells(140, 45));
 }
 
-fn git_in(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !void {
+fn git_in(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    fixture: *const Fixture,
+    args: []const []const u8,
+) !void {
     var argv: [12][]const u8 = undefined;
-    argv[0..7].* = .{ "git", "-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t" };
+    argv[0..7].* = .{ "git", "-C", fixture.project(), "-c", "user.email=t@t", "-c", "user.name=t" };
     @memcpy(argv[7..][0..args.len], args);
-    const result = try std.process.run(gpa, io, .{
+    const result = try ymir_client.fixture.safe_root.run_isolated(gpa, io, .{
+        .root = fixture.root(),
+        .home = fixture.root(),
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = fixture.project(),
+        .extra_env = &.{.{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" }},
+    }, .{
         .argv = argv[0 .. 7 + args.len],
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(TIMEOUT_MS), .clock = .awake } },
     });
@@ -1159,12 +1172,12 @@ test "subagent diff: real host: sidebar count of a vcs/diff read equals Diff vie
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\nthree\n" });
     try dir.writeFile(io, .{ .sub_path = "old.txt", .data = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n" });
-    try git_in(gpa, io, project, &.{ "add", "a.txt", "old.txt" });
-    try git_in(gpa, io, project, &.{ "commit", "-q", "-m", "base" });
+    try git_in(gpa, io, &fixture, &.{ "add", "a.txt", "old.txt" });
+    try git_in(gpa, io, &fixture, &.{ "commit", "-q", "-m", "base" });
     // An edit (+2 -1), a rename with one changed line (+1 -1), an untracked file (+2), and an
     // untracked file nobody can read: it is left out, and the other counts stay.
     try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\nTWO\nthree\nfour\n" });
-    try git_in(gpa, io, project, &.{ "mv", "old.txt", "new.txt" });
+    try git_in(gpa, io, &fixture, &.{ "mv", "old.txt", "new.txt" });
     try dir.writeFile(io, .{ .sub_path = "new.txt", .data = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nL8\n" });
     try dir.writeFile(io, .{ .sub_path = "u.txt", .data = "u1\nu2\n" });
     try dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "s1\ns2\ns3\n" });
