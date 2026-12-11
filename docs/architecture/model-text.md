@@ -324,7 +324,8 @@ The code differs from the rule here. This is a list only; nothing here is fixed.
 
 - **Count grep text.** Calls without an option in `codemode/codemode.zig:has_native_grep_options` go to
   `codemode/unified_grep.zig`. Its hits and file lists use `model_text.zig:grep` and `model_text.zig:find`, but its
-  count mode writes `path: N` lines with no `summary` line. A cut find counts only the folders it shows.
+  count mode writes `path: N` lines with no `summary` line. A count on the native search route writes the same
+  lines (`model_text.zig:grep_counts`). A cut find counts only the folders it shows.
 - **Ignored fields.** `grep({regex=true, ...}, {structured=false})` prints
   `(ignored unknown field regex; fields: ...)` before the result, in plain text.
 - **No match.** `harness/files.zig:grep` gives `No matches` (`harness/files.zig:NO_MATCHES`) with a hint in plain

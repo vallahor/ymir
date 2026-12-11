@@ -1238,14 +1238,14 @@ fn format_count_text(
     budget: usize,
     truncated: *bool,
 ) Allocator.Error![]const u8 {
-    if (rows.len == 0) return "No matches.";
+    if (rows.len == 0) return model_text.COUNT_NONE;
     var out: std.ArrayList(u8) = .empty;
     const footer_reserve: usize = 160;
     const soft_cap = budget -| footer_reserve;
     var shown: usize = 0;
 
     for (rows) |row| {
-        const line = try std.fmt.allocPrint(arena, "{s}: {d}\n", .{ row.path, row.count });
+        const line = try arena.print(model_text.COUNT_ROW, .{ row.path, row.count });
         if (shown > 0 and out.items.len + line.len > soft_cap) {
             truncated.* = true;
             break;
@@ -1258,8 +1258,7 @@ fn format_count_text(
         truncated.* = true;
         const note = try std.fmt.allocPrint(
             arena,
-            "[truncated: showing {d} of {d} files ({d} total matches)]\n" ++
-                "Next step: narrow with path=, glob=, ext=, or raise max=.\n",
+            model_text.COUNT_CUT,
             .{ shown, total_files, total_hits },
         );
         try out.appendSlice(arena, note);

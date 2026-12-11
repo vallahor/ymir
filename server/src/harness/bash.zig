@@ -1251,6 +1251,21 @@ pub fn run(
                     .{ path, path },
                 );
             },
+            .relative => |from| {
+                const cwd = std.Io.Dir.cwd();
+                const path = try std.fs.path.resolveAllocPosix(arena, &.{ from.folder, from.path });
+                const folder = try std.fs.path.resolveAllocPosix(
+                    arena,
+                    &.{ shells.root, from.folder },
+                );
+                const full = try std.fs.path.resolveAllocPosix(arena, &.{ shells.root, path });
+                // With no such folder the cd fails and the loop does not start: bash says so.
+                const entered = cwd.access(io, folder, .{}) != error.FileNotFound;
+                // The refusal names the path from the working folder, which wait_for takes.
+                if (entered and cwd.access(io, full, .{}) == error.FileNotFound) {
+                    return files.fail(arena, bash_facts.WAIT_MISSING, .{ path, path });
+                }
+            },
         };
     }
     const cache = &harness.test_reuse;

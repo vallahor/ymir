@@ -190,6 +190,32 @@ pub fn grep(
     }
 }
 
+/// The matched lines of one file in a count of a grep.
+pub const FileCount = struct { path: []const u8, count: u64 };
+
+/// The text of a count with no match.
+pub const COUNT_NONE = "No matches.";
+/// One file of a count: its path and its matched lines.
+pub const COUNT_ROW = "{s}: {d}\n";
+/// The end of a count that does not show every file: the files shown, the files with a match
+/// and the matched lines of all of them.
+pub const COUNT_CUT = "[truncated: showing {d} of {d} files ({d} total matches)]\n" ++
+    "Next step: narrow with path=, glob=, ext=, or raise max=.\n";
+
+/// The count of a grep: a `path: N` line for each of `rows`, then the cut line when `files`,
+/// the files with a match, are more than the rows. `total`: the matched lines of all the files.
+pub fn grep_counts(
+    w: *Writer,
+    rows: []const FileCount,
+    files: u64,
+    total: u64,
+) Writer.Error!void {
+    assert(rows.len <= files);
+    if (rows.len == 0) return w.writeAll(COUNT_NONE);
+    for (rows) |row| try w.print(COUNT_ROW, .{ row.path, row.count });
+    if (rows.len < files) try w.print(COUNT_CUT, .{ rows.len, files, total });
+}
+
 /// An inline TOON array: `KEY[N]: a,b,c`.
 fn inline_array(w: *Writer, name: []const u8, items: []const []const u8) Writer.Error!void {
     try w.print("{s}[{d}]:", .{ name, items.len });

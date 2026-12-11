@@ -8134,22 +8134,65 @@ test "codemode: grep ext= keeps the files of the extensions on the native search
     );
 }
 
-test "codemode: grep count=true is refused on the native search route, which is named" {
+test "codemode: grep count=true counts each file on the native search route" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
-    const refusal = "[script error]\ngrep: count=true does not act on the native search " ++
-        "route, which expand, body, context, ignoreCase, in, list, max, expect, always or an " ++
-        "options table selects; remove count or those";
-    for ([_][]const u8{
-        "text(grep{pattern='alpha', path='.', count=true, expand='none'})",
-        "text(grep{pattern='alpha', path='.', count=true, context=1})",
-        "text(grep({pattern='alpha', path='.', count=true}, {structured=true}).items)",
-    }) |code| {
-        const result = try tree.run(code);
-        errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
-        try testing.expect(result.is_error);
-        try testing.expectEqualStrings(refusal, result.text);
+    // The fields of a count, which the two routes give alike.
+    const show = "local function show(r) return r.mode .. '|' .. r.total .. '|' .. " ++
+        "tostring(r.truncated) .. '|' .. #r.rows .. '|' .. r.rows[1].path .. '|' .. " ++
+        "r.rows[1].count .. '|' .. #r.paths .. '|' .. r.paths[#r.paths] .. '|' .. " ++
+        "tostring(r.qid:match('^q%d+%-gr$') ~= nil) .. '\\n' .. r.text end ";
+    const Case = struct { fields: []const u8, text: []const u8, shown: []const u8 };
+    const cut = "[truncated: showing 2 of 3 files (3 total matches)]\n" ++
+        "Next step: narrow with path=, glob=, ext=, or raise max=.\n";
+    for ([_]Case{
+        .{
+            .fields = "pattern='alpha', path='.', case='sensitive'",
+            .text = "a.txt: 1\nb.zig: 1\ndeep/one/c.txt: 1\n",
+            .shown = "count|3|false|3|a.txt|1|3|deep/one/c.txt|true\n",
+        },
+        .{
+            .fields = "pattern='alpha', path='.', case='insensitive'",
+            .text = "a.txt: 2\nb.zig: 1\ndeep/one/c.txt: 1\n",
+            .shown = "count|4|false|3|a.txt|2|3|deep/one/c.txt|true\n",
+        },
+        .{
+            .fields = "pattern='alpha', path='a.txt', case='insensitive'",
+            .text = "a.txt: 2\n",
+            .shown = "count|2|false|1|a.txt|2|1|a.txt|true\n",
+        },
+        // The rows stop at the limit; the paths and the total do not.
+        .{
+            .fields = "pattern='alpha', path='.', case='sensitive', limit=2",
+            .text = "a.txt: 1\nb.zig: 1\n" ++ cut,
+            .shown = "count|3|true|2|a.txt|1|3|deep/one/c.txt|true\n",
+        },
+    }) |case| {
+        const arena = tree.memory.allocator();
+        for ([_][]const u8{ "", ", expand='none'", ", context=1" }) |route| {
+            try tree.expect_text(case.text, try arena.print(
+                "text(grep{{{s}, count=true{s}}})",
+                .{ case.fields, route },
+            ));
+            try tree.expect_text(
+                try std.mem.concat(arena, u8, &.{ case.shown, case.text }),
+                try arena.print(
+                    "{s}text(show(grep{{{s}, count=true{s}}}))",
+                    .{ show, case.fields, route },
+                ),
+            );
+        }
+        try tree.expect_text(case.text, try arena.print(
+            "text(grep({{{s}, count=true}}, {{structured=true}}))",
+            .{case.fields},
+        ));
+    }
+    for ([_][]const u8{ "", ", expand='none'" }) |route| {
+        try tree.expect_text("No matches.", try tree.memory.allocator().print(
+            "text(grep{{pattern='omega', path='.', count=true{s}}})",
+            .{route},
+        ));
     }
     // count=false asks for the lines, which the route gives.
     try tree.expect_text(
@@ -8160,11 +8203,6 @@ test "codemode: grep count=true is refused on the native search route, which is 
         "Error: invalid grep request arguments.",
         "text(grep{pattern='alpha', path='.', count=1})",
         "text(grep{pattern='alpha', path='.', count=1, expand='none'})",
-    );
-    // The other route still counts.
-    try tree.expect_text(
-        "a.txt: 1\nb.zig: 1\ndeep/one/c.txt: 1\n",
-        "text(grep{pattern='alpha', path='.', count=true, case='sensitive'})",
     );
 }
 

@@ -2866,8 +2866,8 @@ const Matcher = struct {
 /// How grep writes its matches. `model`: the rows grouped per file with their roles and
 /// enclosing definitions (no expand). `plain`: `path:line:text` lines (expand=none or false, or
 /// a context). `definition`: the plain lines with their enclosing definitions (expand=definition
-/// or true).
-const GrepForm = enum { model, plain, definition, body };
+/// or true). `count`: one `path: N` line for each file with a match (count=true).
+const GrepForm = enum { model, plain, definition, body, count };
 
 /// The match lines that a grep with a context names the definition of.
 const NAV_TAG_HITS: u32 = 50;
@@ -3236,6 +3236,8 @@ const GrepRun = struct {
     /// The model rows show the match column.
     column: bool = false,
     rows: std.ArrayList(model_text.Hit) = .empty,
+    /// The count form: every file with a match, in the file order.
+    counts: std.ArrayList(model_text.FileCount) = .empty,
     plain: std.ArrayList(PlainLine) = .empty,
     items: std.ArrayList(GrepItem) = .empty,
     bodies: ?read_defs.GrepBodies = null,
@@ -4138,10 +4140,12 @@ pub fn grep(
         else => .model,
     };
     if (form != .plain and args.boolean("body")) form = .body;
+    // The tool's schema does not name count: grep{} of a script sends it.
+    if (args.boolean("count")) form = .count;
     // json=true with the bodies: the text is the structured result's JSON.
     const json_text = !structured_asked and form == .body and args.boolean("json");
     const structured = structured_asked or json_text;
-    const default_limit = if (structured) SHOWN_MAX else GREP_SHOWN_DEFAULT;
+    const default_limit = if (structured and form != .count) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = if (requested_limit == 0) default_limit else requested_limit;
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
@@ -4432,6 +4436,10 @@ pub fn grep(
                     switch (form) {
                         .model => try run.add_rows(scratch, searched),
                         .plain, .definition, .body => try run.add_lines(scratch, searched),
+                        .count => try run.counts.append(arena, .{
+                            .path = shown_path,
+                            .count = matched.matches.len,
+                        }),
                     }
                 },
             }
@@ -4545,7 +4553,37 @@ pub fn grep(
         switch (form) {
             .model => try run.add_rows(scratch, searched),
             .plain, .definition, .body => try run.add_lines(scratch, searched),
+            .count => try run.counts.append(arena, .{
+                .path = shown_path,
+                .count = matches.items.len,
+            }),
         }
+    }
+    if (form == .count) {
+        const counted = run.counts.items;
+        assert(counted.len == run.files);
+        const rows = counted[0..@min(counted.len, limit)];
+        var counts_text: Io.Writer.Allocating = .init(arena);
+        const w = &counts_text.writer;
+        if (run.total > 0 or !truncated)
+            model_text.grep_counts(w, rows, run.files, run.total) catch return error.OutOfMemory;
+        if (truncated) w.print(
+            "note: the search stopped at {d} files\n",
+            .{WALK_FILES_MAX},
+        ) catch return error.OutOfMemory;
+        const paths = try arena.alloc([]const u8, counted.len);
+        for (paths, counted) |*path, file| path.* = file.path;
+        return .{
+            .text = counts_text.written(),
+            .details_json = if (structured_asked) try json(arena, .{
+                .mode = form,
+                .total = run.total,
+                .truncated = truncated or rows.len < counted.len,
+                .paths = paths,
+                .rows = rows,
+            }) else backend_details,
+            .wire_details = if (structured_asked) backend_details else "",
+        };
     }
     if (run.total == 0) {
         if (truncated) return .{
@@ -4608,6 +4646,7 @@ pub fn grep(
             }
         },
         .body => if (!structured) write_grep_bodies(w, &run) catch return error.OutOfMemory,
+        .count => unreachable, // Returned above.
         .plain, .definition => {
             write_plain(w, &run, kind != .directory) catch return error.OutOfMemory;
             if (nav and run.code_hits > 0) {
@@ -4634,6 +4673,7 @@ pub fn grep(
         const shown_all = switch (form) {
             .model => run.rows.items.len >= run.total,
             .plain, .definition, .body => run.plain.items.len >= run.line_total,
+            .count => unreachable, // Returned above.
         };
         details = if (form == .body)
             try run.bodies.?.json(arena, run.outside.items)

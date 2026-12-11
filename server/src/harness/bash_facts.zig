@@ -243,6 +243,16 @@ pub const WaitPath = union(enum) {
     unexpanded: []const u8,
     /// A plain absolute path that no other word of the command names.
     literal: []const u8,
+    /// A plain relative path whose name no other word of the command has.
+    relative: Relative,
+
+    pub const Relative = struct {
+        /// The folder that a `cd DIR &&` at the start of the command enters, as its text gives
+        /// it; "": the command stays in its working folder.
+        folder: []const u8,
+        /// The path as the grep has it: it starts at `folder`.
+        path: []const u8,
+    };
 };
 
 pub const WAIT_UNEXPANDED = "Error: this wait loop greps '{s}': single quotes keep {s} as " ++
@@ -300,7 +310,7 @@ const ShellWords = struct {
 
 /// The file that the test of a wait loop reads (`until grep TEXT FILE; do sleep N; done`,
 /// `while ! grep ...`), when the loop can end only with that file. Null: the command is no such
-/// loop, or its text does not give the file.
+/// loop, or its text does not give the file or the folder that a relative path starts at.
 pub fn wait_path(command: []const u8) ?WaitPath {
     if (plain_sleeps(command) > 0) return null;
     var sleeps = false;
@@ -325,6 +335,50 @@ pub fn wait_path(command: []const u8) ?WaitPath {
         return grep_file(command, &words);
     }
     return null;
+}
+
+/// A word of a command without its quotes, when the shell takes its text as it is. Null: a
+/// variable, a pattern or a quote inside, where the shell makes the text.
+fn plain_word(word: []const u8) ?[]const u8 {
+    const quoted = word.len >= 2 and (word[0] == '\'' or word[0] == '"') and
+        word[word.len - 1] == word[0];
+    const inner = if (quoted) word[1 .. word.len - 1] else word;
+    if (std.mem.findAny(u8, inner, "'\"$`*?[]{}~\\()!") != null) return null;
+    if (!quoted and std.mem.findAny(u8, inner, SPACE) != null) return null;
+    return inner;
+}
+
+/// The folder in which the words of a command run.
+const Start = union(enum) {
+    /// No word changes the folder: the working folder of the command.
+    base,
+    /// The command starts with `cd DIR &&`, and no other word changes the folder.
+    folder: []const u8,
+    /// A word changes the folder at a place, or to a folder, that the text does not give.
+    unknown,
+};
+
+fn start_folder(command: []const u8) Start {
+    const Move = enum { cd, pushd, popd };
+    var words: ShellWords = .{ .text = command };
+    var start: Start = .base;
+    var first = true;
+    while (words.next()) |word| {
+        // `(cd DIR; ...)` changes the folder too.
+        const name = std.mem.trimStart(u8, word, "({");
+        const move = std.meta.stringToEnum(Move, name) orelse {
+            first = false;
+            continue;
+        };
+        if (!first or move != .cd or name.len != word.len) return .unknown;
+        first = false;
+        const folder = plain_word(words.next() orelse return .unknown) orelse return .unknown;
+        if (folder.len == 0 or folder[0] == '-' or ShellWords.operator(folder[0])) return .unknown;
+        const then = words.next() orelse return .unknown;
+        if (!std.mem.eql(u8, then, "&&")) return .unknown;
+        start = .{ .folder = folder };
+    }
+    return start;
 }
 
 /// The one file of a grep command whose words follow in `words`.
@@ -373,12 +427,22 @@ fn grep_file(command: []const u8, words: *ShellWords) ?WaitPath {
     if (quoted and word[0] == '\'' and std.mem.findScalar(u8, inner, '\'') == null and
         std.mem.findScalar(u8, inner, '$') != null) return .{ .unexpanded = inner };
     // A variable, a pattern or a quote inside: the shell makes the path, the text does not.
-    if (std.mem.findAny(u8, inner, "'\"$`*?[]{}~\\()!") != null) return null;
-    if (!quoted and std.mem.findAny(u8, inner, SPACE) != null) return null;
-    if (!std.fs.path.isAbsolutePosix(inner)) return null;
-    // Another word names the file: the command may make it.
-    if (std.mem.count(u8, command, inner) != 1) return null;
-    return .{ .literal = inner };
+    const path = plain_word(word) orelse return null;
+    if (std.fs.path.isAbsolutePosix(path)) {
+        // Another word names the file: the command may make it.
+        if (std.mem.count(u8, command, path) != 1) return null;
+        return .{ .literal = path };
+    }
+    // A relative path has more than one spelling: another word with the name of the file may
+    // make it.
+    const name = std.fs.path.basenamePosix(path);
+    if (name.len == 0 or std.mem.trimStart(u8, name, ".").len == 0) return null;
+    if (std.mem.count(u8, command, name) != 1) return null;
+    return switch (start_folder(command)) {
+        .unknown => null,
+        .base => .{ .relative = .{ .folder = "", .path = path } },
+        .folder => |folder| .{ .relative = .{ .folder = folder, .path = path } },
+    };
 }
 
 /// The seconds of the `sleep N` words of a command outside a loop; 0 in a loop, whose count is
@@ -754,11 +818,44 @@ test "bash facts: the file of a wait loop's grep" {
             .command = "make >/a/b.log 2>&1 & until grep -q ok /a/b.log; do sleep 1; done",
             .path = null,
         },
-        // A path the text does not give: a variable, a pattern, a relative path, two files.
+        // A relative path starts at the working folder, or at the folder of a first `cd`.
+        .{
+            .command = "until grep -q ok out.log; do sleep 1; done",
+            .path = .{ .relative = .{ .folder = "", .path = "out.log" } },
+        },
+        .{
+            .command = "cd build && until grep -q ok ./logs/out.log; do sleep 1; done",
+            .path = .{ .relative = .{ .folder = "build", .path = "./logs/out.log" } },
+        },
+        .{
+            .command = "cd \"/a/b c\" && while ! grep -q ok ../out.log; do sleep 1; done",
+            .path = .{ .relative = .{ .folder = "/a/b c", .path = "../out.log" } },
+        },
+        // Another word has the name of the file, in another spelling of its path.
+        .{
+            .command = "make >out.log 2>&1 & until grep -q ok ./out.log; do sleep 1; done",
+            .path = null,
+        },
+        .{
+            .command = "cd build && make >../out.log & until grep -q ok out.log; do sleep 1; done",
+            .path = null,
+        },
+        // A folder the text does not give: a variable, a second change, one that is not first.
+        .{ .command = "cd \"$DIR\" && until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "cd - && until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "cd build; until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "cd a && cd b && until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "pushd a && until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "(cd a && make); until grep -q ok out.log; do sleep 1; done", .path = null },
+        // A path the text does not give: a variable, a pattern, the home folder, two files.
         .{ .command = "until grep -q ok \"$LOG\"; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok $LOG/out.log; do sleep 1; done", .path = null },
         .{ .command = "until grep -q ok /a/*.log; do sleep 1; done", .path = null },
-        .{ .command = "until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok *.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok ~/out.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok ..; do sleep 1; done", .path = null },
         .{ .command = "until grep -q ok /a/b.log /a/c.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok b.log c.log; do sleep 1; done", .path = null },
         // `while grep` ends when the file is missing; a loop with no sleep is no wait.
         .{ .command = "while grep -q busy /a/b.log; do sleep 1; done", .path = null },
         .{ .command = "until grep -q ok /a/b.log; do make; done", .path = null },
@@ -773,12 +870,15 @@ test "bash facts: the file of a wait loop's grep" {
             try testing.expectEqual(null, found);
             continue;
         };
-        try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(found.?));
+        const path = found orelse return error.TestExpectedPath;
+        try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(path));
         switch (expected) {
-            inline else => |text, tag| try testing.expectEqualStrings(
-                text,
-                @field(found.?, @tagName(tag)),
-            ),
+            .unexpanded => |text| try testing.expectEqualStrings(text, path.unexpanded),
+            .literal => |text| try testing.expectEqualStrings(text, path.literal),
+            .relative => |from| {
+                try testing.expectEqualStrings(from.folder, path.relative.folder);
+                try testing.expectEqualStrings(from.path, path.relative.path);
+            },
         }
     }
 }
