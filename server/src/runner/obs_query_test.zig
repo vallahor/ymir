@@ -769,3 +769,101 @@ test "obs_query: procs sets truncated when provider exceeds bounds.rows_max" {
     try testing.expectEqual(@as(?i64, 101), cell_int(res.rows[0], "pid"));
     try testing.expectEqual(@as(?i64, 102), cell_int(res.rows[1], "pid"));
 }
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "obs_query: logs glob with regular-file static prefix fails as not a directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "not a dir\n" });
+
+    const req = try parse_json(arena,
+        \\{"from": "logs", "path": "a.txt/*.log"}
+    );
+    const res = try obs_query.execute_json(
+        io,
+        arena,
+        .{ .root_dir = tmp.dir },
+        req,
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings(
+        "obs_query: log path is not a directory: \"a.txt/*.log\"",
+        res.error_text,
+    );
+}
+
+test "obs_query: logs refuses FIFO with unsupported file type error" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    var full_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const full = try std.mem.print(&full_buf, "{s}/pipe.log", .{path_buf[0..dir_len]});
+    const fifo = try std.posix.toPosixPath(full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo, 0o600));
+
+    const req = try parse_json(arena,
+        \\{"from": "logs", "path": "pipe.log"}
+    );
+    const res = try obs_query.execute_json(
+        io,
+        arena,
+        .{ .root_dir = tmp.dir },
+        req,
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings(
+        "obs_query: log path is an unsupported file type: \"pipe.log\"",
+        res.error_text,
+    );
+}
+
+test "obs_query: logs reads symlink inside root to regular file" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "real.log",
+        .data = "2026-12-09T10:00:00Z ERROR via symlink\n",
+    });
+    try tmp.dir.symLink(io, "real.log", "link.log", .{});
+
+    const req = try parse_json(arena,
+        \\{"from": "logs", "path": "link.log"}
+    );
+    const res = try obs_query.execute_json(
+        io,
+        arena,
+        .{ .root_dir = tmp.dir },
+        req,
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), res.files_scanned);
+    try testing.expectEqual(@as(usize, 1), res.rows.len);
+    try testing.expectEqualStrings("via symlink", cell_str(res.rows[0], "msg"));
+}
