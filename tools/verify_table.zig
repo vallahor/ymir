@@ -898,7 +898,7 @@ test "verify table: each area folder selects the steps of test_impact" {
         impact.path_roots("server/src/runner/"),
     );
     try std.testing.expectEqual(
-        impact.Roots.initMany(&.{ .client, .tui, .tools }),
+        impact.Roots.initMany(&.{ .client, .tui, .ymui, .app, .gui, .tools }),
         impact.path_roots("ui/client/"),
     );
 }
