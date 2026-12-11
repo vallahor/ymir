@@ -2751,18 +2751,17 @@ const REQUEST_APPROVAL_FIELDS =
 /// Rows 13 to 21 of the 80x24 screen while the approval card is open: the card sits on the
 /// framed editor, and the server's set has no "session" or "project" decision.
 const REQUEST_APPROVAL_GRID =
-    "── Approve command ──────────────────────────────" ++
-    "───────────────────────────────\n" ++
+    "── Approve command ─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     "  Run zig build\n" ++
     "  The agent runs a build\n" ++
     "  [y] Allow once  [n] Deny  [Esc] Cancel\n" ++
     "  Enter: choose  Left/Right: move  Esc: cancel\n" ++
-    "────────────────────────────────────────" ++
-    "────────────────────────────────────────\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     ">\n" ++
-    "────────────────────────────────────────" ++
-    "────────────────────────────────────────\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage\n";
+/// 20 columns of a rule.
+const RULE_20 = "────────────────────";
 
 test "tui request approval: 80x24 card shows only available decisions; y, n, Esc respond" {
     // skip: missing test_options.ymir_tui build artifact.

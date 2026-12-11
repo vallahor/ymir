@@ -1502,9 +1502,15 @@ fn put_request_text(lines: *Lines, text: []const u8, style: Style) !void {
     for (0..REQUEST_TEXT_ROWS_MAX) |_| {
         const part = parts.next() orelse return;
         try lines.put_spaces(2, .{ .bg = bg });
-        try lines.put_run_with_wrap(.{ .bytes = part, .plain = style }, 2, "", style, bg);
+        try put_card_run(lines, part, style);
         try lines.fill_row(bg);
     }
+}
+
+/// Text on a card row: a wrapped row starts at column 2, on the card surface.
+fn put_card_run(lines: *Lines, bytes: []const u8, style: Style) !void {
+    const bg = lines.palette.surface;
+    try lines.put_run_with_wrap(.{ .bytes = bytes, .plain = style }, 2, "", style, bg);
 }
 
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
@@ -1531,7 +1537,8 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
     const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
     try lines.put_rule(label, label_style, .{ .fg = lines.palette.border_focus, .bg = bg }, bg);
     if (head.title.len > 0) {
-        try put_request_text(lines, head.title, .{ .fg = lines.palette.strong, .bg = bg, .mods = bold });
+        const title_style: Style = .{ .fg = lines.palette.strong, .bg = bg, .mods = bold };
+        try put_request_text(lines, head.title, title_style);
     }
     if (head.reason.len > 0) try put_request_text(lines, head.reason, text_style);
     if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
@@ -1575,7 +1582,7 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
         },
         .input, .editor => {
             const editor = &app.request_editor;
-            const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = .{ .bold = true } };
+            const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = bold };
             var offset: usize = 0;
             var parts = std.mem.splitScalar(u8, editor.text(), '\n');
             for (0..editor.len + 1) |index| {
@@ -1583,15 +1590,15 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
                 try lines.put(if (index == 0) "> " else "  ", accent, false);
                 if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
                     const cut = editor.cursor - offset;
-                    try lines.put_run_with_wrap(.{ .bytes = part[0..cut], .plain = text_style }, 2, "", text_style, bg);
+                    try put_card_run(lines, part[0..cut], text_style);
                     var at_cursor = lines.position();
                     if (at_cursor.x == lines.width) {
                         at_cursor = .{ .x = 2, .y = at_cursor.y + 1 };
                     }
                     cursor = at_cursor;
-                    try lines.put_run_with_wrap(.{ .bytes = part[cut..], .plain = text_style }, 2, "", text_style, bg);
+                    try put_card_run(lines, part[cut..], text_style);
                 } else {
-                    try lines.put_run_with_wrap(.{ .bytes = part, .plain = text_style }, 2, "", text_style, bg);
+                    try put_card_run(lines, part, text_style);
                 }
                 try lines.fill_row(bg);
                 offset += part.len + 1;
