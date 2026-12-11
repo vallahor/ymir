@@ -2157,6 +2157,7 @@ test "guide TR-7: HEAD move by git merge or checkout resets baseline with no cha
     const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"c.txt\"}" }};
     _ = try guide.turn(arena, context, &edit, false);
     try testing.expectEqual(phase_module.Phase.changed, guide.phase.phase);
+    try guide.ensure_print(io, cwd);
     try test_git(io, cwd, &.{ "merge", "-q", "--no-edit", "side" });
     const merge = [_]Call{.{ .name = "bash", .args = "{\"command\":\"git merge side\"}" }};
     const line2 = try guide.turn(arena, context, &merge, false);
@@ -3167,4 +3168,109 @@ test "guide: detects between-turn writes and multi-call codemode shell changes" 
     };
     _ = try g2.turn(arena, ctx, &multi_batch, false);
     try testing.expect(g2.mutated);
+}
+
+test "guide: rejects null tree_before precomputed and handles stale or null print baselines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var git_env = try tree_print.git_environment(testing.allocator, &env_map);
+    defer git_env.deinit();
+    try git_env.put("GIT_CEILING_DIRECTORIES", std.fs.path.dirname(cwd).?);
+    const tree: tree_print.Tree = .{ .io = testing.io, .cwd = cwd, .git_env = &git_env };
+    const ctx: Context = .{ .io = testing.io, .cwd = cwd };
+
+    // C1: guide.print is fresh (p0), external write happens, call arrives with tree_before=null,
+    // tree_diff=.unchanged, tree_after=null -> must reject precomputed and detect the change.
+    var g1: Guide = .init(testing.allocator);
+    defer g1.deinit();
+    g1.git_env = &git_env;
+    try g1.begin(testing.io, cwd);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ext.txt", .data = "between\n" });
+    const p1 = try tree.take(testing.allocator, .{});
+    const null_before = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = null,
+        .tree_diff = .unchanged,
+        .tree_after = null,
+    }};
+    _ = try g1.turn(arena, ctx, &null_before, false);
+    try testing.expect(g1.mutated);
+    try testing.expectEqual(p1.hash, g1.print.?.hash);
+    try testing.expect(!g1.print_stale);
+
+    // C2a: guide.print is stale after a prior edit-only turn; next single call has tree_before=p2
+    // and tree_diff=null -> must diff against calls[0].tree_before (not stale guide.print) so a
+    // clean verification command is not misattributed as a mutation.
+    var g2: Guide = .init(testing.allocator);
+    defer g2.deinit();
+    g2.git_env = &git_env;
+    try g2.begin(testing.io, cwd);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "two\n" });
+    const edit_batch = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.txt\"}" }};
+    _ = try g2.turn(arena, ctx, &edit_batch, false);
+    try testing.expect(g2.print_stale);
+    try testing.expectEqual(phase_module.Phase.changed, g2.phase.phase);
+
+    const p2 = try tree.take(testing.allocator, .{});
+    const verify_with_before = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = p2,
+        .tree_diff = null,
+        .tree_after = null,
+    }};
+    _ = try g2.turn(arena, ctx, &verify_with_before, false);
+    try testing.expectEqual(phase_module.Phase.checked, g2.phase.phase);
+    try testing.expectEqual(p2.hash, g2.print.?.hash);
+    try testing.expect(!g2.print_stale);
+
+    // C2b: guide.print is stale and call has tree_before=null, tree_diff=null -> must refresh
+    // guide.print with take() and clear print_stale without diffing against stale print.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "three\n" });
+    _ = try g2.turn(arena, ctx, &edit_batch, false);
+    try testing.expect(g2.print_stale);
+    try testing.expectEqual(phase_module.Phase.changed, g2.phase.phase);
+    const p3 = try tree.take(testing.allocator, .{});
+    const verify_no_before = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = null,
+        .tree_diff = null,
+        .tree_after = null,
+    }};
+    _ = try g2.turn(arena, ctx, &verify_no_before, false);
+    try testing.expectEqual(phase_module.Phase.checked, g2.phase.phase);
+    try testing.expectEqual(p3.hash, g2.print.?.hash);
+    try testing.expect(!g2.print_stale);
+
+    // C2c: guide.print is null, single call has tree_before=p3 and tree_diff=null while the
+    // shell wrote a file -> must diff against calls[0].tree_before and detect the mutation.
+    var g3: Guide = .init(testing.allocator);
+    defer g3.deinit();
+    g3.git_env = &git_env;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "from_shell.txt", .data = "mut\n" });
+    const p4 = try tree.take(testing.allocator, .{});
+    const null_print_call = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = p3,
+        .tree_diff = null,
+        .tree_after = null,
+    }};
+    _ = try g3.turn(arena, ctx, &null_print_call, false);
+    try testing.expect(g3.mutated);
+    try testing.expectEqual(p4.hash, g3.print.?.hash);
+    try testing.expect(!g3.print_stale);
 }

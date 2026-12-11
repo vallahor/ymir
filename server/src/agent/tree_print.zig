@@ -654,22 +654,77 @@ fn attributes_file_blocks_proof(gpa: Allocator, io: Io, path: []const u8) Alloca
     return false;
 }
 
-fn expand_tilde_path(
+fn resolve_attributes_path(
     arena: Allocator,
     tree: Tree,
     raw: []const u8,
 ) Allocator.Error!?[]const u8 {
-    if (!std.mem.startsWith(u8, raw, "~/")) return raw;
-    const home = if (tree.git_env) |env| env.get("HOME") else null;
-    const h = home orelse return null;
-    if (h.len == 0) return null;
-    return try std.fs.path.join(arena, &.{ h, raw[2..] });
+    if (raw.len > 0 and raw[0] == '~') {
+        if (!std.mem.startsWith(u8, raw, "~/")) return null;
+        const home = if (tree.git_env) |env| env.get("HOME") else null;
+        const h = home orelse return null;
+        if (h.len == 0) return null;
+        if (std.fs.path.isAbsolute(h)) {
+            return try std.fs.path.join(arena, &.{ h, raw[2..] });
+        }
+        return try std.fs.path.join(arena, &.{ tree.cwd, h, raw[2..] });
+    }
+    if (!std.fs.path.isAbsolute(raw)) {
+        return try std.fs.path.join(arena, &.{ tree.cwd, raw });
+    }
+    return raw;
+}
+
+fn canonical_config_key(arena: Allocator, raw_key: []const u8) Allocator.Error![]u8 {
+    const key = try arena.dupe(u8, raw_key);
+    const first_dot = std.mem.findScalar(u8, key, '.');
+    const last_dot = std.mem.findScalarLast(u8, key, '.');
+    if (first_dot) |f| {
+        const l = last_dot.?;
+        if (f == l) {
+            for (key) |*b| b.* = std.ascii.toLower(b.*);
+        } else {
+            for (key[0..f]) |*b| b.* = std.ascii.toLower(b.*);
+            for (key[l + 1 ..]) |*b| b.* = std.ascii.toLower(b.*);
+        }
+    } else {
+        for (key) |*b| b.* = std.ascii.toLower(b.*);
+    }
+    return key;
+}
+
+fn default_global_attributes_blocks_proof(
+    arena: Allocator,
+    gpa: Allocator,
+    tree: Tree,
+) Allocator.Error!bool {
+    const env = tree.git_env orelse return false;
+    if (env.get("XDG_CONFIG_HOME")) |xdg| {
+        if (xdg.len > 0) {
+            const path = if (std.fs.path.isAbsolute(xdg))
+                try std.fs.path.join(arena, &.{ xdg, "git", "attributes" })
+            else
+                try std.fs.path.join(arena, &.{ tree.cwd, xdg, "git", "attributes" });
+            return attributes_file_blocks_proof(gpa, tree.io, path);
+        }
+    }
+    if (env.get("HOME")) |home| {
+        if (home.len > 0) {
+            const path = if (std.fs.path.isAbsolute(home))
+                try std.fs.path.join(arena, &.{ home, ".config", "git", "attributes" })
+            else
+                try std.fs.path.join(arena, &.{ tree.cwd, home, ".config", "git", "attributes" });
+            return attributes_file_blocks_proof(gpa, tree.io, path);
+        }
+    }
+    return false;
 }
 
 fn git_config_blocks_proof(
     arena: Allocator,
     gpa: Allocator,
     tree: Tree,
+    repo_root: []const u8,
 ) Allocator.Error!bool {
     const res = try git_run.run(
         arena,
@@ -679,40 +734,54 @@ fn git_config_blocks_proof(
         &.{
             "config",
             "--get-regexp",
-            "^(core\\.autocrlf|core\\.attributesfile|filter\\.[^.]+\\.clean)$",
+            "^(core\\.autocrlf|core\\.attributesfile|filter\\..+\\.(clean|process))$",
         },
         GIT_OUTPUT_MAX,
     );
     if (res.truncated) return true;
-    if (res.code == 1) return false;
-    if (!res.success) return true;
-    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, res.output, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0) continue;
-        const space = std.mem.findScalar(u8, line, ' ');
-        const raw_key = if (space) |i| line[0..i] else line;
-        const val = if (space) |i| line[i + 1 ..] else "";
-        const key = try arena.dupe(u8, raw_key);
-        for (key) |*b| b.* = std.ascii.toLower(b.*);
-        try values.put(arena, key, val);
+    if (!res.success and res.code != 1) return true;
+    var values: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    if (res.success) {
+        var lines = std.mem.splitScalar(u8, res.output, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            const space = std.mem.findScalar(u8, line, ' ');
+            const raw_key = if (space) |i| line[0..i] else line;
+            const val: ?[]const u8 = if (space) |i| line[i + 1 ..] else null;
+            const key = try canonical_config_key(arena, raw_key);
+            try values.put(arena, key, val);
+        }
     }
+    var saw_attributesfile = false;
     var it = values.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const val = entry.value_ptr.*;
         if (std.mem.eql(u8, key, "core.autocrlf")) {
-            if (val.len > 0 and !std.ascii.eqlIgnoreCase(val, "false")) return true;
+            const v = val orelse return true;
+            if (v.len > 0 and !std.ascii.eqlIgnoreCase(v, "false")) return true;
         } else if (std.mem.eql(u8, key, "core.attributesfile")) {
-            if (val.len == 0) continue;
-            const resolved = (try expand_tilde_path(arena, tree, val)) orelse return true;
+            saw_attributesfile = true;
+            const v = val orelse return true;
+            if (v.len == 0) continue;
+            const resolved = (try resolve_attributes_path(arena, tree, v)) orelse return true;
             if (try attributes_file_blocks_proof(gpa, tree.io, resolved)) return true;
+            if (!std.fs.path.isAbsolute(v) and v[0] != '~') {
+                const root_resolved = try std.fs.path.join(arena, &.{ repo_root, v });
+                if (!std.mem.eql(u8, root_resolved, resolved)) {
+                    if (try attributes_file_blocks_proof(gpa, tree.io, root_resolved)) return true;
+                }
+            }
         } else if (std.mem.startsWith(u8, key, "filter.") and
-            std.mem.endsWith(u8, key, ".clean"))
+            (std.mem.endsWith(u8, key, ".clean") or std.mem.endsWith(u8, key, ".process")))
         {
-            if (val.len > 0) return true;
+            const v = val orelse return true;
+            if (v.len > 0) return true;
         }
+    }
+    if (!saw_attributesfile) {
+        if (try default_global_attributes_blocks_proof(arena, gpa, tree)) return true;
     }
     return false;
 }
@@ -805,7 +874,11 @@ fn index_entries_safe(
                 if (v == 0) {
                     strip_len = b & 0x7F;
                 } else {
-                    strip_len = ((strip_len + 1) << 7) | (b & 0x7F);
+                    const inc, const add_ov = @addWithOverflow(strip_len, 1);
+                    if (add_ov != 0) return false;
+                    const shifted, const shl_ov = @shlWithOverflow(inc, 7);
+                    if (shl_ov != 0) return false;
+                    strip_len = shifted | (b & 0x7F);
                 }
                 if ((b & 0x80) == 0) {
                     saw_end = true;
@@ -829,7 +902,9 @@ fn index_entries_safe(
         const ext_len = std.mem.readInt(u32, data[pos + 4 ..][0..4], .big);
         pos += 8;
         if (ext_len > end - pos) return false;
-        if (std.mem.eql(u8, sig, "link") or std.mem.eql(u8, sig, "sdir")) return false;
+        // Optional extensions begin with 'A'..'Z' per git index format; reject all mandatory
+        // (e.g. 'link', 'sdir', unknown) and malformed/zeroed extension signatures.
+        if (sig[0] < 'A' or sig[0] > 'Z') return false;
         pos += ext_len;
     }
     return pos == end;
@@ -899,7 +974,7 @@ fn proof_from_git(
 ) Allocator.Error!?Proof {
     if (parsed.unknown or !parsed.saw_oid) return null;
     const repo_root = scope.repo_root orelse return null;
-    if (try git_config_blocks_proof(arena, gpa, tree)) return null;
+    if (try git_config_blocks_proof(arena, gpa, tree, repo_root)) return null;
     const index_path = switch (index_before) {
         .present => |p| p.path,
         .absent => |path| path,
@@ -940,11 +1015,11 @@ fn proof_from_git(
             try attr_paths.append(arena, full_rel);
         }
     }
-    // Also check parent `.gitattributes` up to repo_root (covers untracked parent attributes
-    // when `tree.cwd` is a subdirectory).
+    // Always check `repo_root/.gitattributes` (covers gitignored root attributes even when
+    // `tree.cwd` is the repo root) and parent `.gitattributes` up to repo_root in subdirectories.
+    const root_attr = try std.fs.path.join(arena, &.{ repo_root, ".gitattributes" });
+    if (try attributes_file_blocks_proof(gpa, tree.io, root_attr)) return null;
     if (scope.is_subdir) {
-        const root_attr = try std.fs.path.join(arena, &.{ repo_root, ".gitattributes" });
-        if (try attributes_file_blocks_proof(gpa, tree.io, root_attr)) return null;
         var prefix = std.mem.trimEnd(u8, scope.sub_prefix, "/");
         while (prefix.len > 0) {
             const p = try std.fs.path.join(arena, &.{ repo_root, prefix, ".gitattributes" });
@@ -1719,4 +1794,195 @@ test "tree print: git_scope canonicalizes symlinked subdir and cross-repo symlin
     const p_direct = (try direct_b.proof(gpa)) orelse return error.MissingProof;
     try testing.expectEqual(p_direct, p_cross);
     try testing.expectEqual(try direct_b.take(gpa, .{}), try cross_tree.take(gpa, .{}));
+}
+
+fn build_v4_index(
+    gpa: Allocator,
+    entry_count: u32,
+    entries_body: []const u8,
+    ext_bytes: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "DIRC");
+    var v4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &v4, 4, .big);
+    try out.appendSlice(gpa, &v4);
+    var cnt: [4]u8 = undefined;
+    std.mem.writeInt(u32, &cnt, entry_count, .big);
+    try out.appendSlice(gpa, &cnt);
+    try out.appendSlice(gpa, entries_body);
+    try out.appendSlice(gpa, ext_bytes);
+    // Trailing 20-byte SHA-1 checksum placeholder.
+    try out.appendNTimes(gpa, 0, 20);
+    return out.toOwnedSlice(gpa);
+}
+
+fn append_v4_entry_header(out: *std.ArrayList(u8), gpa: Allocator, mode: u32) !void {
+    // 24 bytes stat fields, 4 bytes mode, 12 bytes uid/gid/size, 20 bytes sha1, 2 bytes flags = 62 bytes.
+    try out.appendNTimes(gpa, 0, 24);
+    var m: [4]u8 = undefined;
+    std.mem.writeInt(u32, &m, mode, .big);
+    try out.appendSlice(gpa, &m);
+    try out.appendNTimes(gpa, 0, 12 + 20 + 2);
+}
+
+test "tree print: index_entries_safe rejects v4 varint overflow and non-optional extensions" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid baseline: 1 regular entry + optional 'TREE' extension.
+    var valid_entries: std.ArrayList(u8) = .empty;
+    defer valid_entries.deinit(gpa);
+    try append_v4_entry_header(&valid_entries, gpa, 0o100644);
+    try valid_entries.appendSlice(gpa, &.{ 0x00, 'a', 0x00 });
+    const tree_ext = [_]u8{ 'T', 'R', 'E', 'E', 0, 0, 0, 0 };
+    const valid_idx = try build_v4_index(gpa, 1, valid_entries.items, &tree_ext);
+    defer gpa.free(valid_idx);
+    var attrs: std.ArrayList([]const u8) = .empty;
+    try testing.expect(try index_entries_safe(arena, valid_idx, 20, &attrs));
+
+    // Malformed v4 varint that wraps modulo 2^64 to strip_len=0 must be rejected.
+    var ov_entries: std.ArrayList(u8) = .empty;
+    defer ov_entries.deinit(gpa);
+    try append_v4_entry_header(&ov_entries, gpa, 0o100644);
+    try ov_entries.appendSlice(gpa, &.{ 0x00, 'a', 0x00 });
+    try append_v4_entry_header(&ov_entries, gpa, 0o100644);
+    try ov_entries.appendSlice(gpa, &.{
+        0x80, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xff, 0x00, 'b', 0x00,
+    });
+    const ov_idx = try build_v4_index(gpa, 2, ov_entries.items, &.{});
+    defer gpa.free(ov_idx);
+    try testing.expect(!try index_entries_safe(arena, ov_idx, 20, &attrs));
+
+    // Unknown mandatory extension ('xabc') and zeroed trailing extension bytes must be rejected.
+    const mandatory_ext = [_]u8{ 'x', 'a', 'b', 'c', 0, 0, 0, 0 };
+    const mandatory_idx = try build_v4_index(gpa, 1, valid_entries.items, &mandatory_ext);
+    defer gpa.free(mandatory_idx);
+    try testing.expect(!try index_entries_safe(arena, mandatory_idx, 20, &attrs));
+
+    const zero_ext = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const zero_idx = try build_v4_index(gpa, 1, valid_entries.items, &zero_ext);
+    defer gpa.free(zero_idx);
+    try testing.expect(!try index_entries_safe(arena, zero_idx, 20, &attrs));
+}
+
+test "tree print: proof blocks on global attributes, valueless autocrlf, dotted/process filters, relative/tilde attributesfile, and gitignored root .gitattributes" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const make_repo = struct {
+        fn call(tio: Io, alloc: Allocator, base: []const u8, name: []const u8) ![]u8 {
+            const dir = try std.fs.path.join(alloc, &.{ base, name });
+            errdefer alloc.free(dir);
+            try Io.Dir.cwd().createDirPath(tio, dir);
+            try run_git(tio, dir, &.{ "init", "-q" });
+            const f = try std.fs.path.join(alloc, &.{ dir, "a.txt" });
+            defer alloc.free(f);
+            try Io.Dir.cwd().writeFile(tio, .{ .sub_path = f, .data = "one\n" });
+            try run_git(tio, dir, &.{ "add", "a.txt" });
+            try run_git(tio, dir, &.{ "commit", "-qm", "init" });
+            return dir;
+        }
+    }.call;
+
+    const repo = make_repo(io, gpa, root, "repo") catch return error.SkipZigTest;
+    defer gpa.free(repo);
+    const home_dir = try std.fs.path.join(gpa, &.{ root, "fake_home" });
+    defer gpa.free(home_dir);
+    try Io.Dir.cwd().createDirPath(io, home_dir);
+    const xdg_dir = try std.fs.path.join(gpa, &.{ root, "fake_xdg" });
+    defer gpa.free(xdg_dir);
+    try Io.Dir.cwd().createDirPath(io, xdg_dir);
+
+    var env_map = try testing.environ.createMap(gpa);
+    defer env_map.deinit();
+    var git_env = try git_environment(gpa, &env_map);
+    defer git_env.deinit();
+    try git_env.put("HOME", home_dir);
+    try git_env.put("XDG_CONFIG_HOME", xdg_dir);
+    try git_env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try git_env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+
+    const tree: Tree = .{ .io = io, .cwd = repo, .git_env = &git_env };
+    try testing.expect((try tree.proof(gpa)) != null);
+
+    // B1a: core.attributesfile unset -> $XDG_CONFIG_HOME/git/attributes blocks proof.
+    const xdg_git = try std.fs.path.join(gpa, &.{ xdg_dir, "git" });
+    defer gpa.free(xdg_git);
+    try Io.Dir.cwd().createDirPath(io, xdg_git);
+    const xdg_attr = try std.fs.path.join(gpa, &.{ xdg_git, "attributes" });
+    defer gpa.free(xdg_attr);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = xdg_attr, .data = "* text=auto\n" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try Io.Dir.cwd().deleteFile(io, xdg_attr);
+
+    // B1c: unreadable/non-regular $XDG_CONFIG_HOME/git/attributes fails closed.
+    try Io.Dir.cwd().createDirPath(io, xdg_attr);
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try Io.Dir.cwd().deleteDir(io, xdg_attr);
+
+    // B1b: XDG_CONFIG_HOME unset -> $HOME/.config/git/attributes blocks proof.
+    _ = git_env.swapRemove("XDG_CONFIG_HOME");
+    const home_git = try std.fs.path.join(gpa, &.{ home_dir, ".config", "git" });
+    defer gpa.free(home_git);
+    try Io.Dir.cwd().createDirPath(io, home_git);
+    const home_attr = try std.fs.path.join(gpa, &.{ home_git, "attributes" });
+    defer gpa.free(home_attr);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = home_attr, .data = "* eol=lf\n" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try Io.Dir.cwd().deleteFile(io, home_attr);
+    try testing.expect((try tree.proof(gpa)) != null);
+
+    // B2: valueless `core.autocrlf` in .git/config means true -> blocks proof.
+    const git_cfg = try std.fs.path.join(gpa, &.{ repo, ".git", "config" });
+    defer gpa.free(git_cfg);
+    const orig_cfg = try Io.Dir.cwd().readFileAlloc(io, git_cfg, gpa, .limited(1 << 20));
+    defer gpa.free(orig_cfg);
+    const with_valueless = try std.fmt.allocPrint(gpa, "{s}\n[core]\n\tautocrlf\n", .{orig_cfg});
+    defer gpa.free(with_valueless);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = git_cfg, .data = with_valueless });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = git_cfg, .data = orig_cfg });
+    try testing.expect((try tree.proof(gpa)) != null);
+
+    // B3a: dotted filter name `filter.my.tool.clean` -> blocks proof.
+    try run_git(io, repo, &.{ "config", "filter.my.tool.clean", "cat" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try run_git(io, repo, &.{ "config", "--unset", "filter.my.tool.clean" });
+
+    // B3b: process filter `filter.lfs.process` -> blocks proof.
+    try run_git(io, repo, &.{ "config", "filter.lfs.process", "git-lfs filter-process" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try run_git(io, repo, &.{ "config", "--unset", "filter.lfs.process" });
+    try testing.expect((try tree.proof(gpa)) != null);
+
+    // B4a: relative core.attributesfile resolves against tree.cwd -> blocks proof.
+    const rel_attr = try std.fs.path.join(gpa, &.{ repo, "local.attrs" });
+    defer gpa.free(rel_attr);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = rel_attr, .data = "* text=auto\n" });
+    try run_git(io, repo, &.{ "config", "core.attributesfile", "local.attrs" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try Io.Dir.cwd().deleteFile(io, rel_attr);
+
+    // B4b: `~user/...` core.attributesfile -> unresolvable, fails closed.
+    try run_git(io, repo, &.{ "config", "core.attributesfile", "~otheruser/gitattributes" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
+    try run_git(io, repo, &.{ "config", "--unset", "core.attributesfile" });
+    try testing.expect((try tree.proof(gpa)) != null);
+
+    // B5: gitignored root `.gitattributes` when cwd is repo_root -> blocks proof.
+    const exclude_path = try std.fs.path.join(gpa, &.{ repo, ".git", "info", "exclude" });
+    defer gpa.free(exclude_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = exclude_path, .data = ".gitattributes\n" });
+    const root_attr = try std.fs.path.join(gpa, &.{ repo, ".gitattributes" });
+    defer gpa.free(root_attr);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = root_attr, .data = "* text=auto\n" });
+    try testing.expectEqual(@as(?Proof, null), try tree.proof(gpa));
 }

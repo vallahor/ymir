@@ -371,11 +371,8 @@ pub fn turn(
             if (calls[0].tree_after == null and d != .unchanged and !has_mutation) break :blk null;
             if (guide.print) |prev| {
                 if (!guide.print_stale) {
-                    if (calls[0].tree_before) |before| {
-                        if (!prints_equal(before, prev)) break :blk null;
-                    } else if (!(d == .unchanged and calls[0].tree_after == null)) {
-                        break :blk null;
-                    }
+                    const before = calls[0].tree_before orelse break :blk null;
+                    if (!prints_equal(before, prev)) break :blk null;
                 }
             }
             break :blk .{ .diff = d, .after = calls[0].tree_after };
@@ -400,15 +397,28 @@ pub fn turn(
             } else if (has_mutation or res.diff != .unchanged) {
                 guide.print_stale = true;
             }
-        } else if (guide.print) |before| {
-            const res = try guide.tree(context.io, context.cwd).diff_print(guide.gpa, before);
-            if (try shell_change_diff(&ops, arena, before.git, res.diff)) {
-                state.reset_baseline();
-                guide.mutated = false;
-                guide.failed = false;
+        } else {
+            const diff_baseline: ?tree_print.Print = if (guide.print != null and !guide.print_stale)
+                guide.print
+            else if (calls.len == 1)
+                calls[0].tree_before
+            else
+                null;
+            if (diff_baseline) |before| {
+                if (context.cwd.len > 0) {
+                    const res = try guide.tree(context.io, context.cwd).diff_print(guide.gpa, before);
+                    if (try shell_change_diff(&ops, arena, before.git, res.diff)) {
+                        state.reset_baseline();
+                        guide.mutated = false;
+                        guide.failed = false;
+                    }
+                    guide.print = res.print;
+                    guide.print_stale = false;
+                }
+            } else if (context.cwd.len > 0) {
+                guide.print = try guide.tree(context.io, context.cwd).take(guide.gpa, .{});
+                guide.print_stale = false;
             }
-            guide.print = res.print;
-            guide.print_stale = false;
         }
     } else if (has_mutation) {
         guide.print_stale = true;
