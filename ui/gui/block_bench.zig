@@ -118,7 +118,6 @@ const Bench = struct {
             .events = renderer.events(),
             .now_ms = renderer.now_ms(),
         });
-        bench.digest = digest_of(&frame_value);
         if (images.len > 0) {
             bench.commands.clearRetainingCapacity();
             try bench.commands.appendSlice(bench.gpa, frame_value.commands);
@@ -138,6 +137,7 @@ const Bench = struct {
             }
             frame_value.commands = bench.commands.items;
         }
+        bench.digest = digest_of(renderer, &frame_value);
         try renderer.end_frame(&frame_value);
         parts.set(.draw, lap(io, &start));
         _ = composer_image.open(app, renderer);
@@ -232,8 +232,9 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-/// The boxes, layers, kinds and texts of `frame`'s commands.
-fn digest_of(frame: *const ymui.Frame) u64 {
+/// The boxes, layers, kinds, texts and image sizes of `frame`'s commands. An image id is not
+/// in it: the loads that end first get the first ids.
+fn digest_of(renderer: *const Renderer, frame: *const ymui.Frame) u64 {
     var hasher: std.hash.Wyhash = .init(0);
     for (frame.commands) |command| {
         const box = [4]f32{ command.box.x, command.box.y, command.box.width, command.box.height };
@@ -242,6 +243,10 @@ fn digest_of(frame: *const ymui.Frame) u64 {
         hasher.update(@tagName(command.kind));
         switch (command.kind) {
             .text => |text| hasher.update(frame.bytes(text.text)),
+            .image => |image| if (image.source) |source| {
+                const size = renderer.image_size(source) orelse continue;
+                hasher.update(std.mem.asBytes(&[2]f32{ size.width, size.height }));
+            },
             else => {},
         }
     }
