@@ -27,6 +27,7 @@ test {
     _ = @import("cache_target_test.zig");
     _ = @import("cache_image_test.zig");
     _ = @import("glyph_batch_test.zig");
+    _ = @import("replay_bins_test.zig");
     _ = @import("cache_coverage_test.zig");
     _ = @import("cache_mutations.zig");
     _ = @import("window_test.zig");

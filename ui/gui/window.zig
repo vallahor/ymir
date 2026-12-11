@@ -81,6 +81,10 @@ pub const PaintStats = struct {
     total_tiles: u32 = 0,
     replay_fills: u32 = 0,
     replay_images: u32 = 0,
+    /// Rectangles of dirty pixels that were cleared and painted again.
+    replay_regions: u32 = 0,
+    /// Paint operations that the replay of those rectangles looked at.
+    replay_visits: u64 = 0,
     replay_bounds: ?PixelRect = null,
     composites: u32 = 0,
     /// Pixels copied into dirty destinations instead of cleared and painted.
@@ -133,6 +137,8 @@ pub const Renderer = struct {
     scratch_width: i32 = 0,
     scratch_height: i32 = 0,
     primitives: replay.List,
+    /// The dirty rectangles of a cached frame and the primitives that touch each one.
+    bins: replay.Bins,
     cached_generation: u32 = 0,
     cached_coverage_generation: u64 = 0,
     last_paint: PaintStats = .{},
@@ -262,12 +268,15 @@ pub const Renderer = struct {
         errdefer para_cache.deinit(gpa);
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
+        var bins: replay.Bins = undefined;
         var cells: scroll.Cache = undefined;
         if (options.paint_mode == .cached) {
             grid = try .init(gpa);
             errdefer grid.deinit(gpa);
             cells = try .init(gpa);
             errdefer cells.deinit(gpa);
+            bins = try .init(gpa);
+            errdefer bins.deinit(gpa);
             primitives = try .init(gpa);
         }
         r.* = .{
@@ -275,6 +284,7 @@ pub const Renderer = struct {
             .grid = grid,
             .cells = cells,
             .primitives = primitives,
+            .bins = bins,
             .para_cache = para_cache,
             .placed_runs = placed_runs,
             .gpa = gpa,
@@ -360,6 +370,7 @@ pub const Renderer = struct {
         if (r.paint_mode == .cached) {
             r.invalidate_target();
             r.primitives.deinit();
+            r.bins.deinit(r.gpa);
             r.grid.deinit(r.gpa);
             r.cells.deinit(r.gpa);
         }
@@ -789,11 +800,17 @@ pub const Renderer = struct {
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
             try b.clip(null);
-            if (result.dirty_count == result.total_count and copied == null) {
-                r.last_paint.repaint_pixels = pixel_count(view);
-                try b.clear(background);
-                try replay.replay(&r.primitives, b, view, &r.last_paint);
-            } else try r.update_dirty(b, background, copied);
+            const whole = result.dirty_count == result.total_count and copied == null;
+            if (!r.bins.reset(@intCast(height), damage.TILE_SIZE)) return r.give_up(b);
+            const binned = if (whole) r.bins.add(view) else try r.copy_dirty(copied);
+            if (!binned or !r.bins.fill(&r.primitives)) return r.give_up(b);
+            if (whole) try b.clear(background);
+            for (r.bins.regions(), 0..) |region, index| {
+                if (!whole) try b.clear_part(region, background);
+                const ops = r.bins.ops(@intCast(index));
+                try replay.replay(&r.primitives, b, region, ops, &r.last_paint);
+                r.last_paint.repaint_pixels += pixel_count(region);
+            }
         }
         try r.grid.submit(result, b);
         r.cached_generation = r.measure_state.generation;
@@ -866,7 +883,19 @@ pub const Renderer = struct {
         return .{ .source = source };
     }
 
-    fn update_dirty(r: *Renderer, b: *Backend, background: Rgba, copied: ?Copy) Error!void {
+    /// Too many dirty rectangles for the bins: paint the whole frame on the output and keep
+    /// no comparison base. The copies already in the target are stale.
+    fn give_up(r: *Renderer, b: *Backend) Error!bool {
+        r.grid.invalidate();
+        r.cells.invalidate();
+        r.last_paint.fallback = true;
+        try b.restore_output();
+        return false;
+    }
+
+    /// Copy the reusable scroll pixels of the dirty tiles and add the rest to the bins.
+    /// False at the limit of the bins.
+    fn copy_dirty(r: *Renderer, copied: ?Copy) Error!bool {
         for (0..r.grid.rows) |row| {
             const tile_y: u32 = @intCast(row);
             const first = r.grid.tile_rect(0, tile_y);
@@ -912,17 +941,14 @@ pub const Renderer = struct {
                             )) return sdl_error("restore scroll pixels");
                             r.last_paint.scroll_pixels += pixel_count(dst);
                             r.last_paint.scroll_copies += 1;
-                        } else {
-                            try b.clear_part(dst, background);
-                            try replay.replay(&r.primitives, b, dst, &r.last_paint);
-                            r.last_paint.repaint_pixels += pixel_count(dst);
-                        }
+                        } else if (!r.bins.add(dst)) return false;
                         dst.x = edge;
                     }
                 }
                 top = end;
             }
         }
+        return true;
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.

@@ -190,30 +190,205 @@ fn crop(source: Area, target: Rect, ink: Rect) Area {
     };
 }
 
+/// The most dirty rectangles of one frame.
+pub const REGION_COUNT_MAX = 4 * 1024;
+/// The most (rectangle, operation) pairs of one frame.
+pub const ENTRY_COUNT_MAX = 128 * 1024;
+/// The most (band, rectangle) links of one frame.
+const LINK_COUNT_MAX = 16 * 1024;
+/// The most bands of one view: 64 Ki pixels high with 64 pixel bands.
+const BAND_COUNT_MAX = 1024;
+const NONE = std.math.maxInt(u32);
+
+const Link = struct { region: u32, next: u32 };
+
+const BinStorage = struct {
+    regions: [REGION_COUNT_MAX]Rect,
+    /// The first entry of each rectangle; the last item ends the entries of the last one.
+    starts: [REGION_COUNT_MAX + 1]u32,
+    /// The last operation that was counted or placed for each rectangle.
+    marks: [REGION_COUNT_MAX]u32,
+    cursors: [REGION_COUNT_MAX]u32,
+    entries: [ENTRY_COUNT_MAX]u32,
+    links: [LINK_COUNT_MAX]Link,
+    heads: [BAND_COUNT_MAX]u32,
+};
+
+/// Disjoint dirty rectangles and, for each one, the operations of a list that touch it,
+/// in paint order. A rectangle that continues the columns of the rectangle just above it
+/// joins it. Each band of rows lists the rectangles in it, so an operation only tests the
+/// rectangles of its own bands.
+pub const Bins = struct {
+    storage: *BinStorage,
+    band: u32 = 1,
+    band_count: u32 = 0,
+    region_count: u32 = 0,
+    link_count: u32 = 0,
+
+    pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Bins {
+        return .{ .storage = try gpa.create(BinStorage) };
+    }
+
+    pub fn deinit(bins: *Bins, gpa: std.mem.Allocator) void {
+        gpa.destroy(bins.storage);
+        bins.* = undefined;
+    }
+
+    /// False when the view has more bands than the limit.
+    pub fn reset(bins: *Bins, height: u32, band: u32) bool {
+        std.debug.assert(band > 0);
+        const band_count = @divFloor(height + band - 1, band);
+        if (band_count > BAND_COUNT_MAX) return false;
+        bins.band = band;
+        bins.band_count = band_count;
+        bins.region_count = 0;
+        bins.link_count = 0;
+        @memset(bins.storage.heads[0..band_count], NONE);
+        return true;
+    }
+
+    /// False at the limit of rectangles or links.
+    pub fn add(bins: *Bins, rect: Rect) bool {
+        std.debug.assert(!rect.is_empty());
+        std.debug.assert(rect.y >= 0);
+        const s = bins.storage;
+        const top: u32 = @intCast(rect.y);
+        const last = bins.band_of(top + @as(u32, @intCast(rect.height)) - 1);
+        var first = bins.band_of(top);
+        const joined: ?u32 = if (top == 0) null else bins.above(rect);
+        const region = joined orelse region: {
+            if (bins.region_count == REGION_COUNT_MAX) return false;
+            const index = bins.region_count;
+            s.regions[index] = rect;
+            bins.region_count += 1;
+            break :region index;
+        };
+        if (joined) |index| {
+            s.regions[index].height += rect.height;
+            // The band of the row above already lists the joined rectangle.
+            if (bins.band_of(top - 1) == first) first += 1;
+        }
+        var band = first;
+        while (band <= last) : (band += 1) {
+            if (bins.link_count == LINK_COUNT_MAX) return false;
+            s.links[bins.link_count] = .{ .region = region, .next = s.heads[band] };
+            s.heads[band] = bins.link_count;
+            bins.link_count += 1;
+        }
+        return true;
+    }
+
+    /// The rectangle with the columns of `rect` that ends on the row above it.
+    fn above(bins: *const Bins, rect: Rect) ?u32 {
+        const s = bins.storage;
+        var link = s.heads[bins.band_of(@as(u32, @intCast(rect.y)) - 1)];
+        while (link != NONE) : (link = s.links[link].next) {
+            const other = s.regions[s.links[link].region];
+            if (other.x == rect.x and other.width == rect.width and
+                other.y + other.height == rect.y) return s.links[link].region;
+        }
+        return null;
+    }
+
+    fn band_of(bins: *const Bins, y: u32) u32 {
+        const band = @divFloor(y, bins.band);
+        std.debug.assert(band < bins.band_count);
+        return band;
+    }
+
+    /// Place each operation of `list` in the rectangles it touches. False at the limit of
+    /// entries.
+    pub fn fill(bins: *Bins, list: *const List) bool {
+        const s = bins.storage;
+        const count = bins.region_count;
+        @memset(s.marks[0..count], NONE);
+        @memset(s.starts[0 .. count + 1], 0);
+        bins.place(list, .count);
+        var total: u32 = 0;
+        for (s.starts[0 .. count + 1], 0..) |*start, index| {
+            const size = start.*;
+            start.* = total;
+            if (index < count) s.cursors[index] = total;
+            total += size;
+            if (total > ENTRY_COUNT_MAX) return false;
+        }
+        @memset(s.marks[0..count], NONE);
+        bins.place(list, .write);
+        return true;
+    }
+
+    const Pass = enum { count, write };
+
+    fn place(bins: *Bins, list: *const List, comptime pass: Pass) void {
+        const s = bins.storage;
+        for (list.storage.ink[0..list.op_count], 0..) |ink, index| {
+            const op: u32 = @intCast(index);
+            std.debug.assert(!ink.is_empty() and ink.y >= 0);
+            const top: u32 = @intCast(ink.y);
+            const bottom = @min(top + @as(u32, @intCast(ink.height)), bins.band_count * bins.band);
+            if (top >= bottom) continue;
+            for (bins.band_of(top)..bins.band_of(bottom - 1) + 1) |band| {
+                var link = s.heads[band];
+                while (link != NONE) : (link = s.links[link].next) {
+                    const region = s.links[link].region;
+                    if (s.marks[region] == op) continue;
+                    if (ink.intersect(s.regions[region]).is_empty()) continue;
+                    s.marks[region] = op;
+                    switch (pass) {
+                        .count => s.starts[region] += 1,
+                        .write => {
+                            s.entries[s.cursors[region]] = op;
+                            s.cursors[region] += 1;
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn regions(bins: *const Bins) []const Rect {
+        return bins.storage.regions[0..bins.region_count];
+    }
+
+    /// The operations that touch rectangle `index`, in paint order; valid after `fill`.
+    pub fn ops(bins: *const Bins, index: u32) []const u32 {
+        std.debug.assert(index < bins.region_count);
+        const s = bins.storage;
+        return s.entries[s.starts[index]..s.starts[index + 1]];
+    }
+};
+
 pub const Stats = struct {
     replay_bounds: ?Rect = null,
     replay_fills: u32 = 0,
     replay_images: u32 = 0,
+    replay_regions: u32 = 0,
+    replay_visits: u64 = 0,
 };
 
-/// Replay fills, images, analytic shadows and source images. Stats accumulate across all regions of a frame.
+/// Replay fills, images, analytic shadows and source images. Stats accumulate across all
+/// regions of a frame. `ops` are the operations that touch `region`, in paint order (`Bins`).
 /// Each backend call receives the exact intersection; no renderer clip state is needed.
 pub fn replay(
     list: *const List,
     backend: anytype,
     region: Rect,
+    ops: []const u32,
     stats: anytype,
 ) @TypeOf(backend.*).Error!void {
     std.debug.assert(!list.overflow);
     const s = list.storage;
+    stats.replay_regions += 1;
+    stats.replay_visits += ops.len;
     // Consecutive atlas images of one color (the glyphs of a text run) draw in one call.
     const batch = @hasDecl(@TypeOf(backend.*), "glyphs");
     var glyphs: [paint.GLYPH_BATCH_MAX]paint.Glyph = undefined;
     var glyph_count: u32 = 0;
     var glyph_rgba: Rgba = .{};
-    for (s.ink[0..list.op_count], 0..) |ink, i| {
+    for (ops) |i| {
+        const ink = s.ink[i];
         const hit = ink.intersect(region);
-        if (hit.is_empty()) continue;
+        std.debug.assert(!hit.is_empty());
         if (batch and glyph_count > 0) {
             const joins = s.primitive[i] == .image and std.meta.eql(s.rgba[i], glyph_rgba) and
                 glyph_count < glyphs.len;
@@ -302,13 +477,45 @@ test "gui replay: crop an atlas image at the viewport, clip and dirty region" {
     }, color);
     list.add_fill(.{ .x = 4, .y = 2, .width = 1, .height = 1 }, color);
     try std.testing.expectEqual(3, list.op_count);
+    var bins: Bins = try .init(std.testing.allocator);
+    defer bins.deinit(std.testing.allocator);
+    try std.testing.expect(bins.reset(20, 8));
+    try std.testing.expect(bins.add(region));
+    try std.testing.expect(bins.fill(&list));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, bins.ops(0));
     var b: Backend = .{};
     var stats: Stats = .{};
-    try replay(&list, &b, region, &stats);
+    try replay(&list, &b, region, bins.ops(0), &stats);
     try std.testing.expectEqual(2, b.calls);
     try std.testing.expectEqual(Stats{
         .replay_bounds = region,
         .replay_fills = 1,
         .replay_images = 1,
+        .replay_regions = 1,
+        .replay_visits = 2,
     }, stats);
+}
+
+test "gui replay: bins join a rectangle to the one above and list each operation once" {
+    const view: Rect = .{ .x = 0, .y = 0, .width = 40, .height = 40 };
+    var list = try List.init(std.testing.allocator);
+    defer list.deinit();
+    list.reset(view);
+    list.add_fill(view, .{ .a = 255 });
+    list.add_fill(.{ .x = 30, .y = 30, .width = 4, .height = 4 }, .{ .a = 255 });
+    list.add_fill(.{ .x = 2, .y = 2, .width = 4, .height = 20 }, .{ .a = 255 });
+    var bins: Bins = try .init(std.testing.allocator);
+    defer bins.deinit(std.testing.allocator);
+    try std.testing.expect(bins.reset(40, 10));
+    // Two rows of the same columns join; the band of the second row is linked once.
+    try std.testing.expect(bins.add(.{ .x = 0, .y = 0, .width = 10, .height = 10 }));
+    try std.testing.expect(bins.add(.{ .x = 0, .y = 10, .width = 10, .height = 5 }));
+    try std.testing.expect(bins.add(.{ .x = 0, .y = 15, .width = 10, .height = 5 }));
+    try std.testing.expect(bins.add(.{ .x = 30, .y = 30, .width = 10, .height = 10 }));
+    try std.testing.expectEqual(2, bins.regions().len);
+    const joined: Rect = .{ .x = 0, .y = 0, .width = 10, .height = 20 };
+    try std.testing.expectEqual(joined, bins.regions()[0]);
+    try std.testing.expect(bins.fill(&list));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, bins.ops(0));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, bins.ops(1));
 }
