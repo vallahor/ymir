@@ -308,7 +308,7 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
 
 /// A folder picked while the host is away joins the saved projects and the sidebar, as the
 /// reference lists a picked folder with no host call (src/gui/app_palette.odin:176-181,
-/// unhide_project). Its sessions load at the next attach (`load_project_groups`).
+/// unhide_project). Its sessions load at the next attach (`fetch_project_groups`).
 pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = ymir_client.discover.real_folder(io, path, &buffer) catch |err| {
@@ -390,63 +390,92 @@ pub fn start_sessions(
         );
 }
 
-/// The sessions of every saved project but the app's folder, each in its own sidebar group
-/// (src/gui/app_project_list.odin:17-31, src/gui/app_subagents.odin:936-945): one
-/// `project/sessions` call each. A folder that is gone is left out; a folder the host refuses as
-/// not a project folder (for example `/` or `$HOME` persisted from an earlier bare launch) is
-/// pruned silently; any other failure is a notice and the rest load. It comes before
-/// `install_sessions`, which sets the app's group cursor.
-pub fn load_project_groups(app: *App, client: *Client, arena: Allocator) LinkError!void {
-    if (!client.serves(.@"project/sessions")) return;
-    var index: usize = 0;
-    while (index < app.ui_state.projects.items.len) {
-        const root = app.ui_state.projects.items[index];
-        if (std.mem.eql(u8, root, app.project_root())) {
-            index += 1;
-            continue;
-        }
+/// The sessions of one saved project, fetched off the frame thread at an attach.
+pub const GroupFetch = struct {
+    root: []const u8,
+    outcome: Outcome,
+
+    pub const Outcome = union(enum) {
+        /// The folder is gone: its group is left out.
+        gone,
+        /// The host refused the folder as a project folder: it leaves the saved list.
+        refused,
+        listed: []const wire.SessionSummary,
+        /// Another failure: a notice, or the lost link; `remote` is the host's error reply.
+        failed: struct { err: ymir_client.client.Error, remote: ymir_client.client.RemoteError },
+    };
+};
+
+/// The saved projects but the app's folder, copied for `fetch_project_groups`. The frame
+/// thread calls it, before the attach task starts.
+pub fn saved_project_roots(app: *const App, arena: Allocator) Allocator.Error![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.ensureTotalCapacity(arena, app.ui_state.projects.items.len);
+    for (app.ui_state.projects.items) |root| {
+        if (std.mem.eql(u8, root, app.project_root())) continue;
+        roots.appendAssumeCapacity(try arena.dupe(u8, root));
+    }
+    return roots.items;
+}
+
+/// One `project/sessions` call for each of `roots` (src/gui/app_project_list.odin:17-31,
+/// src/gui/app_subagents.odin:936-945). It does not touch the app, so the attach task calls
+/// it; `install_project_groups` shows the result. A lost link ends the fetch.
+pub fn fetch_project_groups(
+    client: *Client,
+    arena: Allocator,
+    roots: []const []const u8,
+) Allocator.Error![]const GroupFetch {
+    if (!client.serves(.@"project/sessions")) return &.{};
+    const fetched = try arena.alloc(GroupFetch, roots.len);
+    for (roots, fetched, 0..) |root, *group, index| {
+        group.root = root;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         _ = ymir_client.discover.real_folder(client.io, root, &buffer) catch {
-            index += 1;
+            group.outcome = .gone;
             continue;
         };
         const page = SESSIONS_PAGE;
         const listed = project_sessions(client, arena, .{ .root = root }, page, null) catch |err| {
             if (err == error.Remote and client.last_error.kind == .invalid_params) {
-                _ = state_file.remove_project(app.gpa, &app.ui_state, root);
+                group.outcome = .refused;
                 continue;
             }
-            try report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-            index += 1;
-            continue;
+            group.outcome = .{ .failed = .{ .err = err, .remote = client.last_error } };
+            switch (err) {
+                error.Closed, error.NotConnected => return fetched[0 .. index + 1],
+                else => continue,
+            }
         };
-        const group = sidebar.add_project_group(app, root) catch |err|
-            return report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-        app.set_project_sessions(listed.sessions, group) catch |err|
-            try report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-        index += 1;
+        group.outcome = .{ .listed = listed.sessions };
     }
+    return fetched;
+}
+
+/// Each fetched project in its own sidebar group. A folder that is gone is left out; a folder
+/// the host refused as not a project folder (for example `/` or `$HOME` persisted from an
+/// earlier bare launch) is pruned silently; any other failure is a notice and the rest load.
+/// It comes before `install_sessions`, which sets the app's group cursor.
+pub fn install_project_groups(app: *App, fetched: []const GroupFetch) LinkError!void {
+    const action: ReportAction = .{ .method = .@"project/sessions" };
+    for (fetched) |group| switch (group.outcome) {
+        .gone => {},
+        .refused => _ = state_file.remove_project(app.gpa, &app.ui_state, group.root),
+        .failed => |failed| try report_from(
+            app,
+            &failed.remote,
+            .background,
+            .project,
+            action,
+            failed.err,
+        ),
+        .listed => |sessions| {
+            const index = sidebar.add_project_group(app, group.root) catch |err|
+                return report_from(app, &.{}, .background, .project, action, err);
+            app.set_project_sessions(sessions, index) catch |err|
+                try report_from(app, &.{}, .background, .project, action, err);
+        },
+    };
 }
 
 /// Read project launch settings and resolve a saved model's live display name.
@@ -750,6 +779,18 @@ pub fn report_with(
     action: ReportAction,
     err: Error,
 ) LinkError!void {
+    return report_from(app, &client.last_error, class, origin, action, err);
+}
+
+/// `report_with` for a failure that came before: `remote` is the error reply it got.
+fn report_from(
+    app: *App,
+    remote: *const ymir_client.client.RemoteError,
+    class: ReportClass,
+    origin: ReportOrigin,
+    action: ReportAction,
+    err: Error,
+) LinkError!void {
     switch (err) {
         error.Closed, error.NotConnected => |lost| return lost,
         error.QueueSessionsFull => {
@@ -774,7 +815,7 @@ pub fn report_with(
         .user_action => "action",
     };
     const debug_action: []const u8 = switch (err) {
-        error.Remote => if (client.last_error.method) |called|
+        error.Remote => if (remote.method) |called|
             @tagName(called)
         else
             action.debug_name(),
@@ -783,7 +824,7 @@ pub fn report_with(
     switch (err) {
         error.Remote => std.log.warn(
             "link: {s} {s} failed ({s}:{s}): {s}",
-            .{ class_name, debug_action, origin_kind, origin_id, client.last_error.message() },
+            .{ class_name, debug_action, origin_kind, origin_id, remote.message() },
         ),
         else => std.log.warn(
             "link: {s} {s} failed ({s}:{s}): {t}",
@@ -800,7 +841,7 @@ pub fn report_with(
             error.Remote => app.composer.set_notice(
                 .failure,
                 "{s}{s} failed: {s}",
-                .{ subagent_prefix, debug_action, client.last_error.message() },
+                .{ subagent_prefix, debug_action, remote.message() },
             ),
             else => |other| app.composer.set_notice(
                 .failure,
@@ -810,7 +851,7 @@ pub fn report_with(
         },
         .release => switch (err) {
             error.Remote => {
-                const msg = client.last_error.message();
+                const msg = remote.message();
                 const reason = if (msg.len > 0) msg else "request refused";
                 app.composer.set_notice(
                     .failure,
