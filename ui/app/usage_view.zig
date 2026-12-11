@@ -96,7 +96,7 @@ pub fn draw(
         // Keep the card under the pointer while its link captures a press. Route in
         // the card's layer so its own occluder does not close the card before the click.
         card.layer = CARD_LAYER;
-        break :hovering ctx.match_point(ctx.pointer, card) == .yes;
+        break :hovering ctx.pointer_match(card) == .yes;
     };
     const hovering = ctx.support_hover and (hit.hovered or hovering_card);
     if (!hovering) view.suppress_hover = false;

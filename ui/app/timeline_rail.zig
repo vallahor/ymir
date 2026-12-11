@@ -146,14 +146,13 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
     const interaction = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     const free = ctx.capture == .none or ctx.capture == id;
     const over_card = free and rail.active > 0 and rail.active <= n and
-        if (rail.card) |card| card.contains(ctx.pointer) else false;
-    const over_nav = show_nav and
-        (prev_box.contains(ctx.pointer) or next_box.contains(ctx.pointer));
-    const in_hit = free and !over_card and !over_nav and hit.contains(ctx.pointer);
+        if (rail.card) |card| ctx.pointer_in(card) else false;
+    const over_nav = show_nav and (ctx.pointer_in(prev_box) or ctx.pointer_in(next_box));
+    const in_hit = free and !over_card and !over_nav and ctx.pointer_in(hit);
     const act: ?u32 = if (over_card)
         rail.active - 1
     else if (in_hit)
-        hover(ctx.pointer.y, box.y, h, n, m)
+        hover(ctx.pointer_tracked(hit).y, box.y, h, n, m)
     else
         null;
 

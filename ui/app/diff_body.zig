@@ -569,20 +569,21 @@ pub const Body = struct {
         // Continuous auto-scroll when dragging past top or bottom edge, even while holding still.
         if (body.selection) |*s| {
             if (s.dragging and body.drag_moved and ctx.capture == id and body.count > 0) {
+                const pointer = ctx.pointer_any();
                 const edge = ymui.selection.edge_delta(
-                    ctx.pointer.y,
+                    pointer.y,
                     target.box.y,
                     target.box.y + target.box.height,
                 );
                 if (edge < 0 and body.first > 0) {
                     body.first -= 1;
-                    if (body.match_hit(target, src, g, ctx.pointer, s.side)) |matched| {
+                    if (body.match_hit(target, src, g, pointer, s.side)) |matched| {
                         body.extend_selection(s, matched);
                     }
                     ctx.refresh(@src());
                 } else if (edge > 0) {
                     body.first += 1;
-                    if (body.match_hit(target, src, g, ctx.pointer, s.side)) |matched| {
+                    if (body.match_hit(target, src, g, pointer, s.side)) |matched| {
                         body.extend_selection(s, matched);
                     }
                     ctx.refresh(@src());
@@ -799,8 +800,9 @@ pub const Body = struct {
         if (!body.comment_open and !dragging) {
             if (ctx.target_of(list)) |target| {
                 if (ctx.hovered(target)) {
-                    const lx = ctx.pointer.x - target.box.x;
-                    const ly = ctx.pointer.y - target.box.y;
+                    const pointer = ctx.pointer_tracked(target.box);
+                    const lx = pointer.x - target.box.x;
+                    const ly = pointer.y - target.box.y;
                     const over_card = if (body.selection_card) |card|
                         card.contains(.{ .x = lx, .y = ly })
                     else

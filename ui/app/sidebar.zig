@@ -1844,7 +1844,7 @@ pub fn side_drag(app: *App, ctx: *Context) void {
     sd.dropped = false;
     const dragged_proj = sd.project orelse return;
     const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / PIXEL_LINE else 1;
-    const mouse_y = ctx.pointer.y;
+    const mouse_y = ctx.pointer_any().y;
     if (!sd.dragging and @abs(mouse_y - sd.drag_y) > DRAG_PX * scale) {
         sd.dragging = true;
     }
@@ -2385,7 +2385,7 @@ fn draw_assoc_popover_post(app: *App, ctx: *Context) Error!bool {
     }
 
     if (!pop.pinned and !pop.chip_hovered) {
-        const ptr = ctx.pointer;
+        const ptr = ctx.pointer_any();
         const in_chip = chip_box.contains(ptr);
         const in_overlay = if (overlay_box) |ob| ob.contains(ptr) else false;
         const in_bridge = if (overlay_box) |ob| blk: {
@@ -2994,7 +2994,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null) {
         app.side.drag.project = head.project;
-        app.side.drag.drag_y = ctx.pointer.y;
+        app.side.drag.drag_y = ctx.pointer_any().y;
         app.side.drag.dragging = false;
     }
     if (kit.SideRow.right_press(ctx, hit)) |at| {
@@ -3463,7 +3463,7 @@ fn side_target_row(
             kind,
             target_id,
             subagent_kind,
-            ctx.pointer,
+            ctx.pointer_any(),
         );
         app.side.hover_card.active = false;
         ctx.refresh(@src());

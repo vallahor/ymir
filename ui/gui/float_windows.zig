@@ -161,7 +161,8 @@ pub fn draw(
     for (windows.slots, 0..) |maybe_item, number| {
         const item = maybe_item orelse continue;
         const renderer = &item.renderer;
-        if (renderer.event_list.events.items.len > 0) item.schedule.input = true;
+        const events = renderer.event_list.events.items.len;
+        if (events > 0 and renderer.input_due(item.ctx)) item.schedule.input = true;
         const pending = changed or renderer.expose_pending;
         if (renderer.frame_delay(item.schedule, if (pending) .now else .none) != 0) continue;
         item.ctx.options.theme = main_ctx.options.theme;

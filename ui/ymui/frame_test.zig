@@ -356,6 +356,39 @@ test "ymui frame: rule 5 and G2, a press and its release in one frame are one cl
     try std.testing.expectEqual(1, clicks);
 }
 
+test "ymui frame: a pointer move draws over a hover edge, in a drag and in a capture" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var clicks: u32 = 0;
+    const screen: OneButton = .{ .clicks = &clicks };
+    const away: metrics.Point = .{ .x = 10, .y = 4 };
+    const on: metrics.Point = .{ .x = 0.5, .y = 0.5 };
+    try t.push(.{ .motion = .{ .position = away } });
+    _ = try renderer.run_frame(ctx, &t, screen);
+    // The first frame read the pointer before the button had a box: each move draws.
+    try std.testing.expect(ctx.motion_matters(.{ .position = .{ .x = 12, .y = 3 } }));
+    _ = try renderer.run_frame(ctx, &t, screen);
+    // Hover on: the move onto the button changes its hover.
+    try std.testing.expect(ctx.motion_matters(.{ .position = on }));
+    // A move over nothing the frame read needs no frame; the pointer still moves.
+    const elsewhere: metrics.Point = .{ .x = 12, .y = 3 };
+    try std.testing.expect(!ctx.motion_matters(.{ .position = elsewhere }));
+    ctx.pointer_move(.{ .position = elsewhere });
+    try std.testing.expectEqual(elsewhere, ctx.pointer_position);
+    // A drag draws each move, also over nothing.
+    try std.testing.expect(ctx.motion_matters(.{ .position = away, .button = .left }));
+    try t.push(.{ .motion = .{ .position = on } });
+    _ = try renderer.run_frame(ctx, &t, screen);
+    // Inside the button the hover stays; hover off changes it.
+    try std.testing.expect(!ctx.motion_matters(.{ .position = .{ .x = 1.5, .y = 0.5 } }));
+    try std.testing.expect(ctx.motion_matters(.{ .position = away }));
+    try std.testing.expect(ctx.motion_matters(.{ .position = on, .mods = .{ .shift = true } }));
+    ctx.capture = @fromBackingInt(7);
+    try std.testing.expect(ctx.motion_matters(.{ .position = .{ .x = 1.5, .y = 0.5 } }));
+}
+
 test "ymui frame: G2, the match rules" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);

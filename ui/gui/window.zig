@@ -1070,6 +1070,19 @@ pub const Renderer = struct {
         return &r.event_list;
     }
 
+    /// After an `.input` wake: whether it asks for a frame. A pointer move alone that changes
+    /// nothing the last frame of `ctx` read (`Context.motion_matters`) moves the pointer with
+    /// no frame; any other wake (other events, a float window's, a close) asks for one.
+    pub fn input_due(r: *Renderer, ctx: *ymui.Context) bool {
+        const items = r.event_list.events.items;
+        if (items.len != 1 or items[0].data != .motion) return true;
+        const motion = items[0].data.motion;
+        if (ctx.motion_matters(motion)) return true;
+        ctx.pointer_move(motion);
+        r.event_list.clear();
+        return false;
+    }
+
     fn visibility(r: *const Renderer) pacing.Visibility {
         if (r.surface != null) return .focused;
         const flags = c.SDL_GetWindowFlags(r.window);
@@ -1984,6 +1997,6 @@ pub fn run(
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
         if (report) |item| try item.wake(wake, r.wait_events, r.presents);
-        if (wake == .input) schedule.input = true;
+        if (wake == .input and r.input_due(ctx)) schedule.input = true;
     }
 }

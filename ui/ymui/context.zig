@@ -248,6 +248,25 @@ pub const Target = struct {
     layer: Layer = .page,
 };
 
+/// A place where a frame read the pointer. A pointer move after the frame needs a new frame
+/// only when it changes the answer of one of them (`Context.motion_matters`).
+pub const Probe = union(enum) {
+    /// `match_point` of the target: a move over its edge, its clip or an occluder.
+    target: Target,
+    /// Whether the box holds the pointer.
+    box: Rect,
+    /// The place of the pointer in the box: each move into, out of or inside it.
+    track: Rect,
+};
+
+/// Which pointer moves the last frame reads.
+pub const MotionScope = enum {
+    /// The moves that change the answer of a probe of the frame.
+    probes,
+    /// Each move: the frame read the pointer outside a probe, or its probes did not fit.
+    all,
+};
+
 /// A box of a layer from the last layout: nothing under it in a lower layer takes the pointer.
 pub const Occlusion = enum { block, except_scroll };
 
@@ -367,7 +386,12 @@ pub const Context = struct {
     focus: Id = .none,
     capture: Id = .none,
     drag: @import("drag.zig").State = .{},
-    pointer: Point = .{ .x = -1, .y = -1 },
+    /// Read it with `pointer_match`, `pointer_in`, `pointer_tracked` or `pointer_any`: each
+    /// read is a probe, and a pointer move that changes no probe's answer draws no frame.
+    pointer_position: Point = .{ .x = -1, .y = -1 },
+    /// The pointer reads of this frame (`Probe`); `options.elements_max` of them.
+    probes: std.ArrayList(Probe),
+    motion_scope: MotionScope = .probes,
     pointer_down: bool = false,
     /// This frame is wrong (a size chosen before its input changed it): `run_frame` builds it
     /// again at once and does not paint it.
@@ -489,6 +513,8 @@ pub const Context = struct {
         errdefer layer_ids.deinit(gpa);
         var occluders: std.ArrayList(Occluder) = try .initCapacity(gpa, options.layers_max);
         errdefer occluders.deinit(gpa);
+        var probes: std.ArrayList(Probe) = try .initCapacity(gpa, options.elements_max);
+        errdefer probes.deinit(gpa);
 
         var views = try view.Store.init(gpa);
         errdefer views.deinit(gpa);
@@ -529,6 +555,7 @@ pub const Context = struct {
             .layer_stack = layer_stack,
             .layer_ids = layer_ids,
             .occluders = occluders,
+            .probes = probes,
             .reduce_motion = options.reduce_motion,
             .window = window,
         };
@@ -540,6 +567,7 @@ pub const Context = struct {
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
         ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
+        ctx.probes.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
         ctx.layer_stack.deinit(gpa);
@@ -986,9 +1014,73 @@ pub const Context = struct {
     }
 
     /// The pointer is over `target`, and no other element holds the capture.
-    pub fn hovered(ctx: *const Context, target: Target) bool {
+    pub fn hovered(ctx: *Context, target: Target) bool {
         if (ctx.capture != .none and ctx.capture != target.id) return false;
-        return ctx.match_point(ctx.pointer, target) == .yes;
+        return ctx.pointer_match(target) == .yes;
+    }
+
+    /// `match_point` at the pointer, kept as a probe.
+    pub fn pointer_match(ctx: *Context, target: Target) Match {
+        ctx.probe(.{ .target = target });
+        return ctx.match_point(ctx.pointer_position, target);
+    }
+
+    /// Whether `box` holds the pointer, kept as a probe.
+    pub fn pointer_in(ctx: *Context, box: Rect) bool {
+        ctx.probe(.{ .box = box });
+        return box.contains(ctx.pointer_position);
+    }
+
+    /// The pointer, for a frame that draws by its place in `box`: each move in the box draws.
+    pub fn pointer_tracked(ctx: *Context, box: Rect) Point {
+        ctx.probe(.{ .track = box });
+        return ctx.pointer_position;
+    }
+
+    /// The pointer, for a frame that reads each of its moves: a popup that follows it, or a
+    /// drag that holds the capture.
+    pub fn pointer_any(ctx: *Context) Point {
+        ctx.motion_scope = .all;
+        return ctx.pointer_position;
+    }
+
+    fn probe(ctx: *Context, item: Probe) void {
+        if (ctx.probes.items.len == ctx.probes.capacity) {
+            ctx.motion_scope = .all;
+            return;
+        }
+        ctx.probes.appendAssumeCapacity(item);
+    }
+
+    /// Whether the last frame changes with `motion`: a drag, a held capture, other modifier
+    /// keys, or a move that changes the answer of one of its probes.
+    pub fn motion_matters(ctx: *const Context, motion: event_file.Motion) bool {
+        assert(!ctx.in_frame);
+        if (motion.button != null) return true;
+        if (ctx.capture != .none) return true;
+        if (!motion.mods.eql(ctx.mods)) return true;
+        switch (ctx.motion_scope) {
+            .all => return true,
+            .probes => {},
+        }
+        const from = ctx.pointer_position;
+        const to = motion.position;
+        for (ctx.probes.items) |item| switch (item) {
+            .target => |target| {
+                const was = ctx.match_point(from, target) == .yes;
+                if (was != (ctx.match_point(to, target) == .yes)) return true;
+            },
+            .box => |box| if (box.contains(from) != box.contains(to)) return true,
+            .track => |box| if (box.contains(from) or box.contains(to)) return true,
+        };
+        return false;
+    }
+
+    /// Moves the pointer with no frame, for a motion that `motion_matters` refused.
+    pub fn pointer_move(ctx: *Context, motion: event_file.Motion) void {
+        assert(!ctx.in_frame);
+        assert(!ctx.motion_matters(motion));
+        ctx.pointer_position = motion.position;
     }
 
     /// Takes the focus events (G3) on `target`: the element gets the focus; the press after
@@ -1358,6 +1450,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.layer = .page;
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer_ids.clearRetainingCapacity();
+    ctx.probes.clearRetainingCapacity();
+    ctx.motion_scope = .probes;
     ctx.menu_open_prev = ctx.menu_open_now;
     ctx.menu_open_now = false;
 
@@ -1371,7 +1465,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     for (events) |event| {
         switch (event.data) {
             .mouse => |mouse| {
-                ctx.pointer = mouse.position;
+                ctx.pointer_position = mouse.position;
                 ctx.mods = mouse.mods;
                 if (mouse.button == .left) ctx.pointer_down = mouse.action == .press;
                 if (mouse.action == .press) ctx.tabs.visible = false;
@@ -1380,10 +1474,10 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
                 }
             },
             .motion => |motion| {
-                ctx.pointer = motion.position;
+                ctx.pointer_position = motion.position;
                 ctx.mods = motion.mods;
             },
-            .wheel => |wheel| ctx.pointer = wheel.position,
+            .wheel => |wheel| ctx.pointer_position = wheel.position,
             .compose => |compose| {
                 ctx.set_composition(input.events.text(compose.text), compose.cursor);
             },
@@ -1419,7 +1513,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         clay.Clay_ResetMeasureTextCache();
         ctx.measure_generation = input.measure.generation;
     }
-    clay.Clay_SetPointerState(.{ .x = ctx.pointer.x, .y = ctx.pointer.y }, ctx.pointer_down);
+    const pointer = ctx.pointer_position;
+    clay.Clay_SetPointerState(.{ .x = pointer.x, .y = pointer.y }, ctx.pointer_down);
     // Retire unused clip containers before Clay reuses the previous layout's storage.
     // The app owns scrolling; give Clay neither drag nor wheel input.
     clay.Clay_UpdateScrollContainers(false, .{ .x = 0, .y = 0 }, 0);
@@ -1428,6 +1523,31 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
 
 /// Ends a frame: Clay computes the layout, and the frame holds its commands. The frame stays
 /// valid until the next `begin`.
+/// The probes of a frame read the boxes of the frame before it. An element that is new in this
+/// frame, or a probed box that moved, has no probe at its place now: each pointer move draws
+/// until a frame reads the pointer again.
+fn settle_probes(ctx: *Context) void {
+    assert(!ctx.in_frame);
+    if (ctx.motion_scope == .all) return;
+    var declared = ctx.ids.keyIterator();
+    while (declared.next()) |id| {
+        if (ctx.previous_ids.contains(id.*)) continue;
+        ctx.motion_scope = .all;
+        return;
+    }
+    for (ctx.probes.items) |item| {
+        const probed = switch (item) {
+            .target => |target| target,
+            .box, .track => continue,
+        };
+        if (probed.id == .none) continue;
+        const now = ctx.target_of(probed.id) orelse continue;
+        if (std.meta.eql(now.box, probed.box)) continue;
+        ctx.motion_scope = .all;
+        return;
+    }
+}
+
 pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
     return end_observed(ctx, {});
 }
@@ -1512,6 +1632,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
     }
     try view.finish_frame(ctx);
+    settle_probes(ctx);
     ctx.scroll_claim_count = 0;
     for (ctx.scroll_entries[0..ctx.scroll_entry_count]) |entry| {
         const target = ctx.target_of(entry.wheel_id) orelse continue;

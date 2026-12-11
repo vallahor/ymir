@@ -1961,9 +1961,10 @@ const DocSelection = struct {
             }
         }
         if (s.capture != .none and s.drag_moved) {
-            s.edge = selection.edge_delta(ctx.pointer.y, lane_box.y, lane_box.y + lane_box.height);
+            const pointer = ctx.pointer_any();
+            s.edge = selection.edge_delta(pointer.y, lane_box.y, lane_box.y + lane_box.height);
             if (s.edge != 0) {
-                if (s.hit(ctx, body, lane_box, ctx.pointer)) |pos| s.update_drag(body, pos);
+                if (s.hit(ctx, body, lane_box, pointer)) |pos| s.update_drag(body, pos);
             }
         }
     }

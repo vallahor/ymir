@@ -68,7 +68,7 @@ pub fn message_begin(ctx: *Context, src: SourceLocation, options: MessageOptions
     else
         context.TabHit{};
     const over = if (ctx.target_of(id)) |target|
-        ctx.match_point(ctx.pointer, target) == .yes
+        ctx.pointer_match(target) == .yes
     else
         false;
     try element.box_open(ctx, id, .{

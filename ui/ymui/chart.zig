@@ -1853,11 +1853,13 @@ fn interact(
     const ctx = canvas.ctx;
     const area = drawing.geometry.area;
     const target = hit.target orelse return .{ null, null };
-    const at: Point = .{ .x = ctx.pointer.x - target.box.x, .y = ctx.pointer.y - target.box.y };
     const state = try ctx.state(HoverState, canvas.id, 0, .{});
-    const moved = state.pointer == null or !std.meta.eql(state.pointer.?, ctx.pointer);
+    // A move anywhere ends a keyboard pick; else only the moves over the plot change it.
+    const pointer = if (state.keyboard) ctx.pointer_any() else ctx.pointer_tracked(target.box);
+    const at: Point = .{ .x = pointer.x - target.box.x, .y = pointer.y - target.box.y };
+    const moved = state.pointer == null or !std.meta.eql(state.pointer.?, pointer);
     if (moved) state.keyboard = false;
-    state.pointer = ctx.pointer;
+    state.pointer = pointer;
     if (!hit.focused) state.keyboard = false;
     if (state.picked) |picked| {
         if (picked.series >= view.count() or picked.point >= view.point_count(picked.series)) {

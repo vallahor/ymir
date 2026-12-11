@@ -1197,7 +1197,7 @@ fn app_loop(
         var live: gui.window.LiveResize(App) = .{ .renderer = renderer, .ctx = ctx, .screen = app };
         const wake = try live.wait_with(timeout_ms, handles[0..handle_count], &others);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
-        if (wake == .input) schedule.input = true;
+        if (wake == .input and renderer.input_due(ctx)) schedule.input = true;
     }
     return .closed;
 }

@@ -475,7 +475,7 @@ fn detect_dismiss(
             .key => |key_ev| {
                 if (!allow_escape or key_ev.code != .escape or !key_ev.mods.is_none()) continue;
                 if (hover and !has_focus(ctx, card_id, card_box) and
-                    (anchor_box == null or !anchor_box.?.contains(ctx.pointer)))
+                    (anchor_box == null or !ctx.pointer_in(anchor_box.?)))
                 {
                     continue;
                 }

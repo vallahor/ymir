@@ -394,7 +394,7 @@ fn run(
         if (scenario.source() == .pointer) timeout = @min(timeout orelse END_POLL_MS, END_POLL_MS);
         const wake = try renderer.wait(timeout, &.{handle});
         totals.wakes.getPtr(wake).* += 1;
-        if (wake == .input) schedule.input = true;
+        if (wake == .input and renderer.input_due(ctx)) schedule.input = true;
     }
     totals.cpu_ns = @intCast(cpu_start.untilNow(io, .cpu_process).toNanoseconds());
     totals.wall_ns = @intCast(wall_start.untilNow(io, .awake).toNanoseconds());

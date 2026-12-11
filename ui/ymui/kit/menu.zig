@@ -663,7 +663,8 @@ fn draw_pane(
     const pane_align: Popover.Align = if (level == 0) style.options.align_to else .start;
     const corner = Popover.position_aligned(frame, anchor, size, pane_side, pane_align);
     const cards = try cards_of(ctx, owner);
-    const pointer_level = pane_at(ctx, cards, state.count, ctx.pointer);
+    // An open menu follows each move: its submenus open and close by the place of the pointer.
+    const pointer_level = pane_at(ctx, cards, state.count, ctx.pointer_any());
     var outer = elements.open(ctx);
     var card_el = elements.div()
         .key(pane_key(owner, level))

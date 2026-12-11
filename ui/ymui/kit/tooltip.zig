@@ -212,11 +212,11 @@ pub const Tooltip = struct {
     }
 };
 
-fn pointer_on_tip(ctx: *const Context, state: *const State) bool {
+fn pointer_on_tip(ctx: *Context, state: *const State) bool {
     if (!ctx.support_hover or !ctx.window_focused) return false;
     if (state.tip_box.width <= 0 or state.tip_box.height <= 0) return false;
-    if (!state.tip_box.contains(ctx.pointer)) return false;
-    return ctx.match_point(ctx.pointer, .{
+    if (!ctx.pointer_in(state.tip_box)) return false;
+    return ctx.pointer_match(.{
         .id = .none,
         .box = state.tip_box,
         .layer = .tooltip,

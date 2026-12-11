@@ -155,7 +155,8 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     const row = &store.rows[index];
     assert(row.mode == .absent);
     const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
-    const interactive = row.box.contains(ctx.pointer) or ctx.events.items.len != 0 or
+    // The pointer over a view builds it: its own probes then see the moves in it.
+    const interactive = ctx.pointer_in(row.box) or ctx.events.items.len != 0 or
         owns_input(row, ctx.focus, ctx.capture);
     const clean = row.valid and row.id == id and row.key == input_hash and !row.live and
         !interactive and
@@ -308,7 +309,7 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     for (s.hits[0..s.hits_len]) |hit| {
         ctx.views.boxes.putAssumeCapacity(hit.id, moved(hit.box, box.x, box.y));
     }
-    if (!std.meta.eql(box, row.box) or box.contains(ctx.pointer)) {
+    if (!std.meta.eql(box, row.box) or ctx.pointer_in(box)) {
         row.live = true;
         ctx.refresh(@src());
     }
@@ -431,7 +432,7 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
             if (!recorded) continue;
             row.snapshot = actual;
         } else if (!capture(&row.snapshot, ctx, row, box)) continue;
-        row.live = row.live or box.contains(ctx.pointer);
+        row.live = row.live or ctx.pointer_in(box);
         row.valid = true;
         row.box = box;
     }

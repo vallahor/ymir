@@ -373,7 +373,7 @@ fn measure_stacks(
     return layout;
 }
 
-fn tick(ctx: *const Context, entry: *Entry, disabled: bool) bool {
+fn tick(ctx: *Context, entry: *Entry, disabled: bool) bool {
     const remaining = entry.remaining_ms orelse return false;
     if (!entry.held) {
         const elapsed = ctx.now_ms -| (entry.observed_ms orelse ctx.now_ms);
@@ -383,7 +383,7 @@ fn tick(ctx: *const Context, entry: *Entry, disabled: bool) bool {
     entry.held = false;
     if (!disabled and ctx.support_hover and ctx.window_focused) {
         if (ctx.box_of(entry.layout_id)) |box| {
-            entry.held = ctx.match_point(ctx.pointer, .{
+            entry.held = ctx.pointer_match(.{
                 .id = entry.layout_id,
                 .box = box,
                 .layer = .toast,

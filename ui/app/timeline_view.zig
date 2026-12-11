@@ -7910,7 +7910,7 @@ fn bubble(
         }
         const chips_width = @max(view.wrap_width, width);
         if (try timeline_layout.draw_image_chips(ctx, chip_srcs[0..count], chips_width)) |act| {
-            view.ctx_menu.open_image(act.src, row.index, ctx.pointer);
+            view.ctx_menu.open_image(act.src, row.index, ctx.pointer_any());
             ctx.refresh(@src());
         }
         const chip_height = timeline_layout.image_chip_height(ctx);
@@ -10226,7 +10226,7 @@ fn output_link(
     target.clip = ctx.box_of(view.last_list) orelse return;
     if (!ctx.hovered(target)) return;
     const base = shown.ptr - part.ptr;
-    const at = mono_index(ctx, shown, ctx.pointer.x - target.box.x);
+    const at = mono_index(ctx, shown, ctx.pointer_tracked(target.box).x - target.box.x);
     const link = markdown.link_at(part, base + at) orelse return;
     const bytes = part[link.start..link.end];
     var web: ?markdown.WebUrl = null;
