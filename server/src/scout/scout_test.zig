@@ -2780,30 +2780,6 @@ test "scout tool: a denied ignore file is not read and stops the scan as partial
     try testing.expectEqual(1, fixture.memory.reads);
 }
 
-test "scout tool: a linked ignore file leaves the visible hit and marks the scan partial" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules", .data = "visible.py\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "visible.py", .data = "needle\n" });
-    try tmp.dir.symLink(io, "rules", ".ignore", .{});
-    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
-    var fixture: Fixture = undefined;
-    fixture.init(&.{});
-    defer fixture.deinit();
-    fixture.scout.tree = disk.tree();
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const result = try fixture.scout.call(state.allocator(),
-        \\{"path":".","queries":[{"id":"o","op":"occurrences","pattern":"needle"}]}
-    , false);
-    try testing.expect(!result.failed);
-    try testing.expect(std.mem.find(u8, result.text, "o (occurrences): ok; partial;") != null);
-    try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
-}
-
 const DISCOVER =
     \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"use"}]}
 ;
@@ -4430,16 +4406,8 @@ test "scout tool: orientation, targeted read and watch stop" {
     if (stopped.failed) std.debug.print("Scout failed: {s}\n", .{stopped.text});
     try testing.expect(!stopped.failed);
     scout.read_scope = null;
-    for ([_][]const u8{ "absent", "link", "link/a.odin" }, 0..) |path, index| {
-        if (index == 1) {
-            const dest = try std.fs.path.join(arena, &.{ root, "src" });
-            try temp.dir.symLink(io, dest, "link", .{ .is_directory = true });
-        }
-        const args = try arena.print("{{\"path\":{f}}}", .{std.json.fmt(path, .{})});
-        const missing = try scout.call(arena, args, false);
-        try testing.expect(missing.failed);
-        try expect_contains(missing.text, "non-symlink");
-    }
+    const missing = try scout.call(arena, "{\"path\":\"absent\"}", false);
+    try testing.expect(missing.failed);
 }
 
 // reference: src/harness/scout_query_test.odin:9

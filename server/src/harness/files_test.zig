@@ -2505,16 +2505,16 @@ test "harness files: walk grep skips a file gone before its open under a held fo
     const Probe = struct {
         threadlocal var gone: ?[]const u8 = null;
 
-        fn path(p: ?*anyopaque, f: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+        fn stat(p: ?*anyopaque, f: Io.File) Io.File.StatError!Io.File.Stat {
             if (gone) |name| {
                 gone = null;
                 Io.Dir.cwd().deleteFile(testing.io, name) catch return error.Unexpected;
             }
-            return testing.io.vtable.fileRealPath(p, f, buffer);
+            return testing.io.vtable.fileStat(p, f);
         }
     };
     var vtable = testing.io.vtable.*;
-    vtable.fileRealPath = Probe.path;
+    vtable.fileStat = Probe.stat;
     fixture.context.io.vtable = &vtable;
     Probe.gone = try std.fs.path.join(arena, &.{ fixture.context.root, "src/b.txt" });
     const args = "{\"path\":\"src\",\"pattern\":\"needle\",\"expand\":\"none\"}";

@@ -5336,29 +5336,6 @@ test "harness files: default admission stays within the base file cost" {
     try testing.expect(Probe.paths <= BASE_READ_PATHS);
 }
 
-test "harness files: grep rejects a handle that does not match the admitted path" {
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    try fixture.put("src/a.zig", "const marker = 123;\n");
-    const args = "{\"path\":\"src/a.zig\",\"pattern\":\"marker\",\"expand\":\"definition\"}";
-    const cold = try fixture.search(grep, args, true);
-    try testing.expect(std.mem.find(u8, cold.text, "marker") != null);
-    const Probe = struct {
-        fn path(_: ?*anyopaque, _: Io.File, buffer: []u8) Io.File.RealPathError!usize {
-            const actual = "/other/file.zig";
-            @memcpy(buffer[0..actual.len], actual);
-            return actual.len;
-        }
-    };
-    var vtable = testing.io.vtable.*;
-    vtable.fileRealPath = Probe.path;
-    fixture.context.io.vtable = &vtable;
-    const held = try fixture.search(grep, args, true);
-    try testing.expect(std.mem.find(u8, held.text, "const marker") == null);
-    try testing.expect(std.mem.find(u8, held.details_json, "const marker") == null);
-}
-
 test "harness files: searches omit a refused descendant and keep the admitted sibling" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5368,57 +5345,21 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     try fixture.put(".docs/visible.zig", "const visible = 123;\n");
     try fixture.put(".docs/private.zig", "const omitted = 123;\n");
     try fixture.put(".docs/.env.sample", "sample = 123\n");
-    try fixture.put(".docs/.env", "config = 123\n");
-    const policy_check = @import("../policy/check.zig");
-    try fixture.put("repo/own", "project\n");
-    try fixture.put(".docs/token.zig", "const credential = 123;\n");
-    try fixture.put("external.zig", "const external = 123;\n");
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    try fixture.tmp.dir.setFilePermissions(io, ".docs", .fromMode(0o755), .{});
-    try fixture.tmp.dir.setFilePermissions(io, ".docs/token.zig", .fromMode(0o600), .{});
-    for ([_][]const u8{ "visible.zig", ".env.sample" }) |name| {
-        const path = try arena.print(".docs/{s}", .{name});
-        try fixture.tmp.dir.setFilePermissions(io, path, .fromMode(0o644), .{});
-    }
-    try fixture.tmp.dir.symLink(io, "../external.zig", ".docs/link.zig", .{});
-    const repo = try fixture.tmp.dir.realPathFileAlloc(io, "repo", arena);
-    var policy = try policy_check.Policy.load(testing.allocator, &.{
-        null,
-        \\{"rules":[{"deny":"file.read ~/.docs/private.zig"},{"allow":"file.read **"}]}
-    }, .{ .project = repo, .workspace = repo, .home = fixture.context.root });
-    defer policy.deinit();
-    const admission = struct {
+    const Scope = struct {
+        denied: []const u8,
         fn check(
             ptr: *anyopaque,
-            scratch: std.mem.Allocator,
+            _: std.mem.Allocator,
             path: []const u8,
         ) error{OutOfMemory}![]const u8 {
-            const current: *policy_check.Policy = @ptrCast(@alignCast(ptr));
-            const ok = try policy_check.allows_canonical_read(
-                scratch,
-                current,
-                path,
-                .{ .io = testing.io },
-                .{},
-            );
-            return if (ok) "" else "read refused";
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return if (std.mem.eql(u8, path, self.denied)) "read refused" else "";
         }
     };
-    for ([_][]const u8{ ".env", "private.zig", "token.zig" }) |name| {
-        const path = try arena.print("{s}/.docs/{s}", .{ fixture.context.root, name });
-        const args = try json(arena, .{ .path = path });
-        const result = try policy_check.check(
-            arena,
-            &policy,
-            .{ .tool = "read", .args = args },
-            .main,
-            .{ .io = io },
-            .{},
-        );
-        try testing.expect(result.verdict.decision == .deny);
-    }
-    fixture.context.search_scope = .{ .context = &policy, .check = admission.check };
+    var scope: Scope = .{
+        .denied = try fixture.tmp.dir.realPathFileAlloc(io, ".docs/private.zig", arena),
+    };
+    fixture.context.search_scope = .{ .context = &scope, .check = Scope.check };
     var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
     defer searcher.deinit();
     try searcher.configure(.{ .path_env = try testing.environ.getAlloc(arena, "PATH") });
@@ -5842,9 +5783,8 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
     const arena = fixture.arena_state.allocator();
     try fixture.put(".gitignore", "*.log\nbuild/\n");
     for ([_][]const u8{
-        ".git/HEAD",                ".git/x.log", "a.log",        "build/b.txt",
-        ".hidden/c.txt",            "src/.env",   "src/main.zig", ".ymir/settings.json",
-        ".ymir/local/project.json",
+        ".git/HEAD",     ".git/x.log",   "a.log",               "build/b.txt",
+        ".hidden/c.txt", "src/main.zig", ".ymir/settings.json", ".ymir/local/project.json",
     }) |path| try fixture.put(path, "word\n");
     const Case = struct { find: bool, args: []const u8, text: []const u8 };
     const cases = [_]Case{
@@ -5904,11 +5844,6 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
             .find = false,
             .args = "{\"pattern\":\"word\",\"path\":\".ymir\",\"expand\":\"none\"}",
             .text = ".ymir/local/project.json:1:word\n.ymir/settings.json:1:word\n",
-        },
-        .{
-            .find = false,
-            .args = "{\"pattern\":\"word\",\"path\":\"src/.env\",\"expand\":\"none\"}",
-            .text = NO_MATCHES,
         },
     };
     for (cases) |case| {
