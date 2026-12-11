@@ -1252,6 +1252,47 @@ pub fn on_lane_merge_from_roots(
     };
 }
 
+/// Links request rows to a lane that starts. Each open row of `requests` goes to
+/// `in_lane{run}`, and an `open` or `owned` commitment of source `user_message=N` goes to
+/// `in_lane{run, branch}`; `on_lane_merge` closes both. Returns the rows it moved.
+pub fn on_lane_start(
+    db: Db,
+    planner_db: Db,
+    arena: Allocator,
+    project: []const u8,
+    run_id: []const u8,
+    branch: []const u8,
+    requests: []const i64,
+    now_ms: i64,
+) CloseError![]const i64 {
+    std.debug.assert(run_id.len > 0);
+    std.debug.assert(requests.len <= LIST_MAX);
+    const has_commitments = try table_exists(db, "commitment");
+    var moved: std.ArrayList(i64) = .empty;
+    for (requests) |request| {
+        const row = try backlog.get(planner_db, arena, project, request) orelse continue;
+        if (backlog.is_closed_state(row.state)) continue;
+        const lane: backlog.Change = .{ .in_lane = .{ .run = run_id } };
+        switch (try backlog.set(planner_db, project, request, lane, now_ms)) {
+            .ok => try moved.append(arena, request),
+            .refused => continue,
+        }
+        if (!has_commitments) continue;
+        var stmt = try db.prepare(
+            "UPDATE commitment SET state_tag = 'in_lane', run = ?1, branch = ?2, updated = ?3 " ++
+                "WHERE source_tag = 'user_message' AND source_id = ?4 " ++
+                "AND state_tag IN ('open', 'owned')",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, run_id);
+        try stmt.bind_text(2, branch);
+        try stmt.bind_int(3, now_ms);
+        try stmt.bind_int(4, request);
+        _ = try stmt.step();
+    }
+    return moved.toOwnedSlice(arena);
+}
+
 /// Request rows that are still open while the commitment that links them is merged,
 /// verified or dropped (excluding commitments that still have open parts).
 pub fn open_requests(

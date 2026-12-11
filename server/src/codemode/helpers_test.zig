@@ -6306,7 +6306,8 @@ test "codemode helpers: summarize signature and contract pinned" {
             ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
             "{run:string, role:string, text}: starts a " ++
             "subagent with role derived from the verb " ++
-            "(inline=true returns the stage checklist and pass schema without starting). " ++
+            "(inline=true returns the stage checklist and pass schema without starting; " ++
+            "request=N puts backlog request row N in the lane, and the lane's merge closes it). " ++
             "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
             ".msg{}, .cancel{id}, .wait{ids}, " ++
             ".handoff{id, model?|effort?|limit?|give?|restart?}, " ++

@@ -1799,10 +1799,11 @@ fn start_subagent(
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
         "task",     "kind",  "name",       "step",     "of",     "model", "effort",
-        "worktree", "group", "query_skip", "metadata", "policy", "agent",
+        "worktree", "group", "query_skip", "metadata", "policy", "agent", "request",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
+    coordination.coordinator.backlog_project = coordination.backlog_project;
     if (lessons.len != 0) try forwarded.put(arena, "lessons", .{ .string = lessons });
     if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});

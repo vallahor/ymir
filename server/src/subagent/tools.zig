@@ -20,6 +20,9 @@ const input_check = @import("input_check.zig");
 const route_module = @import("route.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
+const backlog = @import("backlog.zig");
+const commitments = @import("commitments.zig");
+const BRANCH_PREFIX = @import("prep.zig").BRANCH_PREFIX;
 const plan_payload = @import("plan_payload.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
@@ -135,6 +138,7 @@ const START_FIELDS = [_][]const u8{
     "query_skip",
     "query",
     "lessons",
+    "request",
 };
 
 const MSG_SCHEMA =
@@ -1179,6 +1183,8 @@ const StartArgs = struct {
     issue: ?std.json.Value = null,
     pr: ?std.json.Value = null,
     fix: ?std.json.Value = null,
+    /// The backlog request row this lane does: `in_lane` at the start, `done` at its merge.
+    request: ?i64 = null,
 };
 
 const METADATA_VERSION = 1;
@@ -1823,6 +1829,23 @@ fn start_with_options(
         try coordinator.summarize_model(arena)
     else
         try coordinator.control.start_model(arena, explicit_model);
+    const request_project = if (coordinator.backlog_project.len > 0)
+        coordinator.backlog_project
+    else
+        query_module.peer_root(coordinator.query_place());
+    if (args.request) |request| {
+        const row = try backlog.get(coordinator.planner_db, arena, request_project, request);
+        const open = if (row) |item|
+            backlog.is_request_kind(item.kind) and !backlog.is_closed_state(item.state)
+        else
+            false;
+        if (!open) return coordinator.refuse(
+            arena,
+            "subagent start: request {d} is not an open request row; " ++
+                "query{{from=\"requests\"}} lists the rows",
+            .{request},
+        );
+    }
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
@@ -1862,6 +1885,18 @@ fn start_with_options(
             coordinator.caller.plan,
             args.step,
             .{ .state = .active, .who = id },
+            coordinator.clock.wall_ms(),
+        );
+    }
+    if (args.request) |request| {
+        _ = try commitments.on_lane_start(
+            coordinator.db,
+            coordinator.planner_db,
+            arena,
+            request_project,
+            id,
+            if (run.worktree) try arena.print(BRANCH_PREFIX ++ "{s}", .{id}) else "",
+            &.{request},
             coordinator.clock.wall_ms(),
         );
     }
