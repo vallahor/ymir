@@ -897,6 +897,14 @@ fn count_calls_from(db: subagents_db.Db, sender: []const u8) !i64 {
     return stmt.column_int(0);
 }
 
+fn count_steps(db: subagents_db.Db, run: []const u8) !i64 {
+    var stmt = try db.prepare("SELECT COUNT(*) FROM workflow_step WHERE run = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run);
+    _ = try stmt.step();
+    return stmt.column_int(0);
+}
+
 fn latest_call_from(
     db: subagents_db.Db,
     gpa: std.mem.Allocator,
@@ -1385,6 +1393,105 @@ test "workflow patch: leaves workflow_code unchanged when resume is refused" {
     try testing.expectEqualStrings(old_code, s.actor.get(wf_idx).workflow_code);
     const db_row = (try subagents_db.run_get(rig.t.db, arena.allocator(), owner)).?;
     try testing.expectEqualStrings(old_code, db_row.workflow_code);
+}
+
+test "workflow patch: a failed save of the new code leaves the run, its row and journal" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_000000000000003c";
+    const old_code = "error(\"stopped\")";
+    const wf = try make_workflow(owner, "sup:s1", "patch-save", old_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    const steps_before = try count_steps(rig.t.db, owner);
+
+    try rig.t.db.exec("CREATE TRIGGER no_patch BEFORE UPDATE OF data ON run " ++
+        "WHEN instr(NEW.data, 'patched') > 0 BEGIN SELECT RAISE(ABORT, 'no patch'); END");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        "sleep{ms=1}\nreturn \"patched\"",
+        10_500,
+    );
+    try testing.expect(!reply.ok);
+    try testing.expectEqualStrings(
+        "workflow.patch: the new code was not saved (Constraint); the run is unchanged",
+        reply.@"error",
+    );
+    // Nothing ran: the run, its row and its journal stay as before the patch.
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(old_code, s.actor.get(wf_idx).workflow_code);
+    try testing.expectEqual(steps_before, try count_steps(rig.t.db, owner));
+    const db_row = (try subagents_db.run_get(rig.t.db, arena.allocator(), owner)).?;
+    try testing.expectEqualStrings(old_code, db_row.workflow_code);
+    try testing.expectEqual(run_module.State.failed, db_row.state);
+}
+
+test "workflow patch: a resume held by the cleanup check is saved and says it waits" {
+    const cleanup_module = @import("../subagent/cleanup.zig");
+    const Pool = @import("../loop/pool.zig");
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_000000000000003d";
+    const new_code = "return \"patched\"";
+    const wf = try make_workflow(owner, "sup:s1", "patch-held", "error(\"stopped\")");
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    const NoopExec = struct {
+        fn submit(_: *anyopaque, _: Pool.Job) error{ QueueFull, Stopping }!void {}
+    };
+    var noop: NoopExec = .{};
+    var cleaner = try cleanup_module.Cleaner.init(
+        gpa,
+        testing.io,
+        .{ .context = &noop, .submit_fn = NoopExec.submit },
+        ".",
+        100,
+    );
+    defer cleaner.deinit();
+    cleaner.jobs[0] = .{ .used = true, .index = wf_idx, .phase = .check };
+    s.options.cleaner = &cleaner;
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        new_code,
+        10_500,
+    );
+    try testing.expect(reply.ok);
+    try testing.expect(reply.held);
+    // The code is saved; the run waits for the check and runs when it ends.
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(new_code, s.actor.get(wf_idx).workflow_code);
+    const db_row = (try subagents_db.run_get(rig.t.db, arena.allocator(), owner)).?;
+    try testing.expectEqualStrings(new_code, db_row.workflow_code);
+
+    cleaner.jobs[0] = .{};
+    s.options.cleaner = null;
+    s.resume_release(wf_idx);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("patched", s.actor.get(wf_idx).result);
 }
 
 test "workflow examples: simple.lua reaches done in rig" {

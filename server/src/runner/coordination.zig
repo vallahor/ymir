@@ -12409,6 +12409,9 @@ fn read_workflow_file(
     return .{ .ok = bytes };
 }
 
+/// The receipt of a resume or a patch whose resume waits for the cleanup check of the run.
+const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on when it ends.";
+
 /// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
@@ -12799,7 +12802,10 @@ pub fn workflow_call(
                 };
             }
             const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
-            const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const receipt = if (reply.held)
+                try arena.print(HELD_RECEIPT, .{ "Resumed", run_id })
+            else
+                try arena.print("Resumed {s}.", .{run_id});
             const details = try std.json.Stringify.valueAlloc(
                 arena,
                 .{ .run = run_id, .text = receipt },
@@ -12848,7 +12854,10 @@ pub fn workflow_call(
                 };
             }
             const run_id = if (reply.id.len > 0) reply.id else run_val.string;
-            const receipt = try arena.print("Patched and resumed {s}.", .{run_id});
+            const receipt = if (reply.held)
+                try arena.print(HELD_RECEIPT, .{ "Patched", run_id })
+            else
+                try arena.print("Patched and resumed {s}.", .{run_id});
             const details = try std.json.Stringify.valueAlloc(
                 arena,
                 .{ .run = run_id, .text = receipt },

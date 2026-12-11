@@ -142,6 +142,9 @@ pub const Reply = struct {
     ok: bool,
     id: []const u8 = "",
     @"error": []const u8 = "",
+    /// A resume (or the resume of a patch) waits for the cleanup check of the run: it goes
+    /// when the check ends.
+    held: bool = false,
     housekeep: ?HousekeepReply = null,
     peer_resolve: ?peer.ResolveResult = null,
     peer_projects: ?[]const peer.ProjectRow = null,
@@ -340,7 +343,8 @@ pub fn answer(
     call: i64,
     reply: Reply,
 ) Scheduler.Error!void {
-    const has_extra = reply.housekeep != null or
+    const has_extra = reply.held or
+        reply.housekeep != null or
         reply.peer_resolve != null or
         reply.peer_projects != null or
         reply.peer_sessions != null or
@@ -558,7 +562,8 @@ fn handle(
                 else => unreachable,
             }
             const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
-            return .{ .ok = true, .id = resolved_id };
+            const held = request.kind == .@"resume" and scheduler.resume_waits(index);
+            return .{ .ok = true, .id = resolved_id, .held = held };
         },
         .workflow_patch => {
             const person = std.mem.eql(u8, sender, cleanup.PERSON);
@@ -576,20 +581,21 @@ fn handle(
             if (request.text.len > run_module.WORKFLOW_CODE_MAX) {
                 return .{ .ok = false, .@"error" = "workflow.patch: code exceeds 64 KiB cap" };
             }
-            const refusal = scheduler.patch_workflow(
-                arena,
-                index,
-                request.text,
-            ) catch |err| switch (err) {
-                error.CleanupBusy => return .{
-                    .ok = false,
-                    .@"error" = Scheduler.CLEANUP_BUSY,
-                },
-                else => |rest| return rest,
-            };
-            if (refusal) |why| return .{ .ok = false, .@"error" = why };
             const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
-            return .{ .ok = true, .id = resolved_id };
+            return switch (try scheduler.patch_workflow(arena, index, request.text)) {
+                .resumed => .{ .ok = true, .id = resolved_id },
+                .held => .{ .ok = true, .id = resolved_id, .held = true },
+                .refused => |why| .{ .ok = false, .@"error" = why },
+                .save_failed => |err| .{ .ok = false, .@"error" = try arena.print(
+                    "workflow.patch: the new code was not saved ({t}); the run is unchanged",
+                    .{err},
+                ) },
+                .resume_failed => |err| .{ .ok = false, .@"error" = try arena.print(
+                    "workflow.patch: the new code is saved; its resume failed ({t}): " ++
+                        "workflow.resume{{ref=\"{s}\"}} tries again",
+                    .{ err, resolved_id },
+                ) },
+            };
         },
         .model => {
             if (request.model.len > 0) {

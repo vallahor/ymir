@@ -749,6 +749,14 @@ fn resume_hold(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
     try scheduler.resumes_held.append(scheduler.gpa, .{ .run = index, .text = owned });
 }
 
+/// Whether a resume of run `index` waits for the cleanup check of the run.
+pub fn resume_waits(scheduler: *const Scheduler, index: u32) bool {
+    for (scheduler.resumes_held.items) |held| {
+        if (held.run == index) return true;
+    }
+    return false;
+}
+
 /// The cleanup check of run `index` ended: a resume that waited for it goes now.
 pub fn resume_release(scheduler: *Scheduler, index: u32) void {
     const position = for (scheduler.resumes_held.items, 0..) |held, i| {
@@ -3787,15 +3795,30 @@ pub fn dry_run_workflow(
     };
 }
 
+/// What a patch of a workflow's code did.
+pub const Patch = union(enum) {
+    /// The new code is saved and the run resumed.
+    resumed,
+    /// The new code is saved; the resume waits for the cleanup check of the run.
+    held,
+    /// Nothing changed: the refusal text (the dry replay diverged, or a resume already waits).
+    refused: []const u8,
+    /// Nothing changed: the row with the new code was not written.
+    save_failed: Error,
+    /// The new code is saved; the resume failed. The code matches the journal before and after
+    /// any step the resume ran, so it stays.
+    resume_failed: Error,
+};
+
 /// Validates `new_code` against the workflow's journal via a side-effect-free dry replay.
-/// On match, replaces `workflow_code`, persists it, and resumes the workflow; returns `null`.
-/// On mismatch or error, leaves the workflow unchanged and returns the refusal text.
+/// On match, saves the new code first, then resumes the workflow: a failed save changes
+/// nothing, and a failed resume keeps the saved code, which the journal matches.
 pub fn patch_workflow(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
     index: u32,
     new_code: []const u8,
-) Error!?[]const u8 {
+) Error!Patch {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
     const owner = try gpa.dupe(u8, run.id);
@@ -3803,29 +3826,30 @@ pub fn patch_workflow(
     const args_json = try gpa.dupe(u8, run.workflow_args);
     defer gpa.free(args_json);
 
+    // A second resume while one waits for the cleanup check is refused: refuse before any change.
+    if (scheduler.resume_waits(index)) return .{ .refused = CLEANUP_BUSY };
     if (try scheduler.dry_run_workflow(
         arena,
         owner,
         new_code,
         args_json,
         run.exec_mode,
-    )) |why| return why;
+    )) |why| return .{ .refused = why };
 
-    const old_code = try gpa.dupe(u8, scheduler.actor.get(index).workflow_code);
-    defer gpa.free(old_code);
-
-    try scheduler.actor.get(index).set(gpa, "workflow_code", new_code);
-    scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err| {
-        scheduler.actor.get(index).set(gpa, "workflow_code", old_code) catch |restore_err| {
-            std.log.warn("subagents: restore workflow_code failed: {t}", .{restore_err});
-        };
-        scheduler.persist(index) catch |persist_err| {
-            std.log.warn("subagents: restore workflow_code persist failed: {t}", .{persist_err});
-        };
-        return err;
+    // The old code goes back with no allocation when the save fails.
+    const code = try gpa.dupe(u8, new_code);
+    const old_code = scheduler.actor.get(index).workflow_code;
+    scheduler.actor.get(index).workflow_code = code;
+    scheduler.persist(index) catch |err| {
+        scheduler.actor.get(index).workflow_code = old_code;
+        gpa.free(code);
+        return .{ .save_failed = err };
     };
-    try scheduler.persist(index);
-    return null;
+    gpa.free(old_code);
+
+    scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err|
+        return .{ .resume_failed = err };
+    return if (scheduler.resume_waits(index)) .held else .resumed;
 }
 
 /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry
