@@ -51,13 +51,14 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 
 ## Restart and build
 
-`zig build restart [-Dui=tui|gui|both] [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
+`zig build restart [-Dui=none|tui|gui|both] [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
 builds REV (default `main`, falling back to `HEAD` when no `main` ref exists) with ReleaseFast, updates the
 release pointers under `DIR`, and restarts the host. `zig build stop [-Dstate=DIR]` stops the running host and
 connected clients cleanly. The program is `tools/gate/restart.zig`.
 
 | Command | Built binaries | Pointers updated |
 |---|---|---|
+| `zig build restart -Dui=none` | `ymir-server`, `libfff_c` (restarts server only) | `DIR/current -> release-SHA` |
 | `zig build restart` (default `-Dui=tui`) | `ymir-server`, `ymir` (POSIX TUI), `libfff_c` | `DIR/current -> release-SHA` |
 | `zig build restart -Dui=gui` | `ymir-server`, `ymir-gui`, `libfff_c` (no TUI compiled) | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |
 | `zig build restart -Dui=both` | `ymir-server`, `ymir`, `ymir-gui`, `libfff_c` | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |

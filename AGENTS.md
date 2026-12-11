@@ -9,7 +9,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
   GPU dependency); they talk to the server only through the wire.
 - `ui/tui/`, `ui/app/`, and `ui/gui/`: terminal UI (`ymir`) and desktop GUI (`ymir-gui`)
-  frontends. Selectable with `-Dui=tui|gui|both` (default `both`).
+  frontends. Selectable with `-Dui=none|tui|gui|both` (default `both`).
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).
@@ -41,6 +41,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 ## Fast verification path
 
 - While iterating: `zig build check` (Debug default; `-Doptimize=ReleaseFast` only for benches).
+- Server-only edits iterate with `zig build check -Dui=none`; client-only edits with `zig build check_clients`.
 - Before `done{}` (with `<base>` merged main): run `zig build check`,
   `zig build verify_table -Dbase=<base>` plus the named `-Dfilter` tests,
   `zig build diff_lint -Dbase=<base>`, `zig fmt` on changed files, and items 3 and 5-9 of
