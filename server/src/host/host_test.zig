@@ -12,6 +12,7 @@ const paths = @import("../platform/paths.zig");
 const unix_socket = @import("../loop/root.zig").unix_socket;
 const SystemClock = @import("../clock.zig").SystemClock;
 const project = @import("../platform/project.zig");
+const lifeline = @import("../platform/lifeline.zig");
 const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 
@@ -981,6 +982,9 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
         .data = try std.json.Stringify.valueAlloc(arena, .{ .codemode_stream = mode }, .{}),
     });
     var url: [64]u8 = undefined;
+    // The host names itself the owner of its runners: the runner is hosted, not standalone.
+    var owner_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
+    const owner = (lifeline.self(io) orelse return error.SkipZigTest).write(&owner_buffer);
     var starter: @import("runners.zig").ProcessStarter = .{
         .exe = try cwd.realPathFileAlloc(io, exe, arena),
         .log_dir = root,
@@ -988,6 +992,7 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
         .env = &.{
             try arena.print("HOME={s}", .{home}),
             try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("{s}={s}", .{ lifeline.OWNER_ENV, owner }),
             try arena.print("YMIR_STATE_DIR={s}", .{state}),
             try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
             try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
