@@ -589,10 +589,12 @@ fn start_subagent_notice(
 
 const CoordinationMode = enum { hosted, standalone };
 
-/// Opens the coordination tools of the runner for every admitted project, hosted or standalone
-/// (`--run` without a host). In hosted mode the runner registers a bell row so the host scheduler
-/// can wake it; in standalone mode it creates project.db if absent (just as Runner.open does)
-/// without registering a bell row so standalone claims keep seeing an empty bell table. An oracle
+/// Opens the coordination tools of the runner: always for a subagent. A hosted session opens
+/// them when its project has project.db (the host serves the requests of a project whose
+/// scheduler is open; else error.NoProjectDb) and registers a bell row so the host scheduler
+/// can wake it. A standalone session (`--run` without a host) creates project.db if absent
+/// (just as Runner.open does) and registers no bell row, so standalone claims keep seeing an
+/// empty bell table. An oracle
 /// session acts for its main session (`sup:<main>`) with the oracle role: its replies come from
 /// main and main hears them. `own_db` is the runner's session.db: the caller's context of a
 /// consult with `context=full`.
@@ -611,12 +613,20 @@ fn open_coordination(
     mode: CoordinationMode,
 ) OpenCoordinationError!void {
     const os = paths.Os.native;
-    if (subagent_run == null) {
-        _ = try project_module.ensure_id(gpa, io, root);
-        const project_state = try paths.project_file(arena, os, root, .state);
-        try std.Io.Dir.cwd().createDirPath(io, project_state);
-    }
     const project_db = try paths.project_file(arena, os, root, .project_db);
+    if (subagent_run == null) switch (mode) {
+        .standalone => {
+            _ = try project_module.ensure_id(gpa, io, root);
+            const project_state = try paths.project_file(arena, os, root, .state);
+            try std.Io.Dir.cwd().createDirPath(io, project_state);
+        },
+        // The host serves the requests of a project whose scheduler is open, and that
+        // project has project.db: without it a claim finds no scheduler state.
+        .hosted => std.Io.Dir.cwd().access(io, project_db, .{}) catch |err| switch (err) {
+            error.FileNotFound => return error.NoProjectDb,
+            else => |other| return other,
+        },
+    };
     const planner_db = try layout.file(arena, os, "planner.db");
     // The open of planner.db below reports a folder that is not there.
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn(
@@ -653,7 +663,8 @@ fn open_coordination(
 }
 
 const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || project_module.Error ||
-    std.Io.Dir.CreateDirPathError || Coordination.OpenError;
+    std.Io.Dir.CreateDirPathError || std.Io.Dir.AccessError || Coordination.OpenError ||
+    error{NoProjectDb};
 
 /// The prompt role of a runner's agent: reads the run's canonical role directly
 /// (no re-derivation from `of`), else oracle or main.
@@ -1076,7 +1087,10 @@ pub fn run(
         subagent_run,
         if (standalone) .standalone else .hosted,
     )) |_| true else |err| no_tools: {
-        std.log.warn("coordination: the tools did not open: {t}", .{err});
+        if (err != error.NoProjectDb) std.log.warn(
+            "coordination: the tools did not open: {t}",
+            .{err},
+        );
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
