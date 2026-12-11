@@ -918,8 +918,17 @@ pub const HelpOverlay = struct {
     };
 
     pub const BINDINGS = [_]Binding{
-        .{ .group = .editor, .keys = "Enter", .description = "Send prompt or run command" },
-        .{ .group = .editor, .keys = "Shift+Enter / Alt+Enter", .description = "Insert newline" },
+        .{
+            .group = .editor,
+            .keys = "Enter",
+            .description = "Send prompt or command; while busy, steer the turn",
+        },
+        .{
+            .group = .editor,
+            .keys = "Shift+Enter / Alt+Enter",
+            .description = "Newline (Alt+Enter while busy: queue a follow-up)",
+        },
+        .{ .group = .editor, .keys = "Alt+Up", .description = "Edit the last queued prompt" },
         .{ .group = .editor, .keys = "Left / Right", .description = "Move cursor" },
         .{
             .group = .editor,

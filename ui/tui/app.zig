@@ -49,6 +49,8 @@ const EFFORT_NAMES = status_file.SETTINGS[EFFORT].values;
 const MODELS_MAX = 4096;
 const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
+/// The queued prompts the client keeps; the host's queue is shorter.
+const QUEUE_ENTRIES_MAX = 64;
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 /// The open approvals and dialogs the TUI keeps; the oldest one shows as a card.
 pub const OPEN_REQUESTS_MAX = 16;
@@ -259,6 +261,9 @@ request_choice: u32 = 0,
 request_editor: Editor = .{},
 /// The host sent `x-ymir/host/closing`: the frame loop ends.
 host_closing: bool = false,
+/// The prompts the host holds for the running turn, oldest first; the arena owns the text.
+queue_arena: std.heap.ArenaAllocator,
+queue: []const wire.QueueEntry = &.{},
 
 pub fn init(
     gpa: Allocator,
@@ -272,6 +277,7 @@ pub fn init(
         .resume_picker = .init(gpa),
         .command_popup = .init(gpa),
         .subagents = .init(gpa),
+        .queue_arena = .init(gpa),
         .project = project,
         .folder = std.fs.path.basename(cwd),
         .cwd = cwd,
@@ -286,6 +292,7 @@ pub fn deinit(app: *App) void {
     app.subagents.deinit();
     app.resume_picker.deinit();
     app.models_arena.deinit();
+    app.queue_arena.deinit();
     app.timeline.deinit();
     app.* = undefined;
 }
@@ -652,6 +659,55 @@ fn take_snapshot(
     app.page_offset = 0;
     for (snapshot.subagents) |subagent| app.update_subagent(subagent);
     try app.refresh_vcs(client, arena);
+    try app.refresh_queue(client, arena);
+}
+
+/// The queue of a session that the client did not follow: `queue.updated` keeps it after.
+fn refresh_queue(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"queue/list")) return app.set_queue(&.{});
+    const result = client.call(arena, .@"queue/list", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
+        error.Remote => return app.set_queue(&.{}),
+        else => |rest| return rest,
+    };
+    try app.set_queue(result.queue);
+}
+
+/// Copies the entries the strip shows; the copies of the queue before go.
+fn set_queue(app: *App, entries: []const wire.QueueEntry) Error!void {
+    _ = app.queue_arena.reset(.retain_capacity);
+    const arena = app.queue_arena.allocator();
+    const count = @min(entries.len, QUEUE_ENTRIES_MAX);
+    const copies = try arena.alloc(wire.QueueEntry, count);
+    for (entries[0..count], copies) |entry, *copy| copy.* = .{
+        .id = try arena.dupe(u8, entry.id),
+        .text = try arena.dupe(u8, entry.text),
+        .mode = entry.mode,
+        .image_count = entry.image_count,
+    };
+    app.queue = copies;
+}
+
+/// Alt+Up: the newest queued prompt leaves the queue and goes back into the editor.
+fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.queue.len == 0) return;
+    if (!client.serves(.@"queue/cancel")) {
+        app.set_notice("This host does not support taking back a queued prompt");
+        return;
+    }
+    const newest = app.queue[app.queue.len - 1];
+    // A `queue.updated` during the call replaces the copies.
+    const text = try arena.dupe(u8, newest.text);
+    _ = client.call(arena, .@"queue/cancel", .{
+        .session = app.session(),
+        .id = newest.id,
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |rest| return rest,
+    };
+    app.queue = app.queue[0 .. app.queue.len - 1];
+    app.insert(text, .block);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -823,6 +879,15 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 options,
             ) catch return error.BadMessage;
             app.remove_request(data.request);
+        },
+        .@"queue.updated" => {
+            const entries = std.json.parseFromValueLeaky(
+                []const wire.QueueEntry,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            try app.set_queue(entries);
         },
         else => {},
     }
@@ -1024,7 +1089,8 @@ fn request_input(
     }
 }
 
-fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
+/// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
+fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!bool {
     const prompt = app.editor.text();
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0) return false;
@@ -1060,7 +1126,7 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
         const started = try client.call(arena, .@"turn/start", .{
             .session = app.session(),
             .input = .{ .text = prompt },
-            .mode = .queue,
+            .mode = mode,
         });
         if (started.item.len > 0 or started.queued) app.busy = true;
     }
@@ -1253,7 +1319,7 @@ pub fn input(
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
-                    return .of_quit(try app.submit(client, arena));
+                    return .of_quit(try app.submit(client, arena, .steer));
                 }
             },
             else => {},
@@ -1295,11 +1361,16 @@ pub fn input(
     } else if (Editor.Action.of(key)) |action| {
         editor.apply(&app.kill_ring, action);
     } else switch (key.code) {
-        .enter => if (key.mods.shift or key.mods.alt) {
+        // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
+        .enter => if (key.mods.alt and app.busy) {
+            return .of_quit(try app.submit(client, arena, .queue));
+        } else if (key.mods.shift or key.mods.alt) {
             app.insert("\n", .typed);
-        } else return .of_quit(try app.submit(client, arena)),
+        } else return .of_quit(try app.submit(client, arena, .steer)),
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
-        .up => if (!editor.move_line(.up)) app.recall(.older),
+        .up => if (key.mods.alt) {
+            try app.dequeue(client, arena);
+        } else if (!editor.move_line(.up)) app.recall(.older),
         .down => if (!editor.move_line(.down)) app.recall(.newer),
         .page_up => app.page_offset +|= app.page_rows,
         .page_down => app.page_offset -|= app.page_rows,

@@ -1796,6 +1796,38 @@ fn layout_editor_rule(
     try lines.put_rule(label, label_style, rule_style, .default);
 }
 
+/// The queued prompts the strip shows at most; a count stands for the older ones.
+const QUEUE_ROWS_MAX = 3;
+
+/// The strip over the editor: the newest queued prompts with their badge, then the key.
+fn layout_queue(lines: *Lines, queue: []const wire.QueueEntry, max_rows: u16) !void {
+    assert(queue.len > 0);
+    assert(max_rows > 0);
+    const hint_rows: u16 = @intFromBool(max_rows > 1);
+    const shown = @min(queue.len, QUEUE_ROWS_MAX, max_rows - hint_rows);
+    const older = queue.len - shown;
+    for (queue[older..]) |entry| {
+        const badge: []const u8, const color = switch (entry.mode) {
+            .steer => .{ "[steer] ", lines.palette.tool },
+            .queue => .{ "[follow-up] ", lines.palette.accent },
+        };
+        try lines.put("  ", .{}, false);
+        try lines.put(badge, .{ .fg = color, .mods = .{ .bold = true } }, false);
+        const first_line = std.mem.cutScalar(u8, entry.text, '\n');
+        const shown_text = if (first_line) |cut| cut[0] else entry.text;
+        try lines.put(shown_text, lines.s_normal(), false);
+        try lines.newline();
+    }
+    if (hint_rows == 0) return;
+    var buffer: [64]u8 = undefined;
+    const hint = if (older > 0)
+        std.mem.print(&buffer, "  {d} more · Alt+Up: edit the last one", .{older}) catch ""
+    else
+        "  Alt+Up: edit the last one";
+    try lines.put(hint, lines.s_dim(), false);
+    try lines.newline();
+}
+
 fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height: u16) !void {
     const label: []const u8 = switch (setting) {
         .model => "Model",
@@ -2460,6 +2492,9 @@ pub fn draw(
         }
     } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
         try layout_command_popup(&cmd_lines, &app.command_popup, area_above_prompt);
+        popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
+    } else if (app.queue.len > 0 and area_above_prompt > 0 and !overlay_open) {
+        try layout_queue(&cmd_lines, app.queue, area_above_prompt);
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     }
     const chat_rows = area_above_prompt - popup_rows;
