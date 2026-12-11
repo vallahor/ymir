@@ -66,7 +66,10 @@ fn check_work(renderer: *const Renderer, ctx: *const ymui.Context, stage: Stage)
     const work = renderer.last_paint;
     try testing.expect(!work.fallback);
     try testing.expect(work.total_tiles > 1);
-    try testing.expectEqual(1, work.composites);
+    // A frame with no dirty tile leaves the output as it is: no composite, no flush.
+    const delivered = work.dirty_tiles > 0;
+    try testing.expectEqual(@intFromBool(delivered), work.composites);
+    try testing.expectEqual(delivered, work.output != .none);
     switch (stage) {
         .initial, .invalidate => try testing.expectEqual(work.total_tiles, work.dirty_tiles),
         .edit, .show, .move, .dismiss => {

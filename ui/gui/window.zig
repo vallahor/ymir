@@ -660,13 +660,12 @@ pub const Renderer = struct {
         }
         r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
-        if (cached) {
-            const start = r.zone_start();
-            // The backbuffer does not survive present. Copy the complete retained target.
-            try r.composite(r.target_texture.?);
-            r.zone_end(.composite, start);
-        }
-        if (r.surface == null) {
+        if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending) {
+            // The output already shows the retained target. The background floor of the
+            // pacing counts this frame like a presented one.
+            r.last_present_ms = r.now_ms();
+        } else if (r.surface == null) {
+            if (cached) try r.composite_target();
             const start = r.zone_start();
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.zone_end(.present, start);
@@ -675,6 +674,7 @@ pub const Renderer = struct {
             r.expose_pending = false;
             r.last_paint.output = .present;
         } else {
+            if (cached) try r.composite_target();
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
             r.last_paint.output = .flush;
@@ -682,6 +682,13 @@ pub const Renderer = struct {
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
         r.event_list.clear();
+    }
+
+    fn composite_target(r: *Renderer) Error!void {
+        const start = r.zone_start();
+        // The backbuffer does not survive present. Copy the complete retained target.
+        try r.composite(r.target_texture.?);
+        r.zone_end(.composite, start);
     }
 
     /// The device cannot retain pixels across a lost render target.
