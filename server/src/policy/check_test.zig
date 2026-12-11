@@ -269,6 +269,24 @@ test "one check: http is a net action on the URL host; rules and modes decide it
     try testing.expectEqual(Decision.deny, read_only.decision);
 }
 
+test "one check: http to a public host is allowed in the default mode and floor" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .home = "/h", .project = "/p", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    try testing.expectEqual(.auto, policy.mode);
+    const fetched = try check(arena.allocator(), &policy, .{
+        .tool = "http",
+        .args = "{\"method\":\"GET\",\"url\":\"https://example.com/\",\"credentials\":0}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.allow, fetched.decision);
+    try testing.expectEqualStrings("example.com", fetched.actions[0].target);
+}
+
 test "one check: tools become actions, unknown tools are denied" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
