@@ -615,6 +615,20 @@ pub fn build(b: *std.Build) void {
     b.step("bench_paint", "Replay frames in full and cached paint (FRAMES and window after --)")
         .dependOn(&bench_paint_run.step);
 
+    var bench_memory_options = main_options;
+    bench_memory_options.root_source_file = b.path("ui/gui/memory_bench.zig");
+    const bench_memory_module = b.createModule(bench_memory_options);
+    bench_memory_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const bench_memory = b.addExecutable(.{
+        .name = "bench-memory",
+        .root_module = bench_memory_module,
+    });
+    check.dependOn(&bench_memory.step);
+    const bench_memory_run = b.addRunArtifact(bench_memory);
+    bench_memory_run.has_side_effects = true;
+    b.step("bench_memory", "Report resident and live bytes across a large-to-small session switch")
+        .dependOn(&bench_memory_run.step);
+
     const exe = install_gui(b, gui_step, .{
         .main_options = main_options,
         .strip = strip,
