@@ -639,7 +639,7 @@ fn strip_wrappers(words: []const []const u8) []const []const u8 {
 }
 
 /// False when `command` is classified read-only or only targets directories outside `cwd`.
-fn shell_may_mutate_cwd(
+pub fn shell_may_mutate_cwd(
     arena: Allocator,
     command: []const u8,
     cwd: []const u8,

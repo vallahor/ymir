@@ -154,11 +154,13 @@ pub fn matches_shell(cache: *TestReuse, io: Io, shell: []const u8, match: Match)
 }
 
 /// Bash calls this only after admission. Do not expose a report before that check.
-pub fn skip_shell(cache: *TestReuse, io: Io, shell: []const u8, stamp: Stamp) bool {
+/// Reuses the file stamp already computed by `test_run_tool.expect_log`, verifying the cache
+/// generation is still idle and no shell has started or ended (`epoch`).
+pub fn skip_shell(cache: *TestReuse, io: Io, shell: []const u8, epoch: u64) bool {
     cache.mutex.lockUncancelable(io);
     defer cache.mutex.unlock(io);
     const pending = if (cache.pending) |*value| value else return false;
-    if (!cache.current(stamp) or !std.meta.eql(pending.stamp, stamp)) return false;
+    if (!cache.current(pending.stamp) or pending.stamp.shells != epoch) return false;
     if (pending.hit == null or pending.served) return false;
     if (!std.mem.eql(u8, &pending.shell, &key(shell))) return false;
     pending.served = true;

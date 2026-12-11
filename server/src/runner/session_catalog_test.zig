@@ -5118,6 +5118,26 @@ test "spec tests: the edit script's result does not wait for the start" {
     try testing.expectEqual(2, try project.runs());
 }
 
+test "spec tests: consecutive edits and reads do not block on the prior speculative start" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const direct = SpecProject.value(try project.run(SpecProject.TESTS));
+    // Hold spec.mutex to simulate an in-flight prior spec_start_run.
+    {
+        project.session.codemode.spec.lock(testing.io);
+        defer project.session.codemode.spec.unlock(testing.io);
+        const read_out = try project.run("return read{path='a.txt', offset=1, limit=5}");
+        try testing.expect(std.mem.find(u8, read_out, "good") != null);
+        _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+        _ = try project.run("edit{path='a.txt', old='x 2', new='x 3'}");
+    }
+    project.session.codemode.spec.join(testing.io);
+    try testing.expect(project.session.codemode.spec.running());
+    try testing.expectEqualStrings(direct, SpecProject.value(try project.run(SpecProject.TESTS)));
+    try testing.expectEqual(2, try project.runs());
+}
+
 test "spec tests: a write between the start and the claim discards the speculative run" {
     var project: SpecProject = undefined;
     try project.init(false);

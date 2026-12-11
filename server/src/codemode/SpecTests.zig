@@ -23,6 +23,7 @@ const checks_config = @import("checks_config.zig");
 const tree_print = @import("../agent/tree_print.zig");
 const TestReuse = @import("../harness/TestReuse.zig");
 const bash = @import("../harness/bash.zig");
+const ChangedFiles = @import("../harness/changed_files.zig");
 
 /// The edited paths a script keeps for the prediction.
 pub const EDITS_MAX = 64;
@@ -35,12 +36,23 @@ pub const ENV_NAME = "YMIR_SPEC_TESTS";
 /// The bytes of a bash job id ("b" and a number).
 const JOB_ID_MAX = 16;
 
-/// Guards every field but `thread`.
+/// Guards the running speculative job and `last`.
 mutex: std.Io.Mutex = .init,
-/// Guards `thread`.
+/// Guards `edits` and `tested` (never contends with `spec_start_run`).
+edits_mutex: std.Io.Mutex = .init,
+/// Guards `pending_edits` and `worker_active` (leaf lock, never held across join).
 thread_mutex: std.Io.Mutex = .init,
-/// The start's thread (null: none).
+/// Serializes joining and spawning `thread` (always acquired before `thread_mutex`).
+join_mutex: std.Io.Mutex = .init,
+/// The start's worker thread (null: none).
 thread: ?std.Thread = null,
+/// True while the worker thread has not exited its pending-edits loop.
+worker_active: bool = false,
+/// Latest queued edits waiting for the worker thread to pick up.
+pending_edits: ?Edits = null,
+pending_edits_gen: u64 = 0,
+/// Monotonic counter bumped on every edit, new start, or discard so obsolete starts bail early.
+pending_gen: std.atomic.Value(u64) = .init(0),
 /// The running speculative job's id ("" none) and its shell's pid (0 none).
 job: [JOB_ID_MAX]u8 = @splat(0),
 job_len: u8 = 0,
@@ -83,6 +95,8 @@ pub const Link = struct {
     io: std.Io,
     catalog: catalog_module.Catalog,
     root: []const u8,
+    git_env: ?*const std.process.Environ.Map = null,
+    index_cache: ?*ChangedFiles = null,
 };
 
 /// A started speculative run, for `started`.
@@ -109,8 +123,9 @@ pub fn note_edit(
     io: std.Io,
     path: []const u8,
 ) Allocator.Error!void {
-    spec.mutex.lockUncancelable(io);
-    defer spec.mutex.unlock(io);
+    _ = spec.pending_gen.fetchAdd(1, .acq_rel);
+    spec.edits_mutex.lockUncancelable(io);
+    defer spec.edits_mutex.unlock(io);
     spec.tested = false;
     if (path.len == 0) return;
     if (spec.edits.len >= EDITS_MAX) return;
@@ -120,16 +135,16 @@ pub fn note_edit(
 
 /// Notes a tests{} call: the edits before it need no speculative run.
 pub fn note_tested(spec: *SpecTests, io: std.Io) void {
-    spec.mutex.lockUncancelable(io);
-    defer spec.mutex.unlock(io);
+    spec.edits_mutex.lockUncancelable(io);
+    defer spec.edits_mutex.unlock(io);
     spec.tested = true;
 }
 
 /// The edits of the script that ended, when it ran no tests{} after them (else none, freed);
 /// the state keeps no edit after it.
 pub fn take_edits(spec: *SpecTests, gpa: Allocator, io: std.Io) Edits {
-    spec.mutex.lockUncancelable(io);
-    defer spec.mutex.unlock(io);
+    spec.edits_mutex.lockUncancelable(io);
+    defer spec.edits_mutex.unlock(io);
     defer spec.tested = false;
     if (spec.tested) {
         spec.edits.deinit(gpa);
@@ -138,6 +153,11 @@ pub fn take_edits(spec: *SpecTests, gpa: Allocator, io: std.Io) Edits {
     const taken = spec.edits;
     spec.edits = .{};
     return taken;
+}
+
+/// True when a newer edit, start, or discard superseded generation `gen`.
+pub fn is_superseded(spec: *const SpecTests, gen: u64) bool {
+    return spec.pending_gen.load(.acquire) != gen;
 }
 
 /// Keeps the runner command of a tests{} call: the next prediction.
@@ -185,28 +205,73 @@ pub fn note_call(
 
 /// Waits for the start's thread (none: nothing). Never on that thread.
 pub fn join(spec: *SpecTests, io: std.Io) void {
-    spec.thread_mutex.lockUncancelable(io);
-    defer spec.thread_mutex.unlock(io);
+    spec.join_mutex.lockUncancelable(io);
+    defer spec.join_mutex.unlock(io);
     spec.join_locked();
 }
 
-/// Starts `start_main(context, edits)` on the start's thread after the last one ended. No
-/// thread: the edits go.
+const PendingWork = struct { edits: Edits, gen: u64 };
+
+fn pop_pending(spec: *SpecTests, io: std.Io) ?PendingWork {
+    spec.thread_mutex.lockUncancelable(io);
+    defer spec.thread_mutex.unlock(io);
+    if (spec.pending_edits) |edits| {
+        const gen = spec.pending_edits_gen;
+        spec.pending_edits = null;
+        return .{ .edits = edits, .gen = gen };
+    }
+    spec.worker_active = false;
+    return null;
+}
+
+/// Hands `edits` to the speculative start worker without blocking on an in-flight start.
 pub fn start(
     spec: *SpecTests,
     gpa: Allocator,
     io: std.Io,
-    comptime start_main: fn (*anyopaque, Edits) void,
+    comptime start_main: fn (*anyopaque, Edits, u64) void,
     context: *anyopaque,
     edits: Edits,
 ) void {
-    spec.thread_mutex.lockUncancelable(io);
-    defer spec.thread_mutex.unlock(io);
+    const gen = spec.pending_gen.fetchAdd(1, .acq_rel) + 1;
+    {
+        spec.thread_mutex.lockUncancelable(io);
+        if (spec.pending_edits) |*old| old.deinit(gpa);
+        spec.pending_edits = edits;
+        spec.pending_edits_gen = gen;
+        if (spec.worker_active) {
+            spec.thread_mutex.unlock(io);
+            return;
+        }
+        spec.thread_mutex.unlock(io);
+    }
+    spec.join_mutex.lockUncancelable(io);
+    defer spec.join_mutex.unlock(io);
     spec.join_locked();
-    spec.thread = std.Thread.spawn(.{}, start_main, .{ context, edits }) catch null;
+    spec.thread_mutex.lockUncancelable(io);
+    if (spec.worker_active or spec.pending_edits == null) {
+        spec.thread_mutex.unlock(io);
+        return;
+    }
+    spec.worker_active = true;
+    spec.thread_mutex.unlock(io);
+
+    const Worker = struct {
+        fn run(s: *SpecTests, wio: std.Io, ctx: *anyopaque) void {
+            while (s.pop_pending(wio)) |work| {
+                start_main(ctx, work.edits, work.gen);
+            }
+        }
+    };
+    spec.thread = std.Thread.spawn(.{}, Worker.run, .{ spec, io, context }) catch null;
     if (spec.thread == null) {
-        var owned = edits;
-        owned.deinit(gpa);
+        spec.thread_mutex.lockUncancelable(io);
+        spec.worker_active = false;
+        if (spec.pending_edits) |*old| {
+            old.deinit(gpa);
+            spec.pending_edits = null;
+        }
+        spec.thread_mutex.unlock(io);
     }
 }
 
@@ -316,8 +381,14 @@ fn take(link: Link, arena: Allocator, command: []const u8) Allocator.Error!?Take
     spec.lock(link.io);
     defer spec.unlock(link.io);
     if (!spec.running()) return null;
+    const tree: tree_print.Tree = .{
+        .io = link.io,
+        .cwd = link.root,
+        .git_env = link.git_env,
+        .index_cache = link.index_cache,
+    };
     if (!std.mem.eql(u8, command, spec.key) or
-        try tree_print.changed(link.gpa, link.io, link.root, spec.print))
+        try tree.differs(link.gpa, spec.print))
     {
         try drop_locked(link, arena);
         return null;
@@ -359,6 +430,7 @@ fn take(link: Link, arena: Allocator, command: []const u8) Allocator.Error!?Take
 /// Ends the speculative run after the start's thread: see `drop_locked`.
 pub fn discard(link: Link, arena: Allocator) Allocator.Error!void {
     const spec = link.state;
+    _ = spec.pending_gen.fetchAdd(1, .acq_rel);
     spec.join(link.io);
     spec.lock(link.io);
     defer spec.unlock(link.io);
@@ -426,6 +498,7 @@ fn forget(spec: *SpecTests, gpa: Allocator) void {
 /// Frees the state; the caller joined the thread and ended the job.
 pub fn deinit(spec: *SpecTests, gpa: Allocator) void {
     assert(spec.thread == null);
+    if (spec.pending_edits) |*pending| pending.deinit(gpa);
     spec.edits.deinit(gpa);
     spec.forget(gpa);
     gpa.free(spec.last);

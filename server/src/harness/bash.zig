@@ -1276,8 +1276,8 @@ pub fn run(
     const is_bash = shells.shell_kind == .bash;
     const helper = is_bash and options.bash_purpose == .test_runner and !background and
         cache.matches_shell(io, command, .hit);
-    if (helper) if (try harness.test_stamp(arena)) |stamp| {
-        if (!stop.load(.acquire) and cache.skip_shell(io, command, stamp)) return .{
+    if (helper) if (shells.quiet_epoch()) |epoch| {
+        if (!stop.load(.acquire) and cache.skip_shell(io, command, epoch)) return .{
             .text = "",
             .details_json = "{\"exit\":0,\"ms\":0}",
         };

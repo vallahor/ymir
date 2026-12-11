@@ -3019,3 +3019,58 @@ test "guide: route classifies bare globals and detects nested edits" {
     defer g3.deinit();
     try testing.expectEqualStrings("", try g3.hint(arena, ctx, &read_only, false));
 }
+
+test "guide: pure read codemode, edit-only, and precomputed tree_diff batches skip git scans" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const base_print: tree_print.Print = .{ .hash = 42, .git = true };
+    guide.print = base_print;
+    // Non-existent cwd proves no git subprocess is spawned on any of these turns.
+    const ctx: Context = .{ .io = testing.io, .cwd = "/nonexistent-guide-skip-git-path" };
+
+    // Pure codemode with no nested calls and explicit unrecorded_effect=false skips tree scan.
+    const empty_script = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"return 'ok'\"}",
+        .unrecorded_effect = false,
+    }};
+    _ = try guide.turn(arena, ctx, &empty_script, false);
+    try testing.expectEqual(base_print, guide.print.?);
+    try testing.expect(!guide.print_stale);
+
+    // Edit-only batch marks print_stale without spawning git.
+    const edit_only = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }},
+        .unrecorded_effect = false,
+    }};
+    _ = try guide.turn(arena, ctx, &edit_only, false);
+    try testing.expect(guide.print_stale);
+
+    // Shell batch carrying precomputed tree_diff and tree_after reuses them without spawning git.
+    const next_print: tree_print.Print = .{ .hash = 99, .git = true };
+    const shell_precomputed = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_diff = .unchanged,
+        .tree_after = next_print,
+    }};
+    _ = try guide.turn(arena, ctx, &shell_precomputed, false);
+    try testing.expectEqual(next_print, guide.print.?);
+    try testing.expect(!guide.print_stale);
+
+    // TestReuse-skipped shell batch (.tree_diff = .unchanged, .tree_after = null) keeps print.
+    const reuse_hit = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"./test.sh a > log 2>&1\"}" }},
+        .unrecorded_effect = false,
+        .tree_diff = .unchanged,
+        .tree_after = null,
+    }};
+    _ = try guide.turn(arena, ctx, &reuse_hit, false);
+    try testing.expectEqual(next_print, guide.print.?);
+}

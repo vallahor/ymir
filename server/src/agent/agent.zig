@@ -81,6 +81,7 @@ const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const tree_print = @import("tree_print.zig");
+const ChangedFiles = @import("../harness/changed_files.zig");
 const notice_nonce = @import("notice.zig");
 const read_image_module = @import("read_image.zig");
 const explore = @import("../harness/explore.zig");
@@ -506,6 +507,8 @@ pub const Config = struct {
     prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
+    /// Optional shared private-index cache for fast git status in guide and turn tree prints.
+    index_cache: ?*ChangedFiles = null,
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
     /// The host-managed login of the model; null: the credential is sent as it is.
@@ -748,6 +751,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
     native.guide.git_env = config.git_env;
+    native.guide.index_cache = config.index_cache;
     native.guide.single_read_enabled = config.prompt_variant == .guide_single_read;
     native.totals.model = config.model;
     native.totals.provider = config.descriptor.id;
@@ -1745,7 +1749,12 @@ fn turn(native: *Native) TurnError!TurnResult {
 /// The work tree of a subagent's turn (it has a wait tool and a folder); null: none.
 fn turn_tree(native: *const Native) ?tree_print.Tree {
     if (native.config.turn_wait == null or native.config.parts.cwd.len == 0) return null;
-    return .{ .io = native.io, .cwd = native.config.parts.cwd, .git_env = native.config.git_env };
+    return .{
+        .io = native.io,
+        .cwd = native.config.parts.cwd,
+        .git_env = native.config.git_env,
+        .index_cache = native.config.index_cache,
+    };
 }
 
 /// The context figures of the budget line, in real tokens: the estimate once the batch's
@@ -3738,6 +3747,15 @@ fn settle_batch_stream(native: *Native, slot: *Slot) void {
 const BatchEnd = struct { edited: bool, report_candidate: bool };
 
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
+fn batch_needs_guide_print(slots: []const Slot) bool {
+    const Direct = enum { codemode, read, grep, find, ls, edit, write };
+    for (slots) |slot| {
+        if (!slot.allowed) continue;
+        if (std.meta.stringToEnum(Direct, slot.call.name) == null) return true;
+    }
+    return false;
+}
+
 fn run_batch(native: *Native) TurnError!BatchEnd {
     const batch_ns = native.clock.monotonic_ns();
     const messages = native.history.items();
@@ -3815,8 +3833,11 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const arena = slot.arena.allocator();
         slot.allowed = try native.admit_result(slot, native.gate.settle_bound(arena, pending));
     }
-    // The tree before the batch: a change no edit explains shows after it.
-    try native.guide.begin(native.io, native.config.parts.cwd);
+    // Take or refresh the guide baseline only when a direct non-codemode call can mutate the
+    // tree via shell/plugin/MCP; codemode takes its own print lazily only when a shell runs.
+    if (batch_needs_guide_print(slots[0..count_calls])) {
+        try native.guide.ensure_print(native.io, native.config.parts.cwd);
+    }
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
     defer native.ping_round_end();
@@ -3928,6 +3949,15 @@ fn prepare_finished_batch(
             .failed = slot.result.is_error,
             .refused = slot.refused or slot.result.refused,
             .nested = nested,
+            .unrecorded_effect = if (std.meta.stringToEnum(
+                enum { codemode },
+                slot.call.name,
+            ) != null)
+                slot.result.unrecorded_effect
+            else
+                null,
+            .tree_diff = slot.result.tree_diff,
+            .tree_after = slot.result.tree_after,
         };
     }
     var answer: std.ArrayList([]const u8) = .empty;

@@ -1230,6 +1230,7 @@ pub fn run(
     defer git_env.deinit();
     session_catalog.codemode.workspace.?.git_env = &git_env;
     session_catalog.codemode.outcome = outcome;
+    session_tools.harness.git_env = &git_env;
     session_tools.harness.context.outcome = outcome;
     if (plugins) |host| {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -1441,6 +1442,7 @@ pub fn run(
         ),
         .outcome = outcome,
         .git_env = &git_env,
+        .index_cache = &session_tools.harness.changed,
         .rules_dirs = try rules_dirs(
             arena,
             folders.home,

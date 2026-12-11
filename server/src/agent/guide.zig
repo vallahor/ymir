@@ -20,6 +20,7 @@ const composite_module = @import("guide_composite.zig");
 const route_module = @import("guide_route.zig");
 const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
+const ChangedFiles = @import("../harness/changed_files.zig");
 const git_run = @import("../git/run.zig");
 const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
@@ -54,7 +55,10 @@ route: route_module.RouteState = .{},
 /// The tree after the last batch: a change no edit explains is a change a command made.
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
+/// True after an edit-only batch deferred refreshing `print` until a shell batch needs it.
+print_stale: bool = false,
 git_env: ?*const std.process.Environ.Map = null,
+index_cache: ?*ChangedFiles = null,
 idem_key: []u8 = &.{},
 /// The last batch's structured outcome: the effort escalation reads it.
 outcome: effort_escalate.Outcome = .none,
@@ -229,6 +233,12 @@ pub const Call = struct {
     created_plan: i64 = 0,
     /// A script's nested calls, in run order: the guide reads them as calls of the batch.
     nested: []const Call = &.{},
+    /// For a codemode call: whether an unrecorded mutating helper ran (null: unknown/synthetic).
+    unrecorded_effect: ?bool = null,
+    /// Precomputed tree diff from a script's own tree scan, reused to avoid a duplicate git call.
+    tree_diff: ?tree_print.Tree.Diff = null,
+    /// Precomputed post-script tree print, reused to avoid a duplicate git call.
+    tree_after: ?tree_print.Print = null,
 };
 
 /// What the hints read of the agent.
@@ -296,7 +306,12 @@ pub fn pick(guide: *Guide, kind: Kind) bool {
 }
 
 fn tree(guide: *const Guide, io: std.Io, cwd: []const u8) tree_print.Tree {
-    return .{ .io = io, .cwd = cwd, .git_env = guide.git_env };
+    return .{
+        .io = io,
+        .cwd = cwd,
+        .git_env = guide.git_env,
+        .index_cache = guide.index_cache,
+    };
 }
 
 /// Before the first batch: the tree it starts from. Later batches start from the print
@@ -304,6 +319,16 @@ fn tree(guide: *const Guide, io: std.Io, cwd: []const u8) tree_print.Tree {
 pub fn begin(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void {
     if (!guide.pieces.contains(.guide) or guide.print != null or cwd.len == 0) return;
     guide.print = try guide.tree(io, cwd).take(guide.gpa, .{});
+    guide.print_stale = false;
+}
+
+/// Ensures `guide.print` is fresh before a direct shell/plugin batch runs.
+pub fn ensure_print(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void {
+    if (!guide.pieces.contains(.guide) or cwd.len == 0) return;
+    if (guide.print == null or guide.print_stale) {
+        guide.print = try guide.tree(io, cwd).take(guide.gpa, .{});
+        guide.print_stale = false;
+    }
 }
 
 /// A new user request: its first changed or failed line holds the why paragraph again.
@@ -327,14 +352,51 @@ pub fn turn(
     guide.outcome = effort_escalate.outcome_of(ops.items);
     // Off: the batch still gives its outcome to the effort escalation.
     if (!guide.pieces.contains(.guide)) return "";
-    if (guide.print) |before| {
-        if (try guide.shell_change(&ops, arena, context, before)) {
-            state.reset_baseline();
-            guide.mutated = false;
-            guide.failed = false;
+    var has_shell = false;
+    var has_mutation = false;
+    for (ops.items) |op| {
+        if (op.shell) has_shell = true;
+        if (op.kind == .mutation) has_mutation = true;
+    }
+    if (has_shell) {
+        const precomputed: ?struct { diff: tree_print.Tree.Diff, after: ?tree_print.Print } = blk: {
+            if (calls.len == 1) {
+                if (calls[0].tree_diff) |d| {
+                    if (calls[0].tree_after != null or d == .unchanged) {
+                        break :blk .{ .diff = d, .after = calls[0].tree_after };
+                    }
+                }
+            }
+            break :blk null;
+        };
+        if (precomputed) |res| {
+            const in_git = if (res.after) |after|
+                after.git
+            else if (guide.print) |p|
+                p.git
+            else
+                true;
+            if (try shell_change_diff(&ops, arena, in_git, res.diff)) {
+                state.reset_baseline();
+                guide.mutated = false;
+                guide.failed = false;
+            }
+            if (res.after) |after| {
+                guide.print = after;
+                guide.print_stale = false;
+            }
+        } else if (guide.print) |before| {
+            const res = try guide.tree(context.io, context.cwd).diff_print(guide.gpa, before);
+            if (try shell_change_diff(&ops, arena, before.git, res.diff)) {
+                state.reset_baseline();
+                guide.mutated = false;
+                guide.failed = false;
+            }
+            guide.print = res.print;
+            guide.print_stale = false;
         }
-        // The next batch's baseline, this batch's changes in it.
-        guide.print = try guide.tree(context.io, context.cwd).take(guide.gpa, .{});
+    } else if (has_mutation) {
+        guide.print_stale = true;
     }
     state.declared = declared(context);
     state.expect = guide.pieces.contains(.expect);
@@ -428,9 +490,12 @@ pub fn hints(
 /// call that may make one. Outside git a build's outputs change the files too: before the
 /// first such call, so a run that passes still verifies. Returns true when a git operation
 /// moved HEAD and the verification baseline should reset.
-fn shell_change(guide: *Guide, ops: *std.ArrayList(
-    phase_module.Op,
-), arena: Allocator, context: Context, before: tree_print.Print) error{OutOfMemory}!bool {
+fn shell_change_diff(
+    ops: *std.ArrayList(phase_module.Op),
+    arena: Allocator,
+    in_git: bool,
+    tree_diff: tree_print.Tree.Diff,
+) error{OutOfMemory}!bool {
     var mutated = false;
     var first_shell: ?usize = null;
     var last_shell: ?usize = null;
@@ -441,7 +506,7 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
         last_shell = index;
     }
     const last = last_shell orelse return false;
-    switch (try guide.tree(context.io, context.cwd).diff(guide.gpa, before)) {
+    switch (tree_diff) {
         .unchanged => return false,
         .head_moved => return true,
         .changed => {},
@@ -449,7 +514,7 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
     if (mutated) return false;
     const at = if (ops.items[last].gate and !ops.items[last].failed)
         last
-    else if (before.git)
+    else if (in_git)
         last + 1
     else
         first_shell.?;
@@ -1040,8 +1105,13 @@ fn ops_of(
             // gate{job=ID} in a later script looks at the job a gate{} started.
             var gate = std.mem.find(u8, code, "gate{") != null or
                 std.mem.find(u8, code, "gate(") != null;
-            // A script with no nested calls may still have run an unrecorded tool.
-            try ops.append(arena, .{ .shell = call.nested.len == 0 and !call.failed });
+            // A script with no nested calls may still have run an unrecorded tool unless
+            // codemode explicitly reported whether an unrecorded mutating helper ran.
+            const unknown_shell = if (call.unrecorded_effect) |u|
+                u and !call.failed
+            else
+                call.nested.len == 0 and !call.failed;
+            try ops.append(arena, .{ .shell = unknown_shell });
             // tests{} and headless{}: test_run's command action names the call, the bash call
             // after it is the run, and the parse action's report goes to that run.
             var prev: []const u8 = "";

@@ -335,7 +335,7 @@ pub const SessionCatalog = struct {
             .checks = inputs.checks,
             .log_dir = inputs.harness.spill.dir,
             .secrets = inputs.harness.spill.secrets,
-            .workspace = .{ .io = io, .root = inputs.root },
+            .workspace = .{ .io = io, .root = inputs.root, .index_cache = &inputs.harness.changed },
             .test_harness = inputs.harness,
         };
         inputs.harness.test_reuse.configure(io, inputs.test_reuse);
