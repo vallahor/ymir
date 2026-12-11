@@ -1666,10 +1666,23 @@ fn keep_plan(
     k.insert = insert;
     k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
     k.id = slot.next_id();
+    const failed_edit = if (!insert) try resume_module.failed_edit_index(
+        runner.arena,
+        runner.failed_tool,
+        runner.failed_err,
+        tree.source[spans[point].start..spans[point].end],
+    ) else null;
     runner.resume_text = try resume_module.stop_text(
         runner.arena,
         tree,
-        .{ .id = k.id, .at = at, .point = point, .insert = insert, .kind = .failed },
+        .{
+            .id = k.id,
+            .at = at,
+            .point = point,
+            .insert = insert,
+            .kind = .failed,
+            .failed_edit = failed_edit,
+        },
     );
     return true;
 }

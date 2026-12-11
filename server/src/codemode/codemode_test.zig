@@ -8492,3 +8492,61 @@ test "codemode write: append adds to EOF and creates a missing file" {
         try testing.expect(fail.is_error);
     }
 }
+
+test "codemode resume: edit=K patches the K-th edit item directly and hint shows this form" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "code.txt",
+        .data = "alpha = 1\nbeta = 2\ngamma = 3\n",
+    });
+
+    // Pad the trailing comment past RESUME_MIN_REST so the failed edit run is kept.
+    const xs: [1060]u8 = @splat('x');
+    const pad = " -- " ++ xs ++ "\n";
+    const batch_script =
+        "local tag = 'kept'\n" ++
+        "edit{path='code.txt', edits={\n" ++
+        "  {old=[=[alpha = 1]=], new=[=[alpha = 10]=]},\n" ++
+        "  {old=[=[beta = 999]=], new=[=[beta = 20]=]},\n" ++
+        "}}\n" ++
+        "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
+        pad;
+
+    const failed = try tree.run(batch_script);
+    try testing.expect(failed.is_error);
+    try expect_has(
+        failed.text,
+        "resume{run=\"r1\", edit=2, old=[[<fixed old>]], new=[[<fixed new>]]}",
+    );
+
+    // Out-of-range edit=K is refused and keeps the run.
+    const oob = try tree.run("resume{run=\"r1\", edit=5, old=\"beta = 2\"}");
+    try testing.expect(oob.is_error);
+    try expect_has(oob.text, "edit=5");
+
+    // Patch edit 2 with new containing ]=] (no Lua long-bracket collision).
+    const resumed = try tree.run(
+        "resume{run=\"r1\", edit=2, old=\"beta = 2\", new=\"beta = 20 -- ]=] ok\"}",
+    );
+    try testing.expect(!resumed.is_error);
+    try expect_has(resumed.text, "kept|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 3\n");
+
+    // Patching only old keeps the original new intact, and single-edit call hints edit=1.
+    const single_script =
+        "local tag = 'one'\n" ++
+        "edit{path='code.txt', old=[=[gamma = 999]=], new=[=[gamma = 30]=]}\n" ++
+        "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
+        pad;
+    const failed2 = try tree.run(single_script);
+    try testing.expect(failed2.is_error);
+    try expect_has(
+        failed2.text,
+        "resume{run=\"r2\", edit=1, old=[[<fixed old>]], new=[[<fixed new>]]}",
+    );
+    const resumed2 = try tree.run("resume{run=\"r2\", edit=1, old=\"gamma = 3\"}");
+    try testing.expect(!resumed2.is_error);
+    try expect_has(resumed2.text, "one|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 30\n");
+}
