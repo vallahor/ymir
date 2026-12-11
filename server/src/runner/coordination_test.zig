@@ -422,3 +422,53 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         );
     }
 }
+
+test "route: agent.status keeps the plan filter of subagent.list" {
+    const gpa = testing.allocator;
+    const stop: std.atomic.Value(bool) = .init(false);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    for ([_][]const u8{ "yw_seven", "yw_eight" }, [_]i64{ 7, 8 }) |id, plan| {
+        const run: run_module.Run = .{
+            .id = id,
+            .parent = "sup:s_one",
+            .name = id,
+            .cwd = "/p",
+            .state = .running,
+            .plan = plan,
+            .step = 1,
+        };
+        try db_module.run_put(coordination.db, gpa, &run, "s_one", null);
+    }
+    const helpers = coordination.helpers();
+    const listed = try helpers.call(
+        helpers.context,
+        arena,
+        .subagent_list,
+        "{\"plan\":7}",
+        &stop,
+        null,
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_seven") != null);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_eight") == null);
+    const status = try helpers.call(
+        helpers.context,
+        arena,
+        .agent,
+        "{\"action\":\"status\",\"plan\":7}",
+        &stop,
+        null,
+    );
+    try testing.expect(!status.failed);
+    try testing.expectEqualStrings(listed.text, status.text);
+}

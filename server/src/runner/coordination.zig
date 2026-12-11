@@ -1606,7 +1606,8 @@ fn agent_call(
             if (step_num != 0 and is_subagent_start) {
                 coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
-            if (obj.swapRemove("plan")) {
+            // status keeps plan: it is the subagent list's plan filter.
+            if (is_subagent_start and obj.swapRemove("plan")) {
                 forwarded = try std.json.Stringify.valueAlloc(
                     arena,
                     std.json.Value{ .object = obj },
