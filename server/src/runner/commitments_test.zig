@@ -1213,25 +1213,66 @@ test "commitments S3: green gate tag verifies ancestor merged commitments and cl
         .parts = &.{ .code, .wiring },
     }, 24)).ok;
 
+    const ok_res: commitments.Result(void) = .{ .ok = {} };
     try testing.expectEqual(
-        commitments.Result(void){ .ok = {} },
-        try commitments.set_state(f.coord.db, arena, cid_c, .{ .merged = .{ .commit = sha_c } }, .user, null, 30),
+        ok_res,
+        try commitments.set_state(
+            f.coord.db,
+            arena,
+            cid_c,
+            .{ .merged = .{ .commit = sha_c } },
+            .user,
+            null,
+            30,
+        ),
     );
     try testing.expectEqual(
-        commitments.Result(void){ .ok = {} },
-        try commitments.set_state(f.coord.db, arena, cid_s, .{ .merged = .{ .commit = sha_s } }, .user, null, 31),
+        ok_res,
+        try commitments.set_state(
+            f.coord.db,
+            arena,
+            cid_s,
+            .{ .merged = .{ .commit = sha_s } },
+            .user,
+            null,
+            31,
+        ),
     );
     try testing.expectEqual(
-        commitments.Result(void){ .ok = {} },
-        try commitments.set_state(f.coord.db, arena, cid_d, .{ .merged = .{ .commit = sha_d } }, .user, null, 32),
+        ok_res,
+        try commitments.set_state(
+            f.coord.db,
+            arena,
+            cid_d,
+            .{ .merged = .{ .commit = sha_d } },
+            .user,
+            null,
+            32,
+        ),
     );
     try testing.expectEqual(
-        commitments.Result(void){ .ok = {} },
-        try commitments.set_state(f.coord.db, arena, cid_f, .{ .merged = .{ .commit = sha_f } }, .user, null, 33),
+        ok_res,
+        try commitments.set_state(
+            f.coord.db,
+            arena,
+            cid_f,
+            .{ .merged = .{ .commit = sha_f } },
+            .user,
+            null,
+            33,
+        ),
     );
     try testing.expectEqual(
-        commitments.Result(void){ .ok = {} },
-        try commitments.set_part_state(f.coord.db, cid_parts, .code, .{ .merged = .{ .commit = sha_c } }, .user, null, 34),
+        ok_res,
+        try commitments.set_part_state(
+            f.coord.db,
+            cid_parts,
+            .code,
+            .{ .merged = .{ .commit = sha_c } },
+            .user,
+            null,
+            34,
+        ),
     );
 
     // First host check sees the green/S tag: reconciles merged rows before reporting.
@@ -1280,16 +1321,26 @@ test "commitments S3: green gate tag verifies ancestor merged commitments and cl
     const got_parts = (try commitments.get(f.coord.db, arena, cid_parts)).?;
     try testing.expectEqual(commitments.StateTag.open, std.meta.activeTag(got_parts.state));
     try testing.expectEqual(@as(usize, 2), got_parts.parts.len);
-    try testing.expectEqual(commitments.StateTag.verified, std.meta.activeTag(got_parts.parts[0].state));
+    try testing.expectEqual(
+        commitments.StateTag.verified,
+        std.meta.activeTag(got_parts.parts[0].state),
+    );
     try testing.expectEqualStrings(sha_c, got_parts.parts[0].state.verified.commit);
     try testing.expectEqualStrings(green_s, got_parts.parts[0].state.verified.@"test");
-    try testing.expectEqual(commitments.StateTag.open, std.meta.activeTag(got_parts.parts[1].state));
+    try testing.expectEqual(
+        commitments.StateTag.open,
+        std.meta.activeTag(got_parts.parts[1].state),
+    );
 
-    // Tag green/F on F: query{from="commitments"} also reconciles on first sight without check=true.
+    // Tag green/F on F: query{from="commitments"} reconciles on first sight without check=true.
     const green_f = try arena.print("green/{s}", .{sha_f});
     _ = try test_git_ok(arena, repo_path, &.{ "tag", green_f, sha_f });
     const q_script = try arena.print(
-        \\local row = query{{from='commitments', where={{id={d}}}, select={{'state_tag', 'commit', 'test'}}}}.rows[1]
+        \\local row = query{{
+        \\  from='commitments',
+        \\  where={{id={d}}},
+        \\  select={{'state_tag', 'commit', 'test'}},
+        \\}}.rows[1]
         \\assert(row.state_tag == 'verified', 'expected verified, got ' .. tostring(row.state_tag))
         \\assert(row.commit == '{s}')
         \\assert(row.test == '{s}')
@@ -1299,4 +1350,144 @@ test "commitments S3: green gate tag verifies ancestor merged commitments and cl
     const got_req_f = (try backlog.get(f.coord.planner_db, arena, "p1", req_f)).?;
     try testing.expectEqual(backlog.State.done, got_req_f.state);
     try testing.expectEqualStrings(sha_f, got_req_f.done_ref);
+}
+
+test "commitments S3: on_green_gate checks ancestry, parts guard and request close" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var repo_buf: [256]u8 = undefined;
+    const repo = try std.mem.print(&repo_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try test_git_ok(arena, repo, &.{ "init", "-b", "main" });
+    _ = try test_git_ok(arena, repo, &.{ "config", "user.email", "test@example.com" });
+    _ = try test_git_ok(arena, repo, &.{ "config", "user.name", "Test User" });
+    _ = try test_git_ok(arena, repo, &.{ "config", "commit.gpgsign", "false" });
+    _ = try test_git_ok(arena, repo, &.{ "config", "tag.gpgsign", "false" });
+    _ = try test_git_ok(arena, repo, &.{ "config", "core.hooksPath", "/dev/null" });
+    const sha_r = try test_git_commit(arena, tmp.dir, repo, "r.txt", "r\n", "root");
+    const sha_c = try test_git_commit(arena, tmp.dir, repo, "c.txt", "c\n", "commit C");
+    const sha_s = try test_git_commit(arena, tmp.dir, repo, "s.txt", "s\n", "commit S");
+    _ = try test_git_ok(arena, repo, &.{ "checkout", "-b", "side", sha_r });
+    const sha_d = try test_git_commit(arena, tmp.dir, repo, "d.txt", "d\n", "commit D");
+    _ = try test_git_ok(arena, repo, &.{ "checkout", "main" });
+
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+    try commitments.ensure(pdb);
+
+    var planner = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner.close();
+    try backlog.ensure(planner);
+
+    const req_c = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Merged at C",
+        .actor = .user,
+    }, 10)).ok;
+    const cid_c = (try commitments.add(pdb, .{
+        .text = "Ancestor C",
+        .kind = .fix,
+        .source = .{ .user_message = req_c },
+    }, 11)).ok;
+    const cid_d = (try commitments.add(pdb, .{
+        .text = "Non-ancestor D",
+        .kind = .fix,
+        .source = .{ .decision = "d.md" },
+    }, 12)).ok;
+    const cid_mixed = (try commitments.add(pdb, .{
+        .text = "Mixed parts parent",
+        .kind = .feature,
+        .source = .{ .decision = "m.md" },
+        .parts = &.{ .code, .wiring },
+    }, 13)).ok;
+
+    _ = try commitments.set_state(
+        pdb,
+        arena,
+        cid_c,
+        .{ .merged = .{ .commit = sha_c } },
+        .user,
+        null,
+        20,
+    );
+    _ = try commitments.set_state(
+        pdb,
+        arena,
+        cid_d,
+        .{ .merged = .{ .commit = sha_d } },
+        .user,
+        null,
+        21,
+    );
+    _ = try commitments.set_part_state(
+        pdb,
+        cid_mixed,
+        .code,
+        .{ .merged = .{ .commit = sha_c } },
+        .user,
+        null,
+        22,
+    );
+    _ = try commitments.set_part_state(
+        pdb,
+        cid_mixed,
+        .wiring,
+        .{ .merged = .{ .commit = sha_d } },
+        .user,
+        null,
+        23,
+    );
+    _ = try commitments.set_state(
+        pdb,
+        arena,
+        cid_mixed,
+        .{ .merged = .{ .commit = sha_c } },
+        .user,
+        null,
+        24,
+    );
+
+    const rep = try commitments.on_green_gate(
+        pdb,
+        planner,
+        arena,
+        testing.io,
+        repo,
+        "p1",
+        sha_s,
+        30,
+    );
+    try testing.expectEqual(@as(usize, 1), rep.verified_parts.len);
+    try testing.expectEqual(cid_mixed, rep.verified_parts[0].commitment);
+    try testing.expectEqual(commitments.PartKind.code, rep.verified_parts[0].kind);
+    try testing.expectEqual(@as(usize, 1), rep.verified_commitments.len);
+    try testing.expectEqual(cid_c, rep.verified_commitments[0]);
+    try testing.expectEqual(@as(usize, 1), rep.closed_requests.len);
+    try testing.expectEqual(req_c, rep.closed_requests[0]);
+
+    const want_test = try arena.print("green/{s}", .{sha_s});
+    const got_c = (try commitments.get(pdb, arena, cid_c)).?;
+    try testing.expectEqual(commitments.StateTag.verified, std.meta.activeTag(got_c.state));
+    try testing.expectEqualStrings(sha_c, got_c.state.verified.commit);
+    try testing.expectEqualStrings(want_test, got_c.state.verified.@"test");
+
+    const got_d = (try commitments.get(pdb, arena, cid_d)).?;
+    try testing.expectEqual(commitments.StateTag.merged, std.meta.activeTag(got_d.state));
+
+    // Parent with unverified `wiring` part stays merged even though its own commit is ancestor C.
+    const got_mixed = (try commitments.get(pdb, arena, cid_mixed)).?;
+    try testing.expectEqual(commitments.StateTag.merged, std.meta.activeTag(got_mixed.state));
+    try testing.expectEqual(
+        commitments.StateTag.verified,
+        std.meta.activeTag(got_mixed.parts[0].state),
+    );
+    try testing.expectEqual(
+        commitments.StateTag.merged,
+        std.meta.activeTag(got_mixed.parts[1].state),
+    );
 }

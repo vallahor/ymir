@@ -1579,7 +1579,11 @@ fn verify_merged_against_green(
     var item_plans: std.ArrayList(VerifiedCommitmentPlan) = .empty;
     for (item_candidates.items) |cand| {
         if (try resolve_green_test_ref(&cache, arena, io, repo_root, resolver, cand.commit)) |ref| {
-            try item_plans.append(arena, .{ .id = cand.id, .commit = cand.commit, .test_ref = ref });
+            try item_plans.append(arena, .{
+                .id = cand.id,
+                .commit = cand.commit,
+                .test_ref = ref,
+            });
         }
     }
 
@@ -2075,108 +2079,4 @@ test "commitments store: on_lane_merge closes owned requests and keeps parted co
     const req_done = (try backlog.get(planner, arena, "p1", r_parted)).?;
     try testing.expectEqual(backlog.State.done, req_done.state);
     try testing.expectEqualStrings("sha_wiring", req_done.done_ref);
-}
-
-fn test_git(arena: Allocator, repo: []const u8, args: []const []const u8) ![]const u8 {
-    const out = (try git_exec.git(arena, testing.io, repo, args)) orelse return error.GitFailed;
-    return std.mem.trim(u8, out, " \t\r\n");
-}
-
-fn test_commit(
-    arena: Allocator,
-    dir: std.Io.Dir,
-    repo: []const u8,
-    name: []const u8,
-    data: []const u8,
-    msg: []const u8,
-) ![]const u8 {
-    try dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
-    _ = try test_git(arena, repo, &.{ "add", name });
-    _ = try test_git(arena, repo, &.{ "commit", "-m", msg });
-    return test_git(arena, repo, &.{ "rev-parse", "HEAD" });
-}
-
-test "commitments store: on_green_gate checks ancestry, parts guard and request close" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var repo_buf: [256]u8 = undefined;
-    const repo = try std.mem.print(&repo_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    _ = try test_git(arena, repo, &.{ "init", "-b", "main" });
-    _ = try test_git(arena, repo, &.{ "config", "user.email", "test@example.com" });
-    _ = try test_git(arena, repo, &.{ "config", "user.name", "Test User" });
-    _ = try test_git(arena, repo, &.{ "config", "commit.gpgsign", "false" });
-    _ = try test_git(arena, repo, &.{ "config", "tag.gpgsign", "false" });
-    _ = try test_git(arena, repo, &.{ "config", "core.hooksPath", "/dev/null" });
-    const sha_r = try test_commit(arena, tmp.dir, repo, "r.txt", "r\n", "root");
-    const sha_c = try test_commit(arena, tmp.dir, repo, "c.txt", "c\n", "commit C");
-    const sha_s = try test_commit(arena, tmp.dir, repo, "s.txt", "s\n", "commit S");
-    _ = try test_git(arena, repo, &.{ "checkout", "-b", "side", sha_r });
-    const sha_d = try test_commit(arena, tmp.dir, repo, "d.txt", "d\n", "commit D");
-    _ = try test_git(arena, repo, &.{ "checkout", "main" });
-
-    var refusal: store.Refusal = .{};
-    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
-    defer pdb.close();
-    try ensure(pdb);
-
-    var planner = try store.open(.planner, ":memory:", .read_write, &refusal);
-    defer planner.close();
-    try backlog.ensure(planner);
-
-    const req_c = (try backlog.add(planner, "p1", .{
-        .kind = .request,
-        .text = "Merged at C",
-        .actor = .user,
-    }, 10)).ok;
-    const cid_c = (try add(pdb, .{
-        .text = "Ancestor C",
-        .kind = .fix,
-        .source = .{ .user_message = req_c },
-    }, 11)).ok;
-    const cid_d = (try add(pdb, .{
-        .text = "Non-ancestor D",
-        .kind = .fix,
-        .source = .{ .decision = "d.md" },
-    }, 12)).ok;
-    const cid_mixed = (try add(pdb, .{
-        .text = "Mixed parts parent",
-        .kind = .feature,
-        .source = .{ .decision = "m.md" },
-        .parts = &.{ .code, .wiring },
-    }, 13)).ok;
-
-    _ = try set_state(pdb, arena, cid_c, .{ .merged = .{ .commit = sha_c } }, .user, null, 20);
-    _ = try set_state(pdb, arena, cid_d, .{ .merged = .{ .commit = sha_d } }, .user, null, 21);
-    _ = try set_part_state(pdb, cid_mixed, .code, .{ .merged = .{ .commit = sha_c } }, .user, null, 22);
-    _ = try set_part_state(pdb, cid_mixed, .wiring, .{ .merged = .{ .commit = sha_d } }, .user, null, 23);
-    _ = try set_state(pdb, arena, cid_mixed, .{ .merged = .{ .commit = sha_c } }, .user, null, 24);
-
-    const rep = try on_green_gate(pdb, planner, arena, testing.io, repo, "p1", sha_s, 30);
-    try testing.expectEqual(@as(usize, 1), rep.verified_parts.len);
-    try testing.expectEqual(cid_mixed, rep.verified_parts[0].commitment);
-    try testing.expectEqual(PartKind.code, rep.verified_parts[0].kind);
-    try testing.expectEqual(@as(usize, 1), rep.verified_commitments.len);
-    try testing.expectEqual(cid_c, rep.verified_commitments[0]);
-    try testing.expectEqual(@as(usize, 1), rep.closed_requests.len);
-    try testing.expectEqual(req_c, rep.closed_requests[0]);
-
-    const want_test = try arena.print("green/{s}", .{sha_s});
-    const got_c = (try get(pdb, arena, cid_c)).?;
-    try testing.expectEqual(StateTag.verified, std.meta.activeTag(got_c.state));
-    try testing.expectEqualStrings(sha_c, got_c.state.verified.commit);
-    try testing.expectEqualStrings(want_test, got_c.state.verified.@"test");
-
-    const got_d = (try get(pdb, arena, cid_d)).?;
-    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_d.state));
-
-    // Parent with unverified `wiring` part stays merged even though its own commit is ancestor C.
-    const got_mixed = (try get(pdb, arena, cid_mixed)).?;
-    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_mixed.state));
-    try testing.expectEqual(StateTag.verified, std.meta.activeTag(got_mixed.parts[0].state));
-    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_mixed.parts[1].state));
 }
