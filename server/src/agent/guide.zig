@@ -406,8 +406,8 @@ pub fn turn(
                 null;
             if (diff_baseline) |before| {
                 if (context.cwd.len > 0) {
-                    const tree = guide.tree(context.io, context.cwd);
-                    const res = try tree.diff_print(guide.gpa, before);
+                    const work_tree = guide.tree(context.io, context.cwd);
+                    const res = try work_tree.diff_print(guide.gpa, before);
                     if (try shell_change_diff(&ops, arena, before.git, res.diff)) {
                         state.reset_baseline();
                         guide.mutated = false;
