@@ -84,6 +84,8 @@ planner_db: db_module.Db,
 /// Null: ymir.db did not open; decisions{} has no records.
 ymir_db: ?db_module.Db,
 bell: Bell,
+/// True when this process registered a row in `bell` (hosted runner); false in standalone `--run`.
+bell_registered: bool = false,
 reply_timeout_ms: i64,
 root: []const u8,
 session_db: []const u8,
@@ -149,6 +151,9 @@ pub const Options = struct {
     global_settings: ?[]const u8 = null,
     /// Append the deterministic handoff packet after a resume note when true.
     handoff_on_resume: bool = false,
+    /// Register a bell row in project.db so the host scheduler can wake this runner.
+    /// False in standalone `--run`, where there is no host and `bell` must stay empty for claims.
+    register_bell: bool = true,
 };
 
 pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
@@ -170,7 +175,9 @@ pub fn open(
     errdefer planner_db.close();
     var bell = try Bell.open(io);
     errdefer bell.close(io);
-    try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
+    if (options.register_bell) {
+        try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
+    }
     // Last: nothing after it fails, so it needs no errdefer.
     const ymir_db: ?db_module.Db = if (options.ymir_db) |path| (store.open(
         .ymir,
@@ -191,6 +198,7 @@ pub fn open(
         .planner_db = planner_db,
         .ymir_db = ymir_db,
         .bell = bell,
+        .bell_registered = options.register_bell,
         .reply_timeout_ms = options.reply_timeout_ms,
         .root = options.root,
         .session_db = options.session_db,
@@ -233,10 +241,12 @@ pub fn open(
 
 pub fn deinit(coordination: *Coordination) void {
     if (coordination.coord_ready) coordination.coord.deinit();
-    db_module.bell_drop(coordination.db, coordination.bell.port()) catch |err| std.log.warn(
-        "coordination: the bell row was not dropped: {t}",
-        .{err},
-    );
+    if (coordination.bell_registered) {
+        db_module.bell_drop(coordination.db, coordination.bell.port()) catch |err| std.log.warn(
+            "coordination: the bell row was not dropped: {t}",
+            .{err},
+        );
+    }
     coordination.bell.close(coordination.io);
     if (coordination.ymir_db) |*ymir_db| ymir_db.close();
     if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);

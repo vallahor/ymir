@@ -6421,12 +6421,10 @@ fn start_catalog(
             return .{ .started = .{ .id = call.id, .prefetched_ms = call.started_ms } };
         }
     }
-    if (runner.options.standalone_claims != null) {
-        if (std.meta.stringToEnum(helpers.Helper, name) == .claim and
-            runner.catalog.find(name) == null)
-        {
-            return .{ .ready = try claim_standalone(arena, &runner.options, args_json) };
-        }
+    if (runner.options.standalone_claims != null and
+        std.meta.stringToEnum(helpers.Helper, name) == .claim)
+    {
+        return .{ .ready = try claim_standalone(arena, &runner.options, args_json) };
     }
     const external = test_external_effect(runner, name);
     if (external) runner.options.test_reuse.?.begin_effect(runner.options.io.?);
