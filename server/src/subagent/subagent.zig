@@ -71,7 +71,7 @@ pub const SUBAGENT_FIELDS = [_][]const u8{
     "accept",   "checks", "goal",       "since",      "scope",  "audience",
     "inline",   "step",   "plan",       "brief",      "model",  "effort",
     "worktree", "group",  "query_skip", "lessons",    "policy", "metadata",
-    "issue",    "pr",     "fix",
+    "issue",    "pr",     "fix",        "request",
 };
 
 const COMMON_PROPS =

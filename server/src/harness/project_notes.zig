@@ -545,7 +545,7 @@ pub const Source = struct {
             call.name,
             call.args_json,
             call.text,
-            call.is_error,
+            call.incomplete(),
             source.options,
         );
     }
@@ -782,6 +782,22 @@ test "project notes: the Source gives the project slot of the agent's notes, the
     try testing.expectEqualStrings(
         "hint: list with grep{path='.'}",
         try sources.vtable.project(sources.context, arena, call),
+    );
+    // A script's read miss outside the error flag is a failure for a hint that matches errors.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE, .data =
+        \\{"hints":[{"match":"no such file","hint":"list the folder first"}]}
+    });
+    var missed: notes.Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "alpha\n\n[tool error: read]\nmissing: no such file",
+        .is_error = false,
+    };
+    try testing.expectEqualStrings("", try sources.vtable.project(sources.context, arena, missed));
+    missed.unflagged = .read_miss;
+    try testing.expectEqualStrings(
+        "hint: list the folder first",
+        try sources.vtable.project(sources.context, arena, missed),
     );
     try testing.expectEqualStrings("", try sources.vtable.nav(sources.context, arena, call));
     try testing.expectEqualStrings("", try sources.vtable.lesson(sources.context, arena, call));

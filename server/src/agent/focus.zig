@@ -474,7 +474,7 @@ fn step(
     var round: Round = .{};
     var script_failed = false;
     for (calls) |call| {
-        if (call.is_error and std.meta.stringToEnum(CallKind, call.name) == .codemode)
+        if (call.incomplete() and std.meta.stringToEnum(CallKind, call.name) == .codemode)
             script_failed = true;
         try focus.round_call(arena, &round, cwd, call.name, call.args_json);
         for (call.nested) |nested| try focus.round_call(
@@ -980,6 +980,26 @@ test "focus: a script sent again after a failed script repeats its reads; they a
     // After a script that worked, the same read is a reread.
     _ = try t.round(&.{passed}, 0);
     try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: a script sent again after a read miss outside the error flag repeats no reread" {
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
+    defer t.deinit();
+    const nested_read: []const notes.Nested =
+        &.{.{ .name = "read", .args_json = "{\"path\":\"src/a.zig\",\"offset\":1}" }};
+    const missed: notes.Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "",
+        .is_error = false,
+        .unflagged = .read_miss,
+        .nested = nested_read,
+    };
+    var passed = missed;
+    passed.unflagged = .none;
+    _ = try t.round(&.{missed}, 0);
+    _ = try t.round(&.{passed}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
 }
 
 test "focus: uses outside the project count; the agent's own /tmp folder and a task that asks for them do not" {

@@ -7865,6 +7865,56 @@ test "codemode: a read miss among reads that printed is no error result; its tex
         r.opts(),
     );
     try testing.expect(r.result.failed);
+    try testing.expectEqual(catalog_module.Unflagged.none, r.result.unflagged);
+}
+
+test "codemode: a table that a failed read statement passed to a call is not read after it" {
+    const sources = [_][]const u8{
+        // A script function fills the table it gets.
+        "local rows = {}\n" ++
+            "local function add(list, p, bad) list[#list + 1] = read{path=p, fail=bad} end\n" ++
+            "add(rows, 'a')\n" ++
+            "add(rows, 'missing', true)\n" ++
+            "text(#rows)\n" ++
+            "text(read{path='b'})",
+        // A library function fills it.
+        "local rows = {}\n" ++
+            "local function noop() end\n" ++
+            "table.insert(rows, read{path='a'})\n" ++
+            "table.insert(rows, read{path='missing', fail=true})\n" ++
+            "text(#rows)\n" ++
+            "text(read{path='b'})",
+    };
+    for (sources) |source| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(source, r.opts());
+        errdefer std.debug.print("{s}\n", .{r.result.text});
+        // The count of the half-filled table is not printed; the independent read runs. The
+        // summary counts the statements with calls: the skipped one has none.
+        try testing.expectEqualStrings(
+            "read {\"path\":\"b\"}\n\n[tool error: read]\n" ++
+                "read {\"fail\":true,\"path\":\"missing\"}\n" ++
+                "summary: call 2 failed (line 4): read missing; 2 ok (2 read-only); 0 not run",
+            r.result.text,
+        );
+    }
+    // The value a script function returns: the statement that prints it does not run.
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "local function get(p, bad) return read{path=p, fail=bad} end\n" ++
+            "local v = get('missing', true)\n" ++
+            "text(v)\n" ++
+            "text(read{path='b'})",
+        r.opts(),
+    );
+    try testing.expectEqualStrings(
+        "read {\"path\":\"b\"}\n\n[tool error: read]\n" ++
+            "read {\"fail\":true,\"path\":\"missing\"}\n" ++
+            "summary: call 1 failed (line 2): read missing; 1 ok (1 read-only); 0 not run",
+        r.result.text,
+    );
 }
 
 test "codemode: grep, stat, disk_free and store refuse an unknown field and name the fields" {

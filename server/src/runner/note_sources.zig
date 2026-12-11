@@ -173,7 +173,7 @@ fn lesson(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Err
         call.name,
         call.args_json,
         call.text,
-        call.is_error,
+        call.incomplete(),
     );
 }
 
@@ -637,6 +637,58 @@ test "note sources: without coordination no subagent counts and no status line" 
     try testing.expectEqualStrings(
         "",
         try agent_sources.vtable.focus(agent_sources.context, testing.allocator, &.{}),
+    );
+}
+
+test "note sources: a script's read miss outside the error flag gets its lesson line" {
+    const lesson_mod = @import("../lessons/lesson.zig");
+    const lesson_store = @import("../lessons/store.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" },
+    );
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var clock: FakeClock = .{ .wall = 1767323100000 };
+    var s = try lesson_store.open(db, null, testing.io, top, lesson_mod.DEFAULT_DIR, null);
+    const saved = (try lesson_store.write(arena, &s, .{
+        .topic = "render",
+        .title = "Atlas overflow",
+        .symptom = "quokka renderer glyph atlas overflowed beyond texture bounds",
+        .cause = "the atlas never grows",
+        .fix = "grow the atlas",
+        .cites = &.{"src/a.zig"},
+        .set = .initMany(&.{ .topic, .title, .symptom, .cause, .fix, .cites }),
+    }, clock.wall)).saved;
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = top },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), db, top),
+    };
+    defer note_sources.deinit();
+    const agent_sources = note_sources.sources();
+    var call: notes.Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "alpha\n\n[script error]\n" ++
+            "error: quokka renderer glyph atlas overflowed beyond texture\n",
+        .is_error = false,
+    };
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.lesson(agent_sources.context, arena, call),
+    );
+    call.unflagged = .read_miss;
+    try testing.expectEqualStrings(
+        try Hints.line(arena, saved.id, clock.wall, "Atlas overflow", "grow the atlas"),
+        try agent_sources.vtable.lesson(agent_sources.context, arena, call),
     );
 }
 

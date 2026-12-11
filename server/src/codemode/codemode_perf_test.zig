@@ -621,6 +621,39 @@ test "codemode loop brake: the same failing edit 3 times refuses the 3rd as an e
     try testing.expectEqual(before + 2, calls.count("edit"));
 }
 
+test "codemode loop brake: the same read miss with output 3 times is an error loop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    // The run's own result: the read miss is in the text, not in the error flag.
+    const missing = "text(read{path='a'})\ntext(read{path='missing', fail=true})";
+    const ran = try codemode.run(testing.allocator, state.allocator(), calls.catalog(), missing, .{
+        .stop = &stop,
+    });
+    try testing.expect(!ran.failed);
+    try testing.expectEqual(.read_miss, ran.unflagged);
+    try testing.expect(codemode.brake_outcome(ran).failed);
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = calls.catalog(),
+        .mode = .off,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"text(read{path='a'})\\ntext(read{path='missing', fail=true})\"}";
+    var last: agent_tools.Result = undefined;
+    for ([_][]const u8{ "m1", "m2", "m3" }) |id| {
+        const call: agent_tools.Call = .{ .id = id, .name = "codemode", .args_json = args };
+        last = tools.run(state.allocator(), call, &stop);
+    }
+    // The refusal names the failing call, not "nothing changed".
+    try testing.expect(std.mem.find(u8, last.text, loop_brake.REFUSED_HEAD) != null);
+    try testing.expect(std.mem.find(u8, last.text, "identical_error_loop") != null);
+}
+
 test "codemode timeout: an untimed wait past the deadline is no tool_hop; a timed one is" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -649,6 +682,37 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
         options,
     );
     try testing.expect(std.mem.find(u8, timed.text, "(tool_hop)") != null);
+}
+
+test "codemode timeout: an agent start or status past the deadline is a tool_hop" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator, .slow = "agent" };
+    defer calls.deinit();
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
+    // Only agent.oracle waits for an answer (it records as consult). The other actions of the
+    // agent tool start a run or list the runs: their time is the call's.
+    const sources = [_][]const u8{
+        "agent.status{}\nwhile true do end",
+        "agent.orchestrator{goal='g', accept={'a'}, query_skip='s'}\nwhile true do end",
+        "agent.summarize{of='session'}\nwhile true do end",
+    };
+    for (sources) |source| {
+        const timed = try codemode.run(
+            testing.allocator,
+            state.allocator(),
+            calls.catalog(),
+            source,
+            options,
+        );
+        errdefer std.debug.print("{s}\n{s}\n", .{ source, timed.text });
+        try testing.expectEqual(1, calls.count("agent"));
+        try testing.expect(std.mem.startsWith(u8, timed.text, "[stopped]\ntimed out after 1 s"));
+        try testing.expect(std.mem.find(u8, timed.text, "(tool_hop)") != null);
+        calls.deinit();
+        calls.calls = .empty;
+    }
 }
 
 test "codemode trim: a secret in a cut JSON string is masked whole and the cut stays JSON" {

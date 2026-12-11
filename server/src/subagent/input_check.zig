@@ -104,9 +104,9 @@ pub const StartVerb = enum {
 
     fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,    .name,     .model,    .effort, .@"inline",
-            .lessons, .step,     .plan,     .brief,  .group,
-            .policy,  .metadata, .strategy,
+            .task,    .name,     .model,    .effort,  .@"inline",
+            .lessons, .step,     .plan,     .brief,   .group,
+            .policy,  .metadata, .strategy, .request,
         });
         if (verb.takes_scope()) {
             set.setUnion(.initMany(&.{ .query_skip, .query, .worktree }));
@@ -163,6 +163,7 @@ const Field = enum {
     policy,
     metadata,
     strategy,
+    request,
 
     fn shape(field: Field) Shape {
         return switch (field) {
@@ -171,7 +172,7 @@ const Field = enum {
             .accept, .checks => .check_list,
             .query => .clone_list,
             .@"inline", .worktree => .boolean,
-            .step => .integer,
+            .step, .request => .integer,
             .plan, .since => .plan_id,
             .policy => .policy,
             .metadata => .object,
@@ -188,6 +189,7 @@ const Field = enum {
             .task, .name, .accept, .query_skip, .query, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
+            .request => null,
         };
     }
 
@@ -200,6 +202,7 @@ const Field = enum {
             .task, .name, .accept, .query_skip, .query, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
+            .request => true,
         };
     }
 };

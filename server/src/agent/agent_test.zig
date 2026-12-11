@@ -1021,6 +1021,8 @@ const TestTools = struct {
     text: []const u8 = "",
     /// Each call fails.
     failed: bool = false,
+    /// Each result holds this failure outside its error flag.
+    unflagged: tools_module.Unflagged = .none,
     /// Each call runs one call of its own, as a script does, and shows it to the observer.
     script_call: bool = false,
     ends_fixture: []const tools_module.Result = &.{},
@@ -1157,11 +1159,15 @@ const TestTools = struct {
                 .details = t.details,
                 .nested = nested,
                 .is_error = t.failed,
+                .unflagged = t.unflagged,
             };
-        return .{ .text = arena.print(
-            "ran {s}",
-            .{call.args_json},
-        ) catch "ran", .details = t.details, .nested = nested, .is_error = t.failed };
+        return .{
+            .text = arena.print("ran {s}", .{call.args_json}) catch "ran",
+            .details = t.details,
+            .nested = nested,
+            .is_error = t.failed,
+            .unflagged = t.unflagged,
+        };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -2020,6 +2026,45 @@ test "agent core: a subagent's wait ends the turn after its batch; a user messag
             try testing.expectEqual(@as(usize, 1), bodies.len);
             try testing.expect(std.mem.find(u8, out.written(), "after") == null);
         }
+    }
+}
+
+test "agent core: a result with a read miss outside its error flag is no report candidate" {
+    const Hook = struct {
+        asked: u32 = 0,
+        candidate: bool = false,
+        fn ending(context: *anyopaque, report_candidate: bool) Native.TurnWait.End {
+            const hook: *@This() = @ptrCast(@alignCast(context));
+            hook.asked += 1;
+            hook.candidate = report_candidate;
+            return .none;
+        }
+        fn settle(_: *anyopaque, _: bool) void {}
+    };
+    for ([_]tools_module.Unflagged{ .none, .read_miss }) |unflagged| {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .tool = "ls" } },
+            .{ .script = .{ .text = "after" } },
+        };
+        var tools: TestTools = .{ .unflagged = unflagged };
+        defer tools.runs.deinit(testing.allocator);
+        var h: Harness = undefined;
+        try h.start_recovery(&replies, &tools);
+        defer h.close();
+        var hook: Hook = .{};
+        h.native.config.turn_wait = .{
+            .context = &hook,
+            .ending_fn = Hook.ending,
+            .settle_fn = Hook.settle,
+        };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "report it" });
+        try pull(&h.native, &out, null);
+        _ = try h.finish_recovery();
+        try testing.expectEqual(1, hook.asked);
+        // The model has an error block to read: the turn does not end as a report alone.
+        try testing.expectEqual(unflagged == .none, hook.candidate);
     }
 }
 

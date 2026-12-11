@@ -157,7 +157,9 @@ pub const Result = catalog_module.Result;
 pub fn brake_outcome(result: Result) loop_brake.Outcome {
     return .{
         .result = loop_brake.result_key(result.text),
-        .failed = result.failed,
+        // A read miss beside valid output is no error result, but the same miss again is the
+        // same failure: the refusal must name the error, not "nothing changed".
+        .failed = result.failed or result.unflagged != .none,
         .effect = result.state_changed,
         .tool_calls = result.tool_calls,
     };
@@ -190,7 +192,7 @@ const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a subagent adds to the run's time.
 const UNTIMED = std.StaticStringMap(void).initComptime(
-    .{ .{"ask_user"}, .{"agent"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
+    .{ .{"ask_user"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
 );
 /// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
 /// the next script. Each wait gets at most what is left.
@@ -3000,22 +3002,30 @@ fn raw_read_lines(ev: *Eval, table: TableId) LuaFailure!void {
     if (value.raw_get_str(&ev.o, table, "lines").kind != .nil) return;
     const content = value.raw_get_str(&ev.o, table, "content");
     if (content.kind != .string) return;
-    const bytes = try ev.arena.dupe(u8, value.as_str(&ev.o, content));
+    const list = try line_list(ev, try ev.arena.dupe(u8, value.as_str(&ev.o, content)));
+    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(list.table));
+    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
+    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(list.count));
+    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(list.count));
+}
+
+const LineList = struct { table: TableId, count: u32 };
+
+/// The lines of `bytes` as a list, without their line ends. `bytes` is outside the engine's
+/// byte store: the store can move while the lines go into it.
+fn line_list(ev: *Eval, bytes: []const u8) LuaFailure!LineList {
     const lines = try value.new_table(&ev.o, ev.arena, 0, .array);
     var rest = bytes;
-    var index: u32 = 0;
+    var count: u32 = 0;
     while (rest.len != 0) {
         const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
         const text = std.mem.trimEnd(u8, rest[0..end], "\r");
-        index += 1;
+        count += 1;
         const line = try value.str_copy(&ev.o, ev.arena, text);
-        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(index), line);
+        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(count), line);
         rest = if (end == rest.len) "" else rest[end + 1 ..];
     }
-    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(lines));
-    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
-    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(index));
-    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(index));
+    return .{ .table = lines, .count = count };
 }
 
 /// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
@@ -7948,12 +7958,15 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         );
     }
     const details = try run_details(arena, runner, executed_field, code_bytes, text.len, line, open);
+    // A read missed and the script printed: the output is valid and the error is a part
+    // of the text. The result is an error only when it has nothing else.
+    const unflagged: catalog_module.Unflagged =
+        if (end != .done and runner.read_miss and runner.texts.items.len > 0) .read_miss else .none;
     return .{
         .text = text,
         .details_json = details,
-        // A read missed and the script printed: the output is valid and the error is a part
-        // of the text. The result is an error only when it has nothing else.
-        .failed = end != .done and !(runner.read_miss and runner.texts.items.len > 0),
+        .failed = end != .done and unflagged == .none,
+        .unflagged = unflagged,
         .state_changed = runner.state_changed,
         .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,
@@ -8636,7 +8649,15 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_val(ev, et, "total", value.int_value(@intCast(entry.total)));
         try set_val(ev, et, "truncated", value.bool_value(entry.truncated));
         switch (entry.payload) {
-            .text => |s| try set_str(ev, et, "content", s),
+            .text => |s| {
+                try set_str(ev, et, "content", s);
+                // A whole file has the line list of the paged form too; s:lines() of the
+                // plain result still gives the iterator.
+                if (res.mode == .whole) {
+                    const list = try line_list(ev, s);
+                    try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
+                }
+            },
             .lines => |ls| {
                 const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                 for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
@@ -8678,7 +8699,11 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
             try set_val(ev, out, "last", value.int_value(@intCast(entry.last)));
             try set_val(ev, out, "total", value.int_value(@intCast(entry.total)));
             switch (entry.payload) {
-                .text => |s| try set_str(ev, out, "content", s),
+                .text => |s| {
+                    try set_str(ev, out, "content", s);
+                    const lines = value.raw_get_str(&ev.o, et, "lines");
+                    if (lines.kind != .nil) try set_val(ev, out, "lines", lines);
+                },
                 .lines => try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines")),
                 .json_value => {
                     const dv = value.raw_get_str(&ev.o, et, "data");
@@ -8789,6 +8814,29 @@ fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     return false;
 }
 
+/// The fields for the native search, which has literal and no regex: regex=false is
+/// literal=true. The script's table does not change.
+fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
+    const regex = value.raw_get_str(&ev.o, fields, "regex");
+    if (regex.kind == .nil) return value.table_value(fields);
+    if (regex.kind != .bool) return eval.throw_at_caller(
+        ev,
+        try unified_grep.format_error(ev.arena, error.InvalidRequest, ""),
+    );
+    const kind = ev.o.tables.items(.meta)[@backingInt(fields)];
+    const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, fields, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, copy, "regex", NIL);
+    if (!value.truthy(regex)) try set_val(ev, copy, "literal", value.bool_value(true));
+    return value.table_value(copy);
+}
+
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
@@ -8811,7 +8859,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 if (grep_fn.kind == .function) {
                     var fwd: [3]Value = undefined;
                     var n: usize = 1;
-                    fwd[0] = fields_val;
+                    fwd[0] = try native_grep_fields(ev, fields_val.u.t);
                     for (args[1..@min(args.len, 3)]) |a| {
                         fwd[n] = a;
                         n += 1;
