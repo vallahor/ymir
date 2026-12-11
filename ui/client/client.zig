@@ -2,26 +2,27 @@
 //! stream, and the reconnect after a link loss. It speaks the wire only and imports no server
 //! code.
 //!
-//! The client is single-threaded: one caller calls `call` and `next_message`. A line that comes
-//! while a call waits for its reply (an event, a server request) waits in a bounded queue for
-//! `next_message`. Results and messages live in the arena the caller passes.
+//! One caller (the frame thread) calls `call`, `begin_async` and `poll_message`. The link's
+//! own tasks (`Link.zig`) read and write the socket, so a send never waits on the host and a
+//! poll only takes lines that came. A line that comes while a call waits for its reply (an
+//! event, a server request) waits in a bounded queue for `next_message`. Results and messages
+//! live in the arena the caller passes.
 
 const std = @import("std");
 const wire = @import("wire.zig");
 const usage = @import("provider_usage.zig");
 const host_pipe = @import("host_pipe.zig");
+const Link = @import("Link.zig");
 const builtin = @import("builtin");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-/// The read buffer holds one whole line: the server's message limit, its CR and its LF.
-pub const READ_BYTES_MAX: u32 = wire.MESSAGE_BYTES_MAX + 2;
 /// The lines that may wait for `next_message`: a full replay (16,384 lines) and a margin.
-pub const PENDING_LINES_MAX: u32 = 16_384 + 1024;
+pub const PENDING_LINES_MAX: u32 = Link.LINES_MAX;
 /// The bytes that may wait for `next_message`: twice the server's output limit per client.
-pub const PENDING_BYTES_MAX: u32 = 2 * wire.OUTPUT_BYTES_MAX;
+pub const PENDING_BYTES_MAX: u32 = Link.BYTES_MAX;
 /// Stale replies (of calls that timed out) a wait skips before it gives up.
 pub const STALE_REPLIES_MAX: u32 = 1024;
 /// The server's limit of subscriptions per client.
@@ -145,7 +146,8 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const ConnectError = std.Io.net.UnixAddress.ConnectError || host_pipe.ConnectError;
+pub const ConnectError = std.Io.net.UnixAddress.ConnectError || host_pipe.ConnectError ||
+    Link.OpenError;
 
 /// The error reply of the last call that failed with `error.Remote`.
 pub const RemoteError = struct {
@@ -251,19 +253,15 @@ pub const Client = struct {
     gpa: Allocator,
     io: Io,
     config: Config,
-    stream: ?std.Io.net.Stream = null,
-    /// Windows: the link is the host's named pipe, not a socket.
-    pipe: ?Io.File = null,
+    /// The open link and its tasks; one owner: `adopt` makes it, `close_link` ends it.
+    link: ?*Link = null,
     /// Why the link closed, when a read or a write failed.
     link_error: ?anyerror = null,
     socket_path_buffer: [SOCKET_PATH_BYTES_MAX]u8 = undefined,
     socket_path_len: u8 = 0,
     next_id: i64 = 1,
-    read_buffer: []u8,
-    read_start: u32 = 0,
-    read_end: u32 = 0,
-    /// The unread bytes before this offset hold no LF.
-    read_scanned: u32 = 0,
+    /// The last line taken from the link, valid until the next take.
+    line: std.ArrayList(u8) = .empty,
     /// The request line being written.
     out: std.Io.Writer.Allocating,
     /// Head decodes; reset per line.
@@ -292,12 +290,10 @@ pub const Client = struct {
     deadline: ?Io.Timeout = null,
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
-        const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
         return .{
             .gpa = gpa,
             .io = io,
             .config = config,
-            .read_buffer = read_buffer,
             .out = .init(gpa),
             .scratch = .init(gpa),
         };
@@ -305,7 +301,7 @@ pub const Client = struct {
 
     pub fn deinit(client: *Client) void {
         client.close_link();
-        client.gpa.free(client.read_buffer);
+        client.line.deinit(client.gpa);
         client.out.deinit();
         client.diff_line.deinit(client.gpa);
         client.catalog_line.deinit(client.gpa);
@@ -323,20 +319,29 @@ pub const Client = struct {
             var name_buffer: [host_pipe.NAME_BYTES_MAX]u8 = undefined;
             const name = try host_pipe.name_for(client.io, &name_buffer, path);
             client.close_link();
-            client.pipe = try host_pipe.connect(name);
+            const pipe = try host_pipe.connect(name);
+            errdefer pipe.close(client.io);
+            try client.adopt(.{ .pipe = pipe });
         } else {
             const address = std.Io.net.UnixAddress.init(path) catch |err| switch (err) {
                 error.NameTooLong => return error.SocketPathTooLong,
             };
             client.close_link();
-            client.stream = try address.connect(client.io);
+            const stream = try address.connect(client.io);
+            errdefer stream.close(client.io);
+            try client.adopt(.{ .socket = stream });
         }
         @memcpy(client.socket_path_buffer[0..path.len], path);
         client.socket_path_len = @intCast(path.len);
+    }
+
+    /// Starts the link on a connected `transport`; `connect` calls it, and a caller that
+    /// connects in its own way (a loopback host) too. On an error the caller keeps
+    /// `transport`.
+    pub fn adopt(client: *Client, transport: Link.Transport) Link.OpenError!void {
+        client.close_link();
+        client.link = try Link.open(client.gpa, client.io, transport);
         client.link_error = null;
-        client.read_start = 0;
-        client.read_end = 0;
-        client.read_scanned = 0;
         client.pending_bytes.clearRetainingCapacity();
         client.pending_ends.clearRetainingCapacity();
         client.pending_head = 0;
@@ -346,25 +351,28 @@ pub const Client = struct {
         return client.socket_path_buffer[0..client.socket_path_len];
     }
 
-    /// The socket of the link, for a wait on more than one handle (a renderer's wait); null
-    /// when not connected.
+    /// The socket of the link, for its peer's process id; null when not connected or on a
+    /// pipe.
     pub fn socket_handle(client: *const Client) ?std.Io.net.Socket.Handle {
-        const stream = client.stream orelse return null;
+        const link = client.link orelse return null;
+        const stream = link.socket() orelse return null;
         return stream.socket.handle;
     }
 
-    /// The link's handle as 32 bits, for a wait on more than one handle (a renderer's wait):
-    /// the socket, or on Windows the pipe; null when not connected. A 64-bit Windows kernel
-    /// handle keeps its value in the low 32 bits, so that 32-bit and 64-bit processes can
-    /// share it ("Interprocess Communication Between 32-bit and 64-bit Applications",
-    /// Microsoft Learn).
+    /// Windows: the host's named pipe, for its server's process id; null when not connected.
+    pub fn pipe_file(client: *const Client) ?Io.File {
+        const link = client.link orelse return null;
+        return link.pipe();
+    }
+
+    /// The handle as 32 bits for a wait on more than one handle (a renderer's wait): ready
+    /// while lines wait for `poll_message` or the link has ended (`Wake.wait_ready`); null
+    /// when not connected. A 64-bit Windows kernel handle keeps its value in the low 32
+    /// bits, so that 32-bit and 64-bit processes can share it ("Interprocess Communication
+    /// Between 32-bit and 64-bit Applications", Microsoft Learn).
     pub fn wait_handle(client: *const Client) ?u32 {
-        if (builtin.os.tag == .windows) {
-            const pipe = client.pipe orelse return null;
-            return @truncate(@intFromPtr(pipe.handle));
-        }
-        const handle = client.socket_handle() orelse return null;
-        return @intCast(handle);
+        const link = client.link orelse return null;
+        return link.wait_handle();
     }
 
     /// Ends the link; the subscriptions stay for `reconnect`.
@@ -374,13 +382,9 @@ pub const Client = struct {
         client.cancel_all_async();
         client.set_snapshot_hydrated(null);
         client.provider_usage = .{};
-        if (client.pipe) |pipe| {
-            pipe.close(client.io);
-            client.pipe = null;
-        }
-        const stream = client.stream orelse return;
-        stream.close(client.io);
-        client.stream = null;
+        const link = client.link orelse return;
+        link.close();
+        client.link = null;
     }
 
     /// `initialize`, then `initialized`.
@@ -555,18 +559,11 @@ pub const Client = struct {
     }
 
     /// The next event or server request when one is ready, else null: it never waits. It
-    /// reads the socket at most once, the bytes that came up to the free space of the read
-    /// buffer; a partial line stays in the buffer for the next call. A frame loop calls it
-    /// after its wait on `socket_handle`, and again until null.
+    /// takes only whole lines that the link's reader queued. A frame loop calls it after its
+    /// wait on `wait_handle`, and again until null.
     pub fn poll_message(client: *Client, arena: Allocator) Error!?Message {
-        var did_read = false;
         for (0..STALE_REPLIES_MAX + 1) |_| {
-            const line = client.pop_pending() orelse (try client.buffered_line()) orelse line: {
-                if (did_read) return null;
-                did_read = true;
-                if (!try client.fill_ready()) return null;
-                break :line (try client.buffered_line()) orelse return null;
-            };
+            const line = client.pop_pending() orelse (try client.ready_line()) orelse return null;
             if (try client.take_message(arena, line)) |message| return message;
         }
         return error.Backlog;
@@ -874,18 +871,12 @@ pub const Client = struct {
         return count;
     }
 
-    /// Reads already-ready socket bytes without blocking, routing replies into async slots and
+    /// Takes the lines that came without waiting, routing replies into async slots and
     /// queuing any interleaved events/requests into `pending_bytes` for `poll_message`.
     pub fn poll_async_ready(client: *Client) Error!void {
-        var did_read = false;
         for (0..STALE_REPLIES_MAX + 1) |_| {
             if (client.async_awaiting_count() == 0) return;
-            const line = (try client.buffered_line()) orelse line: {
-                if (did_read) return;
-                did_read = true;
-                if (!try client.fill_ready()) return;
-                break :line (try client.buffered_line()) orelse return;
-            };
+            const line = (try client.ready_line()) orelse return;
             const head = client.decode_head(line) catch return error.BadMessage;
             if (head.method != null) {
                 try client.push_pending(line);
@@ -1014,129 +1005,45 @@ pub const Client = struct {
         try client.send_line(line);
     }
 
+    /// Queues `line` for the link's writer: it never waits on the host.
     fn send_line(client: *Client, line: []const u8) Error!void {
         assert(line.len > 0 and line[line.len - 1] == '\n');
-        if (client.pipe) |pipe| {
-            var pipe_writer = pipe.writerStreaming(client.io, &.{});
-            pipe_writer.interface.writeAll(line) catch {
-                client.link_error = pipe_writer.err orelse error.WriteFailed;
+        const link = client.link orelse return error.NotConnected;
+        link.send(line) catch |err| switch (err) {
+            error.Closed => {
+                client.link_error = link.failure orelse error.WriteFailed;
                 client.close_link();
                 return error.Closed;
-            };
-            return;
-        }
-        const stream = client.stream orelse return error.NotConnected;
-        var writer = stream.writer(client.io, &.{});
-        writer.interface.writeAll(line) catch {
-            client.link_error = writer.err orelse error.WriteFailed;
-            client.close_link();
-            return error.Closed;
+            },
+            error.Backlog => return error.Backlog,
+            error.OutOfMemory => return error.OutOfMemory,
         };
     }
 
-    /// The next line without its CR LF, valid until the next read.
+    /// The next line without its CR LF, valid until the next read. It waits for the link's
+    /// reader until `deadline_at`.
     fn read_line(client: *Client, deadline_at: Io.Timeout) Error![]const u8 {
-        // Each round finds a line or reads at least one byte into a buffer of fixed size.
-        for (0..client.read_buffer.len + 1) |_| {
-            if (try client.buffered_line()) |line| return line;
-            try client.fill(deadline_at);
+        const link = client.link orelse return error.NotConnected;
+        switch (try link.take(&client.line, deadline_at)) {
+            .line => return client.line.items,
+            .empty => return error.Timeout,
+            .ended => {
+                client.link_error = link.failure;
+                const failure = link.failure;
+                client.close_link();
+                if (failure) |err| if (err == error.LineTooLong) return error.LineTooLong;
+                return error.Closed;
+            },
         }
-        return error.LineTooLong;
     }
 
-    /// The next whole line of the read buffer without its CR LF, valid until the next read;
-    /// null when the buffer holds no whole line. Then the partial line moves to the buffer's
-    /// start, so the next read has room.
-    fn buffered_line(client: *Client) Error!?[]const u8 {
-        const unread = client.read_buffer[client.read_start..client.read_end];
-        const scan_from = client.read_scanned - client.read_start;
-        if (std.mem.findScalar(u8, unread[scan_from..], '\n')) |offset| {
-            const end = scan_from + offset;
-            client.read_start += @intCast(end + 1);
-            client.read_scanned = client.read_start;
-            return std.mem.trimEnd(u8, unread[0..end], "\r");
-        }
-        client.read_scanned = client.read_end;
-        if (client.read_start > 0) {
-            @memmove(client.read_buffer[0..unread.len], unread);
-            client.read_end = @intCast(unread.len);
-            client.read_scanned = client.read_end;
-            client.read_start = 0;
-        }
-        if (client.read_end == client.read_buffer.len) return error.LineTooLong;
-        return null;
-    }
-
-    /// Reads what the socket holds now, with no wait; false when nothing came.
-    fn fill_ready(client: *Client) Error!bool {
+    /// The next line that came, with no wait; null when none waits.
+    fn ready_line(client: *Client) Error!?[]const u8 {
         const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
-        client.fill(now.toDeadline(client.io)) catch |err| switch (err) {
-            error.Timeout => return false,
+        return client.read_line(now.toDeadline(client.io)) catch |err| switch (err) {
+            error.Timeout => return null,
             else => |other| return other,
         };
-        return true;
-    }
-
-    fn fill(client: *Client, deadline_at: Io.Timeout) Error!void {
-        if (builtin.os.tag == .windows) {
-            if (client.pipe) |pipe| return client.fill_pipe(pipe, deadline_at);
-        }
-        const stream = client.stream orelse return error.NotConnected;
-        var vectors = [1][]u8{client.read_buffer[client.read_end..]};
-        assert(vectors[0].len > 0);
-        const operation: Io.Operation = .{ .net_read = .{
-            .socket_handle = stream.socket.handle,
-            .data = &vectors,
-        } };
-        const result = client.io.operateTimeout(operation, deadline_at) catch |err| switch (err) {
-            error.Timeout => return error.Timeout,
-            error.Canceled => return error.Canceled,
-            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
-        };
-        const read = result.net_read catch |err| {
-            client.link_error = err;
-            client.close_link();
-            return error.Closed;
-        };
-        if (read.data_len == 0) {
-            client.close_link();
-            return error.Closed;
-        }
-        client.read_end += @intCast(read.data_len);
-    }
-
-    /// Waits for bytes on the pipe's own wait (`host_pipe.wait_readable`), then reads what
-    /// came: a read that starts only when bytes wait never stays pending after a timeout.
-    /// `.none` waits with no end.
-    fn fill_pipe(client: *Client, pipe: Io.File, deadline_at: Io.Timeout) Error!void {
-        // INFINITE is the largest u32: a finite wait stays below it.
-        const wait_ms: ?u32 = if (deadline_at.toDurationFromNow(client.io)) |left|
-            std.math.lossyCast(u32, @min(left.raw.toMilliseconds(), std.math.maxInt(u32) - 1))
-        else
-            null;
-        const ready = host_pipe.wait_readable(pipe.handle, wait_ms) catch |err| {
-            client.link_error = err;
-            client.close_link();
-            return error.Closed;
-        };
-        if (!ready) return error.Timeout;
-        var vectors = [1][]u8{client.read_buffer[client.read_end..]};
-        assert(vectors[0].len > 0);
-        const operation: Io.Operation = .{ .file_read_streaming = .{
-            .file = pipe,
-            .data = &vectors,
-        } };
-        const result = try client.io.operate(operation);
-        const count = result.file_read_streaming catch |err| {
-            client.link_error = err;
-            client.close_link();
-            return error.Closed;
-        };
-        if (count == 0) {
-            client.close_link();
-            return error.Closed;
-        }
-        client.read_end += @intCast(count);
     }
 
     fn decode_head(client: *Client, line: []const u8) !Head {

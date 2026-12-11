@@ -300,44 +300,6 @@ test "one-shot session close: one total deadline when the host never accepts the
     try testing.expect(elapsed_ms < 5_000);
 }
 
-test "one-shot session close: no task for the close skips it and makes no connection" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const io = testing.io;
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
-    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
-    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
-    const address = try std.Io.net.UnixAddress.init(path);
-    var listener = try address.listen(io, .{});
-    defer listener.deinit(io);
-    // The client's Io starts no concurrent task, so the close task cannot be made.
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
-    defer threaded.deinit();
-    var client: Client = try .init(testing.allocator, threaded.io(), .{ .timeout_ms = 10_000 });
-    defer client.deinit();
-    try client.connect(path);
-    const peer = try listener.accept(io);
-    var open = true;
-    defer if (open) peer.close(io);
-    var bytes: [2048]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
-    var run = try io.concurrent(close_client, .{ &client, &out });
-    defer _ = run.cancel(io) catch null;
-    const create = try next_call(peer, arena);
-    try testing.expectEqualStrings("session/create", create.method);
-    try send_result(peer, create, "{\"session\":\"s_created\"}");
-    const sub = try next_call(peer, arena);
-    try testing.expectEqualStrings("session/subscribe", sub.method);
-    peer.close(io);
-    open = false;
-    try testing.expectEqual(Exit.failed, try run.await(io));
-    // No close connection waits in the listen queue.
-    try testing.expect(!ready(listener.socket.handle, 0));
-}
-
 test "one-shot session close releases the completed runner" {
     var fixture: Fixture = .{};
     defer fixture.stop(testing.io);
