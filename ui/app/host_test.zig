@@ -9,6 +9,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
 const sidebar = @import("sidebar.zig");
+const settle_open_in = @import("link_test.zig").settle_open_in;
 const state_file = @import("state.zig");
 const status_file = @import("status.zig");
 
@@ -468,6 +469,7 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try testing.expectEqualStrings(session, first_app.session_id(0));
     first_app.intent = .{ .open = 0 };
     try link.perform(&first_app, &first, arena, .{ .root = other });
+    try settle_open_in(&first_app, &first, arena, .{ .root = other });
     try testing.expectEqualStrings(session, first_app.current() orelse return error.NoSession);
 
     // A folder open with a session open also shows the start view: the session is left, and

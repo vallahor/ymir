@@ -3,6 +3,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const client = @import("ymir_client");
 const link = @import("link.zig");
+const read_host_ready = @import("link_test.zig").read_host_ready;
 const subagent_tabs = @import("subagent_tabs.zig");
 const App = @import("app.zig").App;
 const T = std.testing;
@@ -470,7 +471,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
         try w.interface.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
             "{{\"session\":\"b\",\"type\":\"subagent.updated\",\"seq\":{d},\"data\":" ++
             "{{\"session\":\"wanted\",\"state\":\"{s}\"}}}}}}\n", .{ n, state });
-        try T.expect(try link.read_host(&s.app, &c, arena, project));
+        try T.expect(try read_host_ready(&s.app, &c, arena, project));
         try s.frame();
         try T.expectEqualStrings(state, @tagName(s.app.subagents.states[1]));
         try T.expect(std.mem.find(u8, s.t.recorded(), label) != null);

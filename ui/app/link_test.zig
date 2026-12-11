@@ -3699,11 +3699,21 @@ fn open_now(app: *App, client: *Client, arena: std.mem.Allocator, id: []const u8
 
 /// The frames until the subscribe reply of a sidebar open shows the session.
 pub fn settle_open(app: *App, client: *Client, arena: std.mem.Allocator) !void {
+    return settle_open_in(app, client, arena, .{ .root = "/repo" });
+}
+
+/// `settle_open` for the frames of `project`.
+pub fn settle_open_in(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !void {
     const handle = client.wait_handle() orelse return error.NotConnected;
     for (0..OPEN_FRAMES_MAX) |_| {
         if (app.opening == null) return;
         _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
-        _ = try link.read_connected(app, client, arena, .{ .root = "/repo" });
+        _ = try link.read_connected(app, client, arena, project);
     }
     return error.NotOpened;
 }
@@ -3719,6 +3729,18 @@ pub fn read_ready(
     const handle = client.wait_handle() orelse return error.NotConnected;
     if (!try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS)) return error.NoLine;
     return link.read_connected(app, client, arena, project);
+}
+
+/// `read_host` after the reader task has a line, when the link is up: a line written by the
+/// test may not be in the client yet when the frame reads.
+pub fn read_host_ready(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !bool {
+    if (client.wait_handle()) |handle| _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+    return link.read_host(app, client, arena, project);
 }
 
 /// The frames until the model/list reply of an open is in.

@@ -132,11 +132,6 @@ pub const SETTINGS = [_]Setting{
         .values = &.{ "off", "on", "force" },
     },
     .{
-        .key = "review_risky",
-        .about = "a risky subagent diff gets a review",
-        .values = &.{ "off", "on" },
-    },
-    .{
         .key = "search",
         .about = "where grep and find look for files first",
         .values = &.{ "fff", "rg", "builtin" },

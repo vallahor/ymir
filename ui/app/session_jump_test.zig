@@ -6,6 +6,7 @@ const ymui = @import("ymui");
 const client_file = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
+const settle_open_in = @import("link_test.zig").settle_open_in;
 const jumps = @import("session_jump.zig");
 const testing = std.testing;
 const Testing = ymui.testing.Testing;
@@ -143,6 +144,7 @@ fn reopen(case: Case) !void {
     }
     try send(&t, ctx, &app, shortcut);
     try link.perform(&app, &client, arena, .{ .id = project });
+    try settle_open_in(&app, &client, arena, .{ .id = project });
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings(target_id, app.current().?);
     var tag_bytes: [32]u8 = undefined;

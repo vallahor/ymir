@@ -5,6 +5,8 @@ const Client = @import("ymir_client").Client;
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const FakeHost = @import("link_test.zig").FakeHost;
+const settle_open_in = @import("link_test.zig").settle_open_in;
+const read_host_ready = @import("link_test.zig").read_host_ready;
 const testing = std.testing;
 const gpa = testing.allocator;
 const io = testing.io;
@@ -110,7 +112,7 @@ const Screen = struct {
         try send_event(s.peer.?, "{\"session\":\"root\",\"type\":\"resync\"}");
         try s.reply(0, snapshot);
         try s.reply(1, ROOT_READ);
-        try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+        try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
         s.reset();
     }
 
@@ -261,7 +263,7 @@ fn name_subagent(s: *Screen, title: []const u8) !void {
     const event = try std.mem.print(&buffer, "{{\"session\":\"run-a\"," ++
         "\"type\":\"session.updated\",\"data\":{{\"title\":\"{s}\"}}}}", .{title});
     try send_event(s.peer.?, event);
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
 }
 
@@ -336,7 +338,7 @@ test "session browsing: a live title event renames the open row" {
         \\{"session":"root","seq":8,"type":"session.updated","data":{"title":"Named now"}}
     ;
     try send_event(s.peer.?, event);
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     try s.frames(&.{ "Named now", "Other work" });
     const stale =
@@ -362,9 +364,9 @@ test "session browsing: the first completed turn reads the server title" {
     try send_event(s.peer.?, event);
     const page_id = s.client.next_id + 1;
     try s.reply(0, ROOT_READ); // The runner did not set a title.
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     try write_reply(s.peer.?, page_id, PAGE); // The project list derives it from the first prompt.
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     try s.frames(&.{"Root work"});
     try testing.expectEqual(0, s.title_count("root"));
@@ -407,7 +409,7 @@ test "session stats: the token counters follow each completed turn" {
     for (turns, totals, expected) |turn, total, want| {
         try send_event(s.peer.?, turn);
         try s.reply(0, total);
-        try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+        try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
         s.reset();
         const status = &s.app.status;
         const got = [4]i64{ status.input, status.output, status.cache_read, status.cache_write };
@@ -514,9 +516,9 @@ test "session stats: rendered up/down token counters update across three turns" 
         try send_event(s.peer.?, item);
         try send_event(s.peer.?, completed);
         try s.reply(0, turn.stats);
-        try testing.expect(try link.read_host(&s.app, &s.client, arena, PROJECT));
+        try testing.expect(try read_host_ready(&s.app, &s.client, arena, PROJECT));
         try send_event(s.peer.?, stats_ev);
-        try testing.expect(try link.read_host(&s.app, &s.client, arena, PROJECT));
+        try testing.expect(try read_host_ready(&s.app, &s.client, arena, PROJECT));
         s.reset();
 
         const status = &s.app.status;
@@ -592,6 +594,7 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
     // A sidebar switch needs only this snapshot. The previous view stays subscribed.
     s.app.intent = .{ .open = index };
     try link.perform(&s.app, &s.client, arena, PROJECT);
+    try settle_open_in(&s.app, &s.client, arena, PROJECT);
     s.reset();
     try testing.expectEqualStrings(id, s.app.current() orelse return error.NotOpen);
     try testing.expectEqual(1, s.app.timeline.rows.len);
@@ -630,7 +633,7 @@ test "reconnect receiver: a late prompt reply leaves the draft and does not send
         \\{"session":"root","seq":8,"type":"turn.started",
         \\ "data":{"id":"turn","status":"running"}}
     );
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     try s.view.press_key(.enter, .{});
     try s.frames(titles);
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
@@ -654,13 +657,13 @@ test "reconnect receiver: an absent host leaves the draft drawable" {
         \\{"type":"request.opened","session":"root","seq":8,"data":{"request":"approval",
         \\"session":"root","kind":"tool","reason":"Run tool?","available_decisions":["deny"]}}
     );
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     _ = try s.view.settle(s.ctx, &s.app);
     try testing.expectEqualStrings("approval", s.app.card.request());
     try s.host.dir.dir.deleteFile(io, "host");
     s.disconnect();
-    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     try s.frames(&.{ "Root work", "Other work" });
     try s.expect_draft(draft_bytes);
     try testing.expectEqualStrings("root", s.app.current() orelse "");
