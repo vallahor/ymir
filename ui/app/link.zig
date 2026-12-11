@@ -130,13 +130,19 @@ comptime {
 }
 
 const Rosters = @FieldType(@FieldType(App, "side"), "background");
+/// The rosters one session page fetches: the rows its group shows first.
+const PAGE_ROSTERS_MAX = sidebar.PROJECT_ROWS;
+
+comptime {
+    std.debug.assert(PAGE_ROSTERS_MAX <= Rosters.OWNERS_MAX);
+}
 
 pub const SessionPage = struct {
     sessions: []const wire.SessionSummary,
     next: ?[]const u8 = null,
     /// The subagents/list replies; the rosters are built at install, with the dismissals.
-    rosters: [Rosters.OWNERS_MAX][]const wire.SubagentInfo = @splat(&.{}),
-    received: [Rosters.OWNERS_MAX]bool = @splat(false),
+    rosters: [PAGE_ROSTERS_MAX][]const wire.SubagentInfo = @splat(&.{}),
+    received: [PAGE_ROSTERS_MAX]bool = @splat(false),
     partial: bool = false,
 };
 
@@ -185,7 +191,7 @@ fn fetch_rosters(
     page.* = .{ .sessions = sessions, .next = listed.next };
     if (!client.serves(.@"subagents/list")) return page;
     method.* = .@"subagents/list";
-    const limit = @min(sessions.len, Rosters.OWNERS_MAX);
+    const limit = @min(sessions.len, PAGE_ROSTERS_MAX);
     for (sessions[0..limit], 0..) |summary, index| {
         const rows = client.call(
             arena,
@@ -215,7 +221,7 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     drop_group_rosters(app, page);
     app.side.folded_subagents = @splat(false);
     var partial = page.partial;
-    for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
+    for (page.sessions[0..@min(page.sessions.len, PAGE_ROSTERS_MAX)], 0..) |summary, index| {
         if (!page.received[index]) continue;
         const rows = page.rosters[index];
         const view = app.view_index(summary.id);
@@ -249,7 +255,7 @@ fn drop_group_rosters(app: *App, page: *const SessionPage) void {
 }
 
 fn page_received(page: *const SessionPage, id: []const u8) bool {
-    const limit = @min(page.sessions.len, Rosters.OWNERS_MAX);
+    const limit = @min(page.sessions.len, PAGE_ROSTERS_MAX);
     for (page.sessions[0..limit], 0..) |summary, index| {
         if (std.mem.eql(u8, summary.id, id)) return page.received[index];
     }

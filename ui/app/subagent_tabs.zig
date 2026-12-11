@@ -900,10 +900,13 @@ fn row_of(rows: []const wire.SubagentInfo, id: []const u8) ?wire.SubagentInfo {
     return null;
 }
 
-/// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
-/// Resolve a background run again after opening the owner: a list index is not an identity.
+/// The sidebar rosters of the owners that are not open: one page of owners for each project
+/// group, so a group that loads keeps the rows of the others. Only the open owner has tabs
+/// and a live subscription. Resolve a background run again after opening the owner: a list
+/// index is not an identity.
 pub const Background = struct {
-    pub const OWNERS_MAX = @import("sidebar.zig").PROJECT_ROWS;
+    pub const OWNERS_MAX = @import("sidebar.zig").PROJECT_ROWS *
+        @import("sidebar.zig").PROJECTS_MAX;
     owners: [OWNERS_MAX]RunId = undefined,
     ranges: [OWNERS_MAX]Range = undefined,
     owner_count: u32 = 0,
@@ -1369,6 +1372,9 @@ pub const Tabs = struct {
     own_plans: [SUBAGENTS_MAX]i64 = @splat(0),
     plan_picks: [SUBAGENTS_MAX]i64 = @splat(0),
     plan_popups: [SUBAGENTS_MAX]bool = @splat(false),
+    /// The rows that `seed_from_background` read from the roster cache, with no update since.
+    /// A subagents/list reply of this open is newer than them, also when it is stale.
+    cached: [SUBAGENTS_MAX]bool = @splat(false),
     loading: bool = false,
     count: u16 = 0,
     opened: [SUBAGENTS_MAX]Subagent = undefined,
@@ -1426,6 +1432,7 @@ pub const Tabs = struct {
             self.own_plans[i] = 0;
             self.plan_picks[i] = 0;
             self.plan_popups[i] = false;
+            self.cached[i] = true;
             self.count += 1;
             if (background.meta[src].name.len > 0) {
                 self.set_name(@fromBackingInt(i), background.meta[src].name.get());
@@ -1671,6 +1678,7 @@ pub const Tabs = struct {
             break :add @as(Subagent, @fromBackingInt(i));
         };
         const i = @backingInt(subagent);
+        self.cached[i] = false;
         if (self.states[i] != next) {
             self.cleanup_at[i] = null;
             self.cleanup_plan[i] = false;

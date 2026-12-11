@@ -2399,3 +2399,195 @@ test "sidebar subagent card: suppresses detail and prior tooltips so never two h
     try T.expectEqual(null, s.ctx.tooltip_request);
     try T.expectEqual(.idle, s.ctx.tooltip_state.phase);
 }
+
+const FakeHost = @import("link_test.zig").FakeHost;
+const settle_open = @import("link_test.zig").settle_open;
+const find_async_id = @import("link_test.zig").find_async_id;
+const read_ready = @import("link_test.zig").read_ready;
+const add_project_group = @import("sidebar.zig").add_project_group;
+
+fn subscribe_reply(
+    comptime id: u32,
+    comptime session: []const u8,
+    comptime subagents: []const u8,
+) []const u8 {
+    return reply(id, "{\"last_seq\":1,\"snapshot\":{\"snapshot_seq\":1,\"session\":" ++
+        "{\"id\":\"" ++ session ++ "\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"subagents\":[" ++ subagents ++ "]}}");
+}
+
+/// Two project groups on a fake host that serves subscribe: A with `s_a`, and B with a full
+/// page of 5 sessions whose rosters were read with the page.
+const Groups = struct {
+    host: FakeHost,
+    c: client.Client,
+    peer: std.Io.net.Stream,
+    w: std.Io.net.Stream.Writer,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(g: *Groups, s: *Screen) !void {
+        const io = T.io;
+        g.host = try .init(io);
+        errdefer g.host.deinit(io);
+        g.c = try .init(gpa, io, .{ .name = "side-groups", .timeout_ms = 1000 });
+        errdefer g.c.deinit();
+        try g.c.connect(g.host.path());
+        g.peer = try g.host.server.accept(io);
+        g.w = g.peer.writer(io, &.{});
+        g.arena_state = .init(gpa);
+        g.c.served = .empty;
+        g.c.served.insert(.@"session/subscribe");
+        g.c.served.insert(.@"session/unsubscribe");
+        s.app.set_project_root("/work/a");
+        s.app.grammars.checked = true;
+        try T.expectEqual(0, try add_project_group(&s.app, "/work/a"));
+        try T.expectEqual(1, try add_project_group(&s.app, "/work/b"));
+        try s.app.set_project_sessions(&.{.{ .id = "s_a", .status = .running }}, 0);
+        try s.app.set_project_sessions(&.{
+            .{ .id = "s_b", .status = .idle },
+            .{ .id = "b_1", .status = .running },
+            .{ .id = "b_2", .status = .running },
+            .{ .id = "b_3", .status = .running },
+            .{ .id = "b_4", .status = .running },
+        }, 1);
+        // The roster page of group B, as `install_group` appends it: each row has a live run.
+        const owners = [_][]const u8{ "s_b", "b_1", "b_2", "b_3", "b_4" };
+        const runs = [_][]const u8{ "bw_0", "bw_1", "bw_2", "bw_3", "bw_4" };
+        for (owners, runs) |owner, run| {
+            try s.app.side.background.append(owner, &.{
+                .{ .session = run, .state = "running" },
+            }, &.{});
+        }
+    }
+
+    fn deinit(g: *Groups) void {
+        g.arena_state.deinit();
+        g.peer.close(T.io);
+        g.c.deinit();
+        g.host.deinit(T.io);
+    }
+
+    /// A sidebar click on the session row of `id`, and the frames that show it.
+    fn open(g: *Groups, s: *Screen, id: []const u8, line: []const u8) !void {
+        const arena = g.arena_state.allocator();
+        const row = s.app.find_session(id) orelse return error.NoSession;
+        var tag_buffer: [32]u8 = undefined;
+        try s.click(try std.mem.print(&tag_buffer, "session_{d}", .{row}));
+        try g.w.interface.writeAll(line);
+        try link.perform(&s.app, &g.c, arena, .{ .root = "/work/a" });
+        try settle_open(&s.app, &g.c, arena);
+        try T.expectEqualStrings(id, s.app.current().?);
+        try s.frame();
+    }
+
+    /// A `subagent.updated` event of `owner`'s run `run`.
+    fn event(
+        g: *Groups,
+        s: *Screen,
+        owner: []const u8,
+        run: []const u8,
+        seq: i64,
+        state: []const u8,
+    ) !void {
+        const arena = g.arena_state.allocator();
+        var data: std.json.ObjectMap = .empty;
+        try data.put(arena, "session", .{ .string = run });
+        try data.put(arena, "state", .{ .string = state });
+        _ = try link.apply(&s.app, arena, .{ .event = .{
+            .session = owner,
+            .seq = seq,
+            .type = .@"subagent.updated",
+            .data = .{ .object = data },
+        } });
+    }
+};
+
+test "sidebar groups: a session of another group keeps the left owner's running rows" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    try s.frame();
+    const running = "{\"session\":\"w_1\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"running\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(1, "s_a", running));
+    const owner = s.app.find_session("s_a") orelse return error.NoSession;
+    try T.expectEqual(2, planned_child_count(&s.app, owner));
+
+    try g.open(&s, "s_b", comptime subscribe_reply(2, "s_b", ""));
+    try T.expect(!s.app.is_current(owner));
+    try T.expectEqual(2, s.app.listed_subagent_count(owner));
+    try T.expectEqual(2, planned_child_count(&s.app, owner));
+    const last = s.app.find_session("b_4") orelse return error.NoSession;
+    try T.expectEqual(1, planned_child_count(&s.app, last));
+}
+
+test "sidebar groups: a subagent that ends while its owner is not open shows its end state" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    try s.frame();
+    const running = "{\"session\":\"w_1\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_3\",\"state\":\"running\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(1, "s_a", running));
+    try g.open(&s, "s_b", comptime subscribe_reply(2, "s_b", ""));
+
+    const ends = [_]subagent_tabs.State{ .done, .failed, .cancelled };
+    const runs = [_][]const u8{ "w_1", "w_2", "w_3" };
+    for (ends, runs, 0..) |end, run, k| {
+        try g.event(&s, "s_a", run, 2 + @as(i64, @intCast(k)), @tagName(end));
+    }
+    for (ends, runs) |end, run| {
+        const state = s.app.side.background.find_state("s_a", run) orelse
+            return error.NoSubagent;
+        try T.expectEqual(end, state);
+    }
+
+    // The host's snapshot of the owner lists the end states.
+    const ended = "{\"session\":\"w_1\",\"state\":\"done\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"failed\"}," ++
+        "{\"session\":\"w_3\",\"state\":\"cancelled\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(3, "s_a", ended));
+    for (ends, runs) |end, run| {
+        const found = s.app.subagents.find(run) orelse return error.NoSubagent;
+        try T.expectEqual(end, s.app.subagents.states[@backingInt(found)]);
+    }
+}
+
+test "sidebar groups: a stale list still ends a row that the open read from the roster cache" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    g.c.served.insert(.@"subagents/list");
+    try s.frame();
+    const arena = g.arena_state.allocator();
+    // b_4 was never open: its row is from the page read, and bw_4 ended later with no event.
+    try g.open(&s, "b_4", comptime subscribe_reply(1, "b_4", ""));
+    const seeded = s.app.subagents.find("bw_4") orelse return error.NoSubagent;
+    try T.expectEqual(.running, s.app.subagents.states[@backingInt(seeded)]);
+    try link.perform(&s.app, &g.c, arena, .{ .root = "/work/a" });
+    const list_id = find_async_id(&g.c, .subagents_list, "b_4") orelse return error.NoList;
+
+    // An event of another owner comes before the list reply: the reply is stale.
+    try g.event(&s, "s_b", "bw_0", 2, "running");
+    try g.w.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[" ++
+            "{{\"session\":\"bw_4\",\"state\":\"done\"}}]}}}}\n",
+        .{list_id},
+    );
+    for (0..64) |_| {
+        if (!g.c.has_async_tag(.subagents_list, "b_4")) break;
+        _ = try read_ready(&s.app, &g.c, arena, .{ .root = "/work/a" });
+    } else return error.NoReply;
+    const found = s.app.subagents.find("bw_4") orelse return error.NoSubagent;
+    try T.expectEqual(.done, s.app.subagents.states[@backingInt(found)]);
+}
