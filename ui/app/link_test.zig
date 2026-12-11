@@ -3731,6 +3731,18 @@ pub fn read_ready(
     return link.read_connected(app, client, arena, project);
 }
 
+/// `read_host` after the reader task has a line, when the link is up: a line written by the
+/// test may not be in the client yet when the frame reads.
+pub fn read_host_ready(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !bool {
+    if (client.wait_handle()) |handle| _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+    return link.read_host(app, client, arena, project);
+}
+
 /// The frames until the model/list reply of an open is in.
 fn settle_catalog(app: *App, client: *Client, arena: std.mem.Allocator) !void {
     const handle = client.wait_handle() orelse return error.NotConnected;
