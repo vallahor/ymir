@@ -102,8 +102,8 @@ pub const Renderer = struct {
     /// The window title as `title_text` gave it; `title_len` 0: no title yet.
     title: [TITLE_BYTES_MAX]u8 = undefined,
     title_len: u16 = 0,
-    /// The title changed since the frame that wrote it last.
-    title_changed: bool = false,
+    /// The terminal shows the OSC 9;4 busy progress.
+    progress_shown: bool = false,
 
     pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, cols: u16, rows: u16, options: Options) error{OutOfMemory}!void {
         var front: Buffer = try .init(gpa, cols, rows);
@@ -122,6 +122,8 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(r: *Renderer) void {
+        // The progress outlives the program in the terminal tab: clear it first.
+        r.progress_set(false);
         if (r.terminal) |*terminal| terminal.close();
         r.parser.deinit(r.gpa);
         r.output.deinit();
@@ -270,7 +272,7 @@ pub const Renderer = struct {
         terminal.flush() catch return;
     }
 
-    /// Keeps the text of `title_text`; marks `title_changed` when it changed.
+    /// OSC 0 with the text of `title_text`, at once, when it changed.
     pub fn title_set(r: *Renderer, text: []const u8) void {
         var buffer: [TITLE_BYTES_MAX]u8 = undefined;
         const title = title_text(&buffer, text);
@@ -278,12 +280,36 @@ pub const Renderer = struct {
         if (std.mem.eql(u8, title, r.title[0..r.title_len])) return;
         @memcpy(r.title[0..title.len], title);
         r.title_len = @intCast(title.len);
-        r.title_changed = true;
+        r.write_osc(&.{ "\x1b]0;", title, "\x1b\\" });
+    }
+
+    /// BEL, then OSC 9 with the text of `title_text`: the terminal tells the user.
+    pub fn notify(r: *Renderer, text: []const u8) void {
+        var buffer: [TITLE_BYTES_MAX]u8 = undefined;
+        r.write_osc(&.{ "\x07\x1b]9;", title_text(&buffer, text), "\x1b\\" });
+    }
+
+    /// OSC 9;4: the busy progress (state 3, no percent) while `busy`, cleared (state 0) after.
+    pub fn progress_set(r: *Renderer, busy: bool) void {
+        if (busy == r.progress_shown) return;
+        r.progress_shown = busy;
+        r.write_osc(&.{if (busy) "\x1b]9;4;3\x1b\\" else "\x1b]9;4;0\x1b\\"});
+    }
+
+    /// Writes `parts` at once: the frame may write nothing. A failed write drops them, as a
+    /// terminal that does not know a sequence drops it.
+    fn write_osc(r: *Renderer, parts: []const []const u8) void {
+        const terminal = &(r.terminal orelse return);
+        r.output.clearRetainingCapacity();
+        for (parts) |part| r.output.writer.writeAll(part) catch return;
+        terminal.write(r.output.written()) catch return;
+        terminal.flush() catch return;
     }
 };
 
-/// The OSC 2 title: C0 and C1 controls and DEL go (so no title text ends the sequence or moves
-/// the cursor), and bytes past `TITLE_BYTES_MAX` go at a codepoint boundary.
+/// The OSC 0 title and the OSC 9 text: C0 and C1 controls and DEL go (so no title text ends
+/// the sequence or moves the cursor), and bytes past `TITLE_BYTES_MAX` go at a codepoint
+/// boundary.
 pub fn title_text(buffer: *[TITLE_BYTES_MAX]u8, text: []const u8) []const u8 {
     var len: usize = 0;
     var at: usize = 0;

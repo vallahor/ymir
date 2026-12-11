@@ -190,7 +190,7 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
     defer renderer.deinit();
-    try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false, .focus = false });
+    try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false });
     try open_log(io, socket_path);
     defer close_log();
     try renderer.probe();
@@ -258,6 +258,15 @@ fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std
     try err_out.print(format, args);
     try err_out.flush();
     return 1;
+}
+
+/// The window title, the notice of a change while the window has no focus, then the busy
+/// progress: a turn that ends rings before its progress clears.
+fn signal_terminal(renderer: *Renderer, app: *App) void {
+    var buffer: [tui.renderer.TITLE_BYTES_MAX]u8 = undefined;
+    renderer.title_set(app.window_title(&buffer));
+    if (app.take_alert()) |alert| renderer.notify(app.alert_text(alert, &buffer));
+    renderer.progress_set(app.busy);
 }
 
 fn draw_frame(
@@ -499,6 +508,7 @@ fn app_loop(
             try tui.Screen.finish(terminal, renderer.front.rows);
             return .start_failed;
         }
+        signal_terminal(renderer, app);
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = link == .up and try app.update_usage(client, clock);
         app.track_turn(clock.elapsed_ms);

@@ -205,6 +205,21 @@ pub const OpenRequest = struct {
 
 pub const Editor = @import("editor.zig");
 
+/// A change that the terminal notifies while its window has no focus.
+pub const Alert = enum {
+    turn_done,
+    turn_failed,
+    request,
+
+    pub fn text(alert: Alert) []const u8 {
+        return switch (alert) {
+            .turn_done => "turn done",
+            .turn_failed => "turn failed",
+            .request => "waits for an answer",
+        };
+    }
+};
+
 timeline: Timeline,
 models_arena: std.heap.ArenaAllocator,
 models: []const wire.ModelInfo = &.{},
@@ -229,6 +244,10 @@ workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 workflow_session_len: u8 = 0,
 status: status_file.Status = .{},
 busy: bool = false,
+/// The terminal window has the focus: its focus reports (mode 1004) change it.
+focused: bool = true,
+/// What the terminal notifies next: set only while the window has no focus.
+alert: ?Alert = null,
 /// When the client saw the running turn start, on the awake clock; null while none runs.
 turn_started_ms: ?i64 = null,
 editor: Editor = .{},
@@ -312,6 +331,40 @@ fn session(app: *const App) []const u8 {
 
 pub fn title(app: *const App) []const u8 {
     return if (app.title_len > 0) app.title_bytes[0..app.title_len] else app.folder;
+}
+
+/// The window title: `ymir · <project folder> · <session title>`; a title past `buffer` is
+/// cut, because the terminal shows only its start.
+pub fn window_title(app: *const App, buffer: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_title(&w, app) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return w.buffered();
+}
+
+fn write_title(w: *std.Io.Writer, app: *const App) std.Io.Writer.Error!void {
+    try w.print("ymir · {s}", .{app.folder});
+    if (app.title_len > 0) try w.print(" · {s}", .{app.title_bytes[0..app.title_len]});
+}
+
+/// The text of a terminal notice: `ymir · <session title>: <change>`, cut at `buffer`.
+pub fn alert_text(app: *const App, alert: Alert, buffer: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    w.print("ymir · {s}: {s}", .{ app.title(), alert.text() }) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return w.buffered();
+}
+
+/// The change to notify, once.
+pub fn take_alert(app: *App) ?Alert {
+    defer app.alert = null;
+    return app.alert;
+}
+
+fn raise(app: *App, alert: Alert) void {
+    if (!app.focused) app.alert = alert;
 }
 
 pub fn notice(app: *const App) []const u8 {
@@ -814,7 +867,10 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
         const update = switch (message) {
             .event => |update| update,
             .request => |server_request| {
-                if (try app.push_request(server_request.request)) changed = true;
+                if (try app.push_request(server_request.request)) {
+                    app.raise(.request);
+                    changed = true;
+                }
                 continue;
             },
             .host_closing => {
@@ -878,7 +934,21 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     switch (update.type) {
         .@"turn.started" => app.busy = true,
-        .@"turn.completed" => app.busy = false,
+        .@"turn.completed" => {
+            app.busy = false;
+            const data = std.json.parseFromValueLeaky(
+                wire.TurnCompletedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            switch (data.status) {
+                .completed => app.raise(.turn_done),
+                .failed => app.raise(.turn_failed),
+                // The user stopped it, or it still runs: nothing to call them back for.
+                .interrupted, .running => {},
+            }
+        },
         .@"session.updated" => {
             const data = std.json.parseFromValueLeaky(
                 wire.SessionUpdatedData,
@@ -937,7 +1007,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            _ = try app.push_request(data);
+            if (try app.push_request(data)) app.raise(.request);
         },
         .@"request.resolved" => {
             const data = std.json.parseFromValueLeaky(
@@ -1522,6 +1592,14 @@ pub fn input(
 ) Error!InputOutcome {
     const key = switch (data) {
         .key => |key| key,
+        .focus_gained => {
+            app.focused = true;
+            return .stay;
+        },
+        .focus_lost => {
+            app.focused = false;
+            return .stay;
+        },
         .paste => |paste| {
             if (app.open_request()) |head| {
                 switch (head.form()) {

@@ -23,6 +23,8 @@ const READS_MAX = 64;
 const TAIL_BYTES_MAX = 256;
 /// The bytes of an OSC 52 sequence a test keeps.
 const CLIPBOARD_SEEN_BYTES_MAX = 1024;
+/// The bytes of the OSC 0 and OSC 9 sequences and the lone BELs a test keeps.
+const SIGNALS_SEEN_BYTES_MAX = 4096;
 const PATH_BYTES_MAX = 1024;
 /// TIOCSCTTY: the std constants of macOS do not have it.
 const SET_CONTROLLING_TERMINAL: u32 = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
@@ -195,6 +197,10 @@ const Screen = struct {
     /// The last OSC 52 sequence the program wrote, whole, up to its ST.
     clipboard_bytes: [CLIPBOARD_SEEN_BYTES_MAX]u8 = undefined,
     clipboard_len: usize = 0,
+    /// The OSC 0 (title) and OSC 9 (notice, progress) sequences and the BELs outside an OSC
+    /// sequence, in the order the program wrote them; a test sets `signals_len` to 0.
+    signals_bytes: [SIGNALS_SEEN_BYTES_MAX]u8 = undefined,
+    signals_len: usize = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -210,7 +216,45 @@ const Screen = struct {
             while (parts.next()) |part| stream.nextSlice(part);
             screen.keep_tail(bytes);
             screen.keep_clipboard(bytes);
+            screen.keep_signals(bytes);
         }
+    }
+
+    /// Keeps the title, notice and progress sequences of `bytes` and each lone BEL; other OSC
+    /// sequences are skipped whole, so a BEL that ends one does not count.
+    fn keep_signals(screen: *Screen, bytes: []const u8) void {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            if (bytes[at] == 0x07) {
+                screen.keep_signal(bytes[at..][0..1]);
+                at += 1;
+                continue;
+            }
+            if (!std.mem.startsWith(u8, bytes[at..], "\x1b]")) {
+                at += 1;
+                continue;
+            }
+            const st = std.mem.findPos(u8, bytes, at, "\x1b\\");
+            const bel = std.mem.findScalarPos(u8, bytes, at, 0x07);
+            const end = if (st) |st_at|
+                (if (bel) |bel_at| (if (bel_at < st_at) bel_at + 1 else st_at + 2) else st_at + 2)
+            else if (bel) |bel_at| bel_at + 1 else bytes.len;
+            const sequence = bytes[at..end];
+            const kept = std.mem.startsWith(u8, sequence, "\x1b]0;") or
+                std.mem.startsWith(u8, sequence, "\x1b]9;");
+            if (kept) screen.keep_signal(sequence);
+            at = end;
+        }
+    }
+
+    fn keep_signal(screen: *Screen, sequence: []const u8) void {
+        const length = @min(sequence.len, SIGNALS_SEEN_BYTES_MAX - screen.signals_len);
+        @memcpy(screen.signals_bytes[screen.signals_len..][0..length], sequence[0..length]);
+        screen.signals_len += length;
+    }
+
+    fn signals(screen: *const Screen) []const u8 {
+        return screen.signals_bytes[0..screen.signals_len];
     }
 
     /// Keeps an OSC 52 sequence of `bytes`: the frame that follows it may leave the tail.
@@ -3763,5 +3807,94 @@ test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !! forb
     try expect_prompt(&rig, "!!ls");
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+/// Waits until the program wrote `needle` in its title, notice and progress sequences.
+fn wait_signal(rig: *RequestRig, needle: []const u8) !void {
+    for (0..POLLS_MAX) |_| {
+        rig.screen.pump(rig.pty.master, &rig.stream);
+        if (std.mem.find(u8, rig.screen.signals(), needle) != null) return;
+        if (rig.tui.poll_end()) return error.TuiEnded;
+        var pfd = [1]c.pollfd{.{ .fd = rig.pty.master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, POLL_MS);
+    }
+    std.debug.print("signal not seen: {f}\n", .{std.zig.fmtString(needle)});
+    std.debug.print("seen: {f}\n", .{std.zig.fmtString(rig.screen.signals())});
+    return error.SignalNotSeen;
+}
+
+/// Sends a `turn.completed` event with `status`, then answers the stats call it makes.
+fn complete_turn(rig: *RequestRig, status: []const u8) !void {
+    rig.seq += 1;
+    var buffer: [256]u8 = undefined;
+    try send(rig.peer, try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+            "\"data\":{{\"status\":\"{s}\"}}}}}}\n",
+        .{ rig.seq, status },
+    ));
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+}
+
+const PROGRESS_ON = "\x1b]9;4;3\x1b\\";
+const PROGRESS_OFF = "\x1b]9;4;0\x1b\\";
+
+test "tui notify: title, progress, BEL and OSC 9 while unfocused, none while focused" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // The window title names the program, the project folder and the session.
+    const folder = std.fs.path.basename(rig.h.project_path());
+    const title = try std.mem.concat(arena, u8, &.{ "\x1b]0;ymir · ", folder, " · Asks\x1b\\" });
+    try wait_signal(&rig, title);
+
+    // Focus out: the key after it shows that the program read it.
+    try write_all(master, "\x1b[Ox");
+    try expect_prompt(&rig, "x");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    rig.screen.signals_len = 0;
+    try write_all(master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try wait_signal(&rig, PROGRESS_ON);
+    try complete_turn(&rig, "completed");
+    try wait_signal(&rig, PROGRESS_OFF);
+    try testing.expectEqualStrings(
+        PROGRESS_ON ++ "\x07\x1b]9;ymir · Asks: turn done\x1b\\" ++ PROGRESS_OFF,
+        rig.screen.signals(),
+    );
+
+    // An approval that opens while unfocused rings too.
+    rig.screen.signals_len = 0;
+    try rig.ask("request/approval", "r1", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("Run zig build");
+    try wait_signal(&rig, "\x1b\\");
+    try testing.expectEqualStrings(
+        "\x07\x1b]9;ymir · Asks: waits for an answer\x1b\\",
+        rig.screen.signals(),
+    );
+    try write_all(master, "n");
+    try rig.expect_respond("r1", .{ .decision = "deny" });
+    try rig.wait_gone("Run zig build");
+
+    // Focus in: a failed turn clears the progress and sends no notice.
+    try write_all(master, "\x1b[Ix");
+    try expect_prompt(&rig, "x");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    rig.screen.signals_len = 0;
+    try write_all(master, "again\r");
+    try rig.expect_turn("again", "steer");
+    try wait_signal(&rig, PROGRESS_ON);
+    try complete_turn(&rig, "failed");
+    try wait_signal(&rig, PROGRESS_OFF);
+    try testing.expectEqualStrings(PROGRESS_ON ++ PROGRESS_OFF, rig.screen.signals());
     try rig.quit();
 }
