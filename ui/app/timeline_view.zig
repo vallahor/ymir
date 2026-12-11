@@ -579,7 +579,7 @@ pub const View = struct {
     turn_fold_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// 1-based turn -> prompt `row_open_key` from the previous build (index 0 is unused).
     last_turn_ids: std.ArrayList(u64) = .empty,
-    /// Per-row finished-turn fold state (`turn_fold.compute`).
+    /// Per-row finished-turn fold state (`turn_fold.compute_into`).
     folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
@@ -649,6 +649,9 @@ pub const View = struct {
     /// The rows from this one check their cache in the next frame: an open row toggled, or a
     /// row's patch came or went (its nested rows show their diff or not).
     check_from: u32 = CHECK_NONE,
+    /// The first row that changed since the last fold pass: the next pass derives the folds
+    /// again from the user prompt of its turn. CHECK_NONE: no row changed.
+    folds_from: u32 = CHECK_NONE,
     /// The row `add` appends lines to: its first line in `cached`.
     row_start: u32 = 0,
     /// The pieces of one wrap.
@@ -1357,6 +1360,7 @@ pub const View = struct {
         view.pulse = null;
         view.goto_target = null;
         view.rail.reset();
+        view.rail.forget();
         view.rail_go = null;
         view.forget();
     }
@@ -1762,13 +1766,17 @@ pub const View = struct {
         }
     }
 
+    /// Maps the turns from the one of row `from`, 0 or a user prompt, to their prompts.
     fn sync_turn_folds(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
+        from: u32,
     ) Allocator.Error!void {
         const count = timeline.row_count();
         if (count == 0) return;
+        assert(from < count);
+        if (from > 0) assert(turn_fold.is_user_prompt(timeline.row(from)));
         const had_prev = view.last_turn_ids.items.len > 1;
         if (had_prev) try view.flush_turn_folds(gpa);
         const old_turns = view.last_turn_ids.items.len;
@@ -1777,8 +1785,10 @@ pub const View = struct {
         } else {
             view.last_turn_ids.items[0] = 0;
         }
-        var turn: u32 = 0;
-        for (0..count) |i| {
+        // The turns before the one of `from` keep their prompts.
+        var turn: u32 = if (from > 0) view.folds.items[from].turn - 1 else 0;
+        assert(turn < view.last_turn_ids.items.len);
+        for (from..count) |i| {
             const row = timeline.row(@intCast(i));
             if (!turn_fold.is_user_prompt(row)) continue;
             turn += 1;
@@ -2241,15 +2251,26 @@ pub const View = struct {
         try view.folds.resize(gpa, count);
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
         view.line_starts.items[0] = 0;
+        // Rows only came at the end: the folds before the changed rows stay right.
+        const appended = old_count > 0 and count > old_count and
+            view.starts_valid >= old_count and !busy_changed and changes != null;
         view.starts_valid = @min(view.starts_valid, old_count);
+        if (changes) |found| {
+            var rows = found;
+            while (rows.next()) |row| view.folds_from = @min(view.folds_from, row);
+        }
         // The end of a run folds its turn with no new row (src/agent/fold.odin:47-62).
         const folds_dirty = count != old_count or busy_changed or
             view.starts_valid < count or changes == null;
         if (folds_dirty) {
-            try view.sync_turn_folds(gpa, timeline);
-            turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
-            turn_fold.clear_tool_turns(timeline, view.folds.items, &view.groups_touched);
-            view.starts_valid = 0;
+            const touched = @min(view.folds_from, old_count -| 1);
+            const from = if (appended) turn_fold.turn_start(timeline, touched) else 0;
+            try view.sync_turn_folds(gpa, timeline, from);
+            const open = &view.turn_folds_open;
+            turn_fold.compute_into(timeline, busy, true, open, view.folds.items, from);
+            turn_fold.clear_tool_turns(timeline, view.folds.items, &view.groups_touched, from);
+            view.starts_valid = @min(view.starts_valid, from);
+            view.folds_from = CHECK_NONE;
         }
         if (changes) |found| {
             var rows = found;

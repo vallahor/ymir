@@ -6,6 +6,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const timeline_view = @import("timeline_view.zig");
 const timeline_selection = @import("timeline_selection.zig");
+const turn_fold = @import("turn_fold.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
 
 const wire = ymir_client.wire;
@@ -354,6 +355,19 @@ fn expect_fresh_equal(
     }
 }
 
+/// The folds and the line starts of `incremental` equal those of a fresh view.
+fn expect_folds_fresh(
+    incremental: *const timeline_view.View,
+    timeline: *const Timeline,
+    layout: timeline_view.Layout,
+) !void {
+    var fresh: timeline_view.View = .{};
+    defer fresh.deinit(gpa);
+    try fresh.build(gpa, timeline, layout);
+    try testing.expectEqualSlices(turn_fold.Fold, fresh.folds.items, incremental.folds.items);
+    try testing.expectEqualSlices(u32, fresh.line_starts.items, incremental.line_starts.items);
+}
+
 fn count_kind(view: *const timeline_view.View, row: u32, kind: timeline_view.LineKind) u32 {
     var count: u32 = 0;
     for (view.row_lines(row)) |line| count += @intFromBool(line.kind == kind);
@@ -450,6 +464,58 @@ test "timeline_view: a new user mark width at the same width and measure wraps t
     try expect_fresh_equal(&view, &timeline, wide_mark);
     try view.build(gpa, &timeline, wide_mark);
     try testing.expectEqual(0, view.stats.rows_laid_out);
+}
+
+test "timeline_view: new rows fold again from the turn of the first changed row" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\ {"id":"u_1","kind":"user_message","status":"completed","data":{"text":"one"}},
+        \\ {"id":"t_1","kind":"tool_call","status":"completed",
+        \\  "data":{"tool":"bash","args":{"command":"ls"},"output":"a"}},
+        \\ {"id":"a_1","kind":"agent_message","status":"completed","data":{"text":"done"}},
+        \\ {"id":"u_2","kind":"user_message","status":"completed","data":{"text":"two"}},
+        \\ {"id":"a_2","kind":"agent_message","status":"completed","data":{"text":"done two"}},
+        \\ {"id":"u_3","kind":"user_message","status":"completed","data":{"text":"three"}},
+        \\ {"id":"t_3","kind":"tool_call","status":"running",
+        \\  "data":{"tool":"bash","args":{"command":"ls"}}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 40, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    try testing.expect(view.folds.items[1].hidden);
+    try expect_folds_fresh(&view, &timeline, layout);
+
+    // The tool of the first turn fails with no new row; a later new row folds it again.
+    try apply(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"t_1","kind":"tool_call",
+        \\ "status":"failed","data":{"tool":"bash","args":{"command":"ls"},"output":"a"}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try apply(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"a_3",
+        \\ "kind":"agent_message","status":"running","data":{"text":"on it"}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expect(!view.folds.items[1].hidden);
+    try expect_folds_fresh(&view, &timeline, layout);
+
+    // A new row in the live turn only.
+    try apply(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.started","data":{"id":"t_4","kind":"tool_call",
+        \\ "status":"running","data":{"tool":"bash","args":{"command":"pwd"}}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try expect_folds_fresh(&view, &timeline, layout);
 }
 
 // no reference test: git grep -n PatchStarts a0301b53d -- 'src/*_test.odin'
