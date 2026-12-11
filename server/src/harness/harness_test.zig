@@ -292,6 +292,48 @@ test "harness bash build gate: a held slot holds builds, not other commands" {
 }
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
+test "harness bash build gate: a background build holds its slot until the job ends" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const base = try fixture.tmp.dir.realPathFileAlloc(io, ".", arena);
+    const gate: build_gate.Config = .{
+        .slots_dir = try std.fs.path.join(arena, &.{ base, "slots" }),
+        .slots = 1,
+        .floor_bytes = 0,
+    };
+    fixture.harness.procs.build_gate = gate;
+    const never: std.atomic.Value(bool) = .init(false);
+    const started = fixture.bash(
+        \\{"command":"while [ ! -f go ]; do sleep 0.01; done # zig build","background":true}
+    );
+    try testing.expect(!started.failed);
+    // While the job runs, another build finds no free slot.
+    const during = build_gate.take(io, gate, &never, 0, null);
+    try testing.expect(during == .timed_out);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/go", .data = "" });
+    const details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        started.details_json,
+        .{},
+    );
+    const job = details.object.get("job") orelse return error.TestUnexpectedResult;
+    const wait_args = try arena.print("{{\"job\":\"{s}\",\"wait\":10}}", .{job.string});
+    const ended = fixture.bash(wait_args);
+    try testing.expect(!ended.failed);
+    // The job ended: its slot is free.
+    var after = switch (build_gate.take(io, gate, &never, 0, null)) {
+        .slot => |slot| slot,
+        .unlimited, .stopped, .timed_out => return error.TestUnexpectedResult,
+    };
+    after.release(io);
+}
+
+// no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
 test "harness bash build gate: free disk under the floor refuses a build and a check" {
     try skip_windows();
     var fixture: Fixture = undefined;
