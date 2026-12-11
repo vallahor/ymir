@@ -2154,6 +2154,7 @@ fn contains_text(list: []const []const u8, text: []const u8) bool {
 /// and human-readable `mcp.<server>.<tool>` names.
 fn discovery_tool(tools: []const catalog_module.Tool, name: []const u8) ?catalog_module.Tool {
     for (tools) |tool| {
+        if (!tool.listed and std.mem.eql(u8, tool.name, "agent")) continue;
         if (std.mem.eql(u8, tool.name, name)) return tool;
     }
     if (std.mem.startsWith(u8, name, "mcp.")) {
