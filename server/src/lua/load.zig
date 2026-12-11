@@ -489,6 +489,21 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// store(key, v): v as JSON in the host's store, for load(key) later.
 fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
+    const first = lib.arg(args, 0);
+    if (first.kind == .table) {
+        // store{key=..., value=...}: the error gives the call that was meant.
+        const key_field = value.raw_get_str(&ev.o, first.u.t, "key");
+        const value_field = value.raw_get_str(&ev.o, first.u.t, "value");
+        if (key_field.kind != .nil or value_field.kind != .nil) {
+            const head = "store: the key and the value are two arguments, not the fields of a " ++
+                "table\nintent: ";
+            if (key_field.kind != .string) return eval.throw(ev, head ++ "store(key, value)");
+            return eval.throw(ev, try ev.arena.print(
+                head ++ "store({f}, value)",
+                .{std.json.fmt(value.as_str(&ev.o, key_field), .{})},
+            ));
+        }
+    }
     const v = lib.arg(args, 1);
     // The JSON encoder reports its caller, which is the prelude's store wrapper.
     if (v.kind == .function) {

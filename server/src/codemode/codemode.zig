@@ -8770,6 +8770,12 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
 }
 
+/// The fields a field error of grep{} names: the request's fields, then the two of the native
+/// search.
+const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "body" };
+/// The fields grep{} takes: the named ones and the old names of the native search.
+const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "ignoreCase", "in", "list" };
+
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     const native_keys = [_][]const u8{
         "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
@@ -8813,6 +8819,12 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         }
     }
 
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, fields_val.u.t, &GREP_ACCEPTED, &problems);
+    if (problems.items.len > 0) return eval.throw(
+        ev,
+        try tool_fields.refusal(ev.arena, "grep", problems.items, &GREP_FIELDS),
+    );
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
     const req = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

@@ -6607,18 +6607,49 @@ fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     return lib.ret1(ev, text_result(ev, out));
 }
 
-const STAT_USAGE = "stat{path=\"src/main.zig\"}";
-const DISK_FREE_USAGE = "disk_free{path?=\".\"}";
+/// The helpers that give the facts of one path.
+const Facts = enum {
+    stat,
+    disk_free,
+
+    fn usage(facts: Facts) []const u8 {
+        return switch (facts) {
+            .stat => "stat{path=\"src/main.zig\"}",
+            .disk_free => "disk_free{path?=\".\"}",
+        };
+    }
+
+    /// The helper runs without a path.
+    fn path_optional(facts: Facts) bool {
+        return switch (facts) {
+            .stat => false,
+            .disk_free => true,
+        };
+    }
+};
+
+/// The one named field of a facts helper.
+const FACTS_FIELDS = [_][]const u8{"path"};
 
 /// The `path` of a facts helper's argument: `NAME{path=...}` or `NAME("...")`; "" when the
-/// helper may go without one (`optional`).
-fn facts_path(
-    ev: *Eval,
-    args: []const Value,
-    usage: []const u8,
-    optional: bool,
-) LuaFailure![]const u8 {
+/// helper may go without one. A table with an unknown field fails with every problem.
+fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u8 {
+    const usage = facts.usage();
+    const optional = facts.path_optional();
     const given = lib.arg(args, 0);
+    if (given.kind == .table) {
+        var problems: std.ArrayList([]const u8) = .empty;
+        try tool_fields.unknown_fields(ev, given.u.t, &FACTS_FIELDS, &problems);
+        if (problems.items.len > 0) {
+            if (!optional and get(ev, given.u.t, "path").kind == .nil) {
+                try problems.append(ev.arena, "path is required");
+            }
+            return eval.throw(
+                ev,
+                try tool_fields.refusal(ev.arena, @tagName(facts), problems.items, &FACTS_FIELDS),
+            );
+        }
+    }
     const path_value = switch (given.kind) {
         .string => given,
         .table => get(ev, given.u.t, "path"),
@@ -6656,7 +6687,7 @@ fn int_of(n: i128) Value {
 /// exists=false; a refused path raises.
 fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const context = context_of(ev, f);
-    const raw = try facts_path(ev, args, STAT_USAGE, false);
+    const raw = try facts_path(ev, args, .stat);
     const io = context.io orelse return eval.throw(ev, "stat: no file access in this run");
     const checked = try facts_resolved(ev, context, "read", raw);
     const target = try stat_target(ev, context, io, raw, checked);
@@ -6724,7 +6755,7 @@ fn stat_target(
 /// workspace root by default), after the list policy check. POSIX statvfs only.
 fn lua_disk_free(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const context = context_of(ev, f);
-    const given = try facts_path(ev, args, DISK_FREE_USAGE, true);
+    const given = try facts_path(ev, args, .disk_free);
     if (VolumeFacts == void) return eval.throw(ev, "disk_free: not supported on this system");
     if (given.len == 0 and context.root.len == 0) {
         return eval.throw(ev, "disk_free: workspace root is unavailable");

@@ -74,6 +74,18 @@ pub const CaseMode = enum {
     }
 };
 
+/// The fields of a grep{} request in the order an error lists them: the names of `RequestField`
+/// without the call options.
+pub const REQUEST_FIELDS = [_][]const u8{
+    "pattern", "path",  "glob", "ext",   "regex",   "case",
+    "count",   "depth", "max",  "limit", "context",
+};
+
+comptime {
+    for (REQUEST_FIELDS) |name| assert(@hasField(RequestField, name));
+    assert(REQUEST_FIELDS.len + 2 == @typeInfo(RequestField).@"enum".field_names.len);
+}
+
 const RequestField = enum {
     pattern,
     path,

@@ -7858,3 +7858,63 @@ test "codemode: a read miss among reads that printed is no error result; its tex
     try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nerror('stop')", r.opts());
     try testing.expect(r.result.failed);
 }
+
+test "codemode: grep, stat, disk_free and store refuse an unknown field and name the fields" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { code: []const u8, text: []const u8 }{
+        .{
+            .code = "text(grep{pattern='alpha', pth='.', zz=1})",
+            .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
+                "field zz; fields: pattern, path, glob, ext, regex, case, count, depth, max, " ++
+                "limit, context, expand, body",
+        },
+        .{
+            .code = "text(stat{pth='a.txt'})",
+            .text = "[script error]\nstat: unknown field pth (did you mean path?); path is " ++
+                "required; fields: path",
+        },
+        .{
+            .code = "text(disk_free{pth='.'})",
+            .text = "[script error]\ndisk_free: unknown field pth (did you mean path?); " ++
+                "fields: path",
+        },
+        .{
+            .code = "store{key='k', value='v'}",
+            .text = "[script error]\nstore: the key and the value are two arguments, not the " ++
+                "fields of a table\nintent: store(\"k\", value)",
+        },
+    };
+    for (cases) |case| {
+        const result = try run_session_cm(arena, tools, &stop, case.code);
+        errdefer std.debug.print("{s}\n", .{result.text});
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    // The call options are no fields; a path given as a string or as path= still works.
+    const taken = try run_session_cm(arena, tools, &stop,
+        \\text(stat{path='a.txt', expect='any'}.exists)
+        \\text(stat('a.txt').exists)
+        \\text(disk_free{path='.'}.free_bytes > 0)
+        \\text(grep{pattern='alpha', path='.', expect='any'}.count)
+    );
+    errdefer std.debug.print("{s}\n", .{taken.text});
+    try testing.expect(!taken.is_error);
+    try testing.expect(std.mem.startsWith(u8, taken.text, "true\ntrue\ntrue\n"));
+}
