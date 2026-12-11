@@ -564,29 +564,6 @@ test "GUI state save failure does not interrupt orderly shutdown reporting" {
     p.save_on_exit(io, gpa, &app, f.root);
 }
 
-test "Settings text controls: refresh reads new paste sizes without following links" {
-    var f = try Fixture.init();
-    defer f.deinit();
-    var p = try Persistence.open(gpa, io, &f.env, true);
-    defer p.close(io);
-    var app: App = .init(gpa);
-    defer app.deinit();
-    const dir = p.directory().?;
-    app.storage_page.state = .requested;
-    try testing.expect(Persistence.refresh_storage(io, &app, dir));
-    try testing.expect(app.storage_page.state.ready.pastes == .missing);
-    try testing.expect(!Persistence.refresh_storage(io, &app, dir));
-    const pastes = try dir.createDirPathOpen(io, "pastes/nested", .{});
-    defer pastes.close(io);
-    try pastes.writeFile(io, .{ .sub_path = "paste.txt", .data = "four" });
-    if (@import("builtin").os.tag != .windows) {
-        try pastes.symLink(io, "paste.txt", "not-a-paste", .{});
-    }
-    app.storage_page.state = .requested;
-    try testing.expect(Persistence.refresh_storage(io, &app, dir));
-    try testing.expectEqual(4, app.storage_page.state.ready.pastes.bytes);
-}
-
 // reference: src/gui/app_storage.odin:44 (storage_drop_pastes): Delete keeps the last day's
 // pasted texts (i18n.odin:2386) and removes the older ones.
 test "settings storage: Delete removes the pasted texts older than a day" {

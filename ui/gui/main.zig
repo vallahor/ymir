@@ -31,6 +31,7 @@ const oneshot = @import("oneshot");
 
 const App = ymir_app.App;
 const HostConnection = @import("HostConnection.zig");
+const StorageJob = @import("StorageJob.zig");
 const Renderer = gui.window.Renderer;
 const Driver = ymui.testing.Driver(Renderer);
 const Image = gui.png.Image;
@@ -953,6 +954,8 @@ fn app_loop(
     var frames: u32 = 0;
     var image_jobs: @import("ImageJobs.zig") = .{};
     defer image_jobs.deinit(renderer.gpa, renderer.io);
+    var storage_job: ?StorageJob = null;
+    defer if (storage_job) |*job| job.deinit(renderer.io);
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
     // A frame over its budget is logged once; the window keeps its last frame.
@@ -1119,10 +1122,9 @@ fn app_loop(
             if (app.rebuild.take_open_log()) if (loop.state_root) |root| {
                 open_build_log(arena, root);
             };
-            const storage_changed = Persistence.refresh_storage(renderer.io, app, loop.state_dir);
             const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
-                plan_exported or image_opened or storage_changed or skill_added or
+                plan_exported or image_opened or skill_added or
                 fonts_loaded or checks_changed or build_changed)
                 .intent
             else if (frames_max != null) .forced else null;
@@ -1161,6 +1163,10 @@ fn app_loop(
         if (app.quit_dialog.go) break;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         if (image_jobs.pump(app, renderer)) pending = .intent;
+        const wake_type = renderer.wake_type;
+        if (StorageJob.pump(&storage_job, renderer.io, app, loop.state_dir, wake_type)) {
+            pending = .intent;
+        }
         if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
             .folder = folder,
             .environ = loop.environ,

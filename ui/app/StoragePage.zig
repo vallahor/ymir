@@ -82,7 +82,8 @@ pub const Worktree = struct {
 
 pub const WorktreesState = enum(u8) { idle, requested, ready, busy };
 
-state: union(enum) { idle, requested, ready: Sizes } = .idle,
+/// `measuring`: a worker walks the folders (the gui's StorageJob).
+state: union(enum) { idle, requested, measuring, ready: Sizes } = .idle,
 /// Show in Finder, asked by a click.
 show: ?Item = null,
 /// Delete the pasted texts older than a day, asked by a click.
@@ -156,7 +157,7 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
     );
     const sizes: ?Sizes = switch (page.state) {
         .idle => unreachable,
-        .requested => null,
+        .requested, .measuring => null,
         .ready => |sizes| sizes,
     };
     for (std.enums.values(Item)) |item| {
