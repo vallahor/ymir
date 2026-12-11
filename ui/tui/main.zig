@@ -255,10 +255,17 @@ fn draw_frame(
     app: *App,
     clock: ymir_client.ProviderUsage.Clock,
 ) !void {
-    try screen.draw(arena, &renderer.terminal.?, app, .{
-        .columns = renderer.front.cols,
-        .rows = renderer.front.rows,
-    }, renderer.options.method, renderer.options.depth, @divFloor(clock.unix_ms, 1000));
+    try screen.draw(
+        arena,
+        &renderer.terminal.?,
+        app,
+        &renderer.front,
+        &renderer.back,
+        renderer.clear_next,
+        renderer.options.method,
+        renderer.options.depth,
+        @divFloor(clock.unix_ms, 1000),
+    );
 }
 
 /// The host is closing: one last frame shows the notice, then the loop ends.

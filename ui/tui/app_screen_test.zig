@@ -188,6 +188,8 @@ const Screen = struct {
     terminal: vt.Terminal,
     tail: [TAIL_BYTES_MAX]u8 = undefined,
     tail_len: usize = 0,
+    /// Every byte the program wrote so far.
+    bytes_read: u64 = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -196,6 +198,7 @@ const Screen = struct {
             const count = c.read(master, &chunk, chunk.len);
             if (count <= 0) return;
             const bytes = chunk[0..@intCast(count)];
+            screen.bytes_read += bytes.len;
             // The leave sequence starts with CAN, which the model logs as a warning: it only
             // ends a sequence a write cut, and ymir-tui's writes end whole.
             var parts = std.mem.splitScalar(u8, bytes, 0x18);
@@ -3019,5 +3022,60 @@ test "tui subagents: 80x24 Ctrl+S lists runs, updates states, Enter shows a tran
     try write_all(rig.pty.master, "\x1b");
     try rig.wait_gone("Subagents (2)");
     try testing.expect(vt_find_ascii(&rig.screen.terminal, "zz") == null);
+    try rig.quit();
+}
+
+/// Agent messages in the large session of "tui diff".
+const DIFF_MESSAGES = 1500;
+/// A frame after one typed character on the large session: the changed cells only.
+const DIFF_FRAME_BYTES_MAX = 256;
+/// Rows 16 to 19 after the key: the last messages, the rule and the editor.
+const DIFF_GRID =
+    "Message 1498: the build passed and the tests ran.\n" ++
+    "Message 1499: the build passed and the tests ran.\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> x\n";
+
+/// Waits until the program writes nothing for `quiet_ms`; the bytes it wrote stay counted.
+fn settle(rig: *RequestRig, quiet_ms: i32) !void {
+    for (0..POLLS_MAX * 4) |_| {
+        var pfd = [1]c.pollfd{.{ .fd = rig.pty.master, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, quiet_ms) == 0) return;
+        rig.screen.pump(rig.pty.master, &rig.stream);
+        if (rig.tui.poll_end()) return error.TuiEnded;
+    }
+    return error.NeverQuiet;
+}
+
+test "tui diff: 80x24 a key on a large session writes only the changed cells" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    for (0..DIFF_MESSAGES) |index| {
+        var buffer: [512]u8 = undefined;
+        const line = try std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+                REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"item.completed\",\"data\":{{" ++
+                "\"id\":\"m{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Message {d:0>4}: the build passed and the tests ran.\"}}}}}}}}\n",
+            .{ index + 2, index, index },
+        );
+        try send(rig.peer, line);
+    }
+    try rig.wait_for("Message 1499:");
+    try settle(&rig, 300);
+
+    const before = rig.screen.bytes_read;
+    try write_all(rig.pty.master, "x");
+    try rig.wait_for("> x");
+    try settle(&rig, 300);
+    const frame_bytes = rig.screen.bytes_read - before;
+    try testing.expectEqualStrings(DIFF_GRID, try rig.card_rows(16, 19));
+    try testing.expect(frame_bytes <= DIFF_FRAME_BYTES_MAX);
+    try write_all(rig.pty.master, "\x7f");
+    try rig.wait_gone("> x");
     try rig.quit();
 }
