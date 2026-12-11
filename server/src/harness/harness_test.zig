@@ -1565,6 +1565,42 @@ fn wait_file(path: []const u8, want: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "harness bash: a wait loop that greps a file that cannot be there does not run" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const quoted = fixture.bash(
+        \\{"command":"until grep -q DONE '$LOG/out.log'; do sleep 5; done","timeout":1}
+    );
+    try testing.expect(quoted.failed);
+    try testing.expectEqualStrings("Error: this wait loop greps '$LOG/out.log': single quotes " ++
+        "keep $LOG/out.log as text, so no such file exists and the loop cannot end. No " ++
+        "command ran.\nNext step: put the path in double quotes, or wait_for{path=\"<the " ++
+        "file>\", match=\"<text>\", seconds=N}.", quoted.text);
+    const missing = fixture.bash(
+        \\{"command":"while ! grep -q DONE /nonexistent-ymir/out.log; do sleep 5; done","timeout":1}
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("Error: this wait loop greps /nonexistent-ymir/out.log, " ++
+        "which does not exist, and no other word of the command names it: the loop cannot " ++
+        "end. No command ran.\nNext step: grep{path=\"<its folder>\"} lists the files there. " ++
+        "When a job makes the file later, wait_for{path=\"/nonexistent-ymir/out.log\", " ++
+        "match=\"<text>\", seconds=N} waits with a limit.", missing.text);
+    // The same command as a job is refused too.
+    try testing.expectEqualStrings(missing.text, fixture.bash(
+        \\{"command":"while ! grep -q DONE /nonexistent-ymir/out.log; do sleep 5; done",
+        \\ "background":true}
+    ).text);
+    // A file that is there: the loop runs and ends.
+    const found = fixture.bash(
+        \\{"command":"until grep -q root /etc/passwd; do sleep 5; done; echo ended"}
+    );
+    try testing.expect(!found.failed);
+    try testing.expect(std.mem.startsWith(u8, found.text, "ended\n"));
+}
+
 test "harness bash: a background job is started, read and killed" {
     try skip_windows();
     var fixture: Fixture = undefined;

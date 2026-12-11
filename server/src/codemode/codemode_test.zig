@@ -923,7 +923,8 @@ test "codemode: a failed structured call raises its tool error; a structured bas
         \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
-    try testing.expect(r.result.failed);
+    // The script printed before the read missed: the result is no error.
+    try testing.expect(!r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
     try testing.expectEqual(2, r.result.nested.len);
@@ -996,7 +997,8 @@ test "codemode: failed calls include the note for an ignored field" {
         \\print(err)
         \\look({path="gone.txt", fail=true, colour="blue"}, {structured=true})
     , r.opts());
-    try testing.expect(r.result.failed);
+    // The script printed before the read missed: the result is no error.
+    try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
         \\look {"fail":true,"path":"x"}
         \\(ignored unknown field colour; fields: fail, path)
@@ -7717,6 +7719,12 @@ test "agent start actions record nested trace rows and stop after unread read er
                 "net: no file changed\nverified: none in this run",
             res.text,
         );
+        // The record of a start holds the call that ran: the agent helper with its action.
+        try testing.expectEqual(3, res.nested.len);
+        try testing.expectEqualStrings(
+            "{\"verb\":\"agent\",\"of\":\"session\",\"action\":\"summarize\"}",
+            res.nested[1].args_json,
+        );
     }
 
     // agent.status failure throws plainly (not tool_error "coord").
@@ -7766,4 +7774,147 @@ test "agent start actions record nested trace rows and stop after unread read er
         try testing.expectEqual(@as(u32, 0), coord.calls);
         try testing.expect(std.mem.find(u8, res.text, "[tool error: read]") != null);
     }
+}
+test "codemode: a failed read-only helper call keeps its error; the independent reads run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\nbeta x\ngamma\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "fn alpha() void {}\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const whole = try run_session_cm(arena, tools, &stop,
+        \\text(read{path='missing.txt', whole=true})
+        \\local hits = grep{pattern='alpha', path='nope'}
+        \\text(hits)
+        \\text(read{path='b.zig', whole=true})
+        \\write{path='c.txt', content='x'}
+    );
+    const git = try run_session_cm(arena, tools, &stop,
+        \\text(git{})
+        \\text(read{path='b.zig'})
+    );
+    try testing.expect(whole.is_error);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "c.txt", .{}));
+    try testing.expectEqualStrings(
+        \\fn alpha() void {}
+        \\
+        \\
+        \\[script error]
+        \\[string "codemode"]:1: Error: file not found: missing.txt
+        \\Next step: run grep{} to list files in the workspace.
+        \\>    1 | text(read{path='missing.txt', whole=true})
+        \\summary: the script failed at line 1 after 0 calls; 0 ok; 1 not run
+        \\not_run[1]{line,code:raw}:
+        \\  5,write{path='c.txt', content='x'}
+    , whole.text);
+    // The git state call failed; the read after it does not depend on it.
+    try testing.expect(!git.is_error);
+    try testing.expectEqualStrings(
+        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tfn alpha() void {}\n\n\n" ++
+            "[script error]\ngit: not available in this run\n" ++
+            "summary: the script failed at line 1 after 2 calls; 1 ok (1 read-only); 0 not run\n" ++
+            "calls[1]{n,status,tool,arg:raw}:\n  1,failed,git_state,",
+        git.text,
+    );
+}
+
+test "codemode: a read miss among reads that printed is no error result; its text stays" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "text(read{path='a'})\ntext(read{path='missing', fail=true})\ntext(read{path='b'})",
+        r.opts(),
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(
+        "read {\"path\":\"a\"}\nread {\"path\":\"b\"}\n\n[tool error: read]\n" ++
+            "read {\"fail\":true,\"path\":\"missing\"}\n" ++
+            "summary: call 2 failed (line 2): read missing; 2 ok (2 read-only); 0 not run",
+        r.result.text,
+    );
+    // The only read failed: the result has nothing but the error.
+    try r.go("text(read{path='missing', fail=true})", r.opts());
+    try testing.expect(r.result.failed);
+    // A read ended well and the script printed nothing.
+    try r.go("local a = read{path='a'}\nread{path='missing', fail=true}", r.opts());
+    try testing.expect(r.result.failed);
+    // A call with an effect did not run after the miss.
+    try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nwrite{path='c'}", r.opts());
+    try testing.expect(r.result.failed);
+    // A stop is not a read miss.
+    try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nerror('stop')", r.opts());
+    try testing.expect(r.result.failed);
+}
+
+test "codemode: grep, stat, disk_free and store refuse an unknown field and name the fields" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { code: []const u8, text: []const u8 }{
+        .{
+            .code = "text(grep{pattern='alpha', pth='.', zz=1})",
+            .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
+                "field zz; fields: pattern, path, glob, ext, regex, case, count, depth, max, " ++
+                "limit, context, expand, body",
+        },
+        .{
+            .code = "text(stat{pth='a.txt'})",
+            .text = "[script error]\nstat: unknown field pth (did you mean path?); path is " ++
+                "required; fields: path",
+        },
+        .{
+            .code = "text(disk_free{pth='.'})",
+            .text = "[script error]\ndisk_free: unknown field pth (did you mean path?); " ++
+                "fields: path",
+        },
+        .{
+            .code = "store{key='k', value='v'}",
+            .text = "[script error]\nstore: the key and the value are two arguments, not the " ++
+                "fields of a table\nintent: store(\"k\", value)",
+        },
+    };
+    for (cases) |case| {
+        const result = try run_session_cm(arena, tools, &stop, case.code);
+        errdefer std.debug.print("{s}\n", .{result.text});
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    // The call options are no fields; a path given as a string or as path= still works.
+    const taken = try run_session_cm(arena, tools, &stop,
+        \\text(stat{path='a.txt', expect='any'}.exists)
+        \\text(stat('a.txt').exists)
+        \\text(disk_free{path='.'}.free_bytes > 0)
+        \\text(grep{pattern='alpha', path='.', expect='any'}.count)
+    );
+    errdefer std.debug.print("{s}\n", .{taken.text});
+    try testing.expect(!taken.is_error);
+    try testing.expect(std.mem.startsWith(u8, taken.text, "true\ntrue\ntrue\n"));
 }
