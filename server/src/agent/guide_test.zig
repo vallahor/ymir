@@ -439,15 +439,28 @@ test "guide hint reference tests" {
         read_b,
         edit_n,
     }), hint) == null);
-    // The edited file names the test file too.
-    var edited: Guide = .init(testing.allocator);
-    defer edited.deinit();
-    try expect_hint_fragment(hint ++ " b.odin: its tests are in src/b_test.odin.", try hint_batch(
-        &edited,
-        &arena,
-        context,
-        &.{.{ .name = "edit", .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}" }},
-    ));
+    // A file the batch changed is no "If you will change": its read or edit names no tests.
+    const edit_b: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}",
+    };
+    for ([_][]const Call{ &.{edit_b}, &.{ read_b, edit_b } }) |calls| {
+        var edited: Guide = .init(testing.allocator);
+        defer edited.deinit();
+        try testing.expect(std.mem.find(u8, try hint_batch(&edited, &arena, context, calls), hint) ==
+            null);
+    }
+    // A whole read of the test file in an earlier script counts as read.
+    var whole: Guide = .init(testing.allocator);
+    defer whole.deinit();
+    _ = try hint_batch(&whole, &arena, context, &.{.{
+        .name = "read",
+        .args = "{\"path\":\"src/a_test.odin\",\"whole\":true}",
+    }});
+    try testing.expect(std.mem.find(u8, try hint_batch(&whole, &arena, context, &.{
+        read_a,
+        edit_n,
+    }), hint) == null);
     var py: Guide = .init(testing.allocator);
     defer py.deinit();
     const outline = "\ntext(read{path=\"src/test_big.py\", outline=true})\n<your next reads>";
@@ -1234,6 +1247,8 @@ test "guide: without composite piece alone the loose line keeps the why clause; 
     }};
     var texts = [_][]const u8{stop};
     const context: Context = .{ .io = io, .cwd = cwd, .revert = true, .results = &texts };
+    // A new request: its first line holds the why paragraph.
+    guide.request();
     const line = try guide.turn(arena.allocator(), context, &check, false);
     const head = PREFIX ++ "The verification failed at src/a.zig:2 " ++
         "after the edits of src/a.zig. Next, one call: fix";
@@ -1257,6 +1272,7 @@ test "guide: without composite and expect the loose line drops why clause; witho
     defer loose.deinit();
     loose.pieces = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .composite, .expect }));
     _ = try loose.turn(arena.allocator(), context, &edit, false);
+    loose.request();
     const line = try loose.turn(arena.allocator(), context, &check, false);
     const head = PREFIX ++ "The verification failed after the edits of src/a.zig. " ++
         "Next, one call: fix from this output,";
@@ -1385,6 +1401,8 @@ test "guide: a script's nested edit counts in its batch; a declared run is done 
         .nested = &edit,
     }};
     const line = try guide.turn(arena, context, &calls, false);
+    // The line held the why paragraph; the state line without that mark holds it too.
+    guide.request();
     try testing.expectEqualStrings(
         try arena.print("{s}{s}", .{ PREFIX, try guide.phase.line(arena, "") }),
         line,
@@ -1669,7 +1687,17 @@ test "guide: the line after a change holds the filled one-call template; guide o
     }}, false);
     try testing.expectStringStartsWith(line, PREFIX ++
         "Changed since the last verification: a.txt, b.txt.");
-    try testing.expect(has(line, phase_module.WHY_EXPECT ++ "."));
+    // The why paragraph went out with the first line of this request: not again.
+    try testing.expect(!has(line, phase_module.WHY));
+    // A new request says it again.
+    guide.request();
+    const edit_c = [_]Call{.{ .name = "edit", .args = "{\"path\":\"c.txt\"}" }};
+    line = try guide.turn(arena, gc_context(cwd, full), &.{.{
+        .name = "codemode",
+        .args = script,
+        .nested = &edit_c,
+    }}, false);
+    try testing.expect(has(line, phase_module.WHY ++ phase_module.WHY_EXPECT ++ "."));
 }
 
 test "guide: C1 at a failed compile check, once per check; the same place again is the hard step" {
@@ -1766,11 +1794,11 @@ test "guide: C7 after a passing check when no edit is pending, once a session; a
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 0) });
     try testing.expect(guide.phase.signal == .compile_pass and has(line, verifies) and
         !has(line, GC_C7));
-    // A check-only batch after the edits.
+    // A check-only batch after the edits; the first line of the request held the why paragraph.
     line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
     try testing.expectEqualStrings("Changed since the last verification: src/a.odin. " ++ GC_C7 ++
         "\nlocal r = tests{packages={\"src\"}, names={\"test_x\"}}\ntext(r)\n" ++
-        "if r.ok then text(tests{packages={\"src\"}}) end" ++ GC_WHY, line);
+        "if r.ok then text(tests{packages={\"src\"}}) end", line);
     line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
     try testing.expect(has(line, verifies) and !has(line, GC_C7));
     // Another check.
@@ -1949,7 +1977,7 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
         "tests{packages={\"src\"}, names={\"test_x\"}}",
         guide.phase.tests_call,
     );
-    // The same test after a fix, at another line of the file.
+    // The same test after a fix, at another line of the file; the why paragraph is not said again.
     x = try gc_run(arena, "test_x", 7, true);
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
     try testing.expectEqualStrings("The verification failed at src/a.odin:7 after the edits of " ++
@@ -1958,7 +1986,7 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
         "  local m = mark{}\n  " ++
         "edit{path=p, old=old, new=new}\n  local r = tests{packages={\"src\"}, " ++
         "names={\"test_x\"}}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
-        "revert(m)\nend" ++ GC_WHY, line);
+        "revert(m)\nend", line);
     // C4 shown for this file, C2 for this test: the loose line.
     x = try gc_run(arena, "test_x", 9, true);
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });

@@ -252,6 +252,11 @@ test "library roots: site packages, dependencies, settings and bash supply roots
             .{try fixture.path("learnt/deep")},
         )),
     );
+    // A path under the root that does not exist gets none: its call would fail.
+    try testing.expectEqualStrings("", try fixture.harness.root_hint(
+        fixture.arena(),
+        try fixture.arena().print("ls {s}", .{try fixture.path("learnt/deep/missing")}),
+    ));
 }
 
 test "library roots: glob and listing stop at an aggregate entry limit" {

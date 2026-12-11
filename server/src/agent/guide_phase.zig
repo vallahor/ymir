@@ -142,6 +142,8 @@ pub const State = struct {
     all_verified: bool = false,
     /// The line the last batch got: the same line is not sent again.
     last_line: []u8 = &.{},
+    /// A line of this request already held the why paragraph: later lines leave it out.
+    why_sent: bool = false,
     /// The composites' inputs: the last operation's signal, the last verification as Lua, the
     /// last failed tests{} report, the last tests{} call, a tests{} run since the first change,
     /// a change in the last batch, the signal keys already shown and the last failure's
@@ -336,6 +338,14 @@ pub const State = struct {
         return out.written();
     }
 
+    /// The why paragraph on its own line, once per request: the cost of a round trip and the
+    /// order of effects in a script do not change between the lines of one request.
+    fn write_why(state: *const State, w: *Writer) Writer.Error!void {
+        if (state.why_sent) return;
+        const why_expect = if (state.expect) WHY_EXPECT else "";
+        try w.print("\n{s}{s}.", .{ WHY, why_expect });
+    }
+
     /// The verification without a done call: tests{} with a declared runner, else a steps{}
     /// run of the project's own test command (tests{} has no runner without .ymir/checks.json).
     pub fn tests_default(state: *const State) []const u8 {
@@ -359,17 +369,15 @@ pub const State = struct {
             state.changed.items[0]
         else
             "<the failing file>";
-        const why_expect = if (state.expect) WHY_EXPECT else "";
         switch (state.phase) {
             .none, .explore, .hard => try w.writeAll(TEXT.get(state.phase)),
             .changed => {
                 try w.writeAll(TEXT.get(.changed));
                 try state.write_files(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{
-                    composite,
-                    WHY,
-                    why_expect,
-                });
+                if (composite.len > 0) {
+                    try w.print(". {s}", .{composite});
+                    return state.write_why(w);
+                }
                 if (state.done_call.len == 0 and state.docs_only())
                     return w.print(". {s}", .{DOCS_ONLY});
                 try w.print(". Next, one call that verifies and reads a failure in the same " ++
@@ -377,25 +385,19 @@ pub const State = struct {
                     verify,
                 });
                 try quote(w, read);
-                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{
-                    WHY,
-                    why_expect,
-                });
+                try w.writeAll(", offset=<first failing line - 5>, limit=11}) end");
+                try state.write_why(w);
             },
             .failed => {
                 try state.write_failed_head(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{
-                    composite,
-                    WHY,
-                    why_expect,
-                });
+                if (composite.len > 0) {
+                    try w.print(". {s}", .{composite});
+                    return state.write_why(w);
+                }
                 try w.print(". Next, one call: fix from this output, then rerun the same " ++
                     "verification and the wider one only if it passes:\n<the fix>\n" ++
-                    "local r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{
-                    verify,
-                    WHY,
-                    why_expect,
-                });
+                    "local r = {s}\nif not r.ok then text(r) return end", .{verify});
+                try state.write_why(w);
             },
             .checked => {
                 try w.print("{s} of ", .{TEXT.get(.checked)});

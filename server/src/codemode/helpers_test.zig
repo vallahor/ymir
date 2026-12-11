@@ -2323,7 +2323,7 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
     var stop: std.atomic.Value(bool) = .init(false);
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
-    // agent.status reads the subagent rows: one subagent_list call, no start.
+    // agent.status routes through the agent helper with action="status" (read-only, no start).
     const status = try codemode.run(
         testing.allocator,
         arena,
@@ -2332,9 +2332,9 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!status.failed);
-    try testing.expectEqualStrings("subagent_list {}", desk.seen);
+    try testing.expectEqualStrings("agent {\"action\":\"status\"}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
-    // agent.orchestrator is a subagent start with role orchestrator and the goal as the task.
+    // agent.orchestrator routes through the agent helper with action="orchestrator".
     const started = try codemode.run(
         testing.allocator,
         arena,
@@ -2344,10 +2344,29 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
     );
     try testing.expect(!started.failed);
     try testing.expectEqualStrings(
-        "subagent {\"query_skip\":\"no files\"," ++
-            "\"task\":\"own it\\nAccept:\\n- done\",\"role\":\"orchestrator\"}",
+        "agent {\"accept\":[\"done\"],\"goal\":\"own it\",\"query_skip\":\"no files\"," ++
+            "\"action\":\"orchestrator\"}",
         desk.seen,
     );
+    // agent.status validates fields through subagent_list and strips call options.
+    const bad = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(agent.status, {bogus=1}))",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!bad.failed);
+    try testing.expect(std.mem.startsWith(u8, bad.text, "subagent_list: unknown field bogus"));
+    const with_opt = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return agent.status{state='done', expect='any'}",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!with_opt.failed);
+    try testing.expectEqualStrings("agent {\"state\":\"done\",\"action\":\"status\"}", desk.seen);
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
@@ -2611,7 +2630,7 @@ test "codemode helpers: after a wait ended for mail, a later wait in the script 
     try testing.expect(std.mem.startsWith(u8, desk.seen, "subagent_wait "));
 }
 
-test "codemode helpers: an empty mail wait keeps its effect row" {
+test "codemode helpers: an empty mail wait that changed nothing has no trace" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2625,8 +2644,7 @@ test "codemode helpers: an empty mail wait keeps its effect row" {
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
             .source = "text(pcall(wait, {timeout = 1}))",
-            .text = "true\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
-                "  1,wait,ok,-\nnet: no file changed\nverified: none in this run",
+            .text = "true",
         },
     };
     for (cases) |c| {
@@ -3738,7 +3756,7 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
     });
 }
 
-test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
+test "codemode helpers: a Git query adds no shell call; direct bash adds one" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -3781,12 +3799,8 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
         "text(git({}))\ntext(run({command='printf shell'}, {structured=true}).text)",
         options,
     );
-    try testing.expect(std.mem.endsWith(
-        u8,
-        mixed.text,
-        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,run,ok,-\n" ++
-            "net: no file changed\nverified: none in this run",
-    ));
+    // The bash run changed nothing and passed: no trace.
+    try testing.expect(std.mem.endsWith(u8, mixed.text, "\nshell"));
     try testing.expectEqualStrings(
         "git_state {}\nbash {\"command\":\"printf shell\"}\n",
         fake.calls.items,
@@ -6855,4 +6869,80 @@ test "codemode git: PolicyGate refusal, effect ordering stop, and signature/cont
     );
     errdefer std.debug.print("sigs: {s}\n", .{sigs.text});
     try testing.expectEqualStrings("sig-ok", sigs.text);
+}
+
+test "codemode helpers: agent and ask_user are tools, not script globals" {
+    try testing.expect(!helpers.is_coordination(.agent));
+    try testing.expect(!helpers.is_coordination(.ask_user));
+}
+
+test "codemode helpers: help, signature and contract for agent keep main bytes with agent tool" {
+    const subagent_module = @import("../subagent/subagent.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const AGENT_ONLY = [_]Tool{subagent_module.AGENT_TOOL};
+    var cat: Fake = .{ .arena = arena, .tools = &AGENT_ONLY };
+    var empty: Fake = .{ .arena = arena, .tools = &.{} };
+    var session: codemode.SessionStore = .{};
+    defer session.deinit(testing.allocator);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .session_store = &session,
+        .store_allocator = testing.allocator,
+    };
+
+    const h_with = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return help('agent')",
+        opts,
+    );
+    const h_without = try codemode.run(
+        testing.allocator,
+        arena,
+        empty.catalog(),
+        "return help('agent')",
+        opts,
+    );
+    try testing.expect(!h_with.failed);
+    try testing.expectEqualStrings(h_without.text, h_with.text);
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('agent')",
+        opts,
+    );
+    try testing.expect(!sig.failed);
+    try testing.expectEqualStrings(
+        "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+            "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+            "read-only summarize subagent on a cheap model. " ++
+            "agent.orchestrator{goal:string, accept:string[], limits?:string, " ++
+            "query|query_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
+            "the goal. agent.oracle{question:string, handoff?:string, " ++
+            "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
+            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: " ++
+            "subagent.list{} for your subagents; read only, starts nothing.",
+        sig.text,
+    );
+
+    const ctr = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "local c = contract('agent'); return c.kind .. '\\n' .. c.text",
+        opts,
+    );
+    try testing.expect(!ctr.failed);
+    try testing.expectEqualStrings(
+        "helper\nagent args: unknown (signature(\"agent\") describes them)\n" ++
+            "agent returns: unknown (signature(\"agent\") describes it)",
+        ctr.text,
+    );
 }

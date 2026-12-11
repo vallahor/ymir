@@ -113,6 +113,20 @@ pub fn literal_calls_from(
             try parsed.object.put(arena, "action", .{ .string = @tagName(verb) });
             args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
         }
+        if (callee.injected_agent_action) |verb| {
+            var parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                args_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parsed != .object) continue;
+            try parsed.object.put(arena, "action", .{ .string = @tagName(verb) });
+            args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
         if (callee.normalize_run_args) {
             args_json = try normalize_run_args_json(arena, args_json);
         }
@@ -156,6 +170,8 @@ pub const Callee = struct {
     injected_role: ?[]const u8 = null,
     /// `workflow.<verb>`: the action the helper sends in its arguments.
     injected_action: ?WorkflowVerb = null,
+    /// `agent.<verb>`: the action the helper sends in its arguments.
+    injected_agent_action: ?subagent_module.AgentAction = null,
     /// `git.<verb>`: the typed git verb sent to `git_op` policy check.
     injected_git_verb: ?git_ops.Verb = null,
     /// `pr.<verb>` / `issue.<verb>`: synthetic exec command checked against `bash` policy.
@@ -238,7 +254,6 @@ fn issue_display_name(verb: forge_helpers.IssueVerb) []const u8 {
     };
 }
 const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
-const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
 /// Native catalog tools callable as bare top-level globals (`read{...}`, `run{...}`).
 const BareTool = enum {
@@ -308,20 +323,16 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     };
                 },
                 .agent => blk: {
-                    const verb = std.meta.stringToEnum(AgentVerb, field) orelse return null;
+                    const verb = std.meta.stringToEnum(
+                        subagent_module.AgentAction,
+                        field,
+                    ) orelse return null;
                     break :blk switch (verb) {
-                        .summarize => .{
-                            .name = "subagent",
+                        .summarize, .orchestrator, .oracle => .{
+                            .name = "agent",
                             .native = false,
-                            .injected_role = "reviewer",
+                            .injected_agent_action = verb,
                         },
-                        .orchestrator => .{
-                            .name = "subagent",
-                            .native = false,
-                            .injected_role = "orchestrator",
-                        },
-                        // agent.oracle is the consult tool: the gate checks the same call.
-                        .oracle => .{ .name = "consult", .native = true },
                         // agent.status reads; it starts nothing.
                         .status => return null,
                     };
@@ -481,7 +492,7 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent_cleanup", "subagent_cleanup" },
     .{ "plan", "plan" },
     .{ "msg", "msg" },
-    .{ "consult", "consult" },
+    .{ "agent", "agent" },
     .{ "done", "done" },
     .{ "decision", "decision" },
     .{ "decide", "decide" },

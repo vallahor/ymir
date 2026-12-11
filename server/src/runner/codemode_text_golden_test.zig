@@ -750,7 +750,8 @@ fn check_rows(got: Got, passed: bool) ![]const u8 {
     const start = std.mem.find(u8, report, "\nlsp ") orelse return error.MissingDiagnostic;
     const rows = report[start + 1 ..];
     const end = std.mem.find(u8, rows, "\n[outcome]") orelse
-        std.mem.find(u8, rows, "\n\ntrace[") orelse rows.len;
+        std.mem.find(u8, rows, "\n\ntrace[") orelse
+        std.mem.find(u8, rows, "\n[ymir guide]") orelse rows.len;
     return rows[0..end];
 }
 
@@ -767,7 +768,8 @@ fn expect_check_report(actual: []const u8, expected: []const u8) !void {
     _ = try std.fmt.parseInt(u32, whole, 10);
     try testing.expect(fraction.len == 1 and std.ascii.isDigit(fraction[0]));
     const annotations = std.mem.find(u8, rest, "\n[outcome]") orelse
-        std.mem.find(u8, rest, "\n\ntrace[") orelse rest.len;
+        std.mem.find(u8, rest, "\n\ntrace[") orelse
+        std.mem.find(u8, rest, "\n[ymir guide]") orelse rest.len;
     try testing.expectEqualStrings(suffix[" s)".len..], rest[0..annotations]);
 }
 

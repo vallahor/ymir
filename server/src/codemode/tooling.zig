@@ -17,10 +17,13 @@ const lsp_config = @import("../lsp/config.zig");
 const Store = @import("../syntax/installer.zig");
 const description = @import("description.zig");
 
-/// Listed files read at most.
-pub const FILES_MAX: u32 = 20_000;
-const GIT_OUTPUT_BYTES_MAX = 8 * 1024 * 1024;
+/// Bytes read from `git ls-files -z` and counted by `file_types` at most.
+pub const LISTING_BYTES_MAX: usize = 8 * 1024 * 1024;
 const GIT_WAIT_MS_MAX = 5_000;
+
+comptime {
+    assert(LISTING_BYTES_MAX < std.math.maxInt(u32));
+}
 /// A code file type under this share of the code files is left out.
 pub const SHARE_MIN_PERCENT: u32 = 5;
 /// File types listed at most.
@@ -210,8 +213,8 @@ pub fn list_files(
     const result = std.process.run(arena, io, .{
         .argv = &.{ "git", "-C", root, "ls-files", "-z" },
         .environ_map = if (env.len == 0) null else &environment,
-        .stdout_limit = .limited(GIT_OUTPUT_BYTES_MAX),
-        .stderr_limit = .limited(GIT_OUTPUT_BYTES_MAX),
+        .stdout_limit = .limited(LISTING_BYTES_MAX),
+        .stderr_limit = .limited(LISTING_BYTES_MAX),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_WAIT_MS_MAX), .clock = .awake } },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -220,12 +223,15 @@ pub fn list_files(
     return if (result.term.success()) result.stdout else null;
 }
 
+pub const FileTypesError = Allocator.Error || error{ListingTooLarge};
+
 /// The code file types of `listing` (paths split by NUL), in extension order.
 pub fn file_types(
     arena: Allocator,
     listing: []const u8,
     table: *const languages.Table,
-) Allocator.Error![]const FileType {
+) FileTypesError![]const FileType {
+    if (listing.len > LISTING_BYTES_MAX) return error.ListingTooLarge;
     const Count = struct {
         extension: []const u8,
         files: u32,
@@ -237,7 +243,6 @@ pub fn file_types(
     var files: u32 = 0;
     var it = std.mem.splitScalar(u8, listing, 0);
     while (it.next()) |path| {
-        if (files == FILES_MAX) break;
         files += 1;
         const base = path[if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0..];
         if (base.len == 0 or base[0] == '.') continue;
@@ -264,10 +269,11 @@ pub fn file_types(
         }
     }
     assert(counts.items.len <= TYPES_MAX);
+    assert(files <= listing.len + 1);
     assert(total <= files);
     var out: std.ArrayList(FileType) = .empty;
     for (counts.items) |count| {
-        if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
+        if (@as(u64, count.files) * 100 < @as(u64, total) * SHARE_MIN_PERCENT) continue;
         try out.append(arena, .{
             .extension = count.extension,
             .path = count.path,
@@ -558,4 +564,30 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     defer system.deinit();
     const types = [_]FileType{.{ .extension = ".sh", .path = "a.sh" }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
+}
+
+test "tooling: non-code files sorting first do not push later code files out of file_types" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var listing: std.ArrayList(u8) = .empty;
+    // More than the former 20,000-file cap of non-code files before the code directory.
+    try listing.ensureTotalCapacity(arena, 25_000 * 20);
+    for (0..25_000) |i| try listing.print(arena, "docs/f{d}.log\x00", .{i});
+    for (0..25) |i| try listing.print(arena, "src/f{d}.zig\x00", .{i});
+    const table = try languages.merge(arena, &.{});
+    const types = try file_types(arena, listing.items, &table);
+    try testing.expectEqual(@as(usize, 1), types.len);
+    try testing.expectEqualStrings(".zig", types[0].extension);
+    try testing.expectEqualStrings("src/f0.zig", types[0].path);
+}
+
+test "tooling: file_types rejects a listing larger than LISTING_BYTES_MAX" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const oversized = try arena.alloc(u8, LISTING_BYTES_MAX + 1);
+    @memset(oversized, 'a');
+    const table = try languages.merge(arena, &.{});
+    try testing.expectError(error.ListingTooLarge, file_types(arena, oversized, &table));
 }

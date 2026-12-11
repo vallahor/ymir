@@ -1099,11 +1099,49 @@ test "codemode: a successful read helper misses expect=fail" {
     try testing.expect(std.mem.find(u8, r.result.text, "pick passed (expected fail)") != null);
 }
 
+test "codemode: a helper takes expect= from its result options table too" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("read({path='a'}, {expect='fail'})", r.opts());
+    try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
+    // A helper that raises: the options table's expect='any' gives its error as the value.
+    try r.go("return type(tests({packages={'x'}}, {expect='any'}))", r.opts());
+    try testing.expectEqualStrings("string", r.result.text);
+}
+
 test "codemode: a helper that raises returns its error under expect=any" {
     var r: Run = .init();
     defer r.deinit();
     try r.go("return type(pick{expect='any'})", r.opts());
     try testing.expectEqualStrings("string", r.result.text);
+}
+
+test "codemode: a local whose statement did not run after an outcome stop is nil" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local p = "a"
+        \\local b = run({command="t", fail=true})
+        \\write{path=p, always=true}
+        \\local q = "b"
+        \\write{path=type(q), always=true}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"nil\"}", r.fake.calls.items[2]);
+}
+
+test "codemode stream on: a local whose statement did not run after an outcome stop is nil" {
+    var r: Run = .init();
+    defer r.deinit();
+    // A streamed batch puts its locals in the slots past the earlier ones: the call of
+    // line 3 leaves its function in the slot that q takes.
+    const args = "{\"code\":\"local p = 'a'\\nlocal b = run({command='t', fail=true})\\n" ++
+        "write{path=p, always=true}\\nlocal q = 'b'\\nwrite{path=type(q), always=true}\"}";
+    const result = try prerun_stream(&r, args, false, 0, "nil");
+    try testing.expect(result.is_error);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"nil\"}", r.fake.calls.items[2]);
 }
 
 test "codemode: a read helper accepts always=true after an outcome stop" {
@@ -3610,8 +3648,6 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
         \\write{path='a.txt', content='4'}
         \\write{path='b.txt', content='4'}
     , o);
-    // The result ends with the trace: no replace_all note follows it.
-    try testing.expect(std.mem.endsWith(u8, r.result.text, "verified: none in this run"));
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }
 
@@ -7586,4 +7622,148 @@ test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
     errdefer std.debug.print("grep mem_limit test failed: {s}\n", .{grep_res.text});
     try testing.expect(!grep_res.failed);
     try testing.expectEqualStrings("1:1", grep_res.text);
+}
+
+test "agent.oracle routes through native agent tool" {
+    const AGENT_TOOLS = [_]Tool{
+        .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .agents },
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var all: AllThere = .{};
+    r.fake.tools = &AGENT_TOOLS;
+    const res = try codemode.run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        "return agent.oracle{question='how?', handoff='ctx'}",
+        .{ .stop = &r.stop, .files = all.files() },
+    );
+    try testing.expect(!res.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
+        r.fake.calls.items[0],
+    );
+    // A consult that passed and changed nothing has no trace.
+    try testing.expectEqualStrings(
+        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
+        res.text,
+    );
+}
+
+test "agent start actions record nested trace rows and stop after unread read error" {
+    const Coord = struct {
+        fail_status: bool = false,
+        calls: u32 = 0,
+
+        fn call(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            helper: helpers_module.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (helper == .agent and self.fail_status and
+                std.mem.find(u8, args_json, "\"action\":\"status\"") != null)
+            {
+                return .{ .text = "status boom", .failed = true };
+            }
+            if (helper == .agent and std.mem.find(u8, args_json, "\"goal\":\"fail\"") != null) {
+                return .{ .text = "orchestrator boom", .failed = true };
+            }
+            return .{ .text = "ok" };
+        }
+    };
+    const READ_TOOLS = [_]Tool{
+        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read },
+    };
+
+    // Coordination-backed oracle records "consult"; summarize and orchestrator record "coord";
+    // status adds no trace row and throws plainly on failure. The orchestrator call fails inside
+    // pcall, so the trace is shown.
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        var all: AllThere = .{};
+        var coord: Coord = .{};
+        const res = try codemode.run(
+            testing.allocator,
+            r.arena.allocator(),
+            r.fake.catalog(),
+            \\agent.oracle{question='q'}
+            \\agent.summarize{of='session'}
+            \\assert(not pcall(agent.orchestrator, {goal='fail', accept={'a'}, query_skip='s'}))
+            \\agent.status{}
+            \\return 'done'
+        ,
+            .{
+                .stop = &r.stop,
+                .files = all.files(),
+                .coordination = .{ .context = &coord, .call = Coord.call },
+            },
+        );
+        errdefer std.debug.print("codemode output:\n{s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(u32, 4), coord.calls);
+        try testing.expectEqualStrings(
+            "done\n\ntrace[3]{line,call,outcome,effect:raw}:\n" ++
+                "  1,consult,ok,-\n" ++
+                "  2,coord,ok,-\n" ++
+                "  3,coord,failed,-\n" ++
+                "net: no file changed\nverified: none in this run",
+            res.text,
+        );
+    }
+
+    // agent.status failure throws plainly (not tool_error "coord").
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        var coord: Coord = .{ .fail_status = true };
+        const res = try codemode.run(
+            testing.allocator,
+            r.arena.allocator(),
+            r.fake.catalog(),
+            "return agent.status{}",
+            .{
+                .stop = &r.stop,
+                .coordination = .{ .context = &coord, .call = Coord.call },
+            },
+        );
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.startsWith(u8, res.text, "[script error]\nstatus boom"));
+        try testing.expect(std.mem.find(u8, res.text, "[tool error: coord]") == null);
+    }
+
+    // Failed read stops agent start actions before coordination runs.
+    for ([_][]const u8{
+        "read{path='a', fail=true}\nagent.oracle{question='q'}",
+        "read{path='a', fail=true}\nagent.summarize{of='session'}",
+        "read{path='a', fail=true}\n" ++
+            "agent.orchestrator{goal='g', accept={'a'}, query_skip='s'}",
+    }) |src| {
+        var r: Run = .init();
+        defer r.deinit();
+        var all: AllThere = .{};
+        r.fake.tools = &READ_TOOLS;
+        var coord: Coord = .{};
+        const res = try codemode.run(
+            testing.allocator,
+            r.arena.allocator(),
+            r.fake.catalog(),
+            src,
+            .{
+                .stop = &r.stop,
+                .files = all.files(),
+                .coordination = .{ .context = &coord, .call = Coord.call },
+            },
+        );
+        try testing.expect(res.failed);
+        try testing.expectEqual(@as(u32, 0), coord.calls);
+        try testing.expect(std.mem.find(u8, res.text, "[tool error: read]") != null);
+    }
 }

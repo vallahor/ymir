@@ -1330,6 +1330,19 @@ fn next_top(f: ir.Fn, from: u32, index: u32) u32 {
     return at;
 }
 
+/// The names of a skipped top-level `local` statement are nil: a streamed batch can give a
+/// new local the slot of an earlier temporary, whose value a later statement must not read.
+fn unbind_skipped(ev: *Eval, s: NodeId) Error!void {
+    const c = ev.cur();
+    switch (c.nodes.items(.kind)[s]) {
+        .local_decl, .local_function => {},
+        else => return,
+    }
+    for (eval_ast.kids(c, eval_ast.field(c, s, .vars))) |v| {
+        try set_local(ev, eval_ast.var_of(c, v), NIL, true);
+    }
+}
+
 const ChunkError = struct { value: Value, note: origin.Note };
 
 /// The lowered main chunk from its statement `start`: its returned values.
@@ -1637,6 +1650,7 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 if (ev.on_stmt) |on_stmt| try on_stmt(ev);
                 if (ev.skip_stmt) {
                     ev.skip_stmt = false;
+                    try unbind_skipped(ev, src);
                     pc = next_top(f, pc, a);
                 }
             },

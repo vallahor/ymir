@@ -190,7 +190,7 @@ const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a subagent adds to the run's time.
 const UNTIMED = std.StaticStringMap(void).initComptime(
-    .{ .{"ask_user"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
+    .{ .{"ask_user"}, .{"agent"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
 );
 /// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
 /// the next script. Each wait gets at most what is left.
@@ -778,8 +778,6 @@ pub const SessionStore = struct {
     brake: loop_brake.Brake = .{},
     /// The signature() and contract() texts the session's runs gave (discovery.zig).
     discovery: discovery.DiscoveryDedup = .{},
-    /// Bash wrapper nudges already shown in this session (reset on fold).
-    bash_nudges_shown: std.EnumSet(hint_module.BashWrapper) = .empty,
 
     /// A fold dropped the history: the brake's streak and the shown texts go with it.
     pub fn on_fold(store: *SessionStore, io: std.Io) void {
@@ -787,7 +785,6 @@ pub const SessionStore = struct {
         defer store.mutex.unlock(io);
         store.brake.reset();
         store.discovery.reset_on_fold();
-        store.bash_nudges_shown = .empty;
     }
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
@@ -1228,7 +1225,7 @@ const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
     .{ "ls", 6 },            .{ "ask_user", 7 },         .{ "decisions", 9 },
     .{ "codemode", 10 },     .{ "msg", 12 },             .{ "claim", 13 },
-    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "consult", 16 },
+    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "agent", 16 },
     .{ "checkpoint", 17 },   .{ "rewind", 18 },          .{ "check", 19 },
     .{ "lsp", 20 },          .{ "skill", 21 },           .{ "test_run", 22 },
     .{ "git_state", 23 },    .{ "code_outline", 24 },    .{ "search_index", 25 },
@@ -2444,7 +2441,7 @@ fn coordination_refusal(
             try coord_args(ev.arena, helper, args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .subagent, .consult, .done, .deliver, .decide => .{
+        .subagent, .agent, .done, .deliver, .decide => .{
             @tagName(helper), args_json,
         },
         else => return null,
@@ -2659,7 +2656,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
     try entry_helpers(ev);
     try setup_subagent(ev, wait_any, subagent_list);
-    try setup_agent(ev, helper_tools, subagent_list);
+    try setup_agent(ev);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -3199,8 +3196,8 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return out;
 }
 
-/// The expect= field of a helper's named arguments ("ok" when none), and the arguments the
-/// helper takes: without a text expect= and without always=.
+/// The expect= field of a helper's named arguments, else of its result options table ("ok"
+/// when none), and the arguments the helper takes: without a text expect= and without always=.
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
@@ -3208,11 +3205,35 @@ fn entry_expect(
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
-    if (args.len == 0 or args[0].kind != .table) return args;
-    const t = args[0].u.t;
+    if (args.len == 0) return args;
+    var copied: ?[]Value = null;
+    if (args[0].kind == .table) {
+        if (try without_expect(ev, name, args[0].u.t, form)) |copy| {
+            copied = try ev.arena.dupe(Value, args);
+            copied.?[0] = copy;
+        }
+    }
+    // NAME(args, {expect="any"}): the result options table gives expect= when the
+    // arguments do not.
+    if (!form.explicit and args.len > 1 and object_table(ev, args[1])) {
+        const options = args[1].u.t;
+        if (value.raw_get_str(&ev.o, options, "expect").kind == .string) {
+            if (try without_expect(ev, name, options, form)) |copy| {
+                const out = copied orelse try ev.arena.dupe(Value, args);
+                out[1] = copy;
+                copied = out;
+            }
+        }
+    }
+    return copied orelse args;
+}
+
+/// Reads expect= and always= of the table `t` into `form`; a copy of `t` without them, or
+/// null when `t` has neither.
+fn without_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!?Value {
     const e = value.raw_get_str(&ev.o, t, "expect");
     const always = value.raw_get_str(&ev.o, t, "always");
-    if (e.kind != .string and always.kind == .nil) return args;
+    if (e.kind != .string and always.kind == .nil) return null;
     if (e.kind == .string) {
         const text = value.as_str(&ev.o, e);
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
@@ -3245,9 +3266,7 @@ fn entry_expect(
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    const out = try ev.arena.dupe(Value, args);
-    out[0] = value.table_value(copy);
-    return out;
+    return value.table_value(copy);
 }
 
 /// A helper's result table whose ok is not the expected outcome, or check's true or false that
@@ -3772,6 +3791,7 @@ const CatalogJob = union(enum) {
 
 const NestedSource = union(enum) {
     catalog: ?catalog_module.WaitScope,
+    catalog_tool: struct { name: []const u8, args: []const u8 },
     coordination: struct { helper: helpers.Helper, args: []const u8 },
 };
 
@@ -3933,6 +3953,16 @@ fn begin_nested(
             number,
             at_of(ev).line,
             wait_scope,
+        ),
+        .catalog_tool => |tool_src| try start_catalog(
+            runner,
+            ev.arena,
+            tool_src.name,
+            tool_src.args,
+            structured or target.is_patch(),
+            number,
+            at_of(ev).line,
+            null,
         ),
         .coordination => |call| ready: {
             const link = runner.options.coordination.?;
@@ -4171,18 +4201,7 @@ fn record_nested(
         }
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
-    if (result.nav.len > 0 and runner.runner_depth == 0) {
-        try keep_nav(runner, result.nav);
-    } else if (runner.runner_depth == 0 and !result.failed and !call.refused and
-        !original.refused and std.mem.eql(u8, name, "bash"))
-    {
-        if (runner.options.session_store) |store| {
-            if (runner.options.io) |io| {
-                const nudge = try bash_wrapper_nudge_once(runner.arena, store, io, args_json);
-                if (nudge.len > 0) try keep_nav(runner, nudge);
-            }
-        }
-    }
+    if (result.nav.len > 0 and runner.runner_depth == 0) try keep_nav(runner, result.nav);
     if (runner.options.root.len > 0 and runner.options.notes) {
         if (runner.options.io) |io| try keep_hints(
             runner,
@@ -5103,25 +5122,21 @@ fn setup_subagent(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
 }
 
-/// The `agent.*` calls. `helper_tools` holds every catalog tool, listed or not: agent.oracle is
-/// the unlisted consult tool, so it keeps the consult arguments, texts and gate.
-fn setup_agent(ev: *Eval, helper_tools: TableId, list_fn: Value) LuaFailure!void {
+/// The `agent.*` calls route through the native `agent` tool (or `.agent` coordination helper).
+fn setup_agent(ev: *Eval) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    for (std.enums.values(AgentVerb)) |verb| {
-        const verb_name = @tagName(verb);
-        const fn_val: Value = switch (verb) {
-            .summarize => try lib.builtin(ev, verb_name, lua_agent_summarize),
-            .orchestrator => try lib.builtin(ev, verb_name, lua_agent_orchestrator),
-            .oracle => value.raw_get_str(&ev.o, helper_tools, "consult"),
-            // Read-only: the caller's subagents, as subagent.list{} lists them.
-            .status => list_fn,
+    for (std.enums.values(subagent_module.AgentAction)) |action| {
+        const action_name = @tagName(action);
+        const fn_val: Value = switch (action) {
+            .summarize => try lib.builtin(ev, action_name, lua_agent_summarize),
+            .orchestrator => try lib.builtin(ev, action_name, lua_agent_orchestrator),
+            .oracle => try lib.builtin(ev, action_name, lua_agent_oracle),
+            .status => try lib.builtin(ev, action_name, lua_agent_status),
         };
-        try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
+        try value.raw_set_str(&ev.o, ev.arena, tbl, action_name, fn_val);
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
 }
-
-const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
 fn payload_with_role(
     arena: Allocator,
@@ -5191,16 +5206,112 @@ fn call_subagent_payload(ev: *Eval, with_role: []const u8) LuaFailure![]const Va
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
 }
 
+fn payload_with_agent_action(
+    arena: Allocator,
+    action: subagent_module.AgentAction,
+    args_json: []const u8,
+) Allocator.Error![]const u8 {
+    var parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    try parsed.object.put(arena, "action", .{ .string = @tagName(action) });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
+const CONSULT_CALL_TOOL: Tool = .{
+    .name = "consult",
+    .description = "",
+    .schema_json = "{}",
+    .effect = .agents,
+    .strict = false,
+};
+
+/// Starts `agent.summarize` or `agent.orchestrator` through `.agent` (recording a nested "coord"
+/// call when coordination is wired, matching main).
+fn call_agent_start(
+    ev: *Eval,
+    raw_args_json: []const u8,
+    payload: []const u8,
+) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const link = runner.options.coordination;
+    if (link != null) {
+        if (try coordination_refusal(ev, .agent, payload)) |refused| {
+            return eval.throw(ev, refused);
+        }
+    }
+    try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
+    const result = if (link != null) blk: {
+        const nested_args = try coord_args(ev.arena, .subagent, raw_args_json);
+        const call = try begin_nested(
+            ev,
+            runner,
+            .{ .other = "coord" },
+            nested_args,
+            false,
+            .agents,
+            .ok,
+            .{ .coordination = .{ .helper = .agent, .args = payload } },
+        );
+        const res = call.job.ready;
+        var wire = res;
+        wire.text = if (res.failed) res.text else if (res.details_json.len > 0)
+            res.details_json
+        else
+            try std.json.Stringify.valueAlloc(ev.arena, .{ .text = res.text }, .{});
+        wire.details_json = "";
+        wire.wire_details = "{}";
+        _ = try record_nested(runner, ev.arena, call, wire);
+        try eval.check_stop(ev, 0);
+        break :blk res;
+    } else if (runner.catalog.find("agent") != null)
+        try call_catalog(ev, runner, "agent", payload, true)
+    else
+        return eval.throw(ev, "agent: not available in this server yet");
+    if (result.failed) {
+        if (link != null) return tool_error(ev, "coord", result.text);
+        return eval.throw(ev, result.text);
+    }
+    if (result.details_json.len > 0) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        if (details.kind == .table) {
+            const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+            if (text_field.kind == .nil) try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                details.u.t,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, result.text),
+            );
+            return lib.ret1(ev, helpers.text_result(ev, details.u.t));
+        }
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
 fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, "agent.summarize: give a table of arguments");
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
     const decoded = try subagent_module.decode_agent_summarize(ev.arena, args_json);
-    return switch (decoded) {
-        .refused => |why| eval.throw(ev, why),
-        .inline_stage => eval.throw(ev, "agent.summarize: inline=true is not supported"),
-        .ok => |dec| call_subagent_start(ev, dec.role, dec.specialist, dec.payload_json),
-    };
+    switch (decoded) {
+        .refused => |why| return eval.throw(ev, why),
+        .inline_stage => return eval.throw(ev, "agent.summarize: inline=true is not supported"),
+        .ok => {},
+    }
+    const payload = try payload_with_agent_action(ev.arena, .summarize, args_json);
+    return call_agent_start(ev, args_json, payload);
 }
 
 fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -5209,10 +5320,134 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
         return eval.throw(ev, "agent.orchestrator: give a table of arguments");
     }
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
-    return switch (try subagent_module.decode_agent_orchestrator(ev.arena, args_json)) {
-        .refused => |why| eval.throw(ev, why),
-        .ok => |payload| call_subagent_payload(ev, payload),
-    };
+    switch (try subagent_module.decode_agent_orchestrator(ev.arena, args_json)) {
+        .refused => |why| return eval.throw(ev, why),
+        .ok => {},
+    }
+    const payload = try payload_with_agent_action(ev.arena, .orchestrator, args_json);
+    return call_agent_start(ev, args_json, payload);
+}
+
+fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    var form: CallForm = .{};
+    const given = lib.arg(args, 0);
+    var fields = if (given.kind == .table) given else NIL;
+    var structured = try call_options(ev, "consult", lib.arg(args, 1), lib.arg(args, 2), &form);
+    if (structured == null and lib.arg(args, 1).kind == .nil and object_table(ev, fields) and
+        value.raw_len(&ev.o, fields.u.t) == 1)
+    {
+        const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
+        const first = value.raw_get(&ev.o, fields.u.t, one);
+        if (first.kind == .table and only_structured(ev, first.u.t)) {
+            structured = value.raw_get_str(&ev.o, first.u.t, "structured").u.b;
+            fields = try copy_without(ev, fields.u.t, one);
+        }
+    }
+    if (fields.kind == .table and !named_only(ev, fields.u.t)) {
+        return eval.throw(
+            ev,
+            "consult: every argument needs a name, as in {path=\"a\", offset=10}; " ++
+                "a value without name= was given",
+        );
+    }
+    if (structured == null and object_table(ev, fields)) {
+        const st = value.raw_get_str(&ev.o, fields.u.t, "structured");
+        if (st.kind == .bool) {
+            structured = st.u.b;
+            fields = try copy_without(ev, fields.u.t, try value.str_copy(
+                &ev.o,
+                ev.arena,
+                "structured",
+            ));
+        }
+    }
+    form.structured = structured orelse false;
+    if (fields.kind == .table) {
+        if (try removed_control(ev, "consult", fields.u.t)) |why| return eval.throw(ev, why);
+    }
+    const args_json = try call_args(ev, &CONSULT_CALL_TOOL, fields, &form, &.{});
+    const payload = try payload_with_agent_action(ev.arena, .oracle, args_json);
+    const link = runner.options.coordination;
+    const target: catalog_module.CallName = .{ .other = "consult" };
+    if (link != null) {
+        if (try coordination_refusal(ev, .agent, payload)) |refused| {
+            return eval.throw(ev, refused);
+        }
+        try drain_handles(runner, runner.handles.len);
+        const call = try begin_nested(
+            ev,
+            runner,
+            target,
+            args_json,
+            form.structured_transport(),
+            .agents,
+            form.expect,
+            .{ .coordination = .{ .helper = .agent, .args = payload } },
+        );
+        const recorded = try record_nested(runner, ev.arena, call, call.job.ready);
+        try eval.check_stop(ev, 0);
+        return give_result(ev, runner, target, recorded, form);
+    }
+    if (runner.catalog.find("agent") != null) {
+        try drain_handles(runner, runner.handles.len);
+        const call = try begin_nested(
+            ev,
+            runner,
+            target,
+            args_json,
+            form.structured_transport(),
+            .agents,
+            form.expect,
+            .{ .catalog_tool = .{ .name = "agent", .args = payload } },
+        );
+        runner.job_arg_peak = @max(
+            runner.job_arg_peak,
+            runner.handle_arg_bytes + "agent".len + payload.len,
+        );
+        const drained = drain_handles(runner, runner.handles.len);
+        const result = try wait_catalog(runner, ev.arena, call.job);
+        try drained;
+        const recorded = try record_nested(runner, ev.arena, call, result);
+        try eval.check_stop(ev, 0);
+        return give_result(ev, runner, target, recorded, form);
+    }
+    return eval.throw(ev, "agent: not available in this server yet");
+}
+
+fn lua_agent_status(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const fields = try helpers.coordination_fields(ev, .subagent_list, lib.arg(args, 0));
+    const args_json: []const u8 = if (fields.kind == .nil) "{}" else try ev.arena.dupe(
+        u8,
+        try json.encode(ev, &.{try args_value(ev, fields, 0)}),
+    );
+    const payload = try payload_with_agent_action(ev.arena, .status, args_json);
+    const link = runner.options.coordination;
+    try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
+    const result = if (link) |coord|
+        try call_coordination(ev, runner, coord, .agent, payload)
+    else if (runner.catalog.find("agent") != null)
+        try call_catalog(ev, runner, "agent", payload, true)
+    else
+        return eval.throw(ev, "agent: not available in this server yet");
+    runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    try eval.check_stop(ev, 0);
+    if (result.failed) return eval.throw(ev, result.text);
+    const parsed = if (result.details_json.len == 0) NIL else try json.decode(
+        ev,
+        try value.str_copy(&ev.o, ev.arena, result.details_json),
+    );
+    var rows = if (parsed.kind == .table)
+        value.raw_get_str(&ev.o, parsed.u.t, "runs")
+    else
+        NIL;
+    if (rows.kind == .nil) rows = try json.decode(
+        ev,
+        try value.str_copy(&ev.o, ev.arena, "[]"),
+    );
+    return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -6388,12 +6623,10 @@ fn start_catalog(
             return .{ .started = .{ .id = call.id, .prefetched_ms = call.started_ms } };
         }
     }
-    if (runner.options.standalone_claims != null) {
-        if (std.meta.stringToEnum(helpers.Helper, name) == .claim and
-            runner.catalog.find(name) == null)
-        {
-            return .{ .ready = try claim_standalone(arena, &runner.options, args_json) };
-        }
+    if (runner.options.standalone_claims != null and
+        std.meta.stringToEnum(helpers.Helper, name) == .claim)
+    {
+        return .{ .ready = try claim_standalone(arena, &runner.options, args_json) };
     }
     const external = test_external_effect(runner, name);
     if (external) runner.options.test_reuse.?.begin_effect(runner.options.io.?);
@@ -7231,33 +7464,6 @@ fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []cons
     const names = try arena.alloc([]const u8, catalog_tools.len);
     for (catalog_tools, names) |tool, *name| name.* = tool.name;
     return names;
-}
-
-/// Returns a per-session deduped bash wrapper nudge for a `run{}` args JSON object, or "".
-fn bash_wrapper_nudge_once(
-    arena: Allocator,
-    store: *SessionStore,
-    io: std.Io,
-    args_json: []const u8,
-) Allocator.Error![]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        args_json,
-        .{},
-    ) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return "",
-    };
-    if (parsed != .object) return "";
-    const cmd_val = parsed.object.get("command") orelse return "";
-    if (cmd_val != .string or cmd_val.string.len == 0) return "";
-    const nudge = (try hint_module.bash_wrapper_nudge(arena, cmd_val.string)) orelse return "";
-    store.mutex.lockUncancelable(io);
-    defer store.mutex.unlock(io);
-    if (store.bash_nudges_shown.contains(nudge.kind)) return "";
-    store.bash_nudges_shown.insert(nudge.kind);
-    return nudge.text;
 }
 
 /// The text of a script that did not parse: `text`, the hint, then the lines the error names

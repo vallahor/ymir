@@ -451,9 +451,21 @@ pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const
             }
         }
     }
+    if (!reports(shown)) return "";
     var out: Writer.Allocating = .init(arena);
     render(&out.writer, shown) catch return error.OutOfMemory;
     return out.written();
+}
+
+/// A trace that only restates the script is left out: no file or tree changed, no statement
+/// failed, stopped or did not run, and no call had an effect.
+fn reports(shown: Text) bool {
+    if (shown.net.len > 0 or shown.tree.len > 0) return true;
+    if (shown.not_run.len > 0 or shown.in_summary > 0) return true;
+    for (shown.rows) |row| {
+        if (row.outcome != .ok or row.effect.len > 0) return true;
+    }
+    return false;
 }
 
 /// One row per statement, in the order of its first call.
@@ -713,7 +725,7 @@ test "codemode trace: diff skips the common head and tail and counts a moved lin
     try testing.expectEqual(0, created.del);
 }
 
-test "codemode trace: a bash call is one row without effect; no file changed" {
+test "codemode trace: a bash call that changes nothing and fails not has no trace" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -735,11 +747,7 @@ test "codemode trace: a bash call is one row without effect; no file changed" {
         false,
     )).?;
     try t.call_end(arena, i, false);
-    try testing.expectEqualStrings(
-        "trace[1]{line,call,outcome,effect:raw}:\n  1,run,ok,-\nnet: no file " ++
-            "changed\nverified: none in this run",
-        try t.text(arena, .{}),
-    );
+    try testing.expectEqualStrings("", try t.text(arena, .{}));
 }
 
 test "codemode trace: an edit row counts its lines; a write that creates a file says created" {
@@ -818,6 +826,7 @@ test "codemode trace: more than 3 calls in a row end with a count; the summary c
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
+    // The last call fails: a row of calls that all pass and change nothing has no trace.
     for ([_][]const u8{ "bash", "mcp__a", "mcp__b", "mcp__c", "mcp__d" }) |name| {
         const i = (try t.call_start(
             arena,
@@ -826,11 +835,11 @@ test "codemode trace: more than 3 calls in a row end with a count; the summary c
             "",
             false,
         )).?;
-        try t.call_end(arena, i, false);
+        try t.call_end(arena, i, std.mem.eql(u8, name, "mcp__d"));
     }
     try testing.expectEqualStrings(
         "trace[1]{line,call,outcome,effect:raw}:\n  4,\"run, mcp__a, mcp__b and 2 " ++
-            "more\",ok,-\nnet: no file changed\nverified: none in this run",
+            "more\",failed,-\nnet: no file changed\nverified: none in this run",
         try t.text(arena, .{}),
     );
     try testing.expectEqualStrings(
@@ -846,31 +855,52 @@ test "codemode trace: the last verification is still valid, then stale since a l
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{ .content = "a\n", .there = true };
     var t: Trace = .{ .files_io = fake.files() };
-    const check = (try t.entry_start(arena, .{ .stmt = 0, .line = 1 }, .check)).?;
-    t.inner += 1;
-    try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 0, .line = 1 }, .tests));
-    t.inner -= 1;
-    t.entry_end(check, false);
-    try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 1, .line = 2 }, .pick));
-    try testing.expectEqualStrings(
-        "trace[1]{line,call,outcome,effect:raw}:\n  1,check,ok,-\nnet: no file " ++
-            "changed\nverified: check (line 1) ok; still valid",
-        try t.text(arena, .{}),
-    );
-    const i = (try t.call_start(
+    const first = (try t.call_start(
         arena,
-        .{ .stmt = 2, .line = 3 },
+        .{ .stmt = 0, .line = 1 },
         CallName.decode("edit"),
         "a.zig",
         false,
     )).?;
     fake.content = "b\n";
-    try t.call_end(arena, i, false);
+    try t.call_end(arena, first, false);
+    const check = (try t.entry_start(arena, .{ .stmt = 1, .line = 2 }, .check)).?;
+    t.inner += 1;
+    try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 1, .line = 2 }, .tests));
+    t.inner -= 1;
+    t.entry_end(check, false);
+    try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 2, .line = 3 }, .pick));
     try testing.expectEqualStrings(
-        "trace[2]{line,call,outcome,effect:raw}:\n  1,check,ok,-\n  3,edit a.zig,ok,a.zig +1 " ++
-            "-1\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check (line 1) ok; stale since line 3",
+        "trace[2]{line,call,outcome,effect:raw}:\n  1,edit a.zig,ok,a.zig +1 -1\n  2,check,ok,-" ++
+            "\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check (line 2) ok; still valid",
         try t.text(arena, .{}),
     );
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 3, .line = 4 },
+        CallName.decode("edit"),
+        "a.zig",
+        false,
+    )).?;
+    fake.content = "c\n";
+    try t.call_end(arena, i, false);
+    try testing.expectEqualStrings(
+        "trace[3]{line,call,outcome,effect:raw}:\n  1,edit a.zig,ok,a.zig +1 -1\n  2,check,ok,-" ++
+            "\n  4,edit a.zig,ok,a.zig +1 -1\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check " ++
+            "(line 2) ok; stale since line 4",
+        try t.text(arena, .{}),
+    );
+}
+
+test "codemode trace: a check alone that passes has no trace; its own report says ok" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: FakeFiles = .{ .content = "a\n", .there = true };
+    var t: Trace = .{ .files_io = fake.files() };
+    const check = (try t.entry_start(arena, .{ .stmt = 0, .line = 1 }, .check)).?;
+    t.entry_end(check, false);
+    try testing.expectEqualStrings("", try t.text(arena, .{}));
 }
 
 test "codemode trace: the statements not run are rows with the reason, or a count beside the summary" {

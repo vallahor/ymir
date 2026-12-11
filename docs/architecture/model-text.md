@@ -232,6 +232,9 @@ verified: none in this run
 Statements with an effect that did not run add `not_run[k]{line,code:raw}:` and a `why not run:` line. Golden case:
 `expect_fail`.
 
+A script whose calls all passed, changed no file or tree and had no effect gets no trace: the
+rows would only restate the script. A check alone that passes has none; its own report says ok.
+
 ### git
 
 Renderer: `codemode/git_report.zig:render`. The status lines are plain lines; the log is plain TOON.
@@ -319,12 +322,9 @@ These renderers also write fx2 or TOON text:
 
 The code differs from the rule here. This is a list only; nothing here is fixed.
 
-- **Old grep text.** `codemode/codemode.zig:lua_unified_grep` sends a grep to the fx2 tool only when it has a second
-  argument or an option in `codemode/codemode.zig:has_native_grep_options` (`expand, body, context, ignoreCase, in,
-  list, max, expect, always`). Other calls, for example `grep{pattern=..., path=..., limit=...}`, go to
-  `codemode/unified_grep.zig`. It writes `path:line:col [enclosing] text` rows with a column, then
-  `[truncated: showing 20 of 67 matches]` and `Next step: ...`, with no `summary` and no `shown` line. Its count mode
-  writes `path: N` lines. A match of a definition can print as a block `name · path:A-B · N lines`.
+- **Count grep text.** Calls without an option in `codemode/codemode.zig:has_native_grep_options` go to
+  `codemode/unified_grep.zig`. Its hits and file lists use `model_text.zig:grep` and `model_text.zig:find`, but its
+  count mode writes `path: N` lines with no `summary` line. A cut find counts only the folders it shows.
 - **Ignored fields.** `grep({regex=true, ...}, {structured=false})` prints
   `(ignored unknown field regex; fields: ...)` before the result, in plain text.
 - **No match.** `harness/files.zig:grep` gives `No matches` (`harness/files.zig:NO_MATCHES`) with a hint in plain

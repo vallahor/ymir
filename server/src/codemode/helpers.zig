@@ -65,6 +65,7 @@ pub const Helper = enum {
     // coordination (the Coordination interface)
     wait,
     subagent,
+    agent,
     subagent_list,
     subagent_status,
     subagent_cancel,
@@ -87,7 +88,6 @@ pub const Helper = enum {
     decide,
     decisions,
     ask_user,
-    consult,
     backlog,
     branch,
     request,
@@ -344,6 +344,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "subagent.<verb>{task, ...}",
         .returns = "{run, role, text}",
     },
+    .agent = .{
+        .fields = null,
+        .usage = "agent.<verb>{...}",
+        .returns = "result of orchestrator, oracle, summarize, or status",
+    },
     .subagent_list = .{
         .fields = &SUBAGENT_LIST_FIELDS,
         .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
@@ -474,11 +479,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{"questions"},
         .usage = "ask_user{questions={{question, options or kind}}}",
         .returns = "the user's answers as text",
-    },
-    .consult = .{
-        .fields = &.{ "question", "handoff", "context", "model" },
-        .usage = "consult{question, handoff?, context?, model?}",
-        .returns = "the consultant's answer as text",
     },
     .backlog = .{
         .fields = &.{ "add", "kind", "id", "done", "blocked", "state", "answer" },
@@ -775,6 +775,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .outcome = null,
     .wait = null,
     .subagent = null,
+    .agent = null,
     .subagent_list = null,
     .subagent_status = null,
     .subagent_cancel = null,
@@ -797,7 +798,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .decide = null,
     .decisions = null,
     .ask_user = null,
-    .consult = null,
     .backlog = null,
     .branch = null,
     .request = null,
@@ -2154,6 +2154,7 @@ fn contains_text(list: []const []const u8, text: []const u8) bool {
 /// and human-readable `mcp.<server>.<tool>` names.
 fn discovery_tool(tools: []const catalog_module.Tool, name: []const u8) ?catalog_module.Tool {
     for (tools) |tool| {
+        if (!tool.listed and helper_of(tool.name) == .agent) continue;
         if (std.mem.eql(u8, tool.name, name)) return tool;
     }
     if (std.mem.startsWith(u8, name, "mcp.")) {
@@ -9305,9 +9306,4 @@ test "codemode helpers: every helper has a usage line and a return text" {
     try std.testing.expectEqual(@as(?Helper, null), helper_of("pik"));
     try std.testing.expect(is_coordination(.plan));
     try std.testing.expect(!is_coordination(.pick));
-}
-
-test "codemode helpers: consult and ask_user are tools, not script globals" {
-    try std.testing.expect(!is_coordination(.consult));
-    try std.testing.expect(!is_coordination(.ask_user));
 }

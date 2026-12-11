@@ -19,6 +19,8 @@ const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const repo_query = @import("../scout/repo_query.zig");
 const read_defs = @import("../harness/read_defs.zig");
+const hit_role = @import("../harness/hit_role.zig");
+const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
 const query_session = @import("../runner/query_session.zig");
@@ -147,6 +149,8 @@ pub const ContentRow = struct {
     text: []const u8,
     symbol: ?[]const u8 = null,
     kind: ?[]const u8 = null,
+    /// How the match uses the pattern's word: a definition, a call, a use, and so on.
+    role: hit_role.Role,
     before: []const ContextLine = &.{},
     after: []const ContextLine = &.{},
 };
@@ -796,6 +800,7 @@ fn run_files_mode(
     const keep = @min(candidates.len, @as(usize, max_rows));
     var rows: std.ArrayList(FileRow) = try .initCapacity(arena, keep);
     var paths: std.ArrayList([]const u8) = try .initCapacity(arena, keep);
+    assert(keep <= candidates.len);
 
     for (candidates[0..keep]) |cand| {
         const ext = try lower_copy(arena, extension_of(cand.rel_path));
@@ -808,7 +813,7 @@ fn run_files_mode(
     }
 
     var truncated = candidates.len > keep;
-    const text = try format_files_text(arena, rows.items, total, out_budget, &truncated);
+    const text = try format_files_text(arena, paths.items, total, out_budget, &truncated);
     return .{
         .mode = .files,
         .rows = .{ .files = rows.items },
@@ -894,12 +899,20 @@ fn run_content_mode(
             const line_num: u32 = @intCast(idx + 1);
             var sym_name: ?[]const u8 = null;
             var sym_kind: ?[]const u8 = null;
-            if (entries_opt) |entries| {
-                if (read_defs.innermost(entries, line_num, false)) |enc| {
-                    sym_name = try arena.dupe(u8, enc.name);
-                    sym_kind = @tagName(enc.kind);
-                }
+            const entries = entries_opt orelse &.{};
+            if (read_defs.innermost(entries, line_num, false)) |enc| {
+                sym_name = try arena.dupe(u8, enc.name);
+                sym_kind = @tagName(enc.kind);
             }
+            assert(col >= 1);
+            const role = hit_role.of(
+                cand.rel_path,
+                line_text,
+                col - 1,
+                entries,
+                sym_name orelse "",
+                line_num,
+            );
 
             const before = if (ctx_lines > 0)
                 try collect_context(arena, lines, idx, ctx_lines, true)
@@ -917,6 +930,7 @@ fn run_content_mode(
                 .text = try arena.dupe(u8, line_text),
                 .symbol = sym_name,
                 .kind = sym_kind,
+                .role = role,
                 .before = before,
                 .after = after,
             });
@@ -925,8 +939,10 @@ fn run_content_mode(
 
     const text = try format_content_text(
         arena,
+        pattern,
         rows.items,
         total_hits,
+        unique.items.len,
         out_budget,
         &truncated,
     );
@@ -1145,107 +1161,78 @@ fn clip_preview(text: []const u8) []const u8 {
     return text[0..cut];
 }
 
+/// Bytes kept free under the output budget for the summary and shown lines.
+const HEADER_RESERVE: usize = 160;
+
+/// The file list in the fx2 find form: `summary:`, `shown: S of T` when cut, then the names
+/// per folder. The rows that pass the byte budget are shown.
 fn format_files_text(
     arena: Allocator,
-    rows: []const FileRow,
+    paths: []const []const u8,
     total: u32,
     budget: usize,
     truncated: *bool,
 ) Allocator.Error![]const u8 {
-    if (rows.len == 0) return "No matching files.";
-    var out: std.ArrayList(u8) = .empty;
-    const footer_reserve: usize = 160;
-    const soft_cap = budget -| footer_reserve;
+    if (paths.len == 0) return "No matching files.";
+    const soft_cap = budget -| HEADER_RESERVE;
     var shown: usize = 0;
-
-    for (rows) |row| {
-        const line = try std.fmt.allocPrint(arena, "{s} ({d} B)\n", .{ row.path, row.size });
-        if (shown > 0 and out.items.len + line.len > soft_cap) {
-            truncated.* = true;
-            break;
-        }
-        try out.appendSlice(arena, line);
+    var bytes: usize = 0;
+    for (paths) |path| {
+        // A name and its comma; a new folder also writes its label.
+        const cost = path.len + 2;
+        if (shown > 0 and bytes + cost > soft_cap) break;
+        bytes += cost;
         shown += 1;
     }
-
-    if (truncated.* or shown < total) {
-        truncated.* = true;
-        const note = try std.fmt.allocPrint(
-            arena,
-            "[truncated: showing {d} of {d} files]\n" ++
-                "Next step: narrow with path=, glob=, ext=, depth=, or raise max=.\n",
-            .{ shown, total },
-        );
-        try out.appendSlice(arena, note);
-    }
-    return out.items;
+    assert(shown > 0);
+    if (shown < total) truncated.* = true;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    model_text.find(&out.writer, arena, paths[0..shown], total, 0) catch
+        return error.OutOfMemory;
+    return out.written();
 }
 
+/// The hits in the fx2 grep form: `summary:`, `shown:`, then the rows grouped per path with
+/// `{line,role,enclosing,text:raw}`. The rows that pass the byte budget are shown.
 fn format_content_text(
     arena: Allocator,
+    pattern: []const u8,
     rows: []const ContentRow,
     total: u32,
+    files: usize,
     budget: usize,
     truncated: *bool,
 ) Allocator.Error![]const u8 {
     if (rows.len == 0) return "No matches.";
-    var out: std.ArrayList(u8) = .empty;
-    const footer_reserve: usize = 160;
-    const soft_cap = budget -| footer_reserve;
+    const soft_cap = budget -| HEADER_RESERVE;
+    const hits = try arena.alloc(model_text.Hit, rows.len);
     var shown: usize = 0;
-
-    for (rows) |row| {
-        var block: std.ArrayList(u8) = .empty;
-        for (row.before) |ctx_line| {
-            const pre = try std.fmt.allocPrint(
-                arena,
-                "{s}-{d}-{s}\n",
-                .{ row.path, ctx_line.line, clip_preview(ctx_line.text) },
-            );
-            try block.appendSlice(arena, pre);
-        }
+    var bytes: usize = 0;
+    for (rows, 0..) |row, index| {
         const preview = clip_preview(row.text);
-        const hit_line = if (row.symbol) |sym|
-            try std.fmt.allocPrint(
-                arena,
-                "{s}:{d}:{d} [{s}] {s}\n",
-                .{ row.path, row.line, row.col, sym, preview },
-            )
-        else
-            try std.fmt.allocPrint(
-                arena,
-                "{s}:{d}:{d}: {s}\n",
-                .{ row.path, row.line, row.col, preview },
-            );
-        try block.appendSlice(arena, hit_line);
-        for (row.after) |ctx_line| {
-            const post = try std.fmt.allocPrint(
-                arena,
-                "{s}-{d}-{s}\n",
-                .{ row.path, ctx_line.line, clip_preview(ctx_line.text) },
-            );
-            try block.appendSlice(arena, post);
+        const enclosing = row.symbol orelse "";
+        // The line number, the role and the commas; a new path also writes its header.
+        var cost = preview.len + enclosing.len + 16;
+        if (index == 0 or !std.mem.eql(u8, rows[index - 1].path, row.path)) {
+            cost += row.path.len + 48;
         }
-
-        if (shown > 0 and out.items.len + block.items.len > soft_cap) {
-            truncated.* = true;
-            break;
-        }
-        try out.appendSlice(arena, block.items);
+        if (shown > 0 and bytes + cost > soft_cap) break;
+        bytes += cost;
+        hits[shown] = .{
+            .path = row.path,
+            .line = row.line,
+            .text = preview,
+            .role = row.role,
+            .enclosing = enclosing,
+        };
         shown += 1;
     }
-
-    if (truncated.* or shown < total) {
-        truncated.* = true;
-        const note = try std.fmt.allocPrint(
-            arena,
-            "[truncated: showing {d} of {d} matches]\n" ++
-                "Next step: narrow with path=, glob=, ext=, or raise max=.\n",
-            .{ shown, total },
-        );
-        try out.appendSlice(arena, note);
-    }
-    return out.items;
+    assert(shown > 0);
+    if (shown < total) truncated.* = true;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    model_text.grep(&out.writer, pattern, total, files, hits[0..shown], shown) catch
+        return error.OutOfMemory;
+    return out.written();
 }
 
 fn format_count_text(
@@ -1473,7 +1460,7 @@ test "unified_grep: count mode and unique_paths dedup with VirtualHandleStore" {
     try testing.expectEqualStrings("c.zig", saved.paths[1]);
 }
 
-test "unified_grep: truncation by max and byte budget appends Next step" {
+test "unified_grep: a cut by max or by the byte budget says shown S of T" {
     var fx: TestFixture = undefined;
     try fx.init();
     defer fx.deinit();
@@ -1496,13 +1483,76 @@ test "unified_grep: truncation by max and byte budget appends Next step" {
     try testing.expect(capped.truncated);
     try testing.expectEqual(@as(u32, 5), capped.total);
     try testing.expectEqual(@as(usize, 2), capped.rows.content.len);
-    try testing.expect(std.mem.find(u8, capped.text, "Next step:") != null);
+    try testing.expect(std.mem.find(u8, capped.text, "shown: 2 of 5 matches (limit=5 shows all)\n") !=
+        null);
 
-    // Byte budget truncation also triggers Next step:.
+    // A byte budget cut also says how many rows are shown.
     c.max_output_bytes = 256;
     const budget_hit = try execute(arena, &c, .{ .pattern = "hit" });
     try testing.expect(budget_hit.truncated);
-    try testing.expect(std.mem.find(u8, budget_hit.text, "Next step:") != null);
+    try testing.expect(std.mem.find(u8, budget_hit.text, " of 5 matches (limit=5 shows all)\n") !=
+        null);
+}
+
+test "unified_grep: content and file texts are fx2 rows grouped per path" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    try fx.write("src/a.zig",
+        \\pub fn send() void {}
+        \\pub fn main() void {
+        \\    send();
+        \\}
+        \\
+    );
+    try fx.write("src/b.zig",
+        \\pub fn other() void {
+        \\    _ = send;
+        \\}
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    const hits = try execute(arena, &c, .{ .pattern = "send" });
+    try testing.expectEqualStrings(
+        "summary: 3 occurrences of send in 2 files\n" ++
+            "shown: all\n" ++
+            "\"src/a.zig\"[2]{line,role,enclosing,text:raw}:\n" ++
+            "  1,def,send,pub fn send() void {}\n" ++
+            "  3,call,main,send();\n" ++
+            "\"src/b.zig\"[1]:\n" ++
+            "  2,ref,other,_ = send;\n",
+        hits.text,
+    );
+
+    const cut = try execute(arena, &c, .{ .pattern = "send", .max = 2 });
+    try testing.expectEqualStrings(
+        "summary: 3 occurrences of send in 2 files\n" ++
+            "shown: 2 of 3 matches (limit=3 shows all)\n" ++
+            "\"src/a.zig\"[2]{line,role,enclosing,text:raw}:\n" ++
+            "  1,def,send,pub fn send() void {}\n" ++
+            "  3,call,main,send();\n",
+        cut.text,
+    );
+
+    const files = try execute(arena, &c, .{});
+    try testing.expectEqualStrings(
+        "summary: 2 files in 1 folder\n\"src/\"[2]: a.zig,b.zig\n",
+        files.text,
+    );
+
+    const one = try execute(arena, &c, .{ .max = 1 });
+    try testing.expectEqualStrings(
+        "summary: 2 files in 1 folder\n" ++
+            "shown: 1 of 2 files (limit=2 shows all)\n" ++
+            "\"src/\"[1]: a.zig\n",
+        one.text,
+    );
 }
 
 test "unified_grep: unconfined paths, invalid enums, and invalid regex" {

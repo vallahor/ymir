@@ -481,7 +481,11 @@ pub const SessionCatalog = struct {
             else
                 session.probe.table.*;
             const kept = session.file_types_arena.allocator();
-            return .{ .listed = try tooling.file_types(kept, listing, &table) };
+            const listed = tooling.file_types(kept, listing, &table) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ListingTooLarge => return .unavailable,
+            };
+            return .{ .listed = listed };
         }
         return .unavailable;
     }

@@ -52,10 +52,15 @@ pub const PROMPT_HEAD =
     "leave unrelated dirty files untouched.\n" ++
     "- Check edited code before builds/tests. Iterate with check{}; run targeted tests once " ++
     "after the last edit (full suite at integration); report only checks actually run and " ++
-    "state what was not checked.\n" ++
-    "- Batch independent reads in one script; bound noisy output to counts, tails, or failure " ++
-    "lines; reuse receipts already in context; keep working across automatic folds until " ++
-    "verified.\n" ++
+    "state what was not checked. Do not undo a working fix to watch its test fail; if proof " ++
+    "is needed, run the new test before the fix.\n" ++
+    "- Minimize round trips, not tokens: each extra call costs seconds and sends the whole " ++
+    "context again. Read a file or definition the task needs whole, with the definitions and " ++
+    "callers you will need next, in one script; a larger read beats another round trip. " ++
+    "Locate first only when the target is unknown.\n" ++
+    "- Keep noisy output bounded: logs, full test output and repeated status dumps go through " ++
+    "tails, counts or failure lines; source the task needs is not noise. Reuse receipts " ++
+    "already in context; keep working across automatic folds until verified.\n" ++
     "- Never fabricate results, bypass checks, or run destructive git/fs ops without explicit " ++
     "approval.\n" ++
     "- Never leak secrets, personal handles, emails, or local home paths in code, tests, or " ++

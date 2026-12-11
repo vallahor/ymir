@@ -494,7 +494,7 @@ const Calls = struct {
             .{ .name = "read", .description = "", .schema_json = c.read_schema, .effect = .read },
             .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
             .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
-            .{ .name = "consult", .description = "", .schema_json = "{}", .effect = .read },
+            .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .read },
         };
         return &c.list_buf;
     }
@@ -625,16 +625,16 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    var calls: Calls = .{ .gpa = testing.allocator, .slow = "consult" };
+    var calls: Calls = .{ .gpa = testing.allocator, .slow = "agent" };
     defer calls.deinit();
     const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
-    // consult waits past the first deadline; the deadline moves by its wait; the Lua loop
+    // agent waits past the first deadline; the deadline moves by its wait; the Lua loop
     // then times out on its own: compute_lua, the one line.
     const untimed = try codemode.run(
         testing.allocator,
         state.allocator(),
         calls.catalog(),
-        "consult{}\nwhile true do end",
+        "agent.oracle{question='q'}\nwhile true do end",
         options,
     );
     try testing.expect(std.mem.startsWith(u8, untimed.text, "[stopped]\ntimed out after 1 s"));
@@ -1142,113 +1142,6 @@ test "codemode trim: standalone text that is no JSON, and codemode's own result,
     const own = tools.run(arena, .{ .id = "c1", .name = "codemode", .args_json = "{}" }, &stop);
     try testing.expect(own.text.len > cap.CAP);
     try testing.expectEqual('[', own.text[0]);
-}
-
-test "codemode bash nudges: session emits once per wrapper kind, resets on fold, skips builds" {
-    const BashCatalog = struct {
-        const TOOLS = [_]catalog_module.Tool{.{
-            .name = "bash",
-            .description = "",
-            .schema_json = "{\"type\":\"object\",\"properties\":" ++
-                "{\"command\":{\"type\":\"string\"}}}",
-            .effect = .write,
-        }};
-
-        fn catalog() catalog_module.Catalog {
-            return .{
-                .context = undefined,
-                .vtable = &.{ .list = list, .start = start, .wait = wait },
-            };
-        }
-
-        fn list(_: *anyopaque) []const catalog_module.Tool {
-            return &TOOLS;
-        }
-
-        fn start(
-            _: *anyopaque,
-            name: []const u8,
-            _: []const u8,
-            _: catalog_module.StartOptions,
-            _: *const std.atomic.Value(bool),
-        ) catalog_module.StartError!catalog_module.CallId {
-            if (!std.mem.eql(u8, name, "bash")) return error.UnknownTool;
-            return @fromBackingInt(@intCast(1));
-        }
-
-        fn wait(
-            _: *anyopaque,
-            _: catalog_module.CallId,
-            _: std.mem.Allocator,
-        ) error{OutOfMemory}!catalog_module.Result {
-            return .{ .text = "ok\n", .failed = false };
-        }
-    };
-
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-    var store: codemode.SessionStore = .{};
-    defer store.deinit(testing.allocator);
-    const opts: codemode.Options = .{
-        .stop = &stop,
-        .io = testing.io,
-        .session_store = &store,
-        .store_allocator = testing.allocator,
-    };
-
-    const first = try codemode.run(
-        testing.allocator,
-        arena,
-        BashCatalog.catalog(),
-        "text(run{cmd='ls -la server/src'})",
-        opts,
-    );
-    try testing.expect(!first.failed);
-    try testing.expect(std.mem.find(u8, first.text, "hint: avoid ls in run{}. Next step:") != null);
-    try testing.expect(std.mem.find(u8, first.text, "grep{path=\"server/src\"}") != null);
-
-    // Second ls in the same session is deduped.
-    const second = try codemode.run(
-        testing.allocator,
-        arena,
-        BashCatalog.catalog(),
-        "text(run{cmd='ls -l docs'})",
-        opts,
-    );
-    try testing.expect(std.mem.find(u8, second.text, "avoid ls") == null);
-
-    // Different wrapper kind still nudges once.
-    const sql = try codemode.run(
-        testing.allocator,
-        arena,
-        BashCatalog.catalog(),
-        "text(run{cmd='sqlite3 data.db \"SELECT 1\"'})",
-        opts,
-    );
-    try testing.expect(std.mem.find(u8, sql.text, "query{db=\"data.db\"") != null);
-
-    // Build commands and git diff --cached emit no nudge.
-    const build_res = try codemode.run(
-        testing.allocator,
-        arena,
-        BashCatalog.catalog(),
-        "text(run{cmd='zig build check && make test'})",
-        opts,
-    );
-    try testing.expect(std.mem.find(u8, build_res.text, "hint: avoid") == null);
-
-    // Fold resets per-session nudge dedup.
-    store.on_fold(testing.io);
-    const after_fold = try codemode.run(
-        testing.allocator,
-        arena,
-        BashCatalog.catalog(),
-        "text(run{cmd='ls -la'})",
-        opts,
-    );
-    try testing.expect(std.mem.find(u8, after_fold.text, "hint: avoid ls in run{}.") != null);
 }
 
 test "codemode discovery: contract dedup, alias dedup, synthesized MCP example, and snippet caps" {

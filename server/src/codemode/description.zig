@@ -94,9 +94,12 @@ pub const TS_LINE =
     "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const HEAD_SEARCH =
-    "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text} " ++
-    "(pipes directly into read{paths=r.qid} / edit{paths=r.qid}; omit pattern to list/find " ++
-    "files).\n" ++
+    "  Search: grep{pattern?, path?, glob?, regex?, limit?, context?, expand?, body?} -> " ++
+    "{rows,paths,qid,text} (pipes directly into read{paths=r.qid} / edit{paths=r.qid}; omit " ++
+    "pattern to list/find files). context=N adds N lines around each hit; " ++
+    "expand=\"definition\" adds the signature of the definition a hit is in; body=true returns " ++
+    "those definitions whole, in the same call. With context, expand or body the result is " ++
+    "text (no qid).\n" ++
     "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
     "blame={path,from?,to?}} (e.g. git{staged=true,hunks=true}); typed verbs " ++
     "git.status|diff|log|show|blame|add|commit|switch|branch|tag|stash|merge|rebase|" ++
@@ -208,9 +211,10 @@ pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 /// The `expect` piece, before the other outcome lines.
 pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
     "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
-    "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
-    "raising call's error as its value. A call with always=true runs even after a stop (a " ++
-    "restore).";
+    "before the next call with effects; reads still run. An uncaught error stops the whole " ++
+    "script, reads too: give a read that can miss expect=\"any\". expect=\"fail\" or \"any\" " ++
+    "gives a raising call's error as its value. A call with always=true runs even after a " ++
+    "stop (a restore).";
 
 const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or local " ++
     "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
@@ -308,10 +312,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_SEARCH,
-            "  Search: grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text}",
-            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-                "goes to query{}): grep{pattern?, path?, glob?, regex?, limit?} -> " ++
+            "  Search: grep{pattern?, path?, glob?, regex?, limit?, context?, expand?, body?} -> " ++
                 "{rows,paths,qid,text}",
+            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
+                "goes to query{}): grep{pattern?, path?, glob?, regex?, limit?, context?, " ++
+                "expand?, body?} -> {rows,paths,qid,text}",
         ),
         .shell_pairs => try append_variant(
             &out,
@@ -457,7 +462,9 @@ test "reference: codemode payload failure contract" {
             "symbol?, outline?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
         "write{path, content}",
-        "grep{pattern?, path?, glob?, regex?, limit?} -> {rows,paths,qid,text}",
+        "grep{pattern?, path?, glob?, regex?, limit?, context?, expand?, body?} -> " ++
+            "{rows,paths,qid,text}",
+        "body=true returns those definitions whole, in the same call",
         "run{cmd=..., argv?, timeout?, background?, job?, wait?}",
         "http{method?, url, headers?, body?, vault_secret?}",
         "mcp.<server>.<tool>{...}",
