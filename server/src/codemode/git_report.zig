@@ -443,6 +443,7 @@ pub fn state(
     var log_h: ?Git.Handle = null;
     var ns_h: ?Git.Handle = null;
     var ck_h: ?Git.Handle = null;
+    var full_h: ?Git.Handle = null;
     var rev_verify_h: ?Git.Handle = null;
     var base_mb_h: ?Git.Handle = null;
     var base_lr_h: ?Git.Handle = null;
@@ -453,14 +454,6 @@ pub fn state(
     if (plain) {
         try log_args.appendSlice(arena, spec);
         log_h = try git.start(arena, log_args.items);
-        ns_h = try git.start(
-            arena,
-            try diff_args(arena, with_patch, false, o.staged, context, "HEAD", "", spec),
-        );
-        ck_h = try git.start(
-            arena,
-            try diff_args(arena, with_patch, true, o.staged, context, "HEAD", "", spec),
-        );
     }
     var st_args: std.ArrayList([]const u8) = .empty;
     try st_args.appendSlice(arena, &.{
@@ -515,6 +508,7 @@ pub fn state(
     var ahead: i64 = -1;
     var behind: i64 = -1;
     var status: std.ArrayList(StateItem) = .empty;
+    var has_tracked_change = false;
     var st_lines: Lines = .{ .rest = st.output };
     // The output is at most STATE_OUTPUT_MAX bytes: the loop ends at its last line.
     while (st_lines.next()) |line| {
@@ -554,6 +548,9 @@ pub fn state(
                 }
                 if (count < n - 1) continue;
                 fields[n - 1] = rest;
+                if (line[0] == 'u' or !o.staged or (fields[1].len > 0 and fields[1][0] != '.')) {
+                    has_tracked_change = true;
+                }
                 const xy = try arena.dupe(u8, fields[1]);
                 std.mem.replaceScalar(u8, xy, '.', ' ');
                 var path = try v1_path(arena, fields[n - 1]);
@@ -654,18 +651,23 @@ pub fn state(
         }
         try log_args.append(arena, try std.mem.concat(arena, u8, &.{ range_a, "..", range_b }));
     }
-    if (plain and oid.len == 0) {
-        _ = try wait_git(Git, git, arena, &ns_h);
-        _ = try wait_git(Git, git, arena, &ck_h);
-        ns_h = try git.start(
-            arena,
-            try diff_args(arena, with_patch, false, o.staged, context, from, to, spec),
-        );
-        ck_h = try git.start(
-            arena,
-            try diff_args(arena, with_patch, true, o.staged, context, from, to, spec),
-        );
-    } else if (!plain) {
+    if (plain) {
+        // Share the single worktree scan from `git status`: when no tracked file changed,
+        // `git diff` and `git diff --check` are both empty.
+        if (has_tracked_change) {
+            ns_h = try git.start(
+                arena,
+                try diff_args(arena, with_patch, false, o.staged, context, from, to, spec),
+            );
+            ck_h = try git.start(
+                arena,
+                try diff_args(arena, with_patch, true, o.staged, context, from, to, spec),
+            );
+            if (with_patch and o.finder != null) {
+                full_h = try start_full_diff(Git, git, arena, from, to, spec);
+            }
+        }
+    } else {
         if (nlog > 0 and oid.len > 0) {
             try log_args.appendSlice(arena, spec);
             log_h = try git.start(arena, log_args.items);
@@ -729,6 +731,9 @@ pub fn state(
             ns = ns[0 .. i + 1];
         }
     }
+    if (with_patch and patch.len > 0 and o.finder != null and full_h == null) {
+        full_h = try start_full_diff(Git, git, arena, from, to, spec);
+    }
     var stat: std.ArrayList(StateItem) = .empty;
     var adds: i64 = 0;
     var dels: i64 = 0;
@@ -752,20 +757,11 @@ pub fn state(
     }
     var hunks: std.ArrayList(StateHunk) = .empty;
     var tally: HunkTally = .{};
+    const full_res = try wait_git(Git, git, arena, &full_h);
     if (with_patch) {
         var heads: git_symbols.HeadLookup = .{};
-        if (patch.len > 0) {
-            if (o.finder != null) {
-                var args: std.ArrayList([]const u8) = .empty;
-                try args.appendSlice(arena, &.{
-                    "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U2147483647",
-                    from,
-                });
-                if (to.len > 0) try args.append(arena, to);
-                try args.appendSlice(arena, spec);
-                const full = try run_git(Git, git, arena, args.items);
-                if (full.success) heads = try .init(arena, full.output);
-            }
+        if (patch.len > 0 and full_res.success) {
+            heads = try .init(arena, full_res.output);
         }
         var path: []const u8 = "";
         var cur: StateHunk = .{ .path = "", .head = "" };
@@ -1036,6 +1032,23 @@ fn run_git(comptime Git: type, git: *Git, arena: Allocator, args: []const []cons
     return wait_git(Git, git, arena, &h);
 }
 
+fn start_full_diff(
+    comptime Git: type,
+    git: *Git,
+    arena: Allocator,
+    from: []const u8,
+    to: []const u8,
+    spec: []const []const u8,
+) Allocator.Error!Git.Handle {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, &.{
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U2147483647", from,
+    });
+    if (to.len > 0) try args.append(arena, to);
+    try args.appendSlice(arena, spec);
+    return git.start(arena, args.items);
+}
+
 /// The result of a started git; an empty one when none started.
 fn wait_git(comptime Git: type, git: *Git, arena: Allocator, h: *?Git.Handle) Allocator.Error!git_run.Result {
     const handle = if (h.*) |*handle| handle else return .{};
@@ -1246,7 +1259,7 @@ test "git state: a show spec with no path or an option-like ref is refused befor
     try std.testing.expectEqualStrings("bad ref \"-x\"", (try show_spec(arena, "-x:a")).refused);
 }
 
-test "git state: the plain form starts log, numstat and check, then status; HEAD from the log" {
+test "git state: plain form runs status first and diffs only on tracked changes" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1262,9 +1275,9 @@ test "git state: the plain form starts log, numstat and check, then status; HEAD
     const answer = try state(FakeGit, &git, arena, "/repo", .{});
     try std.testing.expectEqualStrings(
         "log --no-color -n6 --format=%x01%h%x09%s --\n" ++
+            "status --porcelain=v2 --branch --untracked-files=normal --\n" ++
             "diff --no-color --no-ext-diff --no-textconv --numstat HEAD --\n" ++
-            "diff --no-color --no-ext-diff --no-textconv --check HEAD --\n" ++
-            "status --porcelain=v2 --branch --untracked-files=normal --\n",
+            "diff --no-color --no-ext-diff --no-textconv --check HEAD --\n",
         git.launches.items,
     );
     try std.testing.expectEqual(@as(u32, 4), git.count);
@@ -1281,7 +1294,7 @@ test "git state: the plain form starts log, numstat and check, then status; HEAD
     );
 }
 
-test "git state: paths, log and the HEAD lookup when the log does not list HEAD" {
+test "git state: paths, log and the HEAD lookup skip redundant diffs when status is clean" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1292,13 +1305,11 @@ test "git state: paths, log and the HEAD lookup when the log does not list HEAD"
     _ = try state(FakeGit, &git, arena, "/repo", .{ .paths = &.{ "d1", "" }, .log = 10 });
     try std.testing.expectEqualStrings(
         "log --no-color -n11 --format=%x01%h%x09%s -- d1\n" ++
-            "diff --no-color --no-ext-diff --no-textconv --numstat HEAD -- d1\n" ++
-            "diff --no-color --no-ext-diff --no-textconv --check HEAD -- d1\n" ++
             "status --porcelain=v2 --branch --untracked-files=normal -- d1\n" ++
             "rev-parse --short HEAD\n",
         git.launches.items,
     );
-    try std.testing.expectEqual(@as(u32, 5), git.count);
+    try std.testing.expectEqual(@as(u32, 3), git.count);
 }
 
 test "git state: an option-like ref is refused before any launch; paths go after --" {
@@ -1374,4 +1385,102 @@ test "git_report: base, range, and rev overlap git subprocesses and drain all ha
     try std.testing.expect(rev_ans == .report);
     try std.testing.expect(rev_git.max_in_flight >= 2);
     try std.testing.expectEqual(@as(u32, 0), rev_git.in_flight);
+}
+
+test "git state: staged-only unstaged changes and untracked-only skip diffs" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var unstaged_only: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n" ++
+            "# branch.head main\n" ++
+            "1 .M N... 100644 100644 100644 1111111 1111111 src/a.zig\n",
+        .log = "\x01a111111\tcommit 1\n",
+    };
+    const staged_ans = try state(FakeGit, &unstaged_only, arena, "/repo", .{ .staged = true });
+    try std.testing.expect(staged_ans == .report);
+    try std.testing.expect(std.mem.find(u8, unstaged_only.launches.items, "diff ") == null);
+    try std.testing.expectEqual(@as(u32, 0), unstaged_only.in_flight);
+
+    var untracked_only: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n" ++
+            "# branch.head main\n" ++
+            "? new.txt\n",
+        .log = "\x01a111111\tcommit 1\n",
+    };
+    const untracked_ans = try state(FakeGit, &untracked_only, arena, "/repo", .{});
+    try std.testing.expect(untracked_ans == .report);
+    try std.testing.expect(std.mem.find(u8, untracked_only.launches.items, "diff ") == null);
+    try std.testing.expectEqual(@as(u32, 0), untracked_only.in_flight);
+}
+
+test "git_report: non-plain hunks skip full diff when patch is empty and keep main args" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const LineFinder = @import("../scout/line_finder.zig").LineFinder;
+    var lf: LineFinder = .{};
+
+    // Empty patch in range mode: -U2147483647 must not run.
+    var empty_range: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n# branch.head feat\n",
+        .rev_parse = "c222222\n",
+        .merge_base = "b000000\n",
+        .rev_list = "0\t0\n",
+        .log = "",
+        .numstat = "",
+    };
+    const empty_ans = try state(FakeGit, &empty_range, arena, "/repo", .{
+        .range = "main...HEAD",
+        .hunks = true,
+        .finder = lf.finder(),
+    });
+    try std.testing.expect(empty_ans == .report);
+    try std.testing.expect(std.mem.find(u8, empty_range.launches.items, "-U2147483647") == null);
+    try std.testing.expectEqual(@as(u32, 0), empty_range.in_flight);
+
+    // Non-empty patch in range mode: -U2147483647 runs after numstat+patch.
+    var nonempty_range: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n# branch.head feat\n",
+        .rev_parse = "c222222\n",
+        .merge_base = "b000000\n",
+        .rev_list = "0\t1\n",
+        .log = "\x01a111111\tfeat commit\n",
+        .numstat = "1\t0\ta.zig\n\ndiff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n" ++
+            "@@ -1,1 +1,2 @@\n const x = 1;\n+const y = 2;\n",
+    };
+    const nonempty_ans = try state(FakeGit, &nonempty_range, arena, "/repo", .{
+        .range = "main...HEAD",
+        .hunks = true,
+        .finder = lf.finder(),
+    });
+    try std.testing.expect(nonempty_ans == .report);
+    try std.testing.expect(
+        std.mem.find(u8, nonempty_range.launches.items, "-U2147483647") != null,
+    );
+    try std.testing.expectEqual(@as(u32, 0), nonempty_range.in_flight);
+
+    // Plain staged hunks: full diff keeps main args (no --cached added to -U2147483647).
+    var staged_hunks: FakeGit = .{
+        .status = "# branch.oid a111111000000000000000000000000000000000\n" ++
+            "# branch.head main\n" ++
+            "1 M. N... 100644 100644 100644 1111111 2222222 a.zig\n",
+        .log = "\x01a111111\tcommit 1\n",
+        .numstat = "1\t0\ta.zig\n\ndiff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n" ++
+            "@@ -1,1 +1,2 @@\n const x = 1;\n+const y = 2;\n",
+    };
+    const staged_ans = try state(FakeGit, &staged_hunks, arena, "/repo", .{
+        .staged = true,
+        .hunks = true,
+        .finder = lf.finder(),
+    });
+    try std.testing.expect(staged_ans == .report);
+    try std.testing.expect(
+        std.mem.find(u8, staged_hunks.launches.items, "-U2147483647 HEAD --") != null,
+    );
+    try std.testing.expect(
+        std.mem.find(u8, staged_hunks.launches.items, "-U2147483647 --cached") == null,
+    );
+    try std.testing.expectEqual(@as(u32, 0), staged_hunks.in_flight);
 }

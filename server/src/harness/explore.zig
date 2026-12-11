@@ -11,6 +11,7 @@ const Io = std.Io;
 const files = @import("files.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const SearchStop = @import("../search/stop.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
@@ -47,6 +48,8 @@ pub const TEST_BYTES: usize = 1536;
 pub const FILE_BYTES_MAX: usize = 4 << 20;
 /// Hit lines of one lookup at most: past them the lookup is cut and no absence is established.
 pub const HIT_LINES_MAX: u32 = 5000;
+/// Wall-clock budget (ms) for the optional first-search block so it never blocks the call result.
+pub const FIRST_BLOCK_MS_MAX: u64 = 150;
 /// Queries of one scout call.
 const SCOUT_QUERIES_MAX: u32 = 8;
 /// Open definitions around one definition, at most.
@@ -141,9 +144,9 @@ pub const Found = struct {
 
 const Stop = ?*const std.atomic.Value(bool);
 
-fn stopped(stop: Stop) bool {
-    const flag = stop orelse return false;
-    return flag.load(.acquire);
+fn search_stopped(stop: SearchStop) bool {
+    stop.check() catch return true;
+    return false;
 }
 
 fn is_ident(c: u8) bool {
@@ -362,13 +365,188 @@ fn parent_is(parent: []const u8, want: []const u8) bool {
 /// members of containers; not what a function body holds), and the test files among its hits
 /// (the definition's folder first). `gap`: set to the finder's note of the first file whose
 /// grammar could not be used ("" none).
+fn add_candidate_counts(
+    arena: Allocator,
+    candidates: *std.ArrayList(Candidate),
+    index: *std.StringHashMapUnmanaged(u32),
+    shown: []const u8,
+    counts: [NAMES_MAX]u32,
+    sum: u32,
+) Allocator.Error!void {
+    const slot = try index.getOrPut(arena, shown);
+    if (!slot.found_existing) {
+        slot.value_ptr.* = @intCast(candidates.items.len);
+        try candidates.append(
+            arena,
+            .{ .path = shown, .order = @intCast(candidates.items.len) },
+        );
+    }
+    assert(slot.value_ptr.* < candidates.items.len);
+    const candidate = &candidates.items[slot.value_ptr.*];
+    for (&candidate.counts, counts) |*total, count| total.* += count;
+    candidate.sum += sum;
+}
+
+/// Unique bare names for a single-pass multi-pattern backend search.
+fn unique_bares(list: []const []const u8, out: *[NAMES_MAX][]const u8) []const []const u8 {
+    var count: usize = 0;
+    for (list) |n| {
+        const b = bare(n);
+        if (b.len == 0 or contains(out[0..count], b)) continue;
+        out[count] = b;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+fn all_ident_names(names_list: []const []const u8) bool {
+    for (names_list) |n| {
+        if (n.len == 0) return false;
+        for (n) |c| {
+            if (!is_ident(c)) return false;
+        }
+    }
+    return names_list.len > 0;
+}
+
+const BackendScan = enum { answered, fallback, stopped, capped };
+
+/// Searches `scope_full` through `context.searcher` (`libfff_c` multi_grep, else `rg`), honoring
+/// ignore rules and stopping at `HIT_LINES_MAX` or `stop`.
+fn scan_with_backend(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    scope_full: []const u8,
+    is_root_scope: bool,
+    list: []const []const u8,
+    bares: []const []const u8,
+    candidates: *std.ArrayList(Candidate),
+    index: *std.StringHashMapUnmanaged(u32),
+    hit_lines: *u32,
+    out: []Found,
+    stop: SearchStop,
+) Allocator.Error!BackendScan {
+    const searcher = context.searcher orelse return .fallback;
+    if (bares.len == 0) return .fallback;
+    // On a small subdirectory when fff has not finished its initial repo scan yet, a scoped walk
+    // is faster than waiting on a full-repository index build.
+    if (searcher.fff_ready() or is_root_scope) {
+        const fff_res = searcher.multi_grep(
+            arena,
+            scope_full,
+            bares,
+            null,
+            .{
+                .mode = .plain,
+                .limit = HIT_LINES_MAX + 1,
+                .per_file = 0,
+                .smart_case = false,
+            },
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => return .stopped,
+        };
+        if (fff_res) |grep_res| {
+            const prefix = try files.walk_prefix(arena, context, scope_full);
+            var prev_path: []const u8 = "";
+            var prev_line: u32 = 0;
+            for (grep_res.hits) |hit| {
+                if (search_stopped(stop)) return .stopped;
+                if (hit.line == prev_line and std.mem.eql(u8, hit.path, prev_path)) continue;
+                prev_path = hit.path;
+                prev_line = hit.line;
+                const shown = try std.mem.concat(arena, u8, &.{ prefix, hit.path });
+                if (!finder.knows(shown) and !is_test(shown)) continue;
+                var counts: [NAMES_MAX]u32 = @splat(0);
+                var sum: u32 = 0;
+                for (list, 0..) |n, k| {
+                    if (!word_in(hit.text, bare(n))) continue;
+                    counts[k] += 1;
+                    sum += 1;
+                }
+                if (sum == 0) continue;
+                hit_lines.* += 1;
+                if (hit_lines.* > HIT_LINES_MAX) {
+                    _ = all_open(out);
+                    return .capped;
+                }
+                try add_candidate_counts(arena, candidates, index, shown, counts, sum);
+            }
+            if (!grep_res.complete) _ = all_open(out);
+            return .answered;
+        }
+    }
+    if (is_root_scope and context.search_scope == null and context.library_scope == null and
+        all_ident_names(bares))
+    {
+        const rg_pat = if (bares.len == 1)
+            bares[0]
+        else
+            try std.mem.join(arena, "|", bares);
+        const rg_res = searcher.rg_lines(
+            arena,
+            scope_full,
+            .{
+                .pattern = rg_pat,
+                .glob = "",
+                .literal = bares.len == 1,
+                .ignore_case = false,
+                .context = 0,
+                .one = false,
+            },
+            &.{},
+            stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => return .stopped,
+        };
+        if (rg_res) |answer| switch (answer) {
+            .failure => return .fallback,
+            .bytes => |bytes| {
+                const prefix = try files.walk_prefix(arena, context, scope_full);
+                var lines_it = std.mem.splitScalar(u8, bytes, '\n');
+                while (lines_it.next()) |raw_line| {
+                    if (raw_line.len == 0) continue;
+                    if (search_stopped(stop)) return .stopped;
+                    const nul = std.mem.findScalar(u8, raw_line, 0) orelse continue;
+                    var rel = raw_line[0..nul];
+                    if (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+                    const after_nul = raw_line[nul + 1 ..];
+                    const colon = std.mem.findScalar(u8, after_nul, ':') orelse continue;
+                    const line_text = after_nul[colon + 1 ..];
+                    const shown = try std.mem.concat(arena, u8, &.{ prefix, rel });
+                    if (!finder.knows(shown) and !is_test(shown)) continue;
+                    var counts: [NAMES_MAX]u32 = @splat(0);
+                    var sum: u32 = 0;
+                    for (list, 0..) |n, k| {
+                        if (!word_in(line_text, bare(n))) continue;
+                        counts[k] += 1;
+                        sum += 1;
+                    }
+                    if (sum == 0) continue;
+                    hit_lines.* += 1;
+                    if (hit_lines.* > HIT_LINES_MAX) {
+                        _ = all_open(out);
+                        return .capped;
+                    }
+                    try add_candidate_counts(arena, candidates, index, shown, counts, sum);
+                }
+                return .answered;
+            },
+        };
+    }
+    return .fallback;
+}
+
 fn lookup(
     arena: Allocator,
     context: *const files.Context,
     dir: []const u8,
     wanted: []const []const u8,
     scopes_given: []const []const u8,
-    stop: Stop,
+    stop: SearchStop,
     gap: ?*[]const u8,
 ) Allocator.Error![]Found {
     const list = wanted[0..@min(wanted.len, NAMES_MAX)];
@@ -376,34 +554,75 @@ fn lookup(
     for (out, list) |*x, n| x.* = .{ .name = n };
     if (list.len == 0) return out;
     const io = context.io;
-    const buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
+    var lines_state: line_finder.LineFinder = .{};
+    const finder = context.finder orelse lines_state.finder();
+    var bare_buf: [NAMES_MAX][]const u8 = undefined;
+    const bares = unique_bares(list, &bare_buf);
+    var buffer: ?[]u8 = null;
     var candidates: std.ArrayList(Candidate) = .empty;
     var index: std.StringHashMapUnmanaged(u32) = .empty;
     const scopes: []const []const u8 = if (scopes_given.len > 0) scopes_given else &.{dir};
     var hit_lines: u32 = 0;
     scan: for (scopes) |scope| {
-        if (stopped(stop)) return all_open(out);
+        if (search_stopped(stop)) return all_open(out);
         const scope_full = try files.resolve(arena, context, scope);
         const single = files.kind_of_path(io, scope_full) == .file;
+        if (!single) {
+            const is_root_scope = std.mem.eql(u8, scope, ".") or
+                std.mem.eql(u8, scope_full, context.root);
+            switch (try scan_with_backend(
+                arena,
+                context,
+                finder,
+                scope_full,
+                is_root_scope,
+                list,
+                bares,
+                &candidates,
+                &index,
+                &hit_lines,
+                out,
+                stop,
+            )) {
+                .answered => continue :scan,
+                .stopped => return all_open(out),
+                .capped => break :scan,
+                .fallback => {},
+            }
+        }
         var one = [1][]const u8{""};
         var paths: []const []const u8 = &one;
         var prefix: []const u8 = "";
         if (!single) {
-            const walked = try files.walk(arena, io, scope_full);
+            const walked = files.walk_under(
+                arena,
+                context,
+                scope_full,
+                stop,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled, error.Timeout => return all_open(out),
+            };
             if (walked.truncated) _ = all_open(out);
             paths = walked.files.items;
             prefix = try files.walk_prefix(arena, context, scope_full);
         }
+        if (buffer == null) buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
         for (paths) |relative| {
-            if (stopped(stop)) return all_open(out);
+            if (search_stopped(stop)) return all_open(out);
+            const shown = if (single) files.display(
+                context,
+                scope_full,
+            ) else try std.mem.concat(arena, u8, &.{ prefix, relative });
+            if (!finder.knows(shown) and !is_test(shown)) continue;
             const full = if (single)
                 scope_full
             else
                 try std.fs.path.join(arena, &.{ scope_full, relative });
-            const data = Io.Dir.cwd().readFile(io, full, buffer) catch continue;
+            const data = Io.Dir.cwd().readFile(io, full, buffer.?) catch continue;
             if (data.len > FILE_BYTES_MAX or files.has_nul(data)) continue;
-            const any = for (list) |n| {
-                if (std.mem.find(u8, data, bare(n)) != null) break true;
+            const any = for (bares) |b| {
+                if (std.mem.find(u8, data, b) != null) break true;
             } else false;
             if (!any) continue;
             var counts: [NAMES_MAX]u32 = @splat(0);
@@ -425,27 +644,10 @@ fn lookup(
                 }
             }
             if (sum == 0) continue;
-            const shown = if (single) files.display(
-                context,
-                scope_full,
-            ) else try std.mem.concat(arena, u8, &.{ prefix, relative });
-            const slot = try index.getOrPut(arena, shown);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = @intCast(candidates.items.len);
-                try candidates.append(
-                    arena,
-                    .{ .path = shown, .order = @intCast(candidates.items.len) },
-                );
-            }
-            assert(slot.value_ptr.* < candidates.items.len);
-            const candidate = &candidates.items[slot.value_ptr.*];
-            for (&candidate.counts, counts) |*total, count| total.* += count;
-            candidate.sum += sum;
+            try add_candidate_counts(arena, &candidates, &index, shown, counts, sum);
         }
     }
     std.mem.sort(Candidate, candidates.items, {}, Candidate.before);
-    var lines_state: line_finder.LineFinder = .{};
-    const finder = context.finder orelse lines_state.finder();
     // Per name and rank: the definitions kept and their count; the best rank with any wins.
     const Ranked = struct { defs: [3]std.ArrayList(
         FoundDef,
@@ -455,7 +657,7 @@ fn lookup(
     var bytes: usize = 0;
     for (candidates.items, 0..) |candidate, i| {
         if (!finder.knows(candidate.path)) continue;
-        if (parsed == FILES_MAX or bytes >= PARSE_BYTES_MAX or stopped(stop)) {
+        if (parsed == FILES_MAX or bytes >= PARSE_BYTES_MAX or search_stopped(stop)) {
             // The names with hits in a file not parsed stay open; one whose files were all
             // parsed is proven missing.
             for (candidates.items[i..]) |rest| {
@@ -466,8 +668,9 @@ fn lookup(
             }
             break;
         }
+        if (buffer == null) buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
         const full = try files.resolve(arena, context, candidate.path);
-        const data = Io.Dir.cwd().readFile(io, full, buffer) catch continue;
+        const data = Io.Dir.cwd().readFile(io, full, buffer.?) catch continue;
         if (data.len > FILE_BYTES_MAX) continue;
         parsed += 1;
         bytes += data.len;
@@ -612,14 +815,15 @@ pub fn first_block(
     if (files.kind_of_path(context.io, try files.resolve(arena, context, dir)) == .file)
         dir = folder_of(dir);
     var buffer: [NAMES_MAX][]const u8 = undefined;
-    return block(
+    return block_targets(
         arena,
         context,
         dir,
         names(request, &buffer),
         try folders(arena, context, request),
-        stop,
+        SearchStop.after_ms(context.io, stop, FIRST_BLOCK_MS_MAX),
         .next,
+        null,
     );
 }
 
@@ -647,7 +851,7 @@ pub fn handoff_targets(
         ".",
         names(brief, &buffer),
         try folders(arena, context, brief),
-        stop,
+        .{ .io = context.io, .flag = stop },
         .handoff,
         targets,
     );
@@ -678,7 +882,16 @@ pub fn block(
     stop: Stop,
     intro: Intro,
 ) Allocator.Error![]const u8 {
-    return block_targets(arena, context, dir, wanted, request_folders, stop, intro, null);
+    return block_targets(
+        arena,
+        context,
+        dir,
+        wanted,
+        request_folders,
+        .{ .io = context.io, .flag = stop },
+        intro,
+        null,
+    );
 }
 
 fn block_targets(
@@ -687,7 +900,7 @@ fn block_targets(
     dir: []const u8,
     wanted: []const []const u8,
     request_folders: []const []const u8,
-    stop: Stop,
+    stop: SearchStop,
     intro: Intro,
     targets: ?*[]const Found,
 ) Allocator.Error![]const u8 {
@@ -899,7 +1112,7 @@ fn uses(
     cache: *Cache,
     shown: []const Found,
     used: []const []const u8,
-    stop: Stop,
+    stop: SearchStop,
 ) Allocator.Error!void {
     if (used.len == 0) return;
     var shown_folders: std.ArrayList([]const u8) = .empty;
@@ -1323,4 +1536,40 @@ test "harness explore: the start section holds the bodies, what they use, the te
     );
     // An empty block and no map: no section.
     try testing.expectEqualStrings("", try start_section(arena, "", false));
+}
+
+test "harness explore: lookup honors parent ignores, skips non-code, stops on deadline" {
+    var fixture: Fixture = undefined;
+    try fixture.init_empty();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+
+    // Top-level .ignore hides src/vendor/ even when the lookup starts inside src/.
+    try fixture.put(".ignore", "src/vendor/\n");
+    try fixture.put("src/app/main.zig", "pub fn target_fn() void {}\n");
+    try fixture.put("src/vendor/dup.zig", "pub fn target_fn() void {}\n");
+    try fixture.put("docs/dump.log", "target_fn repeated in ignored/non-code log\n");
+
+    const found_text = try first_block(arena, &fixture.context, "Fix target_fn.", "src", null);
+    // Only src/app/main.zig resolves because src/vendor/dup.zig is ignored.
+    const expected_head = "src/app/main.zig:1-1 function target_fn";
+    try testing.expect(std.mem.find(u8, found_text, expected_head) != null);
+    try testing.expect(std.mem.find(u8, found_text, "src/vendor/dup.zig") == null);
+
+    // An expired deadline marks names open and returns empty without blocking.
+    const expired: SearchStop = .{
+        .io = testing.io,
+        .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    };
+    const timed_out = try block_targets(
+        arena,
+        &fixture.context,
+        ".",
+        &.{"target_fn"},
+        &.{},
+        expired,
+        .next,
+        null,
+    );
+    try testing.expectEqualStrings("", timed_out);
 }

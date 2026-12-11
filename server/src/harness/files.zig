@@ -1740,6 +1740,20 @@ pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemo
     };
 }
 
+/// Walks `start` under `context.root`, honoring ignore files in parent folders between
+/// `context.root` and `start`, and stopping on `stop`.
+pub fn walk_under(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    stop: Stop,
+) Searcher.Error!Walk {
+    const top = if (context.root.len > 0) context.root else start;
+    const scoped = context.search_scope != null or context.library_scope != null;
+    const access: ?*const Context = if (scoped) context else null;
+    return walk_until(arena, context.io, top, start, stop, access, null);
+}
+
 pub fn walk_for(
     arena: std.mem.Allocator,
     context: *const Context,

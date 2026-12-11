@@ -207,6 +207,7 @@ fn start_targets(
             .io = tool.io,
             .root = folder,
             .finder = tool.explore.finder,
+            .searcher = tool.explore.searcher,
         };
         body = try explore_module.handoff_targets(
             arena,
