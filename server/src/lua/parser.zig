@@ -1332,7 +1332,11 @@ fn if_stat(p: *Parser, line: i32, tline: i32) Fail!void {
 fn test_then_block(p: *Parser) Fail!void {
     try p.next();
     const cond = (try p.expr()).node;
-    try p.check_next(.kw_then);
+    if (p.t.kind == .kw_then or p.t.kind == .kw_do) {
+        try p.next();
+    } else {
+        return p.error_expected(.kw_then);
+    }
     const bline = p.t.line;
     const mark = p.stack.items.len;
     if (p.t.kind == .kw_break) {
@@ -1599,8 +1603,160 @@ fn label_stat(p: *Parser, name: NameId, line: i32, tline: i32) Fail!void {
     try p.create_label(name, line, p.block_follow(false));
 }
 
+fn compound_op(k: Tk) ?Op {
+    return switch (k) {
+        .add_assign => .add,
+        .sub_assign => .sub,
+        .mul_assign => .mul,
+        .div_assign => .div,
+        .mod_assign => .mod,
+        .concat_assign => .concat,
+        else => null,
+    };
+}
+
+fn is_literal(kind: NodeKind) bool {
+    return switch (kind) {
+        .nil, .true, .false, .int, .float, .string => true,
+        else => false,
+    };
+}
+
+fn clone_var_node(p: *Parser, id: NodeId, line: i32) Allocator.Error!NodeId {
+    const kind = p.get(id, .kind);
+    const n = try p.new_node(kind, line);
+    switch (kind) {
+        .local, .upvalue => {
+            p.set(n, .v, p.get(id, .v));
+            p.set(n, .name, p.get(id, .name));
+        },
+        .global => {
+            assert(p.get(id, .a) == 0);
+            p.set(n, .name, p.get(id, .name));
+            p.set(n, .a, 0);
+        },
+        else => unreachable,
+    }
+    return n;
+}
+
+fn temp_local_node(p: *Parser, v: VarId, line: i32) Allocator.Error!NodeId {
+    const n = try p.new_node(.local, line);
+    p.set(n, .v, v);
+    p.set(n, .name, 0);
+    return n;
+}
+
+fn temp_decl(
+    p: *Parser,
+    line: i32,
+    vars: []const VarId,
+    exprs: []const NodeId,
+) Allocator.Error!NodeId {
+    const vmark = p.stack.items.len;
+    for (vars) |v| try p.push(v);
+    const vspan = try p.flush(vmark);
+    const emark = p.stack.items.len;
+    for (exprs) |e| try p.push(e);
+    const espan = try p.flush(emark);
+    const n = try p.new_node(.local_decl, line);
+    p.set(n, .vars, vspan);
+    p.set(n, .list, espan);
+    return n;
+}
+
+fn single_assign(p: *Parser, line: i32, target: NodeId, value: NodeId) Allocator.Error!NodeId {
+    const tspan = try p.one(target);
+    const vspan = try p.one(value);
+    const n = try p.new_node(.assign, line);
+    p.set(n, .list2, tspan);
+    p.set(n, .list, vspan);
+    return n;
+}
+
+/// Desugars `lh op= rhs` into `lh = lh op (rhs)` while evaluating any target table, key, or
+/// custom `_ENV` expression once before `rhs`.
+fn compound_assign(p: *Parser, lh: Exp, op: Op, tline: i32) Fail!void {
+    if (lh.k != .variable) return p.syntax_error("syntax error");
+    try p.check_readonly(lh);
+    p.mark_assigned(lh);
+    const op_line = p.lx.line;
+    try p.next();
+    const rhs = try p.expr();
+    const kind = p.get(lh.node, .kind);
+    const lline = p.get(lh.node, .line);
+    if (kind == .local or kind == .upvalue or (kind == .global and p.get(lh.node, .a) == 0)) {
+        const read_node = try p.clone_var_node(lh.node, lline);
+        const val = try p.posfix(op, .{ .node = read_node }, rhs, op_line);
+        try p.push(try p.single_assign(tline, lh.node, val.node));
+        return;
+    }
+    try p.enter_block(false);
+    const bmark = p.stack.items.len;
+    if (kind == .global) {
+        const env_expr = p.get(lh.node, .a);
+        const env_var = try p.new_localvar(0, lline);
+        p.adjust_localvars(1);
+        const decl = try p.temp_decl(tline, &.{env_var}, &.{env_expr});
+        const read_g = try p.new_node(.global, lline);
+        p.set(read_g, .name, p.get(lh.node, .name));
+        p.set(read_g, .a, try p.temp_local_node(env_var, lline));
+        const write_g = try p.new_node(.global, lline);
+        p.set(write_g, .name, p.get(lh.node, .name));
+        p.set(write_g, .a, try p.temp_local_node(env_var, lline));
+        const val = try p.posfix(op, .{ .node = read_g }, rhs, op_line);
+        try p.push(decl);
+        try p.push(try p.single_assign(tline, write_g, val.node));
+    } else {
+        assert(kind == .index);
+        const tab_expr = p.get(lh.node, .a);
+        const key_expr = p.get(lh.node, .b);
+        const const_key = is_literal(p.get(key_expr, .kind));
+        const tab_var = try p.new_localvar(0, lline);
+        var key_var: VarId = 0;
+        var decl: NodeId = 0;
+        if (const_key) {
+            p.adjust_localvars(1);
+            decl = try p.temp_decl(tline, &.{tab_var}, &.{tab_expr});
+        } else {
+            key_var = try p.new_localvar(0, lline);
+            p.adjust_localvars(2);
+            decl = try p.temp_decl(tline, &.{ tab_var, key_var }, &.{ tab_expr, key_expr });
+        }
+        const kline = p.get(key_expr, .line);
+        const read_key = if (const_key)
+            try p.copy_const(key_expr, kline)
+        else
+            try p.temp_local_node(key_var, lline);
+        const read_idx = (try p.index_node(
+            .{ .node = try p.temp_local_node(tab_var, lline) },
+            read_key,
+            lline,
+        )).node;
+        const write_key = if (const_key)
+            try p.copy_const(key_expr, kline)
+        else
+            try p.temp_local_node(key_var, lline);
+        const write_idx = (try p.index_node(
+            .{ .node = try p.temp_local_node(tab_var, lline) },
+            write_key,
+            lline,
+        )).node;
+        const val = try p.posfix(op, .{ .node = read_idx }, rhs, op_line);
+        try p.push(decl);
+        try p.push(try p.single_assign(tline, write_idx, val.node));
+    }
+    try p.leave_block();
+    const blk = try p.new_node(.block, tline);
+    p.set(blk, .list, try p.flush(bmark));
+    const do_n = try p.new_node(.do_stmt, tline);
+    p.set(do_n, .a, blk);
+    try p.push(do_n);
+}
+
 fn expr_stat(p: *Parser, tline: i32) Fail!void {
     const e = try p.suffixed_exp();
+    if (compound_op(p.t.kind)) |op| return p.compound_assign(e, op, tline);
     if (p.t.kind != ch('=') and p.t.kind != ch(',')) {
         if (e.k != .call) return p.syntax_error("syntax error");
         const n = try p.new_node(.call_stmt, tline);

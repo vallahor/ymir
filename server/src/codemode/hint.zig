@@ -74,10 +74,8 @@ pub fn hint_for(
             "takes a plain structured read: read({path=..., offset=N, limit=M}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).";
     }
-    // the syntax of other languages: !x and a != b, if c do, const/let/var, // comments,
-    // Python def/import, JS => arrows
-    if (has(msg, "near '!'")) return "Lua has no !: write not x, and a ~= b for a != b.";
-    if (has(msg, "near '/'")) {
+    // the syntax of other languages: const/let/var, // comments, Python def/import, JS => arrows
+    if (has(msg, "near '/'") or has(msg, "near '//'")) {
         if (syntax_line(code, msg)) |named| {
             if (has(named.text, "//")) {
                 return "Error: Lua syntax error (// comment).\n" ++
@@ -116,8 +114,6 @@ pub fn hint_for(
     }
     if (has(msg, "function arguments expected")) return "a method takes its call: s:trim(), not " ++
         "s:trim (s.trim is the function, to test that it exists).";
-    if (has(msg, "'then' expected near 'do'")) return "Lua's if takes then: if c then ... end " ++
-        "(do goes with while and for).";
     if (has(msg, "unexpected symbol near '['")) return "a multi-line string opens with two " ++
         "brackets and closes with the same level: [=[ ... ]=].";
     if (has(msg, "invalid long string delimiter")) return "a long string opens with [, the =s, " ++
@@ -147,15 +143,6 @@ pub fn hint_for(
                     .{named.n},
                 );
             }
-        }
-    }
-    // x += 1: Lua has no compound assignment
-    if (has(msg, "syntax error near") or has(msg, "unexpected symbol")) {
-        for ([_][]const u8{ "+=", "-=", "*=", "/=", "..=" }) |op| {
-            if (has(code, op)) return arena.print(
-                "Lua has no {s}: write x = x {s} y.",
-                .{ op, op[0 .. op.len - 1] },
-            );
         }
     }
     if (has(msg, "unfinished long string")) {
@@ -987,7 +974,7 @@ test "codemode hint: a bracket left open names its line and its close" {
     );
 }
 
-test "codemode hint: a field after a call's result and a compound assignment" {
+test "codemode hint: a field after a call's result" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -995,10 +982,6 @@ test "codemode hint: a field after a call's result and a compound assignment" {
         "line 1: a field of a call's result alone is no statement: put the field inside the " ++
             "call, text(f(x).text), not text(f(x)).text.",
         try hint(arena, "text(f(x)).text", "[string \"codemode\"]:1: syntax error near '.'"),
-    );
-    try testing.expectEqualStrings(
-        "Lua has no +=: write x = x + y.",
-        try hint(arena, "x += 1", "[string \"codemode\"]:1: syntax error near '+'"),
     );
 }
 
@@ -1181,15 +1164,6 @@ test "codemode hint: .lines of a text result" {
     );
 }
 
-test "codemode hint: ! of other languages" {
-    try expect_hint(
-        "if !x then end",
-        "[string \"codemode\"]:1: unexpected symbol near '!'",
-        &.{},
-        "Lua has no !: write not x, and a ~= b for a != b.",
-    );
-}
-
 test "codemode hint: a method without its call" {
     try expect_hint(
         "text(s:trim)",
@@ -1197,15 +1171,6 @@ test "codemode hint: a method without its call" {
         &.{},
         "a method takes its call: s:trim(), not s:trim (s.trim is the function, to test that it " ++
             "exists).",
-    );
-}
-
-test "codemode hint: if with do" {
-    try expect_hint(
-        "if a do end",
-        "[string \"codemode\"]:1: 'then' expected near 'do'",
-        &.{},
-        "Lua's if takes then: if c then ... end (do goes with while and for).",
     );
 }
 

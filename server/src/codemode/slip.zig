@@ -251,111 +251,29 @@ fn quote_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     return null;
 }
 
-/// != and !x, x += y, and = in an if or while condition: the operators of other languages.
+/// = in an if or while condition.
 fn operator_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     const src = slip.src;
     const at = slip.at;
     const arena = slip.arena;
-    const next_eq = at.end < src.len and src[at.end] == '=';
+    if (at.kind != ch('=')) return null;
+    const condition = std.mem.find(u8, slip.message, "'then' expected") != null or std.mem.find(
+        u8,
+        slip.message,
+        "'do' expected",
+    ) != null;
+    if (!condition) return null;
     const before = try token_show(arena, src, slip.scan.prev);
-    if (at.kind == ch('!')) {
-        if (next_eq) return fixed(
-            slip,
-            at.start,
-            at.end + 1,
-            "~=",
-            try arena.print(
-                "line {d}: != is ~= in Lua: {s} ~= {s}",
-                .{ at.line, before, try operand_after(arena, src, at.end + 1) },
-            ),
-        );
-        return fixed(
-            slip,
-            at.start,
-            at.end,
-            "not ",
-            try arena.print(
-                "line {d}: Lua has no !: write not {s}",
-                .{ at.line, try operand_after(arena, src, at.end) },
-            ),
-        );
-    }
-    const arithmetic =
-        at.kind == ch('+') or at.kind == ch('-') or at.kind == ch('*') or at.kind == ch('/') or
-        at.kind == ch('%') or at.kind == .concat;
-    if (arithmetic) {
-        if (!next_eq or slip.scan.prev.kind != .name) return null;
-        const op = src[at.start..at.end];
-        const target = src[name_start(src, slip.scan.prev.start)..slip.scan.prev.end];
-        const with = try arena.print("= {s} {s}", .{ target, op });
-        return fixed(
-            slip,
-            at.start,
-            at.end + 1,
-            with,
-            try arena.print(
-                "line {d}: Lua has no {s}=: write {s} = {s} {s} {s}",
-                .{ at.line, op, target, target, op, try operand_after(arena, src, at.end + 1) },
-            ),
-        );
-    }
-    // In Lua 5.4, single '&' and '|' are valid bitwise operators, so the syntax error lands
-    // on the second byte of '&&' or '||'.
-    if (at.kind == ch('&') and slip.scan.prev.kind == ch('&') and
-        slip.scan.prev.end == at.start)
-    {
-        return fixed(
-            slip,
-            slip.scan.prev.start,
-            at.end,
-            " and ",
-            try arena.print(
-                "line {d}: && is and in Lua: {s} and {s}",
-                .{
-                    at.line,
-                    try operand_before(arena, src, slip.scan.prev.start),
-                    try operand_after(arena, src, at.end),
-                },
-            ),
-        );
-    }
-    if (at.kind == ch('|') and slip.scan.prev.kind == ch('|') and
-        slip.scan.prev.end == at.start)
-    {
-        return fixed(
-            slip,
-            slip.scan.prev.start,
-            at.end,
-            " or ",
-            try arena.print(
-                "line {d}: || is or in Lua: {s} or {s}",
-                .{
-                    at.line,
-                    try operand_before(arena, src, slip.scan.prev.start),
-                    try operand_after(arena, src, at.end),
-                },
-            ),
-        );
-    }
-    if (at.kind == ch('=')) {
-        const condition = std.mem.find(u8, slip.message, "'then' expected") != null or std.mem.find(
-            u8,
-            slip.message,
-            "'do' expected",
-        ) != null;
-        if (!condition) return null;
-        return fixed(
-            slip,
-            at.start,
-            at.end,
-            "==",
-            try arena.print(
-                "line {d}: = assigns; a comparison takes ==: {s} == {s}",
-                .{ at.line, before, try operand_after(arena, src, at.end) },
-            ),
-        );
-    }
-    return null;
+    return fixed(
+        slip,
+        at.start,
+        at.end,
+        "==",
+        try arena.print(
+            "line {d}: = assigns; a comparison takes ==: {s} == {s}",
+            .{ at.line, before, try operand_after(arena, src, at.end) },
+        ),
+    );
 }
 
 /// Two fields or arguments with no ',' between them.
@@ -585,15 +503,6 @@ fn line_end(src: []const u8, from: usize) usize {
 fn item_end(src: []const u8, from: usize) usize {
     const e = std.mem.findAny(u8, src[from..], ",;})\n") orelse return src.len;
     return from + e;
-}
-
-/// The operand immediately before `end` on its line.
-fn operand_before(arena: Allocator, src: []const u8, end: usize) Allocator.Error![]const u8 {
-    var j = end;
-    while (j > 0 and (src[j - 1] == ' ' or src[j - 1] == '\t')) j -= 1;
-    var i = j;
-    while (i > 0 and std.mem.findScalar(u8, " \t\n,;({[", src[i - 1]) == null) i -= 1;
-    return show(arena, src[i..j]);
 }
 
 /// The operand that follows `from` on its line, up to the next space, bracket or separator.
@@ -913,9 +822,6 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
                 ") after \"a\", write text(\"a\")",
         },
         // operators of other languages
-        .{ "if a != b then end", "line 1: != is ~= in Lua: a ~= b" },
-        .{ "if !a then end", "line 1: Lua has no !: write not a" },
-        .{ "local n = 0\nn += 1", "line 2: Lua has no +=: write n = n + 1" },
         .{ "if a = 1 then end", "line 1: = assigns; a comparison takes ==: a == 1" },
         .{ "x = \"abc\ndef\"", "line 1: a quoted string ends at its line" },
         // no proven fix: no hint
@@ -924,8 +830,6 @@ test "codemode slip: each slip gets its fix; an error the fix does not prove get
         .{ "for i = 1 do end", "" },
         .{ "x = [[a]]\ny = 1 +\nz = t[a[1]]", "" },
         .{ "x = [=[a]=]\ny = 1 +\nz = [=[b]=]", "" },
-        .{ "if a && b then end", "line 1: && is and in Lua: a and b" },
-        .{ "if a || b then end", "line 1: || is or in Lua: a or b" },
         .{
             "local p = \"\\d+\"",
             "line 1: invalid backslash escape in quoted string; " ++

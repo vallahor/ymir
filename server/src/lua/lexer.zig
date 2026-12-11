@@ -78,6 +78,12 @@ pub const Tk = enum(u16) {
     shl,
     shr,
     dbcolon,
+    add_assign,
+    sub_assign,
+    mul_assign,
+    div_assign,
+    mod_assign,
+    concat_assign,
     eos,
     float,
     int,
@@ -95,12 +101,13 @@ pub inline fn ch(c: u8) Tk {
 
 /// llex.c luaX_tokens, ORDER RESERVED.
 const TOKEN_TEXT = [_][]const u8{
-    "and",    "break",    "do",     "else",   "elseif", "end",      "false",
-    "for",    "function", "goto",   "if",     "in",     "local",    "nil",
-    "not",    "or",       "repeat", "return", "then",   "true",     "until",
-    "while",  "//",       "..",     "...",    "==",     ">=",       "<=",
-    "~=",     "<<",       ">>",     "::",     "<eof>",  "<number>", "<integer>",
-    "<name>", "<string>",
+    "and",      "break",    "do",     "else",   "elseif",   "end",       "false",
+    "for",      "function", "goto",   "if",     "in",       "local",     "nil",
+    "not",      "or",       "repeat", "return", "then",     "true",      "until",
+    "while",    "//",       "..",     "...",    "==",       ">=",        "<=",
+    "~=",       "<<",       ">>",     "::",     "+=",       "-=",        "*=",
+    "/=",       "%=",       "..=",    "<eof>",  "<number>", "<integer>", "<name>",
+    "<string>",
 };
 
 comptime {
@@ -302,7 +309,10 @@ pub fn scan(lx: *Lexer) Fail!Token {
             },
             '-' => {
                 lx.pos += 1;
-                if (lx.cur() != '-') {
+                if (lx.cur() == '=') {
+                    lx.pos += 1;
+                    t.kind = .sub_assign;
+                } else if (lx.cur() != '-') {
                     t.kind = ch('-');
                 } else {
                     lx.pos += 1;
@@ -359,8 +369,25 @@ pub fn scan(lx: *Lexer) Fail!Token {
                     t.kind = .shr;
                 }
             },
-            '/' => t.kind = lx.two(ch('/'), '/', .idiv),
+            '+' => t.kind = lx.two(ch('+'), '=', .add_assign),
+            '*' => t.kind = lx.two(ch('*'), '=', .mul_assign),
+            '%' => t.kind = lx.two(ch('%'), '=', .mod_assign),
+            '/' => {
+                lx.pos += 1;
+                t.kind = ch('/');
+                const c2 = lx.cur();
+                if (c2 == '/') {
+                    lx.pos += 1;
+                    t.kind = .idiv;
+                } else if (c2 == '=') {
+                    lx.pos += 1;
+                    t.kind = .div_assign;
+                }
+            },
             '~' => t.kind = lx.two(ch('~'), '=', .ne),
+            '!' => t.kind = lx.two(.kw_not, '=', .ne),
+            '&' => t.kind = lx.two(ch('&'), '&', .kw_and),
+            '|' => t.kind = lx.two(ch('|'), '|', .kw_or),
             ':' => t.kind = lx.two(ch(':'), ':', .dbcolon),
             '"', '\'' => {
                 try lx.read_string(&t, @intCast(c));
@@ -371,9 +398,13 @@ pub fn scan(lx: *Lexer) Fail!Token {
                 if (lx.cur() == '.') {
                     lx.pos += 1;
                     t.kind = .concat;
-                    if (lx.cur() == '.') {
+                    const c2 = lx.cur();
+                    if (c2 == '.') {
                         lx.pos += 1;
                         t.kind = .dots;
+                    } else if (c2 == '=') {
+                        lx.pos += 1;
+                        t.kind = .concat_assign;
                     }
                 } else if (!is_class(lx.cur(), CC_DIGIT)) {
                     t.kind = ch('.');
