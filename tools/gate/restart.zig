@@ -48,6 +48,12 @@ const STOP_POLL_MAX: u32 = STOP_TIMEOUT_MS / STOP_POLL_MS;
 const HANDSHAKE_TIMEOUT_MS: u32 = 5_000;
 const APPLY_CHUNK_BYTES: usize = 4096;
 const APPLY_READS_MAX: u32 = 4096;
+/// The GUI's stderr in the state folder: an error return from its main writes the error name
+/// and trace there. The run before it is in `gui.log.1`.
+const GUI_LOG_NAME = "gui.log";
+const GUI_LOG_PREVIOUS_NAME = "gui.log.1";
+/// `gui.log.1` keeps at most this tail of the last run: the end holds the cause of an exit.
+const GUI_LOG_BYTES_MAX: u32 = 1 << 20;
 
 const Mode = enum {
     restart,
@@ -357,7 +363,12 @@ fn run_apply(
 
     if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
         const launch_cwd = if (options.launch_cwd.len > 0) options.launch_cwd else options.state;
-        try spawn_gui_detached(io, output, gui_bin, launch_cwd, &child_env);
+        try spawn_gui_detached(arena, io, output, .{
+            .gui_bin = gui_bin,
+            .launch_cwd = launch_cwd,
+            .state = options.state,
+            .environ = &child_env,
+        });
         try say(output, true, "started {s}", .{gui_bin});
     } else {
         try say(
@@ -444,24 +455,68 @@ fn ignore_hangup_and_pipe() void {
     std.posix.sigaction(.PIPE, &action, null);
 }
 
-fn spawn_gui_detached(
-    io: Io,
-    output: common.Output,
+const GuiLaunch = struct {
     gui_bin: []const u8,
     launch_cwd: []const u8,
+    state: []const u8,
     environ: *const std.process.Environ.Map,
+};
+
+fn spawn_gui_detached(
+    arena: Allocator,
+    io: Io,
+    output: common.Output,
+    launch: GuiLaunch,
 ) RestartError!void {
+    var state = Io.Dir.cwd().openDir(io, launch.state, .{}) catch |err|
+        return fatal(output, "{s}: {t}", .{ launch.state, err });
+    defer state.close(io);
+    const log = open_gui_log(arena, io, state) catch |err|
+        return fatal(output, "{s}/{s}: {t}", .{ launch.state, GUI_LOG_NAME, err });
+    defer log.close(io);
     const hidden: StdHandlesHidden = .hide();
     defer hidden.restore();
     _ = std.process.spawn(io, .{
-        .argv = &.{gui_bin},
-        .cwd = .{ .path = launch_cwd },
-        .environ_map = environ,
+        .argv = &.{launch.gui_bin},
+        .cwd = .{ .path = launch.launch_cwd },
+        .environ_map = launch.environ,
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .{ .file = log },
         .pgid = if (builtin.os.tag == .windows) null else 0,
-    }) catch |err| return fatal(output, "cannot start GUI {s}: {t}", .{ gui_bin, err });
+    }) catch |err| return fatal(output, "cannot start GUI {s}: {t}", .{ launch.gui_bin, err });
+}
+
+const GuiLogError = Io.File.OpenError || Io.File.LengthError || Io.File.ReadPositionalError ||
+    Io.Dir.RenameError || Io.File.Writer.Error || Allocator.Error;
+
+/// Opens an empty `gui.log` for a new GUI run. The last run's log becomes `gui.log.1`, cut to its
+/// last `GUI_LOG_BYTES_MAX` bytes, so the logs of ended runs stay bounded.
+fn open_gui_log(arena: Allocator, io: Io, state: Io.Dir) GuiLogError!Io.File {
+    try rotate_gui_log(arena, io, state);
+    return state.createFile(io, GUI_LOG_NAME, .{ .truncate = true });
+}
+
+fn rotate_gui_log(arena: Allocator, io: Io, state: Io.Dir) GuiLogError!void {
+    const last = state.openFile(io, GUI_LOG_NAME, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => |other| return other,
+    };
+    const size = last.length(io) catch |err| {
+        last.close(io);
+        return err;
+    };
+    if (size <= GUI_LOG_BYTES_MAX) {
+        // Closed first: Windows refuses to rename an open file.
+        last.close(io);
+        return state.rename(GUI_LOG_NAME, state, GUI_LOG_PREVIOUS_NAME, io);
+    }
+    defer last.close(io);
+    const tail = try arena.alloc(u8, GUI_LOG_BYTES_MAX);
+    const count = try last.readPositionalAll(io, tail, size - GUI_LOG_BYTES_MAX);
+    const previous = try state.createFile(io, GUI_LOG_PREVIOUS_NAME, .{ .truncate = true });
+    defer previous.close(io);
+    try previous.writeStreamingAll(io, tail[0..count]);
 }
 
 const StopOutcome = enum {
@@ -1110,4 +1165,40 @@ test "restart: stop_running_host reports not_running on an empty state folder" {
 
     const outcome = try stop_running_host(arena, io, output, root, false);
     try testing.expectEqual(StopOutcome.not_running, outcome);
+}
+
+test "restart: the GUI log starts empty and keeps the bounded tail of the last run" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The last run wrote more than the bound; its end holds the error of its exit.
+    const ending = "error: WindowLost\n";
+    const big = try arena.alloc(u8, GUI_LOG_BYTES_MAX + 64);
+    @memset(big[0..64], 'x');
+    @memset(big[64..], 'y');
+    @memcpy(big[big.len - ending.len ..], ending);
+    try tmp.dir.writeFile(io, .{ .sub_path = GUI_LOG_NAME, .data = big });
+
+    const log = try open_gui_log(arena, io, tmp.dir);
+    try log.writeStreamingAll(io, "run 2\n");
+    log.close(io);
+    const previous = try tmp.dir.readFileAlloc(io, GUI_LOG_PREVIOUS_NAME, arena, .unlimited);
+    try testing.expectEqual(GUI_LOG_BYTES_MAX, previous.len);
+    try testing.expect(std.mem.endsWith(u8, previous, ending));
+    try testing.expectEqual(null, std.mem.findScalar(u8, previous, 'x'));
+    const current = try tmp.dir.readFileAlloc(io, GUI_LOG_NAME, arena, .unlimited);
+    try testing.expectEqualStrings("run 2\n", current);
+
+    // A log under the bound moves whole; the new one is empty.
+    const again = try open_gui_log(arena, io, tmp.dir);
+    again.close(io);
+    const moved = try tmp.dir.readFileAlloc(io, GUI_LOG_PREVIOUS_NAME, arena, .unlimited);
+    try testing.expectEqualStrings("run 2\n", moved);
+    const fresh = try tmp.dir.readFileAlloc(io, GUI_LOG_NAME, arena, .unlimited);
+    try testing.expectEqual(0, fresh.len);
 }
