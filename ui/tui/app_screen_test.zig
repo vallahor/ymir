@@ -21,6 +21,8 @@ const READ_BYTES_MAX = 64 << 10;
 /// The reads of one pump: the program writes less than this many full chunks between polls.
 const READS_MAX = 64;
 const TAIL_BYTES_MAX = 256;
+/// The bytes of an OSC 52 sequence a test keeps.
+const CLIPBOARD_SEEN_BYTES_MAX = 1024;
 const PATH_BYTES_MAX = 1024;
 /// TIOCSCTTY: the std constants of macOS do not have it.
 const SET_CONTROLLING_TERMINAL: u32 = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
@@ -190,6 +192,9 @@ const Screen = struct {
     tail_len: usize = 0,
     /// Every byte the program wrote so far.
     bytes_read: u64 = 0,
+    /// The last OSC 52 sequence the program wrote, whole, up to its ST.
+    clipboard_bytes: [CLIPBOARD_SEEN_BYTES_MAX]u8 = undefined,
+    clipboard_len: usize = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -204,7 +209,21 @@ const Screen = struct {
             var parts = std.mem.splitScalar(u8, bytes, 0x18);
             while (parts.next()) |part| stream.nextSlice(part);
             screen.keep_tail(bytes);
+            screen.keep_clipboard(bytes);
         }
+    }
+
+    /// Keeps an OSC 52 sequence of `bytes`: the frame that follows it may leave the tail.
+    fn keep_clipboard(screen: *Screen, bytes: []const u8) void {
+        const start = std.mem.find(u8, bytes, "\x1b]52;") orelse return;
+        const end = if (std.mem.findPos(u8, bytes, start, "\x1b\\")) |at| at + 2 else bytes.len;
+        const length = @min(end - start, CLIPBOARD_SEEN_BYTES_MAX);
+        @memcpy(screen.clipboard_bytes[0..length], bytes[start..][0..length]);
+        screen.clipboard_len = length;
+    }
+
+    fn clipboard(screen: *const Screen) []const u8 {
+        return screen.clipboard_bytes[0..screen.clipboard_len];
     }
 
     fn keep_tail(screen: *Screen, bytes: []const u8) void {
@@ -1515,7 +1534,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 12");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 16");
 
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
@@ -3513,5 +3532,93 @@ test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.c
     try rig.wait_gone("Esc to interrupt");
     const idle = RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n";
     try testing.expectEqualStrings(idle, try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW));
+    try rig.quit();
+}
+
+/// The popup row of `/na`: the one built-in that matches, chosen.
+const SLASH_NAME_GRID = "> /name       Rename the session: /name <title>\n";
+/// The popup row of `/relo`: the server command only; the TUI has no `/reload`.
+const SLASH_RELOAD_GRID = "> /reload_settings  read settings and skills again\n";
+const SLASH_SESSION_NOTICE = "Session s_req · 0 turns · 85000 context tokens · $0.13";
+const SLASH_REPLY = "The build is green.";
+const SLASH_REPLY_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":3,\"type\":\"item.completed\",\"data\":{" ++
+    "\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"" ++ SLASH_REPLY ++ "\"}}}}\n";
+
+/// The row that shows `needle`, with trailing spaces cut. `needle` has no space: a blank
+/// cell may hold no codepoint.
+fn row_of(rig: *RequestRig, needle: []const u8) ![]const u8 {
+    const at = vt_find_ascii(&rig.screen.terminal, needle) orelse return error.RowNotSeen;
+    return rig.card_rows(at.y, at.y);
+}
+
+test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // The popup lists the built-ins the host serves: 10 of 15, with 5 server commands and
+    // 1 skill. No `/compact`, `/export`, `/undo`, `/login` or `/logout` on this host.
+    try write_all(master, "/");
+    try rig.wait_for("1-8 of 16");
+    try write_all(master, "na");
+    try expect_prompt(&rig, "/na");
+    try rig.wait_gone("/help");
+    try testing.expectEqualStrings(SLASH_NAME_GRID, try row_of(&rig, "Rename"));
+    // Tab completes a command that takes an argument with a space after it.
+    try write_all(master, "\t");
+    try rig.wait_gone("Rename the session");
+    try expect_prompt(&rig, "/name");
+    try write_all(master, "Renamed\r");
+    const update = try request(rig.peer, arena, .@"session/update");
+    try testing.expectEqualStrings(REQUEST_SESSION, update.params.object.get("session").?.string);
+    try testing.expectEqualStrings("Renamed", update.params.object.get("title").?.string);
+    try respond(rig.peer, update.id, "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
+        "\",\"title\":\"Renamed\",\"status\":\"idle\",\"last_seq\":2},\"seq\":2}");
+    try rig.wait_for("Session title: Renamed");
+    try expect_prompt(&rig, "");
+
+    // /session shows the id and the totals of `session/stats` as a notice.
+    try write_all(master, "/session\r");
+    try exchange(rig.peer, arena, .@"session/stats", STATS);
+    try rig.wait_for(SLASH_SESSION_NOTICE);
+    try testing.expectEqualStrings(SLASH_SESSION_NOTICE ++ "\n", try row_of(&rig, "s_req"));
+
+    // /copy puts the last reply on the clipboard with OSC 52.
+    try send(rig.peer, SLASH_REPLY_EVENT);
+    try rig.wait_for(SLASH_REPLY);
+    try write_all(master, "/copy\r");
+    try rig.wait_for("Copied the last reply");
+    var encoded: [std.base64.standard.Encoder.calcSize(SLASH_REPLY.len)]u8 = undefined;
+    const osc = try std.mem.concat(arena, u8, &.{
+        "\x1b]52;c;",
+        std.base64.standard.Encoder.encode(&encoded, SLASH_REPLY),
+        "\x1b\\",
+    });
+    try testing.expectEqualStrings(osc, rig.screen.clipboard());
+
+    // No `/reload` built-in: the host has no method for it, so only its own command shows.
+    try write_all(master, "/relo");
+    try expect_prompt(&rig, "/relo");
+    try rig.wait_gone("/help");
+    try testing.expectEqualStrings(SLASH_RELOAD_GRID, try row_of(&rig, "skills"));
+    try write_all(master, "\x15");
+    try rig.wait_gone("read settings and skills again");
+
+    // /skill:<name> turns the skill on with `skills/set`.
+    try write_all(master, "/zig");
+    try rig.wait_for("/skill:zig-lang");
+    try write_all(master, "\r");
+    const skill = try request(rig.peer, arena, .@"skills/set");
+    try testing.expectEqualStrings("zig-lang", skill.params.object.get("name").?.string);
+    try testing.expect(skill.params.object.get("on").?.bool);
+    try respond(rig.peer, skill.id, "{\"seq\":4}");
+    try rig.wait_for("Skill zig-lang: on");
     try rig.quit();
 }

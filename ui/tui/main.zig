@@ -485,6 +485,7 @@ fn app_loop(
                     return .quit;
                 },
                 .edit_externally => try edit_externally(renderer, app, client.io, arena, external),
+                .copy_reply => if (app.last_reply()) |reply| renderer.clipboard_set(reply),
             }
         }
         events.clear();

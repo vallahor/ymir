@@ -553,6 +553,116 @@ test "tui session: resume picker hides 0-turn and child sessions, filters, renam
     try testing.expectEqual(ResumePicker.Action.exit, exit_action);
 }
 
+/// The built-in slash commands, in the order the popup lists them.
+pub const Command = enum {
+    help,
+    resume_session,
+    new,
+    settings,
+    compact,
+    name,
+    session,
+    mode,
+    @"export",
+    copy,
+    undo,
+    login,
+    logout,
+    hotkeys,
+    quit,
+
+    /// What a command takes after its name.
+    pub const Argument = enum { none, required, optional };
+
+    pub const Info = struct {
+        name: []const u8,
+        description: []const u8,
+        /// The wire method the command needs; the popup leaves the command out without it.
+        method: ?wire.Method = null,
+        argument: Argument = .none,
+    };
+
+    const INFOS: std.EnumArray(Command, Info) = .init(.{
+        .help = .{ .name = "/help", .description = "Show key bindings and commands" },
+        .resume_session = .{
+            .name = "/resume",
+            .description = "Browse and resume a previous session",
+            .method = .@"project/sessions",
+        },
+        .new = .{
+            .name = "/new",
+            .description = "Start a new session",
+            .method = .@"session/create",
+        },
+        .settings = .{
+            .name = "/settings",
+            .description = "Change model, effort, and access mode",
+            .method = .@"model/list",
+        },
+        .compact = .{
+            .name = "/compact",
+            .description = "Compact conversation context",
+            .method = .@"context/compact",
+        },
+        .name = .{
+            .name = "/name",
+            .description = "Rename the session: /name <title>",
+            .method = .@"session/update",
+            .argument = .required,
+        },
+        .session = .{
+            .name = "/session",
+            .description = "Show the session id and totals",
+            .method = .@"session/stats",
+        },
+        .mode = .{
+            .name = "/mode",
+            .description = "Set the access mode: /mode <mode>",
+            .method = .@"settings/write",
+            .argument = .optional,
+        },
+        .@"export" = .{
+            .name = "/export",
+            .description = "Write the session to a file",
+            .method = .@"session/export",
+        },
+        .copy = .{ .name = "/copy", .description = "Copy the last reply to the clipboard" },
+        .undo = .{
+            .name = "/undo",
+            .description = "Undo the file changes of the last turn",
+            .method = .@"files/undo",
+        },
+        .login = .{
+            .name = "/login",
+            .description = "Sign in to the provider of the model",
+            .method = .@"x-ymir/providers/signin",
+        },
+        .logout = .{
+            .name = "/logout",
+            .description = "Sign out of the provider of the model",
+            .method = .@"x-ymir/providers/signin",
+        },
+        .hotkeys = .{ .name = "/hotkeys", .description = "Show the key bindings" },
+        .quit = .{ .name = "/quit", .description = "Exit ymir-tui" },
+    });
+
+    const BY_NAME: std.StaticStringMap(Command) = .initComptime(pairs: {
+        const values = std.enums.values(Command);
+        var list: [values.len]struct { []const u8, Command } = undefined;
+        for (values, &list) |command, *pair| pair.* = .{ INFOS.get(command).name, command };
+        break :pairs list;
+    });
+
+    pub fn info(command: Command) Info {
+        return INFOS.get(command);
+    }
+
+    /// The command of a typed name such as `/name`; null for any other text.
+    pub fn parse(name: []const u8) ?Command {
+        return BY_NAME.get(name);
+    }
+};
+
 /// Inline fuzzy-filtered slash command popup hydrated from `commands/list` plus working built-ins.
 pub const CommandPopup = struct {
     pub const ENTRIES_MAX: u32 = 512;
@@ -569,6 +679,8 @@ pub const CommandPopup = struct {
         name: []const u8,
         description: []const u8,
         source: Source,
+        /// The built-in command of a `.builtin` entry.
+        command: ?Command = null,
         skill_name: []const u8 = "",
         skill_on: bool = false,
     };
@@ -578,41 +690,12 @@ pub const CommandPopup = struct {
         score: i32,
     };
 
-    /// Working built-in TUI commands; later slices register their own entries here.
-    pub const BUILTINS = [_]Entry{
-        .{
-            .name = "/help",
-            .description = "Show key bindings and commands",
-            .source = .builtin,
-        },
-        .{
-            .name = "/resume",
-            .description = "Browse and resume a previous session",
-            .source = .builtin,
-        },
-        .{
-            .name = "/new",
-            .description = "Start a new session",
-            .source = .builtin,
-        },
-        .{
-            .name = "/settings",
-            .description = "Change model, effort, and access mode",
-            .source = .builtin,
-        },
-        .{
-            .name = "/compact",
-            .description = "Compact conversation context",
-            .source = .builtin,
-        },
-        .{
-            .name = "/quit",
-            .description = "Exit ymir-tui",
-            .source = .builtin,
-        },
-    };
+    const COMMANDS_COUNT = std.enums.values(Command).len;
 
     arena: std.heap.ArenaAllocator,
+    /// The built-ins whose wire method the host serves, in the order of `Command`.
+    builtins: [COMMANDS_COUNT]Entry = undefined,
+    builtin_count: u8 = 0,
     remote: std.ArrayList(Entry) = .empty,
     matches: std.ArrayList(Match) = .empty,
     open: bool = false,
@@ -623,7 +706,30 @@ pub const CommandPopup = struct {
     query_len: u16 = 0,
 
     pub fn init(gpa: Allocator) CommandPopup {
-        return .{ .arena = .init(gpa) };
+        var popup: CommandPopup = .{ .arena = .init(gpa) };
+        popup.set_served(.full);
+        return popup;
+    }
+
+    /// Lists the built-ins that need no method or a method in `served`.
+    pub fn set_served(popup: *CommandPopup, served: std.EnumSet(wire.Method)) void {
+        popup.builtin_count = 0;
+        for (std.enums.values(Command)) |command| {
+            const info = command.info();
+            if (info.method) |method| {
+                if (!served.contains(method)) continue;
+            }
+            popup.builtins[popup.builtin_count] = .{
+                .name = info.name,
+                .description = info.description,
+                .source = .builtin,
+                .command = command,
+            };
+            popup.builtin_count += 1;
+        }
+        popup.matches.clearRetainingCapacity();
+        popup.selected = 0;
+        popup.scroll = 0;
     }
 
     pub fn deinit(popup: *CommandPopup) void {
@@ -646,17 +752,18 @@ pub const CommandPopup = struct {
     }
 
     pub fn total_count(popup: *const CommandPopup) u32 {
-        return @intCast(BUILTINS.len + popup.remote.items.len);
+        return @intCast(popup.builtin_count + popup.remote.items.len);
     }
 
     pub fn entry_at(popup: *const CommandPopup, index: u32) *const Entry {
-        if (index < BUILTINS.len) return &BUILTINS[index];
-        return &popup.remote.items[index - BUILTINS.len];
+        if (index < popup.builtin_count) return &popup.builtins[index];
+        return &popup.remote.items[index - popup.builtin_count];
     }
 
+    /// A built-in name, listed or not, or a listed server command or skill.
     fn contains_name(popup: *const CommandPopup, name: []const u8) bool {
-        for (BUILTINS) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
+        for (std.enums.values(Command)) |command| {
+            if (std.ascii.eqlIgnoreCase(command.info().name, name)) return true;
         }
         for (popup.remote.items) |entry| {
             if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
@@ -1055,6 +1162,10 @@ pub const HelpOverlay = struct {
 test "tui u1: command popup merges builtins, server commands, skills, and fuzzy ranks" {
     var cmd = CommandPopup.init(testing.allocator);
     defer cmd.deinit();
+    // A host with no method for the built-ins: only the ones that need none show.
+    cmd.set_served(.empty);
+    try testing.expectEqual(@as(u32, 4), cmd.total_count());
+    cmd.set_served(.initMany(&.{ .@"project/sessions", .@"session/create", .@"model/list" }));
 
     try cmd.set_remote(.{
         .commands = &.{
@@ -1066,18 +1177,18 @@ test "tui u1: command popup merges builtins, server commands, skills, and fuzzy 
             .{ .name = "zig-lang", .description = "Zig 0.17.1 guidance", .on = false },
         },
     });
-    // 6 builtins + 2 unique server commands + 1 skill = 9 total.
-    try testing.expectEqual(@as(u32, 9), cmd.total_count());
+    // 7 builtins + 2 unique server commands + 1 skill = 10 total.
+    try testing.expectEqual(@as(u32, 10), cmd.total_count());
 
     try cmd.sync_editor("/");
     try testing.expect(cmd.open);
-    try testing.expectEqual(@as(u32, 9), cmd.match_count());
+    try testing.expectEqual(@as(u32, 10), cmd.match_count());
     try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
 
     // Move down past visible window (8 rows) scrolls window smoothly.
-    for (0..8) |_| cmd.move_down();
-    try testing.expectEqual(@as(u32, 8), cmd.selected);
-    try testing.expectEqual(@as(u32, 1), cmd.scroll);
+    for (0..9) |_| cmd.move_down();
+    try testing.expectEqual(@as(u32, 9), cmd.selected);
+    try testing.expectEqual(@as(u32, 2), cmd.scroll);
     try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
 
     // Fuzzy query "he" ranks /help first.
