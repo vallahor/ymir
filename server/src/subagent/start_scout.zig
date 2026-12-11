@@ -1373,7 +1373,12 @@ test "start_scout: foreign scout handle, repo virtual handle, and spec_json path
     const repo_res = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = repo_req });
     errdefer std.debug.print("{s}\n", .{repo_res.text});
     try std.testing.expect(!repo_res.failed);
-    const repo_packets = try std.json.parseFromSliceLeaky([]const Packet, arena, repo_res.text, .{});
+    const repo_packets = try std.json.parseFromSliceLeaky(
+        []const Packet,
+        arena,
+        repo_res.text,
+        .{},
+    );
     try std.testing.expectEqual(1, repo_packets.len);
     try std.testing.expectEqualStrings("q9-rr", repo_packets[0].clone.short);
     try std.testing.expectEqualStrings("src/a.zig", repo_packets[0].clone.files[0].path);
@@ -1448,10 +1453,24 @@ test "start_scout: a clone with more paths than the start budget keeps the paths
     defer handles.deinit();
     var paths: [200][]const u8 = undefined;
     for (&paths, 0..) |*path, index| {
-        path.* = try arena.print("src/module_{d:0>3}/some_long_file_name_{d:0>3}.zig", .{ index, index });
+        path.* = try arena.print(
+            "src/module_{d:0>3}/some_long_file_name_{d:0>3}.zig",
+            .{ index, index },
+        );
     }
     const text = "summary: commits (200 rows, qid=q1-wide)\nshown: all\n";
-    _ = try handles.save_with_id("q1-wide", .git, "{\"from\":\"commits\"}", text, "{}", 0, 200, 200, false, &paths);
+    _ = try handles.save_with_id(
+        "q1-wide",
+        .git,
+        "{\"from\":\"commits\"}",
+        text,
+        "{}",
+        0,
+        200,
+        200,
+        false,
+        &paths,
+    );
     const ctx: Context = .{ .scout = &sender, .gate = .none, .query_handles = &handles };
     const req = try std.json.parseFromSliceLeaky(Value, arena, "[{\"clone\":\"q1-wide\"}]", .{});
 
