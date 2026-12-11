@@ -4787,18 +4787,17 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         try testing.expect(cat.find("wait") != null);
     }
 
-    // Subagent, reviewer and specialist are refused agent starts at runtime.
+    // Subagent, reviewer and specialist may ask agent.oracle, while agent.summarize is refused.
     for ([_]run_module.Role{ .subagent, .reviewer, .specialist }) |role| {
         var rig: Rig = undefined;
         try rig.init();
         defer rig.deinit();
         rig.coordinator.caller.role = role;
         rig.coordinator.caller.id = "yw_child";
-        const oracle = try rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
-        try testing.expectEqualStrings(
-            "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
-            oracle.text,
-        );
+        rig.direct.end = .{ .done = "consultant reply" };
+        const oracle = try rig.go("return agent.oracle{question='q'}");
+        try testing.expect(!oracle.failed);
+        try testing.expect(std.mem.startsWith(u8, oracle.text, "consultant reply\n\n[consultant "));
         const sum = try rig.go("return select(2, pcall(agent.summarize, {of='session'}))");
         try testing.expectEqualStrings(
             "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",

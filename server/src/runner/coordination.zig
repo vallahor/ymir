@@ -444,20 +444,11 @@ fn owner_helper_call(
         .msg => coordination.msg(arena, args_json),
         .subagent => coordination.subagent(arena, args_json),
         .agent => coordination.agent_call(arena, args_json, stop),
-        .subagent_wait => wait_call: {
-            coordination.coordinator.may_call(arena, .wait) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Refused => break :wait_call .{
-                    .text = coordination.coordinator.last_refusal,
-                    .failed = true,
-                },
-            };
-            break :wait_call coordination.wait_subagents(arena, args_json, stop);
-        },
-        .subagent_cancel => coordination.subagent_cancel(arena, args_json),
-        .subagent_handoff => coordination.subagent_handoff(arena, args_json),
         .subagent_list,
         .subagent_status,
+        .subagent_cancel,
+        .subagent_wait,
+        .subagent_handoff,
         .subagent_cleanup,
         => manage: {
             coordination.coordinator.may_call(arena, .subagent_manage) catch |err| switch (err) {
@@ -475,6 +466,9 @@ fn owner_helper_call(
                     args_json,
                 ),
                 .subagent_status => coordination.subagent_status(arena, args_json),
+                .subagent_cancel => coordination.subagent_cancel(arena, args_json),
+                .subagent_wait => coordination.wait_subagents(arena, args_json, stop),
+                .subagent_handoff => coordination.subagent_handoff(arena, args_json),
                 .subagent_cleanup => coordination.subagent_cleanup(arena, args_json),
                 else => unreachable,
             };
@@ -1578,7 +1572,7 @@ fn native_agent_status(
 }
 
 /// agent.*{...}: delegates all actions to `Coordinator.Name.agent`, applying plan/step binding
-/// only after route admission and wrapping `Started` details.
+/// for summarize/orchestrator starts and wrapping `Started` details.
 fn agent_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -1609,10 +1603,7 @@ fn agent_call(
             } else "";
             const action = subagent_module.AgentAction.parse(action_str) catch null;
             const is_subagent_start = action == .summarize or action == .orchestrator;
-            if (step_num != 0 and
-                is_subagent_start and
-                route.allowed(coordination.coordinator.caller.role, .agent_start))
-            {
+            if (step_num != 0 and is_subagent_start) {
                 coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
             if (obj.swapRemove("plan")) {
@@ -25805,6 +25796,11 @@ test "runner coordination: S6 subagent.handoff reads packet and enforces C14 lim
             &stop,
         );
         try testing.expect(res.failed);
+        const want = try route.text(arena, .limit_main_only, .{
+            .role = role,
+            .call = .subagent_manage,
+        });
+        try testing.expectEqualStrings(want, res.text);
         try testing.expectEqualStrings(
             "subagent.handoff: only main sets the tree limit; ask your parent with msg{call=true}.",
             res.text,

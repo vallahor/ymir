@@ -358,8 +358,8 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
         try testing.expectEqualStrings("No subagents match.", status.text);
     }
 
-    // Main-role agent.summarize and agent.orchestrator with step= keep "subagent failed: <err>"
-    // when use_plan fails; a non-starter role hits route refusal before use_plan runs.
+    // agent.summarize and agent.orchestrator with step= run use_plan for every role and keep
+    // "subagent failed: <err>" on error; without step=, a non-starter hits the route refusal.
     {
         var clock: clock_module.FakeClock = .{};
         var coordination: Coordination = undefined;
@@ -396,11 +396,22 @@ test "route: helper_call admits wait, list, agent.status and pins use_plan failu
 
         coordination.coordinator.caller.role = .subagent;
         coordination.coordinator.caller.id = "yw_sub";
-        const sub_res = try helpers.call(
+        const sub_plan_err = try helpers.call(
             helpers.context,
             arena,
             .agent,
             "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(sub_plan_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", sub_plan_err.text);
+
+        const sub_res = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"summarize\",\"of\":\"session\"}",
             &stop,
             null,
         );

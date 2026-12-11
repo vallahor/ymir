@@ -922,20 +922,6 @@ fn agent_dispatch(
                 "consult: {s} has been removed with subagent budgets",
                 .{key},
             );
-            if (route_module.check(coordinator.caller.role, .agent_start)) |refusal| {
-                const why: []const u8 = switch (refusal) {
-                    .consultant_starts_nothing => "consult: a consultant asks no consultant " ++
-                        "(no recursion)",
-                    .oracle_starts_nothing => "consult: an oracle only answers the " ++
-                        "subagents' calls",
-                    else => try route_module.text(arena, refusal, .{
-                        .role = coordinator.caller.role,
-                        .call = .agent_start,
-                    }),
-                };
-                coordinator.last_refusal = why;
-                return error.Refused;
-            }
             return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
         },
         .summarize => {
@@ -984,6 +970,19 @@ const ConsultArgs = struct {
 /// Starts a read-only consultant run, waits for its end and returns its answer. With
 /// `context=full` the consultant's history is the caller's context, written before the start.
 fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
+    switch (coordinator.caller.role) {
+        .oracle => return coordinator.refuse(
+            arena,
+            "consult: an oracle only answers the subagents' calls",
+            .{},
+        ),
+        .consultant => return coordinator.refuse(
+            arena,
+            "consult: a consultant asks no consultant (no recursion)",
+            .{},
+        ),
+        .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
+    }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
     const mode: ConsultContext = if (args.context.len == 0) .handoff else std.meta.stringToEnum(
@@ -1422,7 +1421,6 @@ fn subagent_start(
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
         .inline_stage => |stage| blk: {
-            try coordinator.may_call(arena, .subagent_inline);
             if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
                 if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
                     break :blk .{
