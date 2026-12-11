@@ -497,10 +497,17 @@ pub fn state(
             &base_mb_h,  &base_lr_h,  &range_a_h, &range_b_h,
             &range_mb_h, &range_lr_h,
         }) |h| _ = try wait_git(Git, git, arena, h);
-        return .{ .refused = try arena.print(
-            "git status failed in {s} (exit {d}): not a git repository?",
-            .{ dir, st.code },
-        ) };
+        return .{ .refused = switch (st.end) {
+            .timed_out => try arena.print(
+                "git status did not end within {d} s in {s} (the machine may be busy): " ++
+                    "no state was read. Run git{{}} again.",
+                .{ @divExact(git_run.TIMEOUT_MS, std.time.ms_per_s), dir },
+            ),
+            .not_started, .exited, .killed => try arena.print(
+                "git status failed in {s} (exit {d}): not a git repository?",
+                .{ dir, st.code },
+            ),
+        } };
     }
     var branch: []const u8 = "";
     var upstream: []const u8 = "";
@@ -1147,12 +1154,14 @@ const FakeGit = struct {
     merge_base: []const u8 = "",
     rev_list: []const u8 = "",
     rev_parse: []const u8 = "",
+    /// The status git does not end within its time limit.
+    status_timed_out: bool = false,
     launches: std.ArrayList(u8) = .empty,
     count: u32 = 0,
     in_flight: u32 = 0,
     max_in_flight: u32 = 0,
 
-    pub const Handle = struct { output: []const u8 };
+    pub const Handle = struct { output: []const u8, timed_out: bool = false };
 
     pub fn start(git: *FakeGit, arena: Allocator, args: []const []const u8) Allocator.Error!Handle {
         git.count += 1;
@@ -1165,6 +1174,7 @@ const FakeGit = struct {
         try git.launches.append(arena, '\n');
         const Sub = enum { status, log, diff, show, @"merge-base", @"rev-list", @"rev-parse" };
         const sub = std.meta.stringToEnum(Sub, args[0]) orelse return .{ .output = "" };
+        if (sub == .status and git.status_timed_out) return .{ .output = "", .timed_out = true };
         return .{ .output = switch (sub) {
             .status => git.status,
             .log => git.log,
@@ -1181,9 +1191,24 @@ const FakeGit = struct {
     pub fn wait(git: *FakeGit, arena: Allocator, h: *Handle) Allocator.Error!git_run.Result {
         _ = arena;
         git.in_flight -= 1;
-        return .{ .output = h.output, .success = true, .code = 0 };
+        if (h.timed_out) return .{ .end = .timed_out };
+        return .{ .output = h.output, .success = true, .code = 0, .end = .exited };
     }
 };
+
+test "git state: a git status past its time limit says so, not that there is no repository" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var git: FakeGit = .{ .status_timed_out = true };
+    const answer = try state(FakeGit, &git, arena, "/repo", .{});
+    try std.testing.expectEqualStrings(
+        "git status did not end within 10 s in /repo (the machine may be busy): " ++
+            "no state was read. Run git{} again.",
+        answer.refused,
+    );
+    try std.testing.expectEqual(@as(u32, 0), git.in_flight);
+}
 
 test "git state: show starts one git show with no textconv and numbers the lines from `from`" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
