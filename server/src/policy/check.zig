@@ -205,6 +205,8 @@ const ToolClass = enum {
     start,
     /// Native `agent` tool (`orchestrator`, `oracle`, `summarize`, `status`).
     agent,
+    /// `http{}`: one net action, the host of its `url` (lowercase, decoded).
+    http,
     /// `workflow`: the verb is the `action` argument (the helpers `workflow.start`, `.run`,
     /// `.resume` and `.patch` give it too). Each verb spawns a workflow run: a start or a run
     /// (an inline one too) spawns a new one, a resume or a patch runs one again (C18).
@@ -265,7 +267,6 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "checkpoint", .free },
     .{ "rewind", .free },
     .{ "decisions", .free },
-    .{ "lsp_status", .free },
     .{ "codemode", .free },
     .{ "read", .read },
     .{ "grep", .read },
@@ -296,6 +297,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "reload_settings", .free },
     .{ "read_link", .free },
     .{ "workflow", .workflow },
+    .{ "http", .http },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -575,7 +577,7 @@ fn coordination_actions(
             _ = std.meta.stringToEnum(WorkflowVerb, word) orelse return;
             try append_spawn(arena, out, .workflow, try runs.caller_model(arena), false, false);
         },
-        .free, .read, .write, .bash, .powershell, .git, .git_op => unreachable,
+        .free, .read, .write, .bash, .powershell, .git, .git_op, .http => unreachable,
     }
 }
 
@@ -876,6 +878,12 @@ pub fn actions_of_bound(
         .git_op => {
             return git_op_actions(arena, policy, &document, &out);
         },
+        .http => {
+            const url = string_member(&document, "url") orelse "";
+            const host = try url_host(arena, url) orelse return .{ .refusal = NO_HOST_REFUSAL };
+            try out.append(arena, .{ .kind = .net, .target = host });
+            return .{ .actions = out.items };
+        },
         .msg,
         .plan,
         .plan_verb,
@@ -916,6 +924,20 @@ pub fn actions_of_bound(
         .rule = "tool",
         .why = try arena.print("the tool {s} has no policy actions, so it is denied", .{tool}),
     } };
+}
+
+const NO_HOST_REFUSAL: Refusal = .{
+    .rule = "arguments",
+    .why = "the url has no host",
+};
+
+/// The host of `url`, lowercase and percent-decoded; null: not a URL with a host.
+fn url_host(arena: std.mem.Allocator, url: []const u8) error{OutOfMemory}!?[]const u8 {
+    const uri = std.Uri.parse(url) catch return null;
+    const component = uri.host orelse return null;
+    const raw = try component.toRawMaybeAlloc(arena);
+    if (raw.len == 0) return null;
+    return try std.ascii.allocLowerString(arena, raw);
 }
 
 const TOO_MANY_ACTIONS: Refusal = .{

@@ -229,6 +229,46 @@ test "Windows review: closed PowerShell rule denies a slash-bearing command" {
     }
 }
 
+test "one check: http is a net action on the URL host; rules and modes decide it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"net evil.example\",\"why\":\"not this host\"}]}"},
+        .{ .home = "/h", .project = "/p", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    policy.mode = .full;
+    const a = arena.allocator();
+    const fetched = try check(a, &policy, .{
+        .tool = "http",
+        .args = "{\"method\":\"GET\"," ++
+            "\"url\":\"https://Blog.Example.com/post?x=1\",\"credentials\":0}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.allow, fetched.decision);
+    try testing.expectEqual(1, fetched.actions.len);
+    try testing.expectEqual(action.Kind.net, fetched.actions[0].kind);
+    try testing.expectEqualStrings("blog.example.com", fetched.actions[0].target);
+    const denied = try check(a, &policy, .{
+        .tool = "http",
+        .args = "{\"method\":\"GET\",\"url\":\"https://evil.example/x\",\"credentials\":0}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.deny, denied.decision);
+    try testing.expect(std.mem.find(u8, denied.text, "not this host") != null);
+    const no_host = try check(a, &policy, .{
+        .tool = "http",
+        .args = "{\"method\":\"GET\",\"url\":\"not a url\",\"credentials\":0}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.deny, no_host.decision);
+    try testing.expect(std.mem.find(u8, no_host.text, "no policy actions") == null);
+    policy.mode = .read_only;
+    const read_only = try check(a, &policy, .{
+        .tool = "http",
+        .args = "{\"method\":\"GET\",\"url\":\"https://blog.example.com/\",\"credentials\":0}",
+    }, .main, .{}, .{});
+    try testing.expectEqual(Decision.deny, read_only.decision);
+}
+
 test "one check: tools become actions, unknown tools are denied" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
