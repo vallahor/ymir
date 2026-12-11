@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const App = @import("app.zig").App;
 const Client = @import("ymir_client").Client;
 const FakeHost = @import("link_test.zig").FakeHost;
+const read_ready = @import("link_test.zig").read_ready;
 const link = @import("link.zig");
 const project: link.Project = .{ .id = "project" };
 const reply = "{\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
@@ -62,7 +63,7 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
     try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
     release.set(io);
     try future.await(io);
-    try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
+    try testing.expect(try read_ready(&app, &client, arena.allocator(), project));
     try testing.expectEqualStrings("late.txt", app.diff.path(0));
 }
 
@@ -136,7 +137,7 @@ test "diff pending: clicking Refresh sends a vcs/diff reload request" {
     try testing.expect(std.mem.find(u8, request_line, "\"method\":\"vcs/diff\"") != null);
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(reply);
-    try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
+    try testing.expect(try read_ready(&app, &client, arena.allocator(), project));
     try testing.expectEqualStrings("late.txt", app.diff.path(0));
 }
 

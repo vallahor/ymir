@@ -6,6 +6,7 @@ const client_file = @import("ymir_client");
 const App = @import("app.zig").App;
 const link = @import("link.zig");
 const FakeHost = @import("link_test.zig").FakeHost;
+const settle_open = @import("link_test.zig").settle_open;
 const wire = client_file.wire;
 const t = std.testing;
 const mention = @import("mention.zig");
@@ -171,6 +172,7 @@ test "link: the sidebar opens history without waiting for a runner reply" {
         session ++ ",\"items\":[]}}");
     s.app.intent = .{ .open = 0 };
     try link.perform(&s.app, &s.client, s.arena.allocator(), .{ .id = "p" });
+    try settle_open(&s.app, &s.client, s.arena.allocator());
     try t.expectEqualStrings("s_2", s.app.current().?);
     try t.expectEqual(10, s.client.delivered_seq("s_2").?);
     try s.requests(&.{ &.{"session/subscribe"}, &.{"model/list"} });

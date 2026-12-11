@@ -342,7 +342,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     if (left) |before| {
         // The left session goes on at the host; a watched queue keeps its subscription.
         try app.leave_session();
-        try keep_left(app, client, arena, before);
+        try keep_left(app, client, before);
     } else if (app.new_draft_key.len != 0) {
         try app.composer.leave(app.gpa, app.new_draft_key);
     }
@@ -873,8 +873,12 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     return open_session(app, client, arena, id, .existing, .connected);
 }
 
+/// Opens `id` from the sidebar. The subscribe goes out now; `finish_opening` shows the session
+/// on the frame where its reply comes, so no frame waits for the host.
 pub fn open_sidebar(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
-    return open_session(app, client, arena, id, .existing, .background);
+    try prepare_open(app, client, arena, id);
+    _ = try client.begin_subscribe(.{ .session = id, .snapshot = snapshot_mode(client) });
+    app.opening = .of(id);
 }
 
 fn open_session(
@@ -883,13 +887,28 @@ fn open_session(
     arena: Allocator,
     id: []const u8,
     kind: app_file.SessionKind,
-    details: enum { connected, background },
+    details: OpenDetails,
 ) Error!void {
-    var before_bytes: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined;
-    var before_len: usize = 0;
+    try prepare_open(app, client, arena, id);
+    // A sidebar open that waits for its reply is no longer what the user opens.
+    app.opening = null;
+    const subscribed = try client.subscribe(arena, .{
+        .session = id,
+        .snapshot = snapshot_mode(client),
+    });
+    try show_opened(app, client, arena, id, kind, details, subscribed);
+}
+
+const OpenDetails = enum { connected, background };
+
+/// The tail opens the session; the older items come by page as the list reaches its top.
+fn snapshot_mode(client: *const Client) wire.SnapshotMode {
+    return if (client.serves(.@"session/items")) .auto else .full;
+}
+
+/// Before the subscribe of `id`: the dialogs of the session left are cancelled.
+fn prepare_open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     if (app.current()) |before| {
-        before_len = before.len;
-        @memcpy(before_bytes[0..before_len], before);
         if (!std.mem.eql(u8, before, id)) {
             if (app.pending_dialog_cancels.collect_open(before, &app.timeline) > 0) {
                 app.card.answered = true;
@@ -898,9 +917,49 @@ fn open_session(
         }
     }
     try app.reserve_session(id);
-    // The tail opens the session; the older items come by page as the list reaches its top.
-    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
-    const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = mode });
+}
+
+/// The subscribe reply of a sidebar open. A reply for a session the user no longer opens
+/// lets its subscription go, unless a view still keeps it.
+fn finish_opening(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    request: i64,
+    tag: []const u8,
+) Error!bool {
+    const id = try arena.dupe(u8, tag);
+    const wanted = if (app.opening) |*opening| std.mem.eql(u8, opening.text(), id) else false;
+    if (!wanted) {
+        client.cancel_async_id(request);
+        const keep = @import("session_views.zig").RELEASE_KEEP;
+        const shown = if (app.current()) |current| std.mem.eql(u8, current, id) else false;
+        if (!shown and !kept_subscribed(app, id, keep) and client.delivered_seq(id) != null) {
+            _ = try client.unsubscribe(id);
+        }
+        return false;
+    }
+    app.opening = null;
+    const subscribed = client.take_async(arena, request, .@"session/subscribe") catch |err| {
+        try report_with(app, client, .user_action, .main, .open_session, err);
+        return true;
+    };
+    show_opened(app, client, arena, id, .existing, .background, subscribed) catch |err|
+        try report_with(app, client, .user_action, .main, .open_session, err);
+    return true;
+}
+
+/// Shows the subscribed session `id`; the session open before is left.
+fn show_opened(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    kind: app_file.SessionKind,
+    details: OpenDetails,
+    subscribed: wire.SubscribeResult,
+) Error!void {
+    const before = try arena.dupe(u8, app.current() orelse "");
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     if (app.queues.slot_for(id)) |slot| {
         if (slot.queue.needs_snapshot and snapshot.snapshot_seq < slot.last_seq) {
@@ -938,9 +997,8 @@ fn open_session(
         app.diff_pending = true;
         app.offer_grammars();
     }
-    const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
-        try keep_left(app, client, arena, before);
+        try keep_left(app, client, before);
     }
     try leave_subagent(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
@@ -986,15 +1044,15 @@ fn open_session(
 /// subscription stays while it is one of the `RELEASE_KEEP` most recent views, a queue watches
 /// it, or it owns live subagents. The view that a switch moved out of that set lets its
 /// subscription go.
-fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) Error!void {
+fn keep_left(app: *App, client: *Client, before: []const u8) Error!void {
     const keep = @import("session_views.zig").RELEASE_KEEP;
-    if (!kept_subscribed(app, before, keep)) try client.unsubscribe(arena, before);
+    if (!kept_subscribed(app, before, keep)) _ = try client.unsubscribe(before);
     if (app.views.items.len <= keep) return;
     const old = app.views.items[keep].session.text();
     if (kept_subscribed(app, old, keep)) return;
     if (client.delivered_seq(old) == null) return;
     if (app.subagent_loaded()) |shown| if (std.mem.eql(u8, shown, old)) return;
-    try client.unsubscribe(arena, try arena.dupe(u8, old));
+    _ = try client.unsubscribe(old);
 }
 
 fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
@@ -1015,7 +1073,7 @@ fn leave_subagent(app: *App, client: *Client, arena: Allocator, next: ?[]const u
     app.subagent_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
     if (client.delivered_seq(old) == null) return;
-    try client.unsubscribe(arena, old);
+    _ = try client.unsubscribe(old);
 }
 
 /// Subscribes to the subagent on screen with the snapshot tail (or full when `session/items` is
@@ -2331,10 +2389,7 @@ fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Err
     }
     _ = app.close_open(side);
     if (client.delivered_seq(side) != null) {
-        client.unsubscribe(arena, side) catch |err| switch (err) {
-            error.Remote => {},
-            else => return err,
-        };
+        _ = try client.unsubscribe(side);
     }
     if (!closed.used and client.serves(.@"x-ymir/session/trash")) {
         const trash_params: wire.XSessionTrashParams = switch (project) {
@@ -4883,6 +4938,10 @@ fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool
 
 fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     try client.poll_async_ready();
+    // A lost link drops the subscribe of a sidebar open; the next attach restores the session.
+    if (app.opening) |*opening| {
+        if (!client.has_async_tag(.session_subscribe, opening.text())) app.opening = null;
+    }
     var changed = false;
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
@@ -4979,6 +5038,9 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                     try app.pending.load(app.gpa, list.queue);
                     changed = true;
                 };
+            },
+            .session_subscribe => {
+                if (try finish_opening(app, client, arena, view.id, tag)) changed = true;
             },
             .commands_list => {
                 if (try finish_palette_async_slot(app, client, arena, view, tag)) {
@@ -5212,6 +5274,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         }
         if (try drain_async(app, client, arena, project)) changed = true;
         const message = polled orelse {
+            // A sidebar open waits for its subscribe reply: no read of the session it leaves.
+            if (app.opening != null) return changed;
             if (app.open_details != null)
                 return changed or client.catalog_id == null or client.catalog_wait_ms() == 0;
             if (try finish_project_catalog(app, client, arena)) return true;

@@ -900,7 +900,7 @@ fn measure_wait(connection: *HostConnection) !void {
 }
 
 // A measure, not a limit: it prints the longest frame of each phase on stderr.
-test "host connection: the longest frame block in the attach, a session open and a turn" {
+test "host connection: the longest frame block in an attach, an open, a turn and a reopen" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -949,11 +949,21 @@ test "host connection: the longest frame block in the attach, a session open and
         }
         try measure_wait(&connection);
     } else return error.TurnNotEnded;
+
+    // A sidebar click on the session: its subscribe, then the catalog of the open.
+    app.intent = .{ .open = app.find_session(app.current().?) orelse return error.NoSession };
+    var reopen: FrameBlock = .{};
+    for (0..MEASURE_FRAMES_MAX) |_| {
+        reopen.frame(&connection, &app, arena);
+        if (app.opening == null and app.open_details == null) break;
+        try measure_wait(&connection);
+    } else return error.NoSession;
     std.debug.print("frame block: attach {d} us in {d} frames, open {d} us in {d} frames, " ++
-        "turn {d} us in {d} frames\n", .{
+        "turn {d} us in {d} frames, sidebar open {d} us in {d} frames\n", .{
         attach.longest_ns / 1000, attach.frames,
         open.longest_ns / 1000,   open.frames,
         turn.longest_ns / 1000,   turn.frames,
+        reopen.longest_ns / 1000, reopen.frames,
     });
 }
 
