@@ -8035,7 +8035,7 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: git_ops.Verb = @fromBackingInt(@intCast(vals[0].u.i));
     const given = lib.arg(args, 0);
-    const named: ?NamedFields = if (given.kind == .nil)
+    const named: ?GitVerbArgs = if (given.kind == .nil)
         null
     else if (is_table(ev, given))
         try git_verb_fields(ev, verb, given.u.t)
@@ -8050,6 +8050,14 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         .ok => |p| p,
         .err => |why| return eval.throw_at_caller(ev, why),
     };
+    // A typo is a guess, and a call that writes does not run on a guess.
+    if (plan.mutating) {
+        if (named) |fields| {
+            if (fields.guess) |guess| {
+                return git_verb_unknown(ev, verb, guess.key, .{ .near = guess.field });
+            }
+        }
+    }
 
     const gate_json = try encode_git_op_gate_json(ev, verb, t);
     if (try codemode.git_op_gate(ev, gate_json)) |why| return eval.throw(ev, why);
@@ -8079,6 +8087,18 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
 /// A field of a git verb and the value that the verb reads for it.
 const GitVerbField = struct { name: []const u8, value: Value };
 
+/// A key of a git verb that is a typo of a field: `key` as `field`.
+const GitVerbGuess = struct { key: []const u8, field: []const u8 };
+
+/// The argument table of a git verb after its aliases and typos are fields.
+const GitVerbArgs = struct {
+    table: TableId,
+    /// The text that names each typo and its field: "(took lmit as limit)".
+    note: []const u8 = "",
+    /// The first typo. A call that writes refuses it.
+    guess: ?GitVerbGuess = null,
+};
+
 /// What a key of the argument table of a git verb is.
 const GitVerbKey = union(enum) {
     /// A field of the verb.
@@ -8086,13 +8106,24 @@ const GitVerbKey = union(enum) {
     /// An alias (`git_ops.Alias`) of a field that the call does not give: the verb reads it
     /// as that field, and no text says so.
     alias: GitVerbField,
-    /// A typo of this field, which the call does not give: the verb reads it as the field,
-    /// and the result names it.
+    /// A typo of this field, which the call does not give: the verb reads it as the field.
+    /// A call that only reads names it in the result; a call that writes refuses it.
     typo: []const u8,
     /// An alias or a typo of this field, which the call gives too.
     given_too: []const u8,
     /// No field of the verb, and near none.
     unknown,
+};
+
+/// The field that an unknown key of a git verb is near.
+const GitVerbMeant = union(enum) {
+    /// None.
+    none,
+    /// This field, which the call does not give. The call writes (`Plan.mutating`), and a
+    /// guess must not run it.
+    near: []const u8,
+    /// This field, which the call gives too: the key is an alias or a typo of it.
+    given_too: []const u8,
 };
 
 fn git_verb_key(
@@ -8125,30 +8156,38 @@ fn git_verb_key(
     return if (get(ev, tbl, near).kind != .nil) .{ .given_too = near } else .{ .typo = near };
 }
 
-/// The error of a key that is no field of the verb. `meant`: the field the key is near, which
-/// the call gives too.
+/// The error of a key that is no field of the verb; it names the field that the key is near.
 fn git_verb_unknown(
     ev: *Eval,
     verb: git_ops.Verb,
     k: []const u8,
-    meant: ?[]const u8,
+    meant: GitVerbMeant,
 ) LuaFailure {
     const valid = try std.mem.join(ev.arena, ", ", verb.allowed_fields());
-    return eval.throw_at_caller(ev, if (meant) |field| try ev.arena.print(
-        "Error: git.{s}: unknown field \"{s}\" (did you mean {s}? it is given too; " ++
-            "valid: {s}).\nNext step: {s}",
-        .{ verb.name(), k, field, valid, verb.example_call() },
-    ) else try ev.arena.print(
-        "Error: git.{s}: unknown field \"{s}\" (valid: {s}).\nNext step: {s}",
-        .{ verb.name(), k, valid, verb.example_call() },
-    ));
+    return eval.throw_at_caller(ev, switch (meant) {
+        .none => try ev.arena.print(
+            "Error: git.{s}: unknown field \"{s}\" (valid: {s}).\nNext step: {s}",
+            .{ verb.name(), k, valid, verb.example_call() },
+        ),
+        .near => |field| try ev.arena.print(
+            "Error: git.{s}: unknown field \"{s}\" (did you mean {s}? valid: {s}).\n" ++
+                "Next step: {s}",
+            .{ verb.name(), k, field, valid, verb.example_call() },
+        ),
+        .given_too => |field| try ev.arena.print(
+            "Error: git.{s}: unknown field \"{s}\" (did you mean {s}? it is given too; " ++
+                "valid: {s}).\nNext step: {s}",
+            .{ verb.name(), k, field, valid, verb.example_call() },
+        ),
+    });
 }
 
 /// The argument table of a git verb, each key a field of the verb. An alias is the field it
-/// stands for (`n` as `limit`, `rev` as `ref`, `abort=true` as `mode="abort"`). A typo of a
-/// field not given is that field, and `note` names it as the field check of a tool call does:
-/// "(took lmit as limit)". Any other key is an error. `tbl` itself when every key is a field.
-fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!NamedFields {
+/// stands for (`n` as `limit`, `rev` as `ref`, `abort=true` as `mode="abort"`), on each verb.
+/// A typo of a field not given is that field, and `note` names it as the field check of a
+/// tool call does: "(took lmit as limit)"; `guess` keeps the first one for a call that writes.
+/// Any other key is an error. `tbl` itself when every key is a field.
+fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!GitVerbArgs {
     var renamed = false;
     var key = NIL;
     // A table has fewer than 2^32 keys: each loop ends at its last one.
@@ -8165,13 +8204,14 @@ fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!Named
         switch (try git_verb_key(ev, verb, tbl, k, next.v)) {
             .field => {},
             .alias, .typo => renamed = true,
-            .given_too => |field| return git_verb_unknown(ev, verb, k, field),
-            .unknown => return git_verb_unknown(ev, verb, k, null),
+            .given_too => |field| return git_verb_unknown(ev, verb, k, .{ .given_too = field }),
+            .unknown => return git_verb_unknown(ev, verb, k, .none),
         }
     }
     if (!renamed) return .{ .table = tbl };
     const copy = try new_table(ev);
     var took: std.ArrayList([]const u8) = .empty;
+    var guess: ?GitVerbGuess = null;
     key = NIL;
     while (value.table_next(&ev.o, tbl, key)) |next| {
         if (next.k.kind == .nil) break;
@@ -8182,6 +8222,7 @@ fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!Named
             .alias => |field| field,
             .typo => |name| typo: {
                 try took.append(ev.arena, try ev.arena.print("{s} as {s}", .{ k, name }));
+                if (guess == null) guess = .{ .key = k, .field = name };
                 break :typo .{ .name = name, .value = next.v };
             },
             // The first loop returned at each of these.
@@ -8189,7 +8230,7 @@ fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!Named
         };
         // Two keys for one field (an alias and a typo of it): the second one is unknown.
         if (get(ev, copy, read_as.name).kind != .nil) {
-            return git_verb_unknown(ev, verb, k, read_as.name);
+            return git_verb_unknown(ev, verb, k, .{ .given_too = read_as.name });
         }
         try put(ev, copy, read_as.name, read_as.value);
     }
@@ -8197,6 +8238,7 @@ fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!Named
     return .{
         .table = copy,
         .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
+        .guess = guess,
     };
 }
 

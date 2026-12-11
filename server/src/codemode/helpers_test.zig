@@ -6836,8 +6836,9 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\assert(err_of(git.branch, {rev="side"}):find('unknown field "rev"', 1, true))
         \\return "aliases-ok"
     ;
-    // A typo of a field is that field, and the text names it; an alias has no text. A key
-    // near a field that the call gives too is an error that names the field.
+    // A typo of a field is that field on a call that only reads, and the text names it; an
+    // alias has no text. A key near a field that the call gives too is an error that names the
+    // field. A call that writes does not run on a guess: the error names the field.
     const typo_script =
         \\local typo = git.log{lmit=1}
         \\assert(#typo.commits == 1 and typo.more)
@@ -6867,6 +6868,23 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\local far = err_of(git.log, {zz=1})
         \\assert(far:find('Error: git.log: unknown field "zz" (' .. log_fields .. log_next,
         \\  1, true), far)
+        \\local head = git.rev_parse{}.sha
+        \\local guess = err_of(git.reset, {mod="hard", ref="HEAD~1"})
+        \\assert(guess:find('Error: git.reset: unknown field "mod" (did you mean mode? ' ..
+        \\  'valid: dir, mode, ref, paths).\nNext step: ' ..
+        \\  'text(git.reset{mode="mixed", ref="HEAD~1"})', 1, true), guess)
+        \\assert(git.rev_parse{}.sha == head and git.status{}.clean, "the reset ran")
+        \\assert(git.log{lmit=1}.commits[1].hash == git.log{limit=1}.commits[1].hash)
+        \\-- A branch call that writes: no guess, also for the key that names its action.
+        \\local hybrid = err_of(git.branch, {acton="delete", name="side"})
+        \\assert(hybrid:find('unknown field "acton" (did you mean action? valid: ', 1, true),
+        \\  hybrid)
+        \\assert(git.rev_parse{ref="side"}.ok, "the branch is deleted")
+        \\-- A branch list only reads: the typo is the field.
+        \\local list = git.branch{action="list", lmit=1}
+        \\assert(#list.items == 1 and list.text:find("(took lmit as limit)\n", 1, true) == 1)
+        \\-- An alias is no guess: it stays on a verb that writes.
+        \\assert(git.reset{mode="soft", rev="HEAD"}.ok and git.rev_parse{}.sha == head)
         \\return "typos-ok"
     ;
     const conflict_res = try codemode.run(
