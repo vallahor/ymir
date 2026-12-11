@@ -1235,6 +1235,24 @@ pub fn run(
     const harness = reuse.harness;
     const options = reuse.options;
     const io = shells.io;
+    // A wait loop on a file that cannot be there never ends: the model's command does not run.
+    if (presentation != .user and shells.shell_kind == .bash) {
+        if (bash_facts.wait_path(command)) |waited| switch (waited) {
+            .unexpanded => |word| return files.fail(
+                arena,
+                bash_facts.WAIT_UNEXPANDED,
+                .{ word, word },
+            ),
+            .literal => |path| {
+                const there = std.Io.Dir.cwd().access(io, path, .{});
+                if (there == error.FileNotFound) return files.fail(
+                    arena,
+                    bash_facts.WAIT_MISSING,
+                    .{ path, path },
+                );
+            },
+        };
+    }
     const cache = &harness.test_reuse;
     const source_call = if (options.parent_call_id.len > 0)
         options.parent_call_id

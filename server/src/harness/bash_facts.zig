@@ -237,6 +237,150 @@ fn waits(command: []const u8) bool {
     return false;
 }
 
+/// The file that the grep of a wait loop reads.
+pub const WaitPath = union(enum) {
+    /// A word in single quotes with a `$`: the shell keeps the name of the variable as text.
+    unexpanded: []const u8,
+    /// A plain absolute path that no other word of the command names.
+    literal: []const u8,
+};
+
+pub const WAIT_UNEXPANDED = "Error: this wait loop greps '{s}': single quotes keep {s} as " ++
+    "text, so no such file exists and the loop cannot end. No command ran.\nNext step: put " ++
+    "the path in double quotes, or wait_for{{path=\"<the file>\", match=\"<text>\", seconds=N}}.";
+pub const WAIT_MISSING = "Error: this wait loop greps {s}, which does not exist, and no other " ++
+    "word of the command names it: the loop cannot end. No command ran.\nNext step: " ++
+    "grep{{path=\"<its folder>\"}} lists the files there. When a job makes the file later, " ++
+    "wait_for{{path=\"{s}\", match=\"<text>\", seconds=N}} waits with a limit.";
+
+/// The words of a shell command with their quotes; a run of `;`, `|` or `&` is a word.
+const ShellWords = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn operator(byte: u8) bool {
+        return byte == ';' or byte == '|' or byte == '&';
+    }
+
+    fn space(byte: u8) bool {
+        return std.mem.findScalar(u8, SPACE, byte) != null;
+    }
+
+    /// The next word; null at the end of the text. Each call moves `at` forward: the loops
+    /// end at the length of the command.
+    fn next(words: *ShellWords) ?[]const u8 {
+        const text = words.text;
+        while (words.at < text.len and space(text[words.at])) words.at += 1;
+        if (words.at == text.len) return null;
+        const start = words.at;
+        if (operator(text[start])) {
+            while (words.at < text.len and operator(text[words.at])) words.at += 1;
+            return text[start..words.at];
+        }
+        var quote: u8 = 0;
+        while (words.at < text.len) : (words.at += 1) {
+            const byte = text[words.at];
+            if (quote != 0) {
+                if (byte == quote) quote = 0;
+                if (byte == '\\' and quote == '"') words.at += 1;
+                continue;
+            }
+            switch (byte) {
+                '\'', '"' => quote = byte,
+                '\\' => words.at += 1,
+                // `2>&1` is one word.
+                '&' => if (text[words.at - 1] != '>') break,
+                else => if (operator(byte) or space(byte)) break,
+            }
+        }
+        words.at = @min(words.at, text.len);
+        return text[start..words.at];
+    }
+};
+
+/// The file that the test of a wait loop reads (`until grep TEXT FILE; do sleep N; done`,
+/// `while ! grep ...`), when the loop can end only with that file. Null: the command is no such
+/// loop, or its text does not give the file.
+pub fn wait_path(command: []const u8) ?WaitPath {
+    if (plain_sleeps(command) > 0) return null;
+    var sleeps = false;
+    var all: ShellWords = .{ .text = command };
+    while (all.next()) |word| sleeps = sleeps or std.mem.eql(u8, word, "sleep");
+    if (!sleeps) return null;
+    var words: ShellWords = .{ .text = command };
+    while (words.next()) |word| {
+        const Loop = enum { until, @"while" };
+        const loop = std.meta.stringToEnum(Loop, word) orelse continue;
+        var head = words.next() orelse return null;
+        switch (loop) {
+            .until => {},
+            // `while grep` ends when the file is missing: only `while ! grep` waits for it.
+            .@"while" => {
+                if (!std.mem.eql(u8, head, "!")) continue;
+                head = words.next() orelse return null;
+            },
+        }
+        const Grep = enum { grep, egrep, fgrep };
+        if (std.meta.stringToEnum(Grep, head) == null) continue;
+        return grep_file(command, &words);
+    }
+    return null;
+}
+
+/// The one file of a grep command whose words follow in `words`.
+fn grep_file(command: []const u8, words: *ShellWords) ?WaitPath {
+    var pattern_given = false;
+    // The next word is the value of an option or the target of a redirect.
+    var value_next = false;
+    var options = true;
+    var file: ?[]const u8 = null;
+    while (words.next()) |word| {
+        const End = enum { do, done, then };
+        if (ShellWords.operator(word[0]) or std.meta.stringToEnum(End, word) != null) break;
+        if (value_next) {
+            value_next = false;
+            continue;
+        }
+        if (std.mem.findAny(u8, word, "<>") != null and word[0] != '\'' and word[0] != '"') {
+            const last = word[word.len - 1];
+            value_next = last == '<' or last == '>';
+            continue;
+        }
+        if (options and word.len > 1 and word[0] == '-') {
+            if (std.mem.eql(u8, word, "--")) {
+                options = false;
+                continue;
+            }
+            // A long option may take the next word: the words after it are not known.
+            if (word[1] == '-') return null;
+            const flags = word[1..];
+            if (std.mem.findAny(u8, flags, "ef") != null) pattern_given = true;
+            value_next = std.mem.findScalar(u8, "efmABCdD", flags[flags.len - 1]) != null;
+            continue;
+        }
+        if (!pattern_given) {
+            pattern_given = true;
+            continue;
+        }
+        // With two files the loop can end by the other one.
+        if (file != null) return null;
+        file = word;
+    }
+    const word = file orelse return null;
+    const quoted = word.len >= 2 and (word[0] == '\'' or word[0] == '"') and
+        word[word.len - 1] == word[0];
+    const inner = if (quoted) word[1 .. word.len - 1] else word;
+    if (quoted and word[0] == '\'' and std.mem.findScalar(u8, inner, '\'') == null and
+        std.mem.findScalar(u8, inner, '$') != null) return .{ .unexpanded = inner };
+    // A variable, a pattern or a quote inside: the shell makes the path, the text does not.
+    if (std.mem.findAny(u8, inner, "'\"$`*?[]{}~\\()!") != null) return null;
+    if (!quoted and std.mem.findAny(u8, inner, SPACE) != null) return null;
+    if (!std.fs.path.isAbsolutePosix(inner)) return null;
+    // Another word names the file: the command may make it.
+    if (std.mem.count(u8, command, inner) != 1) return null;
+    return .{ .literal = inner };
+}
+
 /// The seconds of the `sleep N` words of a command outside a loop; 0 in a loop, whose count is
 /// not known.
 pub fn plain_sleeps(command: []const u8) f64 {
@@ -587,6 +731,58 @@ test "reference exit1_benign_test: exit 1 classifies the last command" {
 }
 
 // reference: src/harness/harness_test.odin:184
+test "bash facts: the file of a wait loop's grep" {
+    const testing = std.testing;
+    const Case = struct { command: []const u8, path: ?WaitPath };
+    const cases = [_]Case{
+        .{
+            .command = "until grep -q DONE '$LOG'; do sleep 5; done",
+            .path = .{ .unexpanded = "$LOG" },
+        },
+        .{
+            .command = "while ! grep -qE \"a b|c\" -- \"/tmp/x y.log\" 2>/dev/null; do sleep 1; " ++
+                "done",
+            .path = .{ .literal = "/tmp/x y.log" },
+        },
+        .{
+            .command = "cd x && until grep -m 1 -e DONE /a/b.log >/dev/null 2>&1; do sleep 2; " ++
+                "done",
+            .path = .{ .literal = "/a/b.log" },
+        },
+        // The command makes the file.
+        .{
+            .command = "make >/a/b.log 2>&1 & until grep -q ok /a/b.log; do sleep 1; done",
+            .path = null,
+        },
+        // A path the text does not give: a variable, a pattern, a relative path, two files.
+        .{ .command = "until grep -q ok \"$LOG\"; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok /a/*.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok out.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok /a/b.log /a/c.log; do sleep 1; done", .path = null },
+        // `while grep` ends when the file is missing; a loop with no sleep is no wait.
+        .{ .command = "while grep -q busy /a/b.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q ok /a/b.log; do make; done", .path = null },
+        .{ .command = "grep -q ok /a/b.log", .path = null },
+        .{ .command = "until grep --max-count 1 ok /a/b.log; do sleep 1; done", .path = null },
+        .{ .command = "until grep -q 'unclosed /a/b.log; do sleep 1; done", .path = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.command});
+        const found = wait_path(case.command);
+        const expected = case.path orelse {
+            try testing.expectEqual(null, found);
+            continue;
+        };
+        try testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(found.?));
+        switch (expected) {
+            inline else => |text, tag| try testing.expectEqualStrings(
+                text,
+                @field(found.?, @tagName(tag)),
+            ),
+        }
+    }
+}
+
 test "harness reference: bash default timeout hint" {
     const testing = std.testing;
     try testing.expectEqual(120, TIMEOUT_S_DEFAULT);
