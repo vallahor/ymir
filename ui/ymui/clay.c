@@ -39,6 +39,42 @@ uint32_t ymui_open_text(Clay_String text, Clay_TextElementConfig config) {
     return ctx->layoutElements.internalArray[before].id;
 }
 
+// Minimum arena bytes for a Clay context with explicit element and text-word limits,
+// without mutating or reading Clay's global current context.
+size_t ymui_clay_min_memory_size(int32_t max_elements, int32_t max_measure_words) {
+    Clay_Context fake = {
+        .maxElementCount = max_elements,
+        .maxMeasureTextCacheWordCount = max_measure_words,
+        .internalArena = { .capacity = SIZE_MAX, .memory = NULL },
+    };
+    Clay__Context_Allocate_Arena(&fake.internalArena);
+    Clay__InitializePersistentMemory(&fake);
+    Clay__InitializeEphemeralMemory(&fake);
+    return fake.internalArena.nextAllocation + 128;
+}
+
+// Initialize a Clay context with explicit limits while preserving global defaults.
+// On success the new context is current; on failure the previous context stays current.
+Clay_Context *ymui_clay_initialize(
+    Clay_Arena arena,
+    Clay_Dimensions layout_dimensions,
+    Clay_ErrorHandler error_handler,
+    int32_t max_elements,
+    int32_t max_measure_words
+) {
+    Clay_Context *previous = Clay_GetCurrentContext();
+    int32_t saved_elements = Clay__defaultMaxElementCount;
+    int32_t saved_words = Clay__defaultMaxMeasureTextWordCacheCount;
+    Clay_SetCurrentContext(NULL);
+    Clay__defaultMaxElementCount = max_elements;
+    Clay__defaultMaxMeasureTextWordCacheCount = max_measure_words;
+    Clay_Context *ctx = Clay_Initialize(arena, layout_dimensions, error_handler);
+    Clay__defaultMaxElementCount = saved_elements;
+    Clay__defaultMaxMeasureTextWordCacheCount = saved_words;
+    if (!ctx && previous) Clay_SetCurrentContext(previous);
+    return ctx;
+}
+
 // Clay keeps 100 clip (scroll container) records, from the last frame and this one, and
 // stops the layout with an internal error past them. ymui clips each truncated row, so a
 // full sidebar with the settings window passes 100. Give each element of two frames a

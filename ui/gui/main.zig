@@ -391,7 +391,14 @@ fn show(
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
         const frames_max = options.frames_max;
-        const reason = try gui.window.run(renderer, ctx, screen, frames_max, report_or_null);
+        const reason = try gui.window.run(
+            renderer,
+            ctx,
+            screen,
+            frames_max,
+            report_or_null,
+            err_out,
+        );
         // The app with no state folder is an app path: its quit goes to gui.log too.
         if (options.mode == .app) try gui.exit_report.write_quit(err_out, reason);
         try report.finish();
@@ -757,6 +764,7 @@ fn app_screen(
         switch (try app_loop(renderer, ctx, app, connection, &arena_state, .{
             .frames_max = options.frames_max,
             .report = report_or_null,
+            .err_out = err_out,
             .project_folder = project_folder,
             .state_dir = persistence.directory(),
             .state_root = persistence.root,
@@ -827,6 +835,7 @@ fn quit_of(go: ymir_app.QuitDialog.Go) gui.exit_report.QuitReason {
 const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
+    err_out: *std.Io.Writer,
     project_folder: []const u8,
     state_dir: ?std.Io.Dir,
     state_root: ?[]const u8,
@@ -1044,8 +1053,20 @@ fn app_loop(
                 error.ElementsFull, error.CommandsFull, error.TextFull => {
                     if (!budget_logged) std.log.warn("the frame is over its budget: {t}", .{err});
                     budget_logged = true;
+                    renderer.event_list.clear();
                     schedule = .{};
                     pending = if (frames_max != null) .forced else null;
+                    frames += 1;
+                    if (frames_max) |limit| {
+                        if (frames >= limit) return .{ .quit = .frames_max };
+                    }
+                    break :drew;
+                },
+                error.LayoutFailed => {
+                    const grew = ctx.recover_layout_error(app.gpa, loop.err_out);
+                    renderer.event_list.clear();
+                    schedule = if (grew) .{ .input = true } else .{};
+                    pending = if (frames_max != null) .forced else if (grew) .intent else null;
                     frames += 1;
                     if (frames_max) |limit| {
                         if (frames >= limit) return .{ .quit = .frames_max };
@@ -1184,7 +1205,9 @@ fn app_loop(
         // draws when the main window drew (the app changed) or its own frame is due.
         try floats.sync(app.gpa, renderer.io, app);
         const floats_changed = main_drew or app.take_dock_redraw();
-        if (try floats.draw(app, ctx, floats_changed)) pending = pending orelse .intent;
+        if (try floats.draw(app, ctx, floats_changed, loop.err_out)) {
+            pending = pending orelse .intent;
+        }
         try floats.sync(app.gpa, renderer.io, app);
         app.toasts.live_ms = renderer.now_ms();
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
@@ -1234,7 +1257,12 @@ fn app_loop(
         if (loop.report) |report| try report.wait(timeout_ms);
         // A live edge drag draws its frames from inside this wait.
         const others = floats.renderers();
-        var live: gui.window.LiveResize(App) = .{ .renderer = renderer, .ctx = ctx, .screen = app };
+        var live: gui.window.LiveResize(App) = .{
+            .renderer = renderer,
+            .ctx = ctx,
+            .screen = app,
+            .err_out = loop.err_out,
+        };
         const wake = try live.wait_with(timeout_ms, handles[0..handle_count], &others);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input and renderer.input_due(ctx)) schedule.input = true;

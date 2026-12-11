@@ -135,7 +135,7 @@ pub fn main(init: std.process.Init) !void {
         }
         driver.join();
     }
-    _ = try gui.window.run(&r, ctx, &screen, null, null);
+    _ = try gui.window.run(&r, ctx, &screen, null, null, null);
     if (screen.fail) |err| return err;
     const delay = screen.restore_delay orelse return error.NoRestoreBuild;
     std.debug.print("background_frames={d} min_gap_ms={d} restore_ms={d} presents={d}\n", .{

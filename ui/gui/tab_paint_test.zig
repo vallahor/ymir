@@ -1701,3 +1701,240 @@ test "composer paint: inline file chip keeps line pitch and horizontal gap at de
         );
     }
 }
+
+test "layout error: duplicate id drops the frame, logs once, and draws the next good frame" {
+    const Screen = struct {
+        step: u32 = 0,
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            defer self.step += 1;
+            switch (self.step) {
+                0 => {
+                    _ = try ymui.box_begin(ctx, @src(), .{
+                        .width = .grow,
+                        .height = .grow,
+                        .fill = .accent,
+                    });
+                    ymui.box_end(ctx);
+                },
+                1, 2 => {
+                    const dup = try ctx.make_id(@src(), .none);
+                    try ctx.open(dup, .{}, .{});
+                    ctx.close();
+                    try ctx.open(dup, .{}, .{});
+                    ctx.close();
+                },
+                else => {
+                    _ = try ymui.box_begin(ctx, @src(), .{
+                        .width = .grow,
+                        .height = .grow,
+                        .fill = .surface,
+                    });
+                    ymui.box_end(ctx);
+                },
+            }
+        }
+    };
+
+    var renderer: gui.window.Renderer = undefined;
+    try renderer.init(gpa, std.testing.io, .{
+        .width = 128,
+        .height = 64,
+        .density = 1,
+        .target = .offscreen,
+    });
+    defer renderer.deinit();
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var screen: Screen = .{};
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+
+    // Frame 1 draws `.accent`; frames 2 and 3 hit duplicate_id and keep `.accent` on screen.
+    const first_run = try gui.window.run(&renderer, ctx, &screen, 3, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, first_run);
+    try std.testing.expectEqual(@as(u32, 3), screen.step);
+    var kept = try renderer.capture(gpa);
+    defer kept.deinit(gpa);
+    const accent = ctx.options.theme.colors.get(.accent);
+    try std.testing.expectEqual(
+        [4]u8{ accent.r, accent.g, accent.b, accent.a },
+        kept.pixel(32, 32).*,
+    );
+
+    // Logged exactly once despite two failing frames.
+    const logged = err_writer.buffered();
+    try expect(std.mem.startsWith(u8, logged, "ymir: layout error: duplicate_id: "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+
+    // Frame 4 draws `.surface` cleanly and replaces the kept frame.
+    const second_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, second_run);
+    try std.testing.expectEqual(@as(u32, 4), screen.step);
+    try std.testing.expectEqual(.flush, renderer.last_paint.output);
+    var recovered = try renderer.capture(gpa);
+    defer recovered.deinit(gpa);
+    const surface = ctx.options.theme.colors.get(.surface);
+    try std.testing.expectEqual(
+        [4]u8{ surface.r, surface.g, surface.b, surface.a },
+        recovered.pixel(32, 32).*,
+    );
+}
+
+test "layout error: text measurement overflow grows capacity and recovers on the next frame" {
+    const Screen = struct {
+        step: u32 = 0,
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            self.step += 1;
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .direction = .column,
+                .fill = .accent,
+            });
+            defer ymui.box_end(ctx);
+            var line_buf: [512]u8 = undefined;
+            for (0..260) |row| {
+                var pos: usize = 0;
+                const prefix = std.fmt.bufPrint(line_buf[pos..], "r{d}", .{row}) catch unreachable;
+                pos += prefix.len;
+                for (0..64) |_| {
+                    @memcpy(line_buf[pos .. pos + 2], " w");
+                    pos += 2;
+                }
+                _ = try ymui.label(ctx, @src(), line_buf[0..pos], .{
+                    .key = .{ .number = row },
+                    .wrap = .none,
+                });
+            }
+        }
+    };
+
+    var renderer: gui.window.Renderer = undefined;
+    try renderer.init(gpa, std.testing.io, .{
+        .width = 320,
+        .height = 200,
+        .density = 1,
+        .target = .offscreen,
+    });
+    defer renderer.deinit();
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var screen: Screen = .{};
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+    // Frame 1 overflows Clay's default 16384-word cache and is dropped while capacity grows.
+    const first_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, first_run);
+    try std.testing.expectEqual(@as(u32, 1), screen.step);
+    try std.testing.expectEqual(.none, renderer.last_paint.output);
+    try std.testing.expectEqual(
+        ymui.context.CLAY_MEASURE_WORDS_DEFAULT * 2,
+        ctx.clay_measure_words_max,
+    );
+
+    // Frame 2 retries the exact same heavy screen and paints cleanly.
+    const second_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, second_run);
+    try std.testing.expectEqual(@as(u32, 2), screen.step);
+    try std.testing.expectEqual(.flush, renderer.last_paint.output);
+    try std.testing.expectEqual(@as(u32, 0), ctx.clay_error_count);
+    const logged = err_writer.buffered();
+    try expect(std.mem.startsWith(
+        u8,
+        logged,
+        "ymir: layout error: text_measurement_capacity_exceeded: ",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+}
+
+test "layout error: capacity at max bound keeps dropping frames with one log line" {
+    const Screen = struct {
+        step: u32 = 0,
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            defer self.step += 1;
+            if (self.step == 2) {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .width = .grow,
+                    .height = .grow,
+                    .fill = .surface,
+                });
+                ymui.box_end(ctx);
+                return;
+            }
+            // Exceed CLAY_MEASURE_WORDS_MAX (131072) in one frame: 1024 labels x 130 words.
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .direction = .column,
+            });
+            defer ymui.box_end(ctx);
+            var line_buf: [512]u8 = undefined;
+            for (0..1024) |row| {
+                var pos: usize = 0;
+                const prefix = std.fmt.bufPrint(
+                    line_buf[pos..],
+                    "s{d}_{d}",
+                    .{ self.step, row },
+                ) catch unreachable;
+                pos += prefix.len;
+                for (0..129) |_| {
+                    @memcpy(line_buf[pos .. pos + 2], " w");
+                    pos += 2;
+                }
+                _ = try ymui.label(ctx, @src(), line_buf[0..pos], .{
+                    .key = .{ .number = row },
+                    .wrap = .none,
+                });
+            }
+        }
+    };
+
+    var renderer: gui.window.Renderer = undefined;
+    try renderer.init(gpa, std.testing.io, .{
+        .width = 320,
+        .height = 200,
+        .density = 1,
+        .target = .offscreen,
+    });
+    defer renderer.deinit();
+    const ctx = try Context.create(gpa, .{
+        .reduce_motion = true,
+        .clay_measure_words_max = ymui.context.CLAY_MEASURE_WORDS_MAX,
+    });
+    defer ctx.destroy(gpa);
+    var screen: Screen = .{};
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+    // Two overflowing frames at the max bound both drop with only one log line.
+    const dropped_run = try gui.window.run(&renderer, ctx, &screen, 2, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, dropped_run);
+    try std.testing.expectEqual(@as(u32, 2), screen.step);
+    try std.testing.expectEqual(.none, renderer.last_paint.output);
+    try std.testing.expectEqual(
+        ymui.context.CLAY_MEASURE_WORDS_MAX,
+        ctx.clay_measure_words_max,
+    );
+    const logged = err_writer.buffered();
+    try expect(std.mem.startsWith(
+        u8,
+        logged,
+        "ymir: layout error: text_measurement_capacity_exceeded: ",
+    ));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+
+    // A subsequent good frame still draws cleanly.
+    const good_run = try gui.window.run(&renderer, ctx, &screen, 1, null, &err_writer);
+    try std.testing.expectEqual(gui.exit_report.QuitReason.frames_max, good_run);
+    try std.testing.expectEqual(@as(u32, 3), screen.step);
+    try std.testing.expectEqual(.flush, renderer.last_paint.output);
+    var recovered = try renderer.capture(gpa);
+    defer recovered.deinit(gpa);
+    const surface = ctx.options.theme.colors.get(.surface);
+    try std.testing.expectEqual(
+        [4]u8{ surface.r, surface.g, surface.b, surface.a },
+        recovered.pixel(32, 32).*,
+    );
+}
