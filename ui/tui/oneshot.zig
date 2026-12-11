@@ -452,6 +452,11 @@ const Subagent = struct {
     }
 };
 
+const PendingDeny = struct {
+    id: []u8,
+    kind: wire.RequestKind,
+};
+
 /// What one run saw of its session.
 const Run = struct {
     gpa: Allocator,
@@ -482,10 +487,23 @@ const Run = struct {
     interrupt_wanted: bool = false,
     /// The cap was reached and `subagents/list` was not read yet.
     subagents_wanted: bool = false,
+    /// Requests opened by the host whose `request/respond` deny has not been queued yet.
+    pending_denies: std.ArrayList(PendingDeny) = .empty,
 
     fn deinit(state: *Run) void {
         state.answer.deinit(state.gpa);
         state.failure.deinit(state.gpa);
+        for (state.pending_denies.items) |deny| state.gpa.free(deny.id);
+        state.pending_denies.deinit(state.gpa);
+    }
+
+    fn queue_deny(state: *Run, request: wire.Request) error{OutOfMemory}!void {
+        for (state.pending_denies.items) |existing| {
+            if (std.mem.eql(u8, existing.id, request.request)) return;
+        }
+        const id = try state.gpa.dupe(u8, request.request);
+        errdefer state.gpa.free(id);
+        try state.pending_denies.append(state.gpa, .{ .id = id, .kind = request.kind });
     }
 
     /// The cost so far in US$: the session's own and its subagents'.
@@ -519,9 +537,10 @@ const Run = struct {
         return count;
     }
 
-    /// The turn chain ended: a turn ended, none runs and no subagent lives.
+    /// The turn chain ended: a turn ended, none runs, no subagent lives, and no deny waits.
     fn settled(state: *const Run) bool {
-        return state.turns_done > 0 and !state.busy and state.live_subagents() == 0;
+        return state.turns_done > 0 and !state.busy and
+            state.live_subagents() == 0 and state.pending_denies.items.len == 0;
     }
 
     fn set(state: *Run, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
@@ -686,11 +705,15 @@ pub fn run(
     var pass_state: std.heap.ArenaAllocator = .init(gpa);
     defer pass_state.deinit();
 
-    // Resolve fuzzy `--model` before creating a session; unknown or ambiguous exits 2 cleanly.
+    // Resolve fuzzy `--model` before creating a session: unknown or ambiguous exits 2;
+    // host failures exit 1.
     var resolved_model: ?[]const u8 = null;
     if (options.model) |query| {
-        resolved_model = try resolve_model(client, arena, "", project, query, err_out) orelse
-            return .usage;
+        switch (try resolve_model(client, arena, "", project, query, err_out)) {
+            .resolved => |model| resolved_model = model,
+            .unknown, .ambiguous => return .usage,
+            .not_served, .host_failed => return .failed,
+        }
     }
 
     // Resolve or create the target session.
@@ -777,6 +800,13 @@ pub fn run(
             host_closed = true;
             break;
         }
+        begin_pending_denies(&state, client, pass) catch |err| switch (err) {
+            error.Closed, error.NotConnected => {
+                host_closed = true;
+                break;
+            },
+            else => |other| return other,
+        };
         try out.flush();
         const now = now_ms(io);
         if (now - stats_at_ms >= STATS_POLL_MS) {
@@ -807,14 +837,14 @@ pub fn run(
             };
         }
         if (state.interrupt_wanted) {
-            state.interrupt_wanted = false;
-            begin_interrupt(client, session) catch |err| switch (err) {
+            const sent = begin_interrupt(client, session) catch |err| switch (err) {
                 error.Closed, error.NotConnected => {
                     host_closed = true;
                     break;
                 },
                 else => |other| return other,
             };
+            if (sent) state.interrupt_wanted = false;
         }
         if (state.capped and now - capped_at_ms > CAP_WAIT_MS) break;
         if (now - started_ms > RUN_MS_MAX) {
@@ -870,8 +900,16 @@ fn find_latest_session(
     return null;
 }
 
-/// Resolves `query` against `model/list`. Returns `null` after printing a usage diagnostic when
-/// the model is unknown or ambiguous (caller exits 2).
+const ModelResolve = union(enum) {
+    resolved: []const u8,
+    unknown,
+    ambiguous,
+    not_served,
+    host_failed: ymir_client.client.Error,
+};
+
+/// Resolves `query` against `model/list`. Writes a diagnostic on failure and returns a tagged
+/// outcome so the caller maps unknown or ambiguous models to exit 2 and host failures to exit 1.
 fn resolve_model(
     client: *Client,
     arena: Allocator,
@@ -879,12 +917,12 @@ fn resolve_model(
     project: wire.SessionCreateParams,
     query: []const u8,
     err_out: *Writer,
-) MainError!?[]const u8 {
+) MainError!ModelResolve {
     if (!client.serves(.@"model/list")) {
-        if (std.mem.findScalar(u8, query, '/') != null) return query;
+        if (std.mem.findScalar(u8, query, '/') != null) return .{ .resolved = query };
         try err_out.print("ymir: host does not serve model/list to resolve \"{s}\"\n", .{query});
         try err_out.flush();
-        return null;
+        return .not_served;
     }
     const listed = client.call(arena, .@"model/list", .{
         .session = session,
@@ -893,24 +931,30 @@ fn resolve_model(
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            if (std.mem.findScalar(u8, query, '/') != null) return query;
-            try err_out.print("ymir: model/list failed: {t}\n", .{err});
+            if (std.mem.findScalar(u8, query, '/') != null) return .{ .resolved = query };
+            if (err == error.Remote) {
+                try err_out.print("ymir: model/list failed: {s}\n", .{client.last_error.message()});
+            } else {
+                try err_out.print("ymir: model/list failed: {t}\n", .{err});
+            }
             try err_out.flush();
-            return null;
+            return .{ .host_failed = err };
         },
     };
     return switch (model_match.match(listed.models, query)) {
-        .unique => |m| try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.id }),
+        .unique => |m| .{
+            .resolved = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.id }),
+        },
         .ambiguous => |amb| {
             try err_out.writeAll("ymir: ");
             try model_match.format_ambiguous(err_out, query, amb);
             try err_out.flush();
-            return null;
+            return .ambiguous;
         },
         .none => {
             try err_out.print("ymir: unknown model \"{s}\"\n", .{query});
             try err_out.flush();
-            return null;
+            return .unknown;
         },
     };
 }
@@ -999,7 +1043,7 @@ fn read_messages(
         };
         if (!std.mem.eql(u8, event.session, state.session)) continue;
         const request = try take_event(state, arena, format, out, event) orelse continue;
-        try begin_answer_no(client, arena, state.session, request);
+        try state.queue_deny(request);
     }
     return count;
 }
@@ -1025,11 +1069,10 @@ fn drain_async(
     state: *Run,
     client: *Client,
     arena: Allocator,
-) error{ OutOfMemory, TooManySubagents }!bool {
+) (ymir_client.client.Error || error{TooManySubagents})!bool {
     client.poll_async_ready() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
-        else => {},
+        else => |other| return other,
     };
     for (0..ymir_client.client.ASYNC_SLOTS_MAX) |_| {
         const view = client.peek_async() orelse break;
@@ -1068,52 +1111,77 @@ fn drain_async(
     return false;
 }
 
+/// Consumes a completed or timed-out void async reply. Only `error.Remote` is ignored (already
+/// resolved, no running turn, or ended subagent); `Closed`/`NotConnected` report link closure;
+/// `Timeout`, `BadMessage`, and other wire errors fail the run.
 fn drain_void_async(
     client: *Client,
     arena: Allocator,
     id: i64,
     comptime method: wire.Method,
-) error{OutOfMemory}!bool {
+) ymir_client.client.Error!bool {
     _ = client.take_async(arena, id, method) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.Remote => return false,
         error.Closed, error.NotConnected => return true,
-        else => {},
+        else => |other| return other,
     };
     return false;
 }
 
-/// Queues `request/respond` with no over the async Link.
+/// Sends `request/respond` with no for pending requests. Stops on `error.Backlog` so any
+/// unanswered requests stay queued and retry on the next pass.
+fn begin_pending_denies(state: *Run, client: *Client, arena: Allocator) !void {
+    var sent: usize = 0;
+    defer if (sent > 0) {
+        for (state.pending_denies.items[0..sent]) |deny| state.gpa.free(deny.id);
+        state.pending_denies.replaceRangeAssumeCapacity(0, sent, &.{});
+    };
+    for (state.pending_denies.items) |deny| {
+        const queued = try begin_answer_no(client, arena, state.session, deny.id, deny.kind);
+        if (!queued) break;
+        sent += 1;
+    }
+}
+
+/// Queues `request/respond` with no over the async Link. Returns false on `error.Backlog` when
+/// all async slots are busy so the caller retries on the next pass.
 fn begin_answer_no(
     client: *Client,
     arena: Allocator,
     session: []const u8,
-    request: wire.Request,
-) !void {
-    const decision: []const u8 = switch (request.kind) {
+    request_id: []const u8,
+    kind: wire.RequestKind,
+) !bool {
+    const decision: []const u8 = switch (kind) {
         .tool, .command, .file_change => "\"deny\"",
         .select, .confirm, .input, .editor => "{\"cancelled\":true}",
     };
     const value = try std.json.parseFromSliceLeaky(wire.Value, arena, decision, .{});
     _ = client.begin_async(.request_respond, .@"request/respond", .{
         .session = session,
-        .request = request.request,
+        .request = request_id,
         .decision = value,
     }, .{}) catch |err| switch (err) {
-        error.Backlog, error.Remote => {},
+        error.Backlog => return false,
+        error.Remote => return true,
         else => |other| return other,
     };
+    return true;
 }
 
-/// Queues `turn/interrupt` over the async Link.
-fn begin_interrupt(client: *Client, session: []const u8) !void {
-    if (client.has_async(.turn_interrupt)) return;
+/// Queues `turn/interrupt` over the async Link. Returns false on `error.Backlog` so the caller
+/// retries on the next pass.
+fn begin_interrupt(client: *Client, session: []const u8) !bool {
+    if (client.has_async(.turn_interrupt)) return true;
     const params: wire.TurnInterruptParams = .{ .session = session };
     _ = client.begin_async(.turn_interrupt, .@"turn/interrupt", params, .{}) catch |err| {
-        switch (err) {
-            error.Backlog, error.Remote => {},
-            else => |other| return other,
-        }
+        return switch (err) {
+            error.Backlog => false,
+            error.Remote => true,
+            else => |other| other,
+        };
     };
+    return true;
 }
 
 /// Queues `subagents/cancel` over the async Link for each live subagent of the session.

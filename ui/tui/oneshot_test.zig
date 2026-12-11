@@ -1412,3 +1412,448 @@ test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-model
         try testing.expect(std.mem.find(u8, lm.stdout, "fake/m") != null);
     }
 }
+
+fn send_error(peer: Stream, call: WireCall, code: i64, message: []const u8) !void {
+    var out = peer.writer(testing.io, &.{});
+    try out.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n",
+        .{ call.id, code, message },
+    );
+}
+
+fn send_raw(peer: Stream, line: []const u8) !void {
+    var out = peer.writer(testing.io, &.{});
+    try out.interface.writeAll(line);
+}
+
+fn serve_handshake(peer: Stream, arena: std.mem.Allocator, methods_json: []const u8) !void {
+    const init = try next_call(peer, arena);
+    try testing.expectEqualStrings("initialize", init.method);
+    const body = try std.fmt.allocPrint(
+        arena,
+        "{{\"protocol_version\":1,\"server_info\":{{\"name\":\"test\",\"version\":\"1\"}}," ++
+            "\"client\":{{\"id\":\"c\",\"level\":\"drive\"}}," ++
+            "\"capabilities\":{{\"methods\":[{s}]}}}}",
+        .{methods_json},
+    );
+    try send_result(peer, init, body);
+    try testing.expectEqualStrings("initialized", (try next_call(peer, arena)).method);
+}
+
+fn serve_close_within(listener: *Listener, wait_ms: i32) !void {
+    const io = testing.io;
+    if (!ready(listener.socket.handle, wait_ms)) return error.NoCloseConnection;
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try serve_handshake(peer, arena, "\"session/close\"");
+    const close = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/close", close.method);
+    try send_result(peer, close, "{\"closed\":true}");
+}
+
+fn run_mock_client(
+    client: *Client,
+    options: oneshot.Options,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !Exit {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    _ = try client.handshake(memory.allocator());
+    return oneshot.run(testing.allocator, client, options, .{ .root = "." }, out, err_out);
+}
+
+const ALL_MOCK_METHODS =
+    "\"session/create\",\"session/subscribe\",\"session/unsubscribe\",\"session/close\"," ++
+    "\"session/stats\",\"subagents/list\",\"subagents/cancel\",\"turn/start\"," ++
+    "\"turn/interrupt\",\"request/respond\",\"model/list\",\"settings/write\"";
+
+test "oneshot: async backlog retries unanswered request/respond denies instead of dropping them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = 3000 });
+    defer client.deinit();
+    try client.connect(path);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+    const opts: oneshot.Options = .{ .prompt = "test", .format = .json };
+    var run_task = try io.concurrent(
+        run_mock_client,
+        .{ &client, opts, &out.writer, &err_out.writer },
+    );
+    defer _ = run_task.cancel(io) catch null;
+
+    try serve_handshake(peer, arena, ALL_MOCK_METHODS);
+    const create = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/create", create.method);
+    try send_result(peer, create, "{\"session\":\"s_created\"}");
+    const sub = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/subscribe", sub.method);
+    try send_result(peer, sub, "{\"last_seq\":0}");
+    const turn = try next_call(peer, arena);
+    try testing.expectEqualStrings("turn/start", turn.method);
+
+    // Burst 18 request.opened events (more than ASYNC_SLOTS_MAX = 16) before answering any.
+    const burst: usize = ymir_client.client.ASYNC_SLOTS_MAX + 2;
+    for (0..burst) |i| {
+        const ev = try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_created\"," ++
+                "\"type\":\"request.opened\",\"data\":{{\"request\":\"r_{d}\"," ++
+                "\"session\":\"s_created\",\"kind\":\"tool\"}}}}}}\n",
+            .{i},
+        );
+        try send_raw(peer, ev);
+    }
+    try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+
+    // Collect the first 16 denies without replying so all async slots saturate and hit Backlog.
+    var first_batch: [ymir_client.client.ASYNC_SLOTS_MAX]WireCall = undefined;
+    var received: [burst]bool = @splat(false);
+    var first_count: usize = 0;
+    for (0..burst * 2) |_| {
+        if (first_count == first_batch.len) break;
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"request/respond" => {
+                first_batch[first_count] = call;
+                first_count += 1;
+                const req_id = call.params.object.get("request").?.string;
+                const idx = try std.fmt.parseInt(usize, req_id[2..], 10);
+                received[idx] = true;
+            },
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            else => return error.UnexpectedRequest,
+        }
+    }
+    try testing.expectEqual(first_batch.len, first_count);
+    // Now release the 16 slots and require the remaining 2 denies to be retried and arrive.
+    for (first_batch) |call| try send_result(peer, call, "{\"seq\":1}");
+
+    var remaining: usize = burst - first_batch.len;
+    for (0..6) |_| {
+        if (remaining == 0) break;
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"request/respond" => {
+                const req_id = call.params.object.get("request").?.string;
+                const idx = try std.fmt.parseInt(usize, req_id[2..], 10);
+                received[idx] = true;
+                try send_result(peer, call, "{\"seq\":1}");
+                remaining -= 1;
+            },
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            else => return error.UnexpectedRequest,
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), remaining);
+    for (received) |seen| try testing.expect(seen);
+
+    try send_raw(
+        peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_created\"," ++
+            "\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n",
+    );
+    for (0..20) |_| {
+        const call = try next_call(peer, arena);
+        const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+            return error.UnexpectedRequest;
+        switch (method) {
+            .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
+            .@"session/unsubscribe" => {
+                try send_result(peer, call, "{}");
+                break;
+            },
+            else => return error.UnexpectedRequest,
+        }
+    } else return error.NoUnsubscribe;
+
+    var closer = try io.concurrent(serve_close_within, .{ &listener, 3000 });
+    defer closer.cancel(io) catch |err| std.log.debug("close responder: {t}", .{err});
+    const exit = try run_task.await(io);
+    try closer.await(io);
+    try testing.expectEqual(Exit.done, exit);
+}
+
+const AsyncVoidCase = enum {
+    respond_bad_message,
+    respond_timeout,
+    respond_remote_ignored,
+    interrupt_bad_message,
+    cancel_bad_message,
+};
+
+test "oneshot: async request/respond, turn/interrupt, and subagents/cancel ignore Remote but fail on Timeout and BadMessage" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    for (std.enums.values(AsyncVoidCase)) |case| {
+        const timeout_ms: u32 = if (case == .respond_timeout) 100 else 3000;
+        var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = timeout_ms });
+        defer client.deinit();
+        try client.connect(path);
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_out.deinit();
+        const opts: oneshot.Options = .{
+            .prompt = "test",
+            .format = .json,
+            .max_cost = switch (case) {
+                .interrupt_bad_message, .cancel_bad_message => 0.01,
+                else => null,
+            },
+        };
+        var run_task = try io.concurrent(
+            run_mock_client,
+            .{ &client, opts, &out.writer, &err_out.writer },
+        );
+        defer _ = run_task.cancel(io) catch null;
+
+        try serve_handshake(peer, arena, ALL_MOCK_METHODS);
+        const create = try next_call(peer, arena);
+        try send_result(peer, create, "{\"session\":\"s_created\"}");
+        const sub = try next_call(peer, arena);
+        try send_result(peer, sub, "{\"last_seq\":0}");
+        const turn = try next_call(peer, arena);
+
+        switch (case) {
+            .respond_bad_message, .respond_timeout, .respond_remote_ignored => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"request.opened\"," ++
+                        "\"data\":{\"request\":\"r1\",\"session\":\"s_created\"," ++
+                        "\"kind\":\"tool\"}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                const req = blk: for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "request/respond")) break :blk call;
+                    try send_result(peer, call, "{}");
+                } else return error.UnexpectedRequest;
+                switch (case) {
+                    .respond_bad_message => {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{req.id},
+                        );
+                        try send_raw(peer, bad);
+                    },
+                    .respond_timeout => {},
+                    .respond_remote_ignored => {
+                        try send_error(peer, req, -32000, "already resolved");
+                        try send_raw(
+                            peer,
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                                "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                                "\"data\":{\"status\":\"completed\"}}}\n",
+                        );
+                        for (0..20) |_| {
+                            const call = try next_call(peer, arena);
+                            if (std.mem.eql(u8, call.method, "session/unsubscribe")) {
+                                try send_result(peer, call, "{}");
+                                break;
+                            }
+                            try send_result(peer, call, "{}");
+                        } else return error.NoUnsubscribe;
+                    },
+                    else => unreachable,
+                }
+            },
+            .interrupt_bad_message => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                        "\"data\":{\"status\":\"completed\"," ++
+                        "\"usage\":{\"input\":1,\"output\":1,\"cost\":0.05}}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "turn/interrupt")) {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{call.id},
+                        );
+                        try send_raw(peer, bad);
+                        break;
+                    }
+                    try send_result(peer, call, "{}");
+                } else return error.UnexpectedRequest;
+            },
+            .cancel_bad_message => {
+                try send_raw(
+                    peer,
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"subagent.updated\"," ++
+                        "\"data\":{\"session\":\"yw_1\",\"state\":\"running\"}}}\n" ++
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+                        "\"session\":\"s_created\",\"type\":\"turn.completed\"," ++
+                        "\"data\":{\"status\":\"completed\"," ++
+                        "\"usage\":{\"input\":1,\"output\":1,\"cost\":0.05}}}}\n",
+                );
+                try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+                for (0..10) |_| {
+                    const call = try next_call(peer, arena);
+                    if (std.mem.eql(u8, call.method, "subagents/cancel")) {
+                        const bad = try std.fmt.allocPrint(
+                            arena,
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{d}}}\n",
+                            .{call.id},
+                        );
+                        try send_raw(peer, bad);
+                        break;
+                    }
+                    if (std.mem.eql(u8, call.method, "turn/interrupt")) {
+                        try send_result(peer, call, "{\"seq\":1}");
+                    } else if (std.mem.eql(u8, call.method, "subagents/list")) {
+                        try send_result(
+                            peer,
+                            call,
+                            "{\"subagents\":[{\"session\":\"yw_1\",\"state\":\"running\"}]}",
+                        );
+                    } else {
+                        try send_result(peer, call, "{}");
+                    }
+                } else return error.UnexpectedRequest;
+            },
+        }
+
+        const wait_ms: i32 = if (case == .respond_timeout) 600 else 1500;
+        var closer = try io.concurrent(serve_close_within, .{ &listener, wait_ms });
+        defer closer.cancel(io) catch |err| std.log.debug("close responder: {t}", .{err});
+        try closer.await(io);
+        const result = run_task.await(io);
+        switch (case) {
+            .respond_bad_message, .interrupt_bad_message, .cancel_bad_message => {
+                try testing.expectError(error.BadMessage, result);
+            },
+            .respond_timeout => try testing.expectError(error.Timeout, result),
+            .respond_remote_ignored => try testing.expectEqual(Exit.done, try result),
+        }
+    }
+}
+
+const ModelResolveCase = enum { not_served, host_error, ambiguous, unknown };
+
+test "oneshot: resolve_model host failures exit 1 while unknown and ambiguous models exit 2" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    for (std.enums.values(ModelResolveCase)) |case| {
+        var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = 3000 });
+        defer client.deinit();
+        try client.connect(path);
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer err_out.deinit();
+        const query: []const u8 = if (case == .unknown) "nonexistent" else "sonnet";
+        const opts: oneshot.Options = .{ .prompt = "test", .model = query };
+        var run_task = try io.concurrent(
+            run_mock_client,
+            .{ &client, opts, &out.writer, &err_out.writer },
+        );
+        defer _ = run_task.cancel(io) catch null;
+
+        const methods = if (case == .not_served)
+            "\"session/create\",\"session/subscribe\",\"turn/start\""
+        else
+            ALL_MOCK_METHODS;
+        try serve_handshake(peer, arena, methods);
+
+        switch (case) {
+            .not_served => {},
+            .host_error => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_error(peer, call, -32000, "catalog offline");
+            },
+            .ambiguous => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_result(
+                    peer,
+                    call,
+                    "{\"models\":[{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4\"}," ++
+                        "{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4-5\"}]}",
+                );
+            },
+            .unknown => {
+                const call = try next_call(peer, arena);
+                try testing.expectEqualStrings("model/list", call.method);
+                try send_result(
+                    peer,
+                    call,
+                    "{\"models\":[{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4\"}]}",
+                );
+            },
+        }
+
+        const exit = try run_task.await(io);
+        switch (case) {
+            .not_served, .host_error => {
+                try testing.expectEqual(Exit.failed, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "model/list") != null);
+            },
+            .ambiguous => {
+                try testing.expectEqual(Exit.usage, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "ambiguous") != null);
+            },
+            .unknown => {
+                try testing.expectEqual(Exit.usage, exit);
+                try testing.expect(std.mem.find(u8, err_out.written(), "unknown model") != null);
+            },
+        }
+    }
+}
