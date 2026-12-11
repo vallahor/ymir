@@ -535,8 +535,6 @@ pub const Config = struct {
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
-    /// The agent's own role (`main`, `subagent`, `reviewer`, `oracle`, ...).
-    role: prompt.Role = .main,
     /// A copy of a busy main session that answers its subagents' calls for it.
     oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
@@ -3937,14 +3935,19 @@ fn prepare_finished_batch(
     const texts = try arena.alloc([]const u8, count_calls);
     for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
     const guide_schemas = native.tools.schemas();
+    const plan_work = native.notes.vtable.plan_work(native.notes.context);
     const context: Guide.Context = .{
         .schemas = guide_schemas,
         .io = native.io,
         .cwd = native.config.parts.cwd,
         .tools = native.tools,
-        .subagent = switch (native.config.role) {
-            .main => false,
-            .orchestrator, .subagent, .reviewer, .eval, .summarize, .oracle => true,
+        .plan = switch (plan_work) {
+            .none => 0,
+            .open => |open| open.plan,
+        },
+        .edit_steps = switch (plan_work) {
+            .none => 0,
+            .open => |open| open.edit_steps,
         },
         .answer = answer.items,
         .revert = offers_revert(guide_schemas),

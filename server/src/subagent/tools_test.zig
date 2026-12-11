@@ -338,6 +338,7 @@ test "subagent start: start_child_json links request=N and refuses a row that is
             arena,
             try arena.print(args, .{bad}),
             "",
+            0,
         );
         try testing.expect(refused.failed);
         try testing.expectEqualStrings(try arena.print(
@@ -348,7 +349,13 @@ test "subagent start: start_child_json links request=N and refuses a row that is
     }
     try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
 
-    const started = try rig.coordinator.start_child_json(arena, try arena.print(args, .{row}), "");
+    const started = try rig.coordinator.start_child_json(
+        arena,
+        try arena.print(args, .{row}),
+        "",
+        0,
+    );
+
     errdefer std.debug.print("{s}\n", .{started.text});
     try testing.expect(!started.failed);
     try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
@@ -3954,6 +3961,7 @@ test "orch-role b4: subagent.* and start_child_json refuse removed agent and rol
                 .{bad_agent},
             ),
             "",
+            0,
         );
         try testing.expect(res.failed);
         try testing.expectEqualStrings(Coordinator.AGENT_REMOVED_ERROR, res.text);
@@ -3968,6 +3976,7 @@ test "orch-role b4: subagent.* and start_child_json refuse removed agent and rol
             .{child_id},
         ),
         "",
+        0,
     );
     try testing.expect(direct_orch_of.failed);
     try testing.expectEqualStrings(Coordinator.AGENT_REMOVED_ERROR, direct_orch_of.text);
@@ -3976,6 +3985,7 @@ test "orch-role b4: subagent.* and start_child_json refuse removed agent and rol
         arena,
         "{\"task\":\"x\",\"metadata\":{\"role\":\"specialist\"},\"query_skip\":\"no files\"}",
         "",
+        0,
     );
     try testing.expect(direct_meta.failed);
     try testing.expect(std.mem.find(u8, direct_meta.text, "metadata") != null);

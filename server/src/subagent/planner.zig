@@ -115,6 +115,19 @@ pub const Plan = struct {
     }
 };
 
+/// What the open plan of a session still holds for the guide.
+pub const Work = union(enum) {
+    /// The session has no open plan.
+    none,
+    open: Open,
+
+    pub const Open = struct {
+        plan: i64,
+        /// The steps that have not ended and whose kind edits code.
+        edit_steps: u32,
+    };
+};
+
 /// Why a planner write was refused: shown to the agent as text by the tool layer.
 pub const Refusal = enum {
     no_plan,
@@ -435,6 +448,41 @@ fn step_has_kind(db: Db) Error!bool {
     return statement.step();
 }
 
+/// The newest open plan of `session` and the count of its open steps that edit code.
+pub fn open_work(db: Db, session: []const u8) Error!Work {
+    const id = id: {
+        var statement = try db.prepare(
+            "SELECT id FROM plan WHERE session = ?1 AND state = ?2 ORDER BY id DESC LIMIT 1",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, session);
+        try statement.bind_int(2, @backingInt(PlanState.open));
+        if (!try statement.step()) return .none;
+        break :id statement.column_int(0);
+    };
+    var edit_steps: u32 = 0;
+    // A store from before the step kind names no step that edits.
+    if (try step_has_kind(db)) {
+        var statement = try db.prepare("SELECT state, kind FROM step WHERE plan = ?1 LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_int(1, id);
+        try statement.bind_int(2, PLAN_STEPS_MAX);
+        while (try statement.step()) {
+            const state = std.enums.fromInt(StepState, statement.column_int(0)) orelse
+                return error.Mismatch;
+            const raw = statement.column_text(1);
+            if (raw.len == 0 or ended(state)) continue;
+            const kind = TaskKind.parse(raw) catch return error.Mismatch;
+            switch (kind) {
+                .code, .fix => edit_steps += 1,
+                .review, .investigate, .design, .docs, .integrate, .eval, .summarize => {},
+            }
+        }
+    }
+    assert(edit_steps <= PLAN_STEPS_MAX);
+    return .{ .open = .{ .plan = id, .edit_steps = edit_steps } };
+}
+
 /// Reads plan `id` with its steps, criteria and needs into `arena`; null when there is none.
 pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var plan: Plan = undefined;
@@ -742,6 +790,58 @@ pub fn set_step(
     committed = true;
     assert(changed.state == step.state);
     return .{ .ok = changed };
+}
+
+/// Closes step `step_n` of plan `plan_id` to terminal `state` (`.done` or `.skipped`), passing
+/// any criteria on `.done` and keeping the plan and step rows when the last step ends.
+/// Idempotent: returns `.ok` without writing when the plan or step is missing or already ended.
+pub fn close_step(
+    db: Db,
+    arena: std.mem.Allocator,
+    plan_id: i64,
+    step_n: u32,
+    state: StepState,
+    checker: []const u8,
+    note: []const u8,
+    now_ms: i64,
+) Error!Result(Changed) {
+    assert(ended(state));
+    if (plan_id == 0 or step_n == 0) return .{ .ok = .{ .state = state } };
+    const found = (try load(db, arena, plan_id)) orelse return .{ .ok = .{ .state = state } };
+    if (found.state != .open or step_n > found.steps.len) return .{ .ok = .{ .state = state } };
+    const step = found.steps[step_n - 1];
+    if (ended(step.state)) return .{ .ok = .{ .state = step.state } };
+    const checks = if (state == .done and step.criteria.len > 0) blk: {
+        const list = try arena.alloc(Check, step.criteria.len);
+        for (list, 1..) |*check, k| check.* = .{ .k = @intCast(k), .pass = true, .note = note };
+        break :blk list;
+    } else &.{};
+    return set_step(db, arena, plan_id, step_n, .{
+        .state = state,
+        .checks = checks,
+        .checker = checker,
+        .owner = true,
+        .keep_on_end = true,
+    }, now_ms);
+}
+
+/// Picks the open, unowned step number (1-based) in `plan` for a workflow stage with ordinal
+/// `stage_index` and `kind`; returns 0 when no open unowned step remains.
+pub fn pick_stage_step(plan: *const Plan, stage_index: u32, kind: TaskKind) u32 {
+    if (plan.state != .open) return 0;
+    if (stage_index >= 1 and stage_index <= plan.steps.len) {
+        const s = plan.steps[stage_index - 1];
+        if (!ended(s.state) and s.who.len == 0 and (s.kind == null or s.kind.? == kind)) {
+            return s.n;
+        }
+    }
+    for (plan.steps) |s| {
+        if (!ended(s.state) and s.who.len == 0 and s.kind == kind) return s.n;
+    }
+    for (plan.steps) |s| {
+        if (!ended(s.state) and s.who.len == 0) return s.n;
+    }
+    return 0;
 }
 
 /// A brief as a step keeps it: trimmed, at most BRIEF_LINES lines and BRIEF_BYTES_MAX bytes

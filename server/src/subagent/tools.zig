@@ -1230,6 +1230,7 @@ pub fn start_child_json(
     arena: Allocator,
     args_json: []const u8,
     request_id: []const u8,
+    step: u32,
 ) Allocator.Error!Result {
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -1252,6 +1253,9 @@ pub fn start_child_json(
         "lessons",  "issue", "pr",         "fix",   "request",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
+    }
+    if (step != 0 and !forwarded.contains("step")) {
+        try forwarded.put(arena, "step", .{ .integer = step });
     }
     if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
     const payload = try std.json.Stringify.valueAlloc(

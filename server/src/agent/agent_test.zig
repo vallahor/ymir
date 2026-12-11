@@ -1000,79 +1000,6 @@ test "guide phase reference: git phases" {
     try receiver.finish();
 }
 
-test "guide: subagent role suppresses delegate hint through agent turn" {
-    const PlanTools = struct {
-        const SCHEMAS = [_]types.ToolSchema{.{
-            .name = "codemode",
-            .description = "Run a Lua script.",
-            .schema = "{}",
-        }};
-        const NESTED = [_]tools_module.Nested{.{
-            .name = "plan",
-            .args_json = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[{\"title\":\"a\"}]}",
-            .created_plan = 1,
-        }};
-        const VTABLE: tools_module.Tools.VTable = .{
-            .schemas = schemas,
-            .lane = lane,
-            .run = run,
-        };
-
-        fn tools(self: *@This()) tools_module.Tools {
-            return .{ .context = self, .vtable = &VTABLE };
-        }
-
-        fn schemas(_: *anyopaque) []const types.ToolSchema {
-            return &SCHEMAS;
-        }
-
-        fn lane(_: *anyopaque, _: catalog.Kind) tools_module.Lane {
-            return .bash;
-        }
-
-        fn run(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-            _: tools_module.Call,
-            _: *const std.atomic.Value(bool),
-        ) tools_module.Result {
-            return .{ .text = "Plan P1 created.", .nested = &NESTED };
-        }
-    };
-
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const replies = [_]fake.Reply{
-        try guide_answer(arena, "", &.{.{
-            .id = "c1",
-            .name = "codemode",
-            .args_json = "{\"code\":\"return plan{title='x', steps={'a'}}\"}",
-        }}),
-        .{ .script = .{ .text = "done" } },
-    };
-    const delegate_marker = "If you delegate steps of this plan:";
-    for (std.meta.tags(prompt.Role)) |role| {
-        var receiver: Harness = undefined;
-        try receiver.start(&replies, false);
-        defer receiver.close();
-        var plan_tools: PlanTools = .{};
-        receiver.native.config.role = role;
-        receiver.native.config.parts.cwd = "";
-        receiver.native.guide.pieces = GUIDE_PIECES;
-        receiver.native.tools = plan_tools.tools();
-        var output: std.Io.Writer.Allocating = .init(testing.allocator);
-        defer output.deinit();
-        try receiver.native.agent().prompt(.{ .text = "go" });
-        try pull(&receiver.native, &output, null);
-        const result = try guide_result(&receiver.native, "c1");
-        const has_delegate = std.mem.find(u8, result.parts[0].text, delegate_marker) != null;
-        errdefer std.debug.print("role={t} result:\n{s}\n", .{ role, result.parts[0].text });
-        try testing.expectEqual(role == .main, has_delegate);
-        try receiver.finish();
-    }
-}
-
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
     block: bool = false,
@@ -1320,6 +1247,284 @@ test "agent core: two sessions on one fake provider both finish a turn" {
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
     try testing.expectEqual(@as(u32, 2), h.server.accepted);
+}
+
+/// Tools whose `check` passes. From the second check on, each check first ends the next open
+/// step of the plan, as the end of a subagent does between two batches of the session.
+const PlanStepTool = struct {
+    db: rewind_planner.Db,
+    plan: i64,
+    checks: u32 = 0,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const tool: *PlanStepTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, "check")) return .{ .text = "ran" };
+        tool.checks += 1;
+        if (tool.checks > 1) {
+            const ended = rewind_planner.set_step(
+                tool.db,
+                testing.allocator,
+                tool.plan,
+                tool.checks - 1,
+                .{ .state = .done },
+                20,
+            ) catch return .{ .text = "the step did not end", .is_error = true };
+            if (ended != .ok) return .{ .text = "the step did not end", .is_error = true };
+        }
+        return .{ .text = "clean" };
+    }
+};
+
+test "agent core: the guide holds C7 while the session's plan has an open edit step" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const C7 = comptime @import("guide_composite.zig").TEXT.get(.c7);
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var check: std.Io.Writer.Allocating = .init(gpa);
+    defer check.deinit();
+    try fake.write_script(
+        &check.writer,
+        .{ .tool_name = "check", .tool_args = "{\"paths\":[\"a.zig\"]}" },
+        false,
+    );
+    const replies = [_]fake.Reply{
+        .{ .recorded = EDIT_CALL },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_test", .session = "s_test", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    const planner_db = coordination.planner_db;
+    const created = try rewind_planner.create(planner_db, "/p", "s_test", "Plan", "", &.{
+        .{ .title = "Add a", .kind = .code },
+        .{ .title = "Fix b", .kind = .fix },
+    }, 1);
+    if (created != .ok) return error.TestUnexpectedResult;
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .subagents = .init(gpa, io, clock.clock(), coordination.db, planner_db, "sup:s_test"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: PlanStepTool = .{ .db = planner_db, .plan = created.ok };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = PlanStepTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Add a and fix b" });
+    try pull(&h.native, &out, null);
+    const messages = h.native.history.items();
+    try testing.expectEqual(10, messages.len);
+    var results: [4][]const u8 = undefined;
+    for (&results, 1..) |*text, round|
+        text.* = messages[round * 2].blocks[0].tool_result.parts[0].text;
+    try testing.expect(std.mem.find(u8, results[0], "[ymir guide] Changed since the last " ++
+        "verification: a.zig") != null);
+    // The check passed with two edit steps open, then with one: the next step edits again.
+    try testing.expect(std.mem.find(u8, results[1], C7) == null);
+    try testing.expect(std.mem.find(u8, results[2], C7) == null);
+    // The last edit step ended before the third check.
+    try testing.expect(std.mem.find(u8, results[3], C7) != null);
+    try testing.expectEqual(3, tool.checks);
+    try h.finish();
+}
+
+/// Tools whose `check` passes. From the second check on, each check first delivers the open
+/// inline stage of the session's workflow through the production `Coordination.deliver` path.
+const WorkflowStageTool = struct {
+    coordination: *@import("../runner/coordination.zig"),
+    checks: u32 = 0,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const red_green = @import("../subagent/red_green.zig");
+        const tool: *WorkflowStageTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, "check")) return .{ .text = "ran" };
+        tool.checks += 1;
+        red_green.save(tool.coordination.db, arena, "sup:s_wf_c7", 20_000 + tool.checks, .{
+            .kind = .check,
+            .cmd = "zig build check",
+            .ok = true,
+            .exit = 0,
+        }) catch return .{ .text = "red_green save failed", .is_error = true };
+        if (tool.checks > 1) {
+            const payload =
+                \\{"verb":"code","status":"pass","summary":"stage done","checks":"from_run"}
+            ;
+            const helpers = tool.coordination.helpers();
+            const res = helpers.call(
+                helpers.context,
+                arena,
+                .deliver,
+                payload,
+                &tool.stop,
+                null,
+            ) catch return .{ .text = "deliver failed", .is_error = true };
+            if (res.failed) return .{ .text = res.text, .is_error = true };
+        }
+        return .{ .text = "clean" };
+    }
+};
+
+test "agent core: guide holds C7 across a two-stage code workflow until the last stage ends" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const TestHost = @import("../runner/TestHost.zig");
+    const Bell = @import("../subagent/bell.zig");
+    const db_module = @import("../subagent/db.zig");
+    const requests = @import("../subagent/requests.zig");
+    const store = @import("../store/store.zig");
+    const C7 = comptime @import("guide_composite.zig").TEXT.get(.c7);
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db_path = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db_path);
+
+    var check: std.Io.Writer.Allocating = .init(gpa);
+    defer check.deinit();
+    try fake.write_script(
+        &check.writer,
+        .{ .tool_name = "check", .tool_args = "{\"paths\":[\"a.zig\"]}" },
+        false,
+    );
+    const replies = [_]fake.Reply{
+        .{ .recorded = EDIT_CALL },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .script = .{ .text = "done" } },
+    };
+
+    var clock: FakeClock = .{ .wall = 20_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, 0);
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = root,
+        .project_root = root,
+    });
+    defer host.scheduler.deinit();
+
+    var main: Coordination = undefined;
+    try main.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_wf_c7", .session = "s_wf_c7", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main.deinit();
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var wf_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer wf_arena.deinit();
+    const start_args = try std.json.Stringify.valueAlloc(wf_arena.allocator(), .{
+        .action = "run",
+        .@"inline" = true,
+        .name = "two-code",
+        .code = "local s1 = subagent.start{kind=\"code\", name=\"part-a\", task=\"Add a\"}\n" ++
+            "local s2 = subagent.start{kind=\"code\", name=\"part-b\", task=\"Add b\"}\n" ++
+            "return s1.summary .. \";\" .. s2.summary",
+    }, .{});
+    var wf_stop: std.atomic.Value(bool) = .init(false);
+    const main_helpers = main.helpers();
+    const started = try main_helpers.call(
+        main_helpers.context,
+        wf_arena.allocator(),
+        .workflow,
+        start_args,
+        &wf_stop,
+        null,
+    );
+    try testing.expect(!started.failed);
+
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, root),
+        .subagents = .init(gpa, io, clock.clock(), main.db, main.planner_db, "sup:s_wf_c7"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: WorkflowStageTool = .{ .coordination = &main };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = WorkflowStageTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Add a and b" });
+    try pull(&h.native, &out, null);
+    const messages = h.native.history.items();
+    try testing.expectEqual(10, messages.len);
+    var results: [4][]const u8 = undefined;
+    for (&results, 1..) |*text, round|
+        text.* = messages[round * 2].blocks[0].tool_result.parts[0].text;
+    try testing.expect(std.mem.find(u8, results[0], "[ymir guide] Changed since the last " ++
+        "verification: a.zig") != null);
+    // Both code stages open, then first ended and second still open: C7 is held both times.
+    try testing.expect(std.mem.find(u8, results[1], C7) == null);
+    try testing.expect(std.mem.find(u8, results[2], C7) == null);
+    // Second (last) code stage ended before the third check: C7 fires.
+    try testing.expect(std.mem.find(u8, results[3], C7) != null);
+    try testing.expectEqual(3, tool.checks);
+    try testing.expectEqual(rewind_planner.Work.none, try rewind_planner.open_work(
+        main.planner_db,
+        "s_wf_c7",
+    ));
+    try h.finish();
 }
 
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
