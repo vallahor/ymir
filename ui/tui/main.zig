@@ -172,10 +172,7 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     defer app.deinit();
     app.start(&client, arena_state.allocator(), launch.mode) catch |err| {
         const message = if (err == error.Remote) client.last_error.message() else @errorName(err);
-        if (std.mem.find(u8, message, "not a project folder") != null) {
-            return fail(err_out, "ymir-tui: {s}; run inside a project folder\n", .{message});
-        }
-        return fail(err_out, "ymir-tui: {s}\n", .{message});
+        return fail_start(err_out, message);
     };
     _ = arena_state.reset(.retain_capacity);
 
@@ -196,8 +193,17 @@ fn app_screen(init: std.process.Init, launch: App.Launch) !u8 {
     try open_log(io, socket_path);
     defer close_log();
     try renderer.probe();
-    try app_loop(&renderer, &app, &client, &arena_state);
-    return 0;
+    return switch (try app_loop(&renderer, &app, &client, &arena_state)) {
+        .quit => 0,
+        .start_failed => fail_start(err_out, app.notice()),
+    };
+}
+
+fn fail_start(err_out: *std.Io.Writer, message: []const u8) std.Io.Writer.Error!u8 {
+    if (std.mem.find(u8, message, "not a project folder") != null) {
+        return fail(err_out, "ymir-tui: {s}; run inside a project folder\n", .{message});
+    }
+    return fail(err_out, "ymir-tui: {s}\n", .{message});
 }
 
 /// The log goes to `ymir-tui.log` next to the host's socket while the screen is up; a run
@@ -280,13 +286,16 @@ fn leave(
     try tui.Screen.finish(&renderer.terminal.?, renderer.front.rows);
 }
 
-/// Draw on key, resize and host events. Ctrl+C and the end of the terminal exit the loop.
+const LoopEnd = enum { quit, start_failed };
+
+/// Draw on key, resize and host events. Ctrl+C and the end of the terminal exit the loop; so
+/// does the failed load of the session the launch opened.
 fn app_loop(
     renderer: *Renderer,
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
-) !void {
+) !LoopEnd {
     var screen: tui.Screen = .{};
     const terminal = &renderer.terminal.?;
     while (!renderer.input_ended) {
@@ -294,14 +303,21 @@ fn app_loop(
         const arena = arena_state.allocator();
         var again = false;
         const changed = try app.read_host(client, arena, &again);
-        if (app.host_closing) return leave(&screen, arena, renderer, app, client);
+        if (app.host_closing) {
+            try leave(&screen, arena, renderer, app, client);
+            return .quit;
+        }
+        if (app.start_state == .failed) {
+            try tui.Screen.finish(terminal, renderer.front.rows);
+            return .start_failed;
+        }
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
         const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
         for (events.events.items) |item| {
             if (tui.renderer.is_quit(item.data)) {
                 try tui.Screen.finish(terminal, renderer.front.rows);
-                return;
+                return .quit;
             }
             const quit = app.input(client, arena, item.data, events) catch |err| failed: {
                 app.report(client, err);
@@ -309,13 +325,20 @@ fn app_loop(
             };
             if (quit) {
                 try tui.Screen.finish(terminal, renderer.front.rows);
-                return;
+                return .quit;
             }
         }
         events.clear();
         // A call may have queued events while it waited for its reply.
         const updated = try app.read_host(client, arena, &again);
-        if (app.host_closing) return leave(&screen, arena, renderer, app, client);
+        if (app.host_closing) {
+            try leave(&screen, arena, renderer, app, client);
+            return .quit;
+        }
+        if (app.start_state == .failed) {
+            try tui.Screen.finish(terminal, renderer.front.rows);
+            return .start_failed;
+        }
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = try app.update_usage(client, clock);
         if (redraw or updated or usage_changed) {
@@ -327,9 +350,15 @@ fn app_loop(
             handles[0] = handle;
             break :ready &handles;
         } else &.{};
-        const delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;
+        const usage_delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;
+        // A reply of `open` that does not come ends at its deadline.
+        const delay = if (client.async_wait_ms()) |reply_ms|
+            @min(reply_ms, usage_delay orelse reply_ms)
+        else
+            usage_delay;
         _ = try renderer.wait(if (again) 0 else delay, ready);
     }
+    return .quit;
 }
 
 /// Print the events until Ctrl+C or q.

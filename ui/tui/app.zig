@@ -16,6 +16,28 @@ const App = @This();
 pub const Error = client_file.timeline.Error || client_file.client.Error || error{NoSnapshot};
 
 pub const PROMPT_BYTES_MAX = 64 << 10;
+/// The settings the footer shows.
+const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" };
+
+/// The session that the launch opens: until it loads, its failure ends the program.
+pub const StartState = enum { opening, open, failed };
+
+/// A call `open` starts and the frames do not wait for.
+const LoadStep = enum {
+    subscribe,
+    session_read,
+    settings,
+    commands,
+
+    fn method(comptime step: LoadStep) wire.Method {
+        return switch (step) {
+            .subscribe => .@"session/subscribe",
+            .session_read => .@"session/read",
+            .settings => .@"settings/read",
+            .commands => .@"commands/list",
+        };
+    }
+};
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
 const TOOLS_MODE = status_file.setting_index("tools_mode").?;
@@ -269,6 +291,10 @@ theme_preset: theme.Preset = .targino,
 tools_expanded: bool = false,
 /// Ctrl+T: the thinking rows show their whole text, not one line.
 thinking_shown: bool = false,
+/// The load of the session that the launch opened.
+start_state: StartState = .open,
+/// The ids of the `open` calls whose replies did not come yet.
+loading: std.enums.EnumArray(LoadStep, ?i64) = .initFill(null),
 /// The allocator of the open request copies.
 gpa: Allocator,
 requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
@@ -458,7 +484,7 @@ pub fn start(app: *App, client: *Client, arena: Allocator, mode: StartMode) Erro
         },
         .continue_last => {
             if (try app.find_latest_session(client, arena)) |id| {
-                return app.open(client, arena, id);
+                return app.open(client, id);
             }
             if (!client.serves(.@"session/create")) return;
             try app.create(client, arena);
@@ -468,9 +494,10 @@ pub fn start(app: *App, client: *Client, arena: Allocator, mode: StartMode) Erro
             try app.open_resume(client, arena);
         },
         .session => |id| {
-            try app.open(client, arena, id);
+            try app.open(client, id);
         },
     }
+    if (app.loading_session()) app.start_state = .opening;
 }
 
 fn find_latest_session(app: *App, client: *Client, arena: Allocator) Error!?[]const u8 {
@@ -491,7 +518,9 @@ fn find_latest_session(app: *App, client: *Client, arena: Allocator) Error!?[]co
     return null;
 }
 
-fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+/// Starts the calls that load session `id` and returns: the frames draw while the replies
+/// come, and `poll_loading` takes them.
+fn open(app: *App, client: *Client, id: []const u8) Error!void {
     if (id.len == 0 or id.len > app.session_bytes.len) return error.SessionIdTooLong;
     const same = app.session_len > 0 and std.mem.eql(u8, app.session(), id);
     if (app.session_len > 0 and !same) {
@@ -500,23 +529,21 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         }
         app.session_len = 0;
     }
-    const result = try client.subscribe(arena, .{
+    app.cancel_loading(client);
+    const subscribe = try client.begin_subscribe(.{
         .session = id,
         .root = app.project.root,
         .snapshot = .full,
     });
-    const snapshot = result.snapshot orelse return error.NoSnapshot;
-    if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
-    try app.timeline.load(arena, snapshot);
+    app.loading.set(.subscribe, subscribe);
+    // `id` may be `app.session()` itself.
     @memmove(app.session_bytes[0..id.len], id);
     app.session_len = @intCast(id.len);
-    app.clear_requests();
-    for (snapshot.requests) |request| _ = try app.push_request(request);
-    app.set_title(snapshot.session.title);
-    app.busy = app.timeline.turn_status == .running;
-    app.recall_index = null;
-    app.page_offset = 0;
     if (!same) {
+        app.timeline.clear();
+        app.clear_requests();
+        app.recall_index = null;
+        app.page_offset = 0;
         app.session_serial +%= 1;
         app.set_notice("");
         app.workflow_len = 0;
@@ -537,22 +564,112 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.status.usage.select(.quota);
         app.status.clear();
     }
-    for (snapshot.subagents) |subagent| app.update_subagent(subagent);
     app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
     app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
-        const read = try client.call(arena, .@"session/read", .{ .session = id });
-        app.apply_session_stats(read.stats);
-        app.take_settings(read.settings);
+        const read = try client.begin_async(.session_read, .@"session/read", .{
+            .session = app.session(),
+        }, .{});
+        app.loading.set(.session_read, read);
     }
-    if (client.serves(.@"settings/read")) try app.read_settings(client, arena);
-    if (client.serves(.@"commands/list")) try app.read_commands(client, arena);
+    if (client.serves(.@"settings/read")) {
+        const settings = try client.begin_async(.settings_read, .@"settings/read", .{
+            .session = app.session(),
+            .keys = SETTING_KEYS,
+        }, .{});
+        app.loading.set(.settings, settings);
+    }
+    if (client.serves(.@"commands/list")) {
+        const listed = try client.begin_async(.commands_list, .@"commands/list", .{
+            .session = app.session(),
+        }, .{});
+        app.loading.set(.commands, listed);
+    }
+}
+
+/// The snapshot of the session has not come yet.
+pub fn loading_session(app: *const App) bool {
+    return app.loading.get(.subscribe) != null;
+}
+
+fn cancel_loading(app: *App, client: *Client) void {
+    for (std.enums.values(LoadStep)) |step| {
+        const id = app.loading.get(step) orelse continue;
+        client.cancel_async_id(id);
+        app.loading.set(step, null);
+    }
+}
+
+/// Takes the replies of `open` that came; true when one came.
+fn poll_loading(app: *App, client: *Client, arena: Allocator) Error!bool {
+    var changed = false;
+    inline for (comptime std.enums.values(LoadStep)) |step| {
+        if (app.loading.get(step)) |id| {
+            if (try app.poll_step(client, arena, step, id)) changed = true;
+        }
+    }
+    return changed;
+}
+
+fn poll_step(app: *App, client: *Client, arena: Allocator, comptime step: LoadStep, id: i64) Error!bool {
+    const reply = client.poll_async(arena, step.method(), id) catch |err| {
+        app.loading.set(step, null);
+        switch (err) {
+            error.Remote, error.Timeout => {
+                app.report(client, err);
+                if (step == .subscribe) app.start_ended(.failed);
+                return true;
+            },
+            else => |rest| return rest,
+        }
+    };
+    const result = reply orelse return false;
+    app.loading.set(step, null);
+    switch (step) {
+        .subscribe => {
+            app.take_snapshot(client, arena, result) catch |err| switch (err) {
+                error.NoSnapshot, error.BadMessage => {
+                    app.report(client, err);
+                    app.start_ended(.failed);
+                    return true;
+                },
+                else => |rest| return rest,
+            };
+            app.start_ended(.open);
+        },
+        .session_read => {
+            app.apply_session_stats(result.stats);
+            app.take_settings(result.settings);
+        },
+        .settings => app.take_settings(result.settings),
+        .commands => try app.command_popup.set_remote(result),
+    }
+    return true;
+}
+
+/// The session the launch opened loaded, or failed to: a failure ends the program.
+fn start_ended(app: *App, state: StartState) void {
+    std.debug.assert(state != .opening);
+    if (app.start_state == .opening) app.start_state = state;
+}
+
+fn take_snapshot(app: *App, client: *Client, arena: Allocator, result: wire.SubscribeResult) Error!void {
+    const snapshot = result.snapshot orelse return error.NoSnapshot;
+    if (!std.mem.eql(u8, snapshot.session.id, app.session())) return error.BadMessage;
+    try app.timeline.load(arena, snapshot);
+    app.clear_requests();
+    for (snapshot.requests) |request| _ = try app.push_request(request);
+    app.set_title(snapshot.session.title);
+    app.busy = app.timeline.turn_status == .running;
+    app.recall_index = null;
+    app.page_offset = 0;
+    for (snapshot.subagents) |subagent| app.update_subagent(subagent);
     try app.refresh_vcs(client, arena);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     const created = try client.call(arena, .@"session/create", app.project);
-    try app.open(client, arena, created.session.id);
+    try app.open(client, created.session.id);
 }
 
 fn apply_setting(app: *App, value: wire.SettingValue) void {
@@ -575,10 +692,14 @@ pub fn update_usage(app: *App, client: *Client, clock: ProviderUsage.Clock) Erro
 
 /// Returns true when the screen needs a redraw. Limit each batch so keys are not starved.
 pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Error!bool {
-    var changed = false;
+    var changed = try app.poll_loading(client, arena);
     again.* = false;
     for (0..MESSAGES_MAX) |_| {
-        const message = (try client.poll_message(arena)) orelse return changed;
+        const message = (try client.poll_message(arena)) orelse {
+            // `poll_message` keeps the replies of `open` in their slots.
+            if (try app.poll_loading(client, arena)) changed = true;
+            return changed;
+        };
         const update = switch (message) {
             .event => |update| update,
             .request => |server_request| {
@@ -593,10 +714,13 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
             .unknown => continue,
         };
         if (!std.mem.eql(u8, update.session, app.session())) continue;
+        // The reply may have come with this event; the snapshot holds the events before it.
+        if (app.loading_session() and try app.poll_loading(client, arena)) changed = true;
+        if (app.loading_session()) continue;
         if (update.seq) |seq| if (seq <= app.timeline.last_seq) continue;
         const change = try app.timeline.apply(arena, update);
         if (change == .resync) {
-            try app.open(client, arena, app.session());
+            try app.open(client, app.session());
         } else {
             try app.update_status(arena, update);
             if (update.type == .@"turn.completed") {
@@ -1259,7 +1383,7 @@ fn resume_input(
             const len = @min(target_id.len, id_buf.len);
             @memcpy(id_buf[0..len], target_id[0..len]);
             app.resume_picker.close();
-            try app.open(client, arena, id_buf[0..len]);
+            try app.open(client, id_buf[0..len]);
             return false;
         },
         .rename => |req| {
@@ -1325,14 +1449,9 @@ fn resume_input(
 fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
-        .keys = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" },
+        .keys = SETTING_KEYS,
     });
     app.take_settings(read.settings);
-}
-
-fn read_commands(app: *App, client: *Client, arena: Allocator) Error!void {
-    const listed = try client.call(arena, .@"commands/list", .{ .session = app.session() });
-    try app.command_popup.set_remote(listed);
 }
 
 fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {

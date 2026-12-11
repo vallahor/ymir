@@ -354,22 +354,17 @@ fn readable(fd: posix.fd_t) !void {
 }
 
 fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Method) !Request {
-    // Each client call waits for a reply before it issues the next request.
-    var buffer: [4096]u8 = undefined;
-    const file: std.Io.File = .{ .handle = peer.socket.handle, .flags = .{ .nonblocking = false } };
-    const deadline = discover.timeout_of(testing.io, METHOD_TIMEOUT_MS);
-    const line = try discover.wait_line(testing.io, file, "", &buffer, deadline);
-    const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    try testing.expectEqual(method, message.method);
-    return message;
-}
-
-/// The next request from a reader that keeps the bytes after the line.
-fn take_request(reader: *std.Io.Reader, arena: std.mem.Allocator, method: wire.Method) !Request {
-    const line = try reader.takeDelimiter('\n') orelse return error.EndOfStream;
+    // The client may send more requests before a reply: the read takes one byte at a time, so
+    // the bytes after the line stay on the socket for the next call.
+    var buffer: [16 << 10]u8 = undefined;
+    var len: usize = 0;
+    const line = for (0..buffer.len) |_| {
+        try readable(peer.socket.handle);
+        const count = c.read(peer.socket.handle, buffer[len..].ptr, 1);
+        if (count != 1) return error.EndOfStream;
+        if (buffer[len] == '\n') break buffer[0..len];
+        len += 1;
+    } else return error.LineTooLong;
     const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -1229,11 +1224,9 @@ test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, 
     // Press Enter to switch to s_new: must unsubscribe s_1 then subscribe s_new. The subscribe
     // does not wait for the unsubscribe reply: both requests can come in one read.
     try write_all(pty.master, "\r");
-    var pair_buffer: [4096]u8 = undefined;
-    var pair = peer.reader(testing.io, &pair_buffer);
-    const unsub_req = try take_request(&pair.interface, arena, .@"session/unsubscribe");
+    const unsub_req = try request(peer, arena, .@"session/unsubscribe");
     try testing.expectEqualStrings("s_1", unsub_req.params.object.get("session").?.string);
-    const sub_req = try take_request(&pair.interface, arena, .@"session/subscribe");
+    const sub_req = try request(peer, arena, .@"session/subscribe");
     try respond(peer, unsub_req.id, "{}");
     try testing.expectEqualStrings("s_new", sub_req.params.object.get("session").?.string);
     try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_new", "Fix auth v2"));
@@ -2542,6 +2535,12 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer, vcs branch, cost, sub, us
 const REQUEST_METHODS = U1_INIT_METHODS ++
     ",\"request/respond\",\"subagents/list\",\"session/items\"";
 const REQUEST_SESSION = "s_req";
+const REQUEST_SETTINGS =
+    "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+    "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+    "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+    "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+    "{\"key\":\"theme\",\"value\":\"targino\"}]}";
 const REQUEST_ROWS = 24;
 const REQUEST_COLUMNS = 80;
 
@@ -2566,6 +2565,27 @@ const RequestRig = struct {
     seq: i64 = 1,
 
     fn start(rig: *RequestRig) !void {
+        try rig.connect();
+        const arena = rig.arena_state.allocator();
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+        try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+        try rig.wait_for("Asks");
+    }
+
+    /// Starts ymir-tui and answers the calls up to `session/create`.
+    fn connect(rig: *RequestRig) !void {
         const io = testing.io;
         const gpa = testing.allocator;
         rig.h = try TestHarness.init();
@@ -2597,7 +2617,19 @@ const RequestRig = struct {
         errdefer rig.arena_state.deinit();
         rig.seq = 1;
         const arena = rig.arena_state.allocator();
+        try rig.initialize();
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
+                "\",\"title\":\"Asks\",\"status\":\"idle\"}}",
+        );
+    }
 
+    /// Answers `initialize` and reads `initialized` on the link.
+    fn initialize(rig: *RequestRig) !void {
+        const arena = rig.arena_state.allocator();
         const init_reply =
             "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
             "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
@@ -2607,40 +2639,9 @@ const RequestRig = struct {
         const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
         var initialized: [notification.len]u8 = undefined;
         try readable(rig.peer.socket.handle);
-        var reader = rig.peer.reader(io, &.{});
+        var reader = rig.peer.reader(testing.io, &.{});
         try reader.interface.readSliceAll(&initialized);
         try testing.expectEqualStrings(notification, &initialized);
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/create",
-            "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
-                "\",\"title\":\"Asks\",\"status\":\"idle\"}}",
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/subscribe",
-            try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/read",
-            try empty_read_json(arena, REQUEST_SESSION, "Asks"),
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"settings/read",
-            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
-                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
-                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
-                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
-                "{\"key\":\"theme\",\"value\":\"targino\"}]}",
-        );
-        try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
-        try rig.wait_for("Asks");
     }
 
     fn deinit(rig: *RequestRig) void {
@@ -3077,5 +3078,58 @@ test "tui diff: 80x24 a key on a large session writes only the changed cells" {
     try testing.expect(frame_bytes <= DIFF_FRAME_BYTES_MAX);
     try write_all(rig.pty.master, "\x7f");
     try rig.wait_gone("> x");
+    try rig.quit();
+}
+
+const START_LOADING_LINE = "Loading session…";
+/// The empty chat rows 1 to 17.
+const START_BLANK_ROWS = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+/// Rows 0 to 21 before the host answers the calls that load the session: the chat holds
+/// the loading line, and the editor is ready.
+const START_LOADING_GRID =
+    START_LOADING_LINE ++ "\n" ++
+    START_BLANK_ROWS ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+/// Rows 0 to 21 after the answers: the empty session.
+const START_READY_GRID =
+    "\n" ++
+    START_BLANK_ROWS ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui start: 80x24 the first frame shows before the host answers the session calls" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    // The four calls go out at once; none waits for the reply of another.
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    const read = try request(rig.peer, arena, .@"session/read");
+    const settings = try request(rig.peer, arena, .@"settings/read");
+    const commands = try request(rig.peer, arena, .@"commands/list");
+    try rig.wait_for(START_LOADING_LINE);
+    try rig.wait_for(U1_HINT_LINE);
+    try testing.expectEqualStrings(START_LOADING_GRID, try rig.card_rows(0, 21));
+
+    // The editor takes keys while the session loads.
+    try write_all(rig.pty.master, "x");
+    try rig.wait_for("> x");
+    try write_all(rig.pty.master, "\x7f");
+    try rig.wait_gone("> x");
+
+    try respond(rig.peer, commands.id, U1_COMMANDS_LIST);
+    try respond(rig.peer, settings.id, REQUEST_SETTINGS);
+    try respond(rig.peer, read.id, try empty_read_json(arena, REQUEST_SESSION, "Asks"));
+    try respond(rig.peer, subscribe.id, try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"));
+    try rig.wait_for("Asks");
+    try rig.wait_gone(START_LOADING_LINE);
+    try testing.expectEqualStrings(START_READY_GRID, try rig.card_rows(0, 21));
     try rig.quit();
 }

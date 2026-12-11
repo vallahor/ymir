@@ -32,6 +32,8 @@ const EXPANDED_LINES_MAX: usize = 200;
 const NESTED_CHILDREN_MAX: usize = 64;
 pub const KEY_HINT_LINE =
     "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
+/// The chat line while the snapshot of the session has not come.
+const LOADING_LINE = "Loading session…";
 /// Chat lines laid out past the visible rows, so a small scroll finds them.
 const VIEW_MARGIN_LINES = 8;
 const RESET = "\x1b[0m";
@@ -602,8 +604,13 @@ fn layout_chat(
         lines.key = .{ .item = row.index, .part = 0 };
         try draw_row(lines, app, row, first, count, now_ms);
     }
-    if (app.notice().len > 0) {
+    if (app.loading_session()) {
         lines.key = .{ .item = count, .part = 0 };
+        try lines.put(LOADING_LINE, lines.s_dim(), false);
+        try lines.newline();
+    }
+    if (app.notice().len > 0) {
+        lines.key = .{ .item = count, .part = 1 };
         try lines.put(app.notice(), lines.s_dim(), false);
         try lines.newline();
     }
