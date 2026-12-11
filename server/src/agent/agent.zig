@@ -942,6 +942,7 @@ fn start_prompt(
     try native.push_prompt_item(user, expanded.input, expanded.original_bytes);
     const request_bytes = model_prefix.len + input.text.len;
     native.tools.request(model_input.text[0..request_bytes]);
+    native.guide.request();
     native.running = true;
     native.accepting_steers = true;
     native.start_task(.turn) catch {

@@ -316,6 +316,11 @@ pub fn begin(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void
     guide.print = try guide.tree(io, cwd).take(guide.gpa, .{});
 }
 
+/// A new user request: its first changed or failed line holds the why paragraph again.
+pub fn request(guide: *Guide) void {
+    guide.phase.why_sent = false;
+}
+
 /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
 /// when it differs from the last one sent; then the Edits line. A script's nested calls count
 /// as calls of the batch. Empty: none. The text lives in `arena`.
@@ -403,6 +408,7 @@ pub fn turn(
     // The line the last result ended with is still in the context: not again.
     if (eql(line, state.last_line)) return join(arena, tests_line, pair.edits);
     try guide.set(&state.last_line, line);
+    if (std.mem.find(u8, line, phase_module.WHY) != null) state.why_sent = true;
     return join(arena, try join(arena, line, tests_line), pair.edits);
 }
 
