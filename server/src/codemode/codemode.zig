@@ -35,6 +35,7 @@ const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const harness_catalog = @import("../harness/catalog.zig");
+const model_text = @import("../harness/model_text.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
@@ -8508,7 +8509,16 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (lim_v.kind == .int and lim_v.u.i > 0) req.limit = @intCast(lim_v.u.i);
 
     req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole"));
-    req.lines = value.truthy(value.raw_get_str(&ev.o, tbl, "lines"));
+    const lines_v = value.raw_get_str(&ev.o, tbl, "lines");
+    switch (lines_v.kind) {
+        .nil => {},
+        .bool => req.lines = lines_v.u.b,
+        .table => req.ranges = try parse_line_ranges(ev, lines_v.u.t),
+        else => return eval.throw_at_caller(
+            ev,
+            "read: lines must be true, {start, end}, or {{start, end}, ...}",
+        ),
+    }
     req.json = value.truthy(value.raw_get_str(&ev.o, tbl, "json"));
     req.jsonl = value.truthy(value.raw_get_str(&ev.o, tbl, "jsonl"));
     req.outline = value.truthy(value.raw_get_str(&ev.o, tbl, "outline"));
@@ -8614,6 +8624,50 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             try set_val(ev, out, "data", decoded);
             try set_val(ev, out, "json", decoded);
             try set_str(ev, out, "mode", "json");
+        } else if (req.ranges.len > 0) {
+            if (req.offset != null or req.limit != null or req.whole or req.jsonl or
+                req.outline or req.symbol != null or req.symbols.len > 0 or req.region != null or
+                req.tail != null)
+            {
+                return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, error.InvalidCombination, p),
+                );
+            }
+            const file_lines = try @import("../scout/line_finder.zig").split_lines(
+                ev.arena,
+                rf.content,
+            );
+            const total: u32 = @intCast(file_lines.len);
+            const entries = try ev.arena.alloc(unified_read.ReadEntry, req.ranges.len);
+            const rendered = try ev.arena.alloc(model_text.ReadRange, req.ranges.len);
+            for (req.ranges, 0..) |r, idx| {
+                const first: u32 = if (total == 0 or r.first > total) 0 else r.first;
+                const last: u32 = if (first == 0) 0 else @min(total, r.last);
+                const slice: []const []const u8 = if (first == 0)
+                    &.{}
+                else
+                    file_lines[first - 1 .. last];
+                entries[idx] = .{
+                    .path = p,
+                    .first = first,
+                    .last = last,
+                    .total = total,
+                    .truncated = false,
+                    .payload = .{ .lines = slice },
+                };
+                rendered[idx] = .{ .first = first, .lines = slice };
+            }
+            var buf: std.Io.Writer.Allocating = .init(ev.arena);
+            model_text.read_ranges(&buf.writer, p, total, rendered) catch {
+                return error.OutOfMemory;
+            };
+            return lib.ret1(ev, try read_result_to_lua(ev, .{
+                .mode = .ranges,
+                .entries = entries,
+                .truncated = false,
+                .text = buf.written(),
+            }));
         } else if (req.lines) {
             const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
             var it = std.mem.splitScalar(u8, rf.content, '\n');
@@ -8717,9 +8771,66 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
             }
         }
     }
+    if (res.mode == .ranges and res.entries.len > 1) {
+        try set_str(ev, out, "path", res.entries[0].path);
+        try set_val(ev, out, "total", value.int_value(@intCast(res.entries[0].total)));
+    }
     try set_val(ev, out, "entries", value.table_value(entries_tbl));
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
     return helpers.text_result(ev, out);
+}
+
+fn parse_one_line_range(ev: *Eval, tbl: TableId) LuaFailure!unified_read.LineRange {
+    const n = value.raw_len(&ev.o, tbl);
+    if (n != 2) {
+        return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+    }
+    const a = value.raw_get(&ev.o, tbl, value.int_value(1));
+    const b = value.raw_get(&ev.o, tbl, value.int_value(2));
+    if (a.kind != .int or b.kind != .int or a.u.i < 1 or b.u.i < a.u.i or
+        b.u.i > std.math.maxInt(u32))
+    {
+        return eval.throw_at_caller(
+            ev,
+            "read: line range bounds must be positive integers with start <= end",
+        );
+    }
+    return .{ .first = @intCast(a.u.i), .last = @intCast(b.u.i) };
+}
+
+fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.LineRange {
+    const n = value.raw_len(&ev.o, tbl);
+    if (n == 0) {
+        return eval.throw_at_caller(
+            ev,
+            "read: lines range table cannot be empty; use {start, end} or {{start, end}, ...}",
+        );
+    }
+    const first = value.raw_get(&ev.o, tbl, value.int_value(1));
+    if (first.kind == .int) {
+        const out = try ev.arena.alloc(unified_read.LineRange, 1);
+        out[0] = try parse_one_line_range(ev, tbl);
+        return out;
+    }
+    if (first.kind == .table) {
+        if (n > unified_read.RANGES_MAX) {
+            return eval.throw_at_caller(ev, "read: too many line ranges");
+        }
+        const out = try ev.arena.alloc(unified_read.LineRange, @intCast(n));
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const item = value.raw_get(&ev.o, tbl, value.int_value(i));
+            if (item.kind != .table) {
+                return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+            }
+            out[@intCast(i - 1)] = try parse_one_line_range(ev, item.u.t);
+        }
+        return out;
+    }
+    return eval.throw_at_caller(
+        ev,
+        "read: lines must be true, {start, end}, or {{start, end}, ...}",
+    );
 }
 
 fn is_single_file_exact_edit(ev: *Eval, tbl: TableId) bool {

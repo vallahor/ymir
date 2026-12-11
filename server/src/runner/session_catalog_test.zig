@@ -4001,9 +4001,9 @@ test "prompt variant: scout_at_search changes only the search line" {
 test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
     try expect_prompt_variant(
         "\"shell_pairs\"",
-        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
-        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
             "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
             "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",

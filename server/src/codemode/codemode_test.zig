@@ -8329,3 +8329,69 @@ test "codemode: grep under a folder leaves out what an ignore file above it hide
         }
     }
 }
+
+test "codemode read: lines ranges accept single and multiple ranges and keep offset/limit" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "lines.txt",
+        .data = "one\ntwo\nthree\nfour\nfive\nsix\n",
+    });
+
+    const single_want =
+        "path: lines.txt\nlines: 2-4 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  2\ttwo\n  3\tthree\n  4\tfour\n";
+    try tree.expect_text(single_want, "text(read{path='lines.txt', lines={2, 4}})");
+    try tree.expect_text(
+        "lines.txt|2|4|6|3|two|four",
+        "local r=read{path='lines.txt', lines={2, 4}}; " ++
+            "text(r.path..'|'..r.first..'|'..r.last..'|'..r.total..'|'.." ++
+            "#r.lines..'|'..r.lines[1]..'|'..r.lines[3])",
+    );
+
+    const multi_want =
+        "path: lines.txt\nlines: 1-2, 5-6 of 6\ntext[4\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\ttwo\n  5\tfive\n  6\tsix\n";
+    try tree.expect_text(multi_want, "text(read{path='lines.txt', lines={{1, 2}, {5, 6}}})");
+    try tree.expect_text(
+        "lines.txt|6|2|1|2|5|6|one|six",
+        "local r=read{path='lines.txt', lines={{1, 2}, {5, 6}}}; " ++
+            "local e1, e2 = r.entries[1], r.entries[2]; " ++
+            "text(r.path..'|'..r.total..'|'..#r.entries..'|'..e1.first..'|'..e1.last.." ++
+            "'|'..e2.first..'|'..e2.last..'|'..e1.lines[1]..'|'..e2.lines[2])",
+    );
+
+    // Clamp at EOF and past EOF
+    try tree.expect_text(
+        "path: lines.txt\nlines: 5-6 of 6\ntext[2\t]{line\ttext:raw}:\n  5\tfive\n  6\tsix\n",
+        "text(read{path='lines.txt', lines={5, 20}})",
+    );
+    try tree.expect_text(
+        "path: lines.txt\nlines: none of 6\n",
+        "text(read{path='lines.txt', lines={10, 20}})",
+    );
+
+    // Existing lines=true and offset/limit still work
+    try tree.expect_text(
+        "6|one|six",
+        "local r=read{path='lines.txt', lines=true}; " ++
+            "text(#r.lines..'|'..r.lines[1]..'|'..r.lines[6])",
+    );
+    try tree.expect_text(single_want, "text(read{path='lines.txt', offset=2, limit=3})");
+
+    // Invalid ranges fail cleanly
+    for ([_][]const u8{
+        "read{path='lines.txt', lines={}}",
+        "read{path='lines.txt', lines={0, 2}}",
+        "read{path='lines.txt', lines={5, 2}}",
+        "read{path='lines.txt', lines={2}}",
+        "read{path='lines.txt', lines={{1, 2}, {4, 3}}}",
+        "read{path='lines.txt', lines={1, 2}, offset=1}",
+        "read{path='lines.txt', lines={1, 2}, limit=3}",
+    }) |bad| {
+        const res = try tree.run(bad);
+        try testing.expect(res.is_error);
+    }
+}

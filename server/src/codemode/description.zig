@@ -66,7 +66,8 @@ const HEAD_FAILURES =
     "completeness flags and log paths. Process structured data in Lua; a truncated preview " ++
     "is not complete JSON; never repeat effects to recover output.\n\n" ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
-    "  Files: read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?, " ++
+    "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
+    "tail?, region?, " ++
     "symbol?, outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and " ++
     "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
     "write{path, content}. old must match once; include enough exact surrounding context. " ++
@@ -113,7 +114,7 @@ const HEAD_SEARCH =
     "  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
     "(native fast-path for unambiguous reads; shell fallback for builds/tests/scripts). " ++
     "http{method?, url, headers?, body?, vault_secret?} (vault-backed HTTPS with response " ++
-    "redaction). mcp.<server>.<tool>{...} calls connected MCP endpoints. help(\"...\") searches " ++
+    "redaction). mcp.<server>.<tool>{...} calls MCP endpoints. help(\"...\") searches " ++
     "built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
     "continue{run=\"rN\"} resumes paused wait scripts with locals intact.\n\n" ++
     "Combos:\n" ++
@@ -139,7 +140,7 @@ const HEAD_SEARCH =
     "Repo state: text(git{})\n\n" ++
     "Shell to codemode (run{} stays for builds and project scripts; " ++
     "inline interpreter one-liners are blocked in run{}, use Lua):\n" ++
-    "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+    "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
@@ -223,7 +224,7 @@ const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or l
     "no git needed. A restore after a failure: revert{m, always=true}.";
 
 const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
-    "local r=tests{...}; if not r.ok then <read the failure ranges with offset/limit> end";
+    "local r=tests{...}; if not r.ok then <read the failure ranges with lines={a,b}> end";
 
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
@@ -323,9 +324,9 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_SEARCH,
-            "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
                 "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
-            "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
                 "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
                 "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
                 "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
@@ -459,8 +460,8 @@ test "reference: codemode payload failure contract" {
         "old must match once; include enough exact surrounding context.",
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
-        "read{path, offset?, limit?, whole?, lines?, json?, jsonl?, tail?, region?, " ++
-            "symbol?, outline?, paths?, qid?}",
+        "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
+            "tail?, region?, symbol?, outline?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
         "write{path, content}",
         "grep{pattern?, path?, glob?, regex?, limit?, context?, expand?, body?} -> " ++

@@ -102,7 +102,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "tails, or batch paths/qid.",
         .signature = "read{path|paths|qid, offset?, limit?, whole?, lines?, json?, jsonl?, " ++
             "tail?, match?, region?, symbol?, outline?}",
-        .example = "text(read{path=\"src/main.zig\", offset=1, limit=80})",
+        .example = "text(read{path=\"src/main.zig\", limit=80})",
         .tags = &.{
             "file",   "cat",  "head",  "tail",  "view", "source", "symbol", "outline",
             "region", "json", "jsonl", "batch",

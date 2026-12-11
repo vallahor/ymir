@@ -1008,7 +1008,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
             "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
     },
-    .{ "read", "text(read{path=\"src/main.zig\", offset=1, limit=80})" },
+    .{ "read", "text(read{path=\"src/main.zig\", limit=80})" },
     .{
         "grep",
         "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",
