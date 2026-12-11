@@ -1567,7 +1567,18 @@ const Backend = struct {
         rgba: Rgba,
     ) Backend.Error!void {
         const painter = b.shadow_painter orelse &b.local_shadow;
-        if (!painter.draw(b.renderer, shape, rect, rgba)) return sdl_error("draw toast shadow");
+        const result = painter.draw(b.renderer, shape, rect, rgba) orelse
+            return sdl_error("draw toast shadow");
+        const calls = b.calls orelse return;
+        switch (result.drawn) {
+            .hidden => {},
+            .reused => calls.texture += 1,
+            .uploaded => {
+                calls.upload += 1;
+                calls.upload_rgba_bytes += result.bytes;
+                calls.texture += 1;
+            },
+        }
     }
 
     pub fn restore_output(b: *Backend) Backend.Error!void {

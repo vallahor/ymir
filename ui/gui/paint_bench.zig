@@ -35,7 +35,11 @@ const Scenario = enum {
     image_idle,
     /// One character per frame, with a decoded image over the timeline.
     image_type,
+    /// One character per frame, under toast cards that cast shadows over the composer.
+    toast_type,
 };
+
+const TOAST_COUNT = 3;
 
 const Totals = struct {
     frames: u32 = 0,
@@ -199,7 +203,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, options: Run) !Totals {
     defer ctx.destroy(gpa);
     const image = switch (options.scenario) {
         .image_idle, .image_type => try sample_image(&renderer),
-        .idle, .type, .wheel => null,
+        .idle, .type, .wheel, .toast_type => null,
     };
     var commands: std.ArrayList(Command) = .empty;
     defer commands.deinit(gpa);
@@ -211,7 +215,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, options: Run) !Totals {
         const step: u32 = @intCast(index -| WARM_FRAMES);
         switch (options.scenario) {
             .idle, .image_idle => {},
-            .type, .image_type => if (measured) {
+            .type, .image_type, .toast_type => if (measured) {
                 const letter: u8 = 'a' + @as(u8, @intCast(step % 26));
                 try renderer.event_list.append(gpa, .{ .key = .{
                     .code = .codepoint,
@@ -238,14 +242,15 @@ fn run(gpa: std.mem.Allocator, io: std.Io, options: Run) !Totals {
             .events = renderer.events(),
             .now_ms = 1000,
         });
-        if (image) |source| {
+        if (image != null or options.scenario == .toast_type) {
             commands.clearRetainingCapacity();
             try commands.appendSlice(gpa, frame.commands);
-            try commands.append(gpa, .{
+            if (image) |source| try commands.append(gpa, .{
                 .box = .{ .x = 420, .y = 140, .width = 360, .height = 180 },
                 .z = ymui.layer.Layer.toast.z(),
                 .kind = .{ .image = .{ .source = source } },
             });
+            if (options.scenario == .toast_type) try toasts(gpa, &commands);
             frame.commands = commands.items;
         }
         try renderer.end_frame(&frame);
@@ -278,6 +283,26 @@ fn run(gpa: std.mem.Allocator, io: std.Io, options: Run) !Totals {
     }
     totals.pixels = hash.final();
     return totals;
+}
+
+/// Toast cards with their shadows over the composer, so each typed character repaints them.
+fn toasts(gpa: std.mem.Allocator, commands: *std.ArrayList(Command)) !void {
+    const z = ymui.layer.Layer.toast.z();
+    for (0..TOAST_COUNT) |index| {
+        const y: f32 = @floatFromInt(HEIGHT - 150 + index * 44);
+        const card: ymui.metrics.Rect = .{ .x = 40, .y = y, .width = WIDTH - 80, .height = 32 };
+        try commands.appendSlice(gpa, &.{
+            .{ .box = card, .z = z, .kind = .{ .custom = .{ .popup_shadow = .{
+                .color = .{ .a = 64 },
+                .blur = 4,
+                .offset_y = 2,
+                .radius = 8,
+            } } } },
+            .{ .box = card, .z = z, .kind = .{ .rectangle = .{
+                .color = .{ .r = 210, .g = 220, .b = 230, .a = 255 },
+            } } },
+        });
+    }
 }
 
 fn full_pixels() u64 {
