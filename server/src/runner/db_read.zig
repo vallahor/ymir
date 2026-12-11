@@ -2165,7 +2165,7 @@ fn read_transcript(
     try connection.exec("BEGIN");
     try verify_session(place, connection, args.id);
     var result = if (!try ordinary_table(connection, "main", "agent_message"))
-        try transcript_result(arena, &.{}, false, false, session.cross_head, session.source)
+        try transcript_result(arena, &.{}, false, false, null, session.cross_head, session.source)
     else blk: {
         const through = if (std.mem.eql(u8, session.path, place.session)) options.through else null;
         break :blk try select_messages(
@@ -2261,7 +2261,9 @@ fn select_messages(
         });
     }
     if (last) std.mem.reverse(Message, items.items);
-    return transcript_result(arena, items.items, more, last, cross_head, source_info);
+    // A count over ROWS_MAX that cut the result: the text names the maximum.
+    const count_over: ?f64 = if (limit > ROWS_MAX and items.items.len == rows) limit else null;
+    return transcript_result(arena, items.items, more, last, count_over, cross_head, source_info);
 }
 
 fn utf8_prefix(text: []const u8, bytes: usize) []const u8 {
@@ -2285,6 +2287,8 @@ fn transcript_result(
     items: []const Message,
     more: bool,
     last: bool,
+    /// The asked count when it was over ROWS_MAX and cut the result.
+    count_over: ?f64,
     cross_head: []const u8,
     source_info: ?peer.Source,
 ) Error!Result {
@@ -2306,6 +2310,10 @@ fn transcript_result(
     }
     if (more and !last and items.len != 0) {
         try text.writer.print("\n… more (from={d})", .{items[items.len - 1].n +| 1});
+    }
+    if (count_over) |count| {
+        try text.writer.print("\n… {s}={d} is over the maximum of {d} rows; this call reads " ++
+            "at most {d}", .{ if (last) "last" else "limit", count, ROWS_MAX, ROWS_MAX });
     }
     return .{ .text = text.written(), .details_json = try std.json.Stringify.valueAlloc(arena, .{
         .items = items,
@@ -2585,6 +2593,53 @@ test "db read: a message over the value limit is named and the other messages ar
     try testing.expect(refused.failed);
     try testing.expectEqualStrings("transcript: a value over 1048576 bytes, or a table over " ++
         "1000000 rows, is not read; octet_length(col) reads the size of a value", refused.text);
+}
+
+test "db read: a transcript count over the row maximum names the maximum" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT, password TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own answer', '');
+    );
+    // One message more than ROWS_MAX.
+    comptime assert(ROWS_MAX == 2000);
+    try session.exec(
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM k WHERE n<2001)
+        \\INSERT INTO agent_message SELECT n, n, '{"role":"user","content":"m'||n||'"}' FROM k;
+    );
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const first = try transcript(place, testing.io, arena, "{\"limit\":5000}", &stop, null, .{});
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.startsWith(u8, first.text, "#1 user: m1\n"));
+    try testing.expect(std.mem.endsWith(u8, first.text, "\n#2000 user: m2000\n" ++
+        "… more (from=2001)\n" ++
+        "… limit=5000 is over the maximum of 2000 rows; this call reads at most 2000"));
+    const newest = try transcript(place, testing.io, arena, "{\"last\":5000}", &stop, null, .{});
+    try testing.expect(!newest.failed);
+    try testing.expect(std.mem.startsWith(u8, newest.text, "#2 user: m2\n"));
+    try testing.expect(std.mem.endsWith(u8, newest.text, "\n#2001 user: m2001\n" ++
+        "… last=5000 is over the maximum of 2000 rows; this call reads at most 2000"));
+    // A count over the maximum that the messages do not reach has no note.
+    const tail_args = "{\"from\":2000,\"limit\":5000}";
+    const all = try transcript(place, testing.io, arena, tail_args, &stop, null, .{});
+    try testing.expect(!all.failed);
+    try testing.expectEqualStrings("#2000 user: m2000\n#2001 user: m2001", all.text);
 }
 
 // reference: src/agent_core/db_query_test.odin:58
