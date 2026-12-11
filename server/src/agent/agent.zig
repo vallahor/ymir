@@ -1748,20 +1748,51 @@ fn turn_tree(native: *const Native) ?tree_print.Tree {
     return .{ .io = native.io, .cwd = native.config.parts.cwd, .git_env = native.config.git_env };
 }
 
-/// The step budget line on the last result of the batch of request `step` of the turn: at
-/// steps 64, 128 and 192, then each 8 steps from 224. Empty at the other steps.
-pub fn budget_line(arena: Allocator, step: u32, elapsed_ns: u64) Allocator.Error![]const u8 {
+/// The context figures of the budget line, in real tokens: the estimate once the batch's
+/// results join the context, and the fold trigger (0: no fold is set).
+pub const BudgetContext = struct { tokens: u64, threshold: u64 };
+
+/// Whether the batch of request `step` of the turn gets the budget line: at step 1, at steps
+/// 64, 128 and 192, then each 8 steps from 224.
+pub fn budget_shows(step: u32) bool {
     assert(step <= STEPS_MAX);
     const early = step > 0 and step < BUDGET_LATE_FROM and step % 64 == 0;
     const late = step >= BUDGET_LATE_FROM and step % BUDGET_EVERY_LATE == 0;
-    if (!early and !late) return "";
+    return step == 1 or early or late;
+}
+
+/// The step budget line on the last result of the batch of request `step` of the turn, at the
+/// steps of `budget_shows`. Empty at the other steps.
+pub fn budget_line(
+    arena: Allocator,
+    step: u32,
+    elapsed_ns: u64,
+    context: BudgetContext,
+) Allocator.Error![]const u8 {
+    if (!budget_shows(step)) return "";
     const minutes = elapsed_ns / std.time.ns_per_min;
-    return arena.print("[ymir budget] step {d} of {d} in this turn, {d} min elapsed{s}", .{
-        step,
-        STEPS_MAX,
-        minutes,
-        if (step == BUDGET_WRAP_STEP) ". Commit your work and write what is left." else "",
-    });
+    const tail = if (step == 1)
+        ". Use the steps the task needs."
+    else if (step == BUDGET_WRAP_STEP)
+        ". Commit your work and write what is left."
+    else
+        "";
+    if (context.threshold == 0) return arena.print(
+        "[ymir budget] step {d} of {d} in this turn, {d} min elapsed (no time limit){s}",
+        .{ step, STEPS_MAX, minutes, tail },
+    );
+    return arena.print(
+        "[ymir budget] step {d} of {d} in this turn, {d} min elapsed (no time limit), " ++
+            "context {d}k of {d}k tokens before the next fold{s}",
+        .{
+            step,
+            STEPS_MAX,
+            minutes,
+            @divFloor(context.tokens + 500, 1000),
+            @divFloor(context.threshold + 500, 1000),
+            tail,
+        },
+    );
 }
 
 /// A wait call of the batch ends the turn unless a user message came meanwhile; then the
@@ -3937,11 +3968,15 @@ fn prepare_finished_batch(
     else
         try manual_worktree_in(arena, slots);
     const fold_notice = try native.fold_notice_line(arena, slots, texts);
-    const budget = try budget_line(
+    const budget = if (budget_shows(native.turn_step)) try budget_line(
         arena,
         native.turn_step,
         native.clock.monotonic_ns() -| native.turn_start_ns,
-    );
+        .{
+            .tokens = @intCast(try native.batch_context_tokens(arena, slots, texts)),
+            .threshold = fold.trigger(native.config.window, native.fold_at.load(.acquire)),
+        },
+    ) else "";
     const guidance = try notes_module.join(arena, &.{
         if (worktree) MANUAL_WORKTREE_HINT else "",
         guide_line,
@@ -4019,6 +4054,17 @@ fn fold_notice_line(
     if (notice == 0 or native.fold_noticed) return "";
     const threshold = fold.trigger(native.config.window, native.fold_at.load(.acquire));
     if (threshold == 0) return "";
+    const tokens_now = try native.batch_context_tokens(arena, slots, texts);
+    return fold.notice_line(arena, threshold, notice, tokens_now);
+}
+
+/// The context estimate in real tokens once the batch's results join it.
+fn batch_context_tokens(
+    native: *Native,
+    arena: Allocator,
+    slots: []const Slot,
+    texts: []const []const u8,
+) Allocator.Error!i64 {
     const current = try native.context_view(arena, false);
     var batch_tokens: u64 = 0;
     for (slots, texts) |slot, text| {
@@ -4026,7 +4072,8 @@ fn fold_notice_line(
     }
     const estimate = fold.tokens(current) + @as(i64, @intCast(batch_tokens));
     const tokens_now = fold.scale_tokens(estimate, native.context_ratio);
-    return fold.notice_line(arena, threshold, notice, tokens_now);
+    assert(tokens_now >= 0);
+    return tokens_now;
 }
 
 const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
