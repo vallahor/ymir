@@ -5144,6 +5144,8 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                 // Its slot stays until the decode ends; the other replies wait with it.
                 if (app.snapshot_job != null) return changed;
             },
+            // The terminal client starts these finds; a slot of one here is dropped.
+            .files_find, .symbols_find => client.cancel_async_id(view.id),
             .commands_list => {
                 if (try finish_palette_async_slot(app, client, arena, view, tag)) {
                     changed = true;
