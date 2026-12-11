@@ -1361,6 +1361,24 @@ test "codemode reference: a structured whole read has the documented fields" {
     try reference_success(result, "whole fields");
 }
 
+test "codemode reference: the length of a plain whole read is the length of its text" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\nbeta\ngamma\n");
+    try project.start_with(.{ .outcome = .empty }, null, null);
+    defer project.session.deinit();
+    const code =
+        \\local s = read{path='a.txt', whole=true}
+        \\assert(s:find('beta', 1, true) == 7)
+        \\assert(#s == 17, 'length ' .. #s)
+        \\assert(#s == s:len() and #s == #tostring(s))
+        \\return 'whole length'
+    ;
+    const result = try project.run("whole-length", code, true);
+    try reference_success(result, "whole length");
+}
+
 // reference: src/agent_core/codemode_navigation_test.odin:167
 test "codemode reference: missing read recovery and lock" {
     var project: ReferenceProject = undefined;

@@ -1116,6 +1116,10 @@ fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
         .len => switch (x.kind) {
             .string => return value.int_value(x.n),
             .table => {
+                // A text result is its text, as for `..` and the string functions: #r is r:len().
+                if (ev.o.tables.items(.meta)[@backingInt(x.u.t)] == .text) {
+                    return value.int_value((try meta.tostring_value(ev, x)).n);
+                }
                 const mt = ev.o.tables.items(.mt)[@backingInt(x.u.t)];
                 if (mt != .none) {
                     const h = value.raw_get_str(&ev.o, mt, "__len");
