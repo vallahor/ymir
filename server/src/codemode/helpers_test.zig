@@ -4256,6 +4256,22 @@ test "codemode helpers: git and git_data call the host tool git_state" {
             .text = "git: unknown field cwd" ++ unknown,
             .calls = "",
         },
+        // limit= is log=, the count of the verbs, when log is no count
+        .{
+            .source = "return git{limit=3}",
+            .text = "git_state result",
+            .calls = "git_state {\"log\":3}\n",
+        },
+        .{
+            .source = "return git{log=true, limit=3, rev='r'}",
+            .text = "git_state result",
+            .calls = "git_state {\"log\":3,\"rev\":\"r\"}\n",
+        },
+        .{
+            .source = "return select(2, pcall(git, {log=2, limit=3}))",
+            .text = "git: unknown field limit" ++ unknown,
+            .calls = "",
+        },
         // show="REV:PATH" with from=
         .{
             .source = "return git{show='HEAD:a', from=3}",
@@ -6784,6 +6800,42 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\assert(git.rebase{mode="abort"}.ok)
         \\return "conflicts-ok"
     ;
+    // One vocabulary: abort=true is mode="abort", n is limit, and rev and ref name a commit.
+    const alias_script =
+        \\local m = git.merge{ref="side", expect="any"}
+        \\assert(not m.ok and m.conflicts[1] == "a.txt")
+        \\local ma = git.merge{abort=true}
+        \\assert(ma.ok and ma.action == "merge.abort")
+        \\assert(git.status{}.clean, "the merge is not aborted")
+        \\assert(not git.cherry_pick{ref="side", expect="any"}.ok)
+        \\assert(git.cherry_pick{abort=true}.action == "cherry_pick.abort")
+        \\assert(not git.rebase{onto="side", expect="any"}.ok)
+        \\assert(git.rebase{abort=true}.action == "rebase.abort")
+        \\assert(git.status{}.clean and git.status{}.branch == "main")
+        \\local all = git.log{}
+        \\local one = git.log{n=1}
+        \\assert(#all.commits > 1 and #one.commits == 1 and one.more)
+        \\assert(one.commits[1].subject == "main edit")
+        \\assert(git.log{ref="side", n=1}.commits[1].subject == "side edit")
+        \\local side = git.rev_parse{ref="side"}.sha
+        \\assert(side ~= git.rev_parse{}.sha and git.rev_parse{rev="side"}.sha == side)
+        \\assert(git.show{ref="side", path="a.txt"}.text:find("side-edit", 1, true))
+        \\assert(#git.branches{n=1}.items == 1 and #git.branches{}.items > 1)
+        \\local function err_of(fn, arg)
+        \\  local ok, e = pcall(fn, arg)
+        \\  assert(not ok, "expected error")
+        \\  return tostring(e)
+        \\end
+        \\-- An alias given with its field, a flag that is not true, and an alias of a field
+        \\-- that the verb does not have, stay unknown.
+        \\assert(err_of(git.log, {n=1, limit=2}):find('git.log: unknown field "n"', 1, true))
+        \\assert(err_of(git.merge, {abort=false}):find('unknown field "abort"', 1, true))
+        \\local both = err_of(git.merge, {abort=true, mode="continue"})
+        \\assert(both:find('unknown field "abort"', 1, true))
+        \\assert(err_of(git.status, {n=1}):find('git.status: unknown field "n"', 1, true))
+        \\assert(err_of(git.branch, {rev="side"}):find('unknown field "rev"', 1, true))
+        \\return "aliases-ok"
+    ;
     const conflict_res = try codemode.run(
         testing.allocator,
         arena,
@@ -6793,6 +6845,15 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
     );
     errdefer std.debug.print("conflict_res: {s}\n", .{conflict_res.text});
     try testing.expectEqualStrings("conflicts-ok", conflict_res.text);
+    const alias_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        alias_script,
+        opts,
+    );
+    errdefer std.debug.print("alias_res: {s}\n", .{alias_res.text});
+    try testing.expectEqualStrings("aliases-ok", alias_res.text);
 
     // 5. Validation: unknown enums, unknown fields, flag injection, .git/ path blocking.
     const invalid_script =

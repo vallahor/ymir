@@ -1126,6 +1126,8 @@ test "codemode static check: an unknown helper field meant for another field nam
         ),
     );
     try testing.expectEqual(null, try check_source(arena, &parser, "git{staged=true}"));
+    // limit= is an alias of log=, as cwd= is of dir=.
+    try testing.expectEqual(null, try check_source(arena, &parser, "git{limit=3, cwd='d'}"));
     const cached = (try check_source(arena, &parser, "git{cached=true}")).?;
     errdefer std.debug.print("cached: {s}\n", .{cached});
     try testing.expect(std.mem.find(

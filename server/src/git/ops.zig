@@ -272,6 +272,55 @@ pub const Verb = enum {
     }
 };
 
+/// A key that is not a field of the verb, and that the verb reads as one of its fields when
+/// the call does not give that field. One vocabulary for the verbs: a count is `limit` or `n`,
+/// a commit is `rev` or `ref`.
+pub const Alias = enum {
+    n,
+    rev,
+    ref,
+    abort,
+
+    /// A field that an alias stands for.
+    pub const Field = enum { limit, rev, ref, mode };
+
+    pub const Target = union(enum) {
+        /// The field takes the value of the alias: `n=5` is `limit=5`.
+        value: Field,
+        /// The alias is a flag, and `mode` takes its name: `abort=true` is `mode="abort"`.
+        mode,
+
+        pub fn field(read_as: Target) Field {
+            return switch (read_as) {
+                .value => |named| named,
+                .mode => .mode,
+            };
+        }
+    };
+
+    /// What the verb reads for the alias; null when the verb does not take it.
+    pub fn target(alias: Alias, verb: Verb) ?Target {
+        return switch (alias) {
+            .n => switch (verb) {
+                .log, .branches, .tags, .stashes, .branch, .tag, .stash => .{ .value = .limit },
+                else => null,
+            },
+            .rev => switch (verb) {
+                .rev_parse, .merge, .reset => .{ .value = .ref },
+                else => null,
+            },
+            .ref => switch (verb) {
+                .diff, .log, .show, .blame, .cherry_pick => .{ .value = .rev },
+                else => null,
+            },
+            .abort => switch (verb) {
+                .cherry_pick, .merge, .rebase => .mode,
+                else => null,
+            },
+        };
+    }
+};
+
 pub const ResetMode = enum { soft, mixed, hard, merge, keep };
 pub const MergeMode = enum { default, ff_only, no_ff, squash, abort, @"continue" };
 pub const CherryPickMode = enum { pick, abort, @"continue", skip };
@@ -2599,6 +2648,40 @@ test "git ops: closed enum validation and flag-injection rejection" {
     const bad_add = try validate(arena, .{ .verb = .add, .paths = &.{".git/config"} });
     try testing.expect(bad_add == .err);
     try testing.expect(std.mem.find(u8, bad_add.err, ".git/") != null);
+}
+
+test "git ops: an alias stands for a field that the verb has, and is no field itself" {
+    const has = struct {
+        fn has(fields: []const []const u8, name: []const u8) bool {
+            for (fields) |field| {
+                if (std.mem.eql(u8, field, name)) return true;
+            }
+            return false;
+        }
+    }.has;
+    var taken: u32 = 0;
+    for (std.enums.values(Verb)) |verb| {
+        const fields = verb.allowed_fields();
+        for (std.enums.values(Alias)) |alias| {
+            const target = alias.target(verb) orelse continue;
+            errdefer std.debug.print("git.{t}: {t}\n", .{ verb, alias });
+            try testing.expect(has(fields, @tagName(target.field())));
+            try testing.expect(!has(fields, @tagName(alias)));
+            taken += 1;
+        }
+    }
+    // 7 verbs with limit, 3 with ref, 5 with rev, 3 with an abort mode.
+    try testing.expectEqual(18, taken);
+    try testing.expectEqual(Alias.Target{ .value = .limit }, Alias.n.target(.log).?);
+    try testing.expectEqual(Alias.Target{ .value = .ref }, Alias.rev.target(.rev_parse).?);
+    try testing.expectEqual(Alias.Target{ .value = .rev }, Alias.ref.target(.show).?);
+    try testing.expectEqual(Alias.Target.mode, Alias.abort.target(.merge).?);
+    // A verb with neither a count nor a commit takes none of them.
+    for (std.enums.values(Alias)) |alias| try testing.expectEqual(null, alias.target(.status));
+    // Each mode that the flag names is a mode of its verb.
+    try testing.expect(std.meta.stringToEnum(MergeMode, @tagName(Alias.abort)) != null);
+    try testing.expect(std.meta.stringToEnum(CherryPickMode, @tagName(Alias.abort)) != null);
+    try testing.expect(std.meta.stringToEnum(RebaseMode, @tagName(Alias.abort)) != null);
 }
 
 test "git ops: policy classification matches bash git actions and hard locks" {

@@ -635,13 +635,17 @@ pub fn is_field(helper: Helper, key: []const u8) bool {
     return FIELD_SETS.get(helper).has(key);
 }
 
-const GitAlias = enum { cwd, show };
+const GitAlias = enum { cwd, show, limit };
 
 /// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
-/// git.
+/// git, and limit= is its log=.
 pub fn is_alias(helper: Helper, key: []const u8) bool {
     return switch (helper) {
-        .git => std.meta.stringToEnum(GitAlias, key) == .cwd,
+        .git => switch (std.meta.stringToEnum(GitAlias, key) orelse return false) {
+            .cwd, .limit => true,
+            // A field of git: only its value is read as another field.
+            .show => false,
+        },
         else => false,
     };
 }
@@ -7132,17 +7136,21 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
 }
 
-/// The git argument table with cwd= as dir= (when dir is not given) and show="REV" without
-/// ":PATH" as rev= (when rev is not given); t itself when neither applies.
+/// The git argument table with cwd= as dir= (when dir is not given), show="REV" without
+/// ":PATH" as rev= (when rev is not given) and limit= as log= (when log is no count: the count
+/// of the verbs is the count of the log); t itself when none applies.
 fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
     const show = get(ev, t, "show");
+    const log = get(ev, t, "log");
+    const limit_as_log = get(ev, t, "limit").kind != .nil and
+        (log.kind == .nil or log.kind == .bool);
     const cwd_as_dir = get(ev, t, "cwd").kind != .nil and get(ev, t, "dir").kind == .nil;
     const show_as_rev = show.kind == .string and std.mem.findScalar(
         u8,
         value.as_str(&ev.o, show),
         ':',
     ) == null and get(ev, t, "rev").kind == .nil;
-    if (!cwd_as_dir and !show_as_rev) return t;
+    if (!cwd_as_dir and !show_as_rev and !limit_as_log) return t;
     const copy = try new_table(ev);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
@@ -7151,13 +7159,19 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
         key = next.k;
         var k = next.k;
         if (k.kind == .string) {
-            const field = std.meta.stringToEnum(GitAlias, value.as_str(&ev.o, k));
+            const name = value.as_str(&ev.o, k);
+            // The count takes the place of a log that is a flag.
+            if (limit_as_log and std.mem.eql(u8, name, "log")) continue;
+            const field = std.meta.stringToEnum(GitAlias, name);
             if (field) |known| switch (known) {
                 .cwd => if (cwd_as_dir) {
                     k = try value.str_copy(&ev.o, ev.arena, "dir");
                 },
                 .show => if (show_as_rev) {
                     k = try value.str_copy(&ev.o, ev.arena, "rev");
+                },
+                .limit => if (limit_as_log) {
+                    k = try value.str_copy(&ev.o, ev.arena, "log");
                 },
             };
         }
@@ -8023,7 +8037,7 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const t: ?TableId = if (given.kind == .nil)
         null
     else if (is_table(ev, given))
-        given.u.t
+        try git_verb_aliases(ev, verb, given.u.t)
     else
         return eval.throw_at_caller(ev, try ev.arena.print(
             "Error: git.{s}: expected a table of named arguments.\nNext step: {s}",
@@ -8061,6 +8075,65 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
 
     const out = try build_git_op_result(ev, op_res);
     return lib.ret1(ev, text_result(ev, out));
+}
+
+/// A field of a git verb and the value that the verb reads for it.
+const GitVerbField = struct { name: []const u8, value: Value };
+
+/// The field that the verb reads for the key `k` with the value `v`: `k` is an alias
+/// (`git_ops.Alias`) of a field that the call does not give. null: the key stays as it is.
+fn git_verb_alias(
+    ev: *Eval,
+    verb: git_ops.Verb,
+    tbl: TableId,
+    k: []const u8,
+    v: Value,
+) LuaFailure!?GitVerbField {
+    const alias = std.meta.stringToEnum(git_ops.Alias, k) orelse return null;
+    const target = alias.target(verb) orelse return null;
+    const name = @tagName(target.field());
+    if (get(ev, tbl, name).kind != .nil) return null;
+    return switch (target) {
+        .value => .{ .name = name, .value = v },
+        .mode => if (v.kind == .bool and value.truthy(v)) .{
+            .name = name,
+            .value = try value.str_copy(&ev.o, ev.arena, @tagName(alias)),
+        } else null,
+    };
+}
+
+/// The argument table of a git verb with each alias as the field it stands for (`n` as
+/// `limit`, `rev` as `ref`, `abort=true` as `mode="abort"`); `tbl` itself when it has none.
+/// A key that is no alias stays, and `validate_git_verb_fields` names it.
+fn git_verb_aliases(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!TableId {
+    var copy: ?TableId = null;
+    var key = NIL;
+    // A table has fewer than 2^32 keys: each loop ends at its last one.
+    while (value.table_next(&ev.o, tbl, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) continue;
+        const k = value.as_str(&ev.o, next.k);
+        if (try git_verb_alias(ev, verb, tbl, k, next.v) == null) continue;
+        copy = try new_table(ev);
+        break;
+    }
+    const out = copy orelse return tbl;
+    key = NIL;
+    while (value.table_next(&ev.o, tbl, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        const taken = if (next.k.kind == .string)
+            try git_verb_alias(ev, verb, tbl, value.as_str(&ev.o, next.k), next.v)
+        else
+            null;
+        if (taken) |field| {
+            try put(ev, out, field.name, field.value);
+        } else {
+            try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
+        }
+    }
+    return out;
 }
 
 fn validate_git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!void {
