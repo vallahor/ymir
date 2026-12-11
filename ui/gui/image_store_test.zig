@@ -46,7 +46,7 @@ const Pixels = struct {
         uv: ymui.metrics.Rect,
         rect: Rect,
     ) Error!bool {
-        const source = images.store.resolve(images.gpa, id) orelse return false;
+        const source = images.store.resolve(id) orelse return false;
         const crop = paint.source_rect(source.dimensions, uv) orelse return false;
         const visible = target.clip_rect.intersect(rect);
         for (0..target.row.len) |x| {
@@ -132,7 +132,7 @@ test "gui image_store: JPEG decodes to opaque RGBA" {
     var store: ImageStore = .init(.{});
     defer store.deinit(gpa);
     const id = try store.register(gpa, JPEG);
-    const view = store.resolve(gpa, id).?;
+    const view = store.resolve(id).?;
     try std.testing.expectEqual(ImageStore.Dimensions{ .width = 1, .height = 1 }, view.dimensions);
     try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 255 }, view.texture.rgba);
 }
@@ -141,7 +141,7 @@ test "gui image_store: Retina screenshot has drawable pixels" {
     var store: ImageStore = .init(.{});
     defer store.deinit(gpa);
     const id = try store.register(gpa, @embedFile("testdata/retina.png"));
-    const view = store.resolve(gpa, id) orelse return error.ImageUnavailable;
+    const view = store.resolve(id) orelse return error.ImageUnavailable;
     try std.testing.expectEqual(5120, view.dimensions.width);
     try std.testing.expectEqual(3200, view.dimensions.height);
     try std.testing.expectEqual(5120 * 3200 * 4, view.texture.rgba.len);
@@ -169,14 +169,17 @@ test "gui image_store: a cache hit refreshes the least recently used texture ord
     const b = try store.register(gpa, encoded.written());
     store.promote(gpa, a, .{ .handle = &first, .destroy = NativeProbe.destroy });
     store.promote(gpa, b, .{ .handle = &second, .destroy = NativeProbe.destroy });
-    const hit = store.resolve(gpa, a).?.texture;
+    const hit = store.resolve(a).?.texture;
     try std.testing.expectEqual(@as(*anyopaque, &first), hit.native.handle);
     _ = try store.register(gpa, encoded.written());
     try std.testing.expectEqual(24, store.texture_bytes);
     try std.testing.expect(!first.destroyed);
     try std.testing.expect(second.destroyed);
     try std.testing.expect(store.info(b).? == .ready);
-    const reloaded = store.resolve(gpa, b).?.texture.rgba;
+    try std.testing.expectEqual(null, store.resolve(b));
+    try std.testing.expect(store.wanted.isSet(@backingInt(b)));
+    store.adopt(gpa, b, try ImageStore.decode(store.limits, gpa, store.encoded_of(b)));
+    const reloaded = store.resolve(b).?.texture.rgba;
     try std.testing.expectEqualSlices(u8, &(RED ++ GREEN ++ BLUE), reloaded);
     try std.testing.expect(first.destroyed);
     try std.testing.expectEqual(24, store.texture_bytes);
@@ -193,15 +196,20 @@ test "gui image_store: a texture no draw used for TEXTURE_IDLE_FRAMES frames is 
     store.promote(gpa, idle, .{ .handle = &probe, .destroy = NativeProbe.destroy });
     for (0..ImageStore.TEXTURE_IDLE_FRAMES) |_| {
         store.begin_frame(gpa);
-        _ = store.resolve(gpa, drawn).?;
+        _ = store.resolve(drawn).?;
     }
     try std.testing.expect(!probe.destroyed);
     try std.testing.expectEqual(24, store.texture_bytes);
     store.begin_frame(gpa);
     try std.testing.expect(probe.destroyed);
     try std.testing.expectEqual(12, store.texture_bytes);
-    // The id stays: the next draw decodes the kept encoded bytes again.
-    const again = store.resolve(gpa, idle).?.texture.rgba;
+    // The id stays: the next draw does not decode the kept encoded bytes on its thread. It
+    // marks the id, and a decode made elsewhere becomes the texture again.
+    try std.testing.expectEqual(null, store.resolve(idle));
+    try std.testing.expectEqual(12, store.texture_bytes);
+    try std.testing.expect(store.wanted.isSet(@backingInt(idle)));
+    store.adopt(gpa, idle, try ImageStore.decode(store.limits, gpa, store.encoded_of(idle)));
+    const again = store.resolve(idle).?.texture.rgba;
     try std.testing.expectEqualSlices(u8, &(RED ++ GREEN ++ BLUE), again);
     try std.testing.expectEqual(24, store.texture_bytes);
 }
@@ -211,7 +219,7 @@ test "gui image_store: a corrupt PNG is a persistent failed id" {
     defer store.deinit(gpa);
     const id = try store.register(gpa, "\x89PNG\r\n\x1a\ntruncated");
     try std.testing.expectEqual(.decode, store.info(id).?.failed);
-    try std.testing.expectEqual(null, store.resolve(gpa, id));
+    try std.testing.expectEqual(null, store.resolve(id));
     try std.testing.expectEqual(.decode, store.info(id).?.failed);
     try std.testing.expectEqual(0, store.texture_bytes);
 }
@@ -232,7 +240,7 @@ test "gui image_store: bound the dimensions and encoded and decoded bytes" {
         defer store.deinit(gpa);
         const id = try store.register(gpa, encoded.written());
         try std.testing.expectEqual(case.failure, store.info(id).?.failed);
-        try std.testing.expectEqual(null, store.resolve(gpa, id));
+        try std.testing.expectEqual(null, store.resolve(id));
         try std.testing.expectEqual(0, store.texture_bytes);
     }
     var store: ImageStore = .init(.{ .registered_bytes_max = 8 });

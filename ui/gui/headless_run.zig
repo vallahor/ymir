@@ -82,6 +82,8 @@ const SENT_MAX = 10_000;
 const POLL_MS = 16;
 /// The pause between the frames of a settle.
 const SETTLE_POLL_MS = 4;
+/// The longest wait for one image job (a read and a decode) in a scripted step.
+const IMAGE_JOB_TIMEOUT_MS = 10_000;
 /// Starting virtual clock for scripted runs: above zero so `0` keeps its unset meaning in timers.
 const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
 /// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
@@ -446,6 +448,10 @@ fn models_of(arena: Allocator, data: []const u8) Allocator.Error!wire.ModelListR
         };
 }
 
+test {
+    _ = @import("ImageJobs.zig");
+}
+
 test "headless run: a get_available_models response lists its models; other data lists none" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -591,6 +597,7 @@ const Runner = struct {
     project_root: []const u8,
     github: ymir_app.GitHubSource,
     terminals: @import("TerminalRuntime.zig") = .{},
+    image_jobs: @import("ImageJobs.zig") = .{},
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -656,6 +663,7 @@ const Runner = struct {
     };
 
     fn deinit(runner: *Runner) void {
+        runner.image_jobs.deinit(runner.gpa, runner.io);
         runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
         if (runner.host_state) |*parsed| parsed.deinit();
@@ -1817,7 +1825,15 @@ const Runner = struct {
             );
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
-        const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        const preview_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        // A scripted step waits for the image jobs: its next frame shows the images.
+        const images_pumped = runner.image_jobs.pump(runner.app, &runner.screen.inner);
+        const images_settled = try runner.image_jobs.settle(
+            runner.app,
+            &runner.screen.inner,
+            IMAGE_JOB_TIMEOUT_MS,
+        );
+        const image_opened = preview_opened or images_pumped or images_settled;
         const composer = &runner.app.composer;
         const mic_clicked = composer.mic_clicked;
         composer.mic_clicked = false;
@@ -3301,6 +3317,9 @@ const Runner = struct {
             const format = "density: 1 to {d} here";
             return runner.fail(try runner.scratch().print(format, .{gui.window.DENSITY_MAX}));
         }
+        // A job's texture id names an image of this store.
+        runner.image_jobs.deinit(runner.gpa, runner.io);
+        runner.image_jobs = .{};
         runner.screen.inner.deinit();
         try runner.screen.inner.init(runner.gpa, runner.io, .{
             .title = "ymir headless",

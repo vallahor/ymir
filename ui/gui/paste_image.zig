@@ -78,7 +78,7 @@ test "image paste: native TIFF and HEIC become drawable PNGs" {
         defer gpa.free(bytes);
         try std.testing.expect(std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n"));
         const id = try store.register(gpa, bytes);
-        const view = store.resolve(gpa, id) orelse return error.ImageUnavailable;
+        const view = store.resolve(id) orelse return error.ImageUnavailable;
         try std.testing.expectEqual(side, view.dimensions.width);
         try std.testing.expectEqual(side, view.dimensions.height);
     }

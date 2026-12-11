@@ -13,7 +13,7 @@ const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 const Persistence = @import("state_store").Persistence;
-const composer_image = @import("composer_image.zig");
+const ImageJobs = @import("ImageJobs.zig");
 
 const Io = std.Io;
 const Renderer = gui.window.Renderer;
@@ -86,6 +86,7 @@ const Bench = struct {
     app: *App,
     arena: *std.heap.ArenaAllocator,
     commands: std.ArrayList(Command) = .empty,
+    jobs: ImageJobs = .{},
     /// The state folder that Storage measures; null outside the Storage case.
     state_dir: ?Io.Dir = null,
     /// The digest of the last frame's commands: the same drawing gives the same digest.
@@ -140,7 +141,7 @@ const Bench = struct {
         bench.digest = digest_of(renderer, &frame_value);
         try renderer.end_frame(&frame_value);
         parts.set(.draw, lap(io, &start));
-        _ = composer_image.open(app, renderer);
+        _ = bench.jobs.pump(app, renderer);
         _ = Persistence.refresh_storage(io, app, bench.state_dir);
         parts.set(.after, lap(io, &start));
         return parts;
@@ -198,6 +199,7 @@ pub fn main(init: std.process.Init) !u8 {
         .arena = &arena,
     };
     defer bench.commands.deinit(gpa);
+    defer bench.jobs.deinit(renderer.gpa, io);
     _ = try bench.frame(null, &.{});
 
     var json_bytes: usize = 0;

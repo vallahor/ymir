@@ -510,8 +510,8 @@ test "image pipeline: image names number first appearances" {
     try testing.expectEqual(@as(u32, 4), fifth.item);
 }
 
-// reference: src/gui/app_images_test.odin:112 (test_images_load_off_the_ui_thread; the window
-// thread registers the bytes, so a source it cannot read completes in `read_next`)
+// reference: src/gui/app_images_test.odin:112 (test_images_load_off_the_ui_thread; a local
+// file goes to the caller, which reads it off the UI thread and completes the load)
 test "image pipeline: images load off the UI thread" {
     const gpa = testing.allocator;
     var pipe: ImagePipeline = .empty;
@@ -522,10 +522,16 @@ test "image pipeline: images load off the UI thread" {
     try testing.expect(!pipe.thumb_size(src, 1000, ImagePipeline.THUMB_HEIGHT_MAX, 1, 16).known);
     try testing.expect((try pipe.get(gpa, src, 0)).loading);
     const gen = pipe.dims_gen;
-    try testing.expectEqual(
-        ImagePipeline.Read.completed,
-        (try pipe.read_next(gpa, testing.io, &.{&tl}, 0)) orelse return error.NoLoad,
-    );
+    const read = (try pipe.read_next(gpa, &.{&tl}, 0)) orelse return error.NoLoad;
+    const file = switch (read) {
+        .file => |file| file,
+        .ready, .completed => return error.NotFile,
+    };
+    defer gpa.free(file);
+    try testing.expectEqualStrings(src, file);
+    try testing.expectEqual(gen, pipe.dims_gen);
+    try testing.expectError(error.Unreadable, ImagePipeline.read_file(testing.io, gpa, file));
+    try pipe.complete_load(gpa, src, .{ .failed = .{ .retryable = false } }, 0);
     try testing.expect(pipe.dims_gen > gen);
     try testing.expectEqual(ImagePipeline.Dims.unreadable, pipe.dims_of(src).?);
     try testing.expect(!(try pipe.get(gpa, src, 0)).loading);
@@ -545,7 +551,7 @@ test "image pipeline: a just sent image is read again until it is in the transcr
     try testing.expect((try pipe.get(gpa, src, 1000)).loading);
     try testing.expectEqual(
         ImagePipeline.Read.completed,
-        (try pipe.read_next(gpa, testing.io, &.{&tl}, 1000)) orelse return error.NoLoad,
+        (try pipe.read_next(gpa, &.{&tl}, 1000)) orelse return error.NoLoad,
     );
     // Not "can't open": still waiting for the item to come.
     try testing.expectEqual(null, pipe.dims_of(src));
@@ -556,11 +562,11 @@ test "image pipeline: a just sent image is read again until it is in the transcr
         "{\"mime_type\":\"image/png\",\"base64\":\"" ++
         PNG_BASE64 ++ "\"}]}}");
     try testing.expect((try pipe.get(gpa, src, waiting.retry_at_ms)).loading); // asked again
-    const read = (try pipe.read_next(gpa, testing.io, &.{&tl}, waiting.retry_at_ms)) orelse
+    const read = (try pipe.read_next(gpa, &.{&tl}, waiting.retry_at_ms)) orelse
         return error.NoLoad;
     const loaded = switch (read) {
         .ready => |loaded| loaded,
-        .completed => return error.NotRead,
+        .file, .completed => return error.NotRead,
     };
     defer gpa.free(loaded.src);
     defer gpa.free(loaded.bytes);
@@ -576,17 +582,25 @@ test "image pipeline: a just sent image is read again until it is in the transcr
 }
 
 // reference: src/gui/app_images.odin:401
-test "image pipeline: read_bytes reads mem store and regular local files" {
+test "image pipeline: read_next reads the mem store, read_file regular local files" {
     const gpa = testing.allocator;
     const io = testing.io;
     var pipe: ImagePipeline = .empty;
     defer pipe.deinit(gpa);
+    var tl: Timeline = .init(gpa);
+    defer tl.deinit();
 
     var key_buf: [24]u8 = undefined;
     const mem_key = try pipe.mem_src(gpa, PNG_1X1, null, &key_buf);
-    const from_mem = (try pipe.read_bytes(io, gpa, mem_key)).?;
-    defer gpa.free(from_mem);
-    try testing.expectEqualSlices(u8, PNG_1X1, from_mem);
+    _ = try pipe.get(gpa, mem_key, 0);
+    const read = (try pipe.read_next(gpa, &.{&tl}, 0)) orelse return error.NoLoad;
+    const from_mem = switch (read) {
+        .ready => |loaded| loaded,
+        .file, .completed => return error.NotRead,
+    };
+    defer gpa.free(from_mem.src);
+    defer gpa.free(from_mem.bytes);
+    try testing.expectEqualSlices(u8, PNG_1X1, from_mem.bytes);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -594,11 +608,11 @@ test "image pipeline: read_bytes reads mem store and regular local files" {
     const abs = try tmp.dir.realPathFileAlloc(io, "sample.png", gpa);
     defer gpa.free(abs);
 
-    const from_disk = (try pipe.read_bytes(io, gpa, abs)).?;
+    const from_disk = try ImagePipeline.read_file(io, gpa, abs);
     defer gpa.free(from_disk);
     try testing.expectEqualSlices(u8, PNG_1X1, from_disk);
     try testing.expectError(
         error.Unreadable,
-        pipe.read_bytes(io, gpa, "/nonexistent-ymir-img.png"),
+        ImagePipeline.read_file(io, gpa, "/nonexistent-ymir-img.png"),
     );
 }

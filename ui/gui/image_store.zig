@@ -61,7 +61,19 @@ const Ready = struct {
     used_frame: u64 = 0,
 };
 const Entry = union(enum) { ready: Ready, failed: Failure };
-const Decoded = union(enum) { ready: View, failed: Failure };
+/// A decode of encoded bytes; a ready view holds RGBA pixels that its owner frees.
+pub const Decoded = union(enum) {
+    ready: View,
+    failed: Failure,
+
+    /// Frees the pixels of a decode that no store took.
+    pub fn deinit(decoded: Decoded, gpa: std.mem.Allocator) void {
+        switch (decoded) {
+            .ready => |view| release(gpa, view.texture),
+            .failed => {},
+        }
+    }
+};
 
 limits: Limits,
 entries: std.MultiArrayList(Entry) = .empty,
@@ -70,6 +82,9 @@ texture_bytes: u32 = 0,
 clock: u64 = 0,
 /// The frames started (`begin_frame`).
 frame: u64 = 0,
+/// The ready ids that a draw found with no texture: their decode runs off the UI thread
+/// (`ImageJobs`), and `adopt` takes its pixels.
+wanted: std.bit_set.Static(ENTRIES_MAX) = .empty,
 
 pub fn init(limits: Limits) ImageStore {
     return .{ .limits = limits };
@@ -127,6 +142,19 @@ pub fn register(
     gpa: std.mem.Allocator,
     bytes: []const u8,
 ) RegisterError!ImageId {
+    if (store.entries.len >= ENTRIES_MAX) return error.StoreFull;
+    return store.insert(gpa, bytes, try decode(store.limits, gpa, bytes));
+}
+
+/// Register a copy of `bytes` with `decoded`, their decode (made off the UI thread). The
+/// store takes the pixels, also on an error.
+pub fn insert(
+    store: *ImageStore,
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    decoded: Decoded,
+) RegisterError!ImageId {
+    errdefer decoded.deinit(gpa);
     const index = store.entries.len;
     if (index >= ENTRIES_MAX) return error.StoreFull;
     if (index == store.entries.capacity) {
@@ -134,11 +162,9 @@ pub fn register(
         try store.entries.setCapacity(gpa, capacity);
     }
     const id: ImageId = @fromBackingInt(@as(u32, @intCast(index)));
-    const decoded = try store.decode(gpa, bytes);
     switch (decoded) {
         .failed => |failure| store.entries.appendAssumeCapacity(.{ .failed = failure }),
         .ready => |view| {
-            errdefer release(gpa, view.texture);
             const start = store.encoded.items.len;
             if (bytes.len > store.limits.registered_bytes_max - start) {
                 return error.EncodedStorageFull;
@@ -172,31 +198,47 @@ pub fn info(store: *const ImageStore, id: ImageId) ?Info {
     };
 }
 
-/// The view lasts until the next mutation of this store. An absent or failed id has no view.
-pub fn resolve(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId) ?View {
+/// The view lasts until the next mutation of this store. An absent or failed id has no view,
+/// and a ready id with no texture has none until `adopt` takes its decode: the draw does not
+/// decode, it marks the id `wanted`.
+pub fn resolve(store: *ImageStore, id: ImageId) ?View {
     const index = @backingInt(id);
     const entries = store.entries.slice();
     if (index >= entries.len) return null;
     if (entries.items(.tags)[index] != .ready) return null;
     const ready = &entries.items(.data)[index].ready;
-    if (ready.texture) |texture| {
-        store.touch(ready);
-        return .{ .dimensions = ready.dimensions, .texture = texture };
-    }
-    const span = ready.encoded;
-    const bytes = store.encoded.items[span.start..][0..span.len];
-    const decoded = store.decode(gpa, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+    const texture = ready.texture orelse {
+        store.wanted.set(index);
+        return null;
     };
+    store.touch(ready);
+    return .{ .dimensions = ready.dimensions, .texture = texture };
+}
+
+/// The kept encoded bytes of the ready id `id`; they last until the next mutation of this
+/// store.
+pub fn encoded_of(store: *const ImageStore, id: ImageId) []const u8 {
+    const index = @backingInt(id);
+    assert(index < store.entries.len);
+    assert(store.entries.items(.tags)[index] == .ready);
+    const span = store.entries.items(.data)[index].ready.encoded;
+    return store.encoded.items[span.start..][0..span.len];
+}
+
+/// Takes `decoded`, the decode of `encoded_of(id)` for a ready id with no texture: its pixels
+/// become the texture, or the id fails for good.
+pub fn adopt(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId, decoded: Decoded) void {
+    const index = @backingInt(id);
+    const entries = store.entries.slice();
+    assert(index < entries.len);
+    assert(entries.items(.tags)[index] == .ready);
+    const ready = &entries.items(.data)[index].ready;
+    assert(ready.texture == null);
     switch (decoded) {
-        .failed => |failure| {
-            store.entries.set(index, .{ .failed = failure });
-            return null;
-        },
+        .failed => |failure| store.entries.set(index, .{ .failed = failure }),
         .ready => |view| {
             assert(view.texture.rgba.len == ready.bytes);
             store.cache(gpa, ready, view.texture);
-            return view;
         },
     }
 }
@@ -261,12 +303,12 @@ fn evict(store: *ImageStore, gpa: std.mem.Allocator) void {
     store.texture_bytes -= ready.bytes;
 }
 
-fn decode(
-    store: *const ImageStore,
+/// Decodes `bytes` within `limits`. It touches no store: a worker thread calls it.
+pub fn decode(
+    limits: Limits,
     gpa: std.mem.Allocator,
     bytes: []const u8,
 ) std.mem.Allocator.Error!Decoded {
-    const limits = store.limits;
     if (bytes.len > limits.encoded_bytes_max) return .{ .failed = .encoded_limit };
     const decoder = if (std.mem.startsWith(u8, bytes, PNG_MAGIC))
         wuffs.wuffs_png__decoder__alloc_as__wuffs_base__image_decoder()

@@ -951,6 +951,8 @@ fn app_loop(
     // A frame is due at once: the host or the last intent changed the app.
     var pending: ?gui.frame_stats.Reason = .initial;
     var frames: u32 = 0;
+    var image_jobs: @import("ImageJobs.zig") = .{};
+    defer image_jobs.deinit(renderer.gpa, renderer.io);
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
     // A frame over its budget is logged once; the window keeps its last frame.
@@ -1158,6 +1160,7 @@ fn app_loop(
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
         if (app.quit_dialog.go) break;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
+        if (image_jobs.pump(app, renderer)) pending = .intent;
         if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
             .folder = folder,
             .environ = loop.environ,
