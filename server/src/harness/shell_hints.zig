@@ -1240,7 +1240,7 @@ test "shell hints: the runner line comes once per shell, for a call that worked 
         try shell.hint(testing.io, arena, "zig build test 2>&1 | tail", false, checks),
     );
     try testing.expectEqualStrings(
-        "hint: this is the project's tests runner: tests{packages={\"test\"}} runs it and " ++
+        "hint: this is the project's tests runner: tests{} runs it and " ++
             "returns the failures as data (name, path, line, message) with its exit",
         try shell.hint(testing.io, arena, "zig build test", false, checks),
     );
