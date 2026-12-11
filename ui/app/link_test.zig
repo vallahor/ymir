@@ -1743,7 +1743,7 @@ test "subagent diff: a Git source loads each view's own changes and gets back it
     app.diff_pending = true;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(1, &.{ "root.txt", "b.txt" }));
-    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expect(try read_ready(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqual(2, app.diff.count);
     try testing.expectEqualStrings("root.txt", app.diff.path(0));
     app.diff.files[1].open = false;
@@ -1755,7 +1755,7 @@ test "subagent diff: a Git source loads each view's own changes and gets back it
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(2, &.{ "a.txt", "w_a.txt" }));
-    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expect(try read_ready(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqual(.changes, app.diff.pick);
     try testing.expectEqual(2, app.diff.count);
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
@@ -1768,7 +1768,7 @@ test "subagent diff: a Git source loads each view's own changes and gets back it
     try testing.expect(app.diff_pending);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(3, &.{ "root.txt", "b.txt" }));
-    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expect(try read_ready(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqualStrings("root.txt", app.diff.path(0));
     try testing.expect(app.diff.files[0].open);
     try testing.expect(!app.diff.files[1].open);
@@ -1778,7 +1778,7 @@ test "subagent diff: a Git source loads each view's own changes and gets back it
     app.intent = .none;
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(4, &.{ "a.txt", "w_a.txt" }));
-    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expect(try read_ready(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqualStrings("a.txt", app.diff.path(0));
     try testing.expect(!app.diff.files[0].open);
     try testing.expect(app.diff.files[1].open);
@@ -1789,7 +1789,7 @@ test "subagent diff: a Git source loads each view's own changes and gets back it
     try testing.expectEqual(0, app.diff.count);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try writer.interface.writeAll(comptime git_reply(5, &.{"subagent-b.txt"}));
-    try testing.expect(try link.read_connected(&app, &client, scratch, .{ .id = "project" }));
+    try testing.expect(try read_ready(&app, &client, scratch, .{ .id = "project" }));
     try testing.expectEqualStrings("subagent-b.txt", app.diff.path(0));
     // Each load asked for its own view: the subagent's carries its id.
     var buffer: [8192]u8 = undefined;
@@ -2619,13 +2619,7 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"subagents\":[]}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
             "\"snapshot_seq\":0,\"session\":{\"id\":\"s_0\"," ++
-            "\"status\":\"idle\",\"last_seq\":0}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"models\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":" ++
-            "{\"item\":\"i_2\",\"queued\":false,\"seq\":1}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"session\":{\"id\":\"s_0\"," ++
-            "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"subagents\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":0}}}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2656,7 +2650,15 @@ test "link: a first prompt sends turn/start before the catalog, the read and the
     try testing.expectEqual(null, app.open_details);
 
     // A prompt during a sidebar open whose catalog is ready also goes out first.
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_0");
+    try open_now(&app, &client, arena.allocator(), "s_0");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"models\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":" ++
+            "{\"item\":\"i_2\",\"queued\":false,\"seq\":1}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"session\":{\"id\":\"s_0\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"subagents\":[]}}\n",
+    );
     try testing.expect(app.open_details != null);
     try app.direct_prompt.appendSlice(gpa, "second");
     app.intent = .send_prompt;
@@ -3182,20 +3184,21 @@ test "link: restarting the current exited session re-subscribes and clears agent
     const open_replies =
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":" ++
         "{\"session\":{\"id\":\"s_1\",\"title\":\"One\",\"status\":\"idle\",\"last_seq\":3}," ++
-        "\"items\":[],\"snapshot_seq\":3,\"subagents\":[]}}}\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n";
+        "\"items\":[],\"snapshot_seq\":3,\"subagents\":[]}}}\n";
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(open_replies);
 
-    // First perform handles .open for the current session: re-subscribes, clears agent_exited,
-    // and begins model/list (a session-scoped RPC that starts the runner on the host).
+    // The .open of the current session re-subscribes; the frame of the reply clears
+    // agent_exited and begins model/list (a session-scoped RPC that starts the runner).
     app.intent = .{ .open = 0 };
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try settle_open(&app, &client, arena);
     try testing.expect(!app.agent_exited);
     try testing.expect(app.open_details != null);
 
-    // Poll delivers the async model/list reply; second perform finishes with session/read.
-    _ = try client.poll_message(arena);
+    // The frames take the model/list reply; the next perform finishes with session/read.
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
+    try settle_catalog(&app, &client, arena);
     app.grammars.checked = true;
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"session\":" ++
@@ -3209,17 +3212,12 @@ test "link: restarting the current exited session re-subscribes and clears agent
 
     var req_buf: [2048]u8 = undefined;
     var reader = peer.reader(io, &req_buf);
-    const req1 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req2 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req3 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req4 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req5 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    try testing.expect(std.mem.find(u8, req1, "\"method\":\"session/subscribe\"") != null);
-    try testing.expect(std.mem.find(u8, req2, "\"method\":\"model/list\"") != null);
-    try testing.expect(std.mem.find(u8, req2, "\"session\":\"s_1\"") != null);
-    try testing.expect(std.mem.find(u8, req3, "\"method\":\"session/read\"") != null);
-    try testing.expect(std.mem.find(u8, req4, "\"method\":\"settings/read\"") != null);
-    try testing.expect(std.mem.find(u8, req5, "\"method\":\"subagents/list\"") != null);
+    // A line is checked before the next read: that read may move the buffered bytes.
+    try expect_request(&reader.interface, &.{"\"method\":\"session/subscribe\""});
+    try expect_request(&reader.interface, &.{ "\"method\":\"model/list\"", "\"session\":\"s_1\"" });
+    try expect_request(&reader.interface, &.{"\"method\":\"session/read\""});
+    try expect_request(&reader.interface, &.{"\"method\":\"settings/read\""});
+    try expect_request(&reader.interface, &.{"\"method\":\"subagents/list\""});
 
     // An unlisted current session (not in app.sessions) restarts via .restart_session.
     try app.set_current("s_unlisted");
@@ -3227,15 +3225,16 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"last_seq\":1,\"snapshot\":" ++
             "{\"session\":{\"id\":\"s_unlisted\",\"title\":\"Unlisted\",\"status\":\"idle\"," ++
-            "\"last_seq\":1},\"items\":[],\"snapshot_seq\":1,\"subagents\":[]}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"models\":[]}}\n",
+            "\"last_seq\":1},\"items\":[],\"snapshot_seq\":1,\"subagents\":[]}}}\n",
     );
     app.intent = .restart_session;
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try settle_open(&app, &client, arena);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expect(!app.agent_exited);
     try testing.expect(app.open_details != null);
-    _ = try client.poll_message(arena);
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"models\":[]}}\n");
+    try settle_catalog(&app, &client, arena);
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"session\":{\"id\":\"s_unlisted\"," ++
             "\"title\":\"Unlisted\",\"status\":\"idle\",\"last_seq\":1}," ++
@@ -3245,17 +3244,20 @@ test "link: restarting the current exited session re-subscribes and clears agent
     );
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(app.open_details == null);
-    const req6 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req7 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req8 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req9 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const req10 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    try testing.expect(std.mem.find(u8, req6, "\"method\":\"session/subscribe\"") != null);
-    try testing.expect(std.mem.find(u8, req7, "\"method\":\"model/list\"") != null);
-    try testing.expect(std.mem.find(u8, req7, "\"session\":\"s_unlisted\"") != null);
-    try testing.expect(std.mem.find(u8, req8, "\"method\":\"session/read\"") != null);
-    try testing.expect(std.mem.find(u8, req9, "\"method\":\"settings/read\"") != null);
-    try testing.expect(std.mem.find(u8, req10, "\"method\":\"subagents/list\"") != null);
+    try expect_request(&reader.interface, &.{"\"method\":\"session/subscribe\""});
+    try expect_request(&reader.interface, &.{
+        "\"method\":\"model/list\"",
+        "\"session\":\"s_unlisted\"",
+    });
+    try expect_request(&reader.interface, &.{"\"method\":\"session/read\""});
+    try expect_request(&reader.interface, &.{"\"method\":\"settings/read\""});
+    try expect_request(&reader.interface, &.{"\"method\":\"subagents/list\""});
+}
+
+/// Reads the next request line and checks that it holds each field.
+fn expect_request(reader: *std.Io.Reader, fields: []const []const u8) !void {
+    const line = try reader.takeDelimiter('\n') orelse return error.EndOfStream;
+    for (fields) |field| try testing.expect(std.mem.find(u8, line, field) != null);
 }
 
 test "link: an opened folder keeps the subagent rows of the left session" {
@@ -3361,7 +3363,7 @@ test "link: load_project_draft starts async model/list with full timeout and app
             "\"name\":\"Gemini 4 Neon (High)\",\"context_window\":1000000}]}}\n",
     );
     client.deadline = null;
-    try testing.expect(try link.read_connected(&app, &client, arena, .{ .id = "p_1" }));
+    try testing.expect(try read_ready(&app, &client, arena, .{ .id = "p_1" }));
     try testing.expect(client.catalog_id == null);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("Gemini 4 Neon (High)", app.status.model_chip_name());
@@ -3405,7 +3407,7 @@ test "link: palette_load reuses an in-flight project model/list without sending 
     app.intent = .palette_load;
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(client.catalog_id != null);
-    try testing.expect(try link.read_connected(&app, &client, arena, .{ .id = "p_1" }));
+    try testing.expect(try read_ready(&app, &client, arena, .{ .id = "p_1" }));
     try testing.expect(client.catalog_id == null);
     try testing.expect(app.palette.loaded);
     try testing.expectEqualStrings("", app.composer.notice());
@@ -3689,6 +3691,93 @@ test "link: switching subagent tabs or active session clears stale failure notic
     try testing.expectEqualStrings("", app.composer.notice());
 }
 
+/// A sidebar open and the frames that take its subscribe reply.
+fn open_now(app: *App, client: *Client, arena: std.mem.Allocator, id: []const u8) !void {
+    try link.open_sidebar(app, client, arena, id);
+    try settle_open(app, client, arena);
+}
+
+/// The frames until the subscribe reply of a sidebar open shows the session.
+pub fn settle_open(app: *App, client: *Client, arena: std.mem.Allocator) !void {
+    const handle = client.wait_handle() orelse return error.NotConnected;
+    for (0..OPEN_FRAMES_MAX) |_| {
+        if (app.opening == null) return;
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+        _ = try link.read_connected(app, client, arena, .{ .root = "/repo" });
+    }
+    return error.NotOpened;
+}
+
+/// One frame read after the reader task has a line: a reply written by the test may not be
+/// in the client yet when the frame reads.
+pub fn read_ready(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+) !bool {
+    const handle = client.wait_handle() orelse return error.NotConnected;
+    if (!try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS)) return error.NoLine;
+    return link.read_connected(app, client, arena, project);
+}
+
+/// The frames until the model/list reply of an open is in.
+fn settle_catalog(app: *App, client: *Client, arena: std.mem.Allocator) !void {
+    const handle = client.wait_handle() orelse return error.NotConnected;
+    for (0..OPEN_FRAMES_MAX) |_| {
+        if (client.catalog_wait_ms() == 0) return;
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+        _ = try link.read_connected(app, client, arena, .{ .root = "/repo" });
+    }
+    return error.NoCatalog;
+}
+
+const OPEN_FRAMES_MAX = 64;
+
+test "link: a sidebar open does not wait for the subscribe reply" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "open-async-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    client.served.insert(.@"session/subscribe");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    // The host has not answered: the open returns and the frame goes on.
+    const timer = std.Io.Timestamp.now(testing.io, .awake);
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_1");
+    const waited = timer.untilNow(testing.io, .awake);
+    try testing.expect(waited.toMilliseconds() < TIMEOUT_MS);
+    try testing.expectEqual(null, app.current());
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":{" ++
+            "\"snapshot_seq\":3,\"session\":{\"id\":\"s_1\",\"title\":\"Late\"," ++
+            "\"status\":\"idle\",\"last_seq\":3}}}}\n",
+    );
+    const handle = client.wait_handle() orelse return error.NotConnected;
+    for (0..OPEN_FRAMES_MAX) |_| {
+        if (app.current() != null) break;
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+        _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    }
+    try testing.expectEqualStrings("s_1", app.current() orelse "");
+    try testing.expectEqual(3, client.delivered_seq("s_1").?);
+}
+
 test "link: 1-shot subscribe snapshot applies model, settings, and stats without session/read" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3723,9 +3812,7 @@ test "link: 1-shot subscribe snapshot applies model, settings, and stats without
             "\"cost_accounting\":{\"reported\":0.30,\"estimated\":0,\"known\":1," ++
             "\"estimates\":0,\"unknown\":0,\"input_usd\":0,\"output_usd\":0," ++
             "\"cache_read_usd\":0,\"cache_write_usd\":0}," ++
-            "\"tree_cost\":{\"main\":0.30,\"subagents\":0.45,\"total\":0.75,\"unknown\":0}}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"subagents\":[]}}\n",
+            "\"tree_cost\":{\"main\":0.30,\"subagents\":0.45,\"total\":0.75,\"unknown\":0}}}}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -3733,8 +3820,12 @@ test "link: 1-shot subscribe snapshot applies model, settings, and stats without
     var app: App = .init(gpa);
     defer app.deinit();
 
-    // open_sidebar applies settings and stats immediately on frame 1!
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_1");
+    // The frame of the subscribe reply applies settings and stats.
+    try open_now(&app, &client, arena.allocator(), "s_1");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"subagents\":[]}}\n",
+    );
     try testing.expectEqualStrings("anthropic/claude-opus-4-7", app.status.model());
     try testing.expectEqual(@as(?u8, 2), app.status.current[@import("status.zig").MODE_SETTING]);
     try testing.expectEqual(@as(i64, 100), app.status.input);
@@ -3847,8 +3938,7 @@ test "link: finish_open dispatches secondary hydration asynchronously and comple
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_old\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -3856,7 +3946,8 @@ test "link: finish_open dispatches secondary hydration asynchronously and comple
     var app: App = .init(gpa);
     defer app.deinit();
 
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_old");
+    try open_now(&app, &client, arena.allocator(), "s_old");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     for (0..50) |_| {
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
         if (client.catalog_wait_ms() == 0) break;
@@ -3934,10 +4025,10 @@ test "link: switching sessions preserves live subagents and seeds on return" {
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     try app.update_subagent(.{
         .session = "sub_a1",
         .state = "running",
@@ -3950,10 +4041,10 @@ test "link: switching sessions preserves live subagents and seeds on return" {
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+    try open_now(&app, &client, arena.allocator(), "s_b");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"models\":[]}}\n");
     try testing.expectEqual(@as(u32, 1), app.listed_subagent_count(0));
     try testing.expect(app.side.background.has_live("s_a"));
 
@@ -3979,10 +4070,10 @@ test "link: switching sessions preserves live subagents and seeds on return" {
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":2,\"snapshot\":{" ++
             "\"snapshot_seq\":2,\"session\":{\"id\":\"s_a\"," ++
-            "\"status\":\"idle\",\"last_seq\":2}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":2}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"models\":[]}}\n");
     try testing.expectEqual(@as(u32, 2), app.subagent_count());
     try testing.expect(app.subagents.find("sub_a1") != null);
     try testing.expect(app.subagents.find("sub_a2") != null);
@@ -4052,7 +4143,7 @@ test "link: parked session applies subagent.updated and stays subscribed past RE
         .{next_id},
     ));
     next_id += 1;
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_0");
+    try open_now(&app, &client, arena.allocator(), "s_0");
     try app.update_subagent(.{
         .session = "sub_keep",
         .state = "running",
@@ -4080,7 +4171,7 @@ test "link: parked session applies subagent.updated and stays subscribed past RE
             ));
             next_id += 1;
         }
-        try link.open_sidebar(&app, &client, arena.allocator(), sid);
+        try open_now(&app, &client, arena.allocator(), sid);
     }
     try testing.expect(client.delivered_seq("s_0") != null);
     try testing.expect(client.delivered_seq("s_1") == null);
@@ -4193,10 +4284,10 @@ test "link: async subagents/list updates background roster and stale empty keeps
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     for (0..50) |_| {
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
         if (client.catalog_wait_ms() == 0) break;
@@ -4209,10 +4300,10 @@ test "link: async subagents/list updates background roster and stale empty keeps
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+    try open_now(&app, &client, arena.allocator(), "s_b");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"models\":[]}}\n");
 
     // s_a's async subagents/list reply arrives after switching away -> updates background roster.
     try writer.interface.writeAll(try std.fmt.allocPrint(
@@ -4304,10 +4395,10 @@ test "link: concurrent subagents/list requests keep per-request epoch across ses
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     for (0..50) |_| {
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
         if (client.catalog_wait_ms() == 0) break;
@@ -4329,10 +4420,10 @@ test "link: concurrent subagents/list requests keep per-request epoch across ses
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+    try open_now(&app, &client, arena.allocator(), "s_b");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"models\":[]}}\n");
     for (0..50) |_| {
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
         if (client.catalog_wait_ms() == 0) break;
@@ -4405,10 +4496,10 @@ test "link: stale subagents/list does not resurrect terminal or dismissed subage
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
-            "\"status\":\"idle\",\"last_seq\":1}}}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n",
+            "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n");
     for (0..50) |_| {
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
         if (client.catalog_wait_ms() == 0) break;
@@ -4509,7 +4600,7 @@ test "link: queue_link.advance_parked keeps subscription while parked session ha
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_0\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_0");
+    try open_now(&app, &client, arena.allocator(), "s_0");
     try app.update_subagent(.{
         .session = "sub_live",
         .state = "running",
@@ -4522,7 +4613,7 @@ test "link: queue_link.advance_parked keeps subscription while parked session ha
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_1\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_1");
+    try open_now(&app, &client, arena.allocator(), "s_1");
     try testing.expect(app.side.background.has_live("s_0"));
     try testing.expect(client.delivered_seq("s_0") != null);
 
@@ -4586,7 +4677,7 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
     try app.update_subagent(.{
         .session = "sub_btw",
         .state = "running",
@@ -4601,7 +4692,7 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a_btw\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a_btw");
+    try open_now(&app, &client, arena.allocator(), "s_a_btw");
     try testing.expect(app.subagents.find("sub_btw") != null);
 
     const parent_ev = try link.apply(&app, arena.allocator(), .{
@@ -4629,7 +4720,7 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_b\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_b");
+    try open_now(&app, &client, arena.allocator(), "s_b");
     try testing.expectEqual(
         subagent_tabs.State.sleeping,
         app.side.background.find_state("s_a", "sub_btw").?,
@@ -4641,7 +4732,7 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a_btw\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a_btw");
+    try open_now(&app, &client, arena.allocator(), "s_a_btw");
     try testing.expect(app.subagents.find("sub_btw") != null);
 
     // Switch to parent s_a and verify an event tagged with s_a_btw routes symmetrically.
@@ -4650,7 +4741,7 @@ test "link: /btw tab keeps live subagents across switches and routes events symm
             "\"snapshot_seq\":1,\"session\":{\"id\":\"s_a\"," ++
             "\"status\":\"idle\",\"last_seq\":1}}}}\n",
     );
-    try link.open_sidebar(&app, &client, arena.allocator(), "s_a");
+    try open_now(&app, &client, arena.allocator(), "s_a");
     const side_ev = try link.apply(&app, arena.allocator(), .{
         .event = .{
             .session = "s_a_btw",

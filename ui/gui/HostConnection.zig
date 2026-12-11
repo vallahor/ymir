@@ -41,6 +41,8 @@ const Attached = struct {
     /// as the home folder. The reference lists it with no sessions
     /// (src/gui/app_project_list.odin:28, the launch dir stays when its root is "").
     folder_is_project: bool = true,
+    /// The saved projects' sessions, read on the attach task.
+    groups: []const link.GroupFetch = &.{},
 };
 
 client: Client,
@@ -48,6 +50,8 @@ arena: std.heap.ArenaAllocator,
 root: ?[]const u8,
 folder: []const u8,
 startup: Startup,
+/// The saved projects the attach task lists; the frame thread copies them in `begin`.
+saved_roots: []const []const u8 = &.{},
 create_at_start: bool = false,
 future: ?Io.Future(Failure!Attached) = null,
 ready: Io.Event = .unset,
@@ -234,6 +238,10 @@ fn begin(connection: *HostConnection, app: *App, attempt: Attempt, now: u64) voi
     app.host_status.confirm = false;
     connection.diagnostics.len = 0;
     _ = connection.arena.reset(.retain_capacity);
+    connection.saved_roots = link.saved_project_roots(app, connection.arena.allocator()) catch |err| {
+        connection.failed(app, now, @errorName(err));
+        return;
+    };
     const io = connection.client.io;
     connection.future = io.concurrent(execute, .{ connection, attempt }) catch |err| {
         connection.failed(app, now, @errorName(err));
@@ -277,7 +285,7 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
         return;
     }
     connection.project = attached.project;
-    connection.activate(app, attached.page, attached.folder_is_project) catch |err| {
+    connection.activate(app, attached) catch |err| {
         connection.failed(app, now, @errorName(err));
         return;
     };
@@ -287,20 +295,16 @@ fn finish(connection: *HostConnection, app: *App, result: Failure!Attached, now:
     app.host_status.state = if (same_build) .online else .stale;
 }
 
-fn activate(
-    connection: *HostConnection,
-    app: *App,
-    page: ?*link.SessionPage,
-    folder_is_project: bool,
-) link.Error!void {
+fn activate(connection: *HostConnection, app: *App, attached: Attached) link.Error!void {
     const client = &connection.client;
     const arena = connection.arena.allocator();
+    const folder_is_project = attached.folder_is_project;
     if (!folder_is_project) {
         _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, connection.folder);
         _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, app.project_root());
     }
-    try link.load_project_groups(app, client, arena);
-    if (page) |rows| try link.install_sessions(app, rows);
+    try link.install_project_groups(app, attached.groups);
+    if (attached.page) |rows| try link.install_sessions(app, rows);
     client.deadline = discover.timeout_of(client.io, ATTACH_TIMEOUT_MS);
     defer client.deadline = null;
     if (connection.attached_once or app.current() != null) {
@@ -357,10 +361,17 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
             .project = project,
             .compatible = true,
             .folder_is_project = false,
+            .groups = try link.fetch_project_groups(client, arena, connection.saved_roots),
         },
         else => |rest| return rest,
     };
-    return .{ .server = hello.server_info, .project = project, .page = page, .compatible = true };
+    return .{
+        .server = hello.server_info,
+        .project = project,
+        .page = page,
+        .compatible = true,
+        .groups = try link.fetch_project_groups(client, arena, connection.saved_roots),
+    };
 }
 
 fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
@@ -704,7 +715,7 @@ test "host connection: a lost link starts a new host when the old one is gone" {
 fn stop_pipe_host(connection: *HostConnection, socket: []const u8) Failure!void {
     const host_pipe = ymir_client.host_pipe;
     const client = &connection.client;
-    const pipe = client.pipe orelse return error.StopFailed;
+    const pipe = client.pipe_file() orelse return error.StopFailed;
     const pid = host_pipe.server_pid(pipe) orelse return error.StopFailed;
     if (pid <= 1 or pid != connection.server_pid) return error.StopFailed;
     var process = host_pipe.Process.open(pid) orelse return error.StopFailed;
@@ -712,7 +723,7 @@ fn stop_pipe_host(connection: *HostConnection, socket: []const u8) Failure!void 
     // The open handle keeps `pid` from naming a new process; a fresh link must still name it
     // as the pipe's server, else the host ended and another process may have taken the pid.
     try client.connect(socket);
-    const fresh = client.pipe orelse return error.StopFailed;
+    const fresh = client.pipe_file() orelse return error.StopFailed;
     if (host_pipe.server_pid(fresh) != pid) return error.StopFailed;
     client.close_link();
     if (!process.stop(STOP_TRIES_MAX * POLL_MS)) return error.StopFailed;
@@ -781,7 +792,11 @@ test "host connection: the first attach waits for a project settings reply of 40
 
     var app: App = .init(gpa);
     defer app.deinit();
-    try connection.activate(&app, null, true);
+    try connection.activate(&app, .{
+        .server = .{ .name = "test", .version = "0", .backend = "test" },
+        .project = connection.project,
+        .compatible = true,
+    });
     try late.await(io);
     try std.testing.expectEqualStrings("", app.composer.notice());
 }
@@ -844,6 +859,112 @@ test "host connection: bare launch from refused folder starts host and loads sav
         if (std.mem.eql(u8, group.cwd.get(), fixture.project())) found = true;
     }
     try std.testing.expect(found);
+}
+
+/// The longest time one frame (`pump` and `perform`) holds the frame thread, in a phase.
+const FrameBlock = struct {
+    longest_ns: u64 = 0,
+    frames: u32 = 0,
+
+    fn frame(block: *FrameBlock, connection: *HostConnection, app: *App, arena: Allocator) void {
+        const io = connection.client.io;
+        const start = Io.Timestamp.now(io, .awake);
+        const now: u64 = @intCast(start.toMilliseconds());
+        _ = connection.pump(app, arena, now);
+        connection.perform(app, arena, now);
+        const ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
+        block.longest_ns = @max(block.longest_ns, ns);
+        block.frames += 1;
+    }
+};
+
+/// The frames of one measured phase before the test gives up.
+const MEASURE_FRAMES_MAX = 20_000;
+/// The longest sleep of the measure loop between frames: the frame loop's own wait.
+const MEASURE_WAIT_MS = 20;
+
+/// Sleeps as the frame loop does: until the attach ends, the link has lines, or a short wait.
+fn measure_wait(connection: *HostConnection) !void {
+    const io = connection.client.io;
+    if (connection.future != null) {
+        connection.ready.waitTimeout(io, .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(MEASURE_WAIT_MS) },
+        }) catch |err| switch (err) {
+            error.Timeout => {},
+            else => |other| return other,
+        };
+        return;
+    }
+    const handle = connection.client.wait_handle() orelse return;
+    _ = try ymir_client.Wake.wait_ready(handle, MEASURE_WAIT_MS);
+}
+
+// A measure, not a limit: it prints the longest frame of each phase on stderr.
+test "host connection: the longest frame block in an attach, an open, a turn and a reopen" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--deltas", "200", "--delay", "5", "--text", "tok " });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init(
+        gpa,
+        io,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer connection.deinit();
+
+    var attach: FrameBlock = .{};
+    for (0..MEASURE_FRAMES_MAX) |_| {
+        attach.frame(&connection, &app, arena);
+        if (online(&app)) break;
+        try measure_wait(&connection);
+    } else return error.NotOnline;
+
+    try app.direct_prompt.appendSlice(gpa, "measure");
+    app.intent = .send_prompt;
+    var open: FrameBlock = .{};
+    for (0..MEASURE_FRAMES_MAX) |_| {
+        open.frame(&connection, &app, arena);
+        if (app.current() != null and app.open_details == null) break;
+        try measure_wait(&connection);
+    } else return error.NoSession;
+
+    var turn: FrameBlock = .{};
+    var running = false;
+    for (0..MEASURE_FRAMES_MAX) |_| {
+        turn.frame(&connection, &app, arena);
+        const index = app.find_session(app.current().?) orelse return error.NoSession;
+        switch (app.session_status(index)) {
+            .running => running = true,
+            .idle, .interrupted => if (running) break,
+        }
+        try measure_wait(&connection);
+    } else return error.TurnNotEnded;
+
+    // A sidebar click on the session: its subscribe, then the catalog of the open.
+    app.intent = .{ .open = app.find_session(app.current().?) orelse return error.NoSession };
+    var reopen: FrameBlock = .{};
+    for (0..MEASURE_FRAMES_MAX) |_| {
+        reopen.frame(&connection, &app, arena);
+        if (app.opening == null and app.open_details == null) break;
+        try measure_wait(&connection);
+    } else return error.NoSession;
+    std.debug.print("frame block: attach {d} us in {d} frames, open {d} us in {d} frames, " ++
+        "turn {d} us in {d} frames, sidebar open {d} us in {d} frames\n", .{
+        attach.longest_ns / 1000, attach.frames,
+        open.longest_ns / 1000,   open.frames,
+        turn.longest_ns / 1000,   turn.frames,
+        reopen.longest_ns / 1000, reopen.frames,
+    });
 }
 
 /// Never signal a PID based on untrusted initialize JSON alone.

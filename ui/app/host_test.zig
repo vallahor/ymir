@@ -609,7 +609,8 @@ test "app: a real host: at start each saved project loads into its own group" {
     try state_file.add_project(gpa, &app.ui_state, refused);
     try state_file.add_project(gpa, &app.ui_state, gone);
     try state_file.seed_projects(gpa, &app.ui_state, root);
-    try link.load_project_groups(&app, &client, arena);
+    const roots = try link.saved_project_roots(&app, arena);
+    try link.install_project_groups(&app, try link.fetch_project_groups(&client, arena, roots));
     try link.start_sessions(&app, &client, arena, launch);
     try testing.expectEqualStrings("", app.composer.notice());
     try testing.expect(!state_file.is_pinned(app.ui_state.projects.items, refused));

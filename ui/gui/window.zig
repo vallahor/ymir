@@ -29,7 +29,7 @@ const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
-const host_pipe = @import("ymir_client").host_pipe;
+const LinkWake = @import("ymir_client").Wake;
 const titlebar = @import("titlebar.zig");
 
 const assert = std.debug.assert;
@@ -1822,13 +1822,13 @@ fn frect(rect: PixelRect) c.SDL_FRect {
     };
 }
 
-/// Wakes the frame loop when the host link has bytes or closed: a thread waits on the socket
-/// (`poll`), or on Windows on the pipe (`host_pipe.wait_readable`), and pushes an SDL event
+/// Wakes the frame loop when the host link has lines or closed: a thread waits on the link's
+/// wake handle (`LinkWake.wait_ready`), and pushes an SDL event
 /// (SDL_PushEvent is safe from any thread). The loop arms it before each wait and one wake
 /// disarms it, so a link that stays readable does not flood the queue. It lives on the heap:
 /// the thread holds its address until `stop` joins it.
 const HostWatch = struct {
-    /// The socket, or the low 32 bits of the pipe handle (`Client.wait_handle`).
+    /// The link's wake handle as 32 bits (`Client.wait_handle`).
     handle: std.atomic.Value(i32) = .init(-1),
     armed: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
@@ -1858,30 +1858,19 @@ const HostWatch = struct {
         }
     }
 
-    /// One wait of at most WATCH_POLL_MS; true when the link has bytes or closed. Not armed:
+    /// One wait of at most WATCH_POLL_MS; true when the link has lines or closed. Not armed:
     /// the loop has not read the last wake yet, so it only sleeps.
-    fn wait_once(watch: *HostWatch) std.posix.PollError!bool {
-        const armed = watch.armed.load(.acquire);
-        if (builtin.os.tag == .windows) {
-            if (!armed) {
+    fn wait_once(watch: *HostWatch) error{SystemResources}!bool {
+        if (!watch.armed.load(.acquire)) {
+            if (builtin.os.tag == .windows) {
                 Sleep(WATCH_POLL_MS);
-                return false;
+            } else {
+                _ = std.posix.poll(&.{}, WATCH_POLL_MS) catch return error.SystemResources;
             }
-            const bits: u32 = @bitCast(watch.handle.load(.acquire));
-            const pipe: std.os.windows.HANDLE = @ptrFromInt(bits);
-            // A closed link wakes the loop too: its read gives the close.
-            return host_pipe.wait_readable(pipe, WATCH_POLL_MS) catch |err| switch (err) {
-                error.Closed => true,
-                error.SystemResources => |other| other,
-            };
+            return false;
         }
-        var fds = [1]std.posix.pollfd{.{
-            .fd = watch.handle.load(.acquire),
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = try std.posix.poll(if (armed) &fds else fds[0..0], WATCH_POLL_MS);
-        return ready > 0;
+        const bits: u32 = @bitCast(watch.handle.load(.acquire));
+        return LinkWake.wait_ready(bits, WATCH_POLL_MS);
     }
 };
 

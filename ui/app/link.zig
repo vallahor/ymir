@@ -308,7 +308,7 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
 
 /// A folder picked while the host is away joins the saved projects and the sidebar, as the
 /// reference lists a picked folder with no host call (src/gui/app_palette.odin:176-181,
-/// unhide_project). Its sessions load at the next attach (`load_project_groups`).
+/// unhide_project). Its sessions load at the next attach (`fetch_project_groups`).
 pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = ymir_client.discover.real_folder(io, path, &buffer) catch |err| {
@@ -342,7 +342,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     if (left) |before| {
         // The left session goes on at the host; a watched queue keeps its subscription.
         try app.leave_session();
-        try keep_left(app, client, arena, before);
+        try keep_left(app, client, before);
     } else if (app.new_draft_key.len != 0) {
         try app.composer.leave(app.gpa, app.new_draft_key);
     }
@@ -390,63 +390,92 @@ pub fn start_sessions(
         );
 }
 
-/// The sessions of every saved project but the app's folder, each in its own sidebar group
-/// (src/gui/app_project_list.odin:17-31, src/gui/app_subagents.odin:936-945): one
-/// `project/sessions` call each. A folder that is gone is left out; a folder the host refuses as
-/// not a project folder (for example `/` or `$HOME` persisted from an earlier bare launch) is
-/// pruned silently; any other failure is a notice and the rest load. It comes before
-/// `install_sessions`, which sets the app's group cursor.
-pub fn load_project_groups(app: *App, client: *Client, arena: Allocator) LinkError!void {
-    if (!client.serves(.@"project/sessions")) return;
-    var index: usize = 0;
-    while (index < app.ui_state.projects.items.len) {
-        const root = app.ui_state.projects.items[index];
-        if (std.mem.eql(u8, root, app.project_root())) {
-            index += 1;
-            continue;
-        }
+/// The sessions of one saved project, fetched off the frame thread at an attach.
+pub const GroupFetch = struct {
+    root: []const u8,
+    outcome: Outcome,
+
+    pub const Outcome = union(enum) {
+        /// The folder is gone: its group is left out.
+        gone,
+        /// The host refused the folder as a project folder: it leaves the saved list.
+        refused,
+        listed: []const wire.SessionSummary,
+        /// Another failure: a notice, or the lost link; `remote` is the host's error reply.
+        failed: struct { err: ymir_client.client.Error, remote: ymir_client.client.RemoteError },
+    };
+};
+
+/// The saved projects but the app's folder, copied for `fetch_project_groups`. The frame
+/// thread calls it, before the attach task starts.
+pub fn saved_project_roots(app: *const App, arena: Allocator) Allocator.Error![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.ensureTotalCapacity(arena, app.ui_state.projects.items.len);
+    for (app.ui_state.projects.items) |root| {
+        if (std.mem.eql(u8, root, app.project_root())) continue;
+        roots.appendAssumeCapacity(try arena.dupe(u8, root));
+    }
+    return roots.items;
+}
+
+/// One `project/sessions` call for each of `roots` (src/gui/app_project_list.odin:17-31,
+/// src/gui/app_subagents.odin:936-945). It does not touch the app, so the attach task calls
+/// it; `install_project_groups` shows the result. A lost link ends the fetch.
+pub fn fetch_project_groups(
+    client: *Client,
+    arena: Allocator,
+    roots: []const []const u8,
+) Allocator.Error![]const GroupFetch {
+    if (!client.serves(.@"project/sessions")) return &.{};
+    const fetched = try arena.alloc(GroupFetch, roots.len);
+    for (roots, fetched, 0..) |root, *group, index| {
+        group.root = root;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         _ = ymir_client.discover.real_folder(client.io, root, &buffer) catch {
-            index += 1;
+            group.outcome = .gone;
             continue;
         };
         const page = SESSIONS_PAGE;
         const listed = project_sessions(client, arena, .{ .root = root }, page, null) catch |err| {
             if (err == error.Remote and client.last_error.kind == .invalid_params) {
-                _ = state_file.remove_project(app.gpa, &app.ui_state, root);
+                group.outcome = .refused;
                 continue;
             }
-            try report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-            index += 1;
-            continue;
+            group.outcome = .{ .failed = .{ .err = err, .remote = client.last_error } };
+            switch (err) {
+                error.Closed, error.NotConnected => return fetched[0 .. index + 1],
+                else => continue,
+            }
         };
-        const group = sidebar.add_project_group(app, root) catch |err|
-            return report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-        app.set_project_sessions(listed.sessions, group) catch |err|
-            try report_with(
-                app,
-                client,
-                .background,
-                .project,
-                .{ .method = .@"project/sessions" },
-                err,
-            );
-        index += 1;
+        group.outcome = .{ .listed = listed.sessions };
     }
+    return fetched;
+}
+
+/// Each fetched project in its own sidebar group. A folder that is gone is left out; a folder
+/// the host refused as not a project folder (for example `/` or `$HOME` persisted from an
+/// earlier bare launch) is pruned silently; any other failure is a notice and the rest load.
+/// It comes before `install_sessions`, which sets the app's group cursor.
+pub fn install_project_groups(app: *App, fetched: []const GroupFetch) LinkError!void {
+    const action: ReportAction = .{ .method = .@"project/sessions" };
+    for (fetched) |group| switch (group.outcome) {
+        .gone => {},
+        .refused => _ = state_file.remove_project(app.gpa, &app.ui_state, group.root),
+        .failed => |failed| try report_from(
+            app,
+            &failed.remote,
+            .background,
+            .project,
+            action,
+            failed.err,
+        ),
+        .listed => |sessions| {
+            const index = sidebar.add_project_group(app, group.root) catch |err|
+                return report_from(app, &.{}, .background, .project, action, err);
+            app.set_project_sessions(sessions, index) catch |err|
+                try report_from(app, &.{}, .background, .project, action, err);
+        },
+    };
 }
 
 /// Read project launch settings and resolve a saved model's live display name.
@@ -750,6 +779,18 @@ pub fn report_with(
     action: ReportAction,
     err: Error,
 ) LinkError!void {
+    return report_from(app, &client.last_error, class, origin, action, err);
+}
+
+/// `report_with` for a failure that came before: `remote` is the error reply it got.
+fn report_from(
+    app: *App,
+    remote: *const ymir_client.client.RemoteError,
+    class: ReportClass,
+    origin: ReportOrigin,
+    action: ReportAction,
+    err: Error,
+) LinkError!void {
     switch (err) {
         error.Closed, error.NotConnected => |lost| return lost,
         error.QueueSessionsFull => {
@@ -774,7 +815,7 @@ pub fn report_with(
         .user_action => "action",
     };
     const debug_action: []const u8 = switch (err) {
-        error.Remote => if (client.last_error.method) |called|
+        error.Remote => if (remote.method) |called|
             @tagName(called)
         else
             action.debug_name(),
@@ -783,7 +824,7 @@ pub fn report_with(
     switch (err) {
         error.Remote => std.log.warn(
             "link: {s} {s} failed ({s}:{s}): {s}",
-            .{ class_name, debug_action, origin_kind, origin_id, client.last_error.message() },
+            .{ class_name, debug_action, origin_kind, origin_id, remote.message() },
         ),
         else => std.log.warn(
             "link: {s} {s} failed ({s}:{s}): {t}",
@@ -800,7 +841,7 @@ pub fn report_with(
             error.Remote => app.composer.set_notice(
                 .failure,
                 "{s}{s} failed: {s}",
-                .{ subagent_prefix, debug_action, client.last_error.message() },
+                .{ subagent_prefix, debug_action, remote.message() },
             ),
             else => |other| app.composer.set_notice(
                 .failure,
@@ -810,7 +851,7 @@ pub fn report_with(
         },
         .release => switch (err) {
             error.Remote => {
-                const msg = client.last_error.message();
+                const msg = remote.message();
                 const reason = if (msg.len > 0) msg else "request refused";
                 app.composer.set_notice(
                     .failure,
@@ -832,8 +873,12 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     return open_session(app, client, arena, id, .existing, .connected);
 }
 
+/// Opens `id` from the sidebar. The subscribe goes out now; `finish_opening` shows the session
+/// on the frame where its reply comes, so no frame waits for the host.
 pub fn open_sidebar(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
-    return open_session(app, client, arena, id, .existing, .background);
+    try prepare_open(app, client, arena, id);
+    _ = try client.begin_subscribe(.{ .session = id, .snapshot = snapshot_mode(client) });
+    app.opening = .of(id);
 }
 
 fn open_session(
@@ -842,13 +887,28 @@ fn open_session(
     arena: Allocator,
     id: []const u8,
     kind: app_file.SessionKind,
-    details: enum { connected, background },
+    details: OpenDetails,
 ) Error!void {
-    var before_bytes: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined;
-    var before_len: usize = 0;
+    try prepare_open(app, client, arena, id);
+    // A sidebar open that waits for its reply is no longer what the user opens.
+    app.opening = null;
+    const subscribed = try client.subscribe(arena, .{
+        .session = id,
+        .snapshot = snapshot_mode(client),
+    });
+    try show_opened(app, client, arena, id, kind, details, subscribed);
+}
+
+const OpenDetails = enum { connected, background };
+
+/// The tail opens the session; the older items come by page as the list reaches its top.
+fn snapshot_mode(client: *const Client) wire.SnapshotMode {
+    return if (client.serves(.@"session/items")) .auto else .full;
+}
+
+/// Before the subscribe of `id`: the dialogs of the session left are cancelled.
+fn prepare_open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     if (app.current()) |before| {
-        before_len = before.len;
-        @memcpy(before_bytes[0..before_len], before);
         if (!std.mem.eql(u8, before, id)) {
             if (app.pending_dialog_cancels.collect_open(before, &app.timeline) > 0) {
                 app.card.answered = true;
@@ -857,9 +917,49 @@ fn open_session(
         }
     }
     try app.reserve_session(id);
-    // The tail opens the session; the older items come by page as the list reaches its top.
-    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
-    const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = mode });
+}
+
+/// The subscribe reply of a sidebar open. A reply for a session the user no longer opens
+/// lets its subscription go, unless a view still keeps it.
+fn finish_opening(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    request: i64,
+    tag: []const u8,
+) Error!bool {
+    const id = try arena.dupe(u8, tag);
+    const wanted = if (app.opening) |*opening| std.mem.eql(u8, opening.text(), id) else false;
+    if (!wanted) {
+        client.cancel_async_id(request);
+        const keep = @import("session_views.zig").RELEASE_KEEP;
+        const shown = if (app.current()) |current| std.mem.eql(u8, current, id) else false;
+        if (!shown and !kept_subscribed(app, id, keep) and client.delivered_seq(id) != null) {
+            _ = try client.unsubscribe(id);
+        }
+        return false;
+    }
+    app.opening = null;
+    const subscribed = client.take_async(arena, request, .@"session/subscribe") catch |err| {
+        try report_with(app, client, .user_action, .main, .open_session, err);
+        return true;
+    };
+    show_opened(app, client, arena, id, .existing, .background, subscribed) catch |err|
+        try report_with(app, client, .user_action, .main, .open_session, err);
+    return true;
+}
+
+/// Shows the subscribed session `id`; the session open before is left.
+fn show_opened(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    kind: app_file.SessionKind,
+    details: OpenDetails,
+    subscribed: wire.SubscribeResult,
+) Error!void {
+    const before = try arena.dupe(u8, app.current() orelse "");
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     if (app.queues.slot_for(id)) |slot| {
         if (slot.queue.needs_snapshot and snapshot.snapshot_seq < slot.last_seq) {
@@ -897,9 +997,8 @@ fn open_session(
         app.diff_pending = true;
         app.offer_grammars();
     }
-    const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) {
-        try keep_left(app, client, arena, before);
+        try keep_left(app, client, before);
     }
     try leave_subagent(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
@@ -945,15 +1044,15 @@ fn open_session(
 /// subscription stays while it is one of the `RELEASE_KEEP` most recent views, a queue watches
 /// it, or it owns live subagents. The view that a switch moved out of that set lets its
 /// subscription go.
-fn keep_left(app: *App, client: *Client, arena: Allocator, before: []const u8) Error!void {
+fn keep_left(app: *App, client: *Client, before: []const u8) Error!void {
     const keep = @import("session_views.zig").RELEASE_KEEP;
-    if (!kept_subscribed(app, before, keep)) try client.unsubscribe(arena, before);
+    if (!kept_subscribed(app, before, keep)) _ = try client.unsubscribe(before);
     if (app.views.items.len <= keep) return;
     const old = app.views.items[keep].session.text();
     if (kept_subscribed(app, old, keep)) return;
     if (client.delivered_seq(old) == null) return;
     if (app.subagent_loaded()) |shown| if (std.mem.eql(u8, shown, old)) return;
-    try client.unsubscribe(arena, try arena.dupe(u8, old));
+    _ = try client.unsubscribe(old);
 }
 
 fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
@@ -974,7 +1073,7 @@ fn leave_subagent(app: *App, client: *Client, arena: Allocator, next: ?[]const u
     app.subagent_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
     if (client.delivered_seq(old) == null) return;
-    try client.unsubscribe(arena, old);
+    _ = try client.unsubscribe(old);
 }
 
 /// Subscribes to the subagent on screen with the snapshot tail (or full when `session/items` is
@@ -2290,10 +2389,7 @@ fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Err
     }
     _ = app.close_open(side);
     if (client.delivered_seq(side) != null) {
-        client.unsubscribe(arena, side) catch |err| switch (err) {
-            error.Remote => {},
-            else => return err,
-        };
+        _ = try client.unsubscribe(side);
     }
     if (!closed.used and client.serves(.@"x-ymir/session/trash")) {
         const trash_params: wire.XSessionTrashParams = switch (project) {
@@ -4842,6 +4938,10 @@ fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool
 
 fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     try client.poll_async_ready();
+    // A lost link drops the subscribe of a sidebar open; the next attach restores the session.
+    if (app.opening) |*opening| {
+        if (!client.has_async_tag(.session_subscribe, opening.text())) app.opening = null;
+    }
     var changed = false;
     var guard: usize = 0;
     while (guard < ymir_client.client.ASYNC_SLOTS_MAX) : (guard += 1) {
@@ -4938,6 +5038,9 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                     try app.pending.load(app.gpa, list.queue);
                     changed = true;
                 };
+            },
+            .session_subscribe => {
+                if (try finish_opening(app, client, arena, view.id, tag)) changed = true;
             },
             .commands_list => {
                 if (try finish_palette_async_slot(app, client, arena, view, tag)) {
@@ -5171,6 +5274,8 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
         }
         if (try drain_async(app, client, arena, project)) changed = true;
         const message = polled orelse {
+            // A sidebar open waits for its subscribe reply: no read of the session it leaves.
+            if (app.opening != null) return changed;
             if (app.open_details != null)
                 return changed or client.catalog_id == null or client.catalog_wait_ms() == 0;
             if (try finish_project_catalog(app, client, arena)) return true;

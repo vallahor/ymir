@@ -1654,7 +1654,11 @@ const Runner = struct {
         var client = try Client.init(runner.gpa, io, .{ .timeout_ms = 500 });
         errdefer client.deinit();
         // The listener is already bound on loopback and its queue is empty.
-        client.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        client.adopt(.{ .socket = stream }) catch |err| {
+            stream.close(io);
+            return err;
+        };
         const peer = try listener.accept(io);
         errdefer peer.close(io);
         var writer = peer.writer(io, &.{});

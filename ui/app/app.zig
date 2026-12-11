@@ -717,6 +717,8 @@ pub const App = struct {
     /// Pending VCS RPC action emitted by `git` for the host/client layer to execute.
     pending_git_action: ?git_panel.Action = null,
     open_details: ?session_views.Id = null,
+    /// The session a sidebar open subscribed to; it shows when the subscribe reply comes.
+    opening: ?session_views.Id = null,
     open_palette_due: bool = false,
     palette_load: PaletteLoad = .{},
     subagents_refresh_due: bool = false,
