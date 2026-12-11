@@ -125,8 +125,8 @@ rue}). Foreground run: 120s (timeout=N).\n  Checks/tests: steps{filters={\"name\
 ts; use expect=N justified by scope, not copied from total, instead of dry=true.\n\nLua:\n  Stri
 ngs: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.* takes regex (
 RE2-like, no lookaround/backrefs); string.* takes Lua patterns; fmt is string.format. No io/os/r
-equire/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax: not x, a ~= b, ipa
-irs/pairs, for l in string.lines(s) do (1 val), x=x+1 (no +=), #t, .. (tostring for bool/nil), n
+equire/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax: ipairs/pairs, for 
+l in string.lines(s) do (1 val), #t, .. (tostring for bool/nil), n
 il, local a,b=f(); field inside call: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): que
 ry, grep, read, edit, write, run, git, pr, issue, http, help, recipe, continue, lsp, pick, check
 , claim, search, stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsola

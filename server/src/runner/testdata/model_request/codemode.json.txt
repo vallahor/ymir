@@ -131,7 +131,7 @@ me\"}, base?=\"main\"} (pass checks=\"from_run\" to done{}); tests{packages={\"p
 ue.\n\nLua:\n  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==].
  re.* takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; fmt is string
 .format. No io/os/require/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax:
- not x, a ~= b, ipairs/pairs, for l in string.lines(s) do (1 val), x=x+1 (no +=), #t, .. (tostri
+ ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostri
 ng for bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\nHelpers (\"-> a, b\":
  multi-return): query, grep, read, edit, write, run, git, pr, issue, http, help, recipe, continu
 e, lsp, pick, check, claim, search, stacks, wait_for, procs, me(), parent(), siblings(), db, tra

@@ -157,9 +157,8 @@ const HEAD_SEARCH =
     "re.* takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; " ++
     "fmt is string.format. No io/os/require/setmetatable; use string.lines(s), json.encode, " ++
     "store/load.\n" ++
-    "  Syntax: not x, a ~= b, ipairs/pairs, for l in string.lines(s) do (1 val), x=x+1 " ++
-    "(no +=), #t, .. (tostring for bool/nil), nil, local a,b=f(); field inside call: " ++
-    "text(f(x).text).\n" ++
+    "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for " ++
+    "bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\n" ++
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
     "issue, http, help, recipe, continue, lsp, pick, check, claim, search, stacks, " ++
     "wait_for, procs, me(), parent(), siblings(), db, transcript{id}.";

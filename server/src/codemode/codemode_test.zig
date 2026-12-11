@@ -8329,3 +8329,187 @@ test "codemode: grep under a folder leaves out what an ignore file above it hide
         }
     }
 }
+
+test "codemode: ergonomic Lua forms work (!=, !, &&, ||, compound assign, if do)" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // 1. a != b -> a ~= b
+    try r.go(
+        \\text(fmt(
+        \\  "%s,%s,%s,%s",
+        \\  tostring(1 != 2), tostring(2 != 2), tostring("a" != "b"), tostring(nil != false)
+        \\))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("true,false,true,true", r.result.text);
+
+    // 2. !x -> not x
+    try r.go(
+        \\local a = false
+        \\text(fmt(
+        \\  "%s,%s,%s,%s,%s,%s",
+        \\  tostring(!a), tostring(!nil), tostring(!true),
+        \\  tostring(!0), tostring(!!1), tostring(!a == true)
+        \\))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("true,true,false,false,true,true", r.result.text);
+
+    // 3. a && b, a || b -> and / or, with short-circuit and single & / | kept bitwise
+    try r.go(
+        \\local calls = 0
+        \\local function bump(v)
+        \\  calls = calls + 1
+        \\  return v
+        \\end
+        \\local a = false && bump(1)
+        \\local b = true || bump(2)
+        \\local c = 1 && 2
+        \\local d = nil || "fallback"
+        \\local bw = (6 & 3) == 2 && (4 | 2) == 6
+        \\text(fmt(
+        \\  "%s,%s,%s,%s,%s,%d",
+        \\  tostring(a), tostring(b), tostring(c), d, tostring(bw), calls
+        \\))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("false,true,2,fallback,true,0", r.result.text);
+
+    // 4. x += e, -=, *=, /=, %=, ..= -> x = x op (e)
+    try r.go(
+        \\local n = 10
+        \\n += 5
+        \\n -= 3
+        \\n *= 2 + 1
+        \\n /= 4
+        \\n %= 5
+        \\local s = "a"
+        \\s ..= "b" .. "c"
+        \\local u = 1
+        \\local function add_u() u += 4 end
+        \\add_u()
+        \\g = 3
+        \\g += 7
+        \\local env = { v = 2 }
+        \\do
+        \\  local _ENV = env
+        \\  v += 3
+        \\end
+        \\local t = { count = 1 }
+        \\t.count += 2
+        \\text(fmt("%s,%s,%d,%d,%d,%d", tostring(n), s, u, g, env.v, t.count))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("4.0,abc,5,10,5,3", r.result.text);
+
+    // 5. if c do ... end (and elseif c do), keeping standard if then do ... end end
+    try r.go(
+        \\local out = {}
+        \\if true do out[#out + 1] = "a" end
+        \\if false do
+        \\  out[#out + 1] = "x"
+        \\elseif true do
+        \\  out[#out + 1] = "b"
+        \\else
+        \\  out[#out + 1] = "z"
+        \\end
+        \\if true then
+        \\  do
+        \\    local inner = "c"
+        \\    out[#out + 1] = inner
+        \\  end
+        \\end
+        \\for i = 1, 5 do
+        \\  if i == 2 do break end
+        \\  out[#out + 1] = tostring(i)
+        \\end
+        \\text(table.concat(out, ","))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("a,b,c,1", r.result.text);
+}
+
+test "codemode: ergonomic Lua compound assign evaluates target once and keeps const read-only" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // t[f()] += 1 calls f once; get_t()[f()] += 2 calls both once; mutating key in rhs
+    // still updates the original target.
+    try r.go(
+        \\local t = { 10, 20 }
+        \\local fc = 0
+        \\local function f()
+        \\  fc = fc + 1
+        \\  return 1
+        \\end
+        \\t[f()] += 1
+        \\local gc = 0
+        \\local function get_t()
+        \\  gc = gc + 1
+        \\  return t
+        \\end
+        \\get_t()[f()] += 2
+        \\local i = 1
+        \\local function shift()
+        \\  i = 2
+        \\  return 5
+        \\end
+        \\t[i] += shift()
+        \\local nested = { { 100 } }
+        \\local nc = 0
+        \\local function one()
+        \\  nc = nc + 1
+        \\  return 1
+        \\end
+        \\nested[one()][one()] += 7
+        \\text(fmt("%d,%d,%d,%d,%d,%d", t[1], t[2], fc, gc, nested[1][1], nc))
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("18,20,2,1,107,2", r.result.text);
+
+    // <const> and numeric for-loop variables stay read-only under compound assign.
+    try r.go("local x <const> = 1\nx += 1", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "const variable 'x'") != null);
+
+    try r.go("for i = 1, 3 do i += 1 end", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "const variable 'i'") != null);
+}
+
+test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as errors with hints" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // Floor division // still works as a Lua 5.4 binary operator.
+    try r.go("text(7 // 2)", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("3", r.result.text);
+
+    // // comment stays a syntax error with its hint.
+    try r.go("// comment\nreturn 1", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "replace // with --") != null);
+
+    // Concat of nil stays a runtime error with its field hint.
+    try r.go(
+        \\local res = read({path="a.txt"}, {structured=true})
+        \\text("first: " .. res.content)
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(
+        std.mem.find(u8, r.result.text, "attempt to concatenate a nil value (field 'content')") !=
+            null,
+    );
+    try testing.expect(std.mem.find(u8, r.result.text, "res has no field 'content'") != null);
+
+    // = in a condition stays a syntax error with its hint.
+    try r.go("if a = 1 then end", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "= assigns; a comparison takes ==") != null);
+
+    // while c then stays a syntax error (do->then only applies where then is required).
+    try r.go("while true then end", r.opts());
+    try testing.expect(r.result.failed);
+}
