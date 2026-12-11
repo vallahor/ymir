@@ -681,6 +681,7 @@ fn method_label(method: wire.Method) []const u8 {
         .@"settings/write" => "Update setting",
         .@"settings/schema" => "Load settings",
         .@"vcs/diff" => "Load changes",
+        .@"vcs/status" => "Load status",
         .@"fs/read" => "Read file",
         .@"x-ymir/files/find" => "List files",
         .@"x-ymir/symbols/find" => "Find symbol",
