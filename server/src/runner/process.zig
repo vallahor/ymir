@@ -9154,7 +9154,12 @@ const CoordinationRig = struct {
     }
 };
 
-// Match only the guide suffix of the tool message in the loopback provider request.
+/// The budget line on step 1 of a turn with the default window and a 0k context.
+const FIRST_STEP_BUDGET =
+    "[ymir budget] step 1 of 256 in this turn, 0 min elapsed (no time limit), context " ++
+    "0k of 170k tokens before the next fold. Use the steps the task needs.";
+
+// Match only the guide and step-1 budget suffix of the tool message in the loopback provider request.
 test "runner process: guide bytes match the receiver captures" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -9195,10 +9200,11 @@ test "runner process: guide bytes match the receiver captures" {
             std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
             return error.TestUnexpectedResult;
         };
-        if (!std.mem.eql(u8, case.guide, result[at + 1 ..])) {
+        const expected = try std.mem.concat(arena, u8, &.{ case.guide, "\n", FIRST_STEP_BUDGET });
+        if (!std.mem.eql(u8, expected, result[at + 1 ..])) {
             std.debug.print("guide differs for {s}:\n{s}\n", .{ case.code, result[0..at] });
         }
-        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+        try testing.expectEqualStrings(expected, result[at + 1 ..]);
     }
 }
 
@@ -9280,7 +9286,8 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
             return error.TestUnexpectedResult;
         };
         errdefer std.debug.print("result of {s}:\n{s}\n", .{ case.code, result[0..at] });
-        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+        const expected = try std.mem.concat(arena, u8, &.{ case.guide, "\n", FIRST_STEP_BUDGET });
+        try testing.expectEqualStrings(expected, result[at + 1 ..]);
     }
 }
 
