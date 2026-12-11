@@ -15,6 +15,7 @@ pub const png = @import("png.zig");
 pub const frame_diff = @import("frame_diff.zig");
 pub const frame_stats = @import("frame_stats.zig");
 pub const memory_limits = @import("memory_limits.zig");
+pub const LargePageAllocator = @import("LargePageAllocator.zig");
 pub const settings = @import("settings.zig");
 pub const headless = @import("headless.zig");
 pub const headless_agent = @import("headless_agent.zig");
@@ -31,6 +32,7 @@ test {
     _ = png;
     _ = frame_diff;
     _ = frame_stats;
+    _ = LargePageAllocator;
     _ = settings;
     _ = headless;
     _ = headless_agent;

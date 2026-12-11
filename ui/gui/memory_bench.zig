@@ -43,7 +43,9 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout_file.interface;
-    var counter = CountingAllocator.init(io, std.heap.c_allocator);
+    // The gpa of the GUI (main.zig `main`).
+    var large = gui.LargePageAllocator.init(std.heap.c_allocator);
+    var counter = CountingAllocator.init(io, large.allocator());
     const gpa = counter.allocator();
 
     var renderer: Renderer = undefined;

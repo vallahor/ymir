@@ -95,8 +95,9 @@ pub fn main(os_init: std.process.Init) !u8 {
     if (init.environ_map.get("YMIR_TITLEBAR")) |value| {
         if (std.mem.eql(u8, value, "0")) options.display.unified_title = false;
     }
-    var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
-    const gpa = if (options.metrics) memory.allocator() else init.gpa;
+    var large = gui.LargePageAllocator.init(init.gpa);
+    var memory = gui.frame_stats.CountingAllocator.init(init.io, large.allocator());
+    const gpa = if (options.metrics) memory.allocator() else large.allocator();
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
