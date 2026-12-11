@@ -313,7 +313,6 @@ pub const SessionCatalog = struct {
                 .list = PluginCatalog.list,
                 .start = PluginCatalog.start,
                 .wait = PluginCatalog.wait,
-                .access = session_access,
             },
         } else session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
@@ -396,28 +395,6 @@ pub const SessionCatalog = struct {
         const session: *SessionCatalog = @ptrCast(@alignCast(ctx));
         const profile = session.harness.admission.select();
         return session.install.run(arena, argv, writable, diagnostics, profile);
-    }
-
-    fn session_access(
-        context: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error!?catalog_module.Access {
-        const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
-        const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
-        const gate = session.policy_hooks.gate;
-        const procs = &session.harness.procs;
-        var profile: @import("../codemode/capability.zig").Profile = .{
-            .cwd = procs.root,
-            .io = session.io,
-            .sandbox = if (procs.profiles.len > 0) procs.profiles[0] else null,
-            .on = if (procs.sandbox) |setting| setting.on() else false,
-        };
-        if (procs.secret_set) |set| {
-            profile.policy = try set.policy(arena);
-            profile.policy.home = set.home;
-            profile.policy.keep = set.keep;
-        }
-        return .{ .profile = profile, .offer = gate.secret_offer };
     }
 
     /// Cancels and joins the background tooling census if it is still running.

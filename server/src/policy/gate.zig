@@ -20,7 +20,6 @@ const settings_languages = @import("../settings/languages.zig");
 const sandbox_level = @import("../sandbox/level.zig");
 const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
-const secrets_module = @import("../platform/secrets.zig");
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
 const rules_module = @import("rules.zig");
@@ -69,12 +68,6 @@ guide: section.Guide = .{},
 guide_on: bool = true,
 /// A subagent's asks go up its chain; null: they are denies.
 asker: ?Asker = null,
-/// The secrets of the home and the grants of the settings in force; null: the resolver's.
-secret_set: ?*secrets_module.Set = null,
-/// The grant card of a hard lock on a hidden path; null: the lock refuses. A grant goes to
-/// the settings (`secret_grants`); it holds through `allow_secrets` only, so a revoke there
-/// ends it.
-secret_offer: ?secrets_module.Offer = null,
 /// The shells' `sandbox` switch; null: no shell runs sandboxed here.
 sandbox_switch: ?Procs.SandboxSwitch = null,
 /// A sandboxed shell really runs in the OS sandbox: a backend works, and it is not nested.
@@ -208,35 +201,21 @@ pub fn swap_settings(
     mode_written: bool,
 ) std.mem.Allocator.Error!void {
     gate.put(try gate.build(stack, mode_written), mode_written);
-    try gate.allow_secrets(stack);
 }
 
-/// The hidden paths that `stack` grants (`secret_grants` of the project local and session
-/// layers) are the only ones allowed from now on: a removed grant is refused again, by the
-/// in-process locks and by the shells that start next.
-pub fn allow_secrets(
-    gate: *PolicyGate,
-    stack: *const settings_layers.Stack,
-) std.mem.Allocator.Error!void {
-    const set = gate.secret_set orelse return;
-    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
-    defer scratch.deinit();
-    try set.set_allow(try settings_layers.secret_grants_of(
-        scratch.allocator(),
-        stack,
-        gate.roots.home,
-    ));
-}
-
-/// The resolver of a check: the session's secrets with the grants of the settings in force.
-/// The gate's mutex is held.
 fn resolver_now(
     gate: *PolicyGate,
-    arena: std.mem.Allocator,
+    _: std.mem.Allocator,
 ) std.mem.Allocator.Error!check_module.Resolver {
-    var resolver = gate.resolver;
-    if (gate.secret_set) |set| resolver.secrets = try set.policy(arena);
-    return resolver;
+    return gate.resolver;
+}
+
+fn path_inside(path: []const u8, dir: []const u8) bool {
+    if (dir.len == 0) return false;
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    if (path.len == dir.len) return true;
+    if (dir[dir.len - 1] == '/') return true;
+    return path[dir.len] == '/';
 }
 
 /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
@@ -511,7 +490,7 @@ pub fn search_excludes(
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const policy = &gate.policy;
-    if (!secrets_module.inside(root, policy.roots.workspace)) return null;
+    if (!path_inside(root, policy.roots.workspace)) return null;
     if (policy.closed.count() != 0) return null;
     var exclusions: std.ArrayList([]const u8) = .empty;
     var allow = false;
@@ -532,8 +511,8 @@ pub fn search_excludes(
                 };
                 for (controls) |control| {
                     if (!rules_module.glob_match(leaf, std.fs.path.basename(control))) continue;
-                    if (head.len == 0 or secrets_module.inside(head, root) or
-                        secrets_module.inside(root, head)) return null;
+                    if (head.len == 0 or path_inside(head, root) or
+                        path_inside(root, head)) return null;
                     // An ignore file above a nested search root also controls traversal.
                     var parent = std.fs.path.dirname(root);
                     while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
@@ -542,21 +521,21 @@ pub fn search_excludes(
                     }
                 }
             }
-            if (head.len != 0 and !secrets_module.inside(root, head) and
-                !secrets_module.inside(head, root)) continue;
+            if (head.len != 0 and !path_inside(root, head) and
+                !path_inside(head, root)) continue;
             switch (rule.decision) {
                 .ask => return null,
                 .allow => allow = true,
                 .deny => {
                     if (rule.layer != .floor) deny = true;
                     const tail = glob.text[glob.head..];
-                    const path = if (secrets_module.inside(glob.text, root))
+                    const path = if (path_inside(glob.text, root))
                         std.mem.trimStart(u8, glob.text[root.len..], "/")
                     else if (std.mem.startsWith(u8, glob.text, "**/"))
                         glob.text
                     else if (std.mem.startsWith(u8, tail, "**/") and
                         std.mem.findScalar(u8, tail[3..], '/') == null and
-                        secrets_module.inside(root, head))
+                        path_inside(root, head))
                         tail
                     else
                         return null;
@@ -836,120 +815,43 @@ fn decide_inner(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.BoundResult {
-    for (0..secrets_module.GRANT_ROUNDS) |round| {
-        var lock: []const u8 = "";
-        gate.mutex.lockUncancelable(gate.io);
-        const decided = gate.decide_locked(scratch, target_arena, tool_call, caller, &lock);
-        gate.mutex.unlock(gate.io);
-        switch (try decided) {
-            .result => |bound| {
-                const at: u32 = @intCast(round);
-                const next = try gate.secret_round(scratch, tool_call, bound.result, lock, at);
-                switch (next) {
-                    .again => {
-                        if (bound.write_target) |t| {
-                            var copy = t;
-                            copy.deinit(gate.io);
-                        }
-                        continue;
-                    },
-                    .done => |done| {
-                        if (done == .deny) {
-                            if (bound.write_target) |t| {
-                                var copy = t;
-                                copy.deinit(gate.io);
-                            }
-                            return .{ .result = done };
-                        }
-                        return .{
-                            .result = done,
-                            .write_target = bound.write_target,
-                            .resolved_path = bound.resolved_path,
-                        };
-                    },
+    var lock: []const u8 = "";
+    gate.mutex.lockUncancelable(gate.io);
+    const decided = gate.decide_locked(scratch, target_arena, tool_call, caller, &lock);
+    gate.mutex.unlock(gate.io);
+    switch (try decided) {
+        .result => |bound| {
+            if (bound.result == .deny) {
+                if (bound.write_target) |t| {
+                    var copy = t;
+                    copy.deinit(gate.io);
                 }
-            },
-            .up => |up| {
-                var posted_up = up;
-                errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
-                const asked = try gate.ask_post(scratch, posted_up);
-                posted_up.write_target = null;
-                return gate.ask_settle_bound(scratch, asked);
-            },
-        }
-    }
-    unreachable;
-}
-
-const Round = union(enum) { again, done: agent_module.GateResult };
-
-/// A hard lock on a hidden path asks the user once (`secret_offer`): a grant checks the call
-/// again; else the refusal names why. The floor's paths and the last round refuse as they
-/// are.
-fn secret_round(
-    gate: *PolicyGate,
-    scratch: std.mem.Allocator,
-    tool_call: agent_module.ToolCall,
-    result: agent_module.GateResult,
-    lock: []const u8,
-    round: u32,
-) std.mem.Allocator.Error!Round {
-    if (result != .deny) return .{ .done = result };
-    const what = try what_of(scratch, tool_call.args);
-    switch (try gate.offer_secret(scratch, lock, tool_call.name, what, round)) {
-        .none => return .{ .done = result },
-        .granted => return .again,
-        .denied => |note| {
-            gate.mutex.lockUncancelable(gate.io);
-            defer gate.mutex.unlock(gate.io);
-            return .{ .done = .{ .deny = try gate.results_arena(.keep).print(
-                "Blocked by a hard lock: {s} ({s})",
-                .{ lock, note },
-            ) } };
+                return .{ .result = bound.result };
+            }
+            return .{
+                .result = bound.result,
+                .write_target = bound.write_target,
+                .resolved_path = bound.resolved_path,
+            };
+        },
+        .up => |up| {
+            var posted_up = up;
+            errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
+            const asked = try gate.ask_post(scratch, posted_up);
+            posted_up.write_target = null;
+            return gate.ask_settle_bound(scratch, asked);
         },
     }
 }
 
-const Offering = union(enum) { none, granted, denied: []const u8 };
-
-/// The grant card of a hard lock's reason `lock`: none for a reason with no hidden path (the
-/// floor's), for the last round or with no card; else the user's answer. A grant holds for
-/// the session's in-process checks. The gate's mutex is not held.
-fn offer_secret(
-    gate: *PolicyGate,
-    scratch: std.mem.Allocator,
-    lock: []const u8,
-    tool: []const u8,
-    what: []const u8,
-    round: u32,
-) std.mem.Allocator.Error!Offering {
-    const path = secrets_module.grant_path(lock);
-    if (path.len == 0 or round + 1 >= secrets_module.GRANT_ROUNDS) return .none;
-    const seam = gate.secret_offer orelse return .none;
-    const offered = try seam.offer(scratch, path, tool, what);
-    if (!offered.granted) return .{ .denied = offered.note };
-    // The runner wrote the grant to the settings and put it in force before the answer.
-    return .granted;
-}
-
-/// The hard lock on a path under a library root (`tool` reads it): a hidden path asks the
-/// user as a call does. Empty: the read may go on.
+/// The hard lock on a path under a library root (`tool` reads it). Empty: the read may go on.
 pub fn library_read_refusal(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
-    tool: []const u8,
+    _: []const u8,
     path: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
-    for (0..secrets_module.GRANT_ROUNDS) |round| {
-        const reason = try gate.scout_read_refusal(arena, path);
-        if (reason.len == 0) return "";
-        switch (try gate.offer_secret(arena, reason, tool, path, @intCast(round))) {
-            .none => return reason,
-            .granted => continue,
-            .denied => |note| return arena.print("{s} ({s})", .{ reason, note }),
-        }
-    }
-    unreachable;
+    return gate.scout_read_refusal(arena, path);
 }
 
 /// The decision on one call of a batch: a subagent's ask is posted, and `ask_settle` waits
@@ -980,54 +882,33 @@ fn post_inner(
     target_arena: ?std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.BoundPosted {
-    for (0..secrets_module.GRANT_ROUNDS) |round| {
-        var lock: []const u8 = "";
-        gate.mutex.lockUncancelable(gate.io);
-        const decided = gate.decide_locked(arena, target_arena, tool_call, .model, &lock);
-        gate.mutex.unlock(gate.io);
-        switch (try decided) {
-            .result => |bound| {
-                const next = try gate.secret_round(
-                    arena,
-                    tool_call,
-                    bound.result,
-                    lock,
-                    @intCast(round),
-                );
-                switch (next) {
-                    .again => {
-                        if (bound.write_target) |t| {
-                            var copy = t;
-                            copy.deinit(gate.io);
-                        }
-                        continue;
-                    },
-                    .done => |done| {
-                        if (done == .deny) {
-                            if (bound.write_target) |t| {
-                                var copy = t;
-                                copy.deinit(gate.io);
-                            }
-                            return .{ .result = .{ .result = done } };
-                        }
-                        return .{ .result = .{
-                            .result = done,
-                            .write_target = bound.write_target,
-                            .resolved_path = bound.resolved_path,
-                        } };
-                    },
+    var lock: []const u8 = "";
+    gate.mutex.lockUncancelable(gate.io);
+    const decided = gate.decide_locked(arena, target_arena, tool_call, .model, &lock);
+    gate.mutex.unlock(gate.io);
+    switch (try decided) {
+        .result => |bound| {
+            if (bound.result == .deny) {
+                if (bound.write_target) |t| {
+                    var copy = t;
+                    copy.deinit(gate.io);
                 }
-            },
-            .up => |up| {
-                var posted_up = up;
-                errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
-                const asked = try gate.ask_post(arena, posted_up);
-                posted_up.write_target = null;
-                return .{ .pending = asked };
-            },
-        }
+                return .{ .result = .{ .result = bound.result } };
+            }
+            return .{ .result = .{
+                .result = bound.result,
+                .write_target = bound.write_target,
+                .resolved_path = bound.resolved_path,
+            } };
+        },
+        .up => |up| {
+            var posted_up = up;
+            errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
+            const asked = try gate.ask_post(arena, posted_up);
+            posted_up.write_target = null;
+            return .{ .pending = asked };
+        },
     }
-    unreachable;
 }
 
 const NativeWriteTool = enum { write, edit };

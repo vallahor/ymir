@@ -212,8 +212,6 @@ ask_request: std.ArrayList(u8) = .empty,
 ask_rpc: u64 = 0,
 /// The item of the open question card (kind request).
 ask_item: std.ArrayList(u8) = .empty,
-/// The hidden path of the open card when it is a grant card (empty: ask_user's card).
-ask_grant: std.ArrayList(u8) = .empty,
 /// The ids of the runner's calls to the host.
 rpc_count: u64 = 0,
 /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
@@ -1292,7 +1290,6 @@ pub fn close(runner: *Runner) void {
     runner.resolved_request.deinit(runner.gpa);
     runner.ask_request.deinit(runner.gpa);
     runner.ask_item.deinit(runner.gpa);
-    runner.ask_grant.deinit(runner.gpa);
     // A closing oracle gives main's calls back; it cannot end a later oracle.
     if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
@@ -3281,60 +3278,6 @@ fn store_grants(
     }, null);
 }
 
-/// The `secret_grants` setting: the hidden paths the user allowed.
-const SECRET_GRANTS_KEY = "secret_grants";
-/// The most paths one layer's `secret_grants` holds.
-const SECRET_GRANTS_MAX = 64;
-
-/// A grant card's Allow: `path` goes to `secret_grants` in the session or the project local
-/// settings file, so the shells and the secret masks read it. False: no such file, the list
-/// is full or the file does not write.
-fn store_secret_grant(
-    runner: *Runner,
-    layer: table.Layer,
-    path: []const u8,
-    author: protocol.Author,
-) !bool {
-    assert(layer == .session or layer == .project);
-    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const file = runner.settings_files.of(layer) orelse return false;
-    var own = layers.empty_stack();
-    own.set(layer, runner.settings.stack.get(layer));
-    var entries: std.ArrayList([]const u8) = .empty;
-    try entries.appendSlice(arena, try layers.grants_of(arena, &own, SECRET_GRANTS_KEY));
-    var known = false;
-    for (entries.items) |item| known = known or std.mem.eql(u8, item, path);
-    if (!known) {
-        if (entries.items.len >= SECRET_GRANTS_MAX) return false;
-        try entries.append(arena, path);
-    }
-    var json: std.Io.Writer.Allocating = .init(arena);
-    try json.writer.writeByte('[');
-    for (entries.items, 0..) |entry, index| {
-        if (index > 0) try json.writer.writeByte(',');
-        try codec.write_string(&json.writer, entry);
-    }
-    try json.writer.writeByte(']');
-    const pairs = [_]files.Pair{.{ .key = SECRET_GRANTS_KEY, .value = json.written() }};
-    switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), file, &pairs, null)) {
-        .refused => return false,
-        .unchanged => return true,
-        .written => |members| try runner.settings_written(layer, file, members, false),
-    }
-    runner.settings_rev += 1;
-    _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol
-        .SettingsUpdatedData{
-        .scope = if (layer == .project) .project else .session,
-        .key = SECRET_GRANTS_KEY,
-        .value = .{ .json = json.written() },
-        .rev = runner.settings_rev,
-        .stored = true,
-    }, null);
-    return true;
-}
-
 fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
     for (POLICY_OPTIONS, POLICY_DECISIONS) |item, known| {
         if (known == decision) return item;
@@ -3840,26 +3783,19 @@ pub fn ask_poll(runner: *Runner) !void {
         return;
     }
     if (runner.ask_request.items.len > 0) return;
-    const posted = try card.take_posted_card(arena) orelse return;
+    const questions = try card.take_posted(arena) orelse return;
     var id_buffer: [ID_BYTES]u8 = undefined;
     try runner.ask_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
-    runner.ask_grant.clearRetainingCapacity();
-    try runner.ask_grant.appendSlice(runner.gpa, posted.grant);
     runner.rpc_count += 1;
     runner.ask_rpc = runner.rpc_count;
-    // A grant card's title is the card's own text, with its options.
-    const grant_card = posted.grant.len > 0;
     const item = try runner.new_request_item(&runner.ask_item);
     const request: protocol.Request = .{
         .request = runner.ask_request.items,
         .session = runner.session_id,
         .item = item,
         .kind = .select,
-        .title = if (grant_card)
-            posted.text
-        else
-            try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, posted.text }),
-        .options = if (grant_card) &ask_card_module.GRANT_OPTIONS else &.{},
+        .title = try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, questions }),
+        .options = &.{},
     };
     try runner.start_request_item(request);
     _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
@@ -3941,24 +3877,6 @@ fn resolve_ask(
     try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
     runner.ask_request.clearRetainingCapacity();
     const card = runner.ask_card orelse return seq;
-    if (runner.ask_grant.items.len > 0) {
-        const path = try arena.dupe(u8, runner.ask_grant.items);
-        runner.ask_grant.clearRetainingCapacity();
-        const choice = if (answer.value) |value| ask_card_module.grant_choice(value) else null;
-        const given: ask_card_module.GrantAnswer = switch (choice orelse .deny) {
-            .session => if (try runner.store_secret_grant(.session, path, author))
-                .session
-            else
-                .not_saved,
-            .project => if (try runner.store_secret_grant(.project, path, author))
-                .project
-            else
-                .not_saved,
-            .deny, .not_saved => .deny,
-        };
-        try card.resolve(@tagName(given));
-        return seq;
-    }
     const value = answer.value orelse {
         try card.resolve(null);
         return seq;

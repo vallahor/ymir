@@ -515,7 +515,7 @@ fn sandbox_notice(
     if (finished.sandbox) |index| if (shells.profiles[index]) |base| {
         // The paths the user allowed since the start are not hidden now.
         var shown = base;
-        shown.hide = try shells.hide_of(arena, base.hide);
+        shown.hide = base.hide;
         const profile = &shown;
         const out = finished.output;
         const err = finished.err;

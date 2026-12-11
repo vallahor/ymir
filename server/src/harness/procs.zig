@@ -44,7 +44,6 @@ const vault_redact = @import("../vault/redact.zig");
 const status = @import("status.zig");
 const build_gate_module = @import("build_gate.zig");
 pub const group_records = @import("../process/group_records.zig");
-const home_secrets = @import("../platform/secrets.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const proc_tree = @import("../process/proc_tree.zig");
 const spill_file = @import("spill.zig");
@@ -66,12 +65,6 @@ env: []const []const u8,
 env_next: ?[]const []const u8 = null,
 /// The environments `set_env` made; they live until `deinit` (changes are rare).
 env_memory: std.heap.ArenaAllocator,
-/// The secrets of the home that every sandboxed shell hides too, and the grants in force
-/// (`secret_grants`): a hidden item at or under a grant is not hidden; null: none. Must
-/// outlive the thread.
-secret_set: ?*home_secrets.Set = null,
-/// The set's generation that the warm shells hide; under `mutex`.
-secret_generation: u32 = 0,
 spill_dir: []const u8,
 /// See `Options.scratch`.
 scratch: []const u8 = "",
@@ -1037,9 +1030,8 @@ const Slot = struct {
     pooled: bool = false,
     /// When the pooled shell came back idle (`Procs.pool_order`); the last one is lent first.
     idle_order: u64 = 0,
-    /// The environment and secret generations the shell started with.
+    /// The environment generation the shell started with.
     env_generation: u32 = 0,
-    secret_generation: u32 = 0,
     /// The command went to the pooled shell: its output and markers are read.
     pool_sent: bool = false,
     pool_token: [POOL_TOKEN_LEN]u8 = @splat('0'),
@@ -1504,8 +1496,6 @@ pub const Options = struct {
     sandbox: ?SandboxSwitch = null,
     /// Allow the default shell profile to run under a detected outer Seatbelt profile.
     allow_inherited_sandbox: bool = false,
-    /// The secrets of the home that every sandboxed shell hides; null: none.
-    secret_set: ?*home_secrets.Set = null,
 };
 
 /// The user's sandbox switch. Off: a command starts as a plain child, with no profile.
@@ -1551,7 +1541,6 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .warm = options.warm and !IS_WINDOWS,
         .sandbox = options.sandbox,
         .allow_inherited_sandbox = options.allow_inherited_sandbox,
-        .secret_set = options.secret_set,
     };
     procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1618,36 +1607,6 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
-/// The paths a shell hides: `hide`, then the set's secrets (up to the profile's list limit,
-/// the shallowest first); those at or under a grant in force go. In `arena`.
-pub fn hide_of(
-    procs: *Procs,
-    arena: std.mem.Allocator,
-    hide: []const Profile.Hide,
-) error{OutOfMemory}![]const Profile.Hide {
-    const set = procs.secret_set orelse return hide;
-    const policy = try set.policy(arena);
-    const items = try home_secrets.items_allowed(arena, policy, Profile.LIST_MAX -| hide.len);
-    const joined = try arena.alloc(Profile.Hide, hide.len + items.len);
-    @memcpy(joined[0..hide.len], hide);
-    for (joined[hide.len..], items) |*out, item| out.* = .{ .path = item.path, .tree = item.tree };
-    if (policy.allow.len == 0) return joined;
-    var kept: std.ArrayList(Profile.Hide) = try .initCapacity(arena, joined.len);
-    next: for (joined) |item| {
-        for (policy.allow) |allowed| {
-            if (Profile.in_tree(item.path, allowed)) continue :next;
-        }
-        kept.appendAssumeCapacity(item);
-    }
-    return kept.items;
-}
-
-/// The warm shells hide the set's secrets and grants in force. Under `mutex`.
-fn secrets_seen(procs: *const Procs) bool {
-    const set = procs.secret_set orelse return true;
-    return set.generation.load(.acquire) == procs.secret_generation;
-}
-
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
 /// waits.
 pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
@@ -1670,7 +1629,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     var chosen: ?usize = null;
     // The pooled shell that came back last. One has the old environment while a new one waits.
     var order: u64 = 0;
-    if (pooled and procs.env_next == null and procs.secrets_seen()) {
+    if (pooled and procs.env_next == null) {
         for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
             if (slot.plain != plain or !slot.pooled or slot.phase != .warm) continue;
             if (slot.profile != request.profile) continue;
@@ -2516,13 +2475,6 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
-    if (!procs.secrets_seen()) {
-        if (procs.secret_set) |set| procs.secret_generation = set.generation.load(.acquire);
-        // The warm shells hide a path granted now, or not one revoked or found now: they go.
-        for (&procs.slots) |*slot| {
-            if (slot.phase == .warm) slot.phase = .releasing;
-        }
-    }
     for (&procs.slots, 0..) |*slot, index| {
         switch (slot.phase) {
             .start_pending => {
@@ -2673,9 +2625,6 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.started_ns = procs.clock.monotonic_ns();
     slot.pool_keep = false;
     slot.env_generation = procs.env_generation;
-    procs.mutex.lockUncancelable(procs.io);
-    slot.secret_generation = procs.secret_generation;
-    procs.mutex.unlock(procs.io);
     var arena_state: std.heap.ArenaAllocator = .init(procs.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2692,8 +2641,6 @@ fn start_shell(procs: *Procs, index: usize) void {
             return;
         };
         if (base.source != null) slot.launch_key = profile_copy.key();
-        // Out of memory keeps every hidden path hidden.
-        profile_copy.hide = procs.hide_of(arena, profile_copy.hide) catch profile_copy.hide;
         if (procs.proxy) |proxy| {
             if (base.net.mode == .allowlist and base.net.http_port != 0) {
                 if (proxy.add_token(procs.io)) |added| {
@@ -3192,7 +3139,6 @@ fn pool_idle(procs: *Procs, index: usize) bool {
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     if (procs.env_next != null or slot.env_generation != procs.env_generation) return false;
-    if (slot.secret_generation != procs.secret_generation or !procs.secrets_seen()) return false;
     var idle: u32 = 0;
     for (procs.slots[0..MODEL_POOL_MAX]) |other| {
         if (other.phase == .warm and other.pooled and other.profile == slot.profile and

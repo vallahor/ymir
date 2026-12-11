@@ -6,7 +6,6 @@ const action = @import("action.zig");
 const layers = @import("layers.zig");
 const bash = @import("bash.zig");
 const audit = @import("audit.zig");
-const secrets_module = @import("../platform/secrets.zig");
 
 const Decision = check_mod.Decision;
 const Policy = check_mod.Policy;
@@ -74,9 +73,7 @@ test "Windows review: PowerShell hard locks precede command approval" {
     const many_words = "echo" ++ fixture_repeat(" x", bash.WORDS_MAX);
     const many_actions = fixture_repeat("echo x;", bash.ACTIONS_MAX + 1);
     const nested = "bash -c '" ++ fixture_repeat("eval ", bash.DEPTH_MAX) ++ "echo x'";
-    const resolver: Resolver = .{ .secrets = .{ .items = &.{
-        .{ .path = "/session/.private/token", .tree = false },
-    } } };
+    const resolver: Resolver = .{};
     const cases = [_][2][]const u8{
         .{ "'x' > .git/config", "echo x > .git/config" },
         .{ "Set-Content -LiteralPath '.GIT\\config' -Value x", "echo x > .git/config" },
@@ -117,7 +114,6 @@ test "Windows review: PowerShell hard locks precede command approval" {
         .{ many_words, many_words },
         .{ &many_actions, &many_actions },
         .{ nested, nested },
-        .{ "Get-Content /session/.private/token", "cat /session/.private/token" },
         .{ "Get-Content ${HOME}/.ymir/rules/floor", "cat ~/.ymir/rules/floor" },
         .{ "Get-Content /account/.ssh/marker", "cat /account/.ssh/marker" },
         .{ "Get-Content ~/.ssh/marker", "cat ~/.ssh/marker" },
@@ -1303,157 +1299,6 @@ fn lock_reason(
     const prefix = "Blocked by a hard lock: ";
     if (!std.mem.startsWith(u8, outcome.text, prefix)) return "";
     return outcome.text[prefix.len..];
-}
-
-test "one check: a file only its owner can read is a secret for every tool outside the project" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    // A private fake home: never the real one.
-    try tmp.dir.createDirPath(io, "home/proj");
-    try tmp.dir.createDirPath(io, "home/.docs");
-    const open: std.Io.File.Permissions = .fromMode(0o755);
-    try tmp.dir.setFilePermissions(io, "home", open, .{});
-    try tmp.dir.setFilePermissions(io, "home/proj", open, .{});
-    try tmp.dir.setFilePermissions(io, "home/.docs", open, .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.docs/token", .data = "secret_value" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/proj/own", .data = "x" });
-    const owner_only: std.Io.File.Permissions = .fromMode(0o600);
-    try tmp.dir.setFilePermissions(io, "home/.docs/token", owner_only, .{});
-    try tmp.dir.setFilePermissions(io, "home/proj/own", owner_only, .{});
-    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
-    const cwd = try std.fs.path.join(a, &.{ home, "proj" });
-    const key = try std.fs.path.join(a, &.{ home, ".docs", "token" });
-    var policy = try lock_policy_in(cwd, home);
-    defer policy.deinit();
-    const Case = struct { tool: []const u8, arg: []const u8 };
-    const locked = [_]Case{
-        .{ .tool = "read", .arg = key },
-        .{ .tool = "write", .arg = key },
-        .{ .tool = "edit", .arg = "../.docs/token" },
-        .{ .tool = "bash", .arg = "cat ../.docs/token" },
-        .{ .tool = "bash", .arg = "cp x $HOME/.docs/token" },
-    };
-    for (locked) |case| {
-        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
-        errdefer std.debug.print("{s} {s}: \"{s}\"\n", .{ case.tool, case.arg, reason });
-        try testing.expect(std.mem.find(u8, reason, key) != null);
-        try testing.expect(std.mem.endsWith(u8, reason, secrets_module.WHY));
-        try testing.expect(std.mem.find(u8, reason, "secret_value") == null);
-    }
-    // A search from a folder that holds one: refused, and the card's path is the secret.
-    const items = [_]secrets_module.Secret{.{ .path = key, .tree = false }};
-    const set: Resolver = .{ .io = io, .secrets = .{ .items = &items } };
-    const grep = try lock_reason(a, &policy, set, "grep", "../.docs");
-    try testing.expect(std.mem.find(u8, grep, key) != null);
-    try testing.expectEqualStrings(key, secrets_module.grant_path(grep));
-    // A grant: no secret for the in-process tools any more, in bash words too.
-    var granted = set;
-    granted.secrets.allow = &.{key};
-    const passes = [_]Case{
-        .{ .tool = "read", .arg = key },
-        .{ .tool = "edit", .arg = "../.docs/token" },
-        .{ .tool = "bash", .arg = "cat ../.docs/token" },
-        .{ .tool = "grep", .arg = "../.docs" },
-    };
-    for (passes) |case| {
-        const reason = try lock_reason(a, &policy, granted, case.tool, case.arg);
-        errdefer std.debug.print("{s} {s} (granted): \"{s}\"\n", .{ case.tool, case.arg, reason });
-        try testing.expectEqualStrings("", reason);
-    }
-    // The floor stays, and its reason has no card.
-    var floor = set;
-    floor.secrets.allow = &.{try std.fs.path.join(a, &.{ home, ".ssh" })};
-    const ssh = try lock_reason(a, &policy, floor, "read", "~/.ssh/id_rsa");
-    try testing.expect(ssh.len > 0);
-    try testing.expectEqualStrings("", secrets_module.grant_path(ssh));
-    // The project's own owner-only files stay free.
-    const own = [_]Case{
-        .{ .tool = "read", .arg = "own" },
-        .{ .tool = "bash", .arg = "cat own" },
-        .{ .tool = "grep", .arg = "." },
-    };
-    for (own) |case| {
-        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
-        errdefer std.debug.print("{s} {s} (own): \"{s}\"\n", .{ case.tool, case.arg, reason });
-        try testing.expectEqualStrings("", reason);
-    }
-}
-
-test "one check: the shells' writable trees and the tool caches are never secret" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const Profile = @import("../sandbox/profile.zig");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    // A private fake home: an owner-only tool cache folder and an owner-only dot folder.
-    try tmp.dir.createDirPath(io, "home/proj");
-    try tmp.dir.createDirPath(io, "home/.cache/tool");
-    try tmp.dir.createDirPath(io, "home/.priv");
-    try tmp.dir.createDirPath(io, "t");
-    const open: std.Io.File.Permissions = .fromMode(0o755);
-    try tmp.dir.setFilePermissions(io, "home", open, .{});
-    try tmp.dir.setFilePermissions(io, "home/.cache", open, .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.cache/tool/k", .data = "cached" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.priv/b.txt", .data = "private" });
-    const folder_owner_only: std.Io.File.Permissions = .fromMode(0o700);
-    try tmp.dir.setFilePermissions(io, "home/.cache/tool", folder_owner_only, .{});
-    try tmp.dir.setFilePermissions(io, "home/.priv", folder_owner_only, .{});
-    // A umask of 077 would make the file owner-only too: the folder must be the secret.
-    const file_open: std.Io.File.Permissions = .fromMode(0o644);
-    try tmp.dir.setFilePermissions(io, "home/.priv/b.txt", file_open, .{});
-    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
-    const cwd = try std.fs.path.join(a, &.{ home, "proj" });
-    const cached = try std.fs.path.join(a, &.{ home, ".cache", "tool", "k" });
-    const priv = try std.fs.path.join(a, &.{ home, ".priv" });
-    const private_file = try std.fs.path.join(a, &.{ priv, "b.txt" });
-    var policy = try lock_policy_in(cwd, home);
-    defer policy.deinit();
-    // The session's set keeps the profile's writable trees, as the session start does.
-    const profile = try Profile.build(a, io, .{ .write = &.{cwd}, .home = home });
-    const keep = try std.mem.concat(a, []const u8, &.{ profile.write_roots, &.{cwd} });
-    var set: secrets_module.Set = .init(testing.allocator, io, home, keep);
-    defer set.deinit();
-    const resolver: Resolver = .{ .io = io, .secrets = try set.policy(a) };
-    // The tool cache: no card, for the in-process tools and the bash words.
-    for ([_][2][]const u8{ .{ "read", cached }, .{ "bash", "cat ../.cache/tool/k" } }) |case| {
-        const reason = try lock_reason(a, &policy, resolver, case[0], case[1]);
-        errdefer std.debug.print("{s} {s} (cache): \"{s}\"\n", .{ case[0], case[1], reason });
-        try testing.expectEqualStrings("", reason);
-    }
-    // The owner-only dot folder outside them stays hidden, with its card.
-    const reason = try lock_reason(a, &policy, resolver, "read", private_file);
-    try testing.expectEqualStrings(priv, secrets_module.grant_path(reason));
-    // The walk skips the kept trees too.
-    const stop: std.atomic.Value(bool) = .init(false);
-    var found = try secrets_module.scan(testing.allocator, io, home, keep, &stop);
-    defer found.deinit();
-    // Compare under the fixture's own home: the checkout itself can be under a .cache folder.
-    const home_cache = try std.fs.path.join(a, &.{ home, ".cache" });
-    for (found.items.items) |item| {
-        errdefer std.debug.print("walked: {s}\n", .{item.path});
-        const below = std.mem.startsWith(u8, item.path, home_cache) and
-            (item.path.len == home_cache.len or item.path[home_cache.len] == '/');
-        try testing.expect(!below);
-    }
-    // macOS: the folder above the temp folder is writable (T/ and C/); here it holds the home.
-    if (@import("builtin").os.tag != .macos) return;
-    const temp = try tmp.dir.realPathFileAlloc(io, "t", a);
-    const wide = try Profile.build(a, io, .{ .write = &.{cwd}, .home = home, .temp = temp });
-    var wide_set: secrets_module.Set = .init(testing.allocator, io, home, wide.write_roots);
-    defer wide_set.deinit();
-    const wide_resolver: Resolver = .{ .io = io, .secrets = try wide_set.policy(a) };
-    const kept = try lock_reason(a, &policy, wide_resolver, "read", private_file);
-    try testing.expectEqualStrings("", kept);
 }
 
 test "one check: symlinks are followed: a project through a link, a link into ~/.ssh" {

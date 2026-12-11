@@ -42,7 +42,6 @@ const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const project_module = @import("../platform/project.zig");
-const home_secrets = @import("../platform/secrets.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const frame = @import("../wire/frame.zig");
@@ -101,7 +100,6 @@ const Status = @import("../subagent/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
-const GrantCard = @import("ask_card.zig").GrantCard;
 const oracle_seed = @import("oracle_seed.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const planner = @import("../subagent/planner.zig");
@@ -996,7 +994,6 @@ pub fn run(
         .shell_kind = shell.kind,
         .settings_files = settings_files,
         .stamps = loaded.stamps,
-        .walk_home = true,
         .scratch = run_scratch,
         .run_dir = run_folder,
         .subagent_run_id = if (subagent_run != null) session_id else "",
@@ -1008,7 +1005,6 @@ pub fn run(
         "the session runner did not open: the tools did not start",
     );
     defer session_tools.deinit(gpa, io);
-    gate.secret_set = &session_tools.secret_set;
     gate.sandbox_switch = session_tools.harness.admission.setting.?.procs_switch();
     gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
         !sandbox_guard.nested;
@@ -1089,18 +1085,6 @@ pub fn run(
     if (coordinated and subagent_run == null) coordination.ask_card = &question_card;
     // A refused bash command names ask_user{} only when the run has it.
     session_tools.harness.sandbox_lines.ask_user = coordinated and subagent_run == null;
-    // A hidden path that a refused bash command names gets the user's grant card; a subagent
-    // gets none and is told to ask its orchestrator, when it has msg{}.
-    var grant_card: GrantCard = .{
-        .gpa = gpa,
-        .io = io,
-        .card = if (subagent_run == null) &question_card else null,
-    };
-    defer grant_card.deinit();
-    // A tool call on a hidden path asks the same way; a subagent gets the note.
-    if (subagent_run == null or coordinated) gate.secret_offer = grant_card.seam();
-    if (subagent_run == null or coordinated)
-        session_tools.harness.sandbox_lines.grant = grant_card.hook();
     if (coordinated) {
         coordination.handoff_on_resume = try settings_layers.handoff_on_resume(
             arena,
@@ -3375,8 +3359,6 @@ const PolicyFeed = struct {
             try claude_settings.build(feed.models.gpa, &next, attribution)
         else
             null;
-        // The hidden paths granted now: a revoked one is refused again.
-        try feed.gate.allow_secrets(stack);
         if (feed.claude_driver) |drv| try drv.set_thinking(thinking);
         if (feed.antigravity_driver) |drv| try drv.set_thinking(thinking);
         if (feed.codex_driver) |drv| try drv.set_thinking(thinking);
@@ -4734,8 +4716,6 @@ const SessionTools = struct {
     protected_roots: ProtectedRoots,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
-    /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
-    secret_set: home_secrets.Set,
     harness: Harness,
 
     const Inputs = struct {
@@ -4762,7 +4742,6 @@ const SessionTools = struct {
         settings_files: files.Files = .{},
         stamps: files.Stamps = .initFill(.{}),
         /// Walk the home for its secrets in the background (a session's tools).
-        walk_home: bool = false,
         /// The session's scratch folder (`.ymir/local/tmp/<id>`); empty: none. `start` makes
         /// it, and the shells may write in it.
         scratch: []const u8 = "",
@@ -4903,22 +4882,6 @@ const SessionTools = struct {
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
-        // The project is never a secret to its own session, as named and as it resolves; nor
-        // are the shells' writable trees (the temp folders and the tool caches).
-        const real_root = paths.real_path(arena, io, inputs.root) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => inputs.root,
-        };
-        const keep = try std.mem.concat(arena, []const u8, &.{
-            profile.write_roots,
-            &.{ inputs.root, real_root },
-        });
-        session_tools.secret_set = .init(gpa, io, inputs.home, keep);
-        errdefer session_tools.secret_set.deinit();
-        try session_tools.secret_set.set_allow(
-            try settings_layers.secret_grants_of(arena, inputs.stack, inputs.home),
-        );
-        if (inputs.walk_home) session_tools.secret_set.start();
         try session_tools.harness.init_with_setting(.{
             .gpa = gpa,
             .io = io,
@@ -4938,7 +4901,6 @@ const SessionTools = struct {
             .subagent_output = inputs.subagent_output,
             .bash = inputs.bash,
             .shell_kind = inputs.shell_kind,
-            .secret_set = &session_tools.secret_set,
             .allow_inherited_sandbox = level == .standard and
                 net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
@@ -5030,7 +4992,6 @@ const SessionTools = struct {
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
         session_tools.harness.deinit();
-        session_tools.secret_set.deinit();
         if (session_tools.proxy_on) session_tools.proxy.deinit(io);
         session_tools.allowlist.deinit(gpa);
         session_tools.* = undefined;

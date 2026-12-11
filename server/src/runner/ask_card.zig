@@ -17,31 +17,9 @@ const clock_module = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const backlog = @import("../subagent/backlog.zig");
-const guard = @import("../sandbox/guard.zig");
-const home_secrets = @import("../platform/secrets.zig");
 
 /// The title prefix that tells a client the select is ask_user's card.
 pub const ASK_TITLE = "ymir.ask_user ";
-/// The options of a hidden path's grant card, as the user sees them.
-pub const GRANT_SESSION = "Allow for this session";
-pub const GRANT_PROJECT = "Allow for this project";
-pub const GRANT_DENY = "Deny";
-pub const GRANT_OPTIONS = [_][]const u8{ GRANT_SESSION, GRANT_PROJECT, GRANT_DENY };
-/// What a grant card's call gets back (the answer as the tag's name): the layer the runner
-/// saved the grant to, a denial, or a grant the runner could not save.
-pub const GrantAnswer = enum { session, project, deny, not_saved };
-const GRANT_CHOICES = [_]GrantAnswer{ .session, .project, .deny };
-comptime {
-    assert(GRANT_OPTIONS.len == GRANT_CHOICES.len);
-}
-
-/// The answer of a grant card's option; null: not an option.
-pub fn grant_choice(option: []const u8) ?GrantAnswer {
-    for (GRANT_OPTIONS, GRANT_CHOICES) |item, choice| {
-        if (std.mem.eql(u8, item, option)) return choice;
-    }
-    return null;
-}
 /// The questions of one card.
 pub const QUESTIONS_MAX = 20;
 /// The options of one question that the answer text reads.
@@ -99,9 +77,6 @@ pub const Card = struct {
     mutex: std.Io.Mutex = .init,
     state: State = .idle,
     questions: std.ArrayList(u8) = .empty,
-    /// The hidden path of a grant card (`ask_grant`): `questions` is its title. Empty:
-    /// ask_user's questions.
-    grant: std.ArrayList(u8) = .empty,
     answer: std.ArrayList(u8) = .empty,
     /// Wakes the runner's loop after a post; none: the loop's poll finds it.
     wake: agent_module.Wake = .none,
@@ -112,7 +87,6 @@ pub const Card = struct {
 
     pub fn deinit(card: *Card) void {
         card.questions.deinit(card.gpa);
-        card.grant.deinit(card.gpa);
         card.answer.deinit(card.gpa);
         card.* = undefined;
     }
@@ -126,32 +100,7 @@ pub const Card = struct {
         stop: *const std.atomic.Value(bool),
         wait_ms_max: i64,
     ) Allocator.Error!Outcome {
-        return card.post_and_wait(arena, questions_json, "", stop, wait_ms_max);
-    }
-
-    /// The grant card of a hidden path: a select whose title is `title` and whose options are
-    /// GRANT_OPTIONS; the answer is the option, as the runner's `resolve` gives it.
-    pub fn ask_grant(
-        card: *Card,
-        arena: Allocator,
-        path: []const u8,
-        title: []const u8,
-        stop: *const std.atomic.Value(bool),
-        wait_ms_max: i64,
-    ) Allocator.Error!Outcome {
-        assert(path.len > 0);
-        return card.post_and_wait(arena, title, path, stop, wait_ms_max);
-    }
-
-    fn post_and_wait(
-        card: *Card,
-        arena: Allocator,
-        text: []const u8,
-        grant: []const u8,
-        stop: *const std.atomic.Value(bool),
-        wait_ms_max: i64,
-    ) Allocator.Error!Outcome {
-        assert(text.len <= QUESTIONS_BYTES_MAX);
+        assert(questions_json.len <= QUESTIONS_BYTES_MAX);
         assert(wait_ms_max >= 0);
         if (stop.load(.acquire)) return .stopped;
         {
@@ -159,9 +108,7 @@ pub const Card = struct {
             defer card.mutex.unlock(card.io);
             if (card.state != .idle) return .busy;
             card.questions.clearRetainingCapacity();
-            try card.questions.appendSlice(card.gpa, text);
-            card.grant.clearRetainingCapacity();
-            try card.grant.appendSlice(card.gpa, grant);
+            try card.questions.appendSlice(card.gpa, questions_json);
             card.answer.clearRetainingCapacity();
             card.state = .posted;
         }
@@ -219,29 +166,12 @@ pub const Card = struct {
     /// The runner's side: the questions of a posted card, in `arena`, and the card is open.
     /// Null: none is posted.
     pub fn take_posted(card: *Card, arena: Allocator) Allocator.Error!?[]const u8 {
-        const posted = try card.take_posted_card(arena) orelse return null;
-        return posted.text;
-    }
-
-    /// A posted card as the runner opens it.
-    pub const Posted = struct {
-        /// ask_user's questions, or a grant card's title.
-        text: []const u8,
-        /// The hidden path of a grant card; empty: ask_user's card.
-        grant: []const u8,
-    };
-
-    /// The runner's side: the posted card, in `arena`, and the card is open. Null: none.
-    pub fn take_posted_card(card: *Card, arena: Allocator) Allocator.Error!?Posted {
         card.mutex.lockUncancelable(card.io);
         defer card.mutex.unlock(card.io);
         if (card.state != .posted) return null;
-        const posted: Posted = .{
-            .text = try arena.dupe(u8, card.questions.items),
-            .grant = try arena.dupe(u8, card.grant.items),
-        };
+        const questions = try arena.dupe(u8, card.questions.items);
         card.state = .open;
-        return posted;
+        return questions;
     }
 
     /// The client's answer to the open card; null: dismissed. A card whose call left is free
@@ -283,150 +213,6 @@ pub const Card = struct {
         if (card.state != .withdrawn) return false;
         card.state = .idle;
         return true;
-    }
-};
-
-/// The most bytes of a command that a grant card's title shows.
-const GRANT_COMMAND_BYTES_MAX = 4096;
-/// The most hidden paths the user can deny in one session; later ones get a card each time.
-const DENIED_MAX = 64;
-
-const DENIED_BEFORE = "the user denied access to it earlier in this session";
-const DENIED = "the user denied access to it";
-const NOT_SAVED = "the grant could not be saved";
-const SUBAGENT_NOTE = "a subagent cannot allow it: ask your orchestrator (msg); its own call on " ++
-    "the path asks the user, and an Allow for this project reaches you";
-
-/// The grant on deny of a hidden path that a sandbox-refused bash command's output names: the
-/// user's select card (GRANT_OPTIONS), whose answer the runner writes to the session's or the
-/// project's `secret_grants`, in force before it answers: the next shell does not hide the
-/// path, and a revoke there hides it again. A Deny holds for the session (no second card). A
-/// subagent gets no card: it asks its orchestrator.
-/// Must not move while the harness holds its `hook`.
-pub const GrantCard = struct {
-    gpa: Allocator,
-    io: std.Io,
-    /// Null: a subagent; it gets SUBAGENT_NOTE and no card.
-    card: ?*Card,
-    wait_ms_max: i64 = WAIT_MS_MAX,
-    mutex: std.Io.Mutex = .init,
-    /// The paths the user denied in this session, in `gpa`, under `mutex`.
-    denied: std.ArrayList([]const u8) = .empty,
-
-    pub fn deinit(grant: *GrantCard) void {
-        for (grant.denied.items) |path| grant.gpa.free(path);
-        grant.denied.deinit(grant.gpa);
-        grant.* = undefined;
-    }
-
-    pub fn hook(grant: *GrantCard) guard.SecretGrant {
-        return .{ .context = grant, .line_fn = line_entry };
-    }
-
-    fn line_entry(
-        context: *anyopaque,
-        arena: Allocator,
-        path: []const u8,
-        command: []const u8,
-        stop: *const std.atomic.Value(bool),
-    ) Allocator.Error![]const u8 {
-        const grant: *GrantCard = @ptrCast(@alignCast(context));
-        return grant.line(arena, path, command, stop);
-    }
-
-    /// The seam of the in-process hard locks: a tool call on a hidden path.
-    pub fn seam(grant: *GrantCard) home_secrets.Offer {
-        return .{ .context = grant, .offer_fn = offer_entry };
-    }
-
-    fn offer_entry(
-        context: *anyopaque,
-        arena: Allocator,
-        path: []const u8,
-        tool: []const u8,
-        what: []const u8,
-    ) Allocator.Error!home_secrets.Offered {
-        const grant: *GrantCard = @ptrCast(@alignCast(context));
-        const note = try grant.offer(arena, path, tool, what, &never_stopped) orelse
-            return .{ .granted = true };
-        return .{ .granted = false, .note = note };
-    }
-
-    /// A tool call's card waits for the user, the session's end or WAIT_MS_MAX.
-    const never_stopped: std.atomic.Value(bool) = .init(false);
-
-    /// The line the refused command gets: the path is allowed now, or why not.
-    pub fn line(
-        grant: *GrantCard,
-        arena: Allocator,
-        path: []const u8,
-        command: []const u8,
-        stop: *const std.atomic.Value(bool),
-    ) Allocator.Error![]const u8 {
-        assert(path.len > 0);
-        const note = try grant.offer(arena, path, "bash", command, stop) orelse return arena.print(
-            "ymir: the user allowed {s}; the next bash command can read it: run the " ++
-                "command again.\n",
-            .{path},
-        );
-        return arena.print(
-            "ymir: {s} is hidden by the sandbox (only its owner can read it); {s}.\n",
-            .{ path, note },
-        );
-    }
-
-    /// Null: the path is allowed now; else why not.
-    fn offer(
-        grant: *GrantCard,
-        arena: Allocator,
-        path: []const u8,
-        tool: []const u8,
-        what: []const u8,
-        stop: *const std.atomic.Value(bool),
-    ) Allocator.Error!?[]const u8 {
-        if (grant.was_denied(path)) return DENIED_BEFORE;
-        const card = grant.card orelse return SUBAGENT_NOTE;
-        const shown = what[0..@min(what.len, GRANT_COMMAND_BYTES_MAX)];
-        const title = try arena.print(
-            "Allow access to a hidden path?\n\n{s}\n\n{s}: {s}\n\nThe sandbox hides it: " ++
-                "only its owner can read it.",
-            .{ path, tool, shown },
-        );
-        if (title.len > QUESTIONS_BYTES_MAX) return NOT_SAVED;
-        const outcome = try card.ask_grant(arena, path, title, stop, grant.wait_ms_max);
-        const answer: GrantAnswer = switch (outcome) {
-            .answered => |value| std.meta.stringToEnum(GrantAnswer, value) orelse .deny,
-            // Another card is open: no answer, and no denial to keep.
-            .busy => return DENIED,
-            .dismissed, .stopped, .timed_out => .deny,
-        };
-        switch (answer) {
-            // The runner wrote the grant and put it in force (the shells' set and the
-            // locks) before it answered.
-            .session, .project => return null,
-            .not_saved => return NOT_SAVED,
-            .deny => {
-                try grant.remember_denied(path);
-                return DENIED;
-            },
-        }
-    }
-
-    fn was_denied(grant: *GrantCard, path: []const u8) bool {
-        grant.mutex.lockUncancelable(grant.io);
-        defer grant.mutex.unlock(grant.io);
-        for (grant.denied.items) |known| {
-            if (std.mem.eql(u8, known, path)) return true;
-        }
-        return false;
-    }
-
-    fn remember_denied(grant: *GrantCard, path: []const u8) Allocator.Error!void {
-        grant.mutex.lockUncancelable(grant.io);
-        defer grant.mutex.unlock(grant.io);
-        if (grant.denied.items.len >= DENIED_MAX) return;
-        try grant.denied.ensureUnusedCapacity(grant.gpa, 1);
-        grant.denied.appendAssumeCapacity(try grant.gpa.dupe(u8, path));
     }
 };
 
@@ -1240,26 +1026,4 @@ test "ask card: a question that names an answered backlog item gets its answer a
     var other = place;
     other.backlog = .{ .db = planner_db, .project = "p2" };
     try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, other, args, &stop)).text);
-}
-test "secret_grant_scopes: a subagent gets no card and the note to ask its orchestrator" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var grant: GrantCard = .{ .gpa = testing.allocator, .io = testing.io, .card = null };
-    defer grant.deinit();
-    const note = "a subagent cannot allow it: ask your orchestrator (msg); its own call on " ++
-        "the path asks the user, and an Allow for this project reaches you";
-    const seam = grant.seam();
-    for (0..2) |_| {
-        const offered = try seam.offer_fn(seam.context, arena, "/h/.w", "read", "/h/.w");
-        try testing.expect(!offered.granted);
-        try testing.expectEqualStrings(note, offered.note);
-    }
-    const stop: std.atomic.Value(bool) = .init(false);
-    try testing.expectEqualStrings(
-        "ymir: /h/.w is hidden by the sandbox (only its owner can read it); " ++ note ++ ".\n",
-        try grant.line(arena, "/h/.w", "cat /h/.w", &stop),
-    );
-    // No denial is kept: the user may still allow the path through the orchestrator.
-    try testing.expectEqual(0, grant.denied.items.len);
 }
