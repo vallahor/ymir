@@ -307,7 +307,10 @@ fn exec_commits(
     paths: []const []const u8,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
-    const window = clamp_window(req.window, COMMITS_WINDOW_DEFAULT, COMMITS_WINDOW_MAX);
+    // A filter with no window reads the widest window: over the 50 newest commits it misses
+    // an older match with no sign.
+    const window_default = if (req.where == null) COMMITS_WINDOW_DEFAULT else COMMITS_WINDOW_MAX;
+    const window = clamp_window(req.window, window_default, COMMITS_WINDOW_MAX);
     const rev_spec = try build_log_rev_spec(arena, req);
 
     var args: std.ArrayList([]const u8) = .empty;
