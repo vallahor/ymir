@@ -1978,7 +1978,7 @@ test "reference scout: clone evidence into a subagent session" {
     );
     const too_large = try subagent.prepare(arena, sender, four_clones, null, "");
     try testing.expect(too_large.failed);
-    try reference_contains(too_large.text, "scout clones encode to");
+    try reference_contains(too_large.text, "query clones encode to");
     try reference_contains(too_large.text, "clone a narrower result");
 
     for ([_][]const u8{ "../outside", "~/home.txt", "/abs", "src/a.odin" }) |path| {

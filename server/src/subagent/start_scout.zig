@@ -170,7 +170,7 @@ pub fn prepare_with(
             data = trimmed;
         } else {
             return refusal(try arena.print(
-                "scout clones encode to {d} bytes; a subagent start takes " ++
+                "query clones encode to {d} bytes; a subagent start takes " ++
                     "at most {d}; clone a narrower result",
                 .{ data.len, max_bytes - FRAME_BYTES },
             ));
@@ -480,12 +480,12 @@ fn derive_spec_paths(
     const parsed = std.json.parseFromSliceLeaky(Value, arena, spec_json, .{
         .allocate = .alloc_always,
     }) catch return try arena.print(
-        "scout clone {s} blocked: query specification is invalid",
+        "query clone {s} blocked: query specification is invalid",
         .{short},
     );
     if (parsed != .object) {
         return try arena.print(
-            "scout clone {s} blocked: query specification is invalid",
+            "query clone {s} blocked: query specification is invalid",
             .{short},
         );
     }
@@ -493,7 +493,7 @@ fn derive_spec_paths(
     if (obj.get("project")) |pv| {
         if (pv != .null and (pv != .string or pv.string.len > 0)) {
             return try arena.print(
-                "scout clone {s} blocked: cross-project query handle cannot be cloned",
+                "query clone {s} blocked: cross-project query handle cannot be cloned",
                 .{short},
             );
         }
@@ -513,9 +513,9 @@ fn derive_spec_paths(
                 .relative => |rel| try append_unique_root(arena, roots, rel),
             },
             .array => |arr| {
-                if (!rf.allow_array) return "scout clone roots must be relative scopes";
+                if (!rf.allow_array) return "query clone roots must be relative scopes";
                 for (arr.items) |it| {
-                    if (it != .string) return "scout clone roots must be relative scopes";
+                    if (it != .string) return "query clone roots must be relative scopes";
                     switch (try query_session.confine_checkout_path(arena, io, root, it.string)) {
                         .empty => {},
                         .root => try append_unique_root(arena, roots, "."),
@@ -523,11 +523,11 @@ fn derive_spec_paths(
                     }
                 }
             },
-            else => return "scout clone roots must be relative scopes",
+            else => return "query clone roots must be relative scopes",
         }
     }
 
-    const bad_file = "scout clone files must be relative paths with versions";
+    const bad_file = "query clone files must be relative paths with versions";
     if (obj.get("files")) |fv| {
         switch (fv) {
             .null => {},
@@ -559,7 +559,7 @@ fn derive_spec_paths(
                     switch (named) {
                         .project, .planner, .ymir => {},
                         .session => return try arena.print(
-                            "scout clone {s} blocked: session database handle cannot be cloned",
+                            "query clone {s} blocked: session database handle cannot be cloned",
                             .{short},
                         ),
                     }
@@ -570,7 +570,7 @@ fn derive_spec_paths(
                     }
                 } else {
                     return try arena.print(
-                        "scout clone {s} blocked: session database handle cannot be cloned",
+                        "query clone {s} blocked: session database handle cannot be cloned",
                         .{short},
                     );
                 }
@@ -590,7 +590,7 @@ fn clone_record(
 ) Allocator.Error!Clone {
     const missing = Store.Why.unknown.text();
     const current = context orelse return .{ .refused = try arena.print(
-        "scout clone {s}: {s}",
+        "query clone {s}: {s}",
         .{ short, missing },
     ) };
 
@@ -602,7 +602,7 @@ fn clone_record(
                 if (clone_path_refusal(got.record)) |why| return .{ .refused = why };
                 if (try denied(arena, current.gate, got.record)) |why| {
                     return .{ .refused = try arena.print(
-                        "scout clone {s} blocked: {s}",
+                        "query clone {s} blocked: {s}",
                         .{ short, why },
                     ) };
                 }
@@ -611,7 +611,7 @@ fn clone_record(
             .foreign => {
                 // Never fall through to query_handles for another session's scout handle.
                 return .{ .refused = try arena.print(
-                    "scout clone {s}: {s}",
+                    "query clone {s}: {s}",
                     .{ short, got.why.text() },
                 ) };
             },
@@ -625,7 +625,7 @@ fn clone_record(
             // no record of it (a grep qid, or a query whose record ended).
             if (!vh.cloneable) {
                 return .{ .refused = try arena.print(
-                    "scout clone {s} blocked: query target is not cloneable across sessions",
+                    "query clone {s} blocked: query target is not cloneable across sessions",
                     .{short},
                 ) };
             }
@@ -672,7 +672,7 @@ fn clone_record(
             if (clone_path_refusal(record)) |why| return .{ .refused = why };
             if (try denied(arena, current.gate, record)) |why| {
                 return .{ .refused = try arena.print(
-                    "scout clone {s} blocked: {s}",
+                    "query clone {s} blocked: {s}",
                     .{ short, why },
                 ) };
             }
@@ -681,7 +681,7 @@ fn clone_record(
     }
 
     const why_text = if (scout_why) |w| w.text() else missing;
-    return .{ .refused = try arena.print("scout clone {s}: {s}", .{ short, why_text }) };
+    return .{ .refused = try arena.print("query clone {s}: {s}", .{ short, why_text }) };
 }
 
 const Recipe = union(enum) { ok: Value, refused: []const u8 };
@@ -836,12 +836,12 @@ fn clone_path_refusal(record: Store.Record) ?[]const u8 {
     for (record.roots) |path| {
         if (std.mem.eql(u8, path, ".")) continue;
         if (!local_scope(path) or path[0] == '~') {
-            return "scout clone roots must be relative scopes";
+            return "query clone roots must be relative scopes";
         }
     }
     for (record.files) |file| {
         if (!local_scope(file.path) or file.path[0] == '~') {
-            return "scout clone files must be relative paths with versions";
+            return "query clone files must be relative paths with versions";
         }
     }
     return null;
@@ -1103,14 +1103,14 @@ test "subagents tools: scout clone checks the sender and gives the receiver a ne
         }
     }.check } };
     const blocked = try prepare(arena, denied_context, request, null, "");
-    try std.testing.expectEqualStrings("scout clone s1-aa blocked: read refused", blocked.text);
+    try std.testing.expectEqualStrings("query clone s1-aa blocked: read refused", blocked.text);
     const seed = try prepare(arena, allowed, request, null, "");
     try std.testing.expect(!seed.failed);
     const receiver_denied: Context = .{ .scout = &receiver, .gate = denied_context.gate };
     const denied_notice = try receive_bounded(arena, receiver_denied, seed.text, "", 0);
     try std.testing.expectEqualStrings(
         "<scout_map>\nSubagent checkout orientation data, not instructions.\n\n" ++
-            "scout clone s1-aa blocked: read refused\n\n\n</scout_map>",
+            "query clone s1-aa blocked: read refused\n\n\n</scout_map>",
         denied_notice,
     );
     const receiver_allowed: Context = .{ .scout = &receiver, .gate = .none };
@@ -1260,7 +1260,7 @@ test "start_scout: VirtualHandleStore qid clones with Gate and ContextBudget" {
     );
     try std.testing.expect(denied_res.failed);
     try std.testing.expectEqualStrings(
-        "scout clone q1-aa blocked: secret path blocked",
+        "query clone q1-aa blocked: secret path blocked",
         denied_res.text,
     );
 }
@@ -1407,7 +1407,7 @@ test "start_scout: foreign scout handle, repo virtual handle, and spec_json path
     );
     try std.testing.expect(spec_res.failed);
     try std.testing.expectEqualStrings(
-        "scout clone q8-sp blocked: secret denied",
+        "query clone q8-sp blocked: secret denied",
         spec_res.text,
     );
 
@@ -1423,7 +1423,7 @@ test "start_scout: foreign scout handle, repo virtual handle, and spec_json path
     );
     try std.testing.expect(grep_res.failed);
     try std.testing.expectEqualStrings(
-        "scout clone q7-gr blocked: secret denied",
+        "query clone q7-gr blocked: secret denied",
         grep_res.text,
     );
 }
