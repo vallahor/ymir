@@ -1932,7 +1932,7 @@ pub fn LiveResize(comptime Screen: type) type {
         renderer: *Renderer,
         ctx: *ymui.Context,
         screen: *Screen,
-        /// True while the watch draws: no frame starts inside that frame.
+        err_out: ?*std.Io.Writer = null,
         drawing: bool = false,
 
         pub fn filter(_: *const Live) c.SDL_EventFilter {
@@ -1970,12 +1970,23 @@ pub fn LiveResize(comptime Screen: type) type {
                 log.warn("live resize: {t}", .{err});
                 return true;
             };
-            _ = r.draw(live.ctx, live.screen, null, .input) catch |err| {
-                log.warn("live resize frame: {t}", .{err});
+            _ = r.draw(live.ctx, live.screen, null, .input) catch |err| switch (err) {
+                error.LayoutFailed => {
+                    _ = recover_layout(r, live.ctx, live.err_out);
+                    r.event_list.clear();
+                },
+                else => log.warn("live resize frame: {t}", .{err}),
             };
             return true;
         }
     };
+}
+
+fn recover_layout(r: *Renderer, ctx: *ymui.Context, err_out: ?*std.Io.Writer) bool {
+    if (err_out) |out| return ctx.recover_layout_error(r.gpa, out);
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(r.io, &stderr_buffer);
+    return ctx.recover_layout_error(r.gpa, &stderr.interface);
 }
 
 pub fn run(
@@ -1984,6 +1995,7 @@ pub fn run(
     screen: anytype,
     frames_max: ?u32,
     report: ?*frame_stats.Report,
+    err_out: ?*std.Io.Writer,
 ) !exit_report.QuitReason {
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     var frames: u32 = 0;
@@ -1991,13 +2003,25 @@ pub fn run(
     while (true) {
         if (r.quit_request) |request| return exit_report.of_request(request);
         const pending: pacing.Pending = if (frames_max != null) .now else .none;
-        if (r.frame_delay(schedule, pending) == 0) {
+        if (r.frame_delay(schedule, pending) == 0) drew: {
             const reason: frame_stats.Reason = if (frames == 0)
                 .initial
             else if (frames_max != null)
                 .forced
             else if (schedule.input) .input else .deadline;
-            const frame = try r.draw(ctx, screen, report, reason);
+            const frame = r.draw(ctx, screen, report, reason) catch |err| switch (err) {
+                error.LayoutFailed => {
+                    const grew = recover_layout(r, ctx, err_out);
+                    r.event_list.clear();
+                    schedule = if (grew) .{ .input = true } else .{};
+                    frames += 1;
+                    if (frames_max) |limit| {
+                        if (frames >= limit) return .frames_max;
+                    }
+                    break :drew;
+                },
+                else => |other| return other,
+            };
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {

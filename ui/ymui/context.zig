@@ -43,10 +43,25 @@ const Key = id_file.Key;
 const SourceLocation = std.lang.SourceLocation;
 const legacy_ids = @import("legacy_ids.zig");
 
+/// Clay's default element / hashmap / render-command capacity.
+pub const CLAY_ELEMENTS_DEFAULT: u32 = 8192;
+/// Bounded maximum Clay element capacity when recovering from capacity errors (~40 MiB arena).
+pub const CLAY_ELEMENTS_MAX: u32 = 65536;
+/// Clay's default persistent text-measurement word cache capacity.
+pub const CLAY_MEASURE_WORDS_DEFAULT: u32 = 16384;
+/// Bounded maximum Clay text-measurement word cache capacity (~2.6 MiB words buffer).
+pub const CLAY_MEASURE_WORDS_MAX: u32 = 131072;
+/// Longest Clay error text kept for layout error reporting.
+pub const CLAY_ERROR_TEXT_MAX: usize = 512;
+
 pub const Options = struct {
-    /// Elements and texts of one frame (Clay's own limit is 8192).
+    /// Elements and texts of one frame (bounded by `clay_elements_max`).
     elements_max: u32 = 4096,
     commands_max: u32 = 8192,
+    /// Clay's internal element / hashmap / render-command capacity; grows up to `CLAY_ELEMENTS_MAX`.
+    clay_elements_max: u32 = CLAY_ELEMENTS_DEFAULT,
+    /// Clay's persistent measured-word cache capacity; grows up to `CLAY_MEASURE_WORDS_MAX`.
+    clay_measure_words_max: u32 = CLAY_MEASURE_WORDS_DEFAULT,
     events_max: u32 = 4096,
     /// The frame's text: the events' text and the texts of the elements.
     text_bytes_max: u32 = 1 << 20,
@@ -358,8 +373,13 @@ pub const Context = struct {
     clipboard: Clipboard = .unavailable,
     clay_memory: []align(64) u8,
     clay_context: *clay.Context,
+    clay_elements_max: u32,
+    clay_measure_words_max: u32,
     clay_error: ?clay.ErrorType = null,
     clay_error_count: u32 = 0,
+    clay_error_text_buf: [CLAY_ERROR_TEXT_MAX]u8 = undefined,
+    clay_error_text_len: u16 = 0,
+    clay_error_logged: std.EnumSet(clay.ErrorType) = .empty,
 
     metrics: Metrics = .cells(0, 0),
     measure: ?MeasureText = null,
@@ -496,13 +516,20 @@ pub const Context = struct {
     };
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
-        assert(options.elements_max <= 8192);
+        assert(options.clay_elements_max > 0 and options.clay_elements_max <= CLAY_ELEMENTS_MAX);
+        assert(options.elements_max <= options.clay_elements_max);
+        assert(options.clay_measure_words_max >= 32 and
+            options.clay_measure_words_max <= CLAY_MEASURE_WORDS_MAX);
+        assert(options.clay_measure_words_max / 32 <= options.clay_elements_max);
         assert(options.depth_max > 0);
         const ctx = try gpa.create(Context);
         errdefer gpa.destroy(ctx);
         // A clip record for each element of the last frame and of this one.
         const clips_max: i32 = @intCast(2 * options.elements_max);
-        const clay_bytes = clay.Clay_MinMemorySize() + clay.ymui_clay_clips_bytes(clips_max);
+        const clay_bytes = clay.ymui_clay_min_memory_size(
+            @intCast(options.clay_elements_max),
+            @intCast(options.clay_measure_words_max),
+        ) + clay.ymui_clay_clips_bytes(clips_max);
         const clay_memory = try gpa.alignedAlloc(u8, .@"64", clay_bytes);
         errdefer gpa.free(clay_memory);
         var events: std.ArrayList(Event) = try .initCapacity(gpa, options.events_max);
@@ -550,13 +577,23 @@ pub const Context = struct {
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
         ctx.clay_error_count = 0;
+        ctx.clay_error_text_len = 0;
         const arena = clay.Clay_CreateArenaWithCapacityAndMemory(clay_memory.len, clay_memory.ptr);
         const previous = clay.Clay_GetCurrentContext();
-        const clay_context = clay.Clay_Initialize(arena, .{}, .{
-            .error_handler_function = on_clay_error,
-            .user_data = ctx,
-        }) orelse return error.OutOfMemory;
-        if (!clay.ymui_clay_clips_capacity(clips_max)) return error.OutOfMemory;
+        const clay_context = clay.ymui_clay_initialize(
+            arena,
+            .{},
+            .{
+                .error_handler_function = on_clay_error,
+                .user_data = ctx,
+            },
+            @intCast(options.clay_elements_max),
+            @intCast(options.clay_measure_words_max),
+        ) orelse return error.OutOfMemory;
+        if (!clay.ymui_clay_clips_capacity(clips_max)) {
+            if (previous != null) clay.Clay_SetCurrentContext(previous);
+            return error.OutOfMemory;
+        }
         // Clay makes the new context current; the caller's current one stays.
         if (previous != null) clay.Clay_SetCurrentContext(previous);
         ctx.* = .{
@@ -564,6 +601,8 @@ pub const Context = struct {
             .views = views,
             .clay_memory = clay_memory,
             .clay_context = clay_context,
+            .clay_elements_max = options.clay_elements_max,
+            .clay_measure_words_max = options.clay_measure_words_max,
             .events = events,
             .text = text,
             .data = data,
@@ -1370,6 +1409,106 @@ pub const Context = struct {
         tips.clear_state(&ctx.tooltip_state);
     }
 
+    /// Text of the first Clay error recorded during the last frame.
+    pub fn clay_error_text(ctx: *const Context) []const u8 {
+        return ctx.clay_error_text_buf[0..ctx.clay_error_text_len];
+    }
+
+    /// Reports a Clay layout error once per error kind to `err_out`, and grows Clay capacity
+    /// (bounded by `CLAY_ELEMENTS_MAX` and `CLAY_MEASURE_WORDS_MAX`) when the error is a
+    /// capacity error. Returns true when capacity grew so the caller can retry on the next frame.
+    pub fn recover_layout_error(
+        ctx: *Context,
+        gpa: std.mem.Allocator,
+        err_out: *std.Io.Writer,
+    ) bool {
+        assert(!ctx.in_frame);
+        const kind = ctx.clay_error orelse return false;
+        if (!ctx.clay_error_logged.contains(kind)) {
+            ctx.clay_error_logged.insert(kind);
+            err_out.print(
+                "ymir: layout error: {t}: {s}\n",
+                .{ kind, ctx.clay_error_text() },
+            ) catch {};
+            err_out.flush() catch {};
+        }
+        if (!is_capacity_error(kind)) return false;
+
+        var new_elements = ctx.clay_elements_max;
+        var new_words = ctx.clay_measure_words_max;
+        switch (kind) {
+            .text_measurement_capacity_exceeded => {
+                if (ctx.clay_measure_words_max >= CLAY_MEASURE_WORDS_MAX) return false;
+                new_words = @min(ctx.clay_measure_words_max * 2, CLAY_MEASURE_WORDS_MAX);
+                new_elements = @max(new_elements, new_words / 32);
+            },
+            .arena_capacity_exceeded,
+            .elements_capacity_exceeded,
+            .hash_map_capacity_exceeded,
+            => {
+                if (ctx.clay_elements_max >= CLAY_ELEMENTS_MAX) return false;
+                new_elements = @min(ctx.clay_elements_max * 2, CLAY_ELEMENTS_MAX);
+                new_words = @min(
+                    @max(ctx.clay_measure_words_max, new_elements * 2),
+                    CLAY_MEASURE_WORDS_MAX,
+                );
+            },
+            else => unreachable,
+        }
+        return ctx.grow_clay(gpa, new_elements, new_words);
+    }
+
+    fn grow_clay(
+        ctx: *Context,
+        gpa: std.mem.Allocator,
+        new_elements: u32,
+        new_words: u32,
+    ) bool {
+        const new_commands_max = @max(ctx.options.commands_max, new_elements);
+        if (new_commands_max > ctx.options.commands_max) {
+            ctx.commands.ensureTotalCapacity(gpa, new_commands_max) catch return false;
+        }
+        const clips_max: i32 = @intCast(@max(2 * ctx.options.elements_max, new_elements));
+        const clay_bytes = clay.ymui_clay_min_memory_size(
+            @intCast(new_elements),
+            @intCast(new_words),
+        ) + clay.ymui_clay_clips_bytes(clips_max);
+        const new_memory = gpa.alignedAlloc(u8, .@"64", clay_bytes) catch return false;
+
+        const previous = clay.Clay_GetCurrentContext();
+        const was_current = previous == ctx.clay_context;
+        const arena = clay.Clay_CreateArenaWithCapacityAndMemory(new_memory.len, new_memory.ptr);
+        const new_clay_context = clay.ymui_clay_initialize(
+            arena,
+            .{},
+            .{
+                .error_handler_function = on_clay_error,
+                .user_data = ctx,
+            },
+            @intCast(new_elements),
+            @intCast(new_words),
+        ) orelse {
+            if (previous != null) clay.Clay_SetCurrentContext(previous);
+            gpa.free(new_memory);
+            return false;
+        };
+        if (!clay.ymui_clay_clips_capacity(clips_max)) {
+            if (previous != null) clay.Clay_SetCurrentContext(previous);
+            gpa.free(new_memory);
+            return false;
+        }
+        if (!was_current) clay.Clay_SetCurrentContext(previous);
+
+        gpa.free(ctx.clay_memory);
+        ctx.clay_memory = new_memory;
+        ctx.clay_context = new_clay_context;
+        ctx.clay_elements_max = new_elements;
+        ctx.clay_measure_words_max = new_words;
+        ctx.options.commands_max = new_commands_max;
+        ctx.motion_scope = .all;
+        return true;
+    }
+
     fn span_of(ctx: *const Context, slice: clay.StringSlice) Span {
         if (slice.length == 0) return .empty;
         const base = @intFromPtr(ctx.text.items.ptr);
@@ -1379,6 +1518,24 @@ pub const Context = struct {
         return .{ .start = @intCast(start), .len = @intCast(len) };
     }
 };
+
+/// True when a Clay error comes from an internal arena, element, hashmap, or text cache limit.
+pub fn is_capacity_error(kind: clay.ErrorType) bool {
+    return switch (kind) {
+        .arena_capacity_exceeded,
+        .elements_capacity_exceeded,
+        .text_measurement_capacity_exceeded,
+        .hash_map_capacity_exceeded,
+        => true,
+        .text_measurement_function_not_provided,
+        .duplicate_id,
+        .floating_container_parent_not_found,
+        .percentage_over_1,
+        .internal_error,
+        .unbalanced_open_close,
+        => false,
+    };
+}
 
 fn encode(index: DataIndex) ?*anyopaque {
     return @ptrFromInt(@as(usize, @backingInt(index)) + 1);
@@ -1392,10 +1549,15 @@ fn decode(pointer: ?*anyopaque) DataIndex {
 
 fn on_clay_error(error_data: clay.ErrorData) callconv(.c) void {
     const ctx: *Context = @ptrCast(@alignCast(error_data.user_data.?));
-    if (ctx.clay_error == null) ctx.clay_error = error_data.error_type;
-    ctx.clay_error_count += 1;
     const text = error_data.error_text;
     const bytes = if (text.chars) |chars| chars[0..@intCast(text.length)] else "";
+    if (ctx.clay_error == null) {
+        ctx.clay_error = error_data.error_type;
+        const len = @min(bytes.len, ctx.clay_error_text_buf.len);
+        @memcpy(ctx.clay_error_text_buf[0..len], bytes[0..len]);
+        ctx.clay_error_text_len = @intCast(len);
+    }
+    ctx.clay_error_count += 1;
     log.debug("clay: {t}: {s}", .{ error_data.error_type, bytes });
 }
 
@@ -1471,6 +1633,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.wake_at_ms = null;
     ctx.clay_error = null;
     ctx.clay_error_count = 0;
+    ctx.clay_error_text_len = 0;
     ctx.tabs.begin_frame();
     ctx.window.begin_frame();
     ctx.pointer_focus.clearRetainingCapacity();

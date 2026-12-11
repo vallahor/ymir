@@ -587,6 +587,7 @@ const Runner = struct {
     gpa: Allocator,
     io: std.Io,
     out: *Writer,
+    err_out: ?*Writer = null,
     script: *const Script,
     screen: *Screen,
     ctx: *ymui.Context,
@@ -1800,7 +1801,20 @@ const Runner = struct {
         } else if (runner.options.fixture) |path| {
             session_path.find(runner.app, runner.io, .{ .fixture = path });
         }
-        const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
+        const frame = ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app) catch |err| switch (err) {
+            error.LayoutFailed => {
+                const grew = if (runner.err_out) |out|
+                    runner.ctx.recover_layout_error(runner.gpa, out)
+                else blk: {
+                    var buf: [1024]u8 = undefined;
+                    var stderr = std.Io.File.stderr().writer(runner.io, &buf);
+                    break :blk runner.ctx.recover_layout_error(runner.gpa, &stderr.interface);
+                };
+                runner.screen.event_list.clear();
+                return grew or host_changed;
+            },
+            else => |other| return other,
+        };
         if (@import("skill_install.zig").perform(
             runner.app,
             runner.io,
@@ -4092,6 +4106,7 @@ pub fn run(
         .gpa = gpa,
         .io = io,
         .out = out,
+        .err_out = err_out,
         .script = &script,
         .screen = &screen,
         .ctx = ctx,

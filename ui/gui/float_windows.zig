@@ -156,6 +156,7 @@ pub fn draw(
     app: *App,
     main_ctx: *const ymui.Context,
     changed: bool,
+    err_out: *std.Io.Writer,
 ) !bool {
     var main_due = false;
     for (windows.slots, 0..) |maybe_item, number| {
@@ -172,7 +173,15 @@ pub fn draw(
         renderer.fonts.set_interface_size(app.ui_font);
         renderer.fonts.set_code_size(app.code_font);
         var screen = app.float_screen(@intCast(number));
-        const frame = try ymui.renderer.run_frame(item.ctx, renderer, &screen);
+        const frame = ymui.renderer.run_frame(item.ctx, renderer, &screen) catch |err| switch (err) {
+            error.LayoutFailed => {
+                const grew = item.ctx.recover_layout_error(renderer.gpa, err_out);
+                renderer.event_list.clear();
+                item.schedule = if (grew) .{ .input = true } else .{};
+                continue;
+            },
+            else => |other| return other,
+        };
         item.schedule = .after_frame(&frame, renderer.now_ms());
         if (app.take_dock_redraw() or app.intent != .none) main_due = true;
     }

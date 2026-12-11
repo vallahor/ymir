@@ -265,6 +265,16 @@ pub const MeasureTextFunction = *const fn (
 ) callconv(.c) Dimensions;
 
 pub extern fn Clay_MinMemorySize() u32;
+/// Minimum arena bytes for a Clay context with explicit element and text-word limits.
+pub extern fn ymui_clay_min_memory_size(max_elements: i32, max_measure_words: i32) usize;
+/// Initializes a Clay context with explicit limits without leaking global defaults.
+pub extern fn ymui_clay_initialize(
+    arena: Arena,
+    layout_dimensions: Dimensions,
+    error_handler: ErrorHandler,
+    max_elements: i32,
+    max_measure_words: i32,
+) ?*Context;
 /// The arena bytes that `ymui_clay_clips_capacity` takes for `capacity` clip records.
 pub extern fn ymui_clay_clips_bytes(capacity: i32) usize;
 /// Replaces Clay's 100 clip records of the current context; false if the arena is short.

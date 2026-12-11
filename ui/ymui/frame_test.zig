@@ -658,3 +658,96 @@ test "ymui frame: clip elements of a full page and of a changed page lay out" {
     _ = try renderer.run_frame(ctx, &t, ClipRows{ .first = 0, .count = 300 });
     try std.testing.expectEqual(0, ctx.clay_error_count);
 }
+
+test "ymui frame: hashmap capacity overflow grows bounded clay capacity and recovers" {
+    const ManyKeys = struct {
+        base: u32,
+        count: u32,
+
+        pub fn run(self: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+            for (self.base..self.base + self.count) |key| {
+                _ = try element.box_begin(ctx, @src(), .{
+                    .key = .{ .number = key },
+                    .width = .{ .fixed = 1 },
+                    .height = .{ .fixed = 1 },
+                });
+                element.box_end(ctx);
+            }
+            element.box_end(ctx);
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{
+        .elements_max = 128,
+        .clay_elements_max = 128,
+        .clay_measure_words_max = 256,
+    });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 40));
+    defer t.deinit();
+
+    // Frame 1 inserts 80 ids; frame 2 inserts 80 different ids before Clay prunes frame 1,
+    // overflowing the 128-slot Clay hashmap.
+    _ = try renderer.run_frame(ctx, &t, ManyKeys{ .base = 0, .count = 80 });
+    try std.testing.expectError(
+        error.LayoutFailed,
+        renderer.run_frame(ctx, &t, ManyKeys{ .base = 1000, .count = 80 }),
+    );
+    try std.testing.expectEqual(.hash_map_capacity_exceeded, ctx.clay_error.?);
+
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+    try std.testing.expect(ctx.recover_layout_error(gpa, &err_writer));
+    try std.testing.expectEqual(@as(u32, 256), ctx.clay_elements_max);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        err_writer.buffered(),
+        "ymir: layout error: hash_map_capacity_exceeded: ",
+    ));
+
+    // Retrying the same frame succeeds with the grown Clay context.
+    _ = try renderer.run_frame(ctx, &t, ManyKeys{ .base = 1000, .count = 80 });
+    try std.testing.expectEqual(0, ctx.clay_error_count);
+}
+
+test "ymui frame: non-capacity clay errors do not grow capacity and log once per kind" {
+    const BadPercent = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .{ .percent = 1.5 } });
+            element.box_end(ctx);
+        }
+    };
+    const DupId = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            const dup = try ctx.make_id(@src(), .none);
+            try ctx.open(dup, .{}, .{});
+            ctx.close();
+            try ctx.open(dup, .{}, .{});
+            ctx.close();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var err_buf: [2048]u8 = undefined;
+    var err_writer: std.Io.Writer = .fixed(&err_buf);
+
+    for (0..2) |_| {
+        try std.testing.expectError(error.LayoutFailed, renderer.run_frame(ctx, &t, BadPercent{}));
+        try std.testing.expect(!ctx.recover_layout_error(gpa, &err_writer));
+    }
+    for (0..2) |_| {
+        try std.testing.expectError(error.LayoutFailed, renderer.run_frame(ctx, &t, DupId{}));
+        try std.testing.expect(!ctx.recover_layout_error(gpa, &err_writer));
+    }
+
+    try std.testing.expectEqual(context.CLAY_ELEMENTS_DEFAULT, ctx.clay_elements_max);
+    try std.testing.expectEqual(context.CLAY_MEASURE_WORDS_DEFAULT, ctx.clay_measure_words_max);
+    const logged = err_writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, logged, "ymir: layout error: percentage_over_1: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "ymir: layout error: duplicate_id: ") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, logged, "\n"));
+}
