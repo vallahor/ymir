@@ -1827,6 +1827,42 @@ test "guide: C7 after a passing check when no edit is pending, once a session; a
         "if r.ok then text(tests{packages={\"src\"}}) end", line);
 }
 
+test "guide: C7 is held while the plan has an open edit step and comes after the last one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    try gc_fixture(&tmp, true);
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const pieces: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
+    var context = gc_context(cwd, pieces);
+    context.plan = 7;
+    context.edit_steps = 2;
+    const verifies = "Next, one call that verifies";
+    var guide = gc_guide(pieces);
+    defer guide.deinit();
+    var line = try gc_batch(&guide, arena, context, &.{GC_EDIT});
+    try testing.expect(has(line, verifies));
+    try guide.phase.set(&guide.phase.done_call, "tests{packages={\"src\"}, names={\"test_x\"}}");
+    // The check passed in the first of two edit steps: the next step edits again.
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expect(guide.phase.signal == .compile_pass and has(line, verifies) and
+        !has(line, GC_C7));
+    // The first step ended; the check passed in the second, which is open.
+    context.edit_steps = 1;
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expect(guide.phase.signal == .compile_pass and !has(line, GC_C7));
+    // The last edit step ended: the held C7 comes with the next pass.
+    context.edit_steps = 0;
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expectEqualStrings("Changed since the last verification: src/a.odin. " ++ GC_C7 ++
+        "\nlocal r = tests{packages={\"src\"}, names={\"test_x\"}}\ntext(r)\n" ++
+        "if r.ok then text(tests{packages={\"src\"}}) end", line);
+    line = try gc_batch(&guide, arena, context, &.{try gc_check(arena, 0)});
+    try testing.expect(!has(line, GC_C7));
+}
+
 test "guide: C9 when every changed file is a test file and no tests ran; once; with expect only" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

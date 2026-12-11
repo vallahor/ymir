@@ -115,6 +115,19 @@ pub const Plan = struct {
     }
 };
 
+/// What the open plan of a session still holds for the guide.
+pub const Work = union(enum) {
+    /// The session has no open plan.
+    none,
+    open: Open,
+
+    pub const Open = struct {
+        plan: i64,
+        /// The steps that have not ended and whose kind edits code.
+        edit_steps: u32,
+    };
+};
+
 /// Why a planner write was refused: shown to the agent as text by the tool layer.
 pub const Refusal = enum {
     no_plan,
@@ -433,6 +446,41 @@ fn step_has_kind(db: Db) Error!bool {
     );
     defer statement.finalize();
     return statement.step();
+}
+
+/// The newest open plan of `session` and the count of its open steps that edit code.
+pub fn open_work(db: Db, session: []const u8) Error!Work {
+    const id = id: {
+        var statement = try db.prepare(
+            "SELECT id FROM plan WHERE session = ?1 AND state = ?2 ORDER BY id DESC LIMIT 1",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, session);
+        try statement.bind_int(2, @backingInt(PlanState.open));
+        if (!try statement.step()) return .none;
+        break :id statement.column_int(0);
+    };
+    var edit_steps: u32 = 0;
+    // A store from before the step kind names no step that edits.
+    if (try step_has_kind(db)) {
+        var statement = try db.prepare("SELECT state, kind FROM step WHERE plan = ?1 LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_int(1, id);
+        try statement.bind_int(2, PLAN_STEPS_MAX);
+        while (try statement.step()) {
+            const state = std.enums.fromInt(StepState, statement.column_int(0)) orelse
+                return error.Mismatch;
+            const raw = statement.column_text(1);
+            if (raw.len == 0 or ended(state)) continue;
+            const kind = TaskKind.parse(raw) catch return error.Mismatch;
+            switch (kind) {
+                .code, .fix => edit_steps += 1,
+                .review, .investigate, .design, .docs, .integrate, .eval, .summarize => {},
+            }
+        }
+    }
+    assert(edit_steps <= PLAN_STEPS_MAX);
+    return .{ .open = .{ .plan = id, .edit_steps = edit_steps } };
 }
 
 /// Reads plan `id` with its steps, criteria and needs into `arena`; null when there is none.

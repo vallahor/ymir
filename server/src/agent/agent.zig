@@ -3935,11 +3935,20 @@ fn prepare_finished_batch(
     const texts = try arena.alloc([]const u8, count_calls);
     for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
     const guide_schemas = native.tools.schemas();
+    const plan_work = native.notes.vtable.plan_work(native.notes.context);
     const context: Guide.Context = .{
         .schemas = guide_schemas,
         .io = native.io,
         .cwd = native.config.parts.cwd,
         .tools = native.tools,
+        .plan = switch (plan_work) {
+            .none => 0,
+            .open => |open| open.plan,
+        },
+        .edit_steps = switch (plan_work) {
+            .none => 0,
+            .open => |open| open.edit_steps,
+        },
         .answer = answer.items,
         .revert = offers_revert(guide_schemas),
         .results = texts,

@@ -1249,6 +1249,107 @@ test "agent core: two sessions on one fake provider both finish a turn" {
     try testing.expectEqual(@as(u32, 2), h.server.accepted);
 }
 
+/// Tools whose `check` passes. From the second check on, each check first ends the next open
+/// step of the plan, as the end of a subagent does between two batches of the session.
+const PlanStepTool = struct {
+    db: rewind_planner.Db,
+    plan: i64,
+    checks: u32 = 0,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        call: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const tool: *PlanStepTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, "check")) return .{ .text = "ran" };
+        tool.checks += 1;
+        if (tool.checks > 1) {
+            const ended = rewind_planner.set_step(
+                tool.db,
+                testing.allocator,
+                tool.plan,
+                tool.checks - 1,
+                .{ .state = .done },
+                20,
+            ) catch return .{ .text = "the step did not end", .is_error = true };
+            if (ended != .ok) return .{ .text = "the step did not end", .is_error = true };
+        }
+        return .{ .text = "clean" };
+    }
+};
+
+test "agent core: the guide holds C7 while the session's plan has an open edit step" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const C7 = comptime @import("guide_composite.zig").TEXT.get(.c7);
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var check: std.Io.Writer.Allocating = .init(gpa);
+    defer check.deinit();
+    try fake.write_script(
+        &check.writer,
+        .{ .tool_name = "check", .tool_args = "{\"paths\":[\"a.zig\"]}" },
+        false,
+    );
+    const replies = [_]fake.Reply{
+        .{ .recorded = EDIT_CALL },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .recorded = check.written() },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_test", .session = "s_test", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    const planner_db = coordination.planner_db;
+    const created = try rewind_planner.create(planner_db, "/p", "s_test", "Plan", "", &.{
+        .{ .title = "Add a", .kind = .code },
+        .{ .title = "Fix b", .kind = .fix },
+    }, 1);
+    if (created != .ok) return error.TestUnexpectedResult;
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .subagents = .init(gpa, io, clock.clock(), coordination.db, planner_db, "sup:s_test"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: PlanStepTool = .{ .db = planner_db, .plan = created.ok };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = PlanStepTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Add a and fix b" });
+    try pull(&h.native, &out, null);
+    const messages = h.native.history.items();
+    try testing.expectEqual(10, messages.len);
+    var results: [4][]const u8 = undefined;
+    for (&results, 1..) |*text, round|
+        text.* = messages[round * 2].blocks[0].tool_result.parts[0].text;
+    try testing.expect(std.mem.find(u8, results[0], "[ymir guide] Changed since the last " ++
+        "verification: a.zig") != null);
+    // The check passed with two edit steps open, then with one: the next step edits again.
+    try testing.expect(std.mem.find(u8, results[1], C7) == null);
+    try testing.expect(std.mem.find(u8, results[2], C7) == null);
+    // The last edit step ended before the third check.
+    try testing.expect(std.mem.find(u8, results[3], C7) != null);
+    try testing.expectEqual(3, tool.checks);
+    try h.finish();
+}
+
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
 const SteerTool = struct {
     sender: *@import("../runner/coordination.zig"),
