@@ -614,6 +614,83 @@ test "sidebar: session pin from the menu and the row button, and unpin" {
     try testing.expectEqual(0, pins.items.len);
 }
 
+/// A click as a hand makes it: the press and the release reach the app in two frames, and
+/// each frame settles. `Testing.click` puts both in one frame.
+fn click_apart(
+    t: *Testing,
+    ctx: *Context,
+    app: *App,
+    tag: []const u8,
+    button: ymui.event.MouseButton,
+) !void {
+    const at = try Testing.center_of(ctx, tag);
+    try t.push(.{ .motion = .{ .position = at } });
+    _ = try t.settle(ctx, app);
+    try t.push(.{ .mouse = .{ .button = button, .action = .press, .position = at } });
+    _ = try t.settle(ctx, app);
+    try t.push(.{ .mouse = .{ .button = button, .action = .release, .position = at } });
+    _ = try t.settle(ctx, app);
+}
+
+/// Hover the row with `row_tag`: its pin button is drawn inside the row. Then the press gives
+/// the button the capture, so the row is not hovered; the button stays until the release.
+fn pin_apart(t: *Testing, ctx: *Context, app: *App, row_tag: []const u8) !void {
+    try t.move_to(ctx, row_tag);
+    _ = try t.settle(ctx, app);
+    const row = try box_of(ctx, row_tag);
+    const button = try box_of(ctx, "session_pin");
+    try testing.expect(button.x >= row.x and button.x + button.width <= row.x + row.width);
+    try testing.expect(button.y >= row.y and button.y + button.height <= row.y + row.height);
+    const at = try Testing.center_of(ctx, "session_pin");
+    try t.push(.{ .motion = .{ .position = at } });
+    _ = try t.settle(ctx, app);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = at } });
+    _ = try t.settle(ctx, app);
+    try testing.expectEqual(row, try box_of(ctx, row_tag));
+    try testing.expectEqual(button, try box_of(ctx, "session_pin"));
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = at } });
+    _ = try t.settle(ctx, app);
+}
+
+fn unpin_apart(width: f32) !void {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = width, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const pins = &app.ui_state.pinned_sessions;
+    try testing.expect(pinned_row(&app, 0));
+    // The pin button of the pinned s_pin: it goes back to its project.
+    try pin_apart(&t, ctx, &app, "session_0");
+    try testing.expect(!pinned_row(&app, 0));
+    try testing.expect(!pin_state.is_pinned(pins.items, "s_pin"));
+    // The same button pins it again.
+    try pin_apart(&t, ctx, &app, "session_0");
+    try testing.expect(pinned_row(&app, 0));
+    try testing.expect(pin_state.is_pinned(pins.items, "s_pin"));
+    // The menu of the pinned row says Unpin, and its click unpins.
+    try click_apart(&t, ctx, &app, "session_0", .right);
+    try testing.expect(app.side.ctx_menu.open);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "\"Unpin\"") != null);
+    try t.push(.{ .motion = .{ .position = .{ .x = width - 20, .y = 880 } } });
+    _ = try t.settle(ctx, &app);
+    try click_apart(&t, ctx, &app, "session_pin", .left);
+    try testing.expect(!pinned_row(&app, 0));
+    // The GUI state saves this list as it is (ui/gui/state_bridge.zig capture).
+    try testing.expectEqual(0, pins.items.len);
+}
+
+// The user could not unpin a session: the row's pin button is drawn while the row is hovered,
+// and a press moves the capture to the button, so the row was not hovered in the next frame,
+// the button was gone and its release was lost.
+test "sidebar: a pinned row unpins by its button and its menu with the press and release apart" {
+    try unpin_apart(1000);
+    try unpin_apart(1400);
+}
+
 test "sidebar: Up and Down follow the drawn rows" {
     var app: App = undefined;
     try sections_app(&app);
