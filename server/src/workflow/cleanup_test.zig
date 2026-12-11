@@ -12,6 +12,7 @@ const run_summary = @import("../subagent/run_summary.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const requests = @import("../subagent/requests.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
+const commitments = @import("../subagent/commitments.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const retention = @import("../subagent/retention.zig");
 const lifetime = @import("../subagent/lifetime.zig");
@@ -1697,4 +1698,98 @@ test "run_summary: detached HEAD unmerged worktree and corrupt ledger fail close
     try testing.expect(path_exists(io, wt_path));
     var still_present = (try subagents_db.run_get(db, gpa, detached_id)).?;
     defer still_present.deinit(gpa);
+}
+
+test "workflow cleanup: merged child names unowned open commitments and stays unchanged when none" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    const c1 = "yw_child_cm_none";
+    const wt1 = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", c1 });
+    const br1 = "ymir/yw_child_cm_none";
+    try make_worktree_commit(io, gpa, root, wt1, br1, "c1.txt", "one\n");
+    try git_run(io, gpa, root, &.{ "merge", "--ff-only", br1 });
+
+    const c2 = "yw_child_cm_some";
+    const wt2 = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", c2 });
+    const br2 = "ymir/yw_child_cm_some";
+    try make_worktree_commit(io, gpa, root, wt2, br2, "c2.txt", "two\n");
+    try git_run(io, gpa, root, &.{ "merge", "--ff-only", br2 });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf1 = "yw_wf_cm_none001";
+    const wf2 = "yw_wf_cm_some001";
+
+    try created_paths.record(db, c1, .worktree, wt1, 10_000);
+    try created_paths.record(db, c1, .branch, br1, 10_000);
+    var r1 = try make_child(c1, wf1, root, wt1, br1, .done);
+    defer r1.deinit(gpa);
+    try subagents_db.run_put(db, gpa, &r1, "session:s1", null);
+
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    // Case 1: no unowned open commitments -> CleanupResponse has no `text` field.
+    const code1 =
+        \\local a = cleanup{run="yw_child_cm_none"}
+        \\if not a.ok then error("c1 failed: " .. tostring(a.reason)) end
+        \\if a.text ~= nil then error("unexpected text: " .. tostring(a.text)) end
+        \\return "unchanged"
+    ;
+    const idx1 = try s.start(try make_workflow(wf1, "session:s1", "cm-none", root, code1));
+    try testing.expectEqual(run_module.State.done, s.actor.get(idx1).state);
+    const steps1 = try journal.journal_load(db, arena, wf1);
+    try testing.expectEqual(@as(usize, 1), steps1.len);
+    try testing.expect(std.mem.find(u8, steps1[0].result.?, "\"text\"") == null);
+
+    // Case 2: 2 unowned open commitments + 1 owned by c2 -> c2 response names the 2 unowned.
+    _ = try commitments.add(db, .{
+        .text = "Fix scroll gap",
+        .kind = .fix,
+        .source = .{ .decision = "queue.md" },
+    }, 20_000);
+    _ = try commitments.add(db, .{
+        .text = "Wire bench arm",
+        .kind = .bench,
+        .source = .{ .decision = "queue.md" },
+    }, 20_001);
+    _ = try commitments.add(db, .{
+        .text = "Child c2 task",
+        .kind = .feature,
+        .source = .{ .decision = "queue.md" },
+        .run = c2,
+    }, 20_002);
+
+    try created_paths.record(db, c2, .worktree, wt2, 20_010);
+    try created_paths.record(db, c2, .branch, br2, 20_010);
+    var r2 = try make_child(c2, wf2, root, wt2, br2, .done);
+    defer r2.deinit(gpa);
+    try subagents_db.run_put(db, gpa, &r2, "session:s1", null);
+
+    const code2 =
+        \\local b = cleanup{run="yw_child_cm_some"}
+        \\if not b.ok then error("c2 failed: " .. tostring(b.reason)) end
+        \\local want = "open unowned commitments (2): #1 Fix scroll gap, #2 Wire bench arm"
+        \\if b.text ~= want then error("got: " .. tostring(b.text)) end
+        \\return "listed"
+    ;
+    const idx2 = try s.start(try make_workflow(wf2, "session:s1", "cm-some", root, code2));
+    try testing.expectEqual(run_module.State.done, s.actor.get(idx2).state);
+    const steps2 = try journal.journal_load(db, arena, wf2);
+    try testing.expectEqual(@as(usize, 1), steps2.len);
+    try testing.expect(std.mem.find(
+        u8,
+        steps2[0].result.?,
+        "open unowned commitments (2): #1 Fix scroll gap, #2 Wire bench arm",
+    ) != null);
 }

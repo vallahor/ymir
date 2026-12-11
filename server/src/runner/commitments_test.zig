@@ -152,12 +152,13 @@ test "commitment verb: SPECS usage and returns texts are pinned" {
     try testing.expectEqualStrings(
         "commitment{add=TEXT, kind=KIND, source={...}, parts?, run?} or " ++
             "commitment{id=N, part?, state=STATE, ...} or commitment{check=true} or " ++
-            "commitment{file={{text=, kind=, source=}, ...}}",
+            "commitment{file=PATH | {{text=, kind=, source=}, ...}}",
         spec.usage,
     );
     try testing.expectEqualStrings(
-        "{id?, kind?, source?, state?, parts?, text, ids?, ok?, unowned_open?, " ++
-            "merged_unverified?, merged_unverified_parts?, open_requests?}",
+        "{id?, kind?, source?, state?, parts?, text, ids?, existing_ids?, " ++
+            "added?, skipped?, file?, ok?, unowned_open?, merged_unverified?, " ++
+            "merged_unverified_parts?, open_requests?}",
         spec.returns,
     );
 }
@@ -1490,4 +1491,195 @@ test "commitments S3: on_green_gate checks ancestry, parts guard and request clo
         commitments.StateTag.merged,
         std.meta.activeTag(got_mixed.parts[1].state),
     );
+}
+
+test "commitments S4: file=PATH imports queue markdown once and skips duplicates" {
+    var ws = testing.tmpDir(.{});
+    defer ws.cleanup();
+    const io = testing.io;
+    const root = try ws.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+
+    try ws.dir.createDirPath(io, ".ymir/local/runs");
+    const queue_rel = ".ymir/local/runs/queue-test.md";
+    const queue_v1 =
+        \\# Lane queue
+        \\
+        \\## Live
+        \\- Live note must not be imported when Queue section exists
+        \\
+        \\## Queue (test)
+        \\0a. HOOK-LOCK (user bug): fix provider hook deadlock
+        \\1. BENCH-SUITE: add micro benchmark run
+        \\- QUERY-DOC: update docs for query syntax
+        \\- [ ] Add queue import support
+        \\  with wrapped continuation line
+        \\- [x] Already finished item must be skipped
+        \\```
+        \\- Fenced code item must be skipped
+        \\```
+        \\
+        \\## State
+        \\- State note must not be imported
+        \\
+    ;
+    try ws.dir.writeFile(io, .{ .sub_path = queue_rel, .data = queue_v1 });
+    try ws.dir.writeFile(io, .{
+        .sub_path = "simple.md",
+        .data = "# Tasks\n- Remove dead helper\n2. Tune prompt copy\n",
+    });
+    try ws.dir.writeFile(io, .{
+        .sub_path = "empty.md",
+        .data = "# Empty\nJust prose, no list items.\n",
+    });
+
+    var f: Fixture = undefined;
+    try f.open_with_root(.main, false, root);
+    defer f.deinit();
+
+    const out1 = try f.run(
+        \\local r1 = commitment{file='.ymir/local/runs/queue-test.md'}
+        \\assert(r1.file == '.ymir/local/runs/queue-test.md', tostring(r1.file))
+        \\assert(r1.added == 4 and r1.skipped == 0, r1.text)
+        \\assert(#r1.ids == 4 and #r1.existing_ids == 0)
+        \\assert(r1.commitments[1].kind == 'fix', tostring(r1.commitments[1].kind))
+        \\assert(r1.commitments[1].source.decision == '.ymir/local/runs/queue-test.md')
+        \\assert(r1.commitments[2].kind == 'bench', tostring(r1.commitments[2].kind))
+        \\assert(r1.commitments[3].kind == 'text', tostring(r1.commitments[3].kind))
+        \\assert(r1.commitments[4].kind == 'feature', tostring(r1.commitments[4].kind))
+        \\assert(
+        \\  r1.commitments[4].text == 'Add queue import support with wrapped continuation line',
+        \\  r1.commitments[4].text
+        \\)
+        \\
+        \\-- Importing the exact same file again adds 0 and skips all 4.
+        \\local r2 = commitment{file='.ymir/local/runs/queue-test.md'}
+        \\assert(r2.added == 0 and r2.skipped == 4, r2.text)
+        \\assert(#r2.ids == 0 and #r2.existing_ids == 4)
+        \\
+        \\-- Relative dot-slash variant maps to the same canonical file key.
+        \\local r3 = commitment{file='./.ymir/local/runs/queue-test.md'}
+        \\assert(r3.added == 0 and r3.skipped == 4, r3.text)
+        \\
+        \\local q = query{from='commitments'}
+        \\assert(q.count == 4, 'expected 4 rows, got ' .. tostring(q.count))
+        \\
+        \\-- Own #1 so we verify moved items are still not re-imported.
+        \\commitment{id=r1.ids[1], state='owned', run='yw_owner1'}
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out1);
+
+    // Append one new item and re-import: only the new item is added; owned #1 stays owned.
+    const queue_updated =
+        \\# Lane queue
+        \\
+        \\## Queue (test)
+        \\1. HOOK-LOCK (user bug): fix provider hook deadlock
+        \\2. BENCH-SUITE: add micro benchmark run
+        \\- QUERY-DOC: update docs for query syntax
+        \\- [ ] Add queue import support with wrapped continuation line
+        \\- CLEANUP-OLD: remove unused cache
+        \\
+    ;
+    try ws.dir.writeFile(io, .{ .sub_path = queue_rel, .data = queue_updated });
+
+    const out2 = try f.run(
+        \\local r4 = commitment{file='.ymir/local/runs/queue-test.md'}
+        \\assert(r4.added == 1 and r4.skipped == 4, r4.text)
+        \\assert(r4.commitments[1].kind == 'cleanup', tostring(r4.commitments[1].kind))
+        \\
+        \\-- Simple file without a Queue heading imports all list items; kind override applies.
+        \\local rs = commitment{file='simple.md', kind='fix'}
+        \\assert(rs.added == 2 and rs.skipped == 0, rs.text)
+        \\assert(rs.commitments[1].kind == 'fix' and rs.commitments[2].kind == 'fix')
+        \\local rs2 = commitment{file='simple.md', kind='fix'}
+        \\assert(rs2.added == 0 and rs2.skipped == 2, rs2.text)
+        \\
+        \\-- Refusals: missing file, empty path, file with no items, invalid kind.
+        \\local ok_miss, msg_miss = pcall(commitment, {file='no-such-queue.md'})
+        \\assert(not ok_miss and msg_miss:find('cannot read file', 1, true) ~= nil, msg_miss)
+        \\local ok_blank, msg_blank = pcall(commitment, {file='   '})
+        \\assert(not ok_blank and msg_blank == 'commitment: file path must not be empty', msg_blank)
+        \\local ok_empty, msg_empty = pcall(commitment, {file='empty.md'})
+        \\assert(not ok_empty and msg_empty:find('no queue items found', 1, true) ~= nil, msg_empty)
+        \\local ok_kind, msg_kind = pcall(commitment, {file='simple.md', kind='nope'})
+        \\assert(not ok_kind and msg_kind:find('invalid kind', 1, true) ~= nil, msg_kind)
+        \\
+        \\local q = query{from='commitments', order='id'}
+        \\assert(q.count == 7, 'expected 7 rows, got ' .. tostring(q.count))
+        \\assert(q.rows[1].state_tag == 'owned', tostring(q.rows[1].state_tag))
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out2);
+}
+
+test "commitments S4: on_lane_merge lists unowned open items and stays empty when none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+
+    // 1. Owned lane merges with no unowned open commitments -> unowned_open empty, summary "".
+    const c_lane = (try commitments.add(pdb, .{
+        .text = "Owned lane work",
+        .kind = .feature,
+        .source = .{ .decision = "docs/lane.md" },
+        .run = "yw_m1",
+    }, 10)).ok;
+    const rep0 = try commitments.on_lane_merge(pdb, null, arena, "p1", "yw_m1", "sha1", 20);
+    try testing.expectEqual(@as(usize, 1), rep0.merged_commitments.len);
+    try testing.expectEqual(c_lane, rep0.merged_commitments[0]);
+    try testing.expectEqual(@as(usize, 0), rep0.unowned_open.len);
+    try testing.expectEqualStrings(
+        "",
+        try commitments.format_unowned_open_summary(arena, rep0.unowned_open),
+    );
+
+    // 2. Add 4 unowned open items (including one long text) and merge another lane.
+    _ = (try commitments.add(pdb, .{
+        .text = "Fix hook lock",
+        .kind = .fix,
+        .source = .{ .decision = "q.md" },
+    }, 21)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Add bench suite",
+        .kind = .bench,
+        .source = .{ .decision = "q.md" },
+    }, 22)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "A very long commitment description that exceeds sixty bytes " ++
+            "so truncation keeps it short",
+        .kind = .feature,
+        .source = .{ .decision = "q.md" },
+    }, 23)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Fourth open item",
+        .kind = .cleanup,
+        .source = .{ .decision = "q.md" },
+    }, 24)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Second lane work",
+        .kind = .fix,
+        .source = .{ .decision = "docs/lane2.md" },
+        .run = "yw_m2",
+    }, 25)).ok;
+
+    const rep1 = try commitments.on_lane_merge(pdb, null, arena, "p1", "yw_m2", "sha2", 30);
+    const chk = try commitments.check(pdb, arena);
+    try testing.expectEqual(chk.unowned_open.len, rep1.unowned_open.len);
+    try testing.expectEqual(@as(usize, 4), rep1.unowned_open.len);
+
+    const summary = try commitments.format_unowned_open_summary(arena, rep1.unowned_open);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        summary,
+        "open unowned commitments (4): #2 Fix hook lock, #3 Add bench suite, #4 ",
+    ));
+    try testing.expect(std.mem.endsWith(u8, summary, "... (+1 more)"));
+    try testing.expect(std.mem.find(u8, summary, "Fourth open item") == null);
+    try testing.expect(std.unicode.utf8ValidateSlice(summary));
 }

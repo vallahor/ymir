@@ -19,6 +19,9 @@ pub const TEXT_BYTES_MAX: usize = 4096;
 pub const FIELD_BYTES_MAX: usize = 512;
 pub const FILE_MAX: usize = 200;
 pub const LIST_MAX: u32 = 500;
+pub const QUEUE_FILE_BYTES_MAX: usize = 1024 * 1024;
+pub const MERGE_UNOWNED_PREVIEW_MAX: usize = 3;
+pub const MERGE_UNOWNED_TEXT_MAX: usize = 60;
 
 pub const Kind = enum {
     feature,
@@ -143,6 +146,12 @@ pub const RequestClose = union(enum) {
 
 pub const CloseError = Error || backlog.Error;
 
+/// Result of importing a queue file into project.db without adding duplicates.
+pub const ImportReport = struct {
+    added_ids: []const i64 = &.{},
+    existing_ids: []const i64 = &.{},
+};
+
 /// Result of closing commitments, parts and request rows after a lane merges.
 pub const LaneMergeReport = struct {
     merged_parts: []const Part = &.{},
@@ -150,6 +159,7 @@ pub const LaneMergeReport = struct {
     kept_open_commitments: []const i64 = &.{},
     closed_requests: []const i64 = &.{},
     kept_open_requests: []const i64 = &.{},
+    unowned_open: []const Item = &.{},
 };
 
 /// Result of verifying merged commitments, parts and request rows against green gate tags.
@@ -531,6 +541,401 @@ pub fn file(db: Db, arena: Allocator, entries: []const New, now_ms: i64) Error!R
     }
     try db.exec("COMMIT");
     return .{ .ok = ids };
+}
+
+const QueueKeyword = struct {
+    word: []const u8,
+    kind: Kind,
+};
+
+const QUEUE_KEYWORDS = [_]QueueKeyword{
+    .{ .word = "fix", .kind = .fix },
+    .{ .word = "fixes", .kind = .fix },
+    .{ .word = "bug", .kind = .fix },
+    .{ .word = "bugs", .kind = .fix },
+    .{ .word = "crash", .kind = .fix },
+    .{ .word = "defect", .kind = .fix },
+    .{ .word = "flake", .kind = .fix },
+    .{ .word = "broken", .kind = .fix },
+    .{ .word = "rework", .kind = .fix },
+    .{ .word = "bench", .kind = .bench },
+    .{ .word = "benchmark", .kind = .bench },
+    .{ .word = "benchmarks", .kind = .bench },
+    .{ .word = "measure", .kind = .bench },
+    .{ .word = "tune", .kind = .tuning },
+    .{ .word = "tuning", .kind = .tuning },
+    .{ .word = "prompt", .kind = .tuning },
+    .{ .word = "prompts", .kind = .tuning },
+    .{ .word = "clean", .kind = .cleanup },
+    .{ .word = "cleanup", .kind = .cleanup },
+    .{ .word = "prune", .kind = .cleanup },
+    .{ .word = "bloat", .kind = .cleanup },
+    .{ .word = "delete", .kind = .cleanup },
+    .{ .word = "remove", .kind = .cleanup },
+    .{ .word = "removal", .kind = .cleanup },
+    .{ .word = "dead", .kind = .cleanup },
+    .{ .word = "orphan", .kind = .cleanup },
+    .{ .word = "orphans", .kind = .cleanup },
+    .{ .word = "doc", .kind = .text },
+    .{ .word = "docs", .kind = .text },
+    .{ .word = "readme", .kind = .text },
+    .{ .word = "wording", .kind = .text },
+    .{ .word = "guide", .kind = .text },
+    .{ .word = "architecture", .kind = .text },
+};
+
+/// Classifies a queue item's text into a typed `Kind` enum using the first matching keyword token.
+pub fn classify_queue_kind(text: []const u8) Kind {
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and !std.ascii.isAlphanumeric(text[i])) : (i += 1) {}
+        const start = i;
+        while (i < text.len and std.ascii.isAlphanumeric(text[i])) : (i += 1) {}
+        if (i == start) break;
+        const token = text[start..i];
+        for (QUEUE_KEYWORDS) |kw| {
+            if (std.ascii.eqlIgnoreCase(token, kw.word)) return kw.kind;
+        }
+    }
+    return .feature;
+}
+
+const Heading = struct {
+    level: u8,
+    title: []const u8,
+};
+
+fn parse_heading(line: []const u8) ?Heading {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    var level: u8 = 0;
+    while (level < 6 and level < trimmed.len and trimmed[level] == '#') : (level += 1) {}
+    if (level == 0 or level >= trimmed.len or (trimmed[level] != ' ' and trimmed[level] != '\t')) {
+        return null;
+    }
+    return .{ .level = level, .title = trim(trimmed[level..]) };
+}
+
+fn is_queue_section_heading(h: Heading) bool {
+    if (h.level < 2) return false;
+    if (h.title.len < "queue".len) return false;
+    if (!std.ascii.eqlIgnoreCase(h.title[0.."queue".len], "queue")) return false;
+    if (h.title.len == "queue".len) return true;
+    return !std.ascii.isAlphanumeric(h.title["queue".len]);
+}
+
+fn is_fence_line(line: []const u8) ?u8 {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (trimmed.len >= 3 and trimmed[0] == '`' and trimmed[1] == '`' and trimmed[2] == '`') {
+        return '`';
+    }
+    if (trimmed.len >= 3 and trimmed[0] == '~' and trimmed[1] == '~' and trimmed[2] == '~') {
+        return '~';
+    }
+    return null;
+}
+
+const ListItemStart = union(enum) {
+    none,
+    skip,
+    item: []const u8,
+};
+
+fn parse_list_item_start(line: []const u8) ListItemStart {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (trimmed.len < 2) return .none;
+    var rest: []const u8 = "";
+    if ((trimmed[0] == '-' or trimmed[0] == '*') and (trimmed[1] == ' ' or trimmed[1] == '\t')) {
+        rest = std.mem.trimStart(u8, trimmed[2..], " \t");
+    } else if (std.ascii.isDigit(trimmed[0])) {
+        var idx: usize = 0;
+        while (idx < trimmed.len and std.ascii.isAlphanumeric(trimmed[idx])) : (idx += 1) {}
+        if (idx >= trimmed.len or (trimmed[idx] != '.' and trimmed[idx] != ')')) return .none;
+        idx += 1;
+        if (idx >= trimmed.len or (trimmed[idx] != ' ' and trimmed[idx] != '\t')) return .none;
+        rest = std.mem.trimStart(u8, trimmed[idx..], " \t");
+    } else {
+        return .none;
+    }
+    if (rest.len >= 4 and rest[0] == '[' and rest[2] == ']' and
+        (rest[3] == ' ' or rest[3] == '\t'))
+    {
+        if (rest[1] == 'x' or rest[1] == 'X') return .skip;
+        if (rest[1] == ' ') rest = std.mem.trimStart(u8, rest[4..], " \t");
+    }
+    const clean = trim(rest);
+    if (clean.len == 0) return .skip;
+    return .{ .item = clean };
+}
+
+fn has_queue_section(content: []const u8) bool {
+    var fence: ?u8 = null;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (is_fence_line(line)) |ch| {
+            if (fence == null) {
+                fence = ch;
+            } else if (fence.? == ch) {
+                fence = null;
+            }
+            continue;
+        }
+        if (fence != null) continue;
+        if (parse_heading(line)) |h| {
+            if (is_queue_section_heading(h)) return true;
+        }
+    }
+    return false;
+}
+
+/// Parses queue items from markdown `content` into typed `New` entries (`Kind` and `Source` enums).
+/// When a `## Queue` section exists, only items inside that section are imported; otherwise all
+/// list items outside fenced code blocks are imported. Checked tasks (`- [x]`) are skipped.
+pub fn parse_queue_markdown(
+    arena: Allocator,
+    content: []const u8,
+    source_path: []const u8,
+    kind_override: ?Kind,
+    source_override: ?Source,
+) Allocator.Error![]const New {
+    const scoped = has_queue_section(content);
+    var in_scope = !scoped;
+    var scope_level: u8 = 0;
+    var fence: ?u8 = null;
+
+    var entries: std.ArrayList(New) = .empty;
+    var current: std.ArrayList(u8) = .empty;
+    var has_current = false;
+
+    const effective_source: Source = source_override orelse .{ .decision = source_path };
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (is_fence_line(line)) |ch| {
+            if (has_current) {
+                const text = try arena.dupe(u8, trim(current.items));
+                try entries.append(arena, .{
+                    .text = text,
+                    .kind = kind_override orelse classify_queue_kind(text),
+                    .source = effective_source,
+                });
+                current.clearRetainingCapacity();
+                has_current = false;
+            }
+            if (fence == null) {
+                fence = ch;
+            } else if (fence.? == ch) {
+                fence = null;
+            }
+            continue;
+        }
+        if (fence != null) continue;
+
+        if (parse_heading(line)) |h| {
+            if (has_current) {
+                const text = try arena.dupe(u8, trim(current.items));
+                try entries.append(arena, .{
+                    .text = text,
+                    .kind = kind_override orelse classify_queue_kind(text),
+                    .source = effective_source,
+                });
+                current.clearRetainingCapacity();
+                has_current = false;
+            }
+            if (scoped) {
+                if (is_queue_section_heading(h)) {
+                    in_scope = true;
+                    scope_level = h.level;
+                } else if (in_scope and h.level <= scope_level) {
+                    in_scope = false;
+                }
+            }
+            continue;
+        }
+        if (!in_scope) continue;
+
+        const trimmed = trim(line);
+        if (trimmed.len == 0) {
+            if (has_current) {
+                const text = try arena.dupe(u8, trim(current.items));
+                try entries.append(arena, .{
+                    .text = text,
+                    .kind = kind_override orelse classify_queue_kind(text),
+                    .source = effective_source,
+                });
+                current.clearRetainingCapacity();
+                has_current = false;
+            }
+            continue;
+        }
+
+        switch (parse_list_item_start(line)) {
+            .item => |item_text| {
+                if (has_current) {
+                    const text = try arena.dupe(u8, trim(current.items));
+                    try entries.append(arena, .{
+                        .text = text,
+                        .kind = kind_override orelse classify_queue_kind(text),
+                        .source = effective_source,
+                    });
+                    current.clearRetainingCapacity();
+                }
+                try current.appendSlice(arena, item_text);
+                has_current = true;
+            },
+            .skip => {
+                if (has_current) {
+                    const text = try arena.dupe(u8, trim(current.items));
+                    try entries.append(arena, .{
+                        .text = text,
+                        .kind = kind_override orelse classify_queue_kind(text),
+                        .source = effective_source,
+                    });
+                    current.clearRetainingCapacity();
+                    has_current = false;
+                }
+            },
+            .none => {
+                if (has_current and (line[0] == ' ' or line[0] == '\t')) {
+                    try current.append(arena, ' ');
+                    try current.appendSlice(arena, trimmed);
+                } else if (has_current) {
+                    const text = try arena.dupe(u8, trim(current.items));
+                    try entries.append(arena, .{
+                        .text = text,
+                        .kind = kind_override orelse classify_queue_kind(text),
+                        .source = effective_source,
+                    });
+                    current.clearRetainingCapacity();
+                    has_current = false;
+                }
+            },
+        }
+    }
+
+    if (has_current) {
+        const text = try arena.dupe(u8, trim(current.items));
+        try entries.append(arena, .{
+            .text = text,
+            .kind = kind_override orelse classify_queue_kind(text),
+            .source = effective_source,
+        });
+    }
+
+    return entries.toOwnedSlice(arena);
+}
+
+fn find_existing_import(db: Db, source: Source, text: []const u8) Error!?i64 {
+    const src = source_cols(source);
+    var stmt = try db.prepare(
+        "SELECT id FROM commitment WHERE source_tag = ?1 AND source_text = ?2 " ++
+            "AND source_id = ?3 AND text = ?4 ORDER BY id ASC LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, src.tag);
+    try stmt.bind_text(2, src.text);
+    try stmt.bind_int(3, src.id);
+    try stmt.bind_text(4, text);
+    if (!try stmt.step()) return null;
+    return stmt.column_int(0);
+}
+
+/// Imports open commitments atomically, skipping any item whose stable key
+/// `(source, text)` already exists in `project.db` (in any state).
+pub fn import_entries(
+    db: Db,
+    arena: Allocator,
+    entries: []const New,
+    now_ms: i64,
+) Error!Result(ImportReport) {
+    if (entries.len == 0) return .{ .refused = .empty_text };
+    if (entries.len > FILE_MAX) return .{ .refused = .too_many_entries };
+    var cleaned = try arena.alloc(New, entries.len);
+    for (entries, 0..) |entry, i| {
+        cleaned[i] = switch (validate_new(entry)) {
+            .ok => |v| v,
+            .refused => |r| return .{ .refused = r },
+        };
+        if (cleaned[i].run.len > 0) return .{ .refused = .file_open_only };
+    }
+    try ensure(db);
+    try db.exec("BEGIN IMMEDIATE");
+    var committed = false;
+    defer if (!committed) {
+        db.exec("ROLLBACK") catch |err| {
+            std.log.warn("commitments: rollback failed in import_entries: {t}", .{err});
+        };
+    };
+    var added_ids: std.ArrayList(i64) = .empty;
+    var existing_ids: std.ArrayList(i64) = .empty;
+    for (cleaned) |entry| {
+        if (try find_existing_import(db, entry.source, entry.text)) |existing| {
+            try append_unique_id(arena, &existing_ids, existing);
+            continue;
+        }
+        const id = try insert_one(db, entry, now_ms);
+        try added_ids.append(arena, id);
+    }
+    try db.exec("COMMIT");
+    committed = true;
+    return .{ .ok = .{
+        .added_ids = try added_ids.toOwnedSlice(arena),
+        .existing_ids = try existing_ids.toOwnedSlice(arena),
+    } };
+}
+
+fn append_short_text(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+    max_bytes: usize,
+) Allocator.Error!void {
+    const trimmed = trim(raw);
+    var clean: std.ArrayList(u8) = .empty;
+    var prev_space = false;
+    for (trimmed) |b| {
+        const is_ws = b == ' ' or b == '\t' or b == '\n' or b == '\r';
+        if (is_ws) {
+            if (!prev_space) {
+                try clean.append(arena, ' ');
+                prev_space = true;
+            }
+        } else {
+            try clean.append(arena, b);
+            prev_space = false;
+        }
+    }
+    const line = clean.items;
+    if (line.len <= max_bytes) {
+        try out.appendSlice(arena, line);
+        return;
+    }
+    var end = max_bytes;
+    while (end > 0 and (line[end] & 0xc0) == 0x80) : (end -= 1) {}
+    try out.appendSlice(arena, std.mem.trimEnd(u8, line[0..end], " "));
+    try out.appendSlice(arena, "...");
+}
+
+/// Formats a short, model-visible summary of open unowned commitments for merge result text.
+/// Returns `""` when `items` is empty so merge text stays unchanged when none exist.
+pub fn format_unowned_open_summary(
+    arena: Allocator,
+    items: []const Item,
+) Allocator.Error![]const u8 {
+    if (items.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "open unowned commitments ({d}): ", .{items.len});
+    const shown = @min(items.len, MERGE_UNOWNED_PREVIEW_MAX);
+    for (items[0..shown], 0..) |item, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.print(arena, "#{d} ", .{item.id});
+        try append_short_text(arena, &out, item.text, MERGE_UNOWNED_TEXT_MAX);
+    }
+    if (items.len > shown) {
+        try out.print(arena, " (+{d} more)", .{items.len - shown});
+    }
+    return out.items;
 }
 
 const PARTS_ORDER_SQL =
@@ -1018,7 +1423,8 @@ pub fn on_lane_merge(
     var closed_requests: std.ArrayList(i64) = .empty;
     var kept_open_requests: std.ArrayList(i64) = .empty;
 
-    if (try table_exists(db, "commitment")) {
+    const has_commitments = try table_exists(db, "commitment");
+    if (has_commitments) {
         try db.exec("BEGIN IMMEDIATE");
         var committed = false;
         defer if (!committed) {
@@ -1163,12 +1569,18 @@ pub fn on_lane_merge(
         }
     }
 
+    const unowned_open: []const Item = if (has_commitments)
+        try list_by_state(db, arena, .open)
+    else
+        &.{};
+
     return .{
         .merged_parts = try merged_parts.toOwnedSlice(arena),
         .merged_commitments = try merged_commitments.toOwnedSlice(arena),
         .kept_open_commitments = try kept_open_commitments.toOwnedSlice(arena),
         .closed_requests = try closed_requests.toOwnedSlice(arena),
         .kept_open_requests = try kept_open_requests.toOwnedSlice(arena),
+        .unowned_open = unowned_open,
     };
 }
 
@@ -1241,10 +1653,12 @@ pub const Ledger = struct {
     }
 };
 
-/// Best-effort hook for lane cleanup sites: opens `planner.db` from `state_root` when present
-/// and reconciles commitments, parts, and request rows for merged lane `run_id`.
+/// Best-effort hook for lane cleanup sites: opens `planner.db` from `state_root` when present,
+/// reconciles commitments, parts, and request rows for merged lane `run_id`, and returns a short
+/// summary of open unowned commitments (empty when none remain).
 pub fn on_lane_merge_from_roots(
     db: Db,
+    arena: Allocator,
     io: std.Io,
     state_root: []const u8,
     project_root: []const u8,
@@ -1252,17 +1666,17 @@ pub fn on_lane_merge_from_roots(
     run_id: []const u8,
     commit_ref: []const u8,
     now_ms: i64,
-) void {
-    if (run_id.len == 0) return;
-    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+) []const u8 {
+    if (run_id.len == 0) return "";
+    var scratch_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
 
     var planner_db: ?Db = null;
     defer if (planner_db) |*pdb| pdb.close();
     if (state_root.len > 0) {
-        if (std.fs.path.join(arena, &.{ state_root, "planner.db" })) |joined| {
-            if (arena.dupeSentinel(u8, joined, 0)) |zpath| {
+        if (std.fs.path.join(scratch, &.{ state_root, "planner.db" })) |joined| {
+            if (scratch.dupeSentinel(u8, joined, 0)) |zpath| {
                 var refusal: store.Refusal = .{};
                 planner_db = store.open(.planner, zpath, .read_write, &refusal) catch |err| blk: {
                     std.log.warn("commitments: planner.db open failed on lane merge {s}: {t}", .{
@@ -1285,7 +1699,12 @@ pub fn on_lane_merge_from_roots(
         }
     }
 
-    const project = resolve_backlog_project(arena, io, project_root, project_id) catch |err| blk: {
+    const project = resolve_backlog_project(
+        scratch,
+        io,
+        project_root,
+        project_id,
+    ) catch |err| blk: {
         std.log.warn("commitments: project resolve failed on lane merge {s}: {t}", .{
             run_id,
             err,
@@ -1293,8 +1712,21 @@ pub fn on_lane_merge_from_roots(
         break :blk project_root;
     };
 
-    _ = on_lane_merge(db, planner_db, arena, project, run_id, commit_ref, now_ms) catch |err| {
+    const rep = on_lane_merge(
+        db,
+        planner_db,
+        scratch,
+        project,
+        run_id,
+        commit_ref,
+        now_ms,
+    ) catch |err| {
         std.log.warn("commitments: lane merge close failed for {s}: {t}", .{ run_id, err });
+        return "";
+    };
+    return format_unowned_open_summary(arena, rep.unowned_open) catch |err| {
+        std.log.warn("commitments: unowned summary alloc failed for {s}: {t}", .{ run_id, err });
+        return "";
     };
 }
 

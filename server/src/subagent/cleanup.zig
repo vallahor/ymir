@@ -961,8 +961,11 @@ pub const Cleaner = struct {
         }
         if (job.merged) {
             const root = if (job.root.len > 0) job.root else scheduler.options.project_root;
-            commitments.on_lane_merge_from_roots(
+            var merge_arena: std.heap.ArenaAllocator = .init(cleaner.gpa);
+            defer merge_arena.deinit();
+            const unowned = commitments.on_lane_merge_from_roots(
                 scheduler.db,
+                merge_arena.allocator(),
                 cleaner.io,
                 scheduler.options.state_root,
                 root,
@@ -971,6 +974,9 @@ pub const Cleaner = struct {
                 run.wt_tip,
                 now,
             );
+            if (unowned.len > 0) {
+                job.why = append_why(&job.why_buffer, job.why, unowned);
+            }
         }
         if (job.evidence_moved.created_run_folder) {
             var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
@@ -1193,6 +1199,18 @@ fn blocks_source(io: Io, run: *const Run, owner: *const Run, tree: []const u8) r
         return true;
     if (!live and std.mem.eql(u8, run.of, owner.id)) return false;
     return uses_path(io, run.wt_path, tree, live);
+}
+
+fn append_why(buffer: *[WHY_MAX]u8, current: []const u8, extra: []const u8) []const u8 {
+    if (extra.len == 0) return current;
+    var saved: [WHY_MAX]u8 = undefined;
+    const base_len = @min(current.len, saved.len);
+    @memcpy(saved[0..base_len], current[0..base_len]);
+    const base = saved[0..base_len];
+    if (base.len == 0) {
+        return std.mem.print(buffer, "{s}", .{extra}) catch current;
+    }
+    return std.mem.print(buffer, "{s}; {s}", .{ base, extra }) catch current;
 }
 
 fn copy(buffer: []u8, text: []const u8) []const u8 {
@@ -4012,4 +4030,130 @@ test "subagents cleanup: parse_git_cherry edge cases" {
         MergeKind.none,
         try merge_kind_of(testing.io, memory, ".", "HEAD", "--version"),
     );
+}
+
+test "subagents cleanup: merged finish lists unowned commitments or keeps text" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    _ = try git(io, memory, root, &.{ "init", "-q", "-b", "main" });
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+
+    var path_buf1: [1024]u8 = undefined;
+    const tree1 = try std.mem.print(&path_buf1, "{s}/wt_c1", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_c1", tree1, "HEAD" },
+    )) == .succeeded);
+    try testing.expect((try git(io, memory, tree1, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "c1" }))) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "merge", "-q", "--ff-only", "ymir/yw_c1" },
+    )) == .succeeded);
+
+    var path_buf2: [1024]u8 = undefined;
+    const tree2 = try std.mem.print(&path_buf2, "{s}/wt_c2", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_c2", tree2, "HEAD" },
+    )) == .succeeded);
+    try testing.expect((try git(io, memory, tree2, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "c2" }))) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "merge", "-q", "--ff-only", "ymir/yw_c2" },
+    )) == .succeeded);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .project_root = root,
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+
+    // Case 1: no unowned open commitments -> cleanup_why is unchanged.
+    const r1: Run = .{ .id = "yw_c1", .parent = "sup:s1", .task = "t1" };
+    const idx1 = try s.start(try r1.clone(gpa));
+    try s.actor.get(idx1).set(gpa, "wt_path", tree1);
+    try s.actor.get(idx1).set(gpa, "wt_branch", "ymir/yw_c1");
+    try s.actor.get(idx1).set(gpa, "wt_base", "main");
+    s.actor.get(idx1).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = idx1, .end = .{ .done = "ok" } } });
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[1]);
+    try testing.expectEqual(Cleanup.done, s.actor.get(idx1).cleanup);
+    var exp1_buf: [1200]u8 = undefined;
+    const exp1 = try std.mem.print(&exp1_buf, "removed: {s} and the branch ymir/yw_c1", .{tree1});
+    try testing.expectEqualStrings(exp1, s.actor.get(idx1).cleanup_why);
+
+    // Case 2: 2 unowned open + 1 owned by yw_c2 -> closes yw_c2's and names the 2 unowned.
+    _ = try commitments.add(t.db, .{
+        .text = "Fix crash on exit",
+        .kind = .fix,
+        .source = .{ .decision = "queue.md" },
+    }, 11);
+    _ = try commitments.add(t.db, .{
+        .text = "Add bench suite",
+        .kind = .bench,
+        .source = .{ .decision = "queue.md" },
+    }, 12);
+    _ = try commitments.add(t.db, .{
+        .text = "Lane c2 item",
+        .kind = .feature,
+        .source = .{ .decision = "queue.md" },
+        .run = "yw_c2",
+    }, 13);
+
+    const r2: Run = .{ .id = "yw_c2", .parent = "sup:s1", .task = "t2" };
+    const idx2 = try s.start(try r2.clone(gpa));
+    try s.actor.get(idx2).set(gpa, "wt_path", tree2);
+    try s.actor.get(idx2).set(gpa, "wt_branch", "ymir/yw_c2");
+    try s.actor.get(idx2).set(gpa, "wt_base", "main");
+    s.actor.get(idx2).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = idx2, .end = .{ .done = "ok" } } });
+
+    cleaner.sweep(&s, 10 + CHECK_MS + 1);
+    try testing.expectEqual(@as(usize, 3), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[2]);
+    try testing.expectEqual(@as(usize, 4), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[3]);
+    try testing.expectEqual(Cleanup.done, s.actor.get(idx2).cleanup);
+    var exp2_buf: [1400]u8 = undefined;
+    const exp2 = try std.mem.print(
+        &exp2_buf,
+        "removed: {s} and the branch ymir/yw_c2; " ++
+            "open unowned commitments (2): #1 Fix crash on exit, #2 Add bench suite",
+        .{tree2},
+    );
+    try testing.expectEqualStrings(exp2, s.actor.get(idx2).cleanup_why);
 }
