@@ -6761,7 +6761,9 @@ fn lua_disk_free(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         return eval.throw(ev, "disk_free: workspace root is unavailable");
     }
     const raw = if (given.len > 0) given else ".";
-    const resolved = try facts_resolved(ev, context, "ls", raw);
+    // The volume's facts come from the path itself, as stat's do: the gate checks a read of
+    // the path, not a listing of what is under it.
+    const resolved = try facts_resolved(ev, context, "read", raw);
     const volume = volume_of(resolved) orelse
         return eval.throw(ev, try ev.arena.print("disk_free: cannot stat {s}", .{raw}));
     const out = try new_table(ev);

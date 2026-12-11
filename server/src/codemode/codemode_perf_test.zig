@@ -935,6 +935,43 @@ fn gate_secret(
     return .{ .refused = if (refused) "refused by rule \"deny read secret/*\"" else "" };
 }
 
+/// A gate with the lock of a listing: it refuses every `ls`.
+fn gate_listing_lock(
+    _: *anyopaque,
+    _: std.mem.Allocator,
+    tool_name: []const u8,
+    _: []const u8,
+    _: u32,
+) std.mem.Allocator.Error!codemode.GateCheck {
+    const listing = std.mem.eql(u8, tool_name, "ls");
+    return .{ .refused = if (listing) "Blocked by a hard lock: ls on /" else "" };
+}
+
+test "codemode facts: disk_free asks the gate for a read of the path, not for a listing" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: Calls = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    var context: u8 = 0;
+    const free = try codemode.run(
+        testing.allocator,
+        arena,
+        calls.catalog(),
+        "text(tostring(disk_free{path='/'}.total_bytes > 0))",
+        .{
+            .stop = &stop,
+            .io = testing.io,
+            .root = "/",
+            .gate = .{ .context = &context, .check = gate_listing_lock },
+        },
+    );
+    errdefer std.debug.print("{s}\n", .{free.text});
+    try testing.expect(!free.failed);
+    try testing.expectEqualStrings("true", free.text);
+}
+
 test "codemode facts: stat of a file, a folder, a missing and a refused path; disk_free" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
