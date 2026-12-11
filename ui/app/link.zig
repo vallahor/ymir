@@ -4216,7 +4216,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .event => |event| event,
         .host_closing => |closing| {
             if (closing.close_clients) {
-                app.quit_dialog.go = true;
+                app.quit_dialog.go = .host_closing;
                 return .applied;
             }
             return .ignored;

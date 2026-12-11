@@ -119,8 +119,8 @@ pub fn update(windows: *FloatWindows, app: *App) void {
     for (windows.slots, 0..) |maybe_item, number| {
         const item = maybe_item orelse continue;
         const slot: u32 = @intCast(number);
-        if (item.renderer.quit_requested) {
-            item.renderer.quit_requested = false;
+        if (item.renderer.quit_request != null) {
+            item.renderer.quit_request = null;
             app.dock_float_close(slot);
             continue;
         }

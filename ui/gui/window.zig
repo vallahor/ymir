@@ -18,6 +18,7 @@ const paint = @import("paint.zig");
 const measure_cache = @import("measure_cache.zig");
 const ImageStore = paint.ImageStore;
 const input = @import("input.zig");
+const exit_report = @import("exit_report.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
 const frame_stats = @import("frame_stats.zig");
@@ -154,7 +155,7 @@ pub const Renderer = struct {
     event_list: ymui.EventList = .empty,
     /// The window closed or the app quit: the loop ends. A floating window's close button
     /// docks its panels back.
-    quit_requested: bool = false,
+    quit_request: ?input.Quit = null,
     window_id: c.SDL_WindowID = 0,
     /// The window started SDL and ends it.
     owns_sdl: bool = true,
@@ -1142,10 +1143,10 @@ pub const Renderer = struct {
                     woke = true;
             }
         }
-        if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
+        if (r.event_list.events.items.len > 0 or r.quit_request != null) return .input;
         for (others) |other| {
             const item = other orelse continue;
-            if (item.event_list.events.items.len > 0 or item.quit_requested) return .input;
+            if (item.event_list.events.items.len > 0 or item.quit_request != null) return .input;
             if (item.expose_pending) return .input;
         }
         // Preserve an expose across the background floor. A regular frame satisfies it too.
@@ -1250,7 +1251,8 @@ pub const Renderer = struct {
             .expose => exposed.* = true,
             .paste => try r.append_paste(),
             .wake => return true,
-            .quit => r.quit_requested = true,
+            .window_close => r.quit_request = .window_close,
+            .app_quit => r.quit_request = .app_quit,
         }
         return false;
     }
@@ -1983,11 +1985,12 @@ pub fn run(
     screen: anytype,
     frames_max: ?u32,
     report: ?*frame_stats.Report,
-) !void {
+) !exit_report.QuitReason {
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
-    while (!r.quit_requested) {
+    while (true) {
+        if (r.quit_request) |request| return exit_report.of_request(request);
         const pending: pacing.Pending = if (frames_max != null) .now else .none;
         if (r.frame_delay(schedule, pending) == 0) {
             const reason: frame_stats.Reason = if (frames == 0)
@@ -1999,7 +2002,7 @@ pub fn run(
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {
-                if (frames >= limit) return;
+                if (frames >= limit) return .frames_max;
             }
         }
         // A smoke run draws its frames one after the other.

@@ -14,6 +14,7 @@ pub const window = @import("window.zig");
 pub const png = @import("png.zig");
 pub const frame_diff = @import("frame_diff.zig");
 pub const frame_stats = @import("frame_stats.zig");
+pub const exit_report = @import("exit_report.zig");
 pub const memory_limits = @import("memory_limits.zig");
 pub const LargePageAllocator = @import("LargePageAllocator.zig");
 pub const settings = @import("settings.zig");
@@ -32,6 +33,8 @@ test {
     _ = png;
     _ = frame_diff;
     _ = frame_stats;
+    _ = exit_report;
+    _ = @import("exit_report_test.zig");
     _ = LargePageAllocator;
     _ = settings;
     _ = headless;

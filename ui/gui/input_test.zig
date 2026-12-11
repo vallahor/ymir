@@ -247,9 +247,9 @@ test "gui input: buttons, clicks and the held button of a motion" {
 test "gui input: the window events tell the window what to do and append nothing" {
     var list: EventList = .empty;
     defer list.deinit(gpa);
-    try std.testing.expectEqual(.quit, try feed(&list, blank(c.SDL_EVENT_QUIT), .{}));
+    try std.testing.expectEqual(.app_quit, try feed(&list, blank(c.SDL_EVENT_QUIT), .{}));
     try std.testing.expectEqual(
-        .quit,
+        .window_close,
         try feed(&list, blank(c.SDL_EVENT_WINDOW_CLOSE_REQUESTED), .{}),
     );
     try std.testing.expectEqual(

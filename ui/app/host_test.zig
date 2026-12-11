@@ -1304,19 +1304,19 @@ test "app: a real host: running codemode carries lua_display before item.complet
     try testing.expect(saw_completed);
 }
 
-test "link: host_closing with close_clients sets quit_dialog.go" {
+test "link: host_closing with close_clients sets quit_dialog.go to host_closing" {
     var app: App = .init(testing.allocator);
     defer app.deinit();
 
-    try testing.expect(!app.quit_dialog.go);
+    try testing.expectEqual(null, app.quit_dialog.go);
     try testing.expectEqual(
         ymir_client.timeline.Change.ignored,
         try link.apply(&app, testing.allocator, .{ .host_closing = .{ .close_clients = false } }),
     );
-    try testing.expect(!app.quit_dialog.go);
+    try testing.expectEqual(null, app.quit_dialog.go);
     try testing.expectEqual(
         ymir_client.timeline.Change.applied,
         try link.apply(&app, testing.allocator, .{ .host_closing = .{ .close_clients = true } }),
     );
-    try testing.expect(app.quit_dialog.go);
+    try testing.expectEqual(.host_closing, app.quit_dialog.go);
 }
