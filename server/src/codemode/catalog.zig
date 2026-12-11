@@ -215,6 +215,16 @@ pub const Result = struct {
     /// A script's result: a call with an effect ended without failure or refusal (the loop
     /// brake's state change).
     state_changed: bool = false,
+    /// A script ran a mutating native helper (e.g. git.<verb>) without a nested catalog record.
+    unrecorded_effect: bool = false,
+    /// Tree print before the script's first shell/MCP/git-write call, for guide baseline check.
+    tree_before: ?@import("../agent/tree_print.zig").Print = null,
+    /// Tree diff computed by the script across its shell/MCP/git-write calls, reused by guide.
+    tree_diff: ?@import("../agent/tree_print.zig").Tree.Diff = null,
+    /// Tree print after the script's last shell/MCP/git-write call, reused by guide.
+    tree_after: ?@import("../agent/tree_print.zig").Print = null,
+    /// TestReuse skipped running the shell for this call.
+    reuse_skipped: bool = false,
     /// A script's result: the tool calls it made (0: the loop brake does not count the run).
     tool_calls: u32 = 0,
     /// The policy check refused the whole script before any call ran.

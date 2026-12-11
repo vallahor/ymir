@@ -5088,6 +5088,103 @@ test "test result reuse: a passed bash command still needs permission" {
     try testing.expectEqual(1, try project.runs());
 }
 
+// no reference test: approved difference, lesson 100
+test "test result reuse: when bash does not skip a matching shell, codemode still scans tree" {
+    const TestReuse = @import("../harness/TestReuse.zig");
+    var project: SpecProject = undefined;
+    try reuse_project(&project);
+    defer project.deinit();
+    const arena = project.arena_state.allocator();
+    const harness = &project.harness;
+    const io = testing.io;
+    // Seed TestReuse with a valid pending .hit whose command creates a file if executed.
+    const cmd = "echo side_effect > reuse_fallback.txt";
+    const stamp = (try harness.test_stamp(arena)) orelse return error.MissingStamp;
+    var stale_stamp = stamp;
+    // Stale quiet_epoch: matches_shell(..., .hit) is true, but bash.run's skip_shell fails!
+    stale_stamp.shells +%= 1;
+    try harness.test_reuse.expect_log(testing.allocator, io, .{
+        .log = TestReuse.key("fallback.log"),
+        .shell = TestReuse.key(cmd),
+        .key = TestReuse.key("fallback-key"),
+        .stamp = stale_stamp,
+        .print = try @import("../agent/tree_print.zig").of(
+            testing.allocator,
+            io,
+            harness.context.root,
+            .{},
+        ),
+        .cwd_key = TestReuse.key(harness.context.root),
+        .hit = .{
+            .result = .{ .text = "cached" },
+            .note = "cached",
+            .cached_count = 1,
+        },
+    });
+    try testing.expect(harness.test_reuse.matches_shell(io, cmd, .hit));
+
+    // Direct harness bash call with .test_runner sees skip_shell fail and runs the command.
+    const args_json = try std.json.Stringify.valueAlloc(arena, .{ .command = cmd }, .{});
+    var stop: std.atomic.Value(bool) = .init(false);
+    const id = try project.session.codemode.catalog.start_with("bash", args_json, .{
+        .script = true,
+        .helper = true,
+        .bash_purpose = .test_runner,
+    }, &stop);
+    const bash_res = try project.session.codemode.catalog.wait(id, arena);
+    try testing.expect(!bash_res.failed);
+    try testing.expect(!bash_res.reuse_skipped);
+    // File was created by the executed shell.
+    try project.tmp.dir.access(io, "reuse_fallback.txt", .{});
+
+    // Now verify through codemode.run with trace + outcome_changed: even if a pending hit exists
+    // with stale shells epoch, codemode sees reuse_skipped=false and scans the tree change.
+    const cmd2 = "echo side_effect_2 > reuse_fallback_2.txt";
+    const stamp2 = (try harness.test_stamp(arena)) orelse return error.MissingStamp;
+    var stale_stamp2 = stamp2;
+    stale_stamp2.shells +%= 1;
+    try harness.test_reuse.expect_log(testing.allocator, io, .{
+        .log = TestReuse.key("fallback2.log"),
+        .shell = TestReuse.key(cmd2),
+        .key = TestReuse.key("fallback-key-2"),
+        .stamp = stale_stamp2,
+        .print = try @import("../agent/tree_print.zig").of(
+            testing.allocator,
+            io,
+            harness.context.root,
+            .{},
+        ),
+        .cwd_key = TestReuse.key(harness.context.root),
+        .hit = .{
+            .result = .{ .text = "cached" },
+            .note = "cached",
+            .cached_count = 1,
+        },
+    });
+    var changed: std.atomic.Value(bool) = .init(false);
+    const cm_res = try codemode_module.run(
+        testing.allocator,
+        arena,
+        project.session.codemode.catalog,
+        "run{cmd='echo side_effect_2 > reuse_fallback_2.txt'}",
+        .{
+            .stop = &stop,
+            .io = io,
+            .root = harness.context.root,
+            .test_reuse = &harness.test_reuse,
+            .outcome_changed = &changed,
+            .files = project.session.codemode.workspace.?.files(),
+        },
+    );
+    try testing.expect(!cm_res.failed);
+    try testing.expect(changed.load(.acquire));
+    try testing.expectEqual(
+        @import("../agent/tree_print.zig").Tree.Diff.changed,
+        cm_res.tree_diff,
+    );
+    try project.tmp.dir.access(io, "reuse_fallback_2.txt", .{});
+}
+
 test "spec tests: a script that edits starts the last tests{}; the same tests{} claims it" {
     var project: SpecProject = undefined;
     try project.init(false);
@@ -5116,6 +5213,153 @@ test "spec tests: the edit script's result does not wait for the start" {
     try testing.expect(project.session.codemode.spec.running());
     try testing.expectEqualStrings(direct, SpecProject.value(try project.run(SpecProject.TESTS)));
     try testing.expectEqual(2, try project.runs());
+}
+
+test "spec tests: consecutive edits and reads do not block on the prior speculative start" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    const direct = SpecProject.value(try project.run(SpecProject.TESTS));
+    // Hold spec.mutex to simulate an in-flight prior spec_start_run.
+    {
+        project.session.codemode.spec.lock(testing.io);
+        defer project.session.codemode.spec.unlock(testing.io);
+        const read_out = try project.run("return read{path='a.txt', offset=1, limit=5}");
+        try testing.expect(std.mem.find(u8, read_out, "good") != null);
+        _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+        _ = try project.run("edit{path='a.txt', old='x 2', new='x 3'}");
+    }
+    project.session.codemode.spec.join(testing.io);
+    try testing.expect(project.session.codemode.spec.running());
+    try testing.expectEqualStrings(direct, SpecProject.value(try project.run(SpecProject.TESTS)));
+    try testing.expectEqual(2, try project.runs());
+}
+
+test "spec tests: edit-then-revert during speculative run is rejected via started_gen" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    try testing.expectEqual(1, try project.runs());
+    _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+    project.session.codemode.spec.join(testing.io);
+    try testing.expect(project.session.codemode.spec.running());
+    try testing.expect(try project.wait_runs(2));
+    // Edit and immediately revert back to 'x 2' in the same script before tests{}: the tree
+    // print matches again, but note_edit bumped pending_gen so take() must reject the stale run.
+    _ = try project.run(
+        "edit{path='a.txt', old='x 2', new='x 9'}\n" ++
+            "edit{path='a.txt', old='x 9', new='x 2'}\n" ++
+            "local r = tests{packages={'a'}}; assert(r.ok)",
+    );
+    try testing.expectEqual(3, try project.runs());
+}
+
+test "spec tests: cancel clears queued edits before deinit join and git_env outlives teardown" {
+    const tree_print = @import("../agent/tree_print.zig");
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var git_env = try tree_print.git_environment(testing.allocator, &env_map);
+    defer git_env.deinit();
+
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    project.harness.git_env = &git_env;
+    project.session.codemode.workspace.?.git_env = &git_env;
+    _ = try project.run(SpecProject.TESTS);
+    try testing.expectEqual(1, try project.runs());
+
+    // Queue edits while holding spec.mutex, then cancel before unlocking: worker exits without
+    // spawning a new speculative run and teardown completes cleanly with live git_env.
+    {
+        project.session.codemode.spec.lock(testing.io);
+        defer project.session.codemode.spec.unlock(testing.io);
+        _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+        project.session.codemode.spec.cancel(testing.allocator, testing.io);
+    }
+    project.session.codemode.spec.join(testing.io);
+    try testing.expect(!project.session.codemode.spec.running());
+    try testing.expectEqual(1, try project.runs());
+
+    // Trigger an active speculative start using git_env and immediately tear down.
+    _ = try project.run("edit{path='a.txt', old='x 2', new='x 3'}");
+    project.session.codemode.spec.cancel(testing.allocator, testing.io);
+    project.session.codemode.spec.join(testing.io);
+}
+
+test "spec tests: superseded start after catalog.wait kills spawned job without recording it" {
+    var project: SpecProject = undefined;
+    try project.init(false);
+    defer project.deinit();
+    _ = try project.run(SpecProject.TESTS);
+    try testing.expectEqual(1, try project.runs());
+
+    // Intercept the speculative background bash start so pending_gen advances while catalog.wait
+    // is returning: spec_start_run must kill the spawned job and must not record it.
+    const cm_catalog = @import("../codemode/catalog.zig");
+    const Intercept = struct {
+        inner: cm_catalog.Catalog,
+        spec: *@import("../codemode/SpecTests.zig"),
+        bumped: std.atomic.Value(bool) = .init(false),
+        killed: std.atomic.Value(bool) = .init(false),
+
+        fn list_fn(ctx: *anyopaque) []const cm_catalog.Tool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.list();
+        }
+        fn start_fn(
+            ctx: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            options: cm_catalog.StartOptions,
+            stop: *const std.atomic.Value(bool),
+        ) cm_catalog.StartError!cm_catalog.CallId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash") and
+                std.mem.find(u8, args_json, "\"kill\":true") != null)
+            {
+                self.killed.store(true, .release);
+            }
+            return self.inner.start_with(name, args_json, options, stop);
+        }
+        fn wait_fn(
+            ctx: *anyopaque,
+            id: cm_catalog.CallId,
+            arena: Allocator,
+        ) Allocator.Error!cm_catalog.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = try self.inner.wait(id, arena);
+            if (!self.bumped.load(.acquire) and std.mem.find(u8, res.text, "(pid ") != null) {
+                self.bumped.store(true, .release);
+                _ = self.spec.pending_gen.fetchAdd(1, .acq_rel);
+            }
+            return res;
+        }
+        fn catalog(self: *@This()) cm_catalog.Catalog {
+            return .{
+                .context = self,
+                .vtable = &.{
+                    .list = list_fn,
+                    .start = start_fn,
+                    .wait = wait_fn,
+                },
+            };
+        }
+    };
+    const orig_catalog = project.session.codemode.catalog;
+    var intercept: Intercept = .{
+        .inner = orig_catalog,
+        .spec = &project.session.codemode.spec,
+    };
+    project.session.codemode.catalog = intercept.catalog();
+    defer project.session.codemode.catalog = orig_catalog;
+
+    _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+    project.session.codemode.spec.join(testing.io);
+    try testing.expect(intercept.bumped.load(.acquire));
+    try testing.expect(intercept.killed.load(.acquire));
+    try testing.expect(!project.session.codemode.spec.running());
 }
 
 test "spec tests: a write between the start and the claim discards the speculative run" {

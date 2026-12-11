@@ -15,6 +15,7 @@ const Helper = @import("helpers.zig").Helper;
 const CallName = @import("catalog.zig").CallName;
 const harness_files = @import("../harness/files.zig");
 const tree_print = @import("../agent/tree_print.zig");
+const ChangedFiles = @import("../harness/changed_files.zig");
 
 files_io: Files,
 ops: std.ArrayList(Op) = .empty,
@@ -98,6 +99,11 @@ pub const Files = struct {
     pub const Tree = struct {
         take: *const fn (*anyopaque, Allocator) Allocator.Error!tree_print.Print,
         changed: *const fn (*anyopaque, Allocator, tree_print.Print) Allocator.Error!bool,
+        diff_print: ?*const fn (
+            *anyopaque,
+            Allocator,
+            tree_print.Print,
+        ) Allocator.Error!tree_print.DiffPrint = null,
     };
 };
 
@@ -111,6 +117,7 @@ pub const Listing = struct {
 /// The files of the folder `root` on `io`.
 pub const Workspace = struct {
     git_env: ?*const std.process.Environ.Map = null,
+    index_cache: ?*ChangedFiles = null,
     io: std.Io,
     root: []const u8,
 
@@ -120,12 +127,17 @@ pub const Workspace = struct {
             .read = read,
             .display = display,
             .list = list,
-            .tree = .{ .take = take, .changed = changed },
+            .tree = .{ .take = take, .changed = changed, .diff_print = diff_print },
         };
     }
 
     fn tree(workspace: *const Workspace) tree_print.Tree {
-        return .{ .io = workspace.io, .cwd = workspace.root, .git_env = workspace.git_env };
+        return .{
+            .io = workspace.io,
+            .cwd = workspace.root,
+            .git_env = workspace.git_env,
+            .index_cache = workspace.index_cache,
+        };
     }
 
     fn take(context: *anyopaque, gpa: Allocator) Allocator.Error!tree_print.Print {
@@ -136,6 +148,15 @@ pub const Workspace = struct {
     fn changed(context: *anyopaque, gpa: Allocator, before: tree_print.Print) Allocator.Error!bool {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
         return workspace.tree().differs(gpa, before);
+    }
+
+    fn diff_print(
+        context: *anyopaque,
+        gpa: Allocator,
+        before: tree_print.Print,
+    ) Allocator.Error!tree_print.DiffPrint {
+        const workspace: *Workspace = @ptrCast(@alignCast(context));
+        return workspace.tree().diff_print(gpa, before);
     }
 
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {
@@ -283,6 +304,21 @@ pub fn call_start(
     path: []const u8,
     read_only: bool,
 ) Allocator.Error!?u32 {
+    return t.call_start_opts(arena, at, target, path, read_only, null, true);
+}
+
+/// Like `call_start`, reusing a caller-provided `tree_before` print or skipping the tree scan
+/// when `track_tree` is false (read-only shell/query commands).
+pub fn call_start_opts(
+    t: *Trace,
+    arena: Allocator,
+    at: At,
+    target: CallName,
+    path: []const u8,
+    read_only: bool,
+    tree_before: ?tree_print.Print,
+    track_tree: bool,
+) Allocator.Error!?u32 {
     const file = path.len > 0 and target.is_patch();
     const process = switch (target) {
         .builtin => |kind| kind == .bash,
@@ -317,8 +353,11 @@ pub fn call_start(
         }
         if (op.snap) try t.keep_file(arena, op);
     }
-    if (process) {
-        if (t.files_io.tree) |tree| {
+    if (process and track_tree) {
+        if (tree_before) |before| {
+            op.print = @fromBackingInt(@as(u32, @intCast(t.prints.items.len)));
+            try t.prints.append(arena, before);
+        } else if (t.files_io.tree) |tree| {
             op.print = @fromBackingInt(@as(u32, @intCast(t.prints.items.len)));
             try t.prints.append(arena, try tree.take(t.files_io.context, arena));
         }
@@ -339,12 +378,31 @@ fn keep_file(t: *Trace, arena: Allocator, op: Op) Allocator.Error!void {
 
 /// Call `index` ended: compare its file or tree with the snapshot before the call.
 pub fn call_end(t: *Trace, arena: Allocator, index: u32, failed: bool) Allocator.Error!void {
+    return t.call_end_with_tree(arena, index, failed, null);
+}
+
+/// Like `call_end`, reusing a caller-computed `tree_changed` verdict when non-null.
+pub fn call_end_with_tree(
+    t: *Trace,
+    arena: Allocator,
+    index: u32,
+    failed: bool,
+    tree_changed: ?bool,
+) Allocator.Error!void {
     const op = &t.ops.items[index];
     assert(!op.done);
     t.end(op, failed);
     if (op.print) |id| {
-        const tree = t.files_io.tree.?;
-        op.tree_changed = try tree.changed(t.files_io.context, arena, t.prints.items[@backingInt(id)]);
+        if (tree_changed) |was_changed| {
+            op.tree_changed = was_changed;
+        } else {
+            const tree = t.files_io.tree.?;
+            op.tree_changed = try tree.changed(
+                t.files_io.context,
+                arena,
+                t.prints.items[@backingInt(id)],
+            );
+        }
     }
     if (!op.snap) return;
     const after: Snapshot = try t.files_io.read(t.files_io.context, arena, op.path);

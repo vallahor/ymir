@@ -61,13 +61,13 @@ const GIT_FILE_BYTES_MAX: u32 = 4096;
 const INDEX_SUFFIXES = [_][]const u8{ "", ".new", ".lock" };
 
 /// The metadata of the real index at the last copy: git replaces the index file on each write.
-const IndexFingerprint = struct {
+pub const IndexFingerprint = struct {
     inode: Io.File.INode,
     size: u64,
     mtime_ns: i96,
     ctime_ns: i96,
 
-    fn of(stat: Io.File.Stat) IndexFingerprint {
+    pub fn of(stat: Io.File.Stat) IndexFingerprint {
         return .{
             .inode = stat.inode,
             .size = stat.size,
@@ -76,10 +76,16 @@ const IndexFingerprint = struct {
         };
     }
 
-    fn eql(a: IndexFingerprint, b: IndexFingerprint) bool {
+    pub fn eql(a: IndexFingerprint, b: IndexFingerprint) bool {
         return a.inode == b.inode and a.size == b.size and a.mtime_ns == b.mtime_ns and
             a.ctime_ns == b.ctime_ns;
     }
+};
+
+/// A synced private copy of a repository's git index, leased until `release_index`.
+pub const IndexLease = struct {
+    slot: u32,
+    path: []const u8,
 };
 
 const PrivateIndexState = union(enum) {
@@ -262,6 +268,35 @@ fn seen(list: []const u8, path: []const u8) bool {
     return false;
 }
 
+/// Acquires a synced private copy of the real index of `root` (with untracked cache enabled
+/// when git writes it). Caller must pair every non-null return with `release_index`.
+pub fn acquire_index(
+    changed: *ChangedFiles,
+    arena: std.mem.Allocator,
+    root: []const u8,
+) error{OutOfMemory}!?IndexLease {
+    if (comptime !PRIVATE_INDEX) return null;
+    const slot = changed.claim(root) orelse return null;
+    errdefer changed.release(slot);
+    const real = try real_index_path(arena, changed.io, root) orelse {
+        changed.release(slot);
+        return null;
+    };
+    _ = try changed.sync(arena, slot, real) orelse {
+        changed.release(slot);
+        return null;
+    };
+    const path = try changed.index_file(arena, slot, "");
+    return .{ .slot = slot, .path = path };
+}
+
+/// Releases a leased private index slot. When `ok` is false, drops the private copy so a
+/// broken index is not reused.
+pub fn release_index(changed: *ChangedFiles, slot: u32, ok: bool) void {
+    if (!ok) changed.drop_index(slot);
+    changed.release(slot);
+}
+
 /// The status of `root` through its private index; the ordinary `git_status` when no slot is
 /// free, the private index cannot be made, or git fails with it (the file is then dropped).
 fn status_of(
@@ -418,7 +453,7 @@ fn private_status(
 
 /// The real index of the repository at `root`: `.git/index`, or for a linked worktree (a
 /// `.git` file `gitdir: PATH`) `PATH/index`. Null when `.git` is neither.
-fn real_index_path(
+pub fn real_index_path(
     arena: std.mem.Allocator,
     io: Io,
     root: []const u8,

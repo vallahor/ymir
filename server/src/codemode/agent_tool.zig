@@ -171,7 +171,8 @@ pub fn deinit(tool: *AgentTool) void {
     tool.kept.deinit();
     tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
-    // The session's end ends the job; the state goes with the tool.
+    // Cancel pending starts before join so teardown never spawns new speculative work.
+    tool.spec.cancel(tool.gpa, tool.io);
     tool.spec.join(tool.io);
     tool.spec.deinit(tool.gpa);
 }
@@ -429,7 +430,6 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         if (slot.serial < pick.serial) pick = slot;
     }
     tool.end_stream(pick);
-    tool.spec.join(tool.io);
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
         .env = tool.env,
@@ -512,7 +512,6 @@ fn run(
 ) agent_tools.Result {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
-    tool.spec.join(tool.io);
     const result = run_script(tool, arena, call, stop);
     // A script that ended with edits and no later tests{}: the predicted tests{} starts on
     // its own thread, so this result does not wait for it.
@@ -543,6 +542,8 @@ pub fn spec_link(tool: *AgentTool) SpecTests.Link {
         .io = tool.io,
         .catalog = tool.catalog,
         .root = tool.root(),
+        .git_env = if (tool.workspace) |w| w.git_env else null,
+        .index_cache = if (tool.test_harness) |h| &h.changed else null,
     };
 }
 
@@ -558,12 +559,12 @@ pub fn spec_discard(tool: *AgentTool, arena: Allocator) Allocator.Error!void {
 }
 
 /// The start's thread: the predicted tests{}, then the script's edits go.
-fn spec_start(context: *anyopaque, edits: SpecTests.Edits) void {
+fn spec_start(context: *anyopaque, edits: SpecTests.Edits, gen: u64) void {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     var owned = edits;
     defer owned.deinit(tool.gpa);
     // No memory: no speculation; the next tests{} runs itself.
-    spec_start_run(tool, owned.slice()) catch |err| switch (err) {
+    spec_start_run(tool, owned.slice(), gen) catch |err| switch (err) {
         error.OutOfMemory => {},
     };
 }
@@ -571,7 +572,7 @@ fn spec_start(context: *anyopaque, edits: SpecTests.Edits) void {
 /// Starts the predicted tests{} as a background bash job: the session's last tests{} runner
 /// command, else the packages of the edited files. Nothing starts with no tests runner,
 /// no log folder, no git tree, or a policy that does not allow it.
-fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!void {
+fn spec_start_run(tool: *AgentTool, edits: []const []const u8, gen: u64) Allocator.Error!void {
     const link = tool.spec_link();
     if (!link.on) return;
     var arena_state: std.heap.ArenaAllocator = .init(tool.gpa);
@@ -581,6 +582,7 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
     tool.spec.lock(tool.io);
     defer tool.spec.unlock(tool.io);
     try SpecTests.drop_locked(link, arena);
+    if (tool.spec.is_superseded(gen)) return;
     if (tool.log_dir.len == 0 or link.root.len == 0) return;
     const config = try tool.checks.reread(arena);
     const r = config.runner(@tagName(checks_config.Kind.tests)) orelse return;
@@ -623,9 +625,23 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
         .stop = SpecTests.never(),
     }, null, &denied);
     if (refused.len > 0) return;
-    const print = try tree_print.of(tool.gpa, tool.io, link.root, .{});
+    if (tool.spec.is_superseded(gen)) return;
+    const both = if (tool.test_harness) |harness|
+        try harness.test_stamp_and_print(arena, link.root)
+    else blk: {
+        const tree: tree_print.Tree = .{
+            .io = tool.io,
+            .cwd = link.root,
+            .git_env = link.git_env,
+        };
+        break :blk @import("../harness/harness.zig").PrintAndStamp{
+            .print = try tree.take(tool.gpa, .{}),
+        };
+    };
+    const print = both.print;
     if (!print.git) return;
-    const reuse_stamp = if (tool.test_harness) |harness| try harness.test_stamp(arena) else null;
+    if (tool.spec.is_superseded(gen)) return;
+    const reuse_stamp = both.stamp;
     const id = tool.catalog.start_with("bash", args_json, .{
         .structured = true,
         .script = true,
@@ -643,10 +659,17 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
     }) catch return;
     // Its shell's pid (the start text "(pid N)"): the claim's wait checks that it lives, a
     // discard sends its group TERM first.
-    const at = std.mem.find(u8, result.text, "(pid ") orelse return;
-    const rest = result.text[at + "(pid ".len ..];
-    const end = std.mem.findScalar(u8, rest, ')') orelse return;
-    const pid = std.fmt.parseInt(i32, rest[0..end], 10) catch return;
+    const pid: i32 = blk: {
+        const at = std.mem.find(u8, result.text, "(pid ") orelse break :blk 0;
+        const rest = result.text[at + "(pid ".len ..];
+        const end = std.mem.findScalar(u8, rest, ')') orelse break :blk 0;
+        break :blk std.fmt.parseInt(i32, rest[0..end], 10) catch 0;
+    };
+    if (tool.spec.is_superseded(gen)) {
+        try SpecTests.kill_job(link, arena, details.job, pid);
+        return;
+    }
+    if (pid <= 0) return;
     try tool.spec.started(tool.gpa, .{
         .job = details.job,
         .pid = pid,
@@ -654,6 +677,7 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8) Allocator.Error!v
         .log = log,
         .print = print,
         .reuse_stamp = reuse_stamp,
+        .gen = gen,
     });
 }
 
@@ -901,6 +925,10 @@ fn result_with_details(
         .refused = result.refused,
         .details = try result.patch_coverage.append_to(arena, id, text, details, result.failed),
         .nested = result.nested,
+        .unrecorded_effect = result.unrecorded_effect,
+        .tree_before = result.tree_before,
+        .tree_diff = result.tree_diff,
+        .tree_after = result.tree_after,
         .ops = result.ops,
         .ops_dropped = result.ops_dropped,
     };

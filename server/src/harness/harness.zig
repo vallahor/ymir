@@ -55,6 +55,8 @@ search: Searcher,
 sandbox_lines: bash.SandboxLines = .{},
 /// Experimental prompt variant (`prompt_variant` setting); `.reference` keeps default text.
 prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
+/// Optional git environment for tree proofs; null inherits the process environment.
+git_env: ?*const std.process.Environ.Map = null,
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;
@@ -381,11 +383,53 @@ pub fn test_stamp(
     const shells_running = harness.shells() orelse return null;
     const generation = harness.test_reuse.generation_if_idle(io) orelse return null;
     const epoch = shells_running.quiet_epoch() orelse return null;
-    const tree: tree_print.Tree = .{ .io = io, .cwd = harness.context.root };
+    const tree: tree_print.Tree = .{
+        .io = io,
+        .cwd = harness.context.root,
+        .git_env = harness.git_env,
+        .index_cache = &harness.changed,
+    };
     const files_proof = (try tree.proof(arena)) orelse return null;
     if (shells_running.quiet_epoch() != epoch) return null;
     if (harness.test_reuse.generation_if_idle(io) != generation) return null;
     return .{ .files = files_proof, .generation = generation, .shells = epoch };
+}
+
+pub const PrintAndStamp = struct {
+    print: tree_print.Print,
+    stamp: ?TestReuse.Stamp = null,
+};
+
+/// Takes both the tree print and optional reuse stamp from one git status scan.
+pub fn test_stamp_and_print(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+) std.mem.Allocator.Error!PrintAndStamp {
+    const io = harness.context.io;
+    const shells_running = harness.shells();
+    const generation = if (shells_running != null)
+        harness.test_reuse.generation_if_idle(io)
+    else
+        null;
+    const epoch = if (shells_running) |s| s.quiet_epoch() else null;
+    const tree: tree_print.Tree = .{
+        .io = io,
+        .cwd = cwd,
+        .git_env = harness.git_env,
+        .index_cache = &harness.changed,
+    };
+    if (generation == null or epoch == null or !std.mem.eql(u8, cwd, harness.context.root)) {
+        return .{ .print = try tree.take(arena, .{}) };
+    }
+    const both = try tree.take_and_proof(arena);
+    const files_proof = both.proof orelse return .{ .print = both.print };
+    if (shells_running.?.quiet_epoch() != epoch) return .{ .print = both.print };
+    if (harness.test_reuse.generation_if_idle(io) != generation) return .{ .print = both.print };
+    return .{
+        .print = both.print,
+        .stamp = .{ .files = files_proof, .generation = generation.?, .shells = epoch.? },
+    };
 }
 
 /// The speculative shell writes its exit file just before it leaves. Wait for that shell
@@ -731,6 +775,7 @@ fn transfer_result_to_arena(
         .failed = result.failed,
         .image = result.image,
         .outline_read = result.outline_read,
+        .reuse_skipped = result.reuse_skipped,
         .nav = result.nav,
     };
     const fields = [_]*[]const u8{
@@ -809,6 +854,7 @@ fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error
         .failed = result.failed,
         .image = result.image,
         .outline_read = result.outline_read,
+        .reuse_skipped = result.reuse_skipped,
         .nav = try arena.dupe(u8, result.nav),
     };
 }
