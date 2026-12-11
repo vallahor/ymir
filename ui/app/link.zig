@@ -34,7 +34,10 @@ const EndSession = @import("EndSession.zig");
 const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const subagent_tabs = @import("subagent_tabs.zig");
+const SnapshotJob = @import("SnapshotJob.zig");
 const Allocator = std.mem.Allocator;
+const Timeline = ymir_client.timeline.Timeline;
+const assert = std.debug.assert;
 const Client = ymir_client.Client;
 const App = app_file.App;
 const Change = ymir_client.timeline.Change;
@@ -50,7 +53,8 @@ pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || ymir_client.diff.Error ||
-    @import("diff_view.zig").LoadError || error{ NoSnapshot, WrongSession, TooManyProjects };
+    @import("diff_view.zig").LoadError ||
+    error{ NoSnapshot, WrongSession, TooManyProjects, SystemResources };
 /// The errors of a user action that end the loop's pass because the link is gone.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -896,7 +900,17 @@ fn open_session(
         .session = id,
         .snapshot = snapshot_mode(client),
     });
-    try show_opened(app, client, arena, id, kind, details, subscribed);
+    var built: Timeline = .init(app.gpa);
+    defer built.deinit();
+    if (subscribed.snapshot) |snapshot| try built.load(arena, snapshot);
+    try show_opened(app, client, arena, id, kind, details, subscribed, &built);
+}
+
+/// The handle a frame loop waits on: the link's, or the snapshot job's while one runs (the
+/// link's lines wait for its end).
+pub fn wait_handle(app: *const App, client: *const Client) ?u32 {
+    if (app.snapshot_job) |*job| return job.wait_handle();
+    return client.wait_handle();
 }
 
 const OpenDetails = enum { connected, background };
@@ -919,8 +933,9 @@ fn prepare_open(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     try app.reserve_session(id);
 }
 
-/// The subscribe reply of a sidebar open. A reply for a session the user no longer opens
-/// lets its subscription go, unless a view still keeps it.
+/// The subscribe reply of a sidebar open: a job decodes it off the UI thread, and
+/// `finish_snapshot` shows the session when the job ends. A reply for a session the user no
+/// longer opens lets its subscription go.
 fn finish_opening(
     app: *App,
     client: *Client,
@@ -929,24 +944,95 @@ fn finish_opening(
     tag: []const u8,
 ) Error!bool {
     const id = try arena.dupe(u8, tag);
-    const wanted = if (app.opening) |*opening| std.mem.eql(u8, opening.text(), id) else false;
-    if (!wanted) {
-        client.cancel_async_id(request);
-        const keep = @import("session_views.zig").RELEASE_KEEP;
-        const shown = if (app.current()) |current| std.mem.eql(u8, current, id) else false;
-        if (!shown and !kept_subscribed(app, id, keep) and client.delivered_seq(id) != null) {
-            _ = try client.unsubscribe(id);
-        }
+    if (!opening_wanted(app, id)) {
+        try let_open_go(app, client, request, id);
         return false;
     }
-    app.opening = null;
-    const subscribed = client.take_async(arena, request, .@"session/subscribe") catch |err| {
+    const line = reply_line(client, request) orelse return false;
+    assert(app.snapshot_job == null);
+    app.snapshot_job = SnapshotJob.start(app.gpa, client.io, line, request, id) catch |err| {
+        app.opening = null;
+        client.cancel_async_id(request);
         try report_with(app, client, .user_action, .main, .open_session, err);
         return true;
     };
-    show_opened(app, client, arena, id, .existing, .background, subscribed) catch |err|
-        try report_with(app, client, .user_action, .main, .open_session, err);
+    return false;
+}
+
+/// How `finish_snapshot` takes a job that has not ended.
+const SnapshotWait = enum { poll, wait };
+
+/// The end of a snapshot job: the session shows if the user still opens it and its reply
+/// is still in the client. False: the job runs.
+fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotWait) Error!bool {
+    const job = &(app.snapshot_job orelse return false);
+    switch (wait) {
+        .poll => if (!try job.ended()) return false,
+        .wait => {},
+    }
+    const request = job.request;
+    const id = try arena.dupe(u8, job.session.text());
+    var outcome = job.finish();
+    app.snapshot_job = null;
+    defer outcome.deinit();
+    // A lost link dropped the reply: the next attach restores the session.
+    if (reply_line(client, request) == null) {
+        if (opening_wanted(app, id)) app.opening = null;
+        return true;
+    }
+    if (!opening_wanted(app, id)) {
+        try let_open_go(app, client, request, id);
+        return true;
+    }
+    app.opening = null;
+    switch (outcome.result) {
+        .ready => |*ready| {
+            client.cancel_async_id(request);
+            show_opened(
+                app,
+                client,
+                arena,
+                id,
+                .existing,
+                .background,
+                ready.subscribed,
+                &ready.timeline,
+            ) catch |err| try report_with(app, client, .user_action, .main, .open_session, err);
+        },
+        // The client decodes the error reply: `last_error` has its kind.
+        .refused => if (client.take_async(arena, request, .@"session/subscribe")) |_| {
+            try report_with(app, client, .user_action, .main, .open_session, error.BadMessage);
+        } else |err| try report_with(app, client, .user_action, .main, .open_session, err),
+        .failed => |err| {
+            client.cancel_async_id(request);
+            try report_with(app, client, .user_action, .main, .open_session, err);
+        },
+    }
     return true;
+}
+
+fn opening_wanted(app: *const App, id: []const u8) bool {
+    const opening = &(app.opening orelse return false);
+    return std.mem.eql(u8, opening.text(), id);
+}
+
+/// The reply of a sidebar open that the user no longer opens: its subscription goes,
+/// unless a view still keeps it.
+fn let_open_go(app: *App, client: *Client, request: i64, id: []const u8) Error!void {
+    client.cancel_async_id(request);
+    const keep = @import("session_views.zig").RELEASE_KEEP;
+    const shown = if (app.current()) |current| std.mem.eql(u8, current, id) else false;
+    if (!shown and !kept_subscribed(app, id, keep) and client.delivered_seq(id) != null) {
+        _ = try client.unsubscribe(id);
+    }
+}
+
+/// The reply line of the async request `request`; null: no reply, or the slot was dropped.
+fn reply_line(client: *const Client, request: i64) ?[]const u8 {
+    for (&client.async_slots) |*slot| {
+        if (slot.active and slot.received and slot.id == request) return slot.line.items;
+    }
+    return null;
 }
 
 /// Shows the subscribed session `id`; the session open before is left.
@@ -958,6 +1044,7 @@ fn show_opened(
     kind: app_file.SessionKind,
     details: OpenDetails,
     subscribed: wire.SubscribeResult,
+    built: *Timeline,
 ) Error!void {
     const before = try arena.dupe(u8, app.current() orelse "");
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
@@ -967,7 +1054,7 @@ fn show_opened(
         }
     }
     if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
-    try app.load_current(arena, id, &snapshot, kind);
+    try app.show_current(id, &snapshot, built, kind);
     app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
@@ -5041,6 +5128,8 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
             },
             .session_subscribe => {
                 if (try finish_opening(app, client, arena, view.id, tag)) changed = true;
+                // Its slot stays until the decode ends; the other replies wait with it.
+                if (app.snapshot_job != null) return changed;
             },
             .commands_list => {
                 if (try finish_palette_async_slot(app, client, arena, view, tag)) {
@@ -5263,8 +5352,13 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
 
 /// Read at most MESSAGES_PER_PASS_MAX messages without waiting for another event.
 pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
+    // The lines after a subscribe reply wait for its decode: they apply to its timeline.
+    if (app.snapshot_job != null) return finish_snapshot(app, client, arena, .poll);
     var changed = false;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
+        // A reply taken here, before the message read, leaves the lines after it queued.
+        if (try drain_async(app, client, arena, project)) changed = true;
+        if (app.snapshot_job != null) return changed;
         const polled = try client.poll_message(arena);
         if (finish_diff(app, client, arena)) |finished| {
             changed = changed or finished;
@@ -5273,6 +5367,11 @@ pub fn read_connected(app: *App, client: *Client, arena: Allocator, project: Pro
             changed = true;
         }
         if (try drain_async(app, client, arena, project)) changed = true;
+        if (app.snapshot_job != null) {
+            // A message read after the reply applies to its timeline: this frame waits.
+            if (polled == null) return changed;
+            if (try finish_snapshot(app, client, arena, .wait)) changed = true;
+        }
         const message = polled orelse {
             // A sidebar open waits for its subscribe reply: no read of the session it leaves.
             if (app.opening != null) return changed;

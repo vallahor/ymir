@@ -1169,7 +1169,7 @@ fn app_loop(
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (HostConnection.online(app)) {
-            if (connection.client.wait_handle()) |handle| {
+            if (ymir_app.link.wait_handle(app, &connection.client)) |handle| {
                 handles[0] = handle;
                 handle_count = 1;
             }

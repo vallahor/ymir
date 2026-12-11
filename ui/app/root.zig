@@ -46,6 +46,7 @@ pub const plan_popup = @import("plan_popup.zig");
 pub const requests_view = @import("requests_view.zig");
 pub const CodeChecks = @import("CodeChecks.zig");
 pub const Rebuild = @import("Rebuild.zig");
+pub const SnapshotJob = @import("SnapshotJob.zig");
 pub const Btw = @import("Btw.zig");
 pub const SettingsPages = @import("SettingsPages.zig");
 pub const Continuation = @import("Continuation.zig");

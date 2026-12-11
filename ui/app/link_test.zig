@@ -3709,9 +3709,9 @@ pub fn settle_open_in(
     arena: std.mem.Allocator,
     project: link.Project,
 ) !void {
-    const handle = client.wait_handle() orelse return error.NotConnected;
     for (0..OPEN_FRAMES_MAX) |_| {
         if (app.opening == null) return;
+        const handle = link.wait_handle(app, client) orelse return error.NotConnected;
         _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
         _ = try link.read_connected(app, client, arena, project);
     }
@@ -3790,13 +3790,64 @@ test "link: a sidebar open does not wait for the subscribe reply" {
             "\"snapshot_seq\":3,\"session\":{\"id\":\"s_1\",\"title\":\"Late\"," ++
             "\"status\":\"idle\",\"last_seq\":3}}}}\n",
     );
-    const handle = client.wait_handle() orelse return error.NotConnected;
     for (0..OPEN_FRAMES_MAX) |_| {
         if (app.current() != null) break;
+        const handle = link.wait_handle(&app, &client) orelse return error.NotConnected;
         _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
         _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
     }
     try testing.expectEqualStrings("s_1", app.current() orelse "");
+    try testing.expectEqual(3, client.delivered_seq("s_1").?);
+}
+
+test "link: the frame that takes a sidebar open's reply does not decode its snapshot" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "open-decode-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served = .empty;
+    client.served.insert(.@"session/subscribe");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    try link.open_sidebar(&app, &client, arena.allocator(), "s_1");
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":{" ++
+            "\"snapshot_seq\":3,\"session\":{\"id\":\"s_1\",\"title\":\"Late\"," ++
+            "\"status\":\"idle\",\"last_seq\":3},\"items\":[" ++
+            "{\"id\":\"i_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Why?\"}}," ++
+            "{\"id\":\"i_2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Because.\"}}]}}}\n",
+    );
+    const handle = client.wait_handle() orelse return error.NotConnected;
+    for (0..OPEN_FRAMES_MAX) |_| {
+        if (client.peek_async_kind(.session_subscribe) != null) break;
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+        try client.poll_async_ready();
+    } else return error.NoReply;
+
+    // The frame with the reply goes on: the open still shows as in progress.
+    _ = try link.read_connected(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqualStrings("s_1", if (app.opening) |*id| id.text() else "");
+
+    try settle_open(&app, &client, arena.allocator());
+    try testing.expectEqualStrings("s_1", app.current() orelse "");
+    try testing.expectEqual(2, app.timeline.rows.len);
+    try testing.expectEqualStrings("Because.", app.timeline.row(1).body);
     try testing.expectEqual(3, client.delivered_seq("s_1").?);
 }
 
