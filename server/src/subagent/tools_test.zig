@@ -4838,22 +4838,26 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         try testing.expectEqualStrings("no subagents", o_status.text);
     }
 
-    // Orchestrator is refused agent start verbs cleanly (no enum tags) and allows agent.status.
+    // Orchestrator keeps main's refusal bytes on agent.summarize and agent.orchestrator.
     var orch_rig: Rig = undefined;
     try orch_rig.init();
     defer orch_rig.deinit();
     orch_rig.coordinator.caller.role = .orchestrator;
     orch_rig.coordinator.caller.id = "yw_orch";
-    const want_orch = "agent start: not an orchestrator call. orchestrator uses: " ++
-        "subagent inline, subagent management, plan, subagent resume, workflow, " ++
-        "workflow.run, workflow inline, agent.status, msg, done, deliver, approval, " ++
-        "decision, wait, handoff.";
-    const orch_oracle = try orch_rig.go("return select(2, pcall(agent.oracle, {question='q'}))");
-    try testing.expectEqualStrings(want_orch, orch_oracle.text);
     const orch_sum = try orch_rig.go(
         "return select(2, pcall(agent.summarize, {of='session'}))",
     );
-    try testing.expectEqualStrings(want_orch, orch_sum.text);
+    try testing.expectEqualStrings(
+        "orchestrator: start subagents inside workflow.run{...}.",
+        orch_sum.text,
+    );
+    const orch_nested = try orch_rig.go(
+        "return select(2, pcall(agent.orchestrator, {goal='g', accept={'a'}}))",
+    );
+    try testing.expectEqualStrings(
+        "agent.orchestrator: only main starts an orchestrator",
+        orch_nested.text,
+    );
     const orch_status = try orch_rig.go("local rows, txt = agent.status{}; return txt");
     try testing.expect(!orch_status.failed);
     try testing.expectEqualStrings("no subagents", orch_status.text);

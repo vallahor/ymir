@@ -4964,20 +4964,11 @@ fn subagent_cancel(
     const args = std.json.parseFromValueLeaky(CancelArgs, arena, input, .{
         .ignore_unknown_fields = true,
     }) catch |err| return bad_args(arena, .subagent_cancel, err);
-    if (route.check(coordination.coordinator.caller.role, .subagent_manage)) |refusal| {
-        if (coordination.coordinator.caller.role == .consultant) return .{
-            .text = "subagent.cancel: a consultant starts and commands no subagents",
-            .failed = true,
-        };
-        return .{
-            .text = try route.text(arena, refusal, .{
-                .role = coordination.coordinator.caller.role,
-                .call = .subagent_manage,
-            }),
-            .failed = true,
-        };
-    }
     if (args.id.len == 0) return refused(arena, "subagent.cancel: id is required", .{});
+    if (coordination.coordinator.caller.role == .consultant) return .{
+        .text = "subagent.cancel: a consultant starts and commands no subagents",
+        .failed = true,
+    };
     const found = coordination.run_state(arena, args.id) catch |err|
         return failed(arena, "subagent.cancel", err);
     const state = found.state orelse return refused(arena, "no subagent {s}", .{
@@ -5051,56 +5042,18 @@ fn subagent_handoff(
         };
         return coordination.subagent_limit(arena, max);
     }
-    const restart_on: bool = switch (args.restart) {
-        .bool => |b| b,
-        .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
-        .null => false,
-        else => return refused(arena, "subagent.handoff: restart must be a boolean or string", .{}),
-    };
-    const role = coordination.coordinator.caller.role;
-    if (route.check(role, .subagent_manage)) |refusal| {
-        if (restart_on) {
-            coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Refused => return .{
-                    .text = coordination.coordinator.last_refusal,
-                    .failed = true,
-                },
-            };
-        }
-        if ((args.model != null or args.effort != null) and
-            (role == .consultant or role == .oracle))
-        {
-            return .{
-                .text = "subagent.handoff: a consultant or oracle commands no subagents",
-                .failed = true,
-            };
-        }
-        if (args.model == null and args.effort == null and
-            args.give == null and args.name == null and !restart_on)
-        {
-            switch (role) {
-                .subagent, .reviewer, .specialist, .consultant => return .{
-                    .text = handoff_module.REFUSED_ROLE,
-                    .failed = true,
-                },
-                else => {},
-            }
-        }
-        return .{
-            .text = try route.text(arena, refusal, .{
-                .role = role,
-                .call = .subagent_manage,
-            }),
-            .failed = true,
-        };
-    }
     const id = std.mem.trim(u8, args.id, " \t\r\n");
     if (id.len == 0) return refused(
         arena,
         "subagent.handoff: id is required (or limit=N for main)",
         .{},
     );
+    const restart_on: bool = switch (args.restart) {
+        .bool => |b| b,
+        .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
+        .null => false,
+        else => return refused(arena, "subagent.handoff: restart must be a boolean or string", .{}),
+    };
     if (args.give) |target| {
         return coordination.give_subagent(arena, id, target);
     }
@@ -5130,6 +5083,13 @@ fn subagent_handoff(
     }
     if (args.model != null or args.effort != null) {
         const Thinking = @import("../agent/thinking.zig").Level;
+        switch (coordination.coordinator.caller.role) {
+            .consultant, .oracle => return .{
+                .text = "subagent.handoff: a consultant or oracle commands no subagents",
+                .failed = true,
+            },
+            .main, .orchestrator, .subagent, .reviewer, .specialist, .workflow => {},
+        }
         const level: ?Thinking = if (args.effort) |effort| Thinking.parse(effort) orelse return .{
             .text = Coordinator.EFFORT_ERROR,
             .failed = true,
@@ -25483,7 +25443,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_orch_sib.text,
     );
 
-    // Subagent and reviewer roles are refused at the route gate for subagent_manage.
+    // Subagent role is refused on read-only handoff packet build.
     var subagent_coord: Coordination = undefined;
     try subagent_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,

@@ -29,7 +29,7 @@ pub const CoordCall = enum {
     /// `workflow.run{..., inline=true}` or a leading `--- inline=true`: the caller runs each
     /// stage and ends it with `deliver{}`.
     workflow_inline,
-    /// `agent.orchestrator{}`, `agent.oracle{}`, `agent.summarize{}`: main only.
+    /// `agent.orchestrator{}`, `agent.oracle{}`, `agent.summarize{}`: starts an agent.
     agent_start,
     /// `agent.status{}`: read-only status of your subagents, allowed for every role.
     agent_read,
@@ -64,30 +64,6 @@ pub const CoordCall = enum {
             .wait,
             .handoff,
             => false,
-        };
-    }
-
-    /// Surface name for refusal prose so internal enum tags never leak to models.
-    pub fn display_name(call: CoordCall) []const u8 {
-        return switch (call) {
-            .start => "subagent start",
-            .subagent_inline => "subagent inline",
-            .subagent_manage => "subagent management",
-            .plan => "plan",
-            .child_resume => "subagent resume",
-            .workflow => "workflow",
-            .workflow_start => "workflow.start",
-            .workflow_run => "workflow.run",
-            .workflow_inline => "workflow inline",
-            .agent_start => "agent start",
-            .agent_read => "agent.status",
-            .msg => "msg",
-            .done => "done",
-            .deliver => "deliver",
-            .approval => "approval",
-            .decision => "decision",
-            .wait => "wait",
-            .handoff => "handoff",
         };
     }
 };
@@ -271,21 +247,6 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
     };
 }
 
-/// Top-level `agent.orchestrator/oracle/summarize` starts are main only.
-fn agent_start_allowed(role: Role, call: CoordCall) bool {
-    return call != .agent_start or role == .main;
-}
-
-/// Management verbs beyond `msg`/`wait` belong to starter roles (main, orchestrator, workflow).
-fn subagent_manage_allowed(role: Role, call: CoordCall) bool {
-    return call != .subagent_manage or start_refusal(role) == null;
-}
-
-/// Inline subagent stage verbs belong to starter roles (main, orchestrator, workflow).
-fn subagent_inline_allowed(role: Role, call: CoordCall) bool {
-    return call != .subagent_inline or start_refusal(role) == null;
-}
-
 /// C5: a direct child start by an orchestrator; its children start inside `workflow.run{}`.
 fn orchestrator_direct_start(role: Role, call: CoordCall) bool {
     return role == .orchestrator and call == .start;
@@ -304,21 +265,16 @@ pub fn start_refusal(role: Role) ?RouteRefusal {
 const ROLE_COUNT = std.enums.values(Role).len;
 const CALL_COUNT = std.enums.values(CoordCall).len;
 
-/// The route table, Role x CoordCall. Enforces the per-role coordination matrix (section 6.2):
-/// main gets everything except non-inline workflow.run; orchestrator cannot call agent_start or
-/// direct subagent starts; workflow cannot call workflow start/run forms or agent_start;
-/// non-starter roles get read-only agent_read plus msg/wait and no subagent/workflow verbs.
+/// The route table, Role x CoordCall. A start is the role's to make only when the role has no
+/// start refusal. Every other call passes the route; a later check of that call (a deliver
+/// without a stage, a done of a session) keeps its own refusal.
 const TABLE: [ROLE_COUNT][CALL_COUNT]bool = table: {
-    @setEvalBranchQuota(4000);
     var table: [ROLE_COUNT][CALL_COUNT]bool = undefined;
     for (std.enums.values(Role)) |role| {
         for (std.enums.values(CoordCall)) |call| {
             table[@backingInt(role)][@backingInt(call)] =
                 (!call.starts() or start_refusal(role) == null) and
                 workflow_form_allowed(role, call) and
-                agent_start_allowed(role, call) and
-                subagent_manage_allowed(role, call) and
-                subagent_inline_allowed(role, call) and
                 !orchestrator_direct_start(role, call);
         }
     }
@@ -333,7 +289,7 @@ pub fn allowed(role: Role, call: CoordCall) bool {
 /// The refusal of a call; null: the route admits it.
 pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
     if (allowed(role, call)) return null;
-    if (call.starts() or call == .subagent_inline) {
+    if (call.starts()) {
         if (start_refusal(role)) |refusal| return refusal;
     }
     if (orchestrator_direct_start(role, call)) return .orchestrator_needs_workflow;
@@ -388,13 +344,8 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
-            const article: []const u8 = switch (context.role) {
-                .orchestrator, .oracle => "an",
-                else => "a",
-            };
-            writer.print("{s}: not {s} {t} call. {t} uses:", .{
-                context.call.display_name(),
-                article,
+            writer.print("{t}: not a {t} call. {t} uses:", .{
+                context.call,
                 context.role,
                 context.role,
             }) catch return error.OutOfMemory;
@@ -402,8 +353,7 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
             for (std.enums.values(CoordCall)) |call| {
                 if (!allowed(context.role, call)) continue;
                 const separator: []const u8 = if (first) " " else ", ";
-                writer.print("{s}{s}", .{ separator, call.display_name() }) catch
-                    return error.OutOfMemory;
+                writer.print("{s}{t}", .{ separator, call }) catch return error.OutOfMemory;
                 first = false;
             }
             writer.writeByte('.') catch return error.OutOfMemory;
@@ -417,8 +367,6 @@ test "route: table rows per role" {
     // The calls each role may not make; every other call is allowed.
     const NON_STARTER = [_]CoordCall{
         .start,
-        .subagent_inline,
-        .subagent_manage,
         .child_resume,
         .workflow,
         .workflow_start,
@@ -427,8 +375,8 @@ test "route: table rows per role" {
         .agent_start,
     };
     const MAIN = [_]CoordCall{.workflow_run};
-    const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start, .agent_start };
-    const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline, .agent_start };
+    const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start };
+    const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline };
     const rows = .{
         .{ Role.main, &MAIN },
         .{ Role.orchestrator, &ORCHESTRATOR },
@@ -446,7 +394,9 @@ test "route: table rows per role" {
             const refused = std.mem.findScalar(CoordCall, row[1], call) != null;
             try testing.expectEqual(!refused, allowed(row[0], call));
             if (refused) {
-                try testing.expect(check(row[0], call) != null);
+                const got = check(row[0], call);
+                try testing.expect(got != null);
+                try testing.expect(got.? != .not_in_role);
             } else {
                 try testing.expectEqual(@as(?RouteRefusal, null), check(row[0], call));
             }
@@ -496,16 +446,9 @@ test "route: refusal texts" {
         try text(arena, .subagent_starts_nothing, .{ .role = .subagent, .call = .start }),
     );
     try testing.expectEqualStrings(
-        "subagent start: not a reviewer call. reviewer uses: plan, agent.status, msg, done, " ++
-            "deliver, approval, decision, wait, handoff.",
+        "start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, plan, " ++
+            "agent_read, msg, done, deliver, approval, decision, wait, handoff.",
         try text(arena, .not_in_role, .{ .role = .reviewer, .call = .start }),
-    );
-    try testing.expectEqualStrings(
-        "agent start: not an orchestrator call. orchestrator uses: subagent inline, " ++
-            "subagent management, plan, subagent resume, workflow, workflow.run, " ++
-            "workflow inline, agent.status, msg, done, deliver, approval, decision, wait, " ++
-            "handoff.",
-        try text(arena, .not_in_role, .{ .role = .orchestrator, .call = .agent_start }),
     );
     try testing.expectEqualStrings(
         "subagent.handoff: only main sets the tree limit; ask your parent with msg{call=true}.",

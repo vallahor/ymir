@@ -342,14 +342,8 @@ test "route: helper_call admits subagent_wait for every role and gates managemen
             &stop,
             null,
         );
-        const starter = switch (role) {
-            .main, .orchestrator, .workflow => true,
-            .subagent, .reviewer, .specialist, .consultant, .oracle => false,
-        };
-        try testing.expectEqual(!starter, listed.failed);
-        if (!starter) {
-            try testing.expect(std.mem.startsWith(u8, listed.text, "subagent management: not "));
-        }
+        try testing.expect(!listed.failed);
+        try testing.expectEqualStrings("No subagents match.", listed.text);
     }
 
     // agent_call enforces route admission before use_plan on non-main callers with step/plan.

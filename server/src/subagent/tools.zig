@@ -850,8 +850,9 @@ pub const DecisionsArgs = struct {
 };
 
 /// Dispatches the native `agent` tool by closed `AgentAction` enum (`orchestrator`, `oracle`,
-/// `summarize`, `status`). Start actions require `agent_start` (main only); `status` requires
-/// `agent_read` (allowed read-only for every role).
+/// `summarize`, `status`). `orchestrator` is main only; `oracle` checks `agent_start`;
+/// `summarize` routes through `start_with_options` (`may_call(.start)`); `status` checks
+/// `agent_read`.
 fn agent_dispatch(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -889,9 +890,6 @@ fn agent_dispatch(
     const stripped = try std.json.Stringify.valueAlloc(arena, parsed, .{});
     return switch (action) {
         .orchestrator => {
-            if (route_module.check(coordinator.caller.role, .agent_start) != null) {
-                return .{ .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR, .failed = true };
-            }
             const decoded = try subagent.decode_agent_orchestrator(arena, stripped);
             const role_payload = switch (decoded) {
                 .refused => |why| return .{ .text = why, .failed = true },
@@ -903,11 +901,19 @@ fn agent_dispatch(
                     .failed = true,
                 },
                 .refused => |why| .{ .text = why, .failed = true },
-                .ok => |payload| coordinator.start_with_options(
-                    arena,
-                    try parse(StartArgs, arena, payload),
-                    .{},
-                ),
+                .ok => |payload| {
+                    if (coordinator.caller.role != .main) {
+                        return .{
+                            .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
+                            .failed = true,
+                        };
+                    }
+                    return coordinator.start_with_options(
+                        arena,
+                        try parse(StartArgs, arena, payload),
+                        .{},
+                    );
+                },
             };
         },
         .oracle => {
@@ -933,7 +939,6 @@ fn agent_dispatch(
             return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
         },
         .summarize => {
-            try coordinator.may_call(arena, .agent_start);
             return switch (try subagent.decode_agent_summarize(arena, stripped)) {
                 .refused => |why| .{ .text = why, .failed = true },
                 .inline_stage => .{
@@ -1452,7 +1457,7 @@ fn subagent_start(
         .refused => |why| .{ .text = why, .failed = true },
         .inline_stage => |stage| blk: {
             try coordinator.may_call(arena, .subagent_inline);
-            if (coordinator.caller.role == .main) {
+            if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
                 if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
                     break :blk .{
                         .text = "subagent: caller has no id; cannot open an inline stage.",
