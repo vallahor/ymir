@@ -96,6 +96,7 @@ const subagent_run_module = @import("../subagent/run.zig");
 const resume_note = @import("../subagent/resume_note.zig");
 const SubagentRun = subagent_run_module.Run;
 const SubagentRole = subagent_run_module.Role;
+const SubagentTaskKind = subagent_run_module.TaskKind;
 const Status = @import("../subagent/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
@@ -491,9 +492,15 @@ fn open_subagent_db(
     return store.open(.project, path_z, mode, &refusal) catch null;
 }
 
-/// The focus role of a run's role: a consultant answers one question and has none.
-fn focus_role_of(role: SubagentRole) Focus.Role {
-    return role.focus();
+/// The focus role of a run: a consultant answers one question and has none; a subagent whose
+/// task kind does not ask for code is read-only.
+fn focus_role_of(role: SubagentRole, kind: SubagentTaskKind) Focus.Role {
+    const focus_role = role.focus();
+    if (focus_role != .subagent) return focus_role;
+    return switch (kind) {
+        .code, .fix, .integrate => .subagent,
+        .review, .investigate, .design, .docs, .eval, .summarize => .read_only,
+    };
 }
 
 /// The focus state of a subagent: the paths its brief and orchestrator resume name, and the
@@ -505,7 +512,7 @@ fn subagent_focus(
     planner_db: ?planner.Db,
     now_ms: i64,
 ) !Focus {
-    var state: Focus = .init(gpa, focus_role_of(run_row.role), now_ms);
+    var state: Focus = .init(gpa, focus_role_of(run_row.role, run_row.kind), now_ms);
     errdefer state.deinit();
     try state.brief(run_row.task);
     if (run_row.resume_task and run_row.resume_text.len > 0) {
@@ -1317,7 +1324,7 @@ pub fn run(
             subagents.wake = .{ .context = control.context, .wait_fn = wait_fn };
         }
     }
-    if (subagent_run) |run_row| if (focus_role_of(run_row.role) != .off) {
+    if (subagent_run) |run_row| if (focus_role_of(run_row.role, run_row.kind) != .off) {
         const state = try subagent_focus(gpa, arena, run_row, if (coordinated)
             coordination.planner_db
         else
@@ -8007,8 +8014,64 @@ test "runner process: subagent focus anchor is task/resume first line; consultan
     try testing.expectEqual(1, woken.tokens.items.len);
     try testing.expectEqual(
         Focus.Role.off,
-        focus_role_of(@as(SubagentRun, .{ .id = "yw_2", .role = .consultant }).role),
+        focus_role_of(.consultant, .investigate),
     );
+}
+
+/// The host's signals of 30 rounds that read outside the task's files, 1 min apart, with no
+/// edit, for a run row; each note the agent got must be empty when `quiet`.
+fn test_focus_drifts(
+    arena: std.mem.Allocator,
+    run_row: SubagentRun,
+    quiet: bool,
+) ![]const Focus.Drift {
+    const testing = std.testing;
+    var state = try subagent_focus(testing.allocator, arena, run_row, null, 0);
+    defer state.deinit();
+    var drifts: std.ArrayList(Focus.Drift) = .empty;
+    const look: notes_module.Call =
+        .{ .name = "grep", .args_json = "{\"path\":\"lib\"}", .text = "", .is_error = false };
+    for (1..31) |index| {
+        const now_ms: i64 = @as(i64, @intCast(index)) * 60_000;
+        const line = try state.note(arena, "/work/project", &.{look}, &.{}, now_ms, &drifts);
+        if (quiet) try testing.expectEqualStrings("", line);
+    }
+    return drifts.items;
+}
+
+test "runner process: read-only runs get no idle or off-brief signal; a code run does" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const task = "Audit src/a.zig.";
+    const read_only = [_]SubagentRun{
+        .{ .id = "yw_1", .task = task, .kind = .investigate },
+        .{ .id = "yw_1", .task = task, .kind = .design },
+        .{ .id = "yw_1", .task = task, .kind = .docs },
+        .{ .id = "yw_1", .task = task, .kind = .eval },
+        .{ .id = "yw_1", .task = task, .role = .reviewer },
+    };
+    // No note to the agent and no signal for the host: its parent never sees it drifting.
+    for (read_only) |run_row| {
+        try testing.expectEqual(0, (try test_focus_drifts(arena, run_row, true)).len);
+    }
+    // A code run with the same rounds crosses idle to its second level (its parent is told)
+    // and off-brief to its first.
+    const code_drifts =
+        try test_focus_drifts(arena, .{ .id = "yw_1", .task = task, .kind = .code }, false);
+    var idle_level: u2 = 0;
+    var off_brief_level: u2 = 0;
+    for (code_drifts) |drift| {
+        const signal = drift.signal orelse continue;
+        switch (signal) {
+            .idle => idle_level = @max(idle_level, drift.level),
+            .off_brief => off_brief_level = @max(off_brief_level, drift.level),
+            .reread, .external => {},
+        }
+    }
+    try testing.expectEqual(2, idle_level);
+    try testing.expectEqual(1, off_brief_level);
 }
 
 // no reference test: git grep -n anchor a0301b53d -- 'src/*_test.odin' has no review row;
