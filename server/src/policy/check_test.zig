@@ -1231,7 +1231,7 @@ test "one check: ymir's own state and the secrets are locked for every tool and 
         .args = "{\"path\":\"../../project.db\"}",
     }, .main, .{}, .{});
     if (std.mem.find(u8, reason.text, "project.db") == null or
-        std.mem.find(u8, reason.text, "db{}") == null)
+        std.mem.find(u8, reason.text, "db{name=\"project\", sql=\"SELECT ...\"}") == null)
     {
         try out.print(a, "read ../../project.db: no clear reason: {s}\n", .{reason.text});
     }

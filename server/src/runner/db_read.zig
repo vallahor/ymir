@@ -150,7 +150,8 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         error.BadArguments => "bad arguments; give a SELECT or schema=true to db{}",
         error.UnregisteredFile => "not a readable SQLite file; db{} reads name=\"project\", " ++
-            "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in this checkout",
+            "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in " ++
+            "this checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
         error.Authorization, error.ReadOnly => "only one SELECT (or a read-only PRAGMA such as " ++
@@ -2947,7 +2948,22 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
     );
     try testing.expect(refused.failed);
 
-    // 5. A run without the state database says so.
+    // 5. Another database in the project's state folder: the refusal names what db{} reads.
+    var stray = try fixture_db(tmp.dir, arena, "repo/.ymir/local/other.db");
+    defer stray.close();
+    try stray.exec("CREATE TABLE t(a)");
+    const stray_args: Args = .{ .name = stray.filename(), .sql = "SELECT a FROM t" };
+    try expect_db(
+        place,
+        arena,
+        try std.json.Stringify.valueAlloc(arena, stray_args, .{}),
+        try arena.print("db: {s} is one of ymir's own files that db{{}} does not read (it " ++
+            "reads project, planner, ymir and the session.db files of your session tree)", .{
+            stray.filename(),
+        }),
+    );
+
+    // 6. A run without the state database says so.
     var bare = place;
     bare.ymir = null;
     const none = try db(bare, io, arena,
