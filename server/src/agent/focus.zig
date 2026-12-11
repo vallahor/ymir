@@ -97,7 +97,9 @@ const SCRATCH_PREFIXES = [_][]const u8{ "/tmp/ymir", "/var/folders/", "/private/
 /// Home folders: a path in one that is not in the project is outside.
 const HOME_PREFIXES = [_][]const u8{ "/Users/", "/home/" };
 
-pub const Role = enum { off, subagent, reviewer };
+/// `reviewer` and `read_only` (a subagent whose task kind does not ask for code) are watched for
+/// rereads and outside uses only: read-only work has no edit to reset idle or off-brief.
+pub const Role = enum { off, subagent, reviewer, read_only };
 pub const Signal = enum { idle, off_brief, reread, external };
 
 /// The calls a round reads; another name counts as nothing, unless it is a web call.
@@ -128,9 +130,8 @@ fn limit(role: Role, signal: Signal) u32 {
             .reread => 4,
             .external => 2,
         },
-        .reviewer => switch (signal) {
-            .idle => 40,
-            .off_brief => 24,
+        .reviewer, .read_only => switch (signal) {
+            .idle, .off_brief => 0,
             .reread => 4,
             .external => 2,
         },
@@ -236,9 +237,9 @@ fn next_action(role: Role, signal: Signal) []const u8 {
         .reviewer => "Use the evidence already collected to produce a bounded finding or name " ++
             "the specific missing fact for one targeted lookup. Read-only work stays " ++
             "read-only.",
-        .subagent, .off => "Choose one small deliverable and its check now. Use the evidence " ++
-            "already collected to implement/test it, or name the specific missing fact for " ++
-            "one targeted lookup. For read-only work, produce a bounded finding or concrete " ++
+        .subagent, .read_only, .off => "Choose one small deliverable and its check now. Use the " ++
+            "evidence already collected to implement/test it, or name the specific missing fact " ++
+            "for one targeted lookup. For read-only work, produce a bounded finding or concrete " ++
             "blocker. Do not edit just to reset this heuristic.",
     };
 }
