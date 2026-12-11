@@ -121,7 +121,7 @@ test "client: a real host: initialize, create a session, start a turn and read i
     try testing.expectEqualStrings("a titled session", listed.sessions[0].title);
 
     // The runner wrote the create's title to session.db before the turn: a new snapshot has it.
-    try client.unsubscribe(arena, session);
+    _ = try client.unsubscribe(session);
     const again = try client.subscribe(arena, .{ .session = session, .snapshot = .full });
     try testing.expectEqualStrings("a titled session", again.snapshot.?.session.title);
 }

@@ -883,7 +883,13 @@ fn end_session(
 ) error{ OutOfMemory, TooManySubagents }!bool {
     if (try read_stats(state, client, arena)) return true;
     if (try read_subagents(state, client, arena)) return true;
-    client.unsubscribe(arena, state.session) catch |err| switch (err) {
+    // The wait for the reply also takes the events that come before it.
+    const id = client.unsubscribe(state.session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Closed, error.NotConnected => return true,
+        else => return false,
+    };
+    _ = client.wait_reply(arena, .@"session/unsubscribe", id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
         else => {},

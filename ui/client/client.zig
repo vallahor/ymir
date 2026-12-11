@@ -48,6 +48,8 @@ pub const AsyncKind = enum(u8) {
     backlog_list,
     untitled_session_read,
     untitled_project_sessions,
+    /// `begin_subscribe`: the client keeps the session when its reply comes.
+    session_subscribe,
 };
 
 pub const AsyncMeta = struct {
@@ -442,32 +444,77 @@ pub const Client = struct {
     pub fn subscribe(client: *Client, arena: Allocator, params: wire.SubscribeParams) Error!wire.SubscribeResult {
         if (params.session.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         const known = client.find_subscription(params.session);
-        if (known == null and client.subscription_count == SUBSCRIPTIONS_MAX) return error.TooManySubscriptions;
+        if (known == null and client.subscription_count == SUBSCRIPTIONS_MAX)
+            return error.TooManySubscriptions;
         const result = try client.call(arena, .@"session/subscribe", params);
-        const subscription = known orelse add: {
-            const added = &client.subscriptions[client.subscription_count];
-            added.* = .{ .session_len = @intCast(params.session.len) };
-            @memcpy(added.session_buffer[0..params.session.len], params.session);
-            client.subscription_count += 1;
-            break :add added;
-        };
-        if (result.snapshot) |snapshot| {
-            subscription.delivered_seq = snapshot.snapshot_seq;
-        } else if (params.after_seq) |after_seq| {
-            subscription.delivered_seq = after_seq;
-        } else {
-            subscription.delivered_seq = result.last_seq;
-        }
+        const snapshot_seq = if (result.snapshot) |snapshot| snapshot.snapshot_seq else null;
+        const seq = snapshot_seq orelse params.after_seq orelse result.last_seq;
+        client.keep_subscription(params.session, seq);
         return result;
     }
 
-    /// `session/unsubscribe`; the session leaves the reconnect list.
-    pub fn unsubscribe(client: *Client, arena: Allocator, session: []const u8) Error!void {
-        _ = try client.call(arena, .@"session/unsubscribe", .{ .session = session });
-        const subscription = client.find_subscription(session) orelse return;
+    /// The session joins the reconnect list with `seq` as its last delivered event.
+    fn keep_subscription(client: *Client, session: []const u8, seq: i64) void {
+        const subscription = client.find_subscription(session) orelse add: {
+            // `subscribe` and `begin_subscribe` checked the length and the free entry.
+            assert(client.subscription_count < SUBSCRIPTIONS_MAX);
+            const added = &client.subscriptions[client.subscription_count];
+            added.* = .{ .session_len = @intCast(session.len) };
+            @memcpy(added.session_buffer[0..session.len], session);
+            client.subscription_count += 1;
+            break :add added;
+        };
+        subscription.delivered_seq = seq;
+    }
+
+    /// The seqs of a `session/subscribe` reply, read when the reply comes so that the events
+    /// after it pass the delivered-seq filter.
+    const SubscribeSeqs = struct {
+        result: ?struct {
+            last_seq: i64 = 0,
+            snapshot: ?struct { snapshot_seq: i64 } = null,
+        } = null,
+    };
+
+    fn receive_subscribe(client: *Client, slot: *const AsyncSlot, line: []const u8) Error!void {
+        _ = client.scratch.reset(.retain_capacity);
+        const scratch = client.scratch.allocator();
+        const reply = std.json.parseFromSliceLeaky(SubscribeSeqs, scratch, line, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadMessage,
+        };
+        // An error reply keeps no session; `take_async` gives the error.
+        const result = reply.result orelse return;
+        const after_seq: ?i64 = if (slot.aux_u8 == 1) slot.aux_i64 else null;
+        const snapshot_seq = if (result.snapshot) |snapshot| snapshot.snapshot_seq else null;
+        client.keep_subscription(slot.tag(), snapshot_seq orelse after_seq orelse result.last_seq);
+    }
+
+    /// `session/subscribe` as an async request: `take_async` gives its result.
+    pub fn begin_subscribe(client: *Client, params: wire.SubscribeParams) Error!i64 {
+        if (params.session.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        const known = client.find_subscription(params.session);
+        if (known == null and client.subscription_count == SUBSCRIPTIONS_MAX)
+            return error.TooManySubscriptions;
+        return client.begin_async(.session_subscribe, .@"session/subscribe", params, .{
+            .tag = params.session,
+            .aux_i64 = params.after_seq orelse 0,
+            .aux_u8 = @intFromBool(params.after_seq != null),
+        });
+    }
+
+    /// Sends `session/unsubscribe` and does not wait for its reply; the session leaves the
+    /// reconnect list. Returns the request id: `wait_reply` takes the reply, or a reader
+    /// drops it as a stale reply.
+    pub fn unsubscribe(client: *Client, session: []const u8) Error!i64 {
+        const id = try client.start_request(.@"session/unsubscribe", .{ .session = session });
+        const subscription = client.find_subscription(session) orelse return id;
         const index = subscription - &client.subscriptions[0];
         client.subscription_count -= 1;
         client.subscriptions[index] = client.subscriptions[client.subscription_count];
+        return id;
     }
 
     /// The seq of the last durable event of `session` given to the caller.
@@ -485,6 +532,17 @@ pub const Client = struct {
         params: wire.Params(method),
     ) Error!wire.Result(method) {
         const id = try client.start_request(method, params);
+        return client.wait_reply(arena, method, id);
+    }
+
+    /// Waits for the reply to the request `id`; it keeps the events and the replies of other
+    /// requests that come first.
+    pub fn wait_reply(
+        client: *Client,
+        arena: Allocator,
+        comptime method: wire.Method,
+        id: i64,
+    ) Error!wire.Result(method) {
         const deadline = client.deadline_from_now();
         var stale: u32 = 0;
         while (stale <= STALE_REPLIES_MAX) {
@@ -837,6 +895,7 @@ pub const Client = struct {
                 if (!slot.received) {
                     try slot.line.appendSlice(client.gpa, line);
                     slot.received = true;
+                    if (slot.kind == .session_subscribe) try client.receive_subscribe(slot, line);
                 }
                 return true;
             }

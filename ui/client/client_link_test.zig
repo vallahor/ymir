@@ -151,6 +151,90 @@ test "client link: an Io with no concurrent task refuses the link and keeps no c
     try testing.expectError(error.EndOfStream, reader.interface.takeByte());
 }
 
+test "client link: an async subscribe keeps the session when its reply comes" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    const id = try client.begin_subscribe(.{ .session = "s_1", .snapshot = .full });
+    try testing.expectEqual(null, client.delivered_seq("s_1"));
+    // The reply, the event at the snapshot's seq (sent twice) and the next event, in one pass.
+    const event = "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\"," ++
+        "\"seq\":{d},\"type\":\"turn.started\",\"at\":\"t\",\"data\":{{}}}}}}\n";
+    var writer = peer.writer(io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":10," ++
+        "\"snapshot\":{{\"snapshot_seq\":10,\"session\":{{\"id\":\"s_1\",\"status\":\"idle\"," ++
+        "\"last_seq\":10}},\"items\":[]}}}}}}\n" ++ event ++ event, .{ id, 10, 11 });
+    const handle = client.wait_handle() orelse return error.NoHandle;
+    try testing.expect(try Wake.wait_ready(handle, WAIT_MS));
+    const message = try client.next_message(arena);
+    try testing.expectEqual(11, message.event.seq.?);
+    try testing.expectEqual(11, client.delivered_seq("s_1").?);
+    const subscribed = try client.take_async(arena, id, .@"session/subscribe");
+    try testing.expectEqual(10, subscribed.snapshot.?.snapshot_seq);
+}
+
+test "client link: an unsubscribe does not wait for its reply" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    // The host never answers; the request still goes out.
+    const timer = Io.Timestamp.now(io, .awake);
+    _ = try client.unsubscribe("s_1");
+    try testing.expect(timer.untilNow(io, .awake).toMilliseconds() < TIMEOUT_MS);
+    var buffer: [256]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    const line = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+    try testing.expect(std.mem.find(u8, line, "\"method\":\"session/unsubscribe\"") != null);
+}
+
+test "client link: a refused async subscribe keeps no session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    const id = try client.begin_subscribe(.{ .session = "s_1", .snapshot = .full });
+    var writer = peer.writer(io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32001," ++
+        "\"message\":\"no such session\"}}}}\n", .{id});
+    const handle = client.wait_handle() orelse return error.NoHandle;
+    try testing.expect(try Wake.wait_ready(handle, WAIT_MS));
+    try client.poll_async_ready();
+    try testing.expectError(error.Remote, client.take_async(arena, id, .@"session/subscribe"));
+    try testing.expectEqual(null, client.delivered_seq("s_1"));
+}
+
 fn write_events(io: Io, peer: Io.net.Stream, written: *Io.Event) !void {
     defer written.set(io);
     const head = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++

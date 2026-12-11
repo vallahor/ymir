@@ -425,7 +425,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
     const same = app.session_len > 0 and std.mem.eql(u8, app.session(), id);
     if (app.session_len > 0 and !same) {
         if (client.serves(.@"session/unsubscribe")) {
-            try client.unsubscribe(arena, app.session());
+            _ = try client.unsubscribe(app.session());
         }
         app.session_len = 0;
     }
