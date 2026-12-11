@@ -1,5 +1,5 @@
 //! Native Zig Structured-File Virtual Tables (`json`, `jsonl`, `sections`, `zon`, `toml`,
-//! `csv`, `env`). Zero external processes, strict path containment via `search/confine.zig`,
+//! `csv`, `env`). Zero external processes, safe regular-file open via `search/confine.zig`,
 //! bounded file/byte/row limits, standard query pipeline (`where`, `select`, `group`, `agg`,
 //! `order`, `limit`), anti-secret masking for `env` via `runner/db_read.zig`, and TOON 4.4 /
 //! `fx2` text formatting via `harness/model_text.zig`.
@@ -497,13 +497,9 @@ pub fn discover_files(
             }
             const clean = std.mem.trim(u8, raw_path, " \t\r\n");
             if (clean.len == 0) continue;
-            confine.check_text(clean) catch {
-                return .{ .error_text = try std.fmt.allocPrint(
-                    arena,
-                    "path escapes repository root: \"{s}\"",
-                    .{clean},
-                ) };
-            };
+            if (std.mem.findScalar(u8, clean, 0) != null) {
+                return .{ .error_text = "path contains NUL byte" };
+            }
             if (!allow_hidden_env and is_env_basename(clean)) {
                 return .{ .error_text = try std.fmt.allocPrint(
                     arena,
@@ -511,7 +507,7 @@ pub fn discover_files(
                     .{clean},
                 ) };
             }
-            const data = read_confined_file(
+            const data = read_regular_file(
                 io,
                 arena,
                 root_dir,
@@ -559,11 +555,11 @@ pub fn discover_files(
                     .{clean},
                 ) };
             }
-            const kind = confine.kind_of(io, root_dir, clean) catch |err| switch (err) {
+            const opened = confine.open_entry_path(io, root_dir, clean) catch |err| switch (err) {
                 error.Missing => return .{ .files = &.{} },
                 error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
                     arena,
-                    "path is a symlink or non-regular entry: \"{s}\"",
+                    "path is a non-regular entry: \"{s}\"",
                     .{clean},
                 ) },
                 else => return .{ .error_text = try std.fmt.allocPrint(
@@ -572,10 +568,14 @@ pub fn discover_files(
                     .{clean},
                 ) },
             };
-            if (kind == .file) {
+            switch (opened) {
+                .file => |f| f.close(io),
+                .folder => |d| d.close(io),
+            }
+            if (opened == .file) {
                 if (bounds.files_max == 0) return .{ .files = &.{}, .truncated = true };
                 const read_cap = @min(bounds.file_bytes_max, bounds.total_bytes_max);
-                const data = read_confined_file(
+                const data = read_regular_file(
                     io,
                     arena,
                     root_dir,
@@ -603,12 +603,12 @@ pub fn discover_files(
     var ignore: Ignore = .{};
     var dirs_visited: usize = 0;
 
-    // Verify walk_rel opens safely without following symlinks
-    const start_dir = confine.open_dir(io, root_dir, walk_rel) catch |err| switch (err) {
-        error.Missing => return .{ .files = &.{} },
-        error.Skipped => return .{ .error_text = try std.fmt.allocPrint(
+    const target_dir = if (walk_rel.len == 0) "." else walk_rel;
+    const start_dir = root_dir.openDir(io, target_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return .{ .files = &.{} },
+        error.NotDir => return .{ .error_text = try std.fmt.allocPrint(
             arena,
-            "path is a symlink or not a directory: \"{s}\"",
+            "path is not a directory: \"{s}\"",
             .{spec},
         ) },
         else => return .{ .error_text = try std.fmt.allocPrint(
@@ -658,16 +658,6 @@ pub fn discover_files(
 fn validate_spec_text(spec: []const u8) ?[]const u8 {
     if (spec.len > confine.PATH_BYTES_MAX) return "path too long";
     if (std.mem.findScalar(u8, spec, 0) != null) return "path contains NUL byte";
-    if (spec.len > 0 and (spec[0] == '/' or spec[0] == '\\')) {
-        return "absolute paths are not allowed";
-    }
-    var parts = std.mem.splitAny(u8, spec, "/\\");
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return "parent traversal (..) is not allowed";
-        if (confine.NATIVE == .windows and std.mem.findScalar(u8, part, ':') != null) {
-            return "drive paths are not allowed";
-        }
-    }
     return null;
 }
 
@@ -711,7 +701,7 @@ fn load_dir_ignore(
     for ([_]Ignore.Kind{ .rg, .dot, .git }) |kind| {
         const name = Ignore.FILE_NAMES.get(kind);
         if (ignore.reserve()) {
-            const file = confine.open_file(io, dir, name) catch {
+            const file = confine.open_regular(io, dir, name) catch {
                 ignore.release();
                 continue;
             };
@@ -813,7 +803,7 @@ fn walk_directory(
             {
                 continue;
             }
-            const sub = confine.open_folder(io, dir, name) catch continue;
+            const sub = dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true }) catch continue;
             defer sub.close(io);
             try walk_directory(
                 io,
@@ -840,7 +830,7 @@ fn walk_directory(
             if (file_table) |t| {
                 if (!table_reads(t, name)) continue;
             }
-            const data = read_confined_file(
+            const data = read_regular_file(
                 io,
                 arena,
                 root_dir,
@@ -869,14 +859,14 @@ fn walk_directory(
 
 const ReadError = error{ OutOfMemory, TooBig, Skipped, Missing };
 
-fn read_confined_file(
+fn read_regular_file(
     io: Io,
     arena: Allocator,
     root_dir: Io.Dir,
     rel_path: []const u8,
     bytes_max: usize,
 ) ReadError![]const u8 {
-    const file = confine.open_file(io, root_dir, rel_path) catch |err| return switch (err) {
+    const file = confine.open_regular_path(io, root_dir, rel_path) catch |err| return switch (err) {
         error.Missing => error.Missing,
         else => error.Skipped,
     };

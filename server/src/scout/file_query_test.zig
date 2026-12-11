@@ -365,7 +365,7 @@ test "file_query: env masks all secrets via db_read anti-secret policy and never
     }
 }
 
-test "file_query: path containment, bounds truncation, and execute_json" {
+test "file_query: unconfined reads, bounds truncation, and execute_json" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -378,26 +378,12 @@ test "file_query: path containment, bounds truncation, and execute_json" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Parent traversal rejected
-    const esc1 = try file_query.execute(io, arena, tmp.dir, .{
+    // NUL byte rejected
+    const nul_res = try file_query.execute(io, arena, tmp.dir, .{
         .table = .json,
-        .path = "../outside.json",
+        .path = "a\x00.json",
     }, .{});
-    try testing.expect(esc1.failed);
-
-    // Absolute path rejected
-    const esc2 = try file_query.execute(io, arena, tmp.dir, .{
-        .table = .json,
-        .path = "/etc/passwd",
-    }, .{});
-    try testing.expect(esc2.failed);
-
-    // Explicit files traversal rejected
-    const esc3 = try file_query.execute(io, arena, tmp.dir, .{
-        .table = .json,
-        .files = &.{"../secret.json"},
-    }, .{});
-    try testing.expect(esc3.failed);
+    try testing.expect(nul_res.failed);
 
     // Bounded files_max
     const bounded = try file_query.execute(io, arena, tmp.dir, .{

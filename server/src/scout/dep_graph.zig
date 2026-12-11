@@ -1,13 +1,12 @@
 //! Native Zig Module Dependency & Call Graph Virtual Tables (`imports`, `callers`).
 //! Zero LSP, zero external processes: extracts cross-language imports and call sites via
 //! `syntax/universal.zig` (Tree-sitter + `line_finder` fallback), enforces strict path
-//! containment via `search/confine.zig`, supports `where`/`select`/`group`/`agg`/`order`/`limit`
+//! supports `where`/`select`/`group`/`agg`/`order`/`limit`
 //! for reverse dependencies, fan-in, fan-out, and module edges, and renders TOON 4.4 / `fx2`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const JsonValue = std.json.Value;
-const confine = @import("../search/confine.zig");
 const universal = @import("../syntax/universal.zig");
 const ts = @import("../syntax/ts.zig");
 const line_finder = @import("line_finder.zig");
@@ -514,12 +513,10 @@ fn join_confined_rel(
     }
 
     if (stack.items.len == 0) return null;
-    const joined = try std.mem.join(arena, "/", stack.items);
-    confine.check_text(joined) catch return null;
-    return joined;
+    return try std.mem.join(arena, "/", stack.items);
 }
 
 fn is_regular_file(io: Io, root_dir: Io.Dir, rel_path: []const u8) bool {
-    const kind = confine.kind_of(io, root_dir, rel_path) catch return false;
-    return kind == .file;
+    const st = root_dir.statFile(io, rel_path, .{}) catch return false;
+    return st.kind == .file;
 }

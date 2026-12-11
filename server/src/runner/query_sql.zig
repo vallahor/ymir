@@ -2648,7 +2648,7 @@ fn extract_sql_handle_paths(
                     try seen.put(arena, clean, {});
                     try out.append(arena, clean);
                 },
-                .empty, .root, .unconfined => cloneable = false,
+                .empty, .root => cloneable = false,
             }
         } else {
             // Non-.db targets other than project/planner resolve to session or cross-session DBs.
@@ -2675,7 +2675,7 @@ fn extract_sql_handle_paths(
                             try out.append(arena, clean);
                         }
                     },
-                    .empty, .root, .unconfined => {},
+                    .empty, .root => {},
                 }
             }
         }

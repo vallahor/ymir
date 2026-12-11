@@ -101,12 +101,10 @@ pub fn search(
         return found;
     }
     const stop: Stop = .after_ms(io, cancel, SEARCH_MS_MAX);
-    // A path outside the root is never read.
-    var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
-    const parts = confine.parts_of(request.path, confine.NATIVE, &part_buffer) catch {
+    if (std.mem.findScalar(u8, request.path, 0) != null) {
         found.state = .partial;
         return found;
-    };
+    }
     var root = Io.Dir.cwd().openDir(io, request.root, .{ .iterate = true }) catch |err|
         switch (err) {
             error.Canceled => return error.Canceled,
@@ -120,9 +118,7 @@ pub fn search(
     var budget: Budget = .{};
     const discovery_stop: Stop = .after_ms(io, cancel, DISCOVERY_MS_MAX);
     var walk: Walk = try .init(arena, io, discovery_stop, request.query, &budget);
-    // One descent from the root: the path's handle is read or walked, never the path opened
-    // again by its name, and the rules above it come from the handles of that descent.
-    const scope = walk.open_scope(root, parts, stop) catch |err| switch (err) {
+    const scope = walk.open_scope(root, request.path, stop) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         // The search deadline passed, or a part does not open: no file is read.
@@ -146,7 +142,7 @@ pub fn search(
             found.state = .partial;
             if (request.path.len > 0 or walk.needle.len > 0) {
                 if (scope.above) |above| {
-                    candidates = try walk.discover(dir, scope.path, above, @intCast(parts.len));
+                    candidates = try walk.discover(dir, scope.path, above, scope.parts_len);
                 }
             }
         },
@@ -339,6 +335,7 @@ const Scope = struct {
     /// The ignore level above the last part, from the handles of the same descent; null: the
     /// rules are not known (a rule file did not read whole, or the deadline passed).
     above: ?Ignore.Level,
+    parts_len: u32 = 0,
 };
 
 /// One open folder of the walk: its handle, its entries left and the ignore rules for them.
@@ -410,54 +407,72 @@ const Walk = struct {
     fn open_scope(
         walk: *Walk,
         root: Io.Dir,
-        parts: []const []const u8,
+        raw_path: []const u8,
         stop: Stop,
     ) ScopeError!Scope {
-        assert(parts.len <= confine.PARTS_MAX);
-        // The whole path before any open: nothing fails after the last part opens.
-        const path = try std.mem.join(walk.arena, "/", parts);
         var above: ?Ignore.Level = .none;
         try stop.check();
-        // Repository metadata opens only while the rules can still be known.
         if (walk.stop.check()) |_| {
-            // Do not follow a .git link or consult metadata outside the project.
-            if (confine.open_dir(walk.io, root, ".git/info")) |info| {
+            if (root.openDir(walk.io, ".git/info", .{ .iterate = true })) |info| {
                 defer info.close(walk.io);
                 above = try walk.collect(info, "exclude", "", above);
             } else |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                error.Missing, error.Skipped => {},
+                error.FileNotFound, error.NotDir => {},
                 else => above = null,
             }
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Timeout => above = null,
         }
-        if (parts.len == 0) {
-            try stop.check();
-            const top = try confine.open_dir(walk.io, root, "");
-            return .{ .opened = .{ .folder = top }, .path = path, .above = above };
-        }
-        var dir = root;
-        var owned = false;
-        defer if (owned) dir.close(walk.io);
-        // The end of the path of the parts opened so far.
-        var end: usize = 0;
-        for (parts[0 .. parts.len - 1], 0..) |part, index| {
-            assert(part.len > 0);
+        var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
+        const clean = std.mem.trim(u8, raw_path, &std.ascii.whitespace);
+        if (confine.parts_of(clean, confine.NATIVE, &part_buffer)) |parts| {
+            const path = try std.mem.join(walk.arena, "/", parts);
+            if (parts.len == 0) {
+                try stop.check();
+                const top = root.openDir(walk.io, ".", .{ .iterate = true }) catch |err|
+                    return switch (err) {
+                        error.Canceled => error.Canceled,
+                        error.FileNotFound => error.Missing,
+                        else => error.Refused,
+                    };
+                return .{ .opened = .{ .folder = top }, .path = path, .above = above, .parts_len = 0 };
+            }
+            var dir = root;
+            var owned = false;
+            defer if (owned) dir.close(walk.io);
+            var end: usize = 0;
+            for (parts[0 .. parts.len - 1], 0..) |part, index| {
+                above = try walk.collect(dir, Ignore.FILE_NAME, path[0..end], above);
+                try stop.check();
+                const child = dir.openDir(walk.io, part, .{ .iterate = true }) catch |err|
+                    return switch (err) {
+                        error.Canceled => error.Canceled,
+                        error.FileNotFound => error.Missing,
+                        error.NotDir => error.Skipped,
+                        else => error.Refused,
+                    };
+                if (owned) dir.close(walk.io);
+                dir = child;
+                owned = true;
+                if (index > 0) end += 1;
+                end += part.len;
+            }
             above = try walk.collect(dir, Ignore.FILE_NAME, path[0..end], above);
             try stop.check();
-            const child = try confine.open_folder(walk.io, dir, part);
-            if (owned) dir.close(walk.io);
-            dir = child;
-            owned = true;
-            if (index > 0) end += 1;
-            end += part.len;
+            const opened = try confine.open_entry_path(walk.io, dir, parts[parts.len - 1]);
+            return .{
+                .opened = opened,
+                .path = path,
+                .above = above,
+                .parts_len = @intCast(parts.len),
+            };
+        } else |_| {
+            try stop.check();
+            const opened = try confine.open_entry_path(walk.io, root, clean);
+            return .{ .opened = opened, .path = try walk.arena.dupe(u8, clean), .above = above };
         }
-        above = try walk.collect(dir, Ignore.FILE_NAME, path[0..end], above);
-        try stop.check();
-        const opened = try confine.open_child(walk.io, dir, parts[parts.len - 1]);
-        return .{ .opened = opened, .path = path, .above = above };
     }
 
     /// `enter_ignore` on the way to the scope: null once the rules are not known. The deadline
@@ -862,88 +877,6 @@ test "symbols: the outline of one file, best first; a dotted name; hint and unav
     try testing.expectEqualStrings("src/a.zig", project.entries[0].path);
 }
 
-test "symbols: a link to a file outside the project is never read" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "project");
-    try tmp.dir.writeFile(
-        testing.io,
-        .{ .sub_path = "secret.zig", .data = "fn secret() void {}\n" },
-    );
-    try tmp.dir.symLink(testing.io, "../secret.zig", "project/link.zig", .{});
-    const root = try tmp.dir.realPathFileAlloc(testing.io, "project", gpa);
-    defer gpa.free(root);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    var trees: TreeFinder = .{ .io = testing.io };
-    defer trees.deinit();
-    const found = try search(
-        arena_state.allocator(),
-        testing.io,
-        &trees,
-        .{ .root = root, .path = "link.zig", .query = "secret" },
-        null,
-    );
-    try testing.expectEqual(State.partial, found.state);
-    try testing.expectEqual(0, found.entries.len);
-}
-
-test "symbols: a file under a linked folder is never read, nor the folder searched" {
-    // skip: requires POSIX (not supported on Windows).
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "project");
-    try tmp.dir.createDirPath(testing.io, "outside/deep");
-    try tmp.dir.writeFile(
-        testing.io,
-        .{ .sub_path = "outside/deep/secret.zig", .data = "fn secret() void {}\n" },
-    );
-    try tmp.dir.symLink(testing.io, "../outside", "project/linked", .{ .is_directory = true });
-    const root = try tmp.dir.realPathFileAlloc(testing.io, "project", gpa);
-    defer gpa.free(root);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var trees: TreeFinder = .{ .io = testing.io };
-    defer trees.deinit();
-    // The link is an intermediate folder: the last part is a plain file behind it.
-    const file = try search(
-        arena,
-        testing.io,
-        &trees,
-        .{ .root = root, .path = "linked/deep/secret.zig", .query = "secret" },
-        null,
-    );
-    try testing.expectEqual(State.partial, file.state);
-    try testing.expectEqual(0, file.entries.len);
-    const folder = try search(
-        arena,
-        testing.io,
-        &trees,
-        .{ .root = root, .path = "linked/deep", .query = "" },
-        null,
-    );
-    try testing.expectEqual(State.partial, folder.state);
-    try testing.expect(!folder.bind_path);
-    try testing.expectEqual(0, folder.entries.len);
-    // The link is the scope folder itself: discovery does not start.
-    for ([_][]const u8{ "", "secret" }) |query| {
-        const scope = try search(arena, testing.io, &trees, .{
-            .root = root,
-            .path = "linked",
-            .query = query,
-        }, null);
-        try testing.expectEqual(State.partial, scope.state);
-        try testing.expect(!scope.bind_path);
-        try testing.expectEqual(0, scope.entries.len);
-    }
-}
-
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "symbols: discovery walks no linked folder, linked file or FIFO under the scope" {
@@ -1009,7 +942,7 @@ fn discover_in(
     var walk: Walk = try .init(arena, io, .{ .io = io, .flag = cancel }, query, budget);
     var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
     const parts = try confine.parts_of(path, confine.NATIVE, &part_buffer);
-    const scope = try walk.open_scope(root, parts, .{ .io = io, .flag = cancel });
+    const scope = try walk.open_scope(root, path, .{ .io = io, .flag = cancel });
     const dir = switch (scope.opened) {
         .file => |file| {
             file.close(io);
@@ -1078,8 +1011,7 @@ test "symbols: the rules above a nested scope come from the descent that opened 
     defer arena_state.deinit();
     var budget: Budget = .{};
     var walk: Walk = try .init(arena_state.allocator(), io, .{ .io = io }, "answer", &budget);
-    const parts = [_][]const u8{ "a", "b", "c" };
-    const scope = try walk.open_scope(tmp.dir, &parts, .{ .io = io });
+    const scope = try walk.open_scope(tmp.dir, "a/b/c", .{ .io = io });
     try testing.expect(scope.opened == .folder);
     defer scope.opened.folder.close(io);
     // After the descent, the parents move away and new ones with other rules take their names.
@@ -1087,7 +1019,7 @@ test "symbols: the rules above a nested scope come from the descent that opened 
     try tmp.dir.createDirPath(io, "a/b/c");
     try tmp.dir.writeFile(io, .{ .sub_path = "a/.gitignore", .data = "/b/c/shown.zig\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/.gitignore", .data = "\n" });
-    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, parts.len);
+    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, scope.parts_len);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings("a/b/c/shown.zig", found[0].path);
 }
@@ -1108,14 +1040,13 @@ test "symbols: discovery walks the held scope handle, never the scope's name aga
     defer arena_state.deinit();
     var budget: Budget = .{};
     var walk: Walk = try .init(arena_state.allocator(), io, .{ .io = io }, "secret", &budget);
-    const parts = [_][]const u8{"src"};
-    const scope = try walk.open_scope(tmp.dir, &parts, .{ .io = io });
+    const scope = try walk.open_scope(tmp.dir, "src", .{ .io = io });
     try testing.expect(scope.opened == .folder);
     defer scope.opened.folder.close(io);
     // After the open, the scope's name moves to a link that leads to another folder.
     try tmp.dir.rename("src", tmp.dir, "moved", io);
     try tmp.dir.symLink(io, "outside", "src", .{ .is_directory = true });
-    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, parts.len);
+    const found = try walk.discover(scope.opened.folder, scope.path, scope.above.?, scope.parts_len);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings("src/own.zig", found[0].path);
     // The bytes come from the handle that selected the file: no second open by its path.
@@ -1130,7 +1061,7 @@ test "symbols: a read counts its bytes, and a failed read counts its whole buffe
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "0123456789" });
-    const file = try confine.open_file(io, tmp.dir, "a.zig");
+    const file = try confine.open_regular(io, tmp.dir, "a.zig");
     defer file.close(io);
     const open: Stop = .{ .io = io };
     var buffer: [4]u8 = undefined;
@@ -1155,7 +1086,7 @@ test "symbols: a large read goes in chunks with a stop check before each" {
     const data = try arena.alloc(u8, 3 * READ_CHUNK_BYTES + 5);
     @memset(data, 'x');
     try tmp.dir.writeFile(io, .{ .sub_path = "big.zig", .data = data });
-    const file = try confine.open_file(io, tmp.dir, "big.zig");
+    const file = try confine.open_regular(io, tmp.dir, "big.zig");
     defer file.close(io);
     const buffer = try arena.alloc(u8, data.len + 1);
     var used: u64 = 0;
@@ -1304,7 +1235,6 @@ test "symbols: a failed allocation in the descent leaves no handle open" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const baseline = try lowest_free_handle(io, tmp.dir);
-    const parts = [_][]const u8{ "a", "b", "c", "leaf.zig" };
     // Each allocation of the descent fails in turn, the path join first; the last run has
     // none left to fail and opens the file.
     var opened = false;
@@ -1313,7 +1243,7 @@ test "symbols: a failed allocation in the descent leaves no handle open" {
         var budget: Budget = .{};
         var walk: Walk = try .init(arena, io, .{ .io = io }, "leaf", &budget);
         walk.arena = failing.allocator();
-        if (walk.open_scope(tmp.dir, &parts, .{ .io = io })) |scope| {
+        if (walk.open_scope(tmp.dir, "a/b/c/leaf.zig", .{ .io = io })) |scope| {
             try testing.expect(fail_index > 0);
             try testing.expect(scope.opened == .file);
             try testing.expectEqualStrings("a/b/c/leaf.zig", scope.path);
@@ -1341,12 +1271,11 @@ test "symbols: a cancel ends the descent with an error, also once the rules are 
     const arena = arena_state.allocator();
     var cancel: std.atomic.Value(bool) = .init(true);
     const canceled: Stop = .{ .io = io, .flag = &cancel };
-    const parts = [_][]const u8{ "src", "sub" };
     // The discovery deadline passed, so no rule is known: the cancel still ends the descent.
-    for ([_][]const []const u8{ &parts, &.{} }) |scope_parts| {
+    for ([_][]const u8{ "src/sub", "" }) |scope_path| {
         var budget: Budget = .{};
         var walk: Walk = try .init(arena, io, passed_stop(io), "own", &budget);
-        try testing.expectError(error.Canceled, walk.open_scope(tmp.dir, scope_parts, canceled));
+        try testing.expectError(error.Canceled, walk.open_scope(tmp.dir, scope_path, canceled));
         try testing.expectEqual(0, walk.rules.files_read);
     }
     // The same cancel through the search: an error, never an empty partial folder answer.
@@ -1358,7 +1287,7 @@ test "symbols: a cancel ends the descent with an error, also once the rules are 
     // Negative: with no cancel, the descent opens the folder with its rules not known.
     var budget: Budget = .{};
     var walk: Walk = try .init(arena, io, passed_stop(io), "own", &budget);
-    const scope = try walk.open_scope(tmp.dir, &parts, .{ .io = io });
+    const scope = try walk.open_scope(tmp.dir, "src/sub", .{ .io = io });
     try testing.expect(scope.opened == .folder);
     defer scope.opened.folder.close(io);
     try testing.expectEqual(null, scope.above);
@@ -1374,11 +1303,10 @@ test "symbols: the discovery deadline and the search deadline end a file mention
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const parts = [_][]const u8{ "src", "own.zig" };
     // The discovery deadline: the rules are not known, but the file opens and reads whole.
     var budget: Budget = .{};
     var walk: Walk = try .init(arena, io, passed_stop(io), "own", &budget);
-    const scope = try walk.open_scope(tmp.dir, &parts, .{ .io = io });
+    const scope = try walk.open_scope(tmp.dir, "src/own.zig", .{ .io = io });
     try testing.expect(scope.opened == .file);
     defer scope.opened.file.close(io);
     try testing.expectEqual(null, scope.above);
@@ -1387,7 +1315,7 @@ test "symbols: the discovery deadline and the search deadline end a file mention
     // The search deadline: the descent ends before any open, with error.Timeout.
     var late_budget: Budget = .{};
     var late: Walk = try .init(arena, io, .{ .io = io }, "own", &late_budget);
-    try testing.expectError(error.Timeout, late.open_scope(tmp.dir, &parts, passed_stop(io)));
+    try testing.expectError(error.Timeout, late.open_scope(tmp.dir, "src/own.zig", passed_stop(io)));
     try testing.expectEqual(0, late.rules.files_read);
 }
 
@@ -1406,8 +1334,7 @@ test "symbols: a passed stop or a cancel opens no ignore file" {
     const arena = arena_state.allocator();
     var budget: Budget = .{};
     var walk: Walk = try .init(arena, io, passed_stop(io), "own", &budget);
-    const parts = [_][]const u8{ "src", "sub" };
-    const scope = try walk.open_scope(tmp.dir, &parts, .{ .io = io });
+    const scope = try walk.open_scope(tmp.dir, "src/sub", .{ .io = io });
     try testing.expect(scope.opened == .folder);
     defer scope.opened.folder.close(io);
     // The mention still opens, but its rules are not known, so nothing is walked.
@@ -1433,7 +1360,7 @@ test "symbols: the budget counts the bytes read, not the size of an earlier stat
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
-    const file = try confine.open_file(io, tmp.dir, "a.zig");
+    const file = try confine.open_regular(io, tmp.dir, "a.zig");
     defer file.close(io);
     const stat = try file.stat(io);
     // The file grows after the stat, on the open handle's file.

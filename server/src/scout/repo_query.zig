@@ -3607,7 +3607,8 @@ fn with_link_rows(
     var examined: u32 = 0;
     for (folders.keys()) |folder| {
         const location = disk.locate(folder) orelse continue;
-        const dir = confine.open_dir(scout.io, location.dir, location.path) catch continue;
+        const dir_path = if (location.path.len == 0) "." else location.path;
+        const dir = location.dir.openDir(scout.io, dir_path, .{ .iterate = true }) catch continue;
         defer dir.close(scout.io);
         const dir_real = dir.realPathFileAlloc(scout.io, ".", arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4330,7 +4331,7 @@ fn measure_file(scout: *Scout, arena: Allocator, path: []const u8) Allocator.Err
         return .{ .bytes = read.data.len, .lines = count_lines(read.data) };
     };
     const location = disk.locate(path) orelse return .{ .bytes = 0, .lines = 0 };
-    const file = confine.open_file(scout.io, location.dir, location.path) catch
+    const file = confine.open_regular_path(scout.io, location.dir, location.path) catch
         return .{ .bytes = 0, .lines = 0 };
     defer file.close(scout.io);
     var reader = file.reader(scout.io, &.{});
