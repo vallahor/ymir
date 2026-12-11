@@ -523,14 +523,6 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown or expired qid",
         },
         .{
-            .json = "{\"path\":\"../escape.zig\",\"old\":\"a\",\"new\":\"b\"}",
-            .needle = "outside the project",
-        },
-        .{
-            .json = "{\"paths\":[\"/etc/passwd\"],\"find\":\"a\",\"with\":\"b\"}",
-            .needle = "outside the project",
-        },
-        .{
             .json = "{\"path\":\"src/a.zig\",\"old\":\"\",\"new\":\"b\"}",
             .needle = "old must not be empty",
         },

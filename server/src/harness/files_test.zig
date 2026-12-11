@@ -4727,3 +4727,111 @@ test "files G03+G09: native fallback grep parity, ordering, context, caps, and c
     try testing.expect(stop_res.failed);
     try testing.expectEqualStrings(files_mod.GREP_CANCELED.text, stop_res.text);
 }
+
+test "harness files: worktree lane refuses edit and write outside worktree, main session allows" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "wt");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.createDirPath(io, "out");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ext.txt", .data = "orig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/in.txt", .data = "old\n" });
+
+    const wt_root = try tmp.dir.realPathFileAlloc(io, "wt", arena);
+    const scratch_root = try tmp.dir.realPathFileAlloc(io, "scratch", arena);
+    const out_root = try tmp.dir.realPathFileAlloc(io, "out", arena);
+    const outside_file = try tmp.dir.realPathFileAlloc(io, "outside/ext.txt", arena);
+
+    // 1. Worktree lane refuses write and edit targeting outside its worktree.
+    const lane_ctx: Context = .{
+        .io = io,
+        .root = wt_root,
+        .home = wt_root,
+        .worktree_guard = .{ .root = wt_root, .scratch = scratch_root, .run_out = out_root },
+    };
+    const w_rel = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"content\":\"bad\\n\"}"),
+        false,
+    );
+    try testing.expect(w_rel.failed);
+    const abs_write_json = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = outside_file, .content = "bad\n" },
+        .{},
+    );
+    const w_abs = try write(arena, &lane_ctx, Args.parse(arena, abs_write_json), false);
+    try testing.expect(w_abs.failed);
+    const e_rel = try edit(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"old\":\"orig\",\"new\":\"bad\"}"),
+        false,
+    );
+    try testing.expect(e_rel.failed);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("orig\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
+
+    // Symlink inside the worktree pointing outside is also refused on POSIX.
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, outside_file, "wt/escape.txt", .{});
+        const w_link = try write(
+            arena,
+            &lane_ctx,
+            Args.parse(arena, "{\"path\":\"escape.txt\",\"content\":\"bad\\n\"}"),
+            false,
+        );
+        try testing.expect(w_link.failed);
+        try testing.expectEqualStrings("orig\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
+    }
+
+    // Writes inside the worktree, scratch, and run output folder succeed in a worktree lane.
+    const e_in = try edit(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, "{\"path\":\"in.txt\",\"old\":\"old\",\"new\":\"new\"}"),
+        false,
+    );
+    try testing.expect(!e_in.failed);
+    const scratch_file = try std.fs.path.join(arena, &.{ scratch_root, "tmp.txt" });
+    const w_scratch = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = scratch_file, .content = "ok\n" },
+            .{},
+        )),
+        false,
+    );
+    try testing.expect(!w_scratch.failed);
+    const out_file = try std.fs.path.join(arena, &.{ out_root, "res.txt" });
+    const w_out = try write(
+        arena,
+        &lane_ctx,
+        Args.parse(arena, try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = out_file, .content = "ok\n" },
+            .{},
+        )),
+        false,
+    );
+    try testing.expect(!w_out.failed);
+
+    // 2. Main session (no worktree_guard) writes and edits outside the project freely.
+    const main_ctx: Context = .{ .io = io, .root = wt_root, .home = wt_root };
+    const main_edit = try edit(
+        arena,
+        &main_ctx,
+        Args.parse(arena, "{\"path\":\"../outside/ext.txt\",\"old\":\"orig\",\"new\":\"main\"}"),
+        false,
+    );
+    try testing.expect(!main_edit.failed);
+    try testing.expectEqualStrings("main\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
+}

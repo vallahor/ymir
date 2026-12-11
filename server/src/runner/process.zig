@@ -1005,6 +1005,13 @@ pub fn run(
         "the session runner did not open: the tools did not start",
     );
     defer session_tools.deinit(gpa, io);
+    if (subagent_run) |run_row| if (run_row.worktree) {
+        session_tools.harness.context.worktree_guard = .{
+            .root = launch,
+            .scratch = run_scratch,
+            .run_out = run_folder,
+        };
+    };
     gate.sandbox_switch = session_tools.harness.admission.setting.?.procs_switch();
     gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
         !sandbox_guard.nested;

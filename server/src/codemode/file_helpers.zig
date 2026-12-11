@@ -600,17 +600,6 @@ pub fn preview_of(s: []const u8, at: usize) Preview {
     };
 }
 
-/// A path outside the project: absolute, with a .. part, or with a colon (a drive or a scheme).
-pub fn outside(path: []const u8) bool {
-    if (path.len > 0 and (path[0] == '/' or path[0] == '\\')) return true;
-    if (std.mem.findScalar(u8, path, ':') != null) return true;
-    var it = std.mem.tokenizeAny(u8, path, "/\\");
-    while (it.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return true;
-    }
-    return false;
-}
-
 /// Writes each file in order. On a failure: the error, the files written and the rest.
 pub fn write_all(
     arena: Allocator,

@@ -232,6 +232,82 @@ fn open_folder_report(
     return opened;
 }
 
+/// Opens any regular file at `path` (relative to `dir`, including `..` or absolute paths,
+/// following symlinks) without blocking on a FIFO or device. Refuses non-regular files.
+pub fn open_regular_path(io: Io, dir: Io.Dir, path: []const u8) OpenError!Io.File {
+    if (path.len == 0) return error.Missing;
+    if (std.mem.findScalar(u8, path, 0) != null) return error.NulByte;
+    const file = switch (builtin.os.tag) {
+        .windows => dir.openFile(io, path, .{}) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.FileNotFound, error.NotDir => error.Missing,
+            error.IsDir => error.Skipped,
+            else => error.Refused,
+        },
+        else => try open_path_nonblocking(dir, path),
+    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return error.Refused,
+    };
+    if (stat.kind != .file) return error.Skipped;
+    switch (builtin.os.tag) {
+        .windows => {},
+        else => try set_blocking(file.handle),
+    }
+    return file;
+}
+
+/// Opens any regular file or directory at `path` (relative to `dir`, including `..` or absolute
+/// paths, following symlinks) without blocking on a FIFO or device.
+pub fn open_entry_path(io: Io, dir: Io.Dir, path: []const u8) OpenError!Opened {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.NulByte;
+    const target = if (path.len == 0) "." else path;
+    switch (builtin.os.tag) {
+        .windows => {
+            if (dir.openDir(io, target, .{ .iterate = true })) |folder| {
+                return .{ .folder = folder };
+            } else |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound => return error.Missing,
+                error.NotDir => {},
+                else => return error.Refused,
+            }
+            return .{ .file = try open_regular_path(io, dir, target) };
+        },
+        else => {
+            const file = try open_path_nonblocking(dir, target);
+            errdefer file.close(io);
+            const stat = file.stat(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.Refused,
+            };
+            switch (stat.kind) {
+                .file => {
+                    try set_blocking(file.handle);
+                    return .{ .file = file };
+                },
+                .directory => return .{ .folder = .{ .handle = file.handle } },
+                else => return error.Skipped,
+            }
+        },
+    }
+}
+
+fn open_path_nonblocking(dir: Io.Dir, path: []const u8) OpenError!Io.File {
+    const c = std.c;
+    const path_z = std.posix.toPosixPath(path) catch return error.Refused;
+    const flags: c.O = .{ .CLOEXEC = true, .NONBLOCK = true };
+    const fd = c.openat(dir.handle, &path_z, flags);
+    if (fd < 0) return switch (c.errno(fd)) {
+        .NOENT, .NOTDIR => error.Missing,
+        .LOOP, .MLINK => error.Skipped,
+        else => error.Refused,
+    };
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
 /// The regular file `name` (one part) in `dir`, opened for reading, not followed when it is a
 /// link. On POSIX the open does not block (a FIFO swapped in after any check opens at once), the
 /// handle's own kind is checked, and then the handle blocks again for the reads. On Windows the

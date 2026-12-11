@@ -992,13 +992,6 @@ fn resolve_targets(
             return .{ .err = "Error: edit{}: empty path in target list.\n" ++
                 "Next step: pass non-empty relative paths inside the workspace." };
         }
-        if (file_helpers.outside(path)) {
-            return .{ .err = try arena.print(
-                "Error: edit{{}}: \"{s}\" is outside the project. No file was written.\n" ++
-                    "Next step: use a relative path inside the workspace.",
-                .{path},
-            ) };
-        }
         const key = normalize_path_key(path);
         const gop = try seen.getOrPut(arena, key);
         if (!gop.found_existing) try dedup.append(arena, path);
@@ -1091,17 +1084,6 @@ fn format_missing(
 }
 
 fn exec_exact(arena: Allocator, files: Files, plan: ExactPlan) Failure!ExecResult {
-    if (file_helpers.outside(plan.path)) {
-        return .{ .result = .{
-            .ok = false,
-            .mode = .exact,
-            .text = try arena.print(
-                "Error: edit{{}}: \"{s}\" is outside the project. No file was written.\n" ++
-                    "Next step: use a relative path inside the workspace.",
-                .{plan.path},
-            ),
-        } };
-    }
     const read = try files.read(arena, plan.path);
     if (read.binary) {
         return .{ .result = .{

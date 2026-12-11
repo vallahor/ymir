@@ -158,8 +158,17 @@ pub const Context = struct {
     spill_file: []const u8 = "",
     /// Optional write target borrowed for the call; null opens directly from the path.
     write_target: ?WriteTarget = null,
+    /// Optional worktree-lane guard: non-null only in isolated worktree subagent lanes.
+    worktree_guard: ?WorktreeGuard = null,
     /// Notified after `write` or `edit` commits new bytes to disk; null: unobserved.
     write_observer: ?WriteObserver = null,
+};
+
+/// Worktree-isolation bounds for native `write` and `edit` in a worktree subagent lane.
+pub const WorktreeGuard = struct {
+    root: []const u8,
+    scratch: []const u8 = "",
+    run_out: []const u8 = "",
 };
 
 /// The arguments of one call: a JSON object.
@@ -1311,6 +1320,38 @@ const ActiveTarget = struct {
     }
 };
 
+fn path_inside(path: []const u8, dir: []const u8) bool {
+    if (dir.len == 0) return false;
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    if (path.len == dir.len) return true;
+    const end = dir[dir.len - 1];
+    if (end == '/' or end == '\\') return true;
+    return path[dir.len] == '/' or path[dir.len] == '\\';
+}
+
+/// Refuses native `write` and `edit` targets outside an isolated worktree subagent lane's
+/// worktree (allowing its scratch dir and run output folder). Returns null when allowed.
+pub fn check_worktree_write(
+    arena: std.mem.Allocator,
+    io: Io,
+    guard: WorktreeGuard,
+    target_real: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    for ([_][]const u8{ guard.root, guard.scratch, guard.run_out }) |raw_root| {
+        if (raw_root.len == 0) continue;
+        const resolved = platform_paths.real_path(arena, io, raw_root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => raw_root,
+        };
+        if (path_inside(target_real, resolved) or path_inside(target_real, raw_root)) return null;
+    }
+    return try arena.print(
+        "refused: \"{s}\" is outside this lane's worktree ({s}). " ++
+            "Edit only inside the worktree, $YMIR_SCRATCH, or the run output folder.",
+        .{ target_real, guard.root },
+    );
+}
+
 pub fn write(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -1328,6 +1369,10 @@ pub fn write(
     var active = ActiveTarget.acquire(arena, context, full) catch |err|
         return file_error(arena, shown_path, err);
     defer active.deinit(context.io);
+    if (context.worktree_guard) |guard| {
+        if (try check_worktree_write(arena, context.io, guard, active.target.real_path)) |why|
+            return .{ .text = why, .failed = true };
+    }
     var parent = active.target.prepare_write(context.io) catch |err|
         return file_error(arena, shown_path, err);
     defer parent.deinit(context.io);
@@ -1571,6 +1616,10 @@ fn edit_batch(
         else => return open_error(arena, context, "read", full, err),
     };
     defer active.deinit(context.io);
+    if (context.worktree_guard) |guard| {
+        if (try check_worktree_write(arena, context.io, guard, active.target.real_path)) |why|
+            return .{ .text = why, .failed = true };
+    }
     const opened = active.target.open_read_nofollow(context.io) catch |err| switch (err) {
         error.SymLinkLeaf, error.NotRegularFile => return file_error(arena, shown_path, err),
         else => return open_error(arena, context, "read", full, err),
