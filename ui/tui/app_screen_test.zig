@@ -3622,3 +3622,34 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     try rig.wait_for("Skill zig-lang: on");
     try rig.quit();
 }
+
+/// The popup rows of `/mode a`: the modes that start with `a`.
+const SLASH_MODE_GRID =
+    "> /mode ask\n" ++
+    "  /mode auto\n";
+
+test "tui slash: 80x24 /mode a lists ask and auto; Tab, Enter write the mode" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+    try write_all(master, "/mode a");
+    try expect_prompt(&rig, "/mode a");
+    try rig.wait_for("/mode auto");
+    const first = vt_find_ascii(&rig.screen.terminal, "ask") orelse return error.RowNotSeen;
+    try testing.expectEqualStrings(SLASH_MODE_GRID, try rig.card_rows(first.y, first.y + 1));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "read-only") == null);
+    try write_all(master, "\t");
+    try expect_prompt(&rig, "/mode ask");
+    try rig.wait_gone("/mode auto");
+    try write_all(master, "\r");
+    const write = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("mode", write.params.object.get("key").?.string);
+    try testing.expectEqualStrings("ask", write.params.object.get("value").?.string);
+    try respond(rig.peer, write.id, "{\"rev\":1,\"seq\":2}");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}

@@ -1519,16 +1519,13 @@ pub fn input(
                 return .stay;
             },
             .tab => {
-                if (app.command_popup.selected_entry()) |entry| app.complete_command(entry);
+                if (app.command_popup.selected_entry()) |entry| try app.complete_command(entry);
                 return .stay;
             },
             .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
-                    const argument: Command.Argument = if (entry.command) |command|
-                        command.info().argument
-                    else
-                        .none;
-                    app.complete_command(entry);
+                    const argument = entry_argument(entry);
+                    try app.complete_command(entry);
                     // A command that needs its argument waits for it in the editor.
                     if (argument == .required) return .stay;
                     return app.submit(client, arena, .steer);
@@ -1593,15 +1590,21 @@ pub fn input(
     return .stay;
 }
 
-/// Puts the name of a popup entry in the editor, with a space when the command takes text.
-fn complete_command(app: *App, entry: *const popup.CommandPopup.Entry) void {
-    const argument: Command.Argument = if (entry.command) |command|
-        command.info().argument
-    else
-        .none;
+/// The argument a built-in entry of the popup takes; none for any other entry.
+fn entry_argument(entry: *const popup.CommandPopup.Entry) Command.Argument {
+    if (entry.source != .builtin) return .none;
+    return entry.command.?.info().argument;
+}
+
+/// Puts the name of a popup entry in the editor. A command that takes text gets a space,
+/// and the popup lists its values.
+fn complete_command(app: *App, entry: *const popup.CommandPopup.Entry) Error!void {
+    const argument = entry_argument(entry);
     _ = app.editor.replace(entry.name);
-    if (argument != .none) app.insert(" ", .typed);
-    app.command_popup.dismiss();
+    if (argument == .none) return app.command_popup.dismiss();
+    app.insert(" ", .typed);
+    app.command_popup.close();
+    try app.command_popup.sync_editor(app.editor.text());
 }
 
 fn open_help(app: *App) void {

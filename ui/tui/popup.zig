@@ -673,6 +673,23 @@ pub const CommandPopup = struct {
         builtin,
         server,
         skill,
+        /// A value after a command name, such as `/mode ask`.
+        argument,
+    };
+
+    /// What the popup lists: the commands, or the values of `/mode`.
+    pub const Listing = enum(u8) { commands, mode_values };
+
+    const MODE_VALUES = client_file.status.SETTINGS[client_file.status.MODE_SETTING].values;
+    const MODE_ENTRIES: [MODE_VALUES.len]Entry = entries: {
+        var list: [MODE_VALUES.len]Entry = undefined;
+        for (MODE_VALUES, &list) |value, *entry| entry.* = .{
+            .name = "/mode " ++ value,
+            .description = "",
+            .source = .argument,
+            .command = .mode,
+        };
+        break :entries list;
     };
 
     pub const Entry = struct {
@@ -699,6 +716,7 @@ pub const CommandPopup = struct {
     remote: std.ArrayList(Entry) = .empty,
     matches: std.ArrayList(Match) = .empty,
     open: bool = false,
+    listing: Listing = .commands,
     dismissed: bool = false,
     selected: u32 = 0,
     scroll: u32 = 0,
@@ -752,10 +770,14 @@ pub const CommandPopup = struct {
     }
 
     pub fn total_count(popup: *const CommandPopup) u32 {
-        return @intCast(popup.builtin_count + popup.remote.items.len);
+        return switch (popup.listing) {
+            .commands => @intCast(popup.builtin_count + popup.remote.items.len),
+            .mode_values => MODE_ENTRIES.len,
+        };
     }
 
     pub fn entry_at(popup: *const CommandPopup, index: u32) *const Entry {
+        if (popup.listing == .mode_values) return &MODE_ENTRIES[index];
         if (index < popup.builtin_count) return &popup.builtins[index];
         return &popup.remote.items[index - popup.builtin_count];
     }
@@ -828,27 +850,37 @@ pub const CommandPopup = struct {
         return popup.query_bytes[0..popup.query_len];
     }
 
+    /// What the popup lists for `editor_text`: a command name, or `/mode ` and a word.
+    fn listing_of(editor_text: []const u8) ?struct { Listing, []const u8 } {
+        if (editor_text.len == 0 or editor_text[0] != '/') return null;
+        const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
+            return .{ .commands, editor_text[1..] };
+        if (Command.parse(editor_text[0..end]) != .mode) return null;
+        if (editor_text[end] != ' ') return null;
+        const word = editor_text[end + 1 ..];
+        if (std.mem.findAny(u8, word, " \t\r\n") != null) return null;
+        return .{ .mode_values, word };
+    }
+
     pub fn sync_editor(popup: *CommandPopup, editor_text: []const u8) Allocator.Error!void {
-        const is_command_prefix = editor_text.len > 0 and
-            editor_text[0] == '/' and
-            std.mem.findAny(u8, editor_text, " \t\r\n") == null;
-        if (!is_command_prefix) {
+        const listing, const q = listing_of(editor_text) orelse {
             popup.open = false;
             popup.dismissed = false;
             popup.query_len = 0;
             popup.selected = 0;
             popup.scroll = 0;
             return;
-        }
+        };
         if (popup.dismissed) {
             popup.open = false;
             return;
         }
-        const q = editor_text[1..];
         const capped_len: u16 = @intCast(@min(q.len, popup.query_bytes.len));
         const capped = q[0..capped_len];
-        const changed = !popup.open or !std.mem.eql(u8, capped, popup.query());
+        const changed = !popup.open or listing != popup.listing or
+            !std.mem.eql(u8, capped, popup.query());
         popup.open = true;
+        popup.listing = listing;
         if (changed) {
             @memcpy(popup.query_bytes[0..capped_len], capped);
             popup.query_len = capped_len;
@@ -934,6 +966,11 @@ pub const CommandPopup = struct {
     /// ASCII case-insensitive fuzzy ranker over command name (preferred) and description.
     pub fn fuzzy_score(entry: *const Entry, q: []const u8) ?i32 {
         if (q.len == 0) return 0;
+        // A value matches by its start: `/mode a` lists `ask` and `auto`.
+        if (entry.source == .argument) {
+            const value = entry.name[std.mem.findScalar(u8, entry.name, ' ').? + 1 ..];
+            return if (starts_with_ascii_ci(value, q)) 0 else null;
+        }
         const candidate = if (entry.name.len > 0 and entry.name[0] == '/')
             entry.name[1..]
         else
