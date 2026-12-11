@@ -2,7 +2,30 @@ const std = @import("std");
 const impact = @import("tools/test_impact.zig");
 const Version = @import("shared/Version.zig");
 
-pub const UiMode = enum { tui, gui, both };
+pub const UiMode = enum {
+    none,
+    tui,
+    gui,
+    both,
+
+    pub fn has_tui(self: UiMode) bool {
+        return switch (self) {
+            .tui, .both => true,
+            .none, .gui => false,
+        };
+    }
+
+    pub fn has_gui(self: UiMode) bool {
+        return switch (self) {
+            .gui, .both => true,
+            .none, .tui => false,
+        };
+    }
+
+    pub fn has_any(self: UiMode) bool {
+        return self != .none;
+    }
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -27,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const ui_opt = b.option(
         UiMode,
         "ui",
-        "UI targets to build and check: tui, gui, or both (default: both; restart default: tui)",
+        "UI targets: none, tui, gui, or both (default: both; restart default: tui)",
     );
     const ui_mode: UiMode = ui_opt orelse .both;
     const restart_ui_mode: UiMode = ui_opt orelse .tui;
@@ -459,7 +482,7 @@ pub fn build(b: *std.Build) void {
     restart.addPassthruArgs();
     b.step(
         "restart",
-        "Build REV (default main), update current/gui-current, and restart (-Dui=tui|gui|both)",
+        "Build REV (default main), update current/gui-current, restart (-Dui=none|tui|gui|both)",
     ).dependOn(&restart.step);
 
     const stop = gate_run(b, "restart");
@@ -520,9 +543,14 @@ pub fn build(b: *std.Build) void {
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
     const check_tests = b.addTest(.{ .root_module = server });
-    const check = b.step("check", "Type check the server, UI, tools, and tests");
+    const check = b.step("check", "Type check the server, selected UI, tools, and tests");
+    const check_clients = b.step(
+        "check_clients",
+        "Type check selected UI client(s), their tests, and tools without ymir-server",
+    );
     const repo_lint_exe = tool_exe(b, "repo_lint");
     const repo_lint_run = b.addRunArtifact(repo_lint_exe);
+    repo_lint_run.addPassthruArgs();
     repo_lint_run.setCwd(b.path("."));
     repo_lint_run.has_side_effects = true;
     const repo_lint_step = b.step(
@@ -530,11 +558,10 @@ pub fn build(b: *std.Build) void {
         "Check tracked scripts, Lua embeds, forbidden words, and Zig function names",
     );
     repo_lint_step.dependOn(&repo_lint_run.step);
-    const repo_lint_check = b.addRunArtifact(repo_lint_exe);
-    repo_lint_check.addArg("--quiet");
-    repo_lint_check.setCwd(b.path("."));
-    repo_lint_check.has_side_effects = true;
-    check.dependOn(&repo_lint_check.step);
+    add_repo_lint_check(b, repo_lint_exe, check, check_lint_paths(ui_mode));
+    if (ui_mode.has_any()) {
+        add_repo_lint_check(b, repo_lint_exe, check_clients, client_lint_paths(ui_mode));
+    }
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
     const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
@@ -569,6 +596,7 @@ pub fn build(b: *std.Build) void {
         .test_filters = test_filters,
         .test_step = test_step,
         .check = check,
+        .check_clients = check_clients,
         .server = server,
         .server_exe = exe,
         .install_server = install_server,
@@ -853,6 +881,7 @@ const UiOptions = struct {
     test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
+    check_clients: *std.Build.Step,
     server: *std.Build.Module,
     server_exe: *std.Build.Step.Compile,
     install_server: *std.Build.Step.InstallArtifact,
@@ -875,30 +904,76 @@ const SharedUi = struct {
     ghostty: *std.Build.Dependency,
 };
 
+const SERVER_LINT_PATHS = [_][]const u8{ "server", "shared", "tools", "build.zig" };
+const TUI_LINT_PATHS = [_][]const u8{ "ui/client", "ui/tui" };
+const GUI_UI_LINT_PATHS = [_][]const u8{ "ui/client", "ui/ymui", "ui/app", "ui/gui" };
+const GUI_TOOL_LINT_PATHS = [_][]const u8{
+    "tools/ui_lint.zig",
+    "tools/gate/headless_check.zig",
+    "tools/gui_idle.zig",
+    "tools/gui_pacing_probe.zig",
+    "tools/gui_scroll_probe.zig",
+    "tools/icon_glyphs.zig",
+};
+const CHECK_TUI_LINT_PATHS = SERVER_LINT_PATHS ++ TUI_LINT_PATHS;
+const CHECK_GUI_LINT_PATHS = SERVER_LINT_PATHS ++ GUI_UI_LINT_PATHS;
+const CLIENT_GUI_LINT_PATHS = GUI_UI_LINT_PATHS ++ GUI_TOOL_LINT_PATHS;
+const CLIENT_BOTH_LINT_PATHS = [_][]const u8{"ui"} ++ GUI_TOOL_LINT_PATHS;
+
+fn check_lint_paths(ui_mode: UiMode) []const []const u8 {
+    return switch (ui_mode) {
+        .both => &.{},
+        .none => &SERVER_LINT_PATHS,
+        .tui => &CHECK_TUI_LINT_PATHS,
+        .gui => &CHECK_GUI_LINT_PATHS,
+    };
+}
+
+fn client_lint_paths(ui_mode: UiMode) []const []const u8 {
+    return switch (ui_mode) {
+        .none => &.{},
+        .tui => &TUI_LINT_PATHS,
+        .gui => &CLIENT_GUI_LINT_PATHS,
+        .both => &CLIENT_BOTH_LINT_PATHS,
+    };
+}
+
+fn add_repo_lint_check(
+    b: *std.Build,
+    repo_lint_exe: *std.Build.Step.Compile,
+    step: *std.Build.Step,
+    paths: []const []const u8,
+) void {
+    const lint = b.addRunArtifact(repo_lint_exe);
+    lint.addArg("--quiet");
+    lint.addArgs(paths);
+    lint.setCwd(b.path("."));
+    lint.has_side_effects = true;
+    step.dependOn(&lint.step);
+}
+
+fn add_client_check(opt: UiOptions, step: *std.Build.Step) void {
+    opt.check.dependOn(step);
+    opt.check_clients.dependOn(step);
+}
+
 fn add_ui(b: *std.Build, opt: UiOptions) void {
     const ui_test = b.step("ui_test", "Run the tests of the wire client and the TUI");
-    opt.test_step.dependOn(ui_test);
+    const clients_step = b.step(
+        "clients",
+        "Build and install selected UI client(s) without ymir-server (-Dui=tui|gui|both)",
+    );
     // Shared wire client layer: both TUI and GUI depend on it, never on each other.
     const client = b.addModule("ymir_client", .{
         .root_source_file = b.path("ui/client/root.zig"),
         .target = opt.target,
         .optimize = opt.optimize,
     });
-    const client_test = b.addModule("ymir_client_test", .{
-        .root_source_file = b.path("ui/client/root.zig"),
-        .target = opt.target,
-        .optimize = opt.optimize,
-    });
     client.addImport("safe_root", opt.safe_root);
     client.addImport("state_paths", opt.state_paths);
-    client_test.addImport("safe_root", opt.safe_root);
-    client_test.addImport("state_paths", opt.state_paths);
-    const client_fixture_options = b.addOptions();
-    client_fixture_options.addOptionPath("ymir_server", opt.server_exe.getEmittedBin());
     const client_no_fixture_options = b.addOptions();
     client_no_fixture_options.addOption([]const u8, "ymir_server", "");
     client.addOptions("test_options", client_no_fixture_options);
-    client_test.addOptions("test_options", client_fixture_options);
     // The build id the host of this build reports: a client names a host of another build.
     const client_build_options = b.addOptions();
     client_build_options.addOption([]const u8, "build_id", opt.build_id);
@@ -906,12 +981,6 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     const wire_hash = std.hash.Fnv1a_64.hash(@embedFile("docs/api/schema-v1.json"));
     client_build_options.addOption([]const u8, "wire_id", b.fmt("{x:0>16}", .{wire_hash}));
     client.addOptions("build_options", client_build_options);
-    client_test.addOptions("build_options", client_build_options);
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
-        .root_module = client_test,
-        .filters = opt.test_filters,
-    })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = client }).step);
 
     // Print mode needs the wire client and its start_at preference, but no terminal renderer.
     const oneshot = b.addModule("oneshot", .{
@@ -926,6 +995,34 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     });
     opt.server_exe.root_module.addImport("oneshot", oneshot);
     opt.conformance_exe.root_module.addImport("oneshot", oneshot);
+
+    if (!opt.ui_mode.has_any()) {
+        const fail = b.addFail("UI steps require -Dui=tui, -Dui=gui, or -Dui=both");
+        ui_test.dependOn(&fail.step);
+        clients_step.dependOn(&fail.step);
+        opt.check_clients.dependOn(&fail.step);
+        _ = add_tui(b, opt, null, ui_test);
+        _ = add_gui(b, opt, null);
+        return;
+    }
+
+    opt.test_step.dependOn(ui_test);
+    const client_test = b.addModule("ymir_client_test", .{
+        .root_source_file = b.path("ui/client/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+    });
+    client_test.addImport("safe_root", opt.safe_root);
+    client_test.addImport("state_paths", opt.state_paths);
+    const client_fixture_options = b.addOptions();
+    client_fixture_options.addOptionPath("ymir_server", opt.server_exe.getEmittedBin());
+    client_test.addOptions("test_options", client_fixture_options);
+    client_test.addOptions("build_options", client_build_options);
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = client_test,
+        .filters = opt.test_filters,
+    })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = client }).step);
 
     // Clay + ymui stay free of SDL and GPU code so both TUI and GUI can depend on them.
     const clay_source = b.dependency("clay", .{});
@@ -964,27 +1061,23 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .ghostty = ghostty,
     };
 
-    const clients_step = b.step(
-        "clients",
-        "Build and install selected UI client(s) without ymir-server (-Dui=tui|gui|both)",
-    );
     const tui_step = add_tui(b, opt, shared_ui, ui_test);
     const gui_step = add_gui(b, opt, shared_ui);
-    if (opt.ui_mode != .gui and opt.target.result.os.tag != .windows) {
+    if (opt.ui_mode.has_tui() and opt.target.result.os.tag != .windows) {
         clients_step.dependOn(tui_step);
     }
-    if (opt.ui_mode != .tui) clients_step.dependOn(gui_step);
+    if (opt.ui_mode.has_gui()) clients_step.dependOn(gui_step);
 }
 
 fn add_tui(
     b: *std.Build,
     opt: UiOptions,
-    shared_ui: SharedUi,
+    maybe_shared: ?SharedUi,
     ui_test: *std.Build.Step,
 ) *std.Build.Step {
     const tui_step = b.step("tui", "Build and install ymir TUI without ymir-server");
     const run_tui_step = b.step("run_tui", "Run ymir");
-    if (opt.ui_mode == .gui) {
+    if (!opt.ui_mode.has_tui()) {
         const fail = b.addFail("TUI steps require -Dui=tui or -Dui=both");
         tui_step.dependOn(&fail.step);
         run_tui_step.dependOn(&fail.step);
@@ -997,6 +1090,7 @@ fn add_tui(
         run_tui_step.dependOn(&fail.step);
         return tui_step;
     }
+    const shared_ui = maybe_shared.?;
 
     const tui = b.createModule(.{
         .root_source_file = b.path("ui/tui/root.zig"),
@@ -1091,12 +1185,15 @@ fn add_tui(
         .root_module = tui_test,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addExecutable(.{ .name = "ymir", .root_module = exe.root_module }).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = tui }).step);
+    add_client_check(
+        opt,
+        &b.addExecutable(.{ .name = "ymir", .root_module = exe.root_module }).step,
+    );
+    add_client_check(opt, &b.addTest(.{ .root_module = tui }).step);
     return tui_step;
 }
 
-fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
+fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.Step {
     const gui_test = b.step("gui_test", "Run the tests of ymui, ymir_app, and ymir-gui");
     const gui_step = b.step("gui", "Build and install ymir-gui without ymir-server");
     const run_step = b.step("run_gui", "Run ymir-gui (arguments after --)");
@@ -1114,7 +1211,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         "Run the element API bench (FRAMES and ROWS after --)",
     );
 
-    if (opt.ui_mode == .tui) {
+    if (!opt.ui_mode.has_gui()) {
         const fail = b.addFail("GUI steps require -Dui=gui or -Dui=both");
         for ([_]*std.Build.Step{
             gui_test,
@@ -1130,6 +1227,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         }) |step| step.dependOn(&fail.step);
         return gui_step;
     }
+    const shared_ui = maybe_shared.?;
 
     opt.test_step.dependOn(gui_test);
 
@@ -1148,7 +1246,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
     }));
     lint.addDirectoryArg(b.path("ui"));
     lint_step.dependOn(&lint.step);
-    opt.check.dependOn(lint_step);
+    add_client_check(opt, lint_step);
     const lint_tests = b.addRunArtifact(b.addTest(.{
         .root_module = lint_module,
         .filters = opt.test_filters,
@@ -1160,7 +1258,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         .root_module = shared_ui.ymui,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = shared_ui.ymui }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = shared_ui.ymui }).step);
 
     const native_subscription = b.createModule(.{
         .root_source_file = b.path("shared/native_subscription.zig"),
@@ -1197,7 +1295,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         .root_module = app_test,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = app }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = app }).step);
 
     const state_store = settings_store(
         b,
@@ -1221,7 +1319,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         .root_module = state_store,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = state_store }).step);
 
     const interoperability = b.createModule(.{
         .root_source_file = b.path("server/tests/gui_state.zig"),
@@ -1307,7 +1405,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         .root_module = gui,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = gui }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = gui }).step);
 
     const gui_build_options = b.addOptions();
     gui_build_options.addOptionPathUntracked("source_root", b.path("."));
@@ -1408,7 +1506,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
     gui_test.dependOn(&drop_run.step);
     drop_step.dependOn(&drop_run.step);
 
-    opt.check.dependOn(&b.addExecutable(.{
+    add_client_check(opt, &b.addExecutable(.{
         .name = "ymir-gui",
         .root_module = b.createModule(main_options),
     }).step);
@@ -1442,8 +1540,8 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
         .root_module = headless_check_mod,
         .filters = opt.test_filters,
     })).step);
-    opt.check.dependOn(&b.addTest(.{ .root_module = headless_check_mod }).step);
-    opt.check.dependOn(&b.addExecutable(.{
+    add_client_check(opt, &b.addTest(.{ .root_module = headless_check_mod }).step);
+    add_client_check(opt, &b.addExecutable(.{
         .name = "headless_check",
         .root_module = headless_check_mod,
     }).step);
@@ -1468,8 +1566,8 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
             .root_module = mod,
             .filters = opt.test_filters,
         })).step);
-        opt.check.dependOn(&b.addTest(.{ .root_module = mod }).step);
-        opt.check.dependOn(&b.addExecutable(.{
+        add_client_check(opt, &b.addTest(.{ .root_module = mod }).step);
+        add_client_check(opt, &b.addExecutable(.{
             .name = @tagName(tool),
             .root_module = mod,
         }).step);
@@ -1606,28 +1704,28 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
     pacing_step.dependOn(&b.addInstallArtifact(pacing, .{}).step);
     pacing_step.dependOn(&pacing_run.step);
 
-    add_gui_bench(b, opt.check, main_options, sdl_host, .{
+    add_gui_bench(b, opt, main_options, sdl_host, .{
         .src = "ui/gui/paint_bench.zig",
         .exe_name = "bench-paint",
         .step_name = "bench_paint",
         .desc = "Replay frames in full and cached paint (FRAMES and window after --)",
         .passthru = true,
     });
-    add_gui_bench(b, opt.check, main_options, sdl_host, .{
+    add_gui_bench(b, opt, main_options, sdl_host, .{
         .src = "ui/gui/memory_bench.zig",
         .exe_name = "bench-memory",
         .step_name = "bench_memory",
         .desc = "Report resident and live bytes across a large-to-small session switch",
         .passthru = false,
     });
-    add_gui_bench(b, opt.check, main_options, sdl_host, .{
+    add_gui_bench(b, opt, main_options, sdl_host, .{
         .src = "ui/gui/redraw_bench.zig",
         .exe_name = "bench-redraw",
         .step_name = "bench_redraw",
         .desc = "Play host bursts and pointer sweeps in the frame loop (EVENTS MOTIONS)",
         .passthru = true,
     });
-    add_gui_bench(b, opt.check, main_options, sdl_host, .{
+    add_gui_bench(b, opt, main_options, sdl_host, .{
         .src = "ui/gui/block_bench.zig",
         .exe_name = "bench-block",
         .step_name = "bench_block",
@@ -1699,7 +1797,7 @@ const GuiBench = struct {
 
 fn add_gui_bench(
     b: *std.Build,
-    check: *std.Build.Step,
+    opt: UiOptions,
     main_options: std.Build.Module.CreateOptions,
     sdl_host: *std.Build.Dependency,
     bench: GuiBench,
@@ -1709,7 +1807,7 @@ fn add_gui_bench(
     const mod = b.createModule(options);
     mod.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = bench.exe_name, .root_module = mod });
-    check.dependOn(&exe.step);
+    add_client_check(opt, &exe.step);
     const run = b.addRunArtifact(exe);
     if (bench.passthru) run.addPassthruArgs();
     run.has_side_effects = true;

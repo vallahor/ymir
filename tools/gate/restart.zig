@@ -1,14 +1,15 @@
 //! Build and restart ymir on REV (default `main`) on macOS, Linux and Windows:
-//!   `zig build restart [-Dui=tui|gui|both] [-Dbuild_only] [-Drebuild]`
+//!   `zig build restart [-Dui=none|tui|gui|both] [-Dbuild_only] [-Drebuild]`
 //!   `                  [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
 //!   `zig build stop [-Dstate=DIR]`
 //!
-//!   restart [--zig ZIG] [--ui tui|gui|both] [--out DIR] [--jobs N] [--state DIR]
+//!   restart [--zig ZIG] [--ui none|tui|gui|both] [--out DIR] [--jobs N] [--state DIR]
 //!           [--build-only | --stop-only | --apply-out DIR --release NAME [--gui-release NAME]]
 //!           [--rebuild] [--launch-cwd DIR] [REV]
 //!
 //! Run it from any checkout or worktree of the repository. By default it resolves `main` (falling
 //! back to `HEAD` only when no `main` ref exists) and uses `--ui tui`.
+//! - `none`: builds and restarts only `ymir-server` (`DIR/release-SHA`, `DIR/current`).
 //! - `tui`: builds `ymir-server` + `ymir` (POSIX TUI) into `DIR/release-SHA` (`DIR/current`).
 //! - `gui`: builds `ymir-server` (`DIR/release-SHA`) and `ymir-gui` (`DIR/gui-release-SHA`,
 //!   `DIR/gui-current`) with `-Dui=gui` (no TUI compiled).
@@ -36,8 +37,8 @@ const discover = ymir_client.discover;
 const host_pipe = ymir_client.host_pipe;
 
 const USAGE =
-    "usage: restart [--zig ZIG] [--ui tui|gui|both] [--out DIR] [--jobs N] [--state DIR] " ++
-    "[--build-only | --stop-only] [--rebuild] [REV]\n";
+    "usage: restart [--zig ZIG] [--ui none|tui|gui|both] [--out DIR] [--jobs N] " ++
+    "[--state DIR] [--build-only | --stop-only] [--rebuild] [REV]\n";
 const GIT_SECONDS_MAX = 600;
 const CURRENT = "current";
 const GUI_CURRENT = "gui-current";
@@ -64,7 +65,26 @@ const Mode = enum {
     apply,
 };
 
-const UiMode = enum { tui, gui, both };
+const UiMode = enum {
+    none,
+    tui,
+    gui,
+    both,
+
+    fn has_tui(self: UiMode) bool {
+        return switch (self) {
+            .tui, .both => true,
+            .none, .gui => false,
+        };
+    }
+
+    fn has_gui(self: UiMode) bool {
+        return switch (self) {
+            .gui, .both => true,
+            .none, .tui => false,
+        };
+    }
+};
 
 const Options = struct {
     mode: Mode = .restart,
@@ -290,7 +310,7 @@ fn run_build_and_maybe_restart(
 
     const release_name = try arena.print("release-{s}", .{sha});
     const release = try common.join(arena, &.{ out, release_name });
-    const want_gui = options.ui != .tui;
+    const want_gui = options.ui.has_gui();
     const gui_release_name = if (want_gui) try arena.print("gui-release-{s}", .{sha}) else "";
     const gui_release = if (want_gui) try common.join(arena, &.{ out, gui_release_name }) else "";
 
@@ -329,6 +349,7 @@ fn run_build_and_maybe_restart(
         .gui_release_name = gui_release_name,
         .state_dir = state_dir,
         .launch_cwd = repo,
+        .ui = options.ui,
     });
 }
 
@@ -397,7 +418,9 @@ fn run_apply(
     };
     try say(output, true, "host ready ({s})", .{host.socket_path()});
 
-    if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
+    if (options.ui == .none) {
+        try say(output, true, "server restarted (-Dui=none)", .{});
+    } else if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
         const launch_cwd = if (options.launch_cwd.len > 0) options.launch_cwd else options.state;
         try spawn_gui_detached(arena, io, output, .{
             .gui_bin = gui_bin,
@@ -423,6 +446,7 @@ const ApplyArgs = struct {
     gui_release_name: []const u8,
     state_dir: []const u8,
     launch_cwd: []const u8,
+    ui: UiMode,
 };
 
 fn launch_detached_apply(
@@ -434,7 +458,7 @@ fn launch_detached_apply(
 ) RestartError!u8 {
     const self_exe = std.process.executablePathAlloc(io, arena) catch |err|
         return fatal(output, "cannot locate restart binary: {t}", .{err});
-    var argv_buf: [11][]const u8 = undefined;
+    var argv_buf: [13][]const u8 = undefined;
     var argc: usize = 0;
     const base = [_][]const u8{
         self_exe,
@@ -446,6 +470,8 @@ fn launch_detached_apply(
         apply.state_dir,
         "--launch-cwd",
         apply.launch_cwd,
+        "--ui",
+        @tagName(apply.ui),
     };
     @memcpy(argv_buf[0..base.len], &base);
     argc = base.len;
@@ -807,7 +833,7 @@ fn release_complete(io: Io, release_dir: []const u8, ui: UiMode) bool {
     var dir = Io.Dir.cwd().openDir(io, release_dir, .{}) catch return false;
     defer dir.close(io);
     dir.access(io, SERVER_NAME, .{}) catch return false;
-    if (builtin.os.tag != .windows and ui != .gui) {
+    if (builtin.os.tag != .windows and ui.has_tui()) {
         dir.access(io, YMIR_NAME, .{}) catch return false;
     }
     return true;
@@ -874,7 +900,11 @@ fn build_releases(
     }
 
     const build_ui: UiMode = if (!places.need_gui)
-        if (options.ui == .gui) .gui else .tui
+        switch (options.ui) {
+            .none => .none,
+            .gui => .gui,
+            .tui, .both => .tui,
+        }
     else if (!places.need_server)
         .gui
     else
@@ -989,7 +1019,14 @@ fn build_releases(
         };
 
         if (!release_complete(io, staging, options.ui)) {
-            return fatal(output, "{s}: missing {s} or {s}", .{ staging, SERVER_NAME, YMIR_NAME });
+            if (options.ui.has_tui() and builtin.os.tag != .windows) {
+                return fatal(
+                    output,
+                    "{s}: missing {s} or {s}",
+                    .{ staging, SERVER_NAME, YMIR_NAME },
+                );
+            }
+            return fatal(output, "{s}: missing {s}", .{ staging, SERVER_NAME });
         }
         cwd.deleteTree(io, places.release) catch |err|
             return fatal(output, "{s}: {t}", .{ places.release, err });
@@ -1149,6 +1186,9 @@ test "restart: parse_options handles modes, flags and rejects invalid combinatio
     const both_opt = try parse_options(&.{ "restart", "--zig", "zig", "--ui", "both" });
     try testing.expectEqual(UiMode.both, both_opt.ui);
 
+    const none_opt = try parse_options(&.{ "restart", "--zig", "zig", "--ui", "none" });
+    try testing.expectEqual(UiMode.none, none_opt.ui);
+
     const apply = try parse_options(&.{
         "restart",       "--apply-out",  "/tmp/out",
         "--release",     "release-1234", "--gui-release",
@@ -1211,10 +1251,12 @@ test "restart: release_complete checks ymir-server, POSIX TUI, and GUI binaries"
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
 
+    try testing.expect(!release_complete(io, root, .none));
     try testing.expect(!release_complete(io, root, .tui));
     try testing.expect(!release_complete(io, root, .gui));
     try testing.expect(!gui_release_complete(io, root));
     try tmp.dir.writeFile(io, .{ .sub_path = SERVER_NAME, .data = "srv" });
+    try testing.expect(release_complete(io, root, .none));
     try testing.expect(release_complete(io, root, .gui));
     if (builtin.os.tag == .windows) {
         try testing.expect(release_complete(io, root, .tui));

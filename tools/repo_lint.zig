@@ -1,8 +1,8 @@
 //! Repository lint: enforces language, embed, forbidden-word, and function-naming rules across
 //! tracked repository files.
 //!
-//!   repo_lint            check all tracked files, print fail + review hits and summary
-//!   repo_lint --quiet    print only fail hits (silent on exit 0; used by `zig build check`)
+//!   repo_lint [PATH...]           check tracked files (all when PATH is empty)
+//!   repo_lint --quiet [PATH...]   print only fail hits (silent on exit 0; used by check steps)
 //!
 //! Rules:
 //! - `script_file` (fail): tracked `*.lua` or `*.sh` outside the explicit allowlist.
@@ -101,11 +101,47 @@ const EMBED_FILE_BUILTIN = "@embedFile";
 
 const CliFlag = enum {
     quiet,
+    end_flags,
 
     const MAP = std.StaticStringMap(CliFlag).initComptime(.{
         .{ "--quiet", .quiet },
+        .{ "--", .end_flags },
     });
 };
+
+const CliOptions = struct {
+    quiet: bool = false,
+    paths: []const []const u8 = &.{},
+};
+
+fn parse_args(arena: std.mem.Allocator, args: []const []const u8) !CliOptions {
+    var quiet = false;
+    var flags_done = false;
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (args[1..]) |arg| {
+        if (!flags_done and std.mem.startsWith(u8, arg, "-")) {
+            const flag = CliFlag.MAP.get(arg) orelse return error.Usage;
+            switch (flag) {
+                .quiet => quiet = true,
+                .end_flags => flags_done = true,
+            }
+            continue;
+        }
+        if (arg.len == 0) return error.Usage;
+        try paths.append(arena, arg);
+    }
+    return .{ .quiet = quiet, .paths = try paths.toOwnedSlice(arena) };
+}
+
+fn build_git_argv(arena: std.mem.Allocator, paths: []const []const u8) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ "git", "ls-files", "-z" });
+    if (paths.len > 0) {
+        try argv.append(arena, "--");
+        try argv.appendSlice(arena, paths);
+    }
+    return try argv.toOwnedSlice(arena);
+}
 
 const ScriptStatus = enum {
     ok,
@@ -533,9 +569,10 @@ pub fn scan_skill_source(
     return out;
 }
 
-fn git_ls_files(init: std.process.Init) ![]u8 {
+fn git_ls_files(init: std.process.Init, paths: []const []const u8) ![]u8 {
+    const argv = try build_git_argv(init.arena.allocator(), paths);
     const result = try std.process.run(init.gpa, init.io, .{
-        .argv = &.{ "git", "ls-files", "-z" },
+        .argv = argv,
         .stdout_limit = .limited(GIT_LIST_BYTES_MAX),
         .stderr_limit = .limited(64 * 1024),
         .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(GIT_SECONDS_MAX) } },
@@ -625,25 +662,23 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var quiet = false;
-    for (args[1..]) |arg| {
-        const flag = CliFlag.MAP.get(arg) orelse {
-            std.log.err("usage: repo_lint [--quiet]", .{});
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const cli = parse_args(arena, args) catch |err| switch (err) {
+        error.Usage => {
+            std.log.err("usage: repo_lint [--quiet] [PATH...]", .{});
             return 2;
-        };
-        switch (flag) {
-            .quiet => quiet = true,
-        }
-    }
+        },
+        else => |e| return e,
+    };
 
-    const listed = try git_ls_files(init);
+    const listed = try git_ls_files(init, cli.paths);
     defer init.gpa.free(listed);
 
     var buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
-    var report: Report = .{ .quiet = quiet };
+    var report: Report = .{ .quiet = cli.quiet };
 
     var names = std.mem.splitScalar(u8, listed, 0);
     for (0..TRACKED_FILES_MAX) |_| {
@@ -917,4 +952,35 @@ test "repo_lint: direct process spawn/run in tools/ and *_test.zig fails outside
             try std.testing.expectEqual(std.math.Order.lt, order);
         }
     }
+}
+
+test "repo_lint: parse_args and build_git_argv handle flags and optional path scopes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const full = try parse_args(arena, &.{"repo_lint"});
+    try std.testing.expect(!full.quiet);
+    try std.testing.expectEqual(@as(usize, 0), full.paths.len);
+    const full_argv = try build_git_argv(arena, full.paths);
+    try std.testing.expectEqual(@as(usize, 3), full_argv.len);
+    try std.testing.expectEqualStrings("-z", full_argv[2]);
+
+    const scoped = try parse_args(arena, &.{ "repo_lint", "--quiet", "server", "shared" });
+    try std.testing.expect(scoped.quiet);
+    try std.testing.expectEqual(@as(usize, 2), scoped.paths.len);
+    try std.testing.expectEqualStrings("server", scoped.paths[0]);
+    try std.testing.expectEqualStrings("shared", scoped.paths[1]);
+    const scoped_argv = try build_git_argv(arena, scoped.paths);
+    try std.testing.expectEqual(@as(usize, 6), scoped_argv.len);
+    try std.testing.expectEqualStrings("--", scoped_argv[3]);
+    try std.testing.expectEqualStrings("server", scoped_argv[4]);
+    try std.testing.expectEqualStrings("shared", scoped_argv[5]);
+
+    const after_sep = try parse_args(arena, &.{ "repo_lint", "--", "-odd" });
+    try std.testing.expectEqual(@as(usize, 1), after_sep.paths.len);
+    try std.testing.expectEqualStrings("-odd", after_sep.paths[0]);
+
+    try std.testing.expectError(error.Usage, parse_args(arena, &.{ "repo_lint", "--bogus" }));
+    try std.testing.expectError(error.Usage, parse_args(arena, &.{ "repo_lint", "" }));
 }

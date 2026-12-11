@@ -130,17 +130,19 @@ full gate does not hold the merge (user decision 2026-12-03,
 
 - While iterating: `zig build check` (type check without linking a binary; fastest), or
   `zig build` when you need the binary. Debug is the default mode because it compiles fastest.
+- Server-only edits iterate with `zig build check -Dui=none`; client-only edits with `zig build check_clients` (add `-Dui=tui` or `-Dui=gui` to narrow further).
 - When a change is done: run its tests once with `zig build test -Dfilter=NAME` (or the area step
   printed by `zig build verify_table -Dbase=<base>`).
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. Every speed claim requires a
   `ReleaseFast` measurement.
 - Gate and restart builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
-  - `zig build restart [-Dui=tui|gui|both]` builds `main` (default `-Dui=tui`: server + TUI in
-    `DIR/release-SHA`; `-Dui=gui`: server + GUI in `DIR/release-SHA` and `DIR/gui-release-SHA` with
-    no TUI compiled; `-Dui=both`: server + TUI + GUI), updates `DIR/current` (and `DIR/gui-current`
-    for `gui`/`both`), and restarts the host and installed GUI (`-Dbuild_only` builds and updates
-    pointers without restarting; `zig build stop` stops the running host and connected clients).
+  - `zig build restart [-Dui=none|tui|gui|both]` builds `main` (default `-Dui=tui`: server + TUI in
+    `DIR/release-SHA`; `-Dui=none`: server only, restarting only the server; `-Dui=gui`: server + GUI
+    in `DIR/release-SHA` and `DIR/gui-release-SHA` with no TUI compiled; `-Dui=both`: server + TUI +
+    GUI), updates `DIR/current` (and `DIR/gui-current` for `gui`/`both`), and restarts the host and
+    installed GUI (`-Dbuild_only` builds and updates pointers without restarting; `zig build stop`
+    stops the running host and connected clients).
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
   that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
   only. A gate failure gets a fix lane immediately while other lanes continue.
