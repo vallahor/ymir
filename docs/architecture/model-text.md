@@ -258,7 +258,7 @@ Renderer: `codemode/test_report.zig:report_text`, through `write_report` and `fa
 summary: `ok N tests`, `ok N tests (C cached: ...)`, `FAIL F of T tests`, `FAIL 0 tests ran` or
 `FAIL: the tests did not run: ...`. It adds the leaks (`, 0 leaks` when a pass tracks them). Then come the
 failures: `name: message` lines for the failures without a file, then rows per file
-`{line,name,message,[in],[commit],code:raw}`. `codemode/test_report.zig:attach_snippets` adds source lines (±8)
+`{line,test,message,[in],[last_change],code:raw}`. `codemode/test_report.zig:attach_snippets` adds source lines (±8)
 around the failing lines.
 
 Structured: the fields `ok, passed, ran, cached, failed, failures, leaks, log`.

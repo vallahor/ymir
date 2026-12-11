@@ -5,11 +5,14 @@
 //! gate. The text is JSON5 (settings/json5.zig).
 //!
 //!   "runners": [{"id": "tests", "run": ["go", "test", "{args}"], "env": {"K": "{names}"},
-//!                "format": "lines", "report": "", "timeout": 1800, "dirs": ["src/{arg}"]}]
+//!                "format": "lines", "report": "", "timeout": 1800, "dirs": ["src/{arg}"],
+//!                "args": ["./..."]}]
 //!   "gate": ["make", "tests", "headless"]
 //!
-//! id: tests or headless. {args}: the call's packages or scripts, one argument each; {names}:
-//! the test names, comma-joined. dirs: where a package's folder is ({arg}: the package).
+//! id: tests or headless. {args}: the call's packages or scripts, one argument each, or the
+//! runner's "args" when the call names none; {names}: the test names, comma-joined; a word with
+//! {name} (`-Dfilter={name}`): that word once per test name, none without names. dirs: where a
+//! package's folder is ({arg}: the package).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -37,6 +40,8 @@ pub const Runner = struct {
     /// Seconds; 0: the caller's default.
     timeout_s: u32 = 0,
     dirs: []const []const u8 = &.{},
+    /// The {args} of a call that names no package or script.
+    args: []const []const u8 = &.{},
 };
 
 /// A user's test-output parser (the test_parsers setting): its format name and Lua source.
@@ -183,6 +188,7 @@ pub const Builder = struct {
             const r = try builder.runner_slot(arena, id);
             if (o.get("run")) |v| r.run = try strings_of(arena, v);
             if (o.get("dirs")) |v| r.dirs = try strings_of(arena, v);
+            if (o.get("args")) |v| r.args = try strings_of(arena, v);
             if (o.get("format")) |v| r.format = string_of(v);
             if (o.get("report")) |v| r.report = string_of(v);
             if (seconds_of(o.get("timeout"))) |s| r.timeout_s = s;
@@ -269,8 +275,9 @@ fn problem(
 }
 
 /// The command of runner `r` for `items` (packages or scripts) and `names` (the test name
-/// filter): its env pairs, then its run words, `{args}` as one word per item and `{names}` as the
-/// names comma-joined. A first word without `/` or `=` stays bare; the others are shell-quoted.
+/// filter): its env pairs, then its run words, `{args}` as one word per item (the runner's args
+/// when there is none), `{names}` as the names comma-joined and a word with `{name}` once per
+/// name. A first word without `/` or `=` stays bare; the others are shell-quoted.
 pub fn words(
     arena: Allocator,
     r: *const Runner,
@@ -286,7 +293,15 @@ pub fn words(
     }
     for (r.run, 0..) |word, i| {
         if (std.mem.eql(u8, word, "{args}")) {
-            for (items) |item| try command.print(arena, "{s} ", .{try shell_quote(arena, item)});
+            const given = if (items.len > 0) items else r.args;
+            for (given) |item| try command.print(arena, "{s} ", .{try shell_quote(arena, item)});
+            continue;
+        }
+        if (std.mem.find(u8, word, "{name}") != null) {
+            for (names) |name| {
+                const s = try std.mem.replaceOwned(u8, arena, word, "{name}", name);
+                try command.print(arena, "{s} ", .{try shell_quote(arena, s)});
+            }
             continue;
         }
         const s = try std.mem.replaceOwned(u8, arena, word, "{names}", joined);
@@ -490,6 +505,27 @@ test "checks config: the runner command quotes words, expands {args} and {names}
         try words(arena, &.{ .id = "tests", .run = &.{"x=1"} }, &.{}, &.{}),
     );
     try std.testing.expectEqualStrings("''", try shell_quote(arena, ""));
+}
+
+test "checks config: a {name} word repeats per test name, and the runner's args stand for none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Builder = .{};
+    try builder.apply(arena,
+        \\{runners: [{id: 'tests', run: ['zig', 'build', '{args}', '-Dfilter={name}'],
+        \\  args: ['test_server'], format: 'zig'}]}
+    , null);
+    const r = builder.config().runner("tests").?;
+    try std.testing.expectEqualStrings("zig build test_server", try words(arena, r, &.{}, &.{}));
+    try std.testing.expectEqualStrings(
+        "zig build test_server -Dfilter=passes '-Dfilter=a b'",
+        try words(arena, r, &.{}, &.{ "passes", "a b" }),
+    );
+    try std.testing.expectEqualStrings(
+        "zig build ui_test -Dfilter=x",
+        try words(arena, r, &.{"ui_test"}, &.{"x"}),
+    );
 }
 
 test "checks config: a package path is the runner's package name" {

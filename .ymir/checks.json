@@ -1,3 +1,13 @@
 {
+  // tests{names={...}}: zig build test_server -Dfilter=NAME for each name; tests{packages=
+  // {"ui_test"}} runs the wire client and TUI tests instead (any test step of build.zig).
+  "runners": [
+    {
+      "id": "tests",
+      "run": ["zig", "build", "{args}", "-Dfilter={name}"],
+      "args": ["test_server"],
+      "format": "zig"
+    }
+  ],
   "plan": ["zig", "build", "verify_table", "--", "--json", "{base}"]
 }

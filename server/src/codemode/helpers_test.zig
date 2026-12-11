@@ -711,6 +711,14 @@ const RULES = [_]Rule{
         .details = "{\"exit\":1,\"ms\":5}",
         .failed = true,
     },
+    // The tests runner of .ymir/checks.json in this repository, for two test names.
+    .{
+        .name = "bash",
+        .has = "zig build test_server -Dfilter=passes -Dfilter=fails",
+        .text = @embedFile("testdata/test_report/zig_plain.txt"),
+        .details = "{\"exit\":1,\"ms\":5}",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -1173,6 +1181,42 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
             fake.results.items[2].text,
             "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
         ) != null,
+    );
+}
+
+test "codemode helpers: tests{names=} runs zig build test_server per name and reads its lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    // The runner of this repository's .ymir/checks.json.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['zig', 'build', '{args}', '-Dfilter={name}']," ++
+            " args: ['test_server'], format: 'zig'}]}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .checks = checks, .log_dir = root };
+    const source = "local r = tests{names={'passes', 'fails'}} " ++
+        "return r.passed .. ' ' .. r.failed .. ' ' .. r.failures[1].name .. '\\n' .. r.text";
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .checks = checks },
+    );
+    try testing.expectEqualStrings(
+        "1 1 fails\nFAIL 1 of 2 tests\n\"/w/src/a_test.zig\"[1]{line,test,message,code:raw}:\n" ++
+            "  8,fails,\"expected 1, found 2\",",
+        result.text,
     );
 }
 
