@@ -601,6 +601,7 @@ pub const Renderer = struct {
     }
 
     pub fn begin_frame(r: *Renderer) error{}!void {
+        r.images.begin_frame(r.gpa);
         const before = r.measure_state.generation;
         r.measure_state.update(&r.fonts, r.scale);
         if (r.measure_state.generation != before) {

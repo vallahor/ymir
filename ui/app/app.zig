@@ -780,6 +780,13 @@ pub const App = struct {
     direct_prompt: std.ArrayList(u8) = .empty,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
+    /// The timeline capacity a session switch keeps for the next session; past it the switch
+    /// frees the buffers, so a large session left for a small one does not stay resident (its
+    /// text can reach `timeline.TEXT_BYTES_MAX`). A session of about a thousand rows fits; a
+    /// larger one grows them again as it loads.
+    pub const TIMELINE_ROWS_KEPT: u32 = 1024;
+    pub const TIMELINE_STORE_BYTES_KEPT: u32 = 1024 * 1024;
+    pub const TIMELINE_SPANS_KEPT: u32 = 16 * 1024;
     /// The panel choices of a session's own view, or of a subagent view by its id.
     const SessionPanelKeep = struct {
         session: session_views.Id,
@@ -2845,7 +2852,7 @@ pub const App = struct {
         app.shell_item_len = 0;
         app.current_len = 0;
         app.composer.clear_failure_notice();
-        app.timeline.clear();
+        app.release_timeline();
         app.clear_session_view();
         app.diff.surface = .diff;
         const empty_keep: git_panel.Keep = .{};
@@ -2899,10 +2906,24 @@ pub const App = struct {
         app.auto_skills_guard = 0;
     }
 
+    /// Empties the timeline and frees its buffers past what a switch keeps.
+    fn release_timeline(app: *App) void {
+        const timeline = &app.timeline;
+        timeline.clear();
+        if (timeline.rows.capacity > TIMELINE_ROWS_KEPT) timeline.rows.clearAndFree(timeline.gpa);
+        if (timeline.store.capacity > TIMELINE_STORE_BYTES_KEPT) {
+            timeline.store.clearAndFree(timeline.gpa);
+        }
+        if (timeline.code_spans.capacity > TIMELINE_SPANS_KEPT) {
+            timeline.code_spans.clearAndFree(timeline.gpa);
+        }
+    }
+
     /// The panels of a session start again at every session change.
     fn reset_panels(app: *App) void {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset_content();
+        app.view.release_lines(app.gpa);
         app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
@@ -2926,6 +2947,7 @@ pub const App = struct {
         try app.switch_session(id, session_kind);
         app.agent_exited = false;
         app.session_up = true;
+        app.release_timeline();
         try app.timeline.load(scratch, snapshot.*);
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);

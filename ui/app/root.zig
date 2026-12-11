@@ -109,6 +109,7 @@ test {
     _ = @import("title_strip.zig");
     _ = @import("crumb_menu_test.zig");
     _ = @import("session_title_test.zig");
+    _ = @import("session_memory_test.zig");
     _ = @import("diff_view.zig");
     _ = @import("toasts.zig");
     _ = @import("spend_watch.zig");

@@ -95,8 +95,9 @@ pub fn main(os_init: std.process.Init) !u8 {
     if (init.environ_map.get("YMIR_TITLEBAR")) |value| {
         if (std.mem.eql(u8, value, "0")) options.display.unified_title = false;
     }
-    var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
-    const gpa = if (options.metrics) memory.allocator() else init.gpa;
+    var large = gui.LargePageAllocator.init(init.gpa);
+    var memory = gui.frame_stats.CountingAllocator.init(init.io, large.allocator());
+    const gpa = if (options.metrics) memory.allocator() else large.allocator();
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
@@ -969,7 +970,9 @@ fn app_loop(
         if (app.quit_dialog.phase == .pausing and
             app.quit_dialog.stop_settled(renderer.now_ms(), ymir_app.QuitDialog.QUIT_STOP_MAX_MS))
             break;
-        defer _ = arena_state.reset(.retain_capacity);
+        defer _ = arena_state.reset(.{
+            .retain_with_limit = gui.memory_limits.FRAME_ARENA_KEPT_BYTES,
+        });
         const arena = arena_state.allocator();
         if (renderer.take_picked_folder()) |path| {
             if (picking_plugin) {
