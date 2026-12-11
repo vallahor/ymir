@@ -17,6 +17,18 @@ pub const NETWORK_TIMEOUT_MS = 60_000;
 /// The words before the caller's arguments.
 const HEAD_WORDS = 7;
 
+/// How a git run ended.
+pub const End = enum {
+    /// git did not start.
+    not_started,
+    /// git exited by itself; `Result.code` is its exit code.
+    exited,
+    /// git did not end within TIMEOUT_MS and was killed.
+    timed_out,
+    /// git was killed: its output passed the cap, a signal ended it, or its pipe failed.
+    killed,
+};
+
 pub const Result = struct {
     /// stdout up to the cap; also on failure (a cut output keeps its first `cap` bytes).
     output: []const u8 = "",
@@ -25,6 +37,7 @@ pub const Result = struct {
     code: i32 = -1,
     /// The output passed the cap: git was killed and `output` holds the first `cap` bytes.
     truncated: bool = false,
+    end: End = .not_started,
 
     pub fn successful(result: Result) ?[]const u8 {
         return if (result.success) result.output else null;
@@ -178,22 +191,32 @@ pub fn wait(
     const deadline = timeout.toDeadline(io);
     while (multi.fill(1, deadline)) |_| {
         if (reader.buffered().len > cap) {
-            return .{ .output = try arena.dupe(u8, reader.buffered()[0..cap]), .truncated = true };
+            return .{
+                .output = try arena.dupe(u8, reader.buffered()[0..cap]),
+                .truncated = true,
+                .end = .killed,
+            };
         }
     } else |err| switch (err) {
         error.EndOfStream => {},
-        error.Canceled, error.ConcurrencyUnavailable, error.Timeout => return .{},
+        error.Timeout => return .{ .end = .timed_out },
+        error.Canceled, error.ConcurrencyUnavailable => return .{ .end = .killed },
     }
     multi.checkAnyError() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{},
+        else => return .{ .end = .killed },
     };
-    const term = child.wait(io) catch return .{};
-    const code: i32 = switch (term) {
-        .exited => |exit| exit,
-        else => -1,
+    const term = child.wait(io) catch return .{ .end = .killed };
+    const code: i32, const end: End = switch (term) {
+        .exited => |exit| .{ exit, .exited },
+        else => .{ -1, .killed },
     };
-    return .{ .output = try multi.toOwnedSlice(0), .success = term.success(), .code = code };
+    return .{
+        .output = try multi.toOwnedSlice(0),
+        .success = term.success(),
+        .code = code,
+        .end = end,
+    };
 }
 
 /// `start`, then `wait`.
