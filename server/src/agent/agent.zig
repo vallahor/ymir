@@ -3852,8 +3852,8 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
     const only_report = candidate: {
         if (native.config.turn_wait == null or count_calls != 1) break :candidate false;
         const result = slots[0].result;
-        if (result.is_error or result.ops.len != 0 or result.ops_dropped != 0)
-            break :candidate false;
+        if (result.is_error or result.unflagged != .none) break :candidate false;
+        if (result.ops.len != 0 or result.ops_dropped != 0) break :candidate false;
         for (last.blocks) |block| {
             if (block == .text and std.mem.trim(u8, block.text, " \t\r\n").len > 0)
                 break :candidate false;
@@ -3930,6 +3930,7 @@ fn prepare_finished_batch(
         .args_json = slot.call.args_json,
         .text = text,
         .is_error = slot.result.is_error,
+        .unflagged = slot.result.unflagged,
         .nested = slot.result.nested,
     };
     const worktree = if (native.manual_worktree_noted)

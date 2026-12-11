@@ -27,11 +27,19 @@ pub const Call = struct {
     args_json: []const u8,
     text: []const u8,
     is_error: bool,
+    /// A script's failure that `is_error` leaves out (codemode).
+    unflagged: Unflagged = .none,
     /// The calls a script made (codemode).
     nested: []const Nested = &.{},
+
+    /// The call did not do all it was sent to do: its result is an error, or holds one.
+    pub fn incomplete(call: Call) bool {
+        return call.is_error or call.unflagged != .none;
+    }
 };
 
 pub const Nested = @import("../codemode/catalog.zig").Nested;
+pub const Unflagged = @import("../codemode/catalog.zig").Unflagged;
 
 /// The project's planner.db and backlog key for keeper triage.
 pub const KeeperBacklog = struct {

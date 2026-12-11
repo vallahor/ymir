@@ -93,6 +93,8 @@ const PURE_GLOBALS = std.StaticStringMap(void).initComptime(.{
 const PURE_LIBRARIES = std.StaticStringMap(void).initComptime(.{
     .{"string"}, .{"math"}, .{"utf8"}, .{"json"}, .{"re"}, .{"table"}, .{"console"},
 });
+/// The pure libraries whose functions change a table argument in place.
+const ChangingLibrary = enum { table };
 /// String methods (s:find(...)): they only compute.
 const STRING_METHODS = std.StaticStringMap(void).initComptime(.{
     .{"byte"},  .{"find"},  .{"format"}, .{"gmatch"},  .{"gsub"}, .{"len"},
@@ -359,6 +361,12 @@ const Walk = struct {
         }
         const callee = ast.full(node.a);
         const target = walk.proto_of(callee, proto);
+        // A script function changes a table through its parameter, a table function through
+        // its argument: the name at the base of each argument is written, as an indexed
+        // assignment writes it.
+        if (target != 0 or passes_function(walk, args, proto) or walk.changes_arguments(callee)) {
+            for (args) |arg| try walk.mutation(arg, proto);
+        }
         if (target != 0) return walk.body(target);
         if (callee.kind == .global and callee.a == 0) {
             const name = ast.name_text(callee.name);
@@ -371,6 +379,23 @@ const Walk = struct {
             }
         }
         walk.note(walk.class_of(callee));
+    }
+
+    /// A script function among the arguments runs in the call, with the other arguments.
+    fn passes_function(walk: *const Walk, args: []const u32, proto: u32) bool {
+        for (args) |arg| {
+            if (walk.proto_of(walk.ast.full(arg), proto) != 0) return true;
+        }
+        return false;
+    }
+
+    /// A library function that changes a table it gets (table.insert, table.sort).
+    fn changes_arguments(walk: *const Walk, callee: ast_module.Full) bool {
+        const ast = walk.ast;
+        if (callee.kind != .index) return false;
+        const table = ast.full(callee.a);
+        if (table.kind != .global or table.a != 0) return false;
+        return std.meta.stringToEnum(ChangingLibrary, ast.name_text(table.name)) != null;
     }
 
     /// The effect of calling `callee`, a node that is no script function.

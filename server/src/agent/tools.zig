@@ -18,6 +18,8 @@ const seam = @import("../runner/agent.zig");
 
 /// A call a script made (codemode), for the guide.
 pub const Nested = @import("../codemode/catalog.zig").Nested;
+/// A failure of a script that its result does not flag (codemode).
+pub const Unflagged = @import("../codemode/catalog.zig").Unflagged;
 /// Sees each call of a script start and end (codemode).
 pub const Observer = @import("../codemode/catalog.zig").Observer;
 
@@ -75,6 +77,8 @@ pub const Result = struct {
     /// Lives in the arena that `run` got.
     text: []const u8,
     is_error: bool = false,
+    /// A script's failure that `is_error` leaves out: the text holds valid output too.
+    unflagged: Unflagged = .none,
     /// The policy check refused the whole script before any call ran.
     refused: bool = false,
     /// The tool's result details as JSON, for the session item; empty: none.

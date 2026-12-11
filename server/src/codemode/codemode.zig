@@ -157,7 +157,9 @@ pub const Result = catalog_module.Result;
 pub fn brake_outcome(result: Result) loop_brake.Outcome {
     return .{
         .result = loop_brake.result_key(result.text),
-        .failed = result.failed,
+        // A read miss beside valid output is no error result, but the same miss again is the
+        // same failure: the refusal must name the error, not "nothing changed".
+        .failed = result.failed or result.unflagged != .none,
         .effect = result.state_changed,
         .tool_calls = result.tool_calls,
     };
@@ -7945,12 +7947,15 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         );
     }
     const details = try run_details(arena, runner, executed_field, code_bytes, text.len, line, open);
+    // A read missed and the script printed: the output is valid and the error is a part
+    // of the text. The result is an error only when it has nothing else.
+    const unflagged: catalog_module.Unflagged =
+        if (end != .done and runner.read_miss and runner.texts.items.len > 0) .read_miss else .none;
     return .{
         .text = text,
         .details_json = details,
-        // A read missed and the script printed: the output is valid and the error is a part
-        // of the text. The result is an error only when it has nothing else.
-        .failed = end != .done and !(runner.read_miss and runner.texts.items.len > 0),
+        .failed = end != .done and unflagged == .none,
+        .unflagged = unflagged,
         .state_changed = runner.state_changed,
         .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,

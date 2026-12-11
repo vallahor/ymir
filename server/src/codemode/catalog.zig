@@ -191,6 +191,15 @@ pub fn parse_lists(
 
 pub const NestedOp = @import("NestedOp.zig");
 
+/// A failure of a script's run that its result does not flag: the text holds valid output and
+/// the error block, and the model reads both. A reader that asks whether the whole script ran
+/// reads this with `Result.failed`.
+pub const Unflagged = enum {
+    none,
+    /// A read missed, the other reads ran and the script printed.
+    read_miss,
+};
+
 pub const Result = struct {
     ops: []const NestedOp = &.{},
     ops_dropped: u32 = 0,
@@ -201,6 +210,8 @@ pub const Result = struct {
     /// The result of the call's wire item when it is not `details_json` ("": the same).
     wire_details: []const u8 = "",
     failed: bool = false,
+    /// A script's result: the failure that `failed` leaves out.
+    unflagged: Unflagged = .none,
     /// A script's result: a call with an effect ended without failure or refusal (the loop
     /// brake's state change).
     state_changed: bool = false,

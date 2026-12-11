@@ -896,6 +896,7 @@ fn result_with_details(
     return .{
         .text = text,
         .is_error = result.failed,
+        .unflagged = result.unflagged,
         .refused = result.refused,
         .details = try result.patch_coverage.append_to(arena, id, text, details, result.failed),
         .nested = result.nested,
