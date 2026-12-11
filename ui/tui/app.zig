@@ -15,7 +15,7 @@ const Allocator = std.mem.Allocator;
 const App = @This();
 pub const Error = client_file.timeline.Error || client_file.client.Error || error{NoSnapshot};
 
-pub const PROMPT_BYTES_MAX = 64 << 10;
+pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
 const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" };
 
@@ -200,60 +200,7 @@ pub const OpenRequest = struct {
     }
 };
 
-pub const Editor = struct {
-    bytes: [PROMPT_BYTES_MAX]u8 = undefined,
-    len: u32 = 0,
-    cursor: u32 = 0,
-
-    pub fn text(editor: *const Editor) []const u8 {
-        return editor.bytes[0..editor.len];
-    }
-
-    fn insert(editor: *Editor, bytes: []const u8) bool {
-        if (bytes.len > editor.bytes.len - editor.len) return false;
-        const size: u32 = @intCast(bytes.len);
-        const tail = editor.text()[editor.cursor..];
-        @memmove(editor.bytes[editor.cursor + size ..][0..tail.len], tail);
-        @memcpy(editor.bytes[editor.cursor..][0..size], bytes);
-        editor.cursor += size;
-        editor.len += size;
-        return true;
-    }
-
-    fn replace(editor: *Editor, bytes: []const u8) bool {
-        if (bytes.len > editor.bytes.len) return false;
-        const size: u32 = @intCast(bytes.len);
-        @memcpy(editor.bytes[0..size], bytes);
-        editor.len = size;
-        editor.cursor = size;
-        return true;
-    }
-
-    fn erase(editor: *Editor, first: u32, end: u32) void {
-        @memmove(editor.bytes[first..][0 .. editor.len - end], editor.text()[end..]);
-        editor.len -= end - first;
-        editor.cursor = first;
-    }
-
-    fn left(editor: *const Editor) u32 {
-        var at = editor.cursor -| 1;
-        for (0..3) |_| {
-            if (at == 0 or editor.bytes[at] & 0xc0 != 0x80) break;
-            at -= 1;
-        }
-        return at;
-    }
-
-    fn right(editor: *const Editor) u32 {
-        if (editor.cursor == editor.len) return editor.len;
-        var at = editor.cursor + 1;
-        for (0..3) |_| {
-            if (at == editor.len or editor.bytes[at] & 0xc0 != 0x80) break;
-            at += 1;
-        }
-        return at;
-    }
-};
+pub const Editor = @import("editor.zig");
 
 timeline: Timeline,
 models_arena: std.heap.ArenaAllocator,
@@ -281,6 +228,8 @@ status: status_file.Status = .{},
 busy: bool = false,
 editor: Editor = .{},
 draft: Editor = .{},
+/// The kills of the prompt and the dialog editors; it outlives a prompt.
+kill_ring: Editor.KillRing = .{},
 recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
@@ -1056,20 +1005,19 @@ fn request_input(
         },
         .input, .editor => {
             const editor = &app.request_editor;
+            if (Editor.Action.of(key)) |action| return editor.apply(&app.kill_ring, action);
             switch (key.code) {
                 .escape => try app.answer_dialog(client, arena, null),
                 .enter => if (form == .input or key.mods.alt or key.mods.ctrl) {
                     try app.answer_dialog(client, arena, .{ .string = editor.text() });
-                } else if (!editor.insert("\n")) app.set_notice("Answer is too long"),
-                .codepoint => if (key.text.len > 0 and !editor.insert(events.text(key.text))) {
+                } else if (!editor.insert("\n", .typed)) app.set_notice("Answer is too long"),
+                .codepoint => if (key.text.len > 0 and
+                    !editor.insert(events.text(key.text), .typed))
+                {
                     app.set_notice("Answer is too long");
                 },
-                .left => editor.cursor = editor.left(),
-                .right => editor.cursor = editor.right(),
-                .backspace => editor.erase(editor.left(), editor.cursor),
-                .delete => editor.erase(editor.cursor, editor.right()),
-                .home => editor.cursor = 0,
-                .end => editor.cursor = editor.len,
+                .up => _ = editor.move_line(.up),
+                .down => _ = editor.move_line(.down),
                 else => {},
             }
         },
@@ -1156,7 +1104,7 @@ fn recall(app: *App, direction: enum { older, newer }) void {
         if (row.kind != .user_message or row.body.len > PROMPT_BYTES_MAX) continue;
         if (app.recall_index == null) app.draft = app.editor;
         app.editor = .{};
-        if (!app.editor.insert(row.body)) unreachable;
+        if (!app.editor.insert(row.body, .block)) unreachable;
         app.recall_index = index;
         return;
     }
@@ -1166,10 +1114,46 @@ fn recall(app: *App, direction: enum { older, newer }) void {
     }
 }
 
-fn insert(app: *App, bytes: []const u8) void {
-    if (!app.editor.insert(bytes)) app.set_notice("Prompt is too long");
+fn insert(app: *App, bytes: []const u8, kind: Editor.InsertKind) void {
+    if (!app.editor.insert(bytes, kind)) app.set_notice("Prompt is too long");
     app.recall_index = null;
     app.page_offset = 0;
+}
+
+/// How a Ctrl+G edit ended.
+pub const ExternalEdit = union(enum) {
+    /// The editor wrote the new prompt.
+    done: []const u8,
+    /// Neither `$VISUAL` nor `$EDITOR` is set.
+    no_editor,
+    /// The editor did not start, or it ended with an error.
+    failed,
+};
+
+pub fn end_external_edit(app: *App, edit: ExternalEdit) Error!void {
+    switch (edit) {
+        .done => |text| if (!app.editor.replace(text)) app.set_notice("Prompt is too long"),
+        .no_editor => app.set_notice("Set $VISUAL or $EDITOR to edit the prompt in an editor"),
+        .failed => app.set_notice("The editor failed; the prompt did not change"),
+    }
+    try app.command_popup.sync_editor(app.editor.text());
+}
+
+/// What the loop does after a key.
+pub const InputOutcome = enum {
+    stay,
+    quit,
+    /// Ctrl+G: the loop gives the terminal to `$VISUAL` or `$EDITOR` on the prompt.
+    edit_externally,
+
+    fn of_quit(quit: bool) InputOutcome {
+        return if (quit) .quit else .stay;
+    }
+};
+
+fn is_ctrl(key: event.Key, codepoint: u21) bool {
+    return key.code == .codepoint and key.codepoint == codepoint and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super;
 }
 
 pub fn input(
@@ -1178,13 +1162,16 @@ pub fn input(
     arena: Allocator,
     data: event.Data,
     events: *const event.EventList,
-) Error!bool {
+) Error!InputOutcome {
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
             if (app.open_request()) |head| {
                 switch (head.form()) {
-                    .input, .editor => if (!app.request_editor.insert(events.text(paste.text))) {
+                    .input, .editor => if (!app.request_editor.insert(
+                        events.text(paste.text),
+                        .block,
+                    )) {
                         app.set_notice("Answer is too long");
                     },
                     .approval, .select, .confirm => {},
@@ -1192,73 +1179,81 @@ pub fn input(
             } else if (app.setting == null and !app.status.usage.shown and
                 !app.resume_picker.open and !app.help_overlay.open and !app.subagents.open)
             {
-                app.insert(events.text(paste.text));
+                app.insert(events.text(paste.text), .block);
                 try app.command_popup.sync_editor(app.editor.text());
             }
-            return false;
+            return .stay;
         },
-        else => return false,
+        else => return .stay,
     };
+    // Ctrl+C clears a draft first; on an empty prompt it ends the program.
+    if (is_ctrl(key, 'c')) {
+        if (app.editor.len == 0) return .quit;
+        app.editor.discard();
+        app.recall_index = null;
+        try app.command_popup.sync_editor("");
+        return .stay;
+    }
     const usage = &app.status.usage;
     if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
         !app.help_overlay.open and !app.subagents.open and usage.available())
     {
         if (key.action == .press) usage.shown = !usage.shown;
-        return false;
+        return .stay;
     }
     if (usage.shown) {
         if (key.code == .escape) usage.shown = false;
-        return false;
+        return .stay;
     }
     if (app.help_overlay.open) {
         _ = app.help_overlay.handle_key(key, app.page_rows);
-        return false;
+        return .stay;
     }
     if (app.subagents.open) {
         try app.subagents_input(client, arena, key);
-        return false;
+        return .stay;
     }
     if (app.resume_picker.open) {
-        return app.resume_input(client, arena, key, events);
+        return .of_quit(try app.resume_input(client, arena, key, events));
     }
     if (app.setting) |setting| {
         if (key.code == .escape) {
             app.setting = null;
-            return false;
+            return .stay;
         }
         try app.settings_input(client, arena, setting, key);
-        return false;
+        return .stay;
     }
     if (app.request_count > 0) {
         try app.request_input(client, arena, key, events);
-        return false;
+        return .stay;
     }
     if (app.command_popup.open) {
         switch (key.code) {
             .escape => {
                 app.command_popup.dismiss();
-                return false;
+                return .stay;
             },
             .up => {
                 app.command_popup.move_up();
-                return false;
+                return .stay;
             },
             .down => {
                 app.command_popup.move_down();
-                return false;
+                return .stay;
             },
             .tab => {
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
                 }
-                return false;
+                return .stay;
             },
             .enter => if (!key.mods.shift and !key.mods.alt) {
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
-                    return app.submit(client, arena);
+                    return .of_quit(try app.submit(client, arena));
                 }
             },
             else => {},
@@ -1268,55 +1263,50 @@ pub fn input(
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.tools_expanded = !app.tools_expanded;
-        return false;
+        return .stay;
     }
     if (key.code == .codepoint and key.codepoint == 't' and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.thinking_shown = !app.thinking_shown;
-        return false;
+        return .stay;
     }
     if (key.code == .codepoint and key.codepoint == 's' and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) try app.open_subagents(client, arena);
-        return false;
+        return .stay;
     }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
-        return false;
+        return .stay;
     }
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
     if (app.editor.len == 0 and plain and key.code == .codepoint and key.codepoint == '?') {
         app.open_help();
-        return false;
+        return .stay;
     }
     const editor = &app.editor;
-    switch (key.code) {
+    if (is_ctrl(key, 'd')) {
+        if (editor.len == 0) return .quit;
+        editor.apply(&app.kill_ring, .delete_forward);
+    } else if (is_ctrl(key, 'g')) {
+        return .edit_externally;
+    } else if (Editor.Action.of(key)) |action| {
+        editor.apply(&app.kill_ring, action);
+    } else switch (key.code) {
         .enter => if (key.mods.shift or key.mods.alt) {
-            app.insert("\n");
-        } else return app.submit(client, arena),
-        .codepoint => if (key.text.len > 0) app.insert(events.text(key.text)),
-        .up => app.recall(.older),
-        .down => app.recall(.newer),
-        .left => editor.cursor = editor.left(),
-        .right => editor.cursor = editor.right(),
-        .backspace => editor.erase(editor.left(), editor.cursor),
-        .delete => editor.erase(editor.cursor, editor.right()),
-        .home => {
-            const line_end = std.mem.findScalarLast(u8, editor.text()[0..editor.cursor], '\n');
-            editor.cursor = if (line_end) |at| @intCast(at + 1) else 0;
-        },
-        .end => {
-            const rest = editor.text()[editor.cursor..];
-            editor.cursor += @intCast(std.mem.findScalar(u8, rest, '\n') orelse rest.len);
-        },
+            app.insert("\n", .typed);
+        } else return .of_quit(try app.submit(client, arena)),
+        .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
+        .up => if (!editor.move_line(.up)) app.recall(.older),
+        .down => if (!editor.move_line(.down)) app.recall(.newer),
         .page_up => app.page_offset +|= app.page_rows,
         .page_down => app.page_offset -|= app.page_rows,
         else => {},
     }
     try app.command_popup.sync_editor(app.editor.text());
-    return false;
+    return .stay;
 }
 
 fn open_help(app: *App) void {

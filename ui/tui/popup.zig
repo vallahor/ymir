@@ -921,9 +921,39 @@ pub const HelpOverlay = struct {
         .{ .group = .editor, .keys = "Enter", .description = "Send prompt or run command" },
         .{ .group = .editor, .keys = "Shift+Enter / Alt+Enter", .description = "Insert newline" },
         .{ .group = .editor, .keys = "Left / Right", .description = "Move cursor" },
-        .{ .group = .editor, .keys = "Home / End", .description = "Move to line start / end" },
+        .{
+            .group = .editor,
+            .keys = "Ctrl+Left / Ctrl+Right",
+            .description = "Move by word (also Alt+B / Alt+F)",
+        },
+        .{
+            .group = .editor,
+            .keys = "Home / End",
+            .description = "Move to line start / end (also Ctrl+A / Ctrl+E)",
+        },
         .{ .group = .editor, .keys = "Backspace / Delete", .description = "Erase character" },
-        .{ .group = .editor, .keys = "Up / Down", .description = "Recall previous / next prompt" },
+        .{
+            .group = .editor,
+            .keys = "Ctrl+W / Alt+Backspace",
+            .description = "Erase word before cursor (Alt+D: after)",
+        },
+        .{
+            .group = .editor,
+            .keys = "Ctrl+U / Ctrl+K",
+            .description = "Erase to line start / end",
+        },
+        .{
+            .group = .editor,
+            .keys = "Ctrl+Y / Alt+Y",
+            .description = "Paste erased text / older one",
+        },
+        .{ .group = .editor, .keys = "Ctrl+_", .description = "Undo" },
+        .{
+            .group = .editor,
+            .keys = "Up / Down",
+            .description = "Move line; on the first / last line recall prompts",
+        },
+        .{ .group = .editor, .keys = "Ctrl+G", .description = "Edit prompt in $VISUAL or $EDITOR" },
         .{ .group = .navigation, .keys = "PageUp / PageDown", .description = "Scroll transcript" },
         .{ .group = .navigation, .keys = "Ctrl+T", .description = "Show or hide thinking" },
         .{
@@ -956,7 +986,9 @@ pub const HelpOverlay = struct {
         .{ .group = .session, .keys = "/new", .description = "Start a new session" },
         .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
         .{ .group = .session, .keys = "/quit", .description = "Exit ymir-tui" },
-        .{ .group = .session, .keys = "Ctrl+C", .description = "Exit ymir-tui" },
+        .{ .group = .session, .keys = "Ctrl+C", .description = "Clear prompt; exit when empty" },
+        .{ .group = .session, .keys = "Ctrl+D", .description = "Exit when prompt is empty" },
+        .{ .group = .session, .keys = "Ctrl+Z", .description = "Suspend ymir-tui" },
     };
 
     open: bool = false,

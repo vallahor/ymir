@@ -2565,7 +2565,12 @@ const RequestRig = struct {
     seq: i64 = 1,
 
     fn start(rig: *RequestRig) !void {
-        try rig.connect();
+        try rig.start_env(&.{});
+    }
+
+    /// `start` with more variables in the program's environment.
+    fn start_env(rig: *RequestRig, extra_env: []const [:0]const u8) !void {
+        try rig.connect_env(extra_env);
         const arena = rig.arena_state.allocator();
         try exchange(
             rig.peer,
@@ -2586,7 +2591,15 @@ const RequestRig = struct {
 
     /// Starts ymir-tui and answers the calls up to `session/create`.
     fn connect(rig: *RequestRig) !void {
+        try rig.connect_env(&.{});
+    }
+
+    fn connect_env(rig: *RequestRig, extra_env: []const [:0]const u8) !void {
         const io = testing.io;
+        var env_buffer: [8][:0]const u8 = undefined;
+        std.debug.assert(extra_env.len < env_buffer.len);
+        env_buffer[0] = "COLORTERM=truecolor";
+        @memcpy(env_buffer[1..][0..extra_env.len], extra_env);
         const gpa = testing.allocator;
         rig.h = try TestHarness.init();
         errdefer rig.h.deinit();
@@ -2607,7 +2620,7 @@ const RequestRig = struct {
             rig.h.state_path(),
             .default,
             &.{},
-            &.{"COLORTERM=truecolor"},
+            env_buffer[0 .. extra_env.len + 1],
         );
         errdefer rig.tui.stop(&rig.pty);
         try readable(rig.h.listener.socket.handle);
@@ -3181,4 +3194,75 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
     try rig.wait_for("Built after the reconnect.");
     try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
     try rig.quit();
+}
+/// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
+const EDITOR_GRID =
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> first and more\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+/// Waits until the prompt row is `> ` and `shown`.
+fn expect_prompt(rig: *RequestRig, shown: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const row = try std.mem.print(&buffer, ">{s}{s}\n", .{
+        if (shown.len > 0) " " else "",
+        shown,
+    });
+    for (0..POLLS_MAX) |_| {
+        if (std.mem.eql(u8, row, try rig.card_rows(19, 19))) return;
+        try settle(rig, 50);
+    }
+    std.debug.print("prompt row: {s}\nwanted: {s}", .{ try rig.card_rows(19, 19), row });
+    return error.PromptNotSeen;
+}
+
+test "tui editor: 80x24 word keys, kill ring, undo, Ctrl+C, Ctrl+G and Ctrl+D" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    // The shell runs `$EDITOR "$1"`: the "editor" appends to the prompt file.
+    try rig.start_env(&.{"EDITOR=printf ' and more' >>"});
+    defer rig.deinit();
+    const master = rig.pty.master;
+    try write_all(master, "one two three");
+    try expect_prompt(&rig, "one two three");
+    // Ctrl+W, then Ctrl+A and a key at the start.
+    try write_all(master, "\x17");
+    try expect_prompt(&rig, "one two");
+    try write_all(master, "\x01X");
+    try expect_prompt(&rig, "Xone two");
+    // Ctrl+E, Alt+Backspace, then Ctrl+Y and Alt+Y cycle the two kills.
+    try write_all(master, "\x05\x1b\x7f");
+    try expect_prompt(&rig, "Xone");
+    try write_all(master, "\x19");
+    try expect_prompt(&rig, "Xone two");
+    try write_all(master, "\x1by");
+    try expect_prompt(&rig, "Xone three");
+    // Alt+B, then Alt+D erases the word after the cursor.
+    try write_all(master, "\x1bb\x1bd");
+    try expect_prompt(&rig, "Xone");
+    // Ctrl+_ undoes it; Ctrl+K erases to the line end, Ctrl+U to its start.
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "Xone three");
+    try write_all(master, "\x05\x1b[D\x1b[D\x1b[D\x0b");
+    try expect_prompt(&rig, "Xone th");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "Xone th");
+    // Ctrl+C clears a draft and the program goes on.
+    try write_all(master, "\x03");
+    try expect_prompt(&rig, "");
+    try testing.expect(!rig.tui.poll_end());
+    // Ctrl+G: the editor gets the draft and the prompt gets what it wrote.
+    try write_all(master, "first\x07");
+    try expect_prompt(&rig, "first and more");
+    try testing.expectEqualStrings(EDITOR_GRID, try rig.card_rows(18, 21));
+    // Ctrl+D erases the next character; on an empty prompt it ends the program.
+    try write_all(master, "\x01\x04");
+    try expect_prompt(&rig, "irst and more");
+    try write_all(master, "\x15\x0b\x04");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
 }

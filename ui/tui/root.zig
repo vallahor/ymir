@@ -14,12 +14,14 @@ pub const usage_cli = @import("usage_cli.zig");
 pub const popup = @import("popup.zig");
 pub const subagents = @import("subagents.zig");
 pub const theme = @import("theme.zig");
+pub const Editor = @import("editor.zig");
 pub const App = @import("app.zig");
 pub const Screen = @import("screen.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("cells_test.zig");
+    _ = @import("editor_test.zig");
     _ = @import("app_screen_test.zig");
     _ = @import("oneshot_test.zig");
 }
