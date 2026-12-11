@@ -248,6 +248,31 @@ fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std
     return 1;
 }
 
+fn draw_frame(
+    screen: *tui.Screen,
+    arena: std.mem.Allocator,
+    renderer: *Renderer,
+    app: *App,
+    clock: ymir_client.ProviderUsage.Clock,
+) !void {
+    try screen.draw(arena, &renderer.terminal.?, app, .{
+        .columns = renderer.front.cols,
+        .rows = renderer.front.rows,
+    }, renderer.options.method, renderer.options.depth, @divFloor(clock.unix_ms, 1000));
+}
+
+/// The host is closing: one last frame shows the notice, then the loop ends.
+fn leave(
+    screen: *tui.Screen,
+    arena: std.mem.Allocator,
+    renderer: *Renderer,
+    app: *App,
+    client: *Client,
+) !void {
+    try draw_frame(screen, arena, renderer, app, ymir_client.ProviderUsage.Clock.read(client.io));
+    try tui.Screen.finish(&renderer.terminal.?, renderer.front.rows);
+}
+
 /// Draw on key, resize and host events. Ctrl+C and the end of the terminal exit the loop.
 fn app_loop(
     renderer: *Renderer,
@@ -262,6 +287,7 @@ fn app_loop(
         const arena = arena_state.allocator();
         var again = false;
         const changed = try app.read_host(client, arena, &again);
+        if (app.host_closing) return leave(&screen, arena, renderer, app, client);
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
         const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
@@ -282,13 +308,11 @@ fn app_loop(
         events.clear();
         // A call may have queued events while it waited for its reply.
         const updated = try app.read_host(client, arena, &again);
+        if (app.host_closing) return leave(&screen, arena, renderer, app, client);
         const clock = ymir_client.ProviderUsage.Clock.read(client.io);
         const usage_changed = try app.update_usage(client, clock);
         if (redraw or updated or usage_changed) {
-            try screen.draw(arena, terminal, app, .{
-                .columns = renderer.front.cols,
-                .rows = renderer.front.rows,
-            }, renderer.options.method, renderer.options.depth, @divFloor(clock.unix_ms, 1000));
+            try draw_frame(&screen, arena, renderer, app, clock);
             renderer.clear_next = false;
         }
         var handles: [1]u32 = undefined;

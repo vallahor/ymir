@@ -2535,3 +2535,373 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer, vcs branch, cost, sub, us
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui80.term());
     }
 }
+
+const REQUEST_METHODS = U1_INIT_METHODS ++ ",\"request/respond\"";
+const REQUEST_SESSION = "s_req";
+const REQUEST_ROWS = 24;
+const REQUEST_COLUMNS = 80;
+
+/// The answer a `request/respond` call must carry.
+const Answer = union(enum) {
+    decision: []const u8,
+    text: []const u8,
+    flag: bool,
+    cancelled,
+};
+
+/// ymir-tui at 80x24 on an open, empty session of a scripted host that serves
+/// `request/respond`. It holds the terminal model the stream points into: it never moves.
+const RequestRig = struct {
+    h: TestHarness,
+    pty: Pty,
+    screen: Screen,
+    stream: Stream,
+    tui: Tui,
+    peer: std.Io.net.Stream,
+    arena_state: std.heap.ArenaAllocator,
+    seq: i64 = 1,
+
+    fn start(rig: *RequestRig) !void {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        rig.h = try TestHarness.init();
+        errdefer rig.h.deinit();
+        try rig.pty.open(REQUEST_COLUMNS, REQUEST_ROWS);
+        errdefer rig.pty.close();
+        rig.screen = .{ .terminal = try .init(io, gpa, .{
+            .cols = REQUEST_COLUMNS,
+            .rows = REQUEST_ROWS,
+        }) };
+        errdefer rig.screen.terminal.deinit(gpa);
+        rig.stream = rig.screen.terminal.vtStream();
+        errdefer rig.stream.deinit();
+        rig.tui = try Tui.start_env(
+            &rig.pty,
+            rig.h.root,
+            rig.h.project_path(),
+            rig.h.project_path(),
+            rig.h.state_path(),
+            .default,
+            &.{},
+            &.{"COLORTERM=truecolor"},
+        );
+        errdefer rig.tui.stop(&rig.pty);
+        try readable(rig.h.listener.socket.handle);
+        rig.peer = try rig.h.listener.accept(io);
+        errdefer rig.peer.close(io);
+        rig.arena_state = .init(gpa);
+        errdefer rig.arena_state.deinit();
+        rig.seq = 1;
+        const arena = rig.arena_state.allocator();
+
+        const init_reply =
+            "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
+            "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
+            "\"host\":{\"id\":\"h\",\"projects\":[]}," ++
+            "\"capabilities\":{\"methods\":[" ++ REQUEST_METHODS ++ "]}}";
+        try exchange(rig.peer, arena, .initialize, init_reply);
+        const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
+        var initialized: [notification.len]u8 = undefined;
+        try readable(rig.peer.socket.handle);
+        var reader = rig.peer.reader(io, &.{});
+        try reader.interface.readSliceAll(&initialized);
+        try testing.expectEqualStrings(notification, &initialized);
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
+                "\",\"title\":\"Asks\",\"status\":\"idle\"}}",
+        );
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(
+            rig.peer,
+            arena,
+            .@"settings/read",
+            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+                "{\"key\":\"theme\",\"value\":\"targino\"}]}",
+        );
+        try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+        try rig.wait_for("Asks");
+    }
+
+    fn deinit(rig: *RequestRig) void {
+        const gpa = testing.allocator;
+        rig.arena_state.deinit();
+        rig.peer.close(testing.io);
+        rig.tui.stop(&rig.pty);
+        rig.stream.deinit();
+        rig.screen.terminal.deinit(gpa);
+        rig.pty.close();
+        rig.h.deinit();
+    }
+
+    fn wait_for(rig: *RequestRig, needle: []const u8) !void {
+        try wait_for_text_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui, needle);
+    }
+
+    /// Waits until `needle` leaves the screen.
+    fn wait_gone(rig: *RequestRig, needle: []const u8) !void {
+        const gpa = testing.allocator;
+        const deadline_ms = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() + TIMEOUT_MS;
+        for (0..POLLS_MAX * 2) |_| {
+            rig.screen.pump(rig.pty.master, &rig.stream);
+            const text = try rig.screen.terminal.plainString(gpa);
+            defer gpa.free(text);
+            if (std.mem.find(u8, text, needle) == null) return;
+            if (rig.tui.poll_end()) return error.TuiEnded;
+            const remaining =
+                deadline_ms - std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+            if (remaining <= 0) {
+                std.debug.print("still on the screen: {s}\n{s}\n", .{ needle, text });
+                return error.TextStays;
+            }
+            var pfd = [1]c.pollfd{.{ .fd = rig.pty.master, .events = c.POLL.IN, .revents = 0 }};
+            _ = c.poll(&pfd, 1, @intCast(@min(remaining, 100)));
+        }
+        return error.TextStays;
+    }
+
+    /// Sends a `request/approval` or `request/dialog` with `fields` after the ids.
+    fn ask(rig: *RequestRig, method: []const u8, id: []const u8, fields: []const u8) !void {
+        var buffer: [2048]u8 = undefined;
+        const line = try std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"srv_{s}\",\"method\":\"{s}\",\"params\":{{" ++
+                "\"request\":\"{s}\",\"session\":\"" ++ REQUEST_SESSION ++ "\",{s}}}}}\n",
+            .{ id, method, id, fields },
+        );
+        try send(rig.peer, line);
+    }
+
+    /// Reads the `request/respond` call for `id`, checks its answer and replies.
+    fn expect_respond(rig: *RequestRig, id: []const u8, answer: Answer) !void {
+        const arena = rig.arena_state.allocator();
+        const message = try request(rig.peer, arena, .@"request/respond");
+        const params = message.params.object;
+        try testing.expectEqualStrings(REQUEST_SESSION, params.get("session").?.string);
+        try testing.expectEqualStrings(id, params.get("request").?.string);
+        const decision = params.get("decision") orelse return error.MissingDecision;
+        switch (answer) {
+            .decision => |name| try testing.expectEqualStrings(name, decision.string),
+            .text => |text| {
+                const value = decision.object.get("value") orelse return error.MissingValue;
+                try testing.expectEqualStrings(text, value.string);
+                try testing.expectEqual(1, decision.object.count());
+            },
+            .flag => |flag| {
+                const value = decision.object.get("value") orelse return error.MissingValue;
+                try testing.expectEqual(flag, value.bool);
+                try testing.expectEqual(1, decision.object.count());
+            },
+            .cancelled => {
+                const value = decision.object.get("cancelled") orelse return error.MissingValue;
+                try testing.expect(value.bool);
+                try testing.expectEqual(1, decision.object.count());
+            },
+        }
+        rig.seq += 1;
+        const reply = try std.fmt.allocPrint(arena, "{{\"seq\":{d}}}", .{rig.seq});
+        try respond(rig.peer, message.id, reply);
+    }
+
+    fn quit(rig: *RequestRig) !void {
+        try write_all(rig.pty.master, "/quit\r");
+        try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
+    }
+
+    /// The rows above the framed editor, with trailing spaces cut.
+    fn card_rows(rig: *RequestRig, first: u16, last: u16) ![]const u8 {
+        const gpa = testing.allocator;
+        const arena = rig.arena_state.allocator();
+        const shown = try rig.screen.terminal.plainString(gpa);
+        defer gpa.free(shown);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var lines = std.mem.splitScalar(u8, shown, '\n');
+        for (0..REQUEST_ROWS) |row| {
+            const line = lines.next() orelse break;
+            if (row < first or row > last) continue;
+            try out.writer.writeAll(std.mem.trimEnd(u8, line, " "));
+            try out.writer.writeByte('\n');
+        }
+        return out.written();
+    }
+};
+
+const REQUEST_APPROVAL_FIELDS =
+    "\"kind\":\"command\",\"title\":\"Run zig build\"," ++
+    "\"reason\":\"The agent runs a build\"," ++
+    "\"available_decisions\":[\"once\",\"deny\",\"cancel\"]";
+
+/// Rows 13 to 21 of the 80x24 screen while the approval card is open: the card sits on the
+/// framed editor, and the server's set has no "session" or "project" decision.
+const REQUEST_APPROVAL_GRID =
+    "── Approve command ──────────────────────────────" ++
+    "───────────────────────────────\n" ++
+    "  Run zig build\n" ++
+    "  The agent runs a build\n" ++
+    "  [y] Allow once  [n] Deny  [Esc] Cancel\n" ++
+    "  Enter: choose  Left/Right: move  Esc: cancel\n" ++
+    "────────────────────────────────────────" ++
+    "────────────────────────────────────────\n" ++
+    ">\n" ++
+    "────────────────────────────────────────" ++
+    "────────────────────────────────────────\n" ++
+    "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage\n";
+
+test "tui request approval: 80x24 card shows only available decisions; y, n, Esc respond" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try rig.ask("request/approval", "r1", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("[y] Allow once");
+    try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "Allow session"));
+    try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "Allow project"));
+    try testing.expectEqualStrings(REQUEST_APPROVAL_GRID, try rig.card_rows(13, 21));
+    // "s" is not in the server's set: it sends nothing, so the first answer is "once".
+    try write_all(rig.pty.master, "sy");
+    try rig.expect_respond("r1", .{ .decision = "once" });
+    try rig.wait_gone("Allow once");
+
+    try rig.ask("request/approval", "r2", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("[y] Allow once");
+    try write_all(rig.pty.master, "n");
+    try rig.expect_respond("r2", .{ .decision = "deny" });
+    try rig.wait_gone("Allow once");
+
+    try rig.ask("request/approval", "r3", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("[y] Allow once");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.expect_respond("r3", .{ .decision = "cancel" });
+    try rig.wait_gone("Allow once");
+    try rig.quit();
+}
+
+test "tui request dialog select: arrows and Enter choose, Esc cancels" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    const fields =
+        "\"kind\":\"select\",\"title\":\"Pick a color\"," ++
+        "\"options\":[\"red\",\"green\",\"blue\"],\"default\":\"green\"";
+    try rig.ask("request/dialog", "d1", fields);
+    try rig.wait_for("> green");
+    try write_all(rig.pty.master, "\x1b[B");
+    try rig.wait_for("> blue");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("d1", .{ .text = "blue" });
+    try rig.wait_gone("Pick a color");
+
+    try rig.ask("request/dialog", "d2", fields);
+    try rig.wait_for("> green");
+    try write_all(rig.pty.master, "\x1b[A");
+    try rig.wait_for("> red");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.expect_respond("d2", .cancelled);
+    try rig.wait_gone("Pick a color");
+    try rig.quit();
+}
+
+test "tui request dialog confirm: y answers yes, Right and Enter answer no" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    const fields = "\"kind\":\"confirm\",\"title\":\"Delete the cache?\"";
+    try rig.ask("request/dialog", "c1", fields);
+    try rig.wait_for("Delete the cache?");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "[y] Yes") != null);
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "[n] No") != null);
+    try write_all(rig.pty.master, "y");
+    try rig.expect_respond("c1", .{ .flag = true });
+    try rig.wait_gone("Delete the cache?");
+
+    try rig.ask("request/dialog", "c2", fields);
+    try rig.wait_for("Delete the cache?");
+    try write_all(rig.pty.master, "\x1b[C\r");
+    try rig.expect_respond("c2", .{ .flag = false });
+    try rig.wait_gone("Delete the cache?");
+    try rig.quit();
+}
+
+test "tui request dialog input: typed text and Enter answer, default text kept" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try rig.ask("request/dialog", "i1", "\"kind\":\"input\",\"title\":\"Branch name\"," ++
+        "\"default\":\"feat/\"");
+    try rig.wait_for("> feat/");
+    try write_all(rig.pty.master, "cards");
+    try rig.wait_for("> feat/cards");
+    try write_all(rig.pty.master, "\r");
+    try rig.expect_respond("i1", .{ .text = "feat/cards" });
+    try rig.wait_gone("Branch name");
+    try rig.quit();
+}
+
+test "tui request resolved: another client's answer drops the card" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try rig.ask("request/approval", "r9", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("[y] Allow once");
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"request.resolved\"," ++
+            "\"data\":{\"request\":\"r9\",\"decision\":\"once\"}}}\n",
+    );
+    try rig.wait_gone("Allow once");
+    try rig.quit();
+}
+
+test "tui request host_closing: notice and clean exit" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"x-ymir/host/closing\"," ++
+            "\"params\":{\"close_clients\":true}}\n",
+    );
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
+    // The last frame shows the notice on the top row of the empty chat; the line break of the
+    // exit scrolls that row into the scrollback, so the check reads the whole screen.
+    const gpa = testing.allocator;
+    const shown = try rig.screen.terminal.screens.active.dumpStringAlloc(gpa, .{ .screen = .{} });
+    defer gpa.free(shown);
+    try testing.expectEqual(1, std.mem.count(u8, shown, "Host is shutting down"));
+}

@@ -1481,6 +1481,136 @@ fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
     return cursor;
 }
 
+/// The rows of a request's title, reason or message text that a card shows.
+const REQUEST_TEXT_ROWS_MAX = 6;
+/// The options of a select card shown at one time.
+const REQUEST_OPTION_ROWS_MAX = 8;
+
+fn approval_label(decision: wire.ApprovalDecision) []const u8 {
+    return switch (decision) {
+        .once => "[y] Allow once",
+        .session => "[s] Allow session",
+        .project => "[p] Allow project",
+        .deny => "[n] Deny",
+        .cancel => "[Esc] Cancel",
+    };
+}
+
+fn put_request_text(lines: *Lines, text: []const u8, style: Style) !void {
+    const bg = lines.palette.surface;
+    var parts = std.mem.splitScalar(u8, text, '\n');
+    for (0..REQUEST_TEXT_ROWS_MAX) |_| {
+        const part = parts.next() orelse return;
+        try lines.put_spaces(2, .{ .bg = bg });
+        try lines.put_run_with_wrap(.{ .bytes = part, .plain = style }, 2, "", style, bg);
+        try lines.fill_row(bg);
+    }
+}
+
+/// The card of the oldest open request, above the editor. Returns the cursor of an input.
+fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) !?Position {
+    const bg = lines.palette.surface;
+    const text_style: Style = .{ .fg = lines.palette.text, .bg = bg };
+    const dim_style: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
+    const form = head.form();
+    const kind_label: []const u8 = switch (head.kind) {
+        .tool => "Approve tool",
+        .command => "Approve command",
+        .file_change => "Approve file change",
+        .select => "Choose",
+        .confirm => "Confirm",
+        .input, .editor => "Answer",
+    };
+    var label_buffer: [64]u8 = undefined;
+    const label = if (app.request_count > 1)
+        std.mem.print(&label_buffer, "{s} · 1 of {d}", .{ kind_label, app.request_count }) catch
+            kind_label
+    else
+        kind_label;
+    const bold: cells.Mods = .{ .bold = true };
+    const label_style: Style = .{ .fg = lines.palette.warning, .bg = bg, .mods = bold };
+    try lines.put_rule(label, label_style, .{ .fg = lines.palette.border_focus, .bg = bg }, bg);
+    if (head.title.len > 0) {
+        try put_request_text(lines, head.title, .{ .fg = lines.palette.strong, .bg = bg, .mods = bold });
+    }
+    if (head.reason.len > 0) try put_request_text(lines, head.reason, text_style);
+    if (head.message.len > 0) try put_request_text(lines, head.message, text_style);
+    var cursor: ?Position = null;
+    const chosen_style: Style = .{
+        .fg = lines.palette.strong,
+        .bg = lines.palette.selection,
+        .mods = .{ .bold = true, .selection = true },
+    };
+    switch (form) {
+        .approval => {
+            try lines.put_spaces(2, .{ .bg = bg });
+            var decisions = head.decisions.iterator();
+            var index: u32 = 0;
+            while (decisions.next()) |decision| : (index += 1) {
+                if (index > 0) try lines.put("  ", .{ .bg = bg }, false);
+                const style = if (index == app.request_choice) chosen_style else text_style;
+                try lines.put(approval_label(decision), style, false);
+            }
+            try lines.fill_row(bg);
+        },
+        .select => {
+            const count = head.choice_count();
+            const first = app.request_choice -| (REQUEST_OPTION_ROWS_MAX - 1);
+            for (first..@min(count, first + REQUEST_OPTION_ROWS_MAX)) |index| {
+                const chosen = index == app.request_choice;
+                const style = if (chosen) chosen_style else text_style;
+                try lines.put(if (chosen) "> " else "  ", style, false);
+                try lines.put(head.options[index], style, false);
+                try lines.fill_row(if (chosen) lines.palette.selection else bg);
+            }
+        },
+        .confirm => {
+            try lines.put_spaces(2, .{ .bg = bg });
+            const yes_style = if (app.request_choice == 0) chosen_style else text_style;
+            const no_style = if (app.request_choice == 1) chosen_style else text_style;
+            try lines.put("[y] Yes", yes_style, false);
+            try lines.put("  ", .{ .bg = bg }, false);
+            try lines.put("[n] No", no_style, false);
+            try lines.fill_row(bg);
+        },
+        .input, .editor => {
+            const editor = &app.request_editor;
+            const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = .{ .bold = true } };
+            var offset: usize = 0;
+            var parts = std.mem.splitScalar(u8, editor.text(), '\n');
+            for (0..editor.len + 1) |index| {
+                const part = parts.next() orelse break;
+                try lines.put(if (index == 0) "> " else "  ", accent, false);
+                if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
+                    const cut = editor.cursor - offset;
+                    try lines.put_run_with_wrap(.{ .bytes = part[0..cut], .plain = text_style }, 2, "", text_style, bg);
+                    var at_cursor = lines.position();
+                    if (at_cursor.x == lines.width) {
+                        at_cursor = .{ .x = 2, .y = at_cursor.y + 1 };
+                    }
+                    cursor = at_cursor;
+                    try lines.put_run_with_wrap(.{ .bytes = part[cut..], .plain = text_style }, 2, "", text_style, bg);
+                } else {
+                    try lines.put_run_with_wrap(.{ .bytes = part, .plain = text_style }, 2, "", text_style, bg);
+                }
+                try lines.fill_row(bg);
+                offset += part.len + 1;
+            }
+        },
+    }
+    const hint: []const u8 = switch (form) {
+        .approval => "Enter: choose  Left/Right: move  Esc: cancel",
+        .select => "Up/Down: move  Enter: choose  Esc: cancel",
+        .confirm => "Enter: choose  Left/Right: move  Esc: cancel",
+        .input => "Enter: send  Esc: cancel",
+        .editor => "Alt+Enter: send  Enter: new line  Esc: cancel",
+    };
+    try lines.put_spaces(2, .{ .bg = bg });
+    try lines.put(hint, dim_style, false);
+    try lines.fill_row(bg);
+    return cursor;
+}
+
 fn layout_editor_rule(
     lines: *Lines,
     focused: bool,
@@ -2036,9 +2166,16 @@ pub fn draw(
     const area_above_prompt = text_rows - prompt_rows - hint_rows - frame_rows;
     var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_rows: u16 = 0;
-    if (app.command_popup.open and area_above_prompt > 0 and app.setting == null and
-        !app.status.usage.shown and !app.resume_picker.open and !app.help_overlay.open)
-    {
+    const overlay_open = app.setting != null or app.status.usage.shown or
+        app.resume_picker.open or app.help_overlay.open;
+    const card = if (overlay_open) null else app.open_request();
+    var card_cursor: ?Position = null;
+    if (card) |head| {
+        if (area_above_prompt > 0) {
+            card_cursor = try layout_request(&cmd_lines, app, head);
+            popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
+        }
+    } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
         try layout_command_popup(&cmd_lines, &app.command_popup, area_above_prompt);
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     }
@@ -2092,7 +2229,7 @@ pub fn draw(
             try draw_lines(terminal, &cmd_lines, 0, popup_rows, chat_rows);
         }
         if (frame_rows == 2) {
-            const focused = !app.command_popup.open;
+            const focused = !app.command_popup.open and card == null;
             const overflow = prompt.lines.items.len -| PROMPT_ROWS_MAX;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             try layout_editor_rule(&top_rule, focused, app.busy, overflow);
@@ -2110,9 +2247,13 @@ pub fn draw(
         }
     }
     try draw_lines(terminal, &status, 0, status_rows, text_rows);
-    const show_cursor = app.setting == null and !app.status.usage.shown and
-        !app.resume_picker.open and !app.help_overlay.open and prompt_rows > 0;
-    if (show_cursor) {
+    const show_cursor = !overlay_open and card == null and prompt_rows > 0;
+    if (card_cursor) |position| {
+        if (position.y < popup_rows) {
+            try at(terminal, @intCast(chat_rows + position.y), position.x);
+            try terminal.write("\x1b[?25h");
+        }
+    } else if (show_cursor) {
         try at(terminal, @intCast(prompt_row + cursor.y - prompt_start), cursor.x);
         try terminal.write("\x1b[?25h");
     }
