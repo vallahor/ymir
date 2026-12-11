@@ -11,9 +11,10 @@ You need Zig 0.17.1. Run the build from the repository root:
 zig build -Doptimize=ReleaseFast
 ```
 
-The binaries `ymir-server`, `ymir-tui`, and `ymir` (one-shot print mode) are in `zig-out/bin`. Keep them in the
-same folder: `ymir-tui` starts the `ymir-server` that is next to it. To put them on PATH, read
-[install.md](install.md#put-it-on-path). The desktop GUI (`ymir-gui`) lives in the sibling repository `../ymir-gui`.
+The binaries `ymir-server`, `ymir` (terminal UI and print mode), and `ymir-gui` (desktop GUI) are in
+`zig-out/bin`. Use `-Dui=tui` or `-Dui=gui` to build only one frontend. Keep the client binary next to
+`ymir-server`: it starts the `ymir-server` beside it. To put them on PATH, read
+[install.md](install.md#put-it-on-path).
 
 ## Start ymir-tui
 

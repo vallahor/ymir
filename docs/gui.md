@@ -1,22 +1,20 @@
 # The GUI
 
-`ymir` is the GUI client. It talks to the host over the wire, as `ymir-tui` does. It is not complete yet: the
-default build does not make it. The flags are in `ui/gui/main.zig`.
+`ymir-gui` is the desktop GUI client. It talks to the host over the wire, as `ymir` (the terminal UI) does.
+The flags are in `ui/gui/main.zig`.
 
 ## Build
 
 You need Zig 0.17.1. Run the build from the repository root:
 
 ```
-zig build gui -Dgui
+zig build gui
 ```
 
-The binary `ymir` is in `zig-out/bin`, and the licences of SDL, stb_truetype and the two fonts are in
-`zig-out/share/licenses/ymir/`. Only `-Dgui` fetches SDL, so the other builds do not need it. `zig build check -Dgui`
-and `zig build test -Dgui` also cover the GUI. `zig build run_gui -Dgui -- ARGS` builds and starts it.
-
-A release made with `zig build release -Dgui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
-`licenses/` folder ([install.md](install.md#the-release-folder)).
+The binary `ymir-gui` is in `zig-out/bin`, and the licences of SDL, Clay, stb, themes, icons, and fonts are in
+`zig-out/share/licenses/ymir-gui/` and `zig-out/share/licenses/clay/`. Select the UI mode with
+`-Dui=tui|gui|both` (default `both`): `-Dui=tui` skips SDL and GUI compilation, and `-Dui=gui` skips the TUI.
+`zig build check` and `zig build gui_test` cover the GUI. `zig build run_gui -- ARGS` builds and starts it.
 
 ## Text faces
 

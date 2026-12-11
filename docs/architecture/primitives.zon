@@ -12,8 +12,8 @@
         .{ .id = .server_core, .name = "Server core, loop, storage, and providers" },
         .{ .id = .server_exec, .name = "Execution, tools, plugins, and policy" },
         .{ .id = .server_coord, .name = "Coordination, workflows, and wire boundary" },
-        .{ .id = .ui_shared, .name = "Shared wire client and client-side projections" },
-        .{ .id = .ui_frontends, .name = "Terminal UI and print CLI frontends" },
+        .{ .id = .ui_shared, .name = "Shared wire client, layout, and client-side projections" },
+        .{ .id = .ui_frontends, .name = "Terminal UI, desktop GUI, and print CLI frontends" },
         .{ .id = .tooling, .name = "Build system, gate checks, and benches" },
     },
     .primitives = .{
@@ -225,6 +225,17 @@
             .code = .{"ui/client/"},
             .docs = .{"docs/wire.md"},
         },
+        .{
+            .id = "ymui_layout",
+            .group = .ui_shared,
+            .name = "Clay layout and component kit",
+            .summary = "Renderer-independent Clay layout, elements, themes, and component kit.",
+            .review = .none,
+            .skill = .zig_lang,
+            .test_filter = "ymui",
+            .code = .{"ui/ymui/"},
+            .docs = .{"docs/ymui-elements.md", "docs/ymui-kit.md"},
+        },
 
         // --- UI frontends ----------------------------------------------------
         .{
@@ -237,6 +248,28 @@
             .test_filter = "oneshot",
             .code = .{"ui/tui/"},
             .docs = .{"docs/quickstart.md"},
+        },
+        .{
+            .id = "gui_app",
+            .group = .ui_frontends,
+            .name = "Desktop GUI application state and views",
+            .summary = "GUI app views, timeline, sidebar, modals, settings, and wire bindings.",
+            .review = .none,
+            .skill = .zig_lang,
+            .test_filter = "app",
+            .code = .{"ui/app/"},
+            .docs = .{"docs/gui.md", "docs/view-state.md"},
+        },
+        .{
+            .id = "gui_client",
+            .group = .ui_frontends,
+            .name = "Desktop GUI SDL3 window and renderer",
+            .summary = "SDL3 window loop, text rasterizer, Metal/GPU paint, audio, and headless runner.",
+            .review = .none,
+            .skill = .zig_lang,
+            .test_filter = "gui",
+            .code = .{"ui/gui/"},
+            .docs = .{"docs/gui.md"},
         },
 
         // --- Tooling ---------------------------------------------------------
@@ -266,7 +299,7 @@
     .invariants = .{
         .{
             .id = "wire_only_clients",
-            .summary = "Clients (ui/tui, ui/client, and external ../ymir-gui) never import server code; wire is the sole boundary.",
+            .summary = "Clients (ui/client, ui/ymui, ui/tui, ui/app, ui/gui) never import server code; wire is the sole boundary.",
             .code = .{ "server/src/wire/", "ui/client/" },
             .docs = .{"docs/wire.md"},
         },

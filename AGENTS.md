@@ -6,8 +6,10 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 ## Index
 
 - `server/`: `ymir-server` (host and runners). The wire is the sole external contract.
-- `ui/client/` and `ui/tui/`: shared wire client and terminal client; they talk to the server
-  only through the wire. The desktop GUI lives in `../ymir-gui` (binary `ymir-gui`).
+- `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
+  GPU dependency); they talk to the server only through the wire.
+- `ui/tui/`, `ui/app/`, and `ui/gui/`: terminal UI (`ymir`) and desktop GUI (`ymir-gui`)
+  frontends. Selectable with `-Dui=tui|gui|both` (default `both`).
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).

@@ -27,7 +27,7 @@ archive. `zig build release` makes them ([release.md](release.md)). The archive 
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
-| `ymir` | runs `ymir -p PROMPT` without a screen on POSIX. The desktop GUI (`ymir-gui`) ships in its own release zip from `../ymir-gui` and uses an installed `ymir`. |
+| `ymir` | runs the terminal UI or `ymir -p PROMPT` without a screen on POSIX. The desktop GUI (`ymir-gui`) builds from this repository with `zig build gui` (or `zig build -Dui=gui`). |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |
