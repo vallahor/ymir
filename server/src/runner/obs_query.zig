@@ -1265,6 +1265,8 @@ fn normalize_rel_path(arena: Allocator, path: []const u8) Allocator.Error![]cons
 const PROC_DEFAULT_COLS: []const []const u8 = &.{
     "pid", "ppid", "pgid", "state", "etime", "name", "cmd", "job", "owned",
 };
+/// Each row has it, the default output does not: a column of `where`, `order` and `select`.
+const PROC_OPTIONAL_COLS: []const []const u8 = &.{"rss_kb"};
 
 fn execute_procs(
     io: Io,
@@ -1335,6 +1337,7 @@ fn execute_procs(
             .offset = req.offset,
             .grouped_output = req.grouped_output orelse false,
             .raw_tail_col = "cmd",
+            .optional_columns = PROC_OPTIONAL_COLS,
         },
         bounds,
     );

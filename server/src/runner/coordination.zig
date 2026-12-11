@@ -8908,6 +8908,12 @@ test "runner coordination: procs{match} passes the field check of the procs quer
             .source = "return tostring(query{from='procs', match='no-such-command'}.count)",
             .text = "0",
         },
+        // The session has no row: rss_kb is a column of the table all the same.
+        .{
+            .source = "return tostring(query{from='procs', where={rss_kb={gte=1}}, " ++
+                "order={'-rss_kb'}}.count)",
+            .text = "0",
+        },
         // `match` stays a field of procs only.
         .{
             .source = "local ok, why = pcall(query, {from='logs', path='.', match='x'})\n" ++
