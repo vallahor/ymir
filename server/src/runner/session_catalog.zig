@@ -340,6 +340,7 @@ pub const SessionCatalog = struct {
         };
         inputs.harness.test_reuse.configure(io, inputs.test_reuse);
         session.codemode.explore.finder = session.trees.finder();
+        session.codemode.explore.searcher = &inputs.harness.search;
         if (inputs.coordination) |coordination| {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
