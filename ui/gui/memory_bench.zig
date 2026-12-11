@@ -127,7 +127,7 @@ fn report_sizes(
     const Line = @typeInfo(@TypeOf(app.view.cached.items)).pointer.child;
     try out.print("{s:<9} timeline_store_mib={d:.1} code_spans={d} view_lines={d}" ++
         " view_lines_mib={d:.1} frame_arena_mib={d:.1} image_encoded_mib={d:.1}" ++
-        " image_textures_mib={d:.1} image_entries={d}\n", .{
+        " image_textures_mib={d:.1} image_entries={d} code_scrolls={d}\n", .{
         phase,
         mib(app.timeline.store.capacity),
         app.timeline.code_spans.capacity,
@@ -137,6 +137,7 @@ fn report_sizes(
         mib(renderer.images.encoded.capacity),
         mib(renderer.images.texture_bytes),
         renderer.images.entries.len,
+        app.view.code_scrolls.count(),
     });
 }
 

@@ -94,6 +94,27 @@ pub const LUA_DISPLAYS_MAX: u32 = 256;
 /// `last_use` while keeping recently viewed and on-screen tables.
 pub const GRIDS_CACHE_MAX: u32 = 512;
 
+/// The code blocks whose sideways scroll the view keeps. Past it the older half goes by
+/// `last_use`, blocks at their start first: they draw the same with no entry. A window shows a
+/// few dozen blocks; the rest are blocks the user scrolled past.
+pub const CODE_SCROLLS_MAX: u32 = 512;
+
+/// The sessions whose seen row count the view keeps for the unseen divider; past it the least
+/// recently seen session goes. One entry per opened session, so it covers months of work.
+pub const SESSION_SEEN_MAX: u32 = 256;
+
+/// The sideways scroll of a code block and its last draw (`View.next_cache_tick`).
+pub const CodeScrollEntry = struct { scroll: markdown.CodeScroll = .{}, last_use: u64 = 0 };
+
+/// The eviction order of a code scroll: blocks at their start before scrolled ones (they draw
+/// the same with no entry), then the least recently drawn.
+fn code_scroll_rank(entry: CodeScrollEntry) u64 {
+    const scrolled_bit: u64 = 1 << 63;
+    assert(entry.last_use < scrolled_bit);
+    const scrolled: u64 = if (entry.scroll.offset != 0) scrolled_bit else 0;
+    return scrolled | entry.last_use;
+}
+
 /// A script's display as the view draws it: the text and its color spans, owned by the view.
 const LuaShown = struct {
     /// The hash of the display's JSON and of the script it was checked against.
@@ -539,7 +560,7 @@ pub const Choices = struct {
     card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
     output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
-    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
+    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, CodeScrollEntry) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
         inline for (@typeInfo(Choices).@"struct".field_names) |name| {
             const live = if (@hasField(View, name))
@@ -731,8 +752,8 @@ pub const View = struct {
     image_chips_height: f32 = 0,
     /// Per-block wrap overrides (`markdown.code_wraps(override, wrap_lines)`).
     fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
-    /// Per-block horizontal scroll state for unwrapped code blocks (`markdown.CodeScroll`).
-    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, markdown.CodeScroll) = .empty,
+    /// Per-block horizontal scroll state for unwrapped code blocks, at most `CODE_SCROLLS_MAX`.
+    code_scrolls: std.AutoHashMapUnmanaged(BlockKey, CodeScrollEntry) = .empty,
     /// Per tool row: the vertical scroll of its tall output.
     output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
     /// The output boxes of the last frame that scroll: a wheel over one moves its lines.
@@ -807,6 +828,8 @@ pub const View = struct {
         id_len: u8 = 0,
         rows: u32 = 0,
         at_s: i64 = 0,
+        /// The last record of the session (`View.next_cache_tick`).
+        last_use: u64 = 0,
 
         fn slice(self: *const SessionSeen) []const u8 {
             return self.id[0..self.id_len];
@@ -1211,13 +1234,27 @@ pub const View = struct {
         if (view.find_session_seen(sid)) |entry| {
             entry.rows = rows_now;
             if (ts > 0) entry.at_s = ts;
+            entry.last_use = view.next_cache_tick();
             return;
         }
-        var item: SessionSeen = .{ .rows = rows_now, .at_s = ts };
+        var item: SessionSeen = .{
+            .rows = rows_now,
+            .at_s = ts,
+            .last_use = view.next_cache_tick(),
+        };
         const n = @min(sid.len, item.id.len);
         @memcpy(item.id[0..n], sid[0..n]);
         item.id_len = @intCast(n);
-        try view.session_seen.append(gpa, item);
+        if (view.session_seen.items.len < SESSION_SEEN_MAX) {
+            try view.session_seen.append(gpa, item);
+            return;
+        }
+        // At the limit the least recently seen session gives its place.
+        var oldest: usize = 0;
+        for (view.session_seen.items, 0..) |entry, index| {
+            if (entry.last_use < view.session_seen.items[oldest].last_use) oldest = index;
+        }
+        view.session_seen.items[oldest] = item;
     }
 
     fn track_session_unseen(
@@ -1382,7 +1419,7 @@ pub const View = struct {
         try shift_map(usize, u8, gpa, &view.user_folds.steps, added);
         try shift_map(usize, void, gpa, &view.user_folds.opened, added);
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
-        try shift_blocks(markdown.CodeScroll, gpa, &view.code_scrolls, added);
+        try shift_blocks(CodeScrollEntry, gpa, &view.code_scrolls, added);
         try view.flush_all_row_flags(gpa, null);
         try view.flush_turn_folds(gpa);
         view.last_row_ids.clearRetainingCapacity();
@@ -4176,6 +4213,50 @@ pub const View = struct {
         try view.grids.put(gpa, block_key, stamped);
     }
 
+    /// The sideways scroll of block `block`, at its start when the view keeps none. The pointer
+    /// is valid until the next call: a new block can move or evict the others.
+    fn code_scroll(
+        view: *View,
+        gpa: Allocator,
+        block: BlockKey,
+    ) Allocator.Error!*markdown.CodeScroll {
+        if (!view.code_scrolls.contains(block) and view.code_scrolls.count() >= CODE_SCROLLS_MAX) {
+            view.evict_oldest_code_scrolls();
+        }
+        const entry = try view.code_scrolls.getOrPutValue(gpa, block, .{});
+        entry.value_ptr.last_use = view.next_cache_tick();
+        return &entry.value_ptr.scroll;
+    }
+
+    /// Evicts the older half of `code_scrolls` by `code_scroll_rank`. The blocks drawn in this
+    /// frame stay: a frame that draws more blocks than the limit keeps them for that frame.
+    fn evict_oldest_code_scrolls(view: *View) void {
+        var ranks: [CODE_SCROLLS_MAX]u64 = undefined;
+        var evictable: u32 = 0;
+        var values = view.code_scrolls.valueIterator();
+        while (values.next()) |entry| {
+            if (evictable == ranks.len) break;
+            if (entry.last_use >= view.frame_cache_mark) continue;
+            ranks[evictable] = code_scroll_rank(entry.*);
+            evictable += 1;
+        }
+        if (evictable == 0) return;
+        std.mem.sort(u64, ranks[0..evictable], {}, std.sort.asc(u64));
+        const remove_goal = @max(1, @min(view.code_scrolls.count() / 2, evictable));
+        const cutoff = ranks[remove_goal - 1];
+        var blocks: [CODE_SCROLLS_MAX]BlockKey = undefined;
+        var remove_count: u32 = 0;
+        var entries = view.code_scrolls.iterator();
+        while (entries.next()) |entry| {
+            if (remove_count == remove_goal) break;
+            if (entry.value_ptr.last_use >= view.frame_cache_mark) continue;
+            if (code_scroll_rank(entry.value_ptr.*) > cutoff) continue;
+            blocks[remove_count] = entry.key_ptr.*;
+            remove_count += 1;
+        }
+        for (blocks[0..remove_count]) |block| assert(view.code_scrolls.remove(block));
+    }
+
     /// Evicts the older half of cached markdown table grids by `last_use`, preserving recently
     /// viewed and on-screen tables.
     fn evict_oldest_grids(view: *View) void {
@@ -6515,6 +6596,45 @@ fn format_timeline_unseen(
 
 // reference: src/gui/app_unseen.odin:96-101 (the divider counts tool_group_summary's files:
 // each edited file once, a failed edit not)
+test "timeline unseen: the seen sessions stay within SESSION_SEEN_MAX; the least recent goes" {
+    const gpa = std.testing.allocator;
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    var view: View = .{};
+    defer view.deinit(gpa);
+    var buffer: [32]u8 = undefined;
+    try view.record_session_seen(gpa, &timeline, "first", 0);
+    for (0..SESSION_SEEN_MAX) |index| {
+        const sid = try std.mem.print(&buffer, "s_{d}", .{index});
+        try view.record_session_seen(gpa, &timeline, sid, 0);
+        // The first session is seen again: it stays.
+        if (index == 1) try view.record_session_seen(gpa, &timeline, "first", 0);
+    }
+    try std.testing.expectEqual(SESSION_SEEN_MAX, view.session_seen.items.len);
+    try std.testing.expect(view.find_session_seen("first") != null);
+    try std.testing.expect(view.find_session_seen("s_0") == null);
+    try std.testing.expect(view.find_session_seen("s_1") != null);
+    const last = try std.mem.print(&buffer, "s_{d}", .{SESSION_SEEN_MAX - 1});
+    try std.testing.expect(view.find_session_seen(last) != null);
+}
+
+test "timeline view: code scrolls stay within CODE_SCROLLS_MAX; scrolled and drawn ones stay" {
+    const gpa = std.testing.allocator;
+    var view: View = .{};
+    defer view.deinit(gpa);
+    const scrolled_key: BlockKey = .{ .row = 0, .start = 0 };
+    (try view.code_scroll(gpa, scrolled_key)).offset = 40;
+    for (1..CODE_SCROLLS_MAX + 40) |row| {
+        // Each block is drawn in its own frame.
+        view.frame_cache_mark = view.cache_clock +| 1;
+        _ = try view.code_scroll(gpa, .{ .row = @intCast(row), .start = 0 });
+        try std.testing.expect(view.code_scrolls.count() <= CODE_SCROLLS_MAX);
+    }
+    try std.testing.expectEqual(40, view.code_scrolls.get(scrolled_key).?.scroll.offset);
+    const last: BlockKey = .{ .row = CODE_SCROLLS_MAX + 39, .start = 0 };
+    try std.testing.expect(view.code_scrolls.contains(last));
+}
+
 test "timeline unseen: the divider counts each edited file once" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -6788,16 +6908,16 @@ fn draw_fence(
             const cols = markdown.tab_fwd(sp, sp.len);
             widest = @max(widest, @as(f32, @floatFromInt(cols)) * cell_w);
         }
-        const gop = try view.code_scrolls.getOrPutValue(gpa, key, .{});
-        gop.value_ptr.view_width = view_w;
-        gop.value_ptr.content_width = widest;
-        gop.value_ptr.clamp_offset(gop.value_ptr.offset);
+        const kept = try view.code_scroll(gpa, key);
+        kept.view_width = view_w;
+        kept.content_width = widest;
+        kept.clamp_offset(kept.offset);
         if (hovered and sideways.* != 0) {
-            if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
+            if (kept.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
             sideways.* = 0;
         }
-        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
-        scroll = gop.value_ptr.*;
+        if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, kept);
+        scroll = kept.*;
     }
 
     var i = first;
@@ -7089,11 +7209,11 @@ fn output_sideways(
         widest = @max(widest, mono_x(ctx, clip(view_part_of(view, line, row))));
     }
     const key: BlockKey = .{ .row = row.index, .start = OUTPUT_SCROLL_START };
-    const entry = try view.code_scrolls.getOrPutValue(gpa, key, .{});
-    entry.value_ptr.view_width = size.view_width;
-    entry.value_ptr.content_width = widest;
-    entry.value_ptr.clamp_offset(entry.value_ptr.offset);
-    return entry.value_ptr;
+    const kept = try view.code_scroll(gpa, key);
+    kept.view_width = size.view_width;
+    kept.content_width = widest;
+    kept.clamp_offset(kept.offset);
+    return kept;
 }
 
 /// The thin bar at the right edge of a hovered tall output `box`.

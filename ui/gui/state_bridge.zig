@@ -71,7 +71,7 @@ pub fn restore_with_images(
         for (entry.blocks_x) |block| try c.code_scrolls.put(app.gpa, .{
             .row = block.row,
             .start = block.start,
-        }, .{ .offset = @max(0, block.offset) });
+        }, .{ .scroll = .{ .offset = @max(0, block.offset) } });
         for (entry.outputs_back) |row| try c.output_scrolls.put(app.gpa, row.row, .{
             .back = row.back,
         });
@@ -663,7 +663,7 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
                 row.* = .{
                     .row = pair.key_ptr.row,
                     .start = pair.key_ptr.start,
-                    .offset = pair.value_ptr.offset,
+                    .offset = pair.value_ptr.scroll.offset,
                 };
             }
             entry.blocks_x = rows;
