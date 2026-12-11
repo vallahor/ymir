@@ -101,7 +101,7 @@ Code: `server/src/scout/git_query.zig:GitTable`, columns in the `*_COLS` constan
 
 `commits` reads the newest `window` commits: 50, or 200 when the query has a `where` and no `window`; 200 is the
 maximum. When the history has older commits, the summary line names the window:
-`summary: 0 commits rows in the newest 200 commits (older commits not read; window=200 is the maximum)`.
+`summary: 0 commits rows of the newest 200 commits (older commits not read; window=200 is the maximum)`.
 
 | from | default columns | code |
 | --- | --- | --- |

@@ -2861,7 +2861,7 @@ pub fn render_toon_bounded(
         .harness_jobs => w.writeAll(" of the jobs of this session") catch
             return error.OutOfMemory,
         .commit_window => |window| w.print(
-            " in the newest {d} commits (older commits not read; window={d} is the maximum)",
+            " of the newest {d} commits (older commits not read; window={d} is the maximum)",
             .{ window.read, window.max },
         ) catch return error.OutOfMemory,
     }
