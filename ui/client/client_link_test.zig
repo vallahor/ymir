@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const client_module = @import("client.zig");
+const Wake = @import("Wake.zig");
 
 const testing = std.testing;
 const Io = std.Io;
@@ -164,8 +165,7 @@ test "client link: lines that come while the frame does not poll leave the socke
 
     // The frame loop's handle wakes it, and the frame takes every line.
     const handle = client.wait_handle() orelse return error.NoHandle;
-    var fds = [1]std.posix.pollfd{.{ .fd = @intCast(handle), .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expectEqual(1, try std.posix.poll(&fds, WAIT_MS));
+    try testing.expect(try Wake.wait_ready(handle, WAIT_MS));
     for (0..EVENTS) |_| {
         const message = try client.next_message(arena);
         try testing.expectEqual(.@"item.delta", message.event.type);
@@ -173,5 +173,5 @@ test "client link: lines that come while the frame does not poll leave the socke
     }
     try testing.expectEqual(null, try client.poll_message(arena));
     // Nothing waits: the handle does not wake the loop.
-    try testing.expectEqual(0, try std.posix.poll(&fds, 0));
+    try testing.expect(!try Wake.wait_ready(handle, 0));
 }
