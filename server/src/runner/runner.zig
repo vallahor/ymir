@@ -6412,7 +6412,6 @@ fn finds_of(runner: *Runner) error{OutOfMemory}!*Finds {
         runner.grammar_store,
         runner.root,
         runner.home,
-        runner.policy.gate,
     );
     runner.finds = made;
     return made;

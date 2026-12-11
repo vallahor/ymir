@@ -367,7 +367,6 @@ pub const SessionCatalog = struct {
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
         // A missing file's recovery search passes the same hard lock as grep.
-        inputs.harness.context.policy_gate = inputs.policy;
         inputs.harness.context.search_scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = search_read_refusal,
@@ -411,7 +410,6 @@ pub const SessionCatalog = struct {
         session.stop_tooling_census();
         session.gpa.free(session.tooling_root);
         session.harness.context.finder = null;
-        session.harness.context.policy_gate = null;
         session.harness.context.search_scope = null;
         session.harness.context.read_scope = null;
         session.file_types_arena.deinit();

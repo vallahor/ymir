@@ -13,7 +13,6 @@ const pike = @import("../regex/pike.zig");
 const grep_syntax = @import("../regex/grep_syntax.zig");
 const unicode_print = @import("../lua/support/unicode_print.zig");
 const glob_util = @import("../platform/glob.zig");
-const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const Finder = @import("../scout/finder.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
@@ -101,13 +100,9 @@ pub const Search = struct {
     script: bool = false,
     /// User home folder for `@~/` path queries; empty disables `~` expansion.
     home: []const u8 = "",
-    /// Policy gate for path-query read checks; outlives the search call. Null skips filtering.
-    policy_gate: ?*PolicyGate = null,
-    /// Pre-resolved and policy-checked path query from the caller; avoids a second parse.
+    /// Pre-resolved path query from the caller; avoids a second parse.
     path_query: ?PathQuery = null,
 };
-
-const PolicyGate = @import("../policy/gate.zig");
 
 /// Notified after `write` or `edit` commits new bytes to disk.
 pub const WriteObserver = struct {
@@ -138,9 +133,8 @@ pub const Context = struct {
     /// The hard read lock for a missing file's recovery search; null: no lock. An empty reason
     /// admits the folder.
     read_scope: ?LibraryRoots.ReadScope = null,
-    // The full read policy. A search must not ask for a grant for a descendant.
+    // Optional read scope callback.
     search_scope: ?LibraryRoots.ReadScope = null,
-    policy_gate: ?*PolicyGate = null,
     guess_kind: catalog.Kind = .read,
     /// Set by another thread to cancel the call; null: no cancel.
     stop: ?*const std.atomic.Value(bool) = null,
@@ -713,77 +707,23 @@ fn load_opened_with_size(
     return bytes;
 }
 
-/// The last canonical directory used by this grep. Never keep a candidate's scratch slice.
-const SearchParent = struct {
-    handle: ?Io.Dir = null,
-    path: [confine.PATH_BYTES_MAX]u8 = undefined,
-    len: usize = 0,
-
-    fn close(parent: *SearchParent, io: Io) void {
-        if (parent.handle) |dir| dir.close(io);
-        parent.handle = null;
-    }
-
-    fn has(parent: *const SearchParent, dir: []const u8) bool {
-        return parent.handle != null and std.mem.eql(u8, parent.path[0..parent.len], dir);
-    }
-};
-
 const SearchOpenError = LoadError || error{WrongObject};
 
 fn open_search(
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
-    held: *SearchParent,
 ) SearchOpenError!Io.File {
-    if (context.library_root != null) {
-        _ = try search_path(arena, context, roots, full) orelse return error.WrongObject;
-        return open_read(arena, context, full);
-    }
-    const dir = std.fs.path.dirname(full) orelse return error.WrongObject;
-    // A no-follow child of this canonical parent can only be admitted under its own name.
-    const real = if (held.has(dir)) blk: {
-        if (!try canonical_search_admits(arena, context, roots, full))
-            return error.WrongObject;
-        break :blk full;
-    } else try search_path(arena, context, roots, full) orelse return error.WrongObject;
-    const canonical = std.fs.path.dirname(real) orelse return error.WrongObject;
-    if (!held.has(canonical)) {
-        held.close(context.io);
-        held.handle = confine.open_absolute_dir(context.io, canonical) catch
-            return error.WrongObject;
-        assert(canonical.len <= held.path.len);
-        @memcpy(held.path[0..canonical.len], canonical);
-        held.len = canonical.len;
-    }
-    const parent = held.handle.?;
-    const entry = confine.open_child(context.io, parent, std.fs.path.basename(real)) catch |err|
-        switch (err) {
-            error.Skipped => return error.WrongObject,
-            else => return confine_error(err),
-        };
-    const file = switch (entry) {
-        .file => |file| file,
-        .folder => |folder| {
-            folder.close(context.io);
-            return error.WrongObject;
-        },
+    const real = try search_path(arena, context, full) orelse return error.WrongObject;
+    return confine.open_regular_path(context.io, Io.Dir.cwd(), real) catch |err| switch (err) {
+        error.Skipped => return error.WrongObject,
+        else => return confine_error(err),
     };
-    errdefer file.close(context.io);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const len = file.realPath(context.io, &buffer) catch return error.WrongObject;
-    checked_path(arena, buffer[0..len], real) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.WrongObject,
-    };
-    return file;
 }
 
 pub const OutlineFile = struct { path: []const u8, data: []const u8 };
 
-/// Use the search policy and the same admitted handle for the outline's reads.
+/// Opens `path` as a regular file and returns its bytes up to `bytes_max` for outline reads.
 pub fn outline_file(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -792,11 +732,8 @@ pub fn outline_file(
 ) error{OutOfMemory}!?OutlineFile {
     if (context.stop) |stop| if (stop.load(.acquire)) return null;
     if (std.mem.findScalar(u8, path, 0) != null) return null;
-    const roots = try search_roots(arena, context);
     const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ context.root, path });
-    var parent: SearchParent = .{};
-    defer parent.close(context.io);
-    const file = open_search(arena, context, if (roots) |*memo| memo else null, full, &parent) catch |err| switch (err) {
+    const file = open_search(arena, context, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -817,20 +754,6 @@ fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8)
     const reader = context.library_reader;
     if ((try scope.tool_refusal(scratch.allocator(), reader, path)).len > 0)
         return error.AccessDenied;
-}
-
-fn checked_path(
-    arena: std.mem.Allocator,
-    actual: []const u8,
-    expected: []const u8,
-) LoadError!void {
-    const normalized = platform_paths.display_path(arena, .native, actual) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.AccessDenied,
-        };
-    defer arena.free(normalized);
-    if (!std.mem.eql(u8, expected, normalized)) return error.AccessDenied;
 }
 
 fn confine_error(err: confine.OpenError) LoadError {
@@ -913,24 +836,8 @@ fn open_read(
     context: *const Context,
     full: []const u8,
 ) LoadError!Io.File {
-    const root = context.library_root orelse return open_regular_file(context.io, full);
-    const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
-    try admitted(arena, context, full);
-    const base = context.library_handle orelse return error.AccessDenied;
-    const opened = confine.open_entry(context.io, base, rel) catch |err| return confine_error(err);
-    return switch (opened) {
-        .file => |file| blk: {
-            errdefer file.close(context.io);
-            var buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const size = file.realPath(context.io, &buffer) catch return error.AccessDenied;
-            try checked_path(arena, buffer[0..size], full);
-            break :blk file;
-        },
-        .folder => |folder| blk: {
-            folder.close(context.io);
-            break :blk error.IsDir;
-        },
-    };
+    if (context.library_root != null) try admitted(arena, context, full);
+    return open_regular_file(context.io, full);
 }
 
 pub fn open_folder(
@@ -938,19 +845,8 @@ pub fn open_folder(
     context: *const Context,
     full: []const u8,
 ) LoadError!Io.Dir {
-    const io = context.io;
-    const root = context.library_root orelse return Io.Dir.cwd().openDir(io, full, .{
-        .iterate = true,
-    });
-    const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
-    try admitted(arena, context, full);
-    const base = context.library_handle orelse return error.AccessDenied;
-    const dir = confine.open_dir(io, base, rel) catch |err| return confine_error(err);
-    errdefer dir.close(io);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const size = dir.realPath(io, &buffer) catch return error.AccessDenied;
-    try checked_path(arena, buffer[0..size], full);
-    return dir;
+    if (context.library_root != null) try admitted(arena, context, full);
+    return Io.Dir.cwd().openDir(context.io, full, .{ .iterate = true });
 }
 
 /// A NUL in the first bytes.
@@ -1873,11 +1769,10 @@ pub fn walk_matching(
 }
 
 fn rg_exclusions(
-    arena: std.mem.Allocator,
+    _: std.mem.Allocator,
     context: *const Context,
-    root: []const u8,
+    _: []const u8,
 ) error{OutOfMemory}!?[]const []const u8 {
-    if (context.policy_gate) |gate| return gate.search_excludes(arena, root);
     return if (context.search_scope == null) &.{} else null;
 }
 
@@ -1922,8 +1817,6 @@ fn list_matching(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return result,
                 };
-                const found = try search_roots(arena, context);
-                const roots = if (found) |*memo| memo else null;
                 var paths = std.mem.splitScalar(u8, bytes, 0);
                 while (paths.next()) |path| {
                     const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
@@ -1932,7 +1825,7 @@ fn list_matching(
                         .backend = .rg,
                         .failure = try listing_stopped(arena, .rg, err),
                     };
-                    if (!try listed_admits(arena, context, roots, start, real_start, name))
+                    if (!try listed_admits(arena, context, start, real_start, name))
                         continue;
                     if (result.files.items.len >= WALK_FILES_MAX) {
                         result.truncated = true;
@@ -1961,7 +1854,6 @@ fn list_matching(
 fn entry_admits(
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
     real_start: ?[]const u8,
     relative: []const u8,
@@ -1972,7 +1864,6 @@ fn entry_admits(
         .unknown => return try search_path(
             arena,
             context,
-            roots,
             try std.fs.path.join(arena, &.{ full, entry.name }),
         ) != null,
         else => {},
@@ -1982,25 +1873,22 @@ fn entry_admits(
         try std.fs.path.join(arena, &.{ base, entry.name })
     else
         try std.fs.path.join(arena, &.{ base, relative, entry.name });
-    return canonical_search_admits(arena, context, roots, real);
+    return canonical_search_admits(arena, context, real);
 }
 
-/// `search_admits` for a file that rg listed under `start`, whose real path is `real_start`:
-/// the file is still there and is not a link, and its path from the real folder is admitted.
+/// `search_admits` for a file that rg listed under `start`, whose real path is `real_start`.
 fn listed_admits(
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     start: []const u8,
     real_start: []const u8,
     name: []const u8,
 ) error{OutOfMemory}!bool {
     const full = try std.fs.path.join(arena, &.{ start, name });
-    if (rules.env_file(full)) return false;
     const stat = Io.Dir.cwd().statFile(context.io, full, .{ .follow_symlinks = false }) catch
         return false;
     if (stat.kind == .sym_link) return false;
-    return canonical_search_admits(arena, context, roots, try std.fs.path.join(arena, &.{
+    return canonical_search_admits(arena, context, try std.fs.path.join(arena, &.{
         real_start, name,
     }));
 }
@@ -2010,52 +1898,29 @@ fn search_admits(
     context: *const Context,
     full: []const u8,
 ) error{OutOfMemory}!bool {
-    return try search_path(arena, context, null, full) != null;
+    return try search_path(arena, context, full) != null;
 }
 
 fn search_path(
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
-    if (rules.env_file(full)) return null;
     const real = Io.Dir.cwd().realPathFileAlloc(context.io, full, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (is_link(context.io, full)) return null;
-    if (!try canonical_search_admits(arena, context, roots, real)) return null;
+    if (!try canonical_search_admits(arena, context, real)) return null;
     return real;
 }
 
-/// The policy roots for the checks of one search call, resolved once: the search scope is the
-/// gate's read check (the session wires both from one gate, session_catalog.zig:318-322).
-/// Null: no gate, or a scope of its own, which checks each path itself. The roots live in the
-/// call's arena; the next call resolves them again.
-fn search_roots(
-    arena: std.mem.Allocator,
-    context: *const Context,
-) error{OutOfMemory}!?PolicyGate.ReadRoots {
-    const gate = context.policy_gate orelse return null;
-    const scope = context.search_scope orelse return null;
-    if (scope.context != @as(*anyopaque, gate)) return null;
-    return try gate.read_roots(arena);
-}
-
-/// The scope check of the real path `real`; `roots` (from `search_roots`) saves the gate the
-/// lookup of its roots for each path.
 fn canonical_search_admits(
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     real: []const u8,
 ) error{OutOfMemory}!bool {
-    if (rules.env_file(real)) return false;
     if (context.search_scope orelse context.library_scope) |scope| {
-        if (roots) |memo| {
-            return path_query_admits(arena, context.io, context.policy_gate.?, memo, real);
-        }
         if ((try scope.check(scope.context, arena, real)).len > 0) return false;
     }
     return true;
@@ -2076,11 +1941,7 @@ pub fn guess_admits(
     context: *const Context,
     path: []const u8,
 ) error{OutOfMemory}!bool {
-    if (!try search_admits(arena, context, path)) return false;
-    const gate = context.policy_gate orelse return true;
-    const scope = gate.agent_gate();
-    const request = try json(arena, .{ .path = path });
-    return scope.allows_early(.{ .id = "", .name = @tagName(context.guess_kind), .args = request });
+    return search_admits(arena, context, path);
 }
 
 fn ignore_for(context: ?*const Context) Ignore {
@@ -2206,8 +2067,6 @@ fn walk_until_with(
         };
         break :blk canonical_real_path(io, disp);
     };
-    const found = if (access) |context| try search_roots(arena, context) else null;
-    const roots = if (found) |*memo| memo else null;
     var stack: std.ArrayList(Pending) = .empty;
     try stack.append(arena, .{ .relative = "", .rules = outer });
     var opened: u32 = 0;
@@ -2251,9 +2110,8 @@ fn walk_until_with(
             }
             visited += 1;
             if (std.mem.eql(u8, entry.name, ".git")) git_here = true;
-            if (rules.env_file(entry.name)) continue;
             if (access) |context| {
-                if (!try entry_admits(arena, context, roots, full, real_start, relative, entry))
+                if (!try entry_admits(arena, context, full, real_start, relative, entry))
                     continue;
             }
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
@@ -2284,7 +2142,6 @@ fn walk_until_with(
         std.mem.sort([]const u8, names.items, {}, less_than);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (names.items) |name| {
-            if (rules.env_file(name)) continue;
             var forced = false;
             if (override) |kept| {
                 const path = try join_relative(arena, relative, name);
@@ -2630,32 +2487,6 @@ pub fn resolve_path_query(
     } };
 }
 
-fn path_query_admits(
-    arena: std.mem.Allocator,
-    io: Io,
-    gate: *PolicyGate,
-    roots: *const PolicyGate.ReadRoots,
-    real: []const u8,
-) error{OutOfMemory}!bool {
-    if (rules.env_file(real)) return false;
-    if (!try gate.allows_read_in(arena, roots, real)) return false;
-    const alias = canonical_real_path(io, real);
-    if (alias.ptr != real.ptr) {
-        if (rules.env_file(alias)) return false;
-        if (!try gate.allows_read_in(arena, roots, alias)) return false;
-    }
-    return true;
-}
-
-fn path_gate_refusal(
-    ptr: *anyopaque,
-    scratch: std.mem.Allocator,
-    path: []const u8,
-) error{OutOfMemory}![]const u8 {
-    const gate: *PolicyGate = @ptrCast(@alignCast(ptr));
-    return if (try gate.allows_read(scratch, path)) "" else "denied";
-}
-
 const LsEntry = struct {
     name: []const u8,
     dir: bool,
@@ -2679,17 +2510,11 @@ fn ranked_path_query(
             else => return .{ .paths = &.{}, .backend = .builtin },
         };
         defer dir.close(io);
-        const roots: ?PolicyGate.ReadRoots = if (search.policy_gate) |gate|
-            try gate.read_roots(arena)
-        else
-            null;
-        const roots_ptr: ?*const PolicyGate.ReadRoots = if (roots) |*memo| memo else null;
         var entries: std.ArrayList(LsEntry) = .empty;
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
             try search.stop.check();
             if (entries.items.len >= PATH_LS_MAX) break;
-            if (rules.env_file(entry.name)) continue;
             if (entry.kind == .sym_link) continue;
             const full = try std.fs.path.join(arena, &.{ q.base, entry.name });
             var is_dir = entry.kind == .directory;
@@ -2698,9 +2523,6 @@ fn ranked_path_query(
                     continue;
                 if (st.kind == .sym_link) continue;
                 is_dir = st.kind == .directory;
-            }
-            if (search.policy_gate) |gate| {
-                if (!try path_query_admits(arena, io, gate, roots_ptr.?, full)) continue;
             }
             try entries.append(arena, .{
                 .name = try arena.dupe(u8, entry.name),
@@ -2746,24 +2568,13 @@ fn ranked_path_query(
         }
         return .{ .paths = out.items, .backend = .builtin };
     }
-    var access_ctx: Context = undefined;
-    const access: ?*const Context = if (search.policy_gate) |gate| blk: {
-        access_ctx = .{
-            .io = io,
-            .root = q.base,
-            .home = search.home,
-            .policy_gate = gate,
-            .search_scope = .{ .context = gate, .check = path_gate_refusal },
-        };
-        break :blk &access_ctx;
-    } else null;
     const walked = try walk_until_with(
         arena,
         io,
         q.base,
         q.base,
         search.stop,
-        access,
+        null,
         null,
         .visible,
     );
@@ -2792,16 +2603,6 @@ pub fn ranked_files(
         .not_path => {},
         .unavailable => return .{ .paths = &.{}, .backend = .builtin },
         .resolved => |res| {
-            if (search.policy_gate) |gate| {
-                if (!try gate.allows_read(arena, res.query.base)) {
-                    return .{ .paths = &.{}, .backend = .builtin };
-                }
-                if (res.raw_real) |raw_real| {
-                    if (!try gate.allows_read(arena, raw_real)) {
-                        return .{ .paths = &.{}, .backend = .builtin };
-                    }
-                }
-            }
             return ranked_path_query(arena, io, search, res.query, limit);
         },
     }
@@ -2843,11 +2644,11 @@ fn plain_files(
     var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
     for (paths) |path| {
         try stop.check();
-        const kind = confine.kind_of(io, dir, path) catch |err| switch (err) {
+        const st = dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
-        if (kind == .file) kept.appendAssumeCapacity(path);
+        if (st.kind == .file) kept.appendAssumeCapacity(path);
     }
     return kept.items;
 }
@@ -2864,14 +2665,13 @@ fn walk_leaves_out(relative: []const u8) bool {
     return false;
 }
 
-/// A path the `@` file finder never lists: under `.git`, under `.ymir/local`, under a skipped
-/// folder, or an `.env` file blocked by the hard-lock floor.
+/// A path the `@` file finder never lists: under `.git`, under `.ymir/local`, or under a
+/// skipped folder.
 fn finder_leaves_out(relative: []const u8) bool {
     var parts = std.mem.splitScalar(u8, relative, '/');
     var prev: []const u8 = "";
     while (parts.next()) |part| {
-        // The last part is the file.
-        if (parts.index == null) return rules.env_file(part);
+        if (parts.index == null) return false;
         if (finder_skipped_folder(part)) return true;
         if (std.mem.eql(u8, prev, ".ymir") and std.mem.eql(u8, part, "local")) return true;
         prev = part;
@@ -3185,7 +2985,6 @@ const NativeScanThread = struct {
 const NativeScanShared = struct {
     arena: std.mem.Allocator,
     context: *const Context,
-    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
     candidates: []const []const u8,
     template_matcher: *const Matcher,
@@ -3216,9 +3015,6 @@ const NativeScanShared = struct {
 
     fn run(slot: *NativeScanThread) void {
         const shared = slot.shared;
-        var parent: SearchParent = .{};
-        defer parent.close(shared.context.io);
-
         var file_scratch: std.heap.ArenaAllocator = .init(shared.arena);
         defer file_scratch.deinit();
 
@@ -3265,9 +3061,7 @@ const NativeScanShared = struct {
                     const opened = open_search(
                         scratch,
                         shared.context,
-                        shared.roots,
                         file_full,
-                        &parent,
                     ) catch |e| break :blk e;
                     defer opened.close(shared.context.io);
                     break :blk load_opened(
@@ -4363,14 +4157,10 @@ pub fn grep(
         .kind => |kind| kind,
         .failed => |failed| return failed,
     };
-    var parent: SearchParent = .{};
-    defer parent.close(context.io);
-    const found = try search_roots(arena, context);
-    const roots = if (found) |*memo| memo else null;
     var probed: ?Io.File = null;
     defer if (probed) |file| file.close(context.io);
     if (kind != .directory) {
-        if (open_search(arena, context, roots, full, &parent)) |file| {
+        if (open_search(arena, context, full)) |file| {
             probed = file;
             var probe: [64 << 10]u8 = undefined;
             const bytes = file.readPositionalAll(context.io, &probe, 0) catch 0;
@@ -4512,8 +4302,7 @@ pub fn grep(
             !args.boolean("list") and context_lines == 0 and
             (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
-    const scope_thread_safe = roots != null or
-        (context.search_scope == null and context.library_scope == null);
+    const scope_thread_safe = context.search_scope == null and context.library_scope == null;
     var parallel_candidates: std.ArrayList([]const u8) = .empty;
     if (route == .walk and kind == .directory and probed == null and scope_thread_safe and
         files.len >= NATIVE_GREP_PARALLEL_MIN)
@@ -4541,7 +4330,6 @@ pub fn grep(
         var shared: NativeScanShared = .{
             .arena = arena,
             .context = context,
-            .roots = roots,
             .full = full,
             .candidates = candidates,
             .template_matcher = &matcher,
@@ -4653,7 +4441,7 @@ pub fn grep(
         var stamp: ?Stamp = null;
         const loaded: SearchOpenError![]u8 = blk: {
             const opened = probed orelse
-                open_search(scratch, context, roots, file_full, &parent) catch |e| break :blk e;
+                open_search(scratch, context, file_full) catch |e| break :blk e;
             defer if (probed == null) opened.close(context.io);
             break :blk load_opened(
                 scratch,
