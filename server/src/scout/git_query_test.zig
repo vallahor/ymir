@@ -794,3 +794,53 @@ test "git_query: a where on commits reads past the default window" {
     try testing.expectEqual(1, hit.total);
     try testing.expectEqualStrings(fx.first_sha, row_str(hit.rows[0], "hash"));
 }
+
+test "git_query: commits name the window when the history has older commits" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 6 commits; the needle commit is the oldest.
+    var fx = try build_history(arena, io, 5);
+    defer fx.deinit();
+    const window_note = "in the newest 3 commits (older commits not read; window=200 is the maximum)";
+
+    // A limit above the window does not read more commits: the summary names the window.
+    const cut = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .commits,
+        .window = 3,
+        .limit = 500,
+        .select = &.{"subject"},
+    }, .{});
+    try testing.expectEqualStrings("summary: 3 commits rows " ++ window_note ++ "\n" ++
+        "shown: all\n" ++
+        "rows[3]{subject:raw}:\n" ++
+        "  Fill 4\n" ++
+        "  Fill 3\n" ++
+        "  Fill 2\n", cut.text);
+
+    // A where with no match in the window says which commits it read.
+    const miss = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .commits,
+        .window = 3,
+        .where = try parse_json(arena, "{\"subject\":{\"contains\":\"needle\"}}"),
+    }, .{});
+    try testing.expectEqual(0, miss.total);
+    try testing.expectEqualStrings(
+        "summary: 0 commits rows " ++ window_note ++ "\nshown: all\n",
+        miss.text,
+    );
+
+    // A window that holds the whole history has no note.
+    const whole = try git_query.execute(io, arena, &fx.env, fx.root, .{
+        .table = .commits,
+        .window = 6,
+        .where = try parse_json(arena, "{\"subject\":{\"contains\":\"needle\"}}"),
+        .select = &.{"subject"},
+    }, .{});
+    try testing.expectEqualStrings("summary: 1 commits rows\n" ++
+        "shown: all\n" ++
+        "rows[1]{subject:raw}:\n" ++
+        "  Add the needle marker\n", whole.text);
+}

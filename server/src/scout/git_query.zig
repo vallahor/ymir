@@ -321,7 +321,8 @@ fn exec_commits(
         "--numstat",
         "--format=%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s",
         "-n",
-        try std.fmt.allocPrint(arena, "{d}", .{window}),
+        // One commit past the window shows that the history has older commits.
+        try std.fmt.allocPrint(arena, "{d}", .{window + 1}),
     });
     if (rev_spec.len > 0) try args.append(arena, rev_spec);
     try append_pathspecs(arena, &args, paths);
@@ -333,6 +334,7 @@ fn exec_commits(
 
     var rows: std.ArrayList(Row) = .empty;
     var truncated = res.truncated;
+    var row_source: file_query.RowSource = .not_files;
     var records = std.mem.splitScalar(u8, res.output, 0x1e);
     while (records.next()) |rec| {
         if (rec.len == 0) continue;
@@ -343,6 +345,10 @@ fn exec_commits(
         var lines = std.mem.splitScalar(u8, rec, '\n');
         const header = std.mem.trimEnd(u8, lines.next() orelse continue, "\r");
         if (header.len == 0) continue;
+        if (rows.items.len == window) {
+            row_source = .{ .commit_window = .{ .read = window, .max = COMMITS_WINDOW_MAX } };
+            break;
+        }
 
         var fields = std.mem.splitScalar(u8, header, 0x1f);
         const hash = fields.next() orelse continue;
@@ -378,7 +384,16 @@ fn exec_commits(
         try rows.append(arena, row);
     }
 
-    return finish_pipeline(arena, rows.items, &COMMITS_COLS, "commits", truncated, req, bounds);
+    return finish_rows(
+        arena,
+        rows.items,
+        &COMMITS_COLS,
+        "commits",
+        truncated,
+        row_source,
+        req,
+        bounds,
+    );
 }
 
 const DiffEntry = struct {
@@ -1512,6 +1527,28 @@ fn finish_pipeline(
     req: QueryRequest,
     bounds: Bounds,
 ) Allocator.Error!QueryResult {
+    return finish_rows(
+        arena,
+        raw_rows,
+        default_cols,
+        table_label,
+        truncated,
+        .not_files,
+        req,
+        bounds,
+    );
+}
+
+fn finish_rows(
+    arena: Allocator,
+    raw_rows: []Row,
+    default_cols: []const []const u8,
+    table_label: []const u8,
+    truncated: bool,
+    row_source: file_query.RowSource,
+    req: QueryRequest,
+    bounds: Bounds,
+) Allocator.Error!QueryResult {
     const default_grouped = switch (req.table) {
         .hunks, .blame => req.group.len == 0,
         .commits, .diff, .status, .branches, .git_coupled, .git_churn, .symbol_history => false,
@@ -1530,7 +1567,7 @@ fn finish_pipeline(
         0,
         truncated,
         .{
-            .row_source = .not_files,
+            .row_source = row_source,
             .where = req.where,
             .select = req.select,
             .group = req.group,
