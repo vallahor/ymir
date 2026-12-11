@@ -264,6 +264,8 @@ page_rows: u32 = 1,
 session_serial: u32 = 0,
 theme_preset: theme.Preset = .targino,
 tools_expanded: bool = false,
+/// Ctrl+T: the thinking rows show their whole text, not one line.
+thinking_shown: bool = false,
 /// The allocator of the open request copies.
 gpa: Allocator,
 requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
@@ -520,6 +522,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.help_overlay.close();
         app.command_popup.clear_remote();
         app.tools_expanded = false;
+        app.thinking_shown = false;
         app.branch_len = 0;
         app.cost_unknown = false;
         app.raw_cost = null;
@@ -1092,6 +1095,12 @@ pub fn input(
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.tools_expanded = !app.tools_expanded;
+        return false;
+    }
+    if (key.code == .codepoint and key.codepoint == 't' and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) app.thinking_shown = !app.thinking_shown;
         return false;
     }
     if (key.code == .escape) {

@@ -516,11 +516,37 @@ fn draw_row(
         },
         .tool_call => try draw_tool_card(lines, app, row, body, first, count, now_ms),
         .command => try draw_command_card(lines, app, row, body),
+        .reasoning => try draw_reasoning(lines, body, app.thinking_shown),
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
             try draw_notice_card(lines, row, body);
         },
         else => return,
+    }
+}
+
+/// A thinking row: muted and dim. Collapsed, it is one line with the first line of the text;
+/// Ctrl+T shows the whole text of every thinking row.
+fn draw_reasoning(lines: *Lines, body: []const u8, shown: bool) !void {
+    const text = std.mem.trim(u8, body, " \t\r\n");
+    if (text.len == 0) return;
+    const style = lines.s_dim();
+    if (!shown) {
+        const first_end = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        try lines.put("▸ Thinking · ", style, false);
+        try lines.put(std.mem.trimEnd(u8, text[0..first_end], "\r"), style, false);
+        try lines.newline();
+        return;
+    }
+    try lines.put("▾ Thinking", style, false);
+    try lines.newline();
+    const indent: u16 = if (lines.width > 4) 2 else 0;
+    var source = std.mem.splitScalar(u8, text, '\n');
+    for (0..text.len + 1) |_| {
+        const line = std.mem.trimEnd(u8, source.next() orelse break, "\r");
+        try lines.put_spaces(indent, .{});
+        if (line.len > 0) try lines.put_words(.{ .bytes = line, .plain = style }, indent);
+        try lines.newline();
     }
 }
 

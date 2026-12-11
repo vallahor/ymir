@@ -925,6 +925,7 @@ pub const HelpOverlay = struct {
         .{ .group = .editor, .keys = "Backspace / Delete", .description = "Erase character" },
         .{ .group = .editor, .keys = "Up / Down", .description = "Recall previous / next prompt" },
         .{ .group = .navigation, .keys = "PageUp / PageDown", .description = "Scroll transcript" },
+        .{ .group = .navigation, .keys = "Ctrl+T", .description = "Show or hide thinking" },
         .{
             .group = .navigation,
             .keys = "Esc",

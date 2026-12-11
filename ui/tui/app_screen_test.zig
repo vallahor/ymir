@@ -2904,3 +2904,45 @@ test "tui request host_closing: notice and clean exit" {
     defer gpa.free(shown);
     try testing.expectEqual(1, std.mem.count(u8, shown, "Host is shutting down"));
 }
+
+/// A completed reasoning item of `REQUEST_SESSION`: two lines of thinking.
+const REASONING_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"item.completed\",\"data\":{" ++
+    "\"id\":\"r1\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"Check the build graph first.\\nThen run the tests.\"}}}}\n";
+const REASONING_COLLAPSED_GRID = "▸ Thinking · Check the build graph first.\n";
+const REASONING_EXPANDED_GRID =
+    "▾ Thinking\n" ++
+    "  Check the build graph first.\n" ++
+    "  Then run the tests.\n";
+
+test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T toggles" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try send(rig.peer, REASONING_EVENT);
+    try rig.wait_for("▸ Thinking");
+    const head = vt_find_ascii(&rig.screen.terminal, "Thinking") orelse
+        return error.MissingThinking;
+    try testing.expectEqualStrings(REASONING_COLLAPSED_GRID, try rig.card_rows(head.y, head.y));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
+    // Muted text token of the Targino theme (#7e706c), dim.
+    try vt_expect_fg_rgb(&rig.screen.terminal, head.x, head.y, 0x7e, 0x70, 0x6c);
+    try testing.expect(vt_cell_style(&rig.screen.terminal, head.x, head.y).flags.faint);
+
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_for("▾ Thinking");
+    try testing.expectEqualStrings(REASONING_EXPANDED_GRID, try rig.card_rows(head.y, head.y + 2));
+    const body = vt_find_ascii(&rig.screen.terminal, "Then run the tests.") orelse
+        return error.MissingThinkingBody;
+    try vt_expect_fg_rgb(&rig.screen.terminal, body.x, body.y, 0x7e, 0x70, 0x6c);
+
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_for("▸ Thinking");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
+    try rig.quit();
+}
