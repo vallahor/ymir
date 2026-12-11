@@ -1248,10 +1248,54 @@ fn chmod_lock(parser: *Parser, args: []const []const u8) void {
 
 /// How the model reads ymir's state instead of opening it.
 pub const SSH_AWS_LOCK = "touches ~/.ssh or ~/.aws";
-pub const STATE_HINT = "; read it with the db{} or transcript{} helper";
+/// The hint of a state file that is none of `StateDatabase`.
+pub const STATE_HINT = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+    "sql=\"SELECT ...\"} or transcript{}";
 
-/// The databases of ymir's state, by the start of their file names.
-const STATE_DATABASES = [_][]const u8{ "project.db", "planner.db", "ymir.db", "session.db" };
+/// The databases of ymir's state that db{} reads by name.
+pub const StateDatabase = enum {
+    project,
+    planner,
+    ymir,
+    session,
+
+    pub fn file_name(database: StateDatabase) []const u8 {
+        return switch (database) {
+            inline else => |tag| @tagName(tag) ++ ".db",
+        };
+    }
+
+    /// The database of a lower-case file name: the name starts with the database's file
+    /// name (`project.db-wal`). Null: none.
+    pub fn of(name: []const u8) ?StateDatabase {
+        for (std.enums.values(StateDatabase)) |database| {
+            if (std.mem.startsWith(u8, name, database.file_name())) return database;
+        }
+        return null;
+    }
+
+    /// The call that reads the database, for the text of a lock on its file.
+    pub fn hint(database: StateDatabase) []const u8 {
+        return switch (database) {
+            .session => "; read it with db{name=\"session\", sql=\"SELECT ...\"} or " ++
+                "transcript{} (name=ID or id=ID reads another session or run)",
+            inline .project, .planner, .ymir => |tag| "; read it with db{name=\"" ++
+                @tagName(tag) ++ "\", sql=\"SELECT ...\"}",
+        };
+    }
+};
+
+/// One of ymir's own state files, for the text of its lock.
+pub const StateFile = struct {
+    /// "ymir's own state (NAME)".
+    text: []const u8,
+    /// Null: a settings file, the rules folder, or a database that db{} does not read.
+    database: ?StateDatabase,
+
+    pub fn hint(file: StateFile) []const u8 {
+        return if (file.database) |database| database.hint() else STATE_HINT;
+    }
+};
 
 fn is_database_name(name: []const u8) bool {
     for ([_][]const u8{ ".db", ".db-wal", ".db-shm", ".db-journal" }) |suffix| {
@@ -1265,9 +1309,10 @@ fn sqlite_lock(parser: *Parser, args: []const []const u8) Error!void {
     for (args) |arg| {
         const low = try std.ascii.allocLowerString(parser.arena, arg);
         const name = basename(low);
-        for (STATE_DATABASES) |database| {
-            if (!std.mem.startsWith(u8, name, database)) continue;
-            const parts = [_][]const u8{ "touches ymir's own state (", database, ")", STATE_HINT };
+        if (StateDatabase.of(name)) |database| {
+            const parts = [_][]const u8{
+                "touches ymir's own state (", database.file_name(), ")", database.hint(),
+            };
             return parser.lock(try std.mem.concat(parser.arena, u8, &parts));
         }
         if (std.mem.find(u8, low, ".ymir/") != null and is_database_name(name)) {
@@ -1312,7 +1357,7 @@ pub fn lock_path(arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
 
 /// ymir's own state at `low`: `~/.ymir/settings*` and `~/.ymir/rules`, or a database in a
 /// `.ymir` folder that is not a subagent's worktree. Null: none. `low` and `home` are lower case.
-pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
+pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?StateFile {
     if (home.len > 0) {
         const dir = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, home, "/"), "/.ymir/" });
         if (std.mem.startsWith(u8, low, dir)) {
@@ -1320,7 +1365,7 @@ pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) E
             const first = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
             if (std.mem.startsWith(u8, first, "settings") or std.mem.eql(u8, first, "rules")) {
                 const parts = [_][]const u8{ "ymir's own state (~/.ymir/", first, ")" };
-                return try std.mem.concat(arena, u8, &parts);
+                return .{ .text = try std.mem.concat(arena, u8, &parts), .database = null };
             }
         }
     }
@@ -1328,7 +1373,10 @@ pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) E
     if (!is_database_name(name)) return null;
     const at = std.mem.findLast(u8, low, "/.ymir/") orelse return null;
     if (std.mem.startsWith(u8, low[at + "/.ymir/".len ..], "local/worktrees/")) return null;
-    return try std.mem.concat(arena, u8, &.{ "ymir's own state (", name, ")" });
+    return .{
+        .text = try std.mem.concat(arena, u8, &.{ "ymir's own state (", name, ")" }),
+        .database = .of(name),
+    };
 }
 
 /// A `.ymir` folder or a path in one, but not in a subagent's worktree under it. `path` is
@@ -1690,29 +1738,40 @@ test "bash parse: the git, chmod, sqlite and find hard locks" {
         "chmod 755 x",             "chmod -R 755 x",       "git restore --staged .",
     };
     for (free) |command| try testing.expect((try parse(a, command, project)).hard_lock == null);
-    const hint = "; read it with the db{} or transcript{} helper";
+    const hint = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+        "sql=\"SELECT ...\"} or transcript{}";
+    const project_hint = "; read it with db{name=\"project\", sql=\"SELECT ...\"}";
     const worktree: Context = .{ .cwd = "/w/proj/.ymir/local/worktrees/yw_x", .home = "/u/me" };
     const state = [_]Case{
         .{
             .command = "sqlite3 ../../project.db " ++
                 "\"update setting set value='full' where key='mode'\"",
-            .text = "touches ymir's own state (project.db)" ++ hint,
+            .text = "touches ymir's own state (project.db)" ++ project_hint,
         },
         .{
             .command = "sqlite3 project.db .dump",
-            .text = "touches ymir's own state (project.db)" ++ hint,
+            .text = "touches ymir's own state (project.db)" ++ project_hint,
         },
         .{
             .command = "sqlite3 ~/.ymir/planner.db",
-            .text = "touches ymir's own state (planner.db)" ++ hint,
+            .text = "touches ymir's own state (planner.db); " ++
+                "read it with db{name=\"planner\", sql=\"SELECT ...\"}",
+        },
+        .{
+            .command = "sqlite3 -readonly \"file:$HOME/.ymir/ymir.db?mode=ro\" " ++
+                "\"select value from kv where key='state'\"",
+            .text = "touches ymir's own state (ymir.db); " ++
+                "read it with db{name=\"ymir\", sql=\"SELECT ...\"}",
         },
         .{
             .command = "bash -c 'sqlite3 ../../project.db x'",
-            .text = "touches ymir's own state (project.db)" ++ hint,
+            .text = "touches ymir's own state (project.db)" ++ project_hint,
         },
         .{
             .command = "sqlite3 -readonly /w/proj/.ymir/local/runs/yw_a/session.db",
-            .text = "touches ymir's own state (session.db)" ++ hint,
+            .text = "touches ymir's own state (session.db); read it with " ++
+                "db{name=\"session\", sql=\"SELECT ...\"} or transcript{} " ++
+                "(name=ID or id=ID reads another session or run)",
         },
         .{
             .command = "sqlite3 /w/proj/.ymir/local/worktrees/yw_y/x.db",

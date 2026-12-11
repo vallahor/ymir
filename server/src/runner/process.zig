@@ -12168,12 +12168,12 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
                 .value = "cp /dev/null ../../project.db",
             },
             .text = lock ++ "touches ymir's own state (project.db); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
         },
         .{
             .call = .{ .name = "read", .arg = "path", .value = "../../project.db" },
             .text = lock ++ "reads ymir's own state (project.db); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
         },
         // A nested call with computed arguments: the call raises the lock text.
         .{
@@ -12195,7 +12195,7 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
             .call = .{ .value = "local ok, e = pcall(read, " ++
                 "json.decode('{\"path\":\"../../project.db\"}')) text(e)" },
             .text = lock ++ "reads ymir's own state (project.db); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
         },
     };
     for (cases) |case| {

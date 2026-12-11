@@ -145,7 +145,7 @@ test "Windows review: PowerShell hard locks precede command approval" {
         .{
             "cat .ymir/local/project.db",
             "Blocked by a hard lock: touches ymir's own state (project.db); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
         },
     });
     for (cases) |pair| {
@@ -435,12 +435,13 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
         .{
             .command = "sqlite3 /p/.ymir/project.db .dump",
             .text = "touches ymir's own state (project.db); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
         },
         .{
             .command = "find /p/.ymir -name '*.db' -delete",
             .text = "touches ymir's own state (find -exec or -delete in .ymir); " ++
-                "read it with the db{} or transcript{} helper",
+                "read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+                "sql=\"SELECT ...\"} or transcript{}",
         },
     };
     for (parsed) |case| {
@@ -525,7 +526,9 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
     });
     defer policy.deinit();
     const a = arena.allocator();
-    const hint = "; read it with the db{} or transcript{} helper";
+    const hint = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+        "sql=\"SELECT ...\"} or transcript{}";
+    const project_hint = "; read it with db{name=\"project\", sql=\"SELECT ...\"}";
     const secrets_read = "deny file.read @secrets";
     const secrets_write = "deny file.write @secrets";
     const state_write = "deny file.write @ymir_state";
@@ -603,7 +606,7 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
         .{
             .tool = "bash",
             .arg = "cp x .ymir/local/project.db",
-            .text = "touches ymir's own state (project.db)" ++ hint,
+            .text = "touches ymir's own state (project.db)" ++ project_hint,
             .rule = state_write,
         },
         .{

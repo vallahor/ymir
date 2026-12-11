@@ -195,6 +195,122 @@ const Fixture = struct {
     }
 };
 
+test "query_sql: db= on the state ymir.db gives the rows that db{} gives" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    try tmp.dir.createDirPath(io, "state");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    var project = try sqlite.Db.open(
+        try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ root, ".ymir/local/project.db" }),
+            0,
+        ),
+        .read_write_create,
+    );
+    defer project.close();
+    try project.exec("CREATE TABLE run(id TEXT, session TEXT, plan TEXT)");
+    const folder = try tmp.dir.realPathFileAlloc(io, "state", arena);
+    const state_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ folder, "ymir.db" }),
+        0,
+    );
+    var state = try sqlite.Db.open(state_path, .read_write_create);
+    defer state.close();
+    for (@import("../store/schema.zig").of(.ymir).objects) |object| {
+        try state.exec(try arena.dupeSentinel(u8, object.sql, 0));
+    }
+    try state.exec("INSERT INTO kv VALUES ('state', CAST('{\"version\":2}' AS BLOB), 7)");
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = "",
+        .ymir = state,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root, .role = .main },
+        .io = io,
+        .root = root,
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const DbArgs = struct { name: []const u8, sql: []const u8 };
+    const QueryArgs = struct {
+        db: []const u8,
+        from: []const u8,
+        where: struct { key: []const u8 },
+        select: []const []const u8,
+    };
+
+    // The reported calls: the file's path as the name, then the short name.
+    for ([_][]const u8{ state_path, "ymir" }) |name| {
+        const query_args: QueryArgs = .{
+            .db = name,
+            .from = "kv",
+            .where = .{ .key = "state" },
+            .select = &.{"value"},
+        };
+        const queried = try parse_details(arena, try query_sql.run_sql_query(
+            place,
+            io,
+            arena,
+            try std.json.Stringify.valueAlloc(arena, query_args, .{}),
+            .{},
+        ));
+        const db_args: DbArgs = .{ .name = name, .sql = "select value from kv where key='state'" };
+        const read = try parse_details(arena, try db_read.db(
+            place,
+            io,
+            arena,
+            try std.json.Stringify.valueAlloc(arena, db_args, .{}),
+            &stop,
+            null,
+            .{},
+        ));
+        const query_rows = queried.object.get("rows").?.array.items;
+        const db_rows = read.object.get("rows").?.array.items;
+        try testing.expectEqual(1, query_rows.len);
+        try testing.expectEqual(1, db_rows.len);
+        const query_value = query_rows[0].object.get("value").?.string;
+        try testing.expectEqualStrings("{\"version\":2}", query_value);
+        try testing.expectEqualStrings(query_value, db_rows[0].object.get("value").?.string);
+    }
+
+    // A ymir.db that is not the state database: the refusal names what reads.
+    try tmp.dir.createDirPath(io, "elsewhere");
+    const other_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ std.fs.path.dirname(folder).?, "elsewhere", "ymir.db" }),
+        0,
+    );
+    var other = try sqlite.Db.open(other_path, .read_write_create);
+    defer other.close();
+    try other.exec("CREATE TABLE kv(key, value, at)");
+    const other_args: QueryArgs = .{
+        .db = other_path,
+        .from = "kv",
+        .where = .{ .key = "state" },
+        .select = &.{"value"},
+    };
+    const refused = try query_sql.run_sql_query(
+        place,
+        io,
+        arena,
+        try std.json.Stringify.valueAlloc(arena, other_args, .{}),
+        .{},
+    );
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings(
+        "Error: query: not a readable SQLite file; db{} reads name=\"project\", \"planner\", " ++
+            "\"ymir\", \"session\", a session or run id, or a .db file in this checkout\n" ++
+            "Next step: query{db=\"ymir\", from=\"kv\", limit=20}",
+        refused.text,
+    );
+}
+
 fn parse_details(arena: std.mem.Allocator, res: @import("../codemode/catalog.zig").Result) !Value {
     try testing.expect(!res.failed);
     return try std.json.parseFromSliceLeaky(Value, arena, res.details_json, .{

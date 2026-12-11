@@ -208,6 +208,7 @@ pub fn open(
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
+            .ymir_db = ymir_db,
             .session_db = options.session_db,
             .root = options.root,
             .global_settings = options.global_settings,
@@ -14802,6 +14803,58 @@ test "runner coordination: decisions reads a field of another JSON type as the r
     try testing.expect(bad.failed);
 }
 
+test "runner coordination: db{} and query{db=} read the state ymir.db that the run opened" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [3][256]u8 = undefined;
+    var files: [3][:0]const u8 = undefined;
+    for (&buffers, &files, [_][]const u8{ "project", "planner", "ymir" }) |*buffer, *path, name| {
+        path.* = try std.mem.printSentinel(
+            buffer,
+            ".zig-cache/tmp/{s}/{s}.db",
+            .{ &tmp.sub_path, name },
+            0,
+        );
+    }
+    var system_clock: clock_module.SystemClock = .init(io);
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = files[0],
+        .planner_db = files[1],
+        .ymir_db = files[2],
+        .caller = .{ .id = "yw_1", .session = "s_1", .cwd = "/p" },
+        .reply_timeout_ms = 100,
+    });
+    defer coordination.deinit();
+    try ymir_db_module.kv_put(coordination.ymir_db.?, "state", "{\"version\":2}", 7);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const read = try helper_call(&coordination, arena, .db,
+        \\{"name":"ymir","sql":"select value from kv where key='state'"}
+    , &stop);
+    try testing.expectEqualStrings("value\n{\"version\":2}\n(1 row)", read.text);
+    try testing.expect(!read.failed);
+
+    const queried = try helper_call(&coordination, arena, .query,
+        \\{"db":"ymir","from":"kv","where":{"key":"state"},"select":["value"]}
+    , &stop);
+    try testing.expect(!queried.failed);
+    const details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        queried.details_json,
+        .{},
+    );
+    const rows = details.object.get("rows").?.array.items;
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("{\"version\":2}", rows[0].object.get("value").?.string);
+}
+
 test "accepted handoff: pass" {
     try expect_handoff(.pass, .clean);
 }
@@ -18662,7 +18715,8 @@ test "query reference: database classification by file" {
     );
     try testing.expect(copied.failed);
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file of this project or checkout",
+        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+            "\"session\", a session or run id, or a .db file in this checkout",
         copied.text,
     );
     for ([_][]const u8{ "two.db", "two_link.db" }) |name| {
@@ -18673,7 +18727,8 @@ test "query reference: database classification by file" {
         const want = if (std.mem.eql(u8, name, "two_link.db"))
             "is locked by its session settings (cross_read)"
         else
-            "not a readable SQLite file of this project or checkout";
+            "not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
+                "\"session\", a session or run id, or a .db file in this checkout";
         const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
             std.debug.print("{s}: {s}\n", .{ name, result.text });

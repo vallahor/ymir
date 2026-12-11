@@ -361,6 +361,7 @@ fn ensure_error_prompt(
                 .planner => "plan",
                 .project => "run",
                 .session => "sqlite_master",
+                .ymir => "kv",
             }
         else
             "sqlite_master";
@@ -1960,7 +1961,7 @@ fn run_generic_db(
         db_name,
         project_hint,
         &budget,
-    ) catch |err| return db_read.refusal(arena, "query", err)) {
+    ) catch |err| return admission_refusal(arena, db_name, json_str_field(obj, "from"), err)) {
         .opened => |db| db,
         .refused => |res| return res,
     };
@@ -2616,7 +2617,31 @@ fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     return if (v == .string) v.string else "";
 }
 
-const NamedDb = enum { project, planner, session };
+const NamedDb = Query.NamedDb;
+
+/// The refusal of a database that did not open. For a path that ends in the file name of a
+/// database with a name ("~/.ymir/ymir.db"), the next step gives the name: the default next
+/// step repeats the refused path.
+fn admission_refusal(
+    arena: Allocator,
+    db_name: []const u8,
+    from_name: []const u8,
+    err: db_read.Error,
+) Allocator.Error!Result {
+    const refused = try db_read.refusal(arena, "query", err);
+    if (err != error.UnregisteredFile) return refused;
+    if (!std.ascii.endsWithIgnoreCase(db_name, ".db")) return refused;
+    const named = std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name)) orelse return refused;
+    switch (named) {
+        .project, .planner, .ymir => {},
+        // "session" is the caller's session; the path can be the file of another one.
+        .session => return refused,
+    }
+    const next = try arena.print("query{{db=\"{t}\", from={s}, limit=20}}", .{
+        named, try file_query.quote_lua_string(arena, from_name),
+    });
+    return .{ .failed = true, .text = try format_error_prompt(arena, refused.text, next) };
+}
 
 const SqlHandleMeta = struct {
     paths: []const []const u8,
@@ -2639,7 +2664,7 @@ fn extract_sql_handle_paths(
     if (db_name.len > 0) {
         if (std.meta.stringToEnum(NamedDb, db_name)) |named| {
             switch (named) {
-                .project, .planner => {},
+                .project, .planner, .ymir => {},
                 .session => cloneable = false,
             }
         } else if (std.ascii.endsWithIgnoreCase(db_name, ".db")) {

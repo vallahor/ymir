@@ -263,8 +263,8 @@ test "runner process: first request gets git; resumed gets interrupted output" {
             ,
             .lines = "file missing.md: cannot read (Not_Exist)\n" ++
                 "file .ymir/local/project.db: read refused: Blocked by a hard lock: " ++
-                "reads ymir's own state (project.db); read it with the db{} or " ++
-                "transcript{} helper\n" ++
+                "reads ymir's own state (project.db); read it with " ++
+                "db{name=\"project\", sql=\"SELECT ...\"}\n" ++
                 "signatures.subagent must be an array of names: ignored\n",
         },
         .{
