@@ -407,7 +407,7 @@ fn append_file_block(
     try out.appendSlice(arena, fence);
 }
 
-fn fail_socket(err_out: *Writer, err: anyerror) Writer.Error!u8 {
+fn fail_socket(err_out: *Writer, err: discover.SocketPathError) Writer.Error!u8 {
     return switch (err) {
         error.NoStateFolder => fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
         error.NoSpaceLeft => fail(err_out, "the host socket path is too long\n", .{}),
@@ -416,7 +416,6 @@ fn fail_socket(err_out: *Writer, err: anyerror) Writer.Error!u8 {
             "refusing real user state folder under test harness\n",
             .{},
         ),
-        else => fail(err_out, "cannot resolve host socket: {t}\n", .{err}),
     };
 }
 
@@ -964,14 +963,18 @@ fn close_on(
     defer done.set(closer.io);
     closer.connect(path) catch return;
     _ = closer.handshake(arena) catch return;
-    _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch {};
+    _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch |err| {
+        std.log.debug("oneshot close_on session/close: {t}", .{err});
+    };
     if (trash and closer.serves(.@"x-ymir/session/trash")) {
         _ = closer.call(arena, .@"x-ymir/session/trash", .{
             .session = session,
             .project = project.project,
             .root = project.root,
             .force = true,
-        }) catch {};
+        }) catch |err| {
+            std.log.debug("oneshot close_on session/trash: {t}", .{err});
+        };
     }
 }
 
@@ -1386,47 +1389,43 @@ test "oneshot: the cap checks the session and subagent total and is off by defau
 
 test "oneshot: a failed turn with an error message carries the message in both formats" {
     const events =
-        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
-        \\{"session":"s1","type":"item.completed","at":"t","data":{"id":"i1","kind":"agent_message","status":"failed","data":{"text":"","x-ymir/error":"provider down"}}}
-        \\{"session":"s1","type":"turn.completed","at":"t","data":{"status":"failed","usage":{"input":10,"output":0,"cost":0}}}
-    ;
-    try expect_output(.text, null, events,
-        \\--
-        \\ymir -p: provider down
-        \\
-    );
-    try expect_output(.json, null, events,
-        \\{"type":"result","result":"","session_id":"s1","status":"failed","cost":0,"tokens":10,"turns":1,"is_error":true,"error":"provider down"}
-        \\--
-        \\
-    );
-    try expect_output(.@"stream-json", null, events, events ++ "\n" ++
-        \\{"type":"result","result":"","session_id":"s1","status":"failed","cost":0,"tokens":10,"turns":1,"is_error":true,"error":"provider down"}
-        \\--
-        \\
-    );
+        "{\"session\":\"s1\",\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}\n" ++
+        "{\"session\":\"s1\",\"type\":\"item.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"id\":\"i1\",\"kind\":\"agent_message\",\"status\":\"failed\"," ++
+        "\"data\":{\"text\":\"\",\"x-ymir/error\":\"provider down\"}}}\n" ++
+        "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"status\":\"failed\",\"usage\":{\"input\":10,\"output\":0,\"cost\":0}}}";
+    const json_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"failed\",\"cost\":0,\"tokens\":10,\"turns\":1," ++
+        "\"is_error\":true,\"error\":\"provider down\"}\n--\n";
+    try expect_output(.text, null, events, "--\nymir -p: provider down\n");
+    try expect_output(.json, null, events, json_res);
+    try expect_output(.@"stream-json", null, events, events ++ "\n" ++ json_res);
 }
 
 test "oneshot: subagent cost and tokens add to the session's own and count toward --max-cost" {
     const events =
-        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
-        \\{"session":"s1","type":"turn.completed","at":"t","data":{"status":"completed","usage":{"input":10,"output":2,"cost":0.5}}}
-    ;
+        "{\"session\":\"s1\",\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}\n" ++
+        "{\"session\":\"s1\",\"type\":\"turn.completed\",\"at\":\"t\",\"data\":{" ++
+        "\"status\":\"completed\",\"usage\":{\"input\":10,\"output\":2,\"cost\":0.5}}}";
     const listed =
-        \\{"subagents":[{"session":"yw_1","state":"done","usage":{"input":10,"output":2,"cost":0.3}},
-        \\              {"session":"yw_2","state":"done","usage":{"input":4,"output":1,"cost":0.2}}]}
-    ;
-    try expect_output_listed(.json, null, events, listed,
-        \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":1,"tokens":29,"turns":1,"is_error":false}
-        \\--
-        \\
-    );
+        "{\"subagents\":[" ++
+        "{\"session\":\"yw_1\",\"state\":\"done\"," ++
+        "\"usage\":{\"input\":10,\"output\":2,\"cost\":0.3}}," ++
+        "{\"session\":\"yw_2\",\"state\":\"done\"," ++
+        "\"usage\":{\"input\":4,\"output\":1,\"cost\":0.2}}]}";
+    const ok_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"completed\",\"cost\":1,\"tokens\":29,\"turns\":1,\"is_error\":false}\n--\n";
+    try expect_output_listed(.json, null, events, listed, ok_res);
     // Past the cap only with the subagents: the session's own US$ 0.5 is under it.
-    try expect_output_listed(.json, 0.75, events, listed,
-        \\{"type":"result","result":"","session_id":"s1","status":"cost_cap","cost":1,"tokens":29,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
-        \\--
-        \\
-    );
+    const cap_res =
+        "{\"type\":\"result\",\"result\":\"\",\"session_id\":\"s1\"," ++
+        "\"status\":\"cost_cap\",\"cost\":1,\"tokens\":29,\"turns\":1," ++
+        "\"is_error\":true,\"error\":\"the one-shot run reached its cost cap (--max-cost)\"}\n" ++
+        "--\n";
+    try expect_output_listed(.json, 0.75, events, listed, cap_res);
 }
 
 test "oneshot: a subagent that a later subagents/list leaves out is ended" {
