@@ -106,6 +106,30 @@ test "client link: requests to a host that does not read leave the caller at onc
     }
 }
 
+test "client link: a close sends the requests that wait for the writer" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    for (0..REQUESTS) |_| try client.begin_catalog("s_1");
+    client.close_link();
+    var read_buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &read_buffer);
+    for (0..REQUESTS) |_| {
+        const line = (try reader.interface.takeDelimiter('\n')) orelse
+            return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, line, "\"model/list\"") != null);
+    }
+    try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
+}
+
 test "client link: an Io with no concurrent task refuses the link and keeps no connection" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

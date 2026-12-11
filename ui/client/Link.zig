@@ -31,6 +31,9 @@ pub const SEND_BYTES_MAX: u32 = 4 * (wire.MESSAGE_BYTES_MAX + 1);
 const PIPE_POLL_MS = 50;
 /// Wakes of one `take` that bring no line (other changes of the link) before it gives up.
 const WAKES_MAX = 1 << 20;
+/// The longest wait of `close` for the writer to send the queued requests: only a host that
+/// stops reading makes it wait so long.
+const CLOSE_FLUSH_MS = 500;
 
 pub const Transport = union(enum) {
     socket: Io.net.Stream,
@@ -45,7 +48,12 @@ pub const Transport = union(enum) {
     }
 };
 
-const State = enum { open, ended };
+const State = enum {
+    open,
+    /// `close` waits for the writer to send the queued requests; no new request comes.
+    closing,
+    ended,
+};
 
 /// What `take` found.
 pub const Take = enum {
@@ -111,9 +119,11 @@ pub fn open(gpa: Allocator, io: Io, transport: Transport) OpenError!*Link {
     return link;
 }
 
-/// Ends both tasks, closes the transport and frees the link. Lines that wait are dropped.
+/// Sends the queued requests, ends both tasks, closes the transport and frees the link. Lines
+/// that wait are dropped.
 pub fn close(link: *Link) void {
     const gpa = link.gpa;
+    link.flush();
     link.stop_tasks(.both);
     link.transport.close(link.io);
     link.wake.deinit();
@@ -122,6 +132,26 @@ pub fn close(link: *Link) void {
     link.in_ends.deinit(gpa);
     link.out_bytes.deinit(gpa);
     gpa.destroy(link);
+}
+
+/// Waits at most CLOSE_FLUSH_MS for the writer to send what `send` accepted.
+fn flush(link: *Link) void {
+    const io = link.io;
+    link.mutex.lockUncancelable(io);
+    defer link.mutex.unlock(io);
+    if (link.state != .open) return;
+    link.state = .closing;
+    link.changed.broadcast(io);
+    const timeout: Io.Timeout = .{
+        .duration = .{ .raw = .fromMilliseconds(CLOSE_FLUSH_MS), .clock = .awake },
+    };
+    const deadline = timeout.toDeadline(io);
+    for (0..WAKES_MAX) |_| {
+        if (link.state == .ended) return;
+        link.changed.waitTimeout(io, &link.mutex, deadline) catch |err| switch (err) {
+            error.Timeout, error.Canceled => return,
+        };
+    }
 }
 
 fn stop_tasks(link: *Link, tasks: enum { reader, both }) void {
@@ -149,7 +179,7 @@ pub fn send(link: *Link, line: []const u8) error{ Closed, Backlog, OutOfMemory }
     const io = link.io;
     link.mutex.lockUncancelable(io);
     defer link.mutex.unlock(io);
-    if (link.state == .ended) return error.Closed;
+    if (link.state != .open) return error.Closed;
     if (link.out_bytes.items.len + line.len > SEND_BYTES_MAX) return error.Backlog;
     try link.out_bytes.appendSlice(link.gpa, line);
     link.changed.broadcast(io);
@@ -387,6 +417,12 @@ fn next_batch(link: *Link, batch: *std.ArrayList(u8)) error{ Canceled, Closed }!
     for (0..WAKES_MAX) |_| {
         if (link.state == .ended) return error.Closed;
         if (link.out_bytes.items.len > 0) break;
+        if (link.state == .closing) {
+            // All that `send` accepted went out: `close` may end the tasks.
+            link.state = .ended;
+            link.changed.broadcast(io);
+            return error.Closed;
+        }
         try link.changed.wait(io, &link.mutex);
     } else return error.Closed;
     std.mem.swap(std.ArrayList(u8), batch, &link.out_bytes);
