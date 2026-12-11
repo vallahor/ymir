@@ -7976,3 +7976,233 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
     try testing.expect(!taken.is_error);
     try testing.expect(std.mem.startsWith(u8, taken.text, "true\ntrue\ntrue\n"));
 }
+
+/// The tree of the grep route tests: one word in two letter cases, two extensions and three
+/// depths. `expand="none"` puts a call on the native search route.
+const GrepTree = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: SystemClock,
+    harness: FileHarness,
+    session: SessionCatalog,
+    mcp_set: McpSet,
+    stop: std.atomic.Value(bool),
+
+    const SENSITIVE = "a.txt:1:alpha x\nb.zig:1:alpha z\ndeep/one/c.txt:1:alpha deep\n";
+    const INSENSITIVE = "a.txt:1:alpha x\na.txt:2:Alpha y\nb.zig:1:alpha z\n" ++
+        "deep/one/c.txt:1:alpha deep\n";
+
+    fn init(tree: *GrepTree) !void {
+        const io = testing.io;
+        tree.tmp = testing.tmpDir(.{});
+        errdefer tree.tmp.cleanup();
+        tree.memory = .init(testing.allocator);
+        errdefer tree.memory.deinit();
+        const arena = tree.memory.allocator();
+        const root = try tree.tmp.dir.realPathFileAlloc(io, ".", arena);
+        try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\nAlpha y\n" });
+        try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "alpha z\n" });
+        try tree.tmp.dir.createDirPath(io, "deep/one");
+        try tree.tmp.dir.writeFile(io, .{ .sub_path = "deep/one/c.txt", .data = "alpha deep\n" });
+        tree.clock = SystemClock.init(io);
+        tree.stop = .init(false);
+        try file_catalog(
+            &tree.harness,
+            &tree.session,
+            &tree.mcp_set,
+            arena,
+            root,
+            &tree.clock,
+            null,
+        );
+    }
+
+    fn deinit(tree: *GrepTree) void {
+        tree.session.deinit();
+        tree.harness.deinit();
+        tree.memory.deinit();
+        tree.tmp.cleanup();
+    }
+
+    fn run(tree: *GrepTree, code: []const u8) !agent_tools.Result {
+        return run_session_cm(
+            tree.memory.allocator(),
+            tree.session.tools(),
+            &tree.stop,
+            code,
+        );
+    }
+
+    /// The call gives `text` and no error.
+    fn expect_text(tree: *GrepTree, text: []const u8, code: []const u8) !void {
+        const result = try tree.run(code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings(text, result.text);
+    }
+
+    /// The text of a script error before the line that shows the source of the call.
+    fn error_head(text: []const u8) ![]const u8 {
+        const head, _ = std.mem.cut(u8, text, "\n>    1 | ") orelse return error.NoSourceLine;
+        return head;
+    }
+
+    /// The call on the native search route fails with the error of the same field on the
+    /// other route, which holds `part`.
+    fn expect_same_error(
+        tree: *GrepTree,
+        part: []const u8,
+        other_route: []const u8,
+        native_route: []const u8,
+    ) !void {
+        const expected = try tree.run(other_route);
+        try testing.expect(expected.is_error);
+        try testing.expect(std.mem.find(u8, expected.text, part) != null);
+        const result = try tree.run(native_route);
+        errdefer std.debug.print("{s}\n{s}\n", .{ native_route, result.text });
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(try error_head(expected.text), try error_head(result.text));
+    }
+};
+
+test "codemode: grep case= sets the letter case on the native search route" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text(
+        GrepTree.INSENSITIVE,
+        "text(grep{pattern='alpha', path='.', case='insensitive', expand='none'})",
+    );
+    try tree.expect_text(
+        GrepTree.INSENSITIVE,
+        "text(grep{pattern='alpha', path='.', case='smart', expand='none'})",
+    );
+    try tree.expect_text(
+        "a.txt:2:Alpha y\n",
+        "text(grep{pattern='Alpha', path='.', case='smart', expand='none'})",
+    );
+    try tree.expect_text(
+        "a.txt:2:Alpha y\n",
+        "text(grep{pattern='ALPHA Y', path='.', case='insensitive', regex=false, expand='none'})",
+    );
+    // case is the named field: it wins over the old name of the native search.
+    try tree.expect_text(
+        GrepTree.SENSITIVE,
+        "text(grep{pattern='alpha', path='.', case='sensitive', ignoreCase=true, expand='none'})",
+    );
+    try tree.expect_same_error(
+        "Error: invalid enum value in grep request.",
+        "text(grep{pattern='alpha', path='.', case='bogus'})",
+        "text(grep{pattern='alpha', path='.', case='bogus', expand='none'})",
+    );
+    try tree.expect_same_error(
+        "Error: invalid enum value in grep request.",
+        "text(grep{pattern='alpha', path='.', case=1})",
+        "text(grep{pattern='alpha', path='.', case=1, expand='none'})",
+    );
+}
+
+test "codemode: grep ext= keeps the files of the extensions on the native search route" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.expect_text(
+        "b.zig:1:alpha z\n",
+        "text(grep{pattern='alpha', path='.', ext='zig', expand='none'})",
+    );
+    try tree.expect_text(
+        GrepTree.SENSITIVE,
+        "text(grep{pattern='alpha', path='.', ext='.TXT, zig', expand='none'})",
+    );
+    try tree.expect_text(
+        "a.txt:1:alpha x\n",
+        "text(grep{pattern='alpha', path='.', ext='txt', glob='a*', expand='none'})",
+    );
+    // One file: the filter keeps it or leaves nothing to search.
+    try tree.expect_text(
+        "1:alpha x\n",
+        "text(grep{pattern='alpha', path='a.txt', ext='txt', expand='none'})",
+    );
+    try tree.expect_text(
+        "No matches",
+        "text(grep{pattern='alpha', path='a.txt', ext='zig', expand='none'})",
+    );
+    try tree.expect_same_error(
+        "Error: invalid grep request arguments.",
+        "text(grep{pattern='alpha', path='.', ext=1})",
+        "text(grep{pattern='alpha', path='.', ext=1, expand='none'})",
+    );
+}
+
+test "codemode: grep count=true is refused on the native search route, which is named" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const refusal = "[script error]\ngrep: count=true does not act on the native search " ++
+        "route, which expand, body, context, ignoreCase, in, list, max, expect, always or an " ++
+        "options table selects; remove count or those";
+    for ([_][]const u8{
+        "text(grep{pattern='alpha', path='.', count=true, expand='none'})",
+        "text(grep{pattern='alpha', path='.', count=true, context=1})",
+        "text(grep({pattern='alpha', path='.', count=true}, {structured=true}).items)",
+    }) |code| {
+        const result = try tree.run(code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(refusal, result.text);
+    }
+    // count=false asks for the lines, which the route gives.
+    try tree.expect_text(
+        GrepTree.SENSITIVE,
+        "text(grep{pattern='alpha', path='.', count=false, expand='none'})",
+    );
+    try tree.expect_same_error(
+        "Error: invalid grep request arguments.",
+        "text(grep{pattern='alpha', path='.', count=1})",
+        "text(grep{pattern='alpha', path='.', count=1, expand='none'})",
+    );
+    // The other route still counts.
+    try tree.expect_text(
+        "a.txt: 1\nb.zig: 1\ndeep/one/c.txt: 1\n",
+        "text(grep{pattern='alpha', path='.', count=true, case='sensitive'})",
+    );
+}
+
+test "codemode: grep depth= keeps the files down to that depth on the native search route" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const top = "a.txt:1:alpha x\nb.zig:1:alpha z\n";
+    try tree.expect_text(
+        top,
+        "text(grep{pattern='alpha', path='.', depth=1, expand='none'})",
+    );
+    try tree.expect_text(
+        top,
+        "text(grep{pattern='alpha', path='.', depth=2, expand='none'})",
+    );
+    try tree.expect_text(
+        GrepTree.SENSITIVE,
+        "text(grep{pattern='alpha', path='.', depth=3, expand='none'})",
+    );
+    // The depth counts from path.
+    try tree.expect_text(
+        "No matches",
+        "text(grep{pattern='alpha', path='deep', depth=1, expand='none'})",
+    );
+    try tree.expect_text(
+        "deep/one/c.txt:1:alpha deep\n",
+        "text(grep{pattern='alpha', path='deep', depth=2, expand='none'})",
+    );
+    for ([_][]const u8{ "-1", "257", "'1'" }) |depth| {
+        const arena = tree.memory.allocator();
+        try tree.expect_same_error(
+            "Error: invalid grep request arguments.",
+            try arena.print("text(grep{{pattern='alpha', path='.', depth={s}}})", .{depth}),
+            try arena.print(
+                "text(grep{{pattern='alpha', path='.', depth={s}, expand='none'}})",
+                .{depth},
+            ),
+        );
+    }
+}

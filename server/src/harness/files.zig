@@ -4121,6 +4121,7 @@ pub fn grep(
     const pattern = args.string("pattern") orelse "";
     if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const glob = args.string("glob");
+    const scope = GrepScope.parse(args) orelse return fail(arena, GrepScope.INVALID, .{});
     var form: GrepForm = switch (args.get("expand") orelse .null) {
         .bool => |on| if (on) .definition else .plain,
         .string => |text| if (text.len == 0)
@@ -4278,6 +4279,15 @@ pub fn grep(
     } else {
         single[0] = try display_read(arena, context, full);
         files = &single;
+    }
+    if (scope.narrows()) {
+        // After the backend's answer: rg and fff take neither field.
+        var kept: std.ArrayList([]const u8) = try .initCapacity(arena, files.len);
+        for (files) |file| {
+            const keeps = if (kind == .directory) scope.keeps(file) else scope.keeps_one(full);
+            if (keeps) kept.appendAssumeCapacity(file);
+        }
+        files = kept.items;
     }
 
     const reference_name = if (search.refs_scan) try refs_name(arena, pattern) else "";
@@ -4680,6 +4690,8 @@ fn case_hint(
         .pattern = pattern,
         .path = args.string("path"),
         .glob = args.string("glob"),
+        .ext = args.string("ext"),
+        .depth = args.int("depth"),
         .literal = args.boolean("literal"),
         .ignoreCase = true,
         .limit = 1,
@@ -4731,6 +4743,54 @@ fn empty_glob_hint(
         display(context, full), pattern,
     });
 }
+
+/// The files a grep searches besides its glob. The tool's schema names neither field: grep{}
+/// of a script sends them.
+const GrepScope = struct {
+    /// Extensions split by commas; "": every file.
+    ext: []const u8,
+    /// The levels under the search folder, whose own files are level 1; null: every level.
+    depth: ?u32,
+
+    const DEPTH_MAX = 256;
+    const INVALID = "ext must be a string, and depth an integer from 0 to 256";
+
+    /// Null: a field has a value outside its type or range.
+    fn parse(args: Args) ?GrepScope {
+        var scope: GrepScope = .{ .ext = "", .depth = null };
+        if (args.get("ext")) |given| switch (given) {
+            .string => |text| scope.ext = text,
+            .null => {},
+            else => return null,
+        };
+        if (args.get("depth")) |given| switch (given) {
+            .integer => |n| {
+                if (n < 0 or n > DEPTH_MAX) return null;
+                scope.depth = @intCast(n);
+            },
+            .null => {},
+            else => return null,
+        };
+        return scope;
+    }
+
+    fn narrows(scope: GrepScope) bool {
+        return scope.ext.len > 0 or scope.depth != null;
+    }
+
+    /// `relative`: the file's path from the search folder, with `/` separators.
+    fn keeps(scope: GrepScope, relative: []const u8) bool {
+        if (scope.depth) |depth| {
+            if (std.mem.count(u8, relative, "/") >= depth) return false;
+        }
+        return scope.keeps_one(relative);
+    }
+
+    /// The search of one file: it has no level under itself.
+    fn keeps_one(scope: GrepScope, path: []const u8) bool {
+        return scope.ext.len == 0 or glob_util.extension_matches(path, scope.ext);
+    }
+};
 
 /// A glob without `/` matches the file's name at any depth; one with `/` the whole relative
 /// path.

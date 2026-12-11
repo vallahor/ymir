@@ -8804,25 +8804,53 @@ const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "bod
 /// The fields grep{} takes: the named ones and the old names of the native search.
 const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "ignoreCase", "in", "list" };
 
+/// The fields that put a grep{} on the native search route.
+const NATIVE_GREP_KEYS = [_][]const u8{
+    "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
+};
+
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
-    const native_keys = [_][]const u8{
-        "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
-    };
-    for (native_keys) |k| {
+    for (NATIVE_GREP_KEYS) |k| {
         if (value.raw_get_str(&ev.o, tbl, k).kind != .nil) return true;
     }
     return false;
 }
 
-/// The fields for the native search, which has literal and no regex: regex=false is
-/// literal=true. The script's table does not change.
+/// The native search gives lines, not a count for each file.
+const COUNT_ON_NATIVE_ROUTE = text: {
+    var keys: []const u8 = "";
+    for (NATIVE_GREP_KEYS, 0..) |key, index| keys = keys ++ (if (index > 0) ", " else "") ++ key;
+    break :text "grep: count=true does not act on the native search route, which " ++ keys ++
+        " or an options table selects; remove count or those";
+};
+
+/// The request fields that the native search takes under another name, in another place or
+/// not at all.
+const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth" };
+
+/// The fields for the native search. It has literal and ignoreCase, not regex and case:
+/// regex=false is literal=true, and case gives ignoreCase. It takes ext and depth as they
+/// are, and it has no count. The values are checked as on the other route. The script's
+/// table does not change.
 fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
-    const regex = value.raw_get_str(&ev.o, fields, "regex");
-    if (regex.kind == .nil) return value.table_value(fields);
-    if (regex.kind != .bool) return eval.throw_at_caller(
-        ev,
-        try unified_grep.format_error(ev.arena, error.InvalidRequest, ""),
-    );
+    const changed = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var given = false;
+    for (NATIVE_GREP_CHANGED) |name| {
+        const field = value.raw_get_str(&ev.o, fields, name);
+        if (field.kind == .nil) continue;
+        try set_val(ev, changed, name, field);
+        given = true;
+    }
+    if (!given) return value.table_value(fields);
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(changed)}));
+    const request = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(
+            ev,
+            try unified_grep.format_error(ev.arena, err, ""),
+        ),
+    };
+    if (request.count) return eval.throw(ev, COUNT_ON_NATIVE_ROUTE);
     const kind = ev.o.tables.items(.meta)[@backingInt(fields)];
     const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
     var key = NIL;
@@ -8832,8 +8860,18 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
         key = next.k;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    try value.raw_set_str(&ev.o, ev.arena, copy, "regex", NIL);
-    if (!value.truthy(regex)) try set_val(ev, copy, "literal", value.bool_value(true));
+    for ([_][]const u8{ "regex", "case", "count" }) |name| {
+        try value.raw_set_str(&ev.o, ev.arena, copy, name, NIL);
+    }
+    if (!request.regex) try set_val(ev, copy, "literal", value.bool_value(true));
+    if (value.raw_get_str(&ev.o, fields, "case").kind != .nil) {
+        const pattern = value.raw_get_str(&ev.o, fields, "pattern");
+        const ignore_case = unified_grep.resolve_ignore_case(
+            request.case,
+            if (pattern.kind == .string) value.as_str(&ev.o, pattern) else "",
+        );
+        try set_val(ev, copy, "ignoreCase", value.bool_value(ignore_case));
+    }
     return value.table_value(copy);
 }
 

@@ -14,6 +14,7 @@ const Ignore = @import("../search/ignore.zig");
 const Searcher = @import("../search/backends.zig");
 const Stop = @import("../search/stop.zig");
 const fff = @import("../search/fff.zig");
+const glob_util = @import("../platform/glob.zig");
 const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -500,7 +501,9 @@ fn resolve_output_budget(ctx: *const GrepContext) usize {
     return DEFAULT_OUTPUT_BYTES;
 }
 
-fn resolve_ignore_case(mode: CaseMode, pattern: []const u8) bool {
+/// The letter case of a search for `pattern`: smart ignores the case of a pattern with no
+/// upper-case ASCII letter.
+pub fn resolve_ignore_case(mode: CaseMode, pattern: []const u8) bool {
     return switch (mode) {
         .sensitive => false,
         .insensitive => true,
@@ -578,29 +581,9 @@ fn relative_depth(base: []const u8, rel_path: []const u8) u32 {
     return depth;
 }
 
-fn extension_of(path: []const u8) []const u8 {
-    const base = if (std.mem.findScalarLast(u8, path, '/')) |idx| path[idx + 1 ..] else path;
-    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
-    if (dot == 0 or dot + 1 >= base.len) return "";
-    return base[dot + 1 ..];
-}
-
-fn ext_matches(path: []const u8, ext_filter: []const u8) bool {
-    const file_ext = extension_of(path);
-    if (file_ext.len == 0) return false;
-    var parts = std.mem.splitScalar(u8, ext_filter, ',');
-    while (parts.next()) |raw_part| {
-        var part = std.mem.trim(u8, raw_part, " \t");
-        if (part.len > 0 and part[0] == '.') part = part[1..];
-        if (part.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(file_ext, part)) return true;
-    }
-    return false;
-}
-
 fn matches_filters(rel_path: []const u8, glob_opt: ?[]const u8, ext_opt: ?[]const u8) bool {
     if (ext_opt) |ext_pat| {
-        if (ext_pat.len > 0 and !ext_matches(rel_path, ext_pat)) return false;
+        if (ext_pat.len > 0 and !glob_util.extension_matches(rel_path, ext_pat)) return false;
     }
     if (glob_opt) |glob_pat| {
         if (glob_pat.len > 0 and !repo_query.glob_match(glob_pat, rel_path)) return false;
@@ -815,7 +798,7 @@ fn run_files_mode(
     assert(keep <= candidates.len);
 
     for (candidates[0..keep]) |cand| {
-        const ext = try lower_copy(arena, extension_of(cand.rel_path));
+        const ext = try lower_copy(arena, glob_util.extension_of(cand.rel_path));
         rows.appendAssumeCapacity(.{
             .path = cand.rel_path,
             .size = cand.size,

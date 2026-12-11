@@ -2600,6 +2600,8 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
         .{ .find = false, .args = "{\"pattern\":\"qqq\"}" },
         .{ .find = true, .args = "{\"pattern\":\"*\"}" },
         .{ .find = true, .args = "{\"pattern\":\"*.zig\",\"path\":\"src\"}" },
+        .{ .find = false, .args = "{\"pattern\":\"main\",\"ext\":\"zig\",\"expand\":\"none\"}" },
+        .{ .find = false, .args = "{\"pattern\":\"main\",\"depth\":2,\"expand\":\"none\"}" },
     };
     var walk_texts: [calls.len][]const u8 = undefined;
     for (calls, &walk_texts) |call, *walk_text| {
@@ -2614,6 +2616,11 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
     try testing.expectEqualStrings("README.md:1:no main here\nsrc/a.zig:1:fn " ++
         "main() void {}\nsrc/a.zig:2:const x = main;\nsrc/b.txt:1:main here\nsrc/deep/d.zig:1:" ++
         "pub fn main() void {}\n", walk_texts[0]);
+    // ext and depth, which no backend takes, keep the same files after each backend.
+    try testing.expectEqualStrings("src/a.zig:1:fn main() void {}\nsrc/a.zig:2:const x = main;\n" ++
+        "src/deep/d.zig:1:pub fn main() void {}\n", walk_texts[8]);
+    try testing.expectEqualStrings("README.md:1:no main here\nsrc/a.zig:1:fn main() void {}\n" ++
+        "src/a.zig:2:const x = main;\nsrc/b.txt:1:main here\n", walk_texts[9]);
     // Neither rg nor fff here: the walk's answer above is all this test checks.
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
 }
