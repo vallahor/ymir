@@ -199,6 +199,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const McpSet = @import("../mcp/tools.zig").Set;
 const PolicyGate = @import("../policy/gate.zig");
+const query_session = @import("../runner/query_session.zig");
 
 fn file_catalog(
     harness: *FileHarness,
@@ -767,6 +768,47 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
         if (std.mem.find(u8, got, c.text) == null) {
             std.debug.print("code {s}\nwant {s}\ngot  {s}\n", .{ c.source, c.text, got });
             return error.TestExpectedSlipHint;
+        }
+    }
+}
+
+test "codemode: a nil field of a helper result names the field and the fields it has" {
+    const Want = struct { use: []const u8, text: []const u8 };
+    // The fields of a structured read of lines.
+    const fields = "has fields path, first, last, lines, total";
+    const cases = [_]Want{
+        .{
+            .use = "for l in string.lines(r.content) do text(l) end",
+            .text = "string.lines: a string is required, got nil\n" ++
+                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "for _, l in ipairs(r.items) do text(l) end",
+            .text = "ipairs got nil: the value or field to loop over is missing\n" ++
+                "r.items is nil: r has no field 'items'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "for k in pairs(r.rows) do text(k) end",
+            .text = "r.rows is nil: r has no field 'rows'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "text(\"first: \" .. r.content)",
+            .text = "attempt to concatenate a nil value (field 'content')\n" ++
+                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+        },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{
+            "local r = read({path=\"a.txt\"}, {structured=true})\n",
+            c.use,
+        });
+        defer testing.allocator.free(source);
+        try r.go(source, r.opts());
+        if (!r.result.failed or std.mem.find(u8, r.result.text, c.text) == null) {
+            std.debug.print("code {s}\nwant {s}\ngot  {s}\n", .{ c.use, c.text, r.result.text });
+            return error.TestExpectedFieldNote;
         }
     }
 }
@@ -8132,6 +8174,29 @@ test "codemode: grep ext= keeps the files of the extensions on the native search
         "text(grep{pattern='alpha', path='.', ext=1})",
         "text(grep{pattern='alpha', path='.', ext=1, expand='none'})",
     );
+}
+
+test "codemode: the grep qid of a later script does not replace an earlier one in the session" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var handles = query_session.VirtualHandleStore.init(testing.allocator);
+    defer handles.deinit();
+    tree.session.codemode.virtual_handles = &handles;
+    for ([_][]const u8{ "a.txt", "b.zig" }) |path| {
+        const code = try std.mem.concat(tree.memory.allocator(), u8, &.{
+            "text(grep{pattern='alpha', path='",
+            path,
+            "'}.qid)",
+        });
+        const result = try tree.run(code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+        try testing.expect(!result.is_error);
+    }
+    const first = handles.get("q1-gr") orelse return error.NoFirstHandle;
+    const second = handles.get("q2-gr") orelse return error.NoSecondHandle;
+    try testing.expectEqualStrings("a.txt", first.paths[0]);
+    try testing.expectEqualStrings("b.zig", second.paths[0]);
 }
 
 test "codemode: grep count=true counts each file on the native search route" {

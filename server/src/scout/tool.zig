@@ -651,7 +651,7 @@ pub const Scout = struct {
         r: Store.Record,
         refusal: ?[]const u8,
     ) (std.Io.Writer.Error || Allocator.Error)!void {
-        if (refusal) |why| return w.print("scout clone {s} blocked: {s}\n", .{ r.short, why });
+        if (refusal) |why| return w.print("query clone {s} blocked: {s}\n", .{ r.short, why });
         var record = r;
         record.session = scout.session;
         record.clone_parent = r.short;

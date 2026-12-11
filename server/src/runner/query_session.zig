@@ -479,9 +479,18 @@ pub const VirtualHandle = struct {
 pub const VirtualHandleStore = struct {
     allocator: Allocator,
     entries: std.ArrayList(VirtualHandle) = .empty,
+    /// The `grep{}` handles made in this store: the number in the last `q<N>-gr`.
+    grep_seq: u32 = 0,
 
     pub fn init(allocator: Allocator) VirtualHandleStore {
         return .{ .allocator = allocator };
+    }
+
+    /// The number of the next `grep{}` handle. No two are equal in one store, so a later
+    /// script does not replace the handle of an earlier one.
+    pub fn next_grep_seq(store: *VirtualHandleStore) u32 {
+        store.grep_seq += 1;
+        return store.grep_seq;
     }
 
     pub fn deinit(store: *VirtualHandleStore) void {

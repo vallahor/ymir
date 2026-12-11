@@ -700,8 +700,6 @@ const Runner = struct {
     cleanup_error: []const u8 = "",
     /// Run-local virtual handle store used when `options.virtual_handles` is null.
     local_handles: ?query_session.VirtualHandleStore = null,
-    /// Monotonic counter for `grep{}`-produced `qid` handles (`q<N>-gr`).
-    grep_qid_seq: u32 = 0,
     /// Set when a waiting slice timed out under `wait_policy` and should enter `WaitController`.
     wait_still_waiting: bool = false,
     /// Visible status lines emitted during auto-rewait slices.
@@ -8891,8 +8889,7 @@ fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailur
         path.* = value.as_str(o, item);
     }
     const runner = runner_of(ev);
-    runner.grep_qid_seq += 1;
-    const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
+    const qid = try ev.arena.print("q{d}-gr", .{runner.handle_store().next_grep_seq()});
     const returned: u32 = @intCast(value.raw_len(o, rows.u.t));
     _ = try runner.handle_store().save_with_id(
         qid,
@@ -9006,9 +9003,8 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 .structured = false,
             });
         }
-        runner.grep_qid_seq += 1;
-        const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
         const store = runner.handle_store();
+        const qid = try ev.arena.print("q{d}-gr", .{store.next_grep_seq()});
         _ = try res.register_handle(store, qid, encoded);
         return lib.ret1(ev, try grep_result_to_lua(ev, res, qid));
     }
@@ -9021,8 +9017,10 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             const res_val = if (out_vals.len > 0) out_vals[0] else NIL;
             if (res_val.kind == .string) {
                 const out = try value.new_table(&ev.o, ev.arena, 0, .object);
-                runner.grep_qid_seq += 1;
-                const qid = try ev.arena.print("q{d}-gr", .{runner.grep_qid_seq});
+                const qid = try ev.arena.print(
+                    "q{d}-gr",
+                    .{runner.handle_store().next_grep_seq()},
+                );
                 try set_str(ev, out, "qid", qid);
                 try set_val(ev, out, "text", res_val);
                 return lib.ret1(ev, helpers.text_result(ev, out));
