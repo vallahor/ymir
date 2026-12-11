@@ -6836,6 +6836,38 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\assert(err_of(git.branch, {rev="side"}):find('unknown field "rev"', 1, true))
         \\return "aliases-ok"
     ;
+    // A typo of a field is that field, and the text names it; an alias has no text. A key
+    // near a field that the call gives too is an error that names the field.
+    const typo_script =
+        \\local typo = git.log{lmit=1}
+        \\assert(#typo.commits == 1 and typo.more)
+        \\assert(typo.text == "(took lmit as limit)\n" .. git.log{limit=1}.text, typo.text)
+        \\assert(git.log{n=1}.text == git.log{limit=1}.text)
+        \\local short = git.rev_parse{ref="side", shrt=true}
+        \\local plain = git.rev_parse{ref="side", short=true}
+        \\assert(short.sha == plain.sha and short.text == "(took shrt as short)\n" .. plain.text)
+        \\local two = git.log{lmit=1, fils=true}
+        \\assert(two.text:find("(took ", 1, true) == 1, two.text)
+        \\assert(two.text:find("lmit as limit", 1, true) and two.text:find("fils as files", 1, true))
+        \\assert(#two.commits == 1 and two.commits[1].files[1] == "a.txt")
+        \\local function err_of(fn, arg)
+        \\  local ok, e = pcall(fn, arg)
+        \\  assert(not ok, "expected error")
+        \\  return tostring(e)
+        \\end
+        \\local log_fields = "valid: dir, base, rev, range, paths, limit, files"
+        \\local log_next = ").\nNext step: text(git.log{limit=10})"
+        \\local alias = err_of(git.log, {n=1, limit=2})
+        \\assert(alias:find('Error: git.log: unknown field "n" (did you mean limit? it is ' ..
+        \\  "given too; " .. log_fields .. log_next, 1, true), alias)
+        \\local given = err_of(git.log, {lmit=1, limit=2})
+        \\assert(given:find('Error: git.log: unknown field "lmit" (did you mean limit? it is ' ..
+        \\  "given too; " .. log_fields .. log_next, 1, true), given)
+        \\local far = err_of(git.log, {zz=1})
+        \\assert(far:find('Error: git.log: unknown field "zz" (' .. log_fields .. log_next,
+        \\  1, true), far)
+        \\return "typos-ok"
+    ;
     const conflict_res = try codemode.run(
         testing.allocator,
         arena,
@@ -6854,6 +6886,15 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
     );
     errdefer std.debug.print("alias_res: {s}\n", .{alias_res.text});
     try testing.expectEqualStrings("aliases-ok", alias_res.text);
+    const typo_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        typo_script,
+        opts,
+    );
+    errdefer std.debug.print("typo_res: {s}\n", .{typo_res.text});
+    try testing.expectEqualStrings("typos-ok", typo_res.text);
 
     // 5. Validation: unknown enums, unknown fields, flag injection, .git/ path blocking.
     const invalid_script =
