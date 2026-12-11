@@ -1,0 +1,59 @@
+# Session rename, unread and reveal actions; project pinning and folding.
+wait "Send a prompt to start"
+expect "beta one"
+# A closed row sends the same host update as an open one.
+rclick "alpha two"
+expect "Rename"
+expect "Mark as unread"
+expect "Reveal in Finder"
+click "=Rename"
+type "Renamed work"
+key enter
+agent-expect set_session_name "\"session\":\"aab\",\"name\":\"Renamed work\""
+expect "Renamed work"
+expect-not "alpha two"
+# Esc leaves the title as it was
+rclick "alpha one"
+click "=Rename"
+type "dropped"
+key esc
+expect "alpha one"
+expect-not "dropped"
+agent-expect-not set_session_name
+# Mark as unread: the row says so on hover
+rclick "Renamed work"
+click "Mark as unread"
+move "Renamed work"
+wait "Done"
+rclick "Renamed work"
+click "Reveal in Finder"
+move 700 600
+expect-not "Done"
+# Rename the open session. Its header and prompt precede the sidebar row.
+click "alpha one"
+wait-session aaa
+rclick "alpha one" #3
+expect-not "Mark as unread"
+click "=Rename"
+type "Named by agent"
+key enter
+agent-expect set_session_name "\"session\":\"aaa\",\"name\":\"Named by agent\""
+expect "Named by agent"
+# Opening the other session keeps its name. It does not rename the new current session.
+click "Renamed work"
+wait-session aab
+expect "=Renamed work" #2
+expect "=alpha two"
+agent-expect-not set_session_name
+# The fixture lists all three sessions under its single project header.
+rclick "<Oct_Folder>"
+expect "New session"
+expect "Copy path"
+expect "Hide"
+click "Pin project"
+rclick "<Oct_Folder>"
+expect "Unpin project"
+key esc
+# its fold is kept
+click "<Oct_Folder>"
+expect-not "beta one"

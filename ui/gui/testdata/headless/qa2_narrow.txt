@@ -1,0 +1,48 @@
+# A narrow window: the right panel gives way below the chat's NARROW_CENTER (420) beside it and the sidebar, the
+# sidebar further down; widening shows them again, the saved layout is untouched. The header toggles still work: one
+# shows a panel the width hid, for now.
+size 1400 900
+wait "Send a prompt to start"
+expect "=Diff"
+expect "Search"
+size 950 700
+wait-gone "=Diff"
+expect "Search"
+size 600 700
+wait-gone "Search"
+size 1400 900
+wait "=Diff"
+expect "Search"
+# the sidebar the same way
+size 600 700
+wait-gone "Search"
+click "<Panel_Left>"
+wait "Search"
+size 1400 900
+wait 300
+expect "Search"
+# toggled back on while too narrow: shown until it fits again, then the saved layout rules
+size 950 700
+wait-gone "=Diff"
+click "<Panel_Right>"
+wait "=Diff"
+click "<Panel_Right>"
+wait-gone "=Diff"
+click "<Panel_Right>"
+wait "=Diff"
+size 1400 900
+wait 300
+expect "=Diff"
+size 950 700
+wait-gone "=Diff"
+# hidden by the user: widening keeps it hidden
+size 1400 900
+wait "=Diff"
+click "<Panel_Right>"
+wait-gone "=Diff"
+size 950 700
+size 1400 900
+wait 300
+expect-not "=Diff"
+click "<Panel_Right>"
+wait "=Diff"

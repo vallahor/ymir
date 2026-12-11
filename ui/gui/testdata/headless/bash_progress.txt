@@ -1,0 +1,24 @@
+# Transient bash progress is separate from stdout, including on collapsed rows.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "run checks"
+agent {"type":"tool_execution_start","toolCallId":"b1","toolName":"bash","args":{"command":"./test.sh"}}
+agent {"type":"tool_execution_status","toolCallId":"b1","toolName":"bash","status":"Checks 1/3 · agent"}
+expect-not "Checks 1/3"
+click "1 tool"
+dump "Checks"
+expect "=Checks 1/3 · agent"
+expect-not "=Checks 1/3 · agent" #2
+agent {"type":"tool_execution_status","toolCallId":"b1","toolName":"bash","status":"Checks 2/3 · harness"}
+expect "=Checks 2/3 · harness"
+expect-not "Checks 1/3"
+agent {"type":"tool_execution_update","toolCallId":"b1","toolName":"bash","partialResult":{"content":[{"type":"text","text":"actual stdout\n"}]}}
+expect "=Checks 2/3 · harness"
+click "./test.sh"
+expect "=Checks 2/3 · harness"
+click "./test.sh"
+expect "=Checks 2/3 · harness"
+shot build/headless-shots/bash_progress-bash-progress.png 300 140 760 75 scale 1
+agent {"type":"tool_execution_end","toolCallId":"b1","toolName":"bash","result":{"content":[{"type":"text","text":"actual stdout\n"}]},"isError":false}
+expect-not "Checks 2/3"
+call end_turn

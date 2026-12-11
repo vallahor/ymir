@@ -1,0 +1,396 @@
+//! Row mutations. A local prompt stays in its slot until the host accepts it. A pending
+//! steer stays on the host until cancellation succeeds and its destination is ready.
+const std = @import("std");
+const client_file = @import("ymir_client");
+const wire = client_file.wire;
+const App = @import("app.zig").App;
+const queue = @import("queue.zig");
+const composer = @import("composer.zig");
+const Client = client_file.Client;
+const Allocator = std.mem.Allocator;
+pub const Error = client_file.client.Error || queue.Error ||
+    @import("Images.zig").PayloadError || error{ DraftTooLarge, FinishEdit };
+
+/// The host can report an internal error after a runner committed the request and died.
+/// Only a known precondition or admission failure proves that no mutation occurred.
+fn refused(client: *const Client, err: client_file.client.Error) bool {
+    if (err != error.Remote) return false;
+    return switch (client.last_error.kind orelse return false) {
+        .parse,
+        .invalid_request,
+        .method_not_found,
+        .invalid_params,
+        .overloaded,
+        .not_initialized,
+        .forbidden,
+        .unsupported,
+        .not_found,
+        .unauthorized,
+        => true,
+        .internal, .cursor_gone, .conflict, .setting_scope => false,
+    };
+}
+
+pub fn enqueue(app: *App, session: []const u8) Error!void {
+    try enqueue_text(app, session, app.composer.text());
+    app.composer.sent();
+}
+
+pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void {
+    const q = try app.queues.get(app.gpa, session);
+    if (q.hold.kind == .draft_send) return error.CheckDelivery;
+    try q.reserve_prompt(app.gpa, body);
+    _ = q.push(body);
+}
+
+pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
+    const editor = app.composer.editing;
+    try save_local(app);
+    if (editor == .steer and app.turn_running()) {
+        const q = app.local_queue() orelse return;
+        const index = q.find(editor.steer) orelse return;
+        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
+    }
+}
+
+pub fn save_local(app: *App) Error!void {
+    const editor = app.composer.editing;
+    const key = switch (editor) {
+        .none => return,
+        .queue, .steer => |key| key,
+    };
+    const q = app.local_queue() orelse return;
+    const index = q.find(key) orelse return;
+    try q.replace(app.gpa, index, app.composer.text());
+    app.composer.end_edit();
+}
+
+fn send(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    pending: *queue.Queue,
+    q: *queue.Queue,
+    i: u32,
+    mode: wire.TurnMode,
+) Error!void {
+    // A refusal must not start an automatic retry loop.
+    q.due = false;
+    if (q.needs_snapshot) return error.CheckDelivery;
+    const body = q.text(i);
+    const input = try app.composer.input_for(arena, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
+        .session = session,
+        .input = input,
+        .mode = mode,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (!refused(client, err)) {
+            q.hold.kind = .send;
+            q.hold.bytes.appendSliceAssumeCapacity(body);
+            q.remove(i, .local);
+        }
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        // The host became busy after our last event. Do not leave a second local copy.
+        try take_raced_prompt(app, client, arena, session, pending, q, i, started.item);
+        return;
+    }
+    if (mode == .steer and started.queued) {
+        try record_steer(app, q, input.text, body);
+    }
+    q.remove(i, .local);
+}
+
+/// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
+pub fn record_steer(
+    app: *App,
+    q: *queue.Queue,
+    wire_text: []const u8,
+    body: []const u8,
+) Allocator.Error!void {
+    q.awaiting_steer = true;
+    if (app.composer.images.has_chip(body)) {
+        _ = app.composer.take_chips_for(body);
+        try q.steer_accepted(app.gpa, wire_text, body, app.composer.take_sent());
+    }
+}
+
+fn take_raced_prompt(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    pending: *queue.Queue,
+    q: *queue.Queue,
+    i: u32,
+    item: []const u8,
+) Error!void {
+    const body = q.text(i);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const reply = client.call(arena, .@"queue/cancel", .{
+        .session = session,
+        .id = item,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        q.hold.kind = .cancel;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        q.remove(i, .local);
+        return err;
+    };
+    pending.floor_seq = reply.seq;
+}
+
+pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!void {
+    const q = try app.queues.get(app.gpa, app.current().?);
+    if (q.needs_snapshot) return error.CheckDelivery;
+    const body = app.composer.text();
+    const input = try app.composer.input_for(arena, body);
+    // If an ordinary submit races another client's turn, a cancellation ACK returns it here.
+    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
+        .session = app.current().?,
+        .input = input,
+        .mode = mode,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (refused(client, err)) return app.composer.refused(&client.last_error);
+        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        // Keep a timed-out draft editable, but the hold prevents another send until review.
+        if (err != error.Timeout) app.composer.sent();
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        _ = q.push(body);
+        app.composer.sent();
+        const last = q.count - 1;
+        const session = app.current().?;
+        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
+    } else {
+        if (mode == .steer and started.queued) {
+            try record_steer(app, q, input.text, body);
+        }
+        app.composer.sent();
+    }
+}
+
+/// Submit a standalone prompt text without modifying the composer draft.
+pub fn submit_direct(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    body: []const u8,
+    mode: wire.TurnMode,
+) Error!void {
+    const q = try app.queues.get(app.gpa, app.current().?);
+    if (q.needs_snapshot) return error.CheckDelivery;
+    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
+        .session = app.current().?,
+        .input = .{ .text = body },
+        .mode = mode,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (refused(client, err)) return app.composer.refused(&client.last_error);
+        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        _ = q.push(body);
+        const last = q.count - 1;
+        const session = app.current().?;
+        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
+    }
+}
+
+pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
+    const session = app.current() orelse return;
+    if (app.composer.editing != .none) return error.FinishEdit;
+    switch (a.source) {
+        .local => {
+            const q = app.local_queue() orelse return;
+            const i = q.find(a.key) orelse return;
+            switch (a.kind) {
+                .remove => q.remove(i, .local),
+                .send => {
+                    const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
+                    try send(app, client, arena, session, &app.pending, q, i, mode);
+                },
+                .edit => try edit_local(app, q, i),
+                .back, .cancel_edit => return,
+            }
+        },
+        .remote => {
+            const q = &app.pending;
+            const i = q.find(a.key) orelse return;
+            if (a.kind == .send) return;
+            const body = q.text(i);
+            const held = try app.queues.get(app.gpa, session);
+            const raw_len = held.steered_raw_len(body) orelse body.len;
+            // No fallible work between cancellation and keeping the withdrawn text.
+            const dest = if (a.kind != .remove) blk: {
+                if (q.modes[i] != .steer) return;
+                if (a.kind == .edit) {
+                    if (raw_len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
+                    try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
+                }
+                try held.reserve_prompt(app.gpa, if (raw_len > body.len)
+                    try arena.alloc(u8, raw_len)
+                else
+                    body);
+                break :blk held;
+            } else null;
+            try held.hold.begin(client.io, app.gpa, body.len);
+            const reply = client.call(arena, .@"queue/cancel", .{
+                .session = session,
+                .id = q.id(i),
+                .client_request_id = &held.hold.request,
+            }) catch |err| {
+                if (!refused(client, err)) {
+                    held.hold.kind = .cancel;
+                    held.hold.bytes.appendSliceAssumeCapacity(body);
+                    q.remove(i, .remote);
+                }
+                return err;
+            };
+            if (dest) |local| {
+                const restored = (local.take_steered_raw(
+                    arena,
+                    body,
+                    &app.composer.images,
+                ) catch null) orelse body;
+                const key = local.push_pulled(restored);
+                if (a.kind == .edit) {
+                    app.composer.begin_edit(app.gpa, .{ .steer = key }, restored);
+                    app.focus = .composer;
+                }
+            }
+            q.floor_seq = reply.seq;
+            q.remove(i, .remote);
+        },
+    }
+}
+
+/// Service the retained subscriptions, never using the newly opened session as destination.
+/// Only one prompt advances per completion. Refusal leaves it in place without retry.
+pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
+    for (app.queues.slots.items) |*slot| {
+        if (!slot.watching or slot.queue.needs_snapshot) continue;
+        const q = &slot.queue;
+        if (q.count > 0 and q.due and q.hold.kind == .none) {
+            try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
+        }
+        if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0) {
+            if (!app.side.background.has_live(slot.session())) {
+                _ = try client.unsubscribe(slot.session());
+            }
+            slot.watching = false;
+        }
+    }
+}
+
+pub fn recover_parked(gpa: Allocator, q: *queue.Queue, pending: *queue.Queue) Error!void {
+    q.due = false;
+    const need = q.bytes.items.len + pending.bytes.items.len + 4 * queue.ROWS_MAX;
+    if (q.recovered.items.len + need > 3 * wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+    try q.recovered.ensureUnusedCapacity(gpa, need);
+    for (0..pending.count) |i| append_recovered(q, pending.text(@intCast(i)));
+    for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
+    pending.reset();
+    q.reset();
+}
+
+pub fn edit_local(app: *App, q: *queue.Queue, index: u32) Error!void {
+    if (app.composer.editing != .none) return error.FinishEdit;
+    const body = q.text(index);
+    try prepare_edit(app, body);
+    app.composer.begin_edit(app.gpa, .{ .queue = q.keys[index] }, body);
+    app.focus = .composer;
+    q.all = true;
+}
+
+pub fn prepare_edit(app: *App, body: []const u8) Error!void {
+    if (body.len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
+    try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
+}
+
+fn append_recovered(q: *queue.Queue, body: []const u8) void {
+    if (body.len == 0) return;
+    if (q.recovered.items.len > 0) q.recovered.appendSliceAssumeCapacity("\n\n");
+    q.recovered.appendSliceAssumeCapacity(body);
+}
+
+fn reserve_recovery(app: *App, remote_bytes: usize) Error!*queue.Queue {
+    const q = try app.queues.get(app.gpa, app.current().?);
+    const need = q.bytes.items.len + 2 * queue.ROWS_MAX + remote_bytes;
+    if (q.recovered.items.len + need > 3 * wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+    try q.recovered.ensureUnusedCapacity(app.gpa, need);
+    return q;
+}
+
+fn recover_local(app: *App, q: *queue.Queue) void {
+    for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
+    q.reset();
+    app.composer.restore(app.gpa, &q.recovered, &q.continuation);
+}
+
+pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = app.current() orelse return;
+    // The host's reply, not the last rendered list, owns the withdrawn texts. Their JSON
+    // overhead exceeds the two separator bytes per entry.
+    try app.keep_queue_edit();
+    const q = try reserve_recovery(app, wire.MESSAGE_BYTES_MAX);
+    try q.hold.begin(client.io, app.gpa, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);
+    const cleared = client.call(arena, .@"queue/clear", .{
+        .session = session,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (!refused(client, err)) {
+            q.hold.kind = .clear;
+            for (0..app.pending.count) |i| {
+                if (i != 0) q.hold.bytes.appendSliceAssumeCapacity("\n\n");
+                q.hold.bytes.appendSliceAssumeCapacity(app.pending.text(@intCast(i)));
+            }
+            app.pending.reset();
+        }
+        return err;
+    };
+    for (cleared.withdrawn) |row| append_recovered(q, row.text);
+    restore_steered_recovered(app, q);
+    q.steered_clear();
+    app.pending.reset();
+    app.pending.floor_seq = cleared.seq;
+    recover_local(app, q);
+}
+
+pub fn exited(app: *App) Error!void {
+    try app.keep_queue_edit();
+    const local = app.local_queue();
+    if (local) |q| q.awaiting_steer = false;
+    if (app.pending.count == 0 and (local == null or local.?.count == 0)) return;
+    const q = try reserve_recovery(app, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);
+    for (0..app.pending.count) |i| append_recovered(q, app.pending.text(@intCast(i)));
+    restore_steered_recovered(app, q);
+    q.steered_clear();
+    app.pending.reset();
+    recover_local(app, q);
+}
+
+fn restore_steered_recovered(app: *App, q: *queue.Queue) void {
+    if (q.steered_count == 0 or q.recovered.items.len == 0) return;
+    const rewritten = q.restore_steered(
+        app.gpa,
+        &app.composer.images,
+        q.recovered.items,
+    ) catch return;
+    defer app.gpa.free(rewritten);
+    q.recovered.clearRetainingCapacity();
+    q.recovered.appendSlice(app.gpa, rewritten) catch return;
+}

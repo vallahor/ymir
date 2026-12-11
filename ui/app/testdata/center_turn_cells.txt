@@ -1,0 +1,63 @@
+frame cell 80x30
+rectangle 0,0 80x30 color=tab_bar radius=none tag=app
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 80x29
+rectangle 0,1 80x1 color=tab_bar radius=none tag=center_tabs
+rectangle 0,1 6x1 color=tab_active radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x23
+rectangle 65,2 14x2 color=raised radius=round tag=user_bubble
+text 65.5,2 13x1 role=ui color=text "Run the tests"
+text 65.5,3 12x1 role=ui color=text "and fix them"
+text 1,5 11x1 role=ui color=text "I run them:"
+rectangle 1,6 78x1 color=raised radius=none
+text 1,6 1x1 role=ui color=muted "▯" icon=file
+text 3,6 3x1 role=small color=muted "zig"
+rectangle 1,7 78x1 color=raised radius=none
+text 1,7 14x1 role=mono color=text "zig build test"
+text 1,8 5x1 role=ui color=text "Done."
+text 1,9 1x1 role=ui color=muted "⊸" icon=wrench
+text 3,9 6x1 role=ui color=tool "Script"
+text 4,10 1x1 role=ui color=danger ">" icon=terminal
+text 6,10 13x1 role=ui color=tool "Failed to run"
+scissor_start 20,10 57x1
+text 20,10 5x1 role=mono color=text "false"
+scissor_end 0,0 0x0
+text 78,10 1x1 role=ui color=danger "×" icon=close
+text 1,11 14x1 role=ui color=muted "Context folded"
+text 1,12 16x1 role=ui color=muted "Working for 0:00"
+scissor_end 0,0 0x0
+scissor_start 1,25 78x4
+rectangle 1,25 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,26 76x1
+scissor_end 0,0 0x0
+scissor_start 2,27 76x1
+scissor_start 2,27 1x1
+text 2,27 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 64,27 10x1
+text 65,27 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,27 1x1
+text 75,27 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,27 1x1
+rectangle 77,27 1x1 color=text radius=pill tag=stop
+text 77,27 1x1 role=ui color=surface "■" icon=square
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,25 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 0,29 80x1
+text 0,29 1x1 role=ui color=accent "⠋" tag=spinner
+text 2,29 1x1 role=small color=muted "…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 2,26 1x1 shape=bar

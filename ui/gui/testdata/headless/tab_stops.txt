@@ -1,0 +1,24 @@
+# Tab stops and the keyboard-only focus ring (P7, docs/ui-lib.md Focus): the quit dialog is a trap (ymui.tab_group
+# trap): Tab enters it from the composer and walks Cancel, Keep running, Stop and save (left to right), wrapping;
+# Shift+Tab walks back; Enter clicks the focused button, not the default (Stop and save, which would quit). When the
+# dialog goes, the composer has the focus again. Fixture tab_stops.sh (two of ymir's subagents running).
+size 1400 900
+wait "Parser refactored." 5000
+wait "=Alpha task" 8000
+window close
+wait "2 subagents running"
+# Cancel, Keep running, Stop and save, Cancel (wraps); back: Stop and save, Keep running, Cancel
+key tab tab tab tab
+key shift+tab shift+tab shift+tab
+key enter
+wait-gone "2 subagents running"
+# the composer has the focus back: typing goes there
+type "still here"
+wait "still here"
+# again: Shift+Tab enters at the last stop (Stop and save), Tab wraps to Cancel; Space clicks it
+window close
+wait "2 subagents running"
+key shift+tab tab space
+wait-gone "2 subagents running"
+expect "still here"
+quit

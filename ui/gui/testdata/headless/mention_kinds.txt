@@ -1,0 +1,27 @@
+size 1200 900
+wait "Main"
+type "@example.lua:$"
+wait "Functions, not methods"
+expect "Constants, not variables"
+key cmd+a
+type "@example.lua:$functions"
+wait "Functions, not methods"
+key enter
+key cmd+a
+key cmd+c
+expect-clip "@example.lua:$functions"
+# Acceptance leaves no space, so another selector can follow.
+key right
+type ":$variables"
+wait "Variables, not constants"
+key tab
+key cmd+a
+key cmd+c
+expect-clip "@example.lua:$functions:$variables"
+# Kind selectors need an explicit file or directory. Global scope is a hint, not a scan.
+key cmd+a
+type "@:$"
+wait "Kind selectors require a file or directory path"
+expect-not "Functions, not methods"
+key escape
+quit

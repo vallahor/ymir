@@ -1,0 +1,54 @@
+# The active tab follows into view. Three native batches use actual private DB polling.
+# Public titles retain the original identities; execution tasks are different private text.
+size 1000 900
+wait "Parser refactored." 5000
+type "go"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+tabs-native init
+tabs-native main
+# Wait for actual native polling without clicking the sidebar rows.
+wait "Task number 7" 5000
+agent {"type": "agent_end"}
+settle
+key cmd+n
+wait "=/btw" 3000
+agent-expect get_messages 3000
+
+type "side"
+key enter
+agent-expect prompt 3000
+agent {"type": "agent_start"}
+tabs-native btw
+wait "Side job 1" 5000
+agent {"type": "agent_end"}
+settle
+# /btw stays second after Main. The last subagent starts outside the visible strip.
+dump "Side job"
+dump "/btw"
+dump "Task number"
+expect-order "/btw" "Side job 1 for the strip"
+# One sidebar occurrence is visible; a second would be the clipped strip tab.
+expect-not "Side job 7 for the strip" #2
+# Ctrl+Tab walks to the last /btw subagent. The strip shows it whole, not the first.
+key ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab ctrl+tab
+settle
+dump "Side job"
+dump "/btw"
+expect "Side job 7 for the strip" #2
+expect-not "Side job 1 for the strip" #2
+# Six MAIN subagents arrive while its /btw subagent remains selected.
+tabs-native background
+wait "Task number 13" 5000
+settle
+wait "=Side job 7 for the strip" 3000
+# P645.37: the sidebar now fits the human title; the inactive strip tab must stay hidden.
+expect "=Task number 13 for the strip"
+expect-not "=Task number 13 for the strip" #2
+# They are real rows before it. Ctrl+Tab wraps to Main and reveals the inserted batch.
+key ctrl+tab
+wait "=Task number 8 for the strip" 3000
+expect-order "/btw" "Task number 8 for the strip"
+expect-not "Private synthetic task"
+quit

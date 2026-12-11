@@ -1,0 +1,29 @@
+# Real client Manager, subagent and Lua callback. The session agent remains a fixture.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+type "Plugin client-demo: hello"
+wait "A client-only palette callback"
+key enter
+wait "Client-only callback completed"
+expect "Draft from client plugin"
+key cmd+k
+wait "Actions"
+type "Plugins: Inspect"
+wait "copy diagnostics"
+key enter
+wait "Plugins: diagnostics copied"
+expect-clip "\"role\":\"client\""
+expect-clip "\"id\":\"hello\""
+key cmd+k
+type "Plugins: Reload"
+wait "Plugins: Reload"
+key enter
+wait "Plugins: client runtime reloaded"
+key cmd+k
+type "Plugin client-demo: hello"
+wait "A client-only palette callback"
+key enter
+wait "Client-only callback completed"
+expect "Draft from client plugin"
+quit

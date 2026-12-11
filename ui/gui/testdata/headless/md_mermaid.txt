@@ -1,0 +1,31 @@
+# Mermaid fences in the Markdown preview: flowcharts (TD, LR) and a sequence diagram drawn as diagrams; the eye
+# button over a block shows its source and back. Fixture md_mermaid.sh.
+size 1600 1000
+wait "Send a prompt to start"
+wait "flow.md" 5000
+move "flow.md"
+click "<File>"
+wait "=Source"
+wait "=Prompt typed"
+expect "=Agent busy?"
+expect "=yes"
+expect "=run ends"
+expect "=ymir"
+expect-not "flowchart TD"
+shot build/headless-shots/md_mermaid-mm.png 760 40 840 960 scale 0.7
+# the eye button: its source, then the diagram again
+move "=Prompt typed"
+click "<Eye>" #2
+wait "flowchart TD"
+expect-not "=Prompt typed"
+move "flowchart TD"
+click "<Eye>" #2
+wait "=Prompt typed"
+expect-not "flowchart TD"
+# the sequence diagram, further down
+wheel "=Sent" -8
+wait "=message_update"
+expect "=loop streaming"
+expect "=compaction"
+expect "=queue_next"
+quit

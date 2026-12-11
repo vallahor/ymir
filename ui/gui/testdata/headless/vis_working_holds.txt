@@ -1,0 +1,36 @@
+# The working line says what holds a run up instead of "Thinking": an auto-retry's countdown (auto_retry_start's
+# delayMs; the error shows as a warning notice), a dialog waiting for the user, a compaction.
+size 1400 900
+wait "Send a prompt to start"
+type "fix the parser"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"529 overloaded_error","timestamp":1761700001000}}
+expect "error: 529 overloaded_error"
+agent {"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":30000,"errorMessage":"529 overloaded_error"}
+wait "Retrying in 0:"
+expect "(attempt 1 of 3)"
+expect-not "Thinking"
+expect "retry 1/3: 529 overloaded_error"
+shot build/headless-shots/vis_working_holds-vis_retry.png 260 60 600 300
+agent {"type":"auto_retry_end","success":true,"attempt":1}
+wait-gone "Retrying in"
+expect "Working for"
+agent {"type":"extension_ui_request","id":"c1","method":"confirm","title":"Allow this bash command?","message":"rm -rf build/"}
+wait "Waiting for your answer"
+agent {"type":"compaction_start","reason":"threshold"}
+expect "Waiting for your answer"
+click "Decline"
+agent-expect extension_ui_response
+wait "Compacting context"
+agent {"type":"compaction_end","reason":"threshold","result":{"summary":"s","tokensBefore":168000},"aborted":false,"willRetry":false}
+wait-gone "Compacting context"
+expect "Thinking"
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait-gone "Working for"

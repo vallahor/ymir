@@ -1,0 +1,18 @@
+# audit F2: Escape leaves Settings (modal rule: Esc, Close or a backdrop press leaves).
+size 1400 900
+density 1
+wait "Send a prompt to start"
+click "<Panel_Left>"
+key cmd+,
+wait "Search settings"
+click "=Providers"
+wait "=Providers" #2
+shot build/headless-shots/audit_settings-s1.png
+density 2
+shot build/headless-shots/audit_settings-s2.png
+density 1
+dump "Settings"
+dump "Close"
+key escape
+wait-gone "Search settings"
+quit

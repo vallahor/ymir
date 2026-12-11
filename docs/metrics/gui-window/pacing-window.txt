@@ -1,0 +1,30 @@
+pacing sdl_window=2
+build=1 phase=background start_ms=31509135 previous_present=0 dirty=0
+build=2 phase=background start_ms=31509228 previous_present=1 dirty=28
+build=3 phase=background start_ms=31509303 previous_present=2 dirty=1
+build=4 phase=background start_ms=31509338 previous_present=3 dirty=1
+build=5 phase=background start_ms=31509377 previous_present=4 dirty=1
+build=6 phase=background start_ms=31509415 previous_present=5 dirty=1
+build=7 phase=background start_ms=31509454 previous_present=6 dirty=1
+build=8 phase=background start_ms=31509498 previous_present=7 dirty=1
+build=9 phase=background start_ms=31509537 previous_present=8 dirty=1
+build=10 phase=background start_ms=31509575 previous_present=9 dirty=1
+build=11 phase=background start_ms=31509613 previous_present=10 dirty=1
+build=12 phase=background start_ms=31509651 previous_present=11 dirty=1
+build=13 phase=background start_ms=31509688 previous_present=12 dirty=1
+build=14 phase=background start_ms=31509727 previous_present=13 dirty=1
+build=15 phase=background start_ms=31509765 previous_present=14 dirty=1
+build=16 phase=background start_ms=31509804 previous_present=15 dirty=1
+build=17 phase=background start_ms=31509842 previous_present=16 dirty=1
+build=18 phase=background start_ms=31509882 previous_present=17 dirty=1
+build=19 phase=background start_ms=31509921 previous_present=18 dirty=1
+hidden_ms=248 builds=0 presents=0 expose_pending=false
+build=20 phase=restored start_ms=31510199 previous_present=19 dirty=1
+build=21 phase=restored start_ms=31510237 previous_present=20 dirty=1
+build=22 phase=restored start_ms=31510277 previous_present=21 dirty=1
+build=23 phase=restored start_ms=31510315 previous_present=22 dirty=1
+build=24 phase=restored start_ms=31510356 previous_present=23 dirty=1
+build=25 phase=restored start_ms=31510394 previous_present=24 dirty=1
+build=26 phase=restored start_ms=31510428 previous_present=25 dirty=1
+build=27 phase=restored start_ms=31510463 previous_present=26 dirty=1
+background_frames=19 min_gap_ms=35 restore_ms=2 presents=27

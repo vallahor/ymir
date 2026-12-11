@@ -1,0 +1,31 @@
+# A native codemode run (P854 step 4): its result details keep the executed structure; the expanded row toggles
+# between it and the model's script. The details come as the native engine writes them (src/native_eval/executed.odin).
+include lib/start_turn.txt
+density 1
+size 1400 1200
+call start_turn "show the executed structure"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"nat1","name":"codemode","arguments":{"code":"local a = read{path=\"a.odin\"}\nlocal b = read{path=\"b.odin\"}\ntext(a, b)\nedit{path=\"a.odin\", old=\"x\", new=\"y\"}"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"nat1","toolName":"codemode","args":{"code":"local a = read{path=\"a.odin\"}\nlocal b = read{path=\"b.odin\"}\ntext(a, b)\nedit{path=\"a.odin\", old=\"x\", new=\"y\"}"}}
+# The server display for this script, from lua_display_wire.of_tool.
+agent {"type":"tool_execution_update","toolCallId":"nat1","toolName":"codemode","x-ymir/lua_display":{"version":1,"source":"local a = read{path=\"a.odin\"}\nlocal b = read{path=\"b.odin\"}\ntext(a, b)\nedit{path=\"a.odin\", old=\"x\", new=\"y\"}","text":"local a = read {\n  path = \"a.odin\"\n}\nlocal b = read {\n  path = \"b.odin\"\n}\ntext(a, b)\nedit {\n  path = \"a.odin\",\n  old = \"x\",\n  new = \"y\"\n}","map":[[15,0,1],[2,14,1],[3,15,0],[4,16,1],[2,19,1],[9,20,1],[17,28,1],[2,44,1],[3,45,0],[4,46,1],[2,49,1],[9,50,1],[18,58,1],[2,75,1],[3,76,0],[4,77,1],[2,80,1],[11,81,1],[2,91,0],[3,92,1],[2,94,1],[6,95,1],[2,100,0],[3,101,1],[2,103,1],[4,104,1],[2,107,1]],"colors":[[0,5,1],[8,9,18],[10,14,5],[15,16,4],[19,23,16],[24,25,18],[26,34,8],[35,36,4],[37,42,1],[45,46,18],[47,51,5],[52,53,4],[56,60,16],[61,62,18],[63,71,8],[72,73,4],[74,78,5],[78,79,14],[80,81,21],[83,84,14],[85,89,5],[90,91,4],[94,98,16],[99,100,18],[101,109,8],[109,110,21],[113,116,16],[117,118,18],[119,122,8],[122,123,21],[126,129,16],[130,131,18],[132,135,8],[136,137,4]]}}
+agent {"type":"tool_execution_end","toolCallId":"nat1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}],"details":{"engine":"native","executed":"-- executed structure (native engine): the statements as they ran, a blank line between groups\n-- a group: the statements whose calls started between two waits for a result (approximate start times)\n-- parallel: read a.odin, read b.odin\nlocal a = read{path=\"a.odin\"}\nlocal b = read{path=\"b.odin\"}\ntext(a, b)\n\nedit{path=\"a.odin\", old=\"x\", new=\"y\"}\n","calls":3}},"isError":false}
+call end_turn
+click "1 tool"
+click "local a = read"
+# the script, as the model wrote it
+wait "=Show as executed"
+expect "=text"
+expect-not "parallel:"
+dump "Show as executed"
+click "=Show as executed"
+# the executed structure: plain top-level Lua, a parallel comment before the group of the two reads
+wait "=Show the script"
+expect "parallel: read a.odin, read b.odin"
+# Scroll the unwrapped comment to its timing note.
+wheel "-- a group:" 0 2000
+expect "approximate"
+dump "parallel"
+click "=Show the script"
+wait "=Show as executed"
+expect-not "parallel:"

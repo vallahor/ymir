@@ -1,0 +1,50 @@
+# Diff panel: a drag over the rows' code selects text (no +/- nor numbers; removed lines too), a double click a word,
+# Cmd+C copies it, Esc drops it; the lines picked on the number column copy too; the right click menu's Copy; in
+# Split view a drag stays on its side.
+size 1400 900
+wait "Send a prompt to start"
+type "edit"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t2", "name": "edit", "arguments": {"path": "src/foo.odin"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "edit", "args": {"path": "src/foo.odin"}}
+agent {"type": "tool_execution_end", "toolCallId": "t2", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/foo.odin\n+++ b/src/foo.odin\n@@ -10,4 +10,4 @@\n alpha beta\n-\tgamma_old delta\n+\tgamma_new delta\n omega end\n"}}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+wait "a.txt" 5000
+click "=Changes"
+click "=All recorded edits"
+wait "foo.odin" 5000
+wait-gone "Uncommitted"
+drag 952 161 944 219
+key cmd+c
+expect-clip "=beta\n\tgamma_old delta\n\tgamma_new delta\nomega"
+dclick 959 199
+key cmd+c
+expect-clip "=gamma_new"
+key esc
+key cmd+c
+expect-clip "=gamma_new"
+drag 952 161 944 219
+click 984 161
+key cmd+c
+expect-clip "=gamma_new"
+drag 865 161 865 180
+key cmd+c
+expect-clip "=alpha beta\n\tgamma_old delta"
+drag 944 219 903 219
+rclick 914 219
+click "=Copy"
+expect-clip "=omega"
+click "<Columns_2>"
+drag 1213 199 1221 161
+key cmd+c
+expect-clip "=beta\n\tgamma_new delta\nomega"
+shot build/headless-shots/diff_copy-split.png 850 130 550 120
+drag 943 199 952 161
+key cmd+c
+expect-clip "=beta\n\tgamma_old delta\nomega"

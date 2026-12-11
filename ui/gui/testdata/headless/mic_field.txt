@@ -1,0 +1,33 @@
+# Dictation into the text field that has the focus (the helper played by `mic {json}`): with an ask's Other answer
+# focused, ⌘⇧D shows what is said at that field's caret (not in the composer) and the text lands there; the answer
+# carries it. With nothing focused it goes to the composer (mic.txt).
+size 1400 900
+wait "Send a prompt to start"
+type "go"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "ask_user", "args": {"questions": [{"question": "Pick one"}]}}
+# past the typing guard of "go"
+advance 1700
+agent {"type": "extension_ui_request", "id": "q1", "method": "select", "options": [], "title": "ymir.ask_user {\"questions\": [{\"question\": \"Which one?\", \"header\": \"Pick\", \"options\": [{\"label\": \"Alpha\"}, {\"label\": \"Bravo\"}], \"allow_other\": true}]}"}
+wait "Which one?"
+click "Other"
+type "pick "
+# a click on Mic keeps the focus in the field (other clicks on the composer card move it there); the shortcut stops it
+click "<Mic>"
+mic {"ev":"recording"}
+mic {"ev":"loaded"}
+mic {"ev":"partial","fixed":"the third.","live":"maybe"}
+# at the Other field's caret: the kept part with the typed text, the live part dim
+wait "=maybe"
+expect "=pick the third. "
+shot build/headless-shots/mic_field-field.png
+key cmd+shift+d
+key-up cmd+shift+d
+mic {"ev":"transcribing"}
+mic {"ev":"text","text":"the third. maybe"}
+wait "=pick the third. maybe"
+key enter
+agent-expect extension_ui_response 3000 "pick the third. maybe"
+quit

@@ -1,0 +1,9 @@
+frame pixel 320x200
+scissor_start 2,2 316x28
+rectangle 2,2 316x28 color=input radius=field tag=field
+text 8,8 24x16 role=ui color=text "hel"
+rectangle 32,8 16x16 color=text_selection radius=none
+text 32,8 16x16 role=ui color=text "lo"
+border 2,2 316x28 color=border kind=hairline radius=field width=1,1,1,1 tag=field
+scissor_end 0,0 0x0
+caret 32,8 1x16 shape=bar

@@ -1,0 +1,22 @@
+# ymir's own tools in the timeline: a verb from the action, an icon of what it does (send, timer…) and a title from
+# the arguments, never their JSON.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "ask"
+agent {"type":"tool_execution_start","toolCallId":"m1","toolName":"msg","args":{"to":"sup:/Users/x/.ymir/sessions/--p--/a.jsonl","action":"call","text":"T2 scope question. src/app_packs_job.odin holds the job"}}
+agent {"type":"tool_execution_end","toolCallId":"m1","toolName":"msg","result":{"content":[{"type":"text","text":"Call #56 sent to orchestrator; no answer yet."}]},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"w1","toolName":"wait","args":{"seconds":600.0,"arg":"56","for":"reply"}}
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
+wait "=Waiting for"
+expect "reply #56 · up to 10 min"
+expect "<Timer>"
+agent {"type":"tool_execution_end","toolCallId":"w1","toolName":"wait","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+call end_turn
+wait "=Asked"
+expect "orchestrator · T2 scope question."
+expect "<Send>"
+expect "=Waited for"
+expect-not "\"action\""
+shot build/headless-shots/ymir_tool_rows-ymir_tool_rows.png 260 60 900 300 scale 1
+quit

@@ -1,0 +1,63 @@
+# A finished subagent says how it ended: its reply's first line (or why it failed) on its notice row, its sidebar row and
+# its sidebar tooltip; finished tabs close. agent's death says why (exit code and
+# its last stderr line), in the toast and as a lasting timeline row.
+size 1780 900
+# Use full subagent titles, not font-dependent ellipses. Keep default-width geometry in the in-process tests.
+drag 260 300 640 300
+wait "Send a prompt to start"
+click "alpha one"
+wait 300
+type "split the work"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"acp_delegate","arguments":{"agent":"subagent","task":"Run the full test suite"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"acp_delegate","args":{"agent":"subagent","task":"Run the full test suite"}}
+agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"started"}],"details":{"kind":"delegate","runId":"del_vis2_0001","agent":"subagent","task":"Run the full test suite","status":"running"}},"isError":false}
+# running: it has a tab
+wait "=Unnamed subagent"
+# The execution brief is not a display title. Before a notice carries it,
+# neither the tab nor the two-line sidebar may leak the task.
+expect-not "Run the full test suite"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700002000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"w1","name":"acp_delegate_wait","arguments":{"runId":"del_vis2_0001"}}],"timestamp":1761700002000}}
+agent {"type":"tool_execution_start","toolCallId":"w1","toolName":"acp_delegate_wait","args":{"runId":"del_vis2_0001"}}
+agent {"type":"tool_execution_end","toolCallId":"w1","toolName":"acp_delegate_wait","result":{"content":[{"type":"text","text":"done"}],"details":{"kind":"delegate","runId":"del_vis2_0001","agent":"subagent","task":"Run the full test suite","status":"completed","durationMs":61000,"preview":"## All 12 tests pass\nDetails follow."}},"isError":false}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"[acp_delegate completed] **subagent** (runId `del_vis2_0001`, exit 0)\n\nTask: Run the full test suite\n\nFull result: `/tmp/none/del_vis2_0001.out`"}],"timestamp":1761700003000}}
+agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"[acp_delegate completed] **subagent** (runId `del_vis2_0001`, exit 0)\n\nTask: Run the full test suite\n\nFull result: `/tmp/none/del_vis2_0001.out`"}],"timestamp":1761700003000}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"[acp_delegate FAILED ⚠️] **reviewer** (runId `del_vis2_0002`, exit 143) (timed out: no output for 5m)\n\nTask: Review the parser\n\nOutput:\n~~~\nlast activity (full log: /tmp/none.log)\n~~~"}],"timestamp":1761700004000}}
+agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"[acp_delegate FAILED ⚠️] **reviewer** (runId `del_vis2_0002`, exit 143) (timed out: no output for 5m)\n\nTask: Review the parser\n\nOutput:\n~~~\nlast activity (full log: /tmp/none.log)\n~~~"}],"timestamp":1761700004000}}
+agent {"type":"agent_end","messages":[]}
+agent {"type":"agent_settled"}
+# the notice rows: the outcome after the run's name
+wait "— All 12 tests pass"
+expect "— timed out: no output for 5m"
+expect-not "last activity"
+# Wait for the asynchronous delegate result to reach the sidebar. One delegate
+# leaves one sidebar row, not a second Unnamed occurrence from a retained tab.
+wait "=Done" 4000
+expect "=Unnamed subagent"
+expect-not "=Unnamed subagent" #2
+expect "Run the full test suite"
+expect "— All 12 tests pass"
+# The notice already contains the result. The hover must add a second copy,
+# then remove it when the pointer leaves the sole remaining sidebar row.
+expect-not "All 12 tests pass" #2
+move "=Unnamed subagent" #1
+advance 1200
+expect "All 12 tests pass" #2
+move 800 700
+advance 1200
+expect "— All 12 tests pass"
+expect-not "All 12 tests pass" #2
+expect "=Unnamed subagent"
+expect-not "=Unnamed subagent" #2
+# agent dies: the code, not just "The agent exited" (the host's x-ymir/exit carries no stderr tail: the line is not shown)
+agent-exit 1 "Error: Cannot find module 'left-pad'\n    at Module._resolveFilename (node:internal:1)\n\nNode.js v22.3.0\n"
+wait "The agent exited with code 1"
+expect-not "Node.js v22"
+shot build/headless-shots/vis2_subagent_result-vis2_agent_exit.png 640 180 1140 700

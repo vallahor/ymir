@@ -1,0 +1,33 @@
+# The richer question panel: options grouped in sections, the recommended one marked (and preselected) with its why,
+# the lit option's preview, a question asked only after a given answer (show_if: the pool size only for Postgres),
+# a yes/no question, and "You decide": the answer leaves the choice to the agent.
+size 1400 1000
+wait "Send a prompt to start"
+type "go"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type":"extension_ui_request","id":"q1","method":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"question\":\"Which database?\",\"header\":\"Database\",\"recommendation\":\"One file, nothing to run\",\"options\":[{\"label\":\"SQLite\",\"section\":\"Embedded\",\"recommended\":true,\"description\":\"One file\",\"preview\":{\"kind\":\"code\",\"lang\":\"sql\",\"text\":\"CREATE TABLE notes (id INTEGER);\"}},{\"label\":\"DuckDB\",\"section\":\"Embedded\",\"description\":\"Columns\"},{\"label\":\"Postgres\",\"section\":\"Server\",\"description\":\"A server\"}]},{\"question\":\"Pool size?\",\"header\":\"Pool\",\"kind\":\"number\",\"min\":1,\"max\":16,\"step\":1,\"default\":4,\"unit\":\"conns\",\"show_if\":{\"question\":0,\"answers\":[\"Postgres\"]}},{\"question\":\"Ship it today?\",\"header\":\"Ship\",\"kind\":\"confirm\"}]}"}
+wait "Which database?"
+expect "=Embedded"
+expect "=Server"
+expect "=Recommended"
+expect "=CREATE TABLE notes (id INTEGER);" # the preview drawn through kit.Markdown
+# SQLite is preselected (recommended): Next skips the pool question (only for Postgres) to the yes/no one
+click "Next question"
+wait "Ship it today?"
+expect-not "Pool size?"
+click "=Previous"
+wait "Which database?"
+click "=Postgres"
+wait-gone "=CREATE TABLE notes (id INTEGER);" # Postgres has no preview: SQLite's is not shown for it
+click "Next question"
+wait "Pool size?"
+expect "=4 conns"
+click "=+"
+wait "=5 conns"
+click "Next question"
+wait "Ship it today?"
+click "You decide"
+agent-expect extension_ui_response 3000 "delegated"
+quit

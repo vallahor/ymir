@@ -1,0 +1,23 @@
+# Settings → Appearance → Spacing (docs/spacing.md): the slider scales every gap, each gap has its own stepper,
+# ↺ puts it back.
+wait "Send a prompt to start"
+click "<Oct_Gear>"
+click "=Appearance"
+wait "Reduce motion"
+# Theme controls extend Appearance before the font and spacing controls.
+wheel "Reduce motion" -38
+wait "=Spacing"
+expect "=100%"
+expect "Between tool rows"
+expect "Sidebar subagent rows"
+expect "=24 px"
+shot build/headless-shots/spacing-spacing.png
+# the slider: the knob dragged to the track's left end = the minimum; ↺ brings 100% back
+# The capped modal puts the track at x=453..613; the knob of 100% is near x=522.
+drag "=100%" x=522 "=100%" x=445
+expect "=25%"
+click "<Rotate_Ccw>"
+expect "=100%"
+# The workspace under the Settings modal draws <Plus> icons too: click the + of the row.
+click "=Above a sent message" x=1132
+expect "=9 px"

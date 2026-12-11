@@ -1,0 +1,9 @@
+# The Sessions header is as tall open as folded: what is under it does not move when it is clicked.
+size 1400 900
+wait "Send a prompt to start"
+wait "loose one"
+# Open: the header sits right under the search row.
+expect-gap "Search" "Sessions" 17
+click "Sessions"
+wait-gone "loose one"
+expect-gap "Search" "Sessions" 17

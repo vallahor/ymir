@@ -1,0 +1,63 @@
+# Text editing basics every text field must meet (ui.text_area; the composer's own inserts go through ui.field_insert):
+# typing, Backspace, cut, paste (small and big, which becomes a @pasted-text file) replace the selection; Cmd+Z undoes
+# a paste over a selection; copy / cut fill the clipboard. Then the same in another field (Settings search).
+size 1400 900
+wait "Send a prompt to start"
+# 1 typing over a selection
+type "alpha beta"
+key shift+alt+left
+type "GAMMA"
+wait "alpha GAMMA"
+# 2 backspace deletes the selection
+key shift+alt+left
+key backspace
+wait-gone "GAMMA"
+expect "alpha"
+# 3 cut
+key cmd+a
+key cmd+x
+wait-gone "alpha"
+expect-clip "=alpha "
+# 4 paste back, undo of a paste over a selection
+paste "one two"
+wait "one two"
+key cmd+a
+paste "three"
+wait "three"
+key cmd+z
+wait "one two"
+# 5 copy
+key cmd+a
+key cmd+c
+expect-clip "=one two"
+# 6 big paste over a selection, then undo brings the text back
+key cmd+a
+paste file src/main.odin # 200+ lines: a @pasted-text file
+wait-gone "one two"
+key cmd+z
+wait "one two"
+# 7 a word picked by double click, typed over
+key cmd+a
+key backspace
+type "red green blue"
+dclick "red green blue"
+wait 200
+key cmd+a
+type "solo"
+wait "solo"
+expect-not "green"
+# 8 another field: Settings search
+key cmd+,
+wait "Search settings"
+click "Search settings"
+type "theme"
+wait "theme"
+key cmd+a
+paste "font"
+wait "=font"
+key cmd+z
+wait "=theme"
+key cmd+a
+key backspace
+wait "Search settings"
+quit

@@ -1,0 +1,48 @@
+# The queue cannot take the chat: a queued message taller than 6 lines can be folded (Show less, it scrolls then), and the queue taller
+# than 35% of the timeline scrolls in a box kept at its end (layout_queue).
+size 1400 900
+wait "Send a prompt to start"
+type "start"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"start"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"start"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+# the queue past 35% of the timeline scrolls as a block
+paste "Long one\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nLONG_TAIL"
+key enter
+wait "Long one"
+expect "LONG_TAIL"
+# shown whole; Show less sits on the top border only (the box keeps the end in view: scroll up to it); it folds the
+# message to 6 lines, which scroll inside the bubble; Show more opens it again
+expect-not "=Show less"
+wheel "line 5" 400
+wait "=Show less"
+click "=Show less"
+wait-gone "LONG_TAIL"
+expect "line 5"
+wheel "line 5" -400
+wait "LONG_TAIL"
+click "=Show more"
+wait "=Show less"
+expect "Long one"
+paste "Second\nqueued\nmessage\nwith\nfive lines"
+key enter
+paste "Third queued message\nwith two lines"
+key enter
+paste "Fourth queued message"
+key enter
+wait "Show all 4 queued"
+click "Show all 4 queued"
+wait "Show fewer"
+# the box shows its end (the newest row), not its start
+expect "Show fewer"
+expect-not "Long one"
+shot build/headless-shots/queue_scroll-ymir_queue_box.png
+wheel "Fourth queued message" 2000
+wait "Long one"
+expect-not "Show fewer"

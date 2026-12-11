@@ -1,0 +1,11 @@
+# A newer project DB must not hide an existing subagent's transcript.
+size 1400 900
+wait "Write the lexer" 8000
+click "Write the lexer"
+wait "Tokens done, keywords next" 8000
+expect-not "Starting… its transcript shows once it writes"
+click "Main"
+wait "Write the lexer" 8000
+click "Write the lexer"
+wait "Tokens done, keywords next" 8000
+quit

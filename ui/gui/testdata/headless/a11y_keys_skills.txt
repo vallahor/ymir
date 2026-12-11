@@ -1,0 +1,16 @@
+# Smoke journey for keyboard navigation in the Skills popover (Left/Esc submenu close, loaded skill insert and Manage skills live in ui/app/popup_test.zig).
+size 1050 900
+wait "Send a prompt to start"
+agent {"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ymir-mode","source":"extension","description":"ymir security mode"},{"name":"skill:pdf","source":"skill","description":"Read PDF files","sourceInfo":{"path":"/tmp/skills/pdf/SKILL.md"}},{"name":"skill:odin","source":"skill","description":"Odin language help","sourceInfo":{"path":"/tmp/skills/odin/SKILL.md"}}]}}
+agent {"type":"message_start","message":{"role":"custom","customType":"ymir-skill","display":false,"content":"<skill name=\"odin\">","details":{"name":"odin","path":"/tmp/skills/odin/SKILL.md","pack":false}}}
+key cmd+k
+type "skills"
+wait "Actions"
+key enter
+wait "Manage skills…"
+key down right
+wait "=pdf"
+key enter
+wait "/skill:pdf"
+wait-gone "Manage skills…"
+quit

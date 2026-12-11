@@ -1,0 +1,38 @@
+# Settings → General, Projects and Subagents: the thinking value at three scopes (docs/design/thinking-levels.md).
+# General lists the values (adaptive its default); Projects and Subagents start with "Inherit (<value> from <scope>)",
+# the scope below them that gives the value.
+size 1400 1000
+wait "Send a prompt to start"
+click "<Oct_Gear>"
+wait "=Start at"
+wheel "=Start at" -5
+settle
+wait "=Thinking"
+wheel "=Thinking" -5
+settle
+wait "=adaptive (default)"
+click "=adaptive (default)"
+wait "=xhigh"
+click "=high"
+settle
+expect-not "=adaptive (default)"
+click "=Projects"
+wait "=Inherit (high from General)"
+click "=Inherit (high from General)"
+wait "=xhigh"
+click "=low"
+settle
+expect-not "=Inherit (high from General)"
+click "=Subagents"
+wait "=Subagent review"
+wheel "=Subagent review" -12
+settle
+wait "=Subagents' thinking"
+expect "=Inherit (low from Project)"
+click "=Inherit (low from Project)"
+wait "=xhigh"
+click "=xhigh"
+settle
+expect-not "=Inherit (low from Project)"
+expect "=xhigh"
+quit

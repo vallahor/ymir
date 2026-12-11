@@ -1,0 +1,45 @@
+# The "New since HH:MM — N turns · M files changed · K failed" divider (P2): alpha one works in the background while
+# beta one is on screen; back on alpha one the divider sits above the first item that came meanwhile, scrolled into
+# view. Scrolled past, it goes (the view does not jump); nothing new while away: no divider. Fixture: vis3_new.sh.
+size 1200 800
+wait "Send a prompt to start"
+click "alpha one"
+wait 300
+click "beta one"
+wait 300
+agent-bg aaa {"type":"agent_start"}
+agent-bg aaa {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"tidy the build"}],"timestamp":1761700001000}}
+agent-bg aaa {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"tidy the build"}],"timestamp":1761700001000}}
+agent-bg aaa {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700002000}}
+agent-bg aaa {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"write","arguments":{"path":"c.go","content":"x"}}],"timestamp":1761700002000}}
+agent-bg aaa {"type":"tool_execution_start","toolCallId":"t1","toolName":"write","args":{"path":"c.go","content":"x"}}
+agent-bg aaa {"type":"tool_execution_end","toolCallId":"t1","toolName":"write","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+agent-bg aaa {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700003000}}
+agent-bg aaa {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t2","name":"bash","arguments":{"command":"make"}}],"timestamp":1761700003000}}
+agent-bg aaa {"type":"tool_execution_start","toolCallId":"t2","toolName":"bash","args":{"command":"make"}}
+agent-bg aaa {"type":"tool_execution_end","toolCallId":"t2","toolName":"bash","result":{"content":[{"type":"text","text":"error"}]},"isError":true}
+agent-bg aaa {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700006000}}
+agent-bg aaa {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Line 1 of the long answer.\n\nLine 2 of the long answer.\n\nLine 3 of the long answer.\n\nLine 4 of the long answer.\n\nLine 5 of the long answer.\n\nLine 6 of the long answer.\n\nLine 7 of the long answer.\n\nLine 8 of the long answer.\n\nLine 9 of the long answer.\n\nLine 10 of the long answer.\n\nLine 11 of the long answer.\n\nLine 12 of the long answer.\n\nLine 13 of the long answer.\n\nLine 14 of the long answer.\n\nLine 15 of the long answer.\n\nLine 16 of the long answer.\n\nLine 17 of the long answer.\n\nLine 18 of the long answer.\n\nLine 19 of the long answer.\n\nLine 20 of the long answer.\n\nLine 21 of the long answer.\n\nLine 22 of the long answer.\n\nLine 23 of the long answer.\n\nLine 24 of the long answer.\n\nLine 25 of the long answer.\n\nLine 26 of the long answer.\n\nLine 27 of the long answer.\n\nLine 28 of the long answer.\n\nLine 29 of the long answer.\n\nLine 30 of the long answer.\n\nLine 31 of the long answer.\n\nLine 32 of the long answer.\n\nLine 33 of the long answer.\n\nLine 34 of the long answer.\n\nLine 35 of the long answer.\n\nLine 36 of the long answer.\n\nLine 37 of the long answer.\n\nLine 38 of the long answer.\n\nLine 39 of the long answer.\n\nLine 40 of the long answer.\n\nLine 41 of the long answer.\n\nLine 42 of the long answer.\n\nLine 43 of the long answer.\n\nLine 44 of the long answer.\n\nLine 45 of the long answer.\n\nLine 46 of the long answer.\n\nLine 47 of the long answer.\n\nLine 48 of the long answer.\n\nLine 49 of the long answer.\n\nLine 50 of the long answer.\n\nLine 51 of the long answer.\n\nLine 52 of the long answer.\n\nLine 53 of the long answer.\n\nLine 54 of the long answer.\n\nLine 55 of the long answer.\n\nLine 56 of the long answer.\n\nLine 57 of the long answer.\n\nLine 58 of the long answer.\n\nLine 59 of the long answer.\n\nLine 60 of the long answer."}],"timestamp":1761700006000}}
+agent-bg aaa {"type":"agent_end"}
+agent-bg aaa {"type":"agent_settled"}
+expect-not "New since"
+click "alpha one"
+wait "New since"
+expect "1 turn · 1 file changed"
+expect "· 1 failed"
+expect "tidy the build"
+shot build/headless-shots/vis3_new-vis3_new.png 260 40 940 400
+# scrolled past: gone, and what is on screen stays where it is
+wheel "Line 3 of" -4
+wait 300
+expect "Line 12 of"
+expect-not "New since"
+wheel "Line 12 of" 100
+wait 300
+expect-not "New since"
+# away and back with nothing new: no divider
+click "beta one"
+wait 300
+click "alpha one"
+wait 300
+expect-not "New since"

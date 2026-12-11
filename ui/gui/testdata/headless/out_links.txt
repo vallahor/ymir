@@ -1,0 +1,42 @@
+# Links in a tool output: under Cmd a URL or an existing path[:line] is underlined (pointer cursor) and Cmd+click opens
+# it like a Markdown link (a file the session changed: the Changes panel at it; a URL: the browser, printed here as
+# "open https://…"); a plain click still selects. Needs a.txt in the project (tools/headless_check.sh's folder has it).
+size 1400 900
+include lib/start_turn.txt
+call start_turn "build it"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"edit","arguments":{"path":"a.txt"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"a.txt"}}
+agent {"type":"tool_execution_end","toolCallId":"t1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,2 @@\n a\n+patched by the agent\n"}},"isError":false}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700002000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t2","name":"bash","arguments":{"command":"make"}}],"timestamp":1761700002000}}
+agent {"type":"tool_execution_start","toolCallId":"t2","toolName":"bash","args":{"command":"make"}}
+agent {"type":"tool_execution_end","toolCallId":"t2","toolName":"bash","result":{"content":[{"type":"text","text":"building\na.txt:2:\nsee https://example.com/w/A_(b)).\nmissing.txt:3:\ndone"}]},"isError":true}
+call end_turn
+click "<Panel_Right>"
+wait 300
+expect-not "=Diff"
+click "=make"
+wait "=a.txt:2:"
+# a plain click selects (no panel)
+click "=a.txt:2:"
+wait 300
+expect-not "=Diff"
+# Cmd over a path that does not exist: nothing to open
+hold cmd
+move "=missing.txt:3:"
+click "=missing.txt:3:" cmd
+wait 300
+expect-not "=Diff"
+# Cmd over the changed file's path:line: underlined, a click opens the Changes panel at it
+move "=a.txt:2:"
+shot build/headless-shots/out_links-out_links_1.png 260 0 900 600
+click "=a.txt:2:" cmd
+wait "=Diff"
+wait "patched by the agent"
+# a URL: its balanced ')' kept, the extra ')' and the '.' left out; prints "open https://example.com/w/A_(b)"
+move "see https://example.com/w/A_(b))."
+shot build/headless-shots/out_links-out_links_2.png 260 0 900 600
+click "see https://example.com/w/A_(b))." cmd
+hold
+wait 300

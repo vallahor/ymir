@@ -1,0 +1,56 @@
+# Cmd+K actions for what was mouse only (02-uiux P4): Manage skills…, Settings: <page>, Toggle
+# Changes panel, Copy session path, Compact context. a11y_keys_palette.sh: sidebar_menus.sh's projects.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+k
+type "manage skills"
+wait "Actions"
+key enter
+wait "Install skills"
+key esc
+wait-gone "Install skills"
+# a Settings page: Settings opens on it
+key cmd+k
+type "settings: appearance"
+wait "Actions"
+key enter
+# Theme controls extend Appearance; scroll to the font controls.
+wheel "Reduce motion" -8
+wait "Interface font size"
+expect "Reduce motion"
+key esc
+wait-gone "Interface font size"
+# the Diff panel: hidden, then shown again
+expect "No recorded patches."
+key cmd+k
+type "toggle diff"
+wait "Actions"
+key enter
+wait-gone "No recorded patches."
+key cmd+k
+type "toggle diff"
+wait "Actions"
+key enter
+wait "No recorded patches."
+# no session file yet: no Copy session path
+key cmd+k
+type "copy session path"
+wait 300
+expect-not "Actions"
+key esc
+# a session: its file to the clipboard; Compact context asks agent
+click "alpha one"
+agent-expect get_messages 3000
+wait-session aaa 3000
+wait 300
+key cmd+k
+type "copy session path"
+wait "Actions"
+key enter
+expect-clip "aaa"
+key cmd+k
+type "compact context"
+wait "Actions"
+key enter
+agent-expect compact
+quit

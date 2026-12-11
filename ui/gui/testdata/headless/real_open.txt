@@ -1,0 +1,10 @@
+# real
+# The real agents on the app folder's ymir-server (tools/headless_check.sh: YMIR_HEADLESS_REAL=1, model fake/m on
+# tools/fake_provider with the ARGS of the "# real" line; YMIR_HEADLESS_APP picks the app folder).
+# Open: New session opens a session on the server; its model is fake/m.
+wait "=Start chat"
+key cmd+shift+n
+key-up cmd+shift+n
+wait "Send a prompt to start" 20000
+wait "=m ▾" 20000
+expect-not "The agent exited"

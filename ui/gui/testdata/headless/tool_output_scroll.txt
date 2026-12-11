@@ -1,0 +1,33 @@
+# The Script owns this output, but its last nested call lays out the visible lines.
+include lib/start_turn.txt
+density 1
+size 1400 900
+call start_turn "show matches"
+agent {"type":"tool_execution_start","toolCallId":"p","toolName":"codemode","args":{"code":"text(grep{pattern='match'})"}}
+agent {"type":"tool_execution_start","toolCallId":"p/1","parentToolCallId":"p","toolName":"grep","args":{"pattern":"match"}}
+agent {"type":"tool_execution_end","toolCallId":"p/1","parentToolCallId":"p","toolName":"grep","result":{"content":[{"type":"text","text":"matches found"}]},"isError":false}
+agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","result":{"content":[{"type":"text","text":"match 01\nmatch 02\nmatch 03\nmatch 04\nmatch 05\nmatch 06\nmatch 07\nmatch 08\nmatch 09\nmatch 10\nmatch 11\nmatch 12\nmatch 13\nmatch 14\nmatch 15\nmatch 16\nmatch 17\nmatch 18\nmatch 19\nmatch 20\nmatch 21\nmatch 22"}]},"isError":false}
+call end_turn
+click "1 tool"
+click "=Script"
+wait "=match 22"
+move "=match 15"
+expect "=match 07"
+expect-not "=match 06"
+shot build/headless-shots/tool_output_scroll-bottom-s1.png
+density 2
+move "=match 15"
+shot build/headless-shots/tool_output_scroll-bottom-s2.png
+density 1
+wheel "=match 15" 6
+expect "=match 01"
+expect "=match 16"
+expect-not "=match 17"
+shot build/headless-shots/tool_output_scroll-top-s1.png
+density 2
+move "=match 15"
+shot build/headless-shots/tool_output_scroll-top-s2.png
+density 1
+wheel "=match 12" -6
+expect "=match 22"
+expect-not "=match 06"

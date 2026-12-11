@@ -1,0 +1,39 @@
+# An image whose chip was deleted from the composer stays gone when another session is opened and this one again
+# (asked: "I delete the image, but every time I switch sessions and come back it shows up as pasted"). Its image stayed
+# in the composer's list until the next add, so the saved composer kept it and the session brought it back.
+# Fixture draft_image_deleted.sh (as view_keep.sh).
+size 1400 900
+wait "Send a prompt to start"
+wait "alpha one"
+click "alpha one"
+agent-expect get_messages 3000
+wait "a-40 done."
+idle 5000
+type "keep this"
+drop testdata/headless/dot.png
+wait "dot.png"
+# saved with its image (the state is written a moment after a change)
+wait 1500
+key backspace
+key backspace
+wait-gone "dot.png"
+wait 1500
+click "beta one"
+wait "b-40 done."
+idle 5000
+click "alpha one"
+wait "a-40 done."
+idle 5000
+wait "keep this"
+settle
+expect-not "dot.png"
+# an image still in the text comes back
+drop testdata/headless/dot.png
+wait "dot.png"
+click "beta one"
+wait "b-40 done."
+idle 5000
+expect-not "dot.png"
+click "alpha one"
+wait "dot.png"
+quit

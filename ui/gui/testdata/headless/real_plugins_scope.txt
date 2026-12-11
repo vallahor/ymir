@@ -1,0 +1,21 @@
+# real --text PONG
+# Settings > Plugins on the real host (the fixture installs examples/plugins/custom_wire_lua):
+# each click makes its x-ymir/plugin/set call, and the row shows the host's new list. "All
+# projects" trusts and enables for every working tree; "This project" then disables here only.
+size 1400 1000
+wait "Main"
+key cmd+,
+click "=Plugins"
+wait "=custom-wire-lua"
+expect "=0.1.0 · lua · server · not trusted"
+expect "=This project"
+click "=All projects"
+click "=Trust"
+wait "=0.1.0 · lua · server · disabled"
+# the enable switch at the row's right end
+click "=custom-wire-lua" x=1136
+wait "=0.1.0 · lua · server · not active"
+click "=This project"
+click "=custom-wire-lua" x=1136
+wait "=0.1.0 · lua · server · disabled"
+quit

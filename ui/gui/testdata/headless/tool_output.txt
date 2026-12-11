@@ -1,0 +1,36 @@
+# Tool output: an expanded tool row has Copy (the text without escapes) and, when taller than its box, Show all / Show less.
+size 1400 900
+wait "Send a prompt to start"
+type "list"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "list"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "list"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "seq-out"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "seq-out"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "\u001b[32moutput line 1\noutput line 2\noutput line 3\noutput line 4\noutput line 5\noutput line 6\noutput line 7\noutput line 8\noutput line 9\noutput line 10\noutput line 11\noutput line 12\noutput line 13\noutput line 14\noutput line 15\noutput line 16\noutput line 17\noutput line 18\noutput line 19\noutput line 20\noutput line 21\noutput line 22\noutput line 23\noutput line 24\noutput line 25\noutput line 26\noutput line 27\noutput line 28\noutput line 29\noutput line 30\noutput line 31\noutput line 32\noutput line 33\noutput line 34\noutput line 35\noutput line 36\noutput line 37\noutput line 38\noutput line 39\noutput line 40\noutput line 41\noutput line 42\noutput line 43\noutput line 44\noutput line 45\noutput line 46\noutput line 47\noutput line 48\noutput line 49\noutput line 50\noutput line 51\noutput line 52\noutput line 53\noutput line 54\noutput line 55\noutput line 56\noutput line 57\noutput line 58\noutput line 59\noutput line 60\u001b[0m"}]}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+expect-not "seq-out"
+click "1 tools"
+click "seq-out"
+expect "output line 60"
+expect-not "=output line 35"
+expect "Show all"
+expect "=Copy"
+shot build/headless-shots/tool_output-tool_output_1.png 260 0 720 900
+click "Show all"
+wait "Show less"
+expect "=output line 35"
+expect "=output line 60"
+click "=Copy"
+expect "Copied"
+advance 3000 # the toast runs out
+wait-gone "Copied" 3000
+expect "=Copy"
+click "Show less"
+wait "Show all"
+expect-not "=output line 35"
+shot build/headless-shots/tool_output-tool_output_2.png 260 0 720 900

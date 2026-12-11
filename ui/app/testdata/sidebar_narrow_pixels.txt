@@ -1,0 +1,64 @@
+frame pixel 700x200
+rectangle 0,0 700x200 color=tab_bar radius=none tag=app
+rectangle 2,2 696x30 color=title_bar radius=none tag=title
+scissor_start 292.5,5 98x24
+text 296.5,9 88x16 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 394.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 651,7 20x20 color=selection radius=inner tag=toggle_side
+text 653,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 60x166
+rectangle 2,34 60x164 color=surface radius=card
+rectangle 14,46 42x32 color=title_bar radius=round tag=side_search
+text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
+text 61,55 14x14 role=ui color=muted "◉" icon=eye
+text 83,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 105,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 44x70
+rectangle 10,84 44x98 color=background radius=card
+text 33,92 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,99 0x0
+scissor_end 0,0 0x0
+rectangle 14,116 36x30 color=selection radius=round tag=session_1
+text 33,124 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,131 0x0
+scissor_end 0,0 0x0
+text 33,156 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,163 0x0
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 13,169 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 37,169 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+scissor_end 0,0 0x0
+scissor_start 64,32 634x166
+rectangle 64,32 634x32 color=tab_bar radius=none tag=center_tabs
+rectangle 64,34 48x30 color=tab_active radius=round tag=main_tab
+text 74,41.5 28x14 role=small color=text "Main"
+text 118,41.5 14x14 role=ui color=muted "+" icon=plus
+rectangle 64,64 634x134 color=background radius=card
+composer_hill 365,72 32x18
+text 374,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 72,90 618x96
+rectangle 72,90 618x96 color=input radius=pill tag=prompt_card
+scissor_start 78,94 606x56
+scissor_end 0,0 0x0
+scissor_start 72,150 618x36
+scissor_start 80,150 28x28
+text 86,156 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 540,150 74x28
+text 548,157 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 615,150 28x28
+text 621,156 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 654,150 28x28
+rectangle 654,150 28x28 color=off radius=pill tag=send
+text 660,156 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 72,90 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0

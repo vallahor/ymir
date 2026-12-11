@@ -1,0 +1,60 @@
+# Clean up finished subagents (subagents_sweep, 1 s here): each finished subagent leaves the sidebar 1 s after it ended, even
+# while another is at work; the one on screen stays until it is left. Legacy delegates without display metadata use Unnamed chrome.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+wait-session "aaa" 3000
+type "split the work"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"acp_delegate","arguments":{"agent":"subagent","task":"Run the full test suite"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"acp_delegate","args":{"agent":"subagent","task":"Run the full test suite"}}
+agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"x"}],"details":{"kind":"delegate","runId":"del_cleanup_1","agent":"subagent","task":"Run the full test suite","status":"running"}},"isError":false}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d2","name":"acp_delegate","arguments":{"agent":"subagent","task":"Lint every package"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d2","toolName":"acp_delegate","args":{"agent":"subagent","task":"Lint every package"}}
+agent {"type":"tool_execution_end","toolCallId":"d2","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"x"}],"details":{"kind":"delegate","runId":"del_cleanup_2","agent":"subagent","task":"Lint every package","status":"running"}},"isError":false}
+# Both legacy delegates have safe Unnamed tabs and sidebar rows. Their distinct
+# tasks remain in tool content, not in human-facing tab titles.
+drag 260 300 480 300
+wait "=Unnamed subagent"
+expect "=Unnamed subagent" #4
+click "2 tools"
+expect "Run the full test suite"
+expect "Lint every package"
+drag 480 300 260 300
+# the first ends: it goes 1 s later though the second is at work
+agent {"type":"tool_execution_end","toolCallId":"wd1","toolName":"acp_delegate_wait","result":{"content":[{"type":"text","text":"done"}],"details":{"kind":"delegate","runId":"del_cleanup_1","agent":"subagent","task":"Run the full test suite","status":"completed","durationMs":1000,"preview":"tests pass"}},"isError":false}
+drag 260 300 480 300
+advance 1800
+# First run is gone: only the second run's tab and sidebar row remain.
+expect "=Unnamed subagent" #2
+expect-not "=Unnamed subagent" #3
+drag 480 300 260 300
+expect "Lint every package"
+# Topmost Unnamed is now uniquely the second run's tab, not a task match.
+click "=Unnamed subagent" #1
+settle
+agent {"type":"tool_execution_end","toolCallId":"wd2","toolName":"acp_delegate_wait","result":{"content":[{"type":"text","text":"done"}],"details":{"kind":"delegate","runId":"del_cleanup_2","agent":"subagent","task":"Lint every package","status":"completed","durationMs":1000,"preview":"lint clean"}},"isError":false}
+wait "=Unnamed subagent"
+move "=Unnamed subagent" #3
+advance 1500
+wait "lint clean" 3000
+move 800 700
+advance 1800
+expect "=Unnamed subagent" #2
+# Back to Main: the selected finished run can now leave the sidebar and tab.
+click "=Main"
+wait-gone "=Unnamed subagent" 4000
+expect "4 tools"
+# Four distinct calls remain: delegations d1/d2 and result-only waits wd1/wd2.
+# Explicit expansion retains the delegation history after sidebar dismissal.
+# This group retains its expanded state from the two-call check above.
+expect "Run the full test suite"
+expect "Lint every package"
+quit

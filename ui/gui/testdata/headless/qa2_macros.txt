@@ -1,0 +1,16 @@
+# Script macros: def / call with arguments, include of a shared file (relative to the script), nested calls.
+include lib/start_turn.txt
+def answer
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"$1"}}
+end
+def answer_twice
+call answer "$1 "
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"$2"}}
+end
+call start_turn "macro prompt"
+expect "macro prompt"
+call answer_twice "first part" "second part"
+wait "first part second part"
+call end_turn
+wait-gone "Working for"

@@ -1,0 +1,18 @@
+# ymir's own agent summarizes its context by itself: its two sizes (Summarize at / Keep) are in Settings → Context;
+# A pick is kept.
+size 1400 1800
+wait "Main"
+click "<Oct_Gear>"
+click "=Context"
+wait "=Context summary"
+wheel "=Context summary" -20
+wait "=Summarize at"
+expect "=Keep"
+expect-not "=Fold at"
+expect-not "=Down to"
+click "=≤ 180K"
+wait "=200K"
+click "=200K"
+wait-gone "=≤ 180K (default)"
+expect "=200K"
+quit

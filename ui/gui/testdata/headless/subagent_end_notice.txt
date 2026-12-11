@@ -1,0 +1,11 @@
+# A subagent-end notice with a multi-line markdown body: a Small line each, the body wrapped at the
+# drawn column, 3 lines then "Show more", the header ellipsized with the time at its end.
+size 1400 900
+wait "Send a prompt to start"
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir_subagent completed] **lane-an-notice-layout-with-a-long-name** (runId \u0060yw_0123456789abcdef\u0060, agent subagent)\n**What I found**\n- The notice body wraps at a width that differs from the drawn column, so long bullet lines run past the right edge of the chat.\n- Each line takes the action line height, not the Small line height.\n\n**What I changed**\n- Nothing yet.\nHidden final line","timestamp":1761700005000}}
+wait "Show more"
+expect-not "Hidden final line"
+expect "lane-an-notice-layout-with-a-long-name · Subagent ended · "
+shot build/headless-shots/subagent_end_notice.png 260 60 800 160 scale 1
+quit

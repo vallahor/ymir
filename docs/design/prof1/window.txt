@@ -1,0 +1,39 @@
+target=window mode=fast logical=960x540 gpu_ns=na hardware_draws=na reason=no_matched_Metal_command_buffer
+action=session_switch aid=1 phase=action req=0 id=0 turn=0 slot=0 awake_ns=397781065418416 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=session_switch aid=1 phase=request req=1 id=1 turn=0 slot=0 awake_ns=397781065418458 wall_ns=19708 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=session_switch aid=1 phase=frame req=1 id=1 turn=0 slot=0 awake_ns=397781065481958 wall_ns=8410042 thread_cpu_ns=797750 sdl_calls=164 upload_bytes=0
+action=input aid=4 phase=action req=0 id=0 turn=0 slot=0 awake_ns=397781073892333 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=frame req=0 id=2 turn=0 slot=0 awake_ns=397781073893291 wall_ns=7191334 thread_cpu_ns=1350250 sdl_calls=360 upload_bytes=3456
+action=input aid=4 phase=db req=2 id=1 turn=16810805683680057158 slot=0 awake_ns=397781081104791 wall_ns=104542 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=turn_start req=2 id=1 turn=16810805683680057158 slot=0 awake_ns=397781081209333 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=2 turn=16810805683680057158 slot=0 awake_ns=397781081211500 wall_ns=32208 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=3 turn=16810805683680057158 slot=16106489065925128446 awake_ns=397781081244625 wall_ns=83125 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=4 turn=16810805683680057158 slot=16106489065925128446 awake_ns=397781081328458 wall_ns=54333 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=request req=2 id=2 turn=0 slot=0 awake_ns=397781081088541 wall_ns=295500 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=5 turn=16810805683680057158 slot=11748419904544030576 awake_ns=397781081391250 wall_ns=120750 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=6 turn=16810805683680057158 slot=11748419904544030576 awake_ns=397781081522958 wall_ns=112125 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=7 turn=16810805683680057158 slot=12628098864209049870 awake_ns=397781081639208 wall_ns=45667 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=tool_start req=2 id=7 turn=16810805683680057158 slot=12628098864209049870 awake_ns=397781081684875 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=8 turn=16810805683680057158 slot=12628098864209049870 awake_ns=397781081690541 wall_ns=33792 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=tool_end req=2 id=8 turn=16810805683680057158 slot=12628098864209049870 awake_ns=397781081724333 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=9 turn=16810805683680057158 slot=5039201948526928074 awake_ns=397781081725291 wall_ns=54709 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=10 turn=16810805683680057158 slot=5039201948526928074 awake_ns=397781081781333 wall_ns=33625 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=db req=2 id=11 turn=16810805683680057158 slot=0 awake_ns=397781081816333 wall_ns=21708 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=turn_end req=2 id=11 turn=16810805683680057158 slot=0 awake_ns=397781081838041 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=input aid=4 phase=frame req=2 id=3 turn=0 slot=0 awake_ns=397781081899250 wall_ns=7662208 thread_cpu_ns=4208125 sdl_calls=626 upload_bytes=45400
+action=tool_row_open aid=23 phase=action req=0 id=0 turn=16810805683680057158 slot=12628098864209049870 awake_ns=397781089561791 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=tool_row_open aid=23 phase=frame req=0 id=4 turn=0 slot=0 awake_ns=397781089564958 wall_ns=8327542 thread_cpu_ns=3615083 sdl_calls=948 upload_bytes=239248
+action=scroll aid=25 phase=action req=0 id=0 turn=0 slot=0 awake_ns=397781097892791 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=scroll aid=25 phase=frame req=0 id=5 turn=0 slot=0 awake_ns=397781097894875 wall_ns=8314500 thread_cpu_ns=1163125 sdl_calls=588 upload_bytes=7980
+action=scroll aid=25 phase=frame req=0 id=6 turn=0 slot=0 awake_ns=397781106209708 wall_ns=9026875 thread_cpu_ns=399250 sdl_calls=1 upload_bytes=0
+action=changes aid=28 phase=action req=0 id=0 turn=0 slot=0 awake_ns=397781115237250 wall_ns=0 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=changes aid=28 phase=diff req=3 id=3 turn=0 slot=0 awake_ns=397781115246333 wall_ns=9432000 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=changes aid=28 phase=request req=3 id=3 turn=0 slot=0 awake_ns=397781115237375 wall_ns=9441708 thread_cpu_ns=0 sdl_calls=0 upload_bytes=0
+action=changes aid=28 phase=frame req=3 id=7 turn=0 slot=0 awake_ns=397781124690291 wall_ns=2537417 thread_cpu_ns=2433417 sdl_calls=1300 upload_bytes=55640
+n=31 drops=0 unmatched=0
+batch=0 on=false warm_n=30 wall_ns_p50=8034000 p95=9444792 max=9465084
+batch=0 on=true warm_n=30 wall_ns_p50=8025542 p95=9542500 max=9584459
+batch=1 on=true warm_n=30 wall_ns_p50=7974917 p95=9408458 max=9439042
+batch=1 on=false warm_n=30 wall_ns_p50=7947250 p95=9429333 max=9592500
+batch=2 on=false warm_n=30 wall_ns_p50=8039875 p95=13947709 max=14067250
+batch=2 on=true warm_n=30 wall_ns_p50=8006042 p95=9511125 max=9548416

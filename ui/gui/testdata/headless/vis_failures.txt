@@ -1,0 +1,52 @@
+# Failures stay readable: a failed edit / read reads "Failed to edit", not "Edited"; a finished turn's "Show Work"
+# fold says how many tool calls failed in the work it hides; an aborted run ends with "Interrupted", an answer cut
+# at the output limit with "Cut off…"; a run error is a notice in the danger colour.
+size 1400 900
+wait "Send a prompt to start"
+type "fix the parser"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"fix the parser"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"e1","name":"edit","arguments":{"path":"src/parser.odin","edits":[{"old":"x","new":"y"}]}},{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/gone.odin"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"e1","toolName":"edit","args":{"path":"src/parser.odin","edits":[{"old":"x","new":"y"}]}}
+agent {"type":"tool_execution_end","toolCallId":"e1","toolName":"edit","result":{"content":[{"type":"text","text":"Could not find the exact text in src/parser.odin"}]},"isError":true}
+agent {"type":"tool_execution_start","toolCallId":"r1","toolName":"read","args":{"path":"src/gone.odin"}}
+agent {"type":"tool_execution_end","toolCallId":"r1","toolName":"read","result":{"content":[{"type":"text","text":"ENOENT"}]},"isError":true}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700009000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"I could not apply the change."}],"stopReason":"stop","timestamp":1761700009000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+# The existing numerical compact summary now has an explicit Show/Hide affordance.
+expect "Show Work"
+# Actionable failures stay visible without expanding routine activity.
+wait "Failed to edit"
+expect "Failed to read"
+shot build/headless-shots/vis_failures-vis_failures.png 260 60 600 300
+type "go on"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"go on"}],"timestamp":1761700010000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"go on"}],"timestamp":1761700010000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700011000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Deploying now, this will take"}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Deploying now, this will take"}],"stopReason":"aborted","timestamp":1761700011000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled","aborted":true}
+wait "Interrupted"
+type "write the report"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"write the report"}],"timestamp":1761700020000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"write the report"}],"timestamp":1761700020000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700021000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Section 1 of 9: the lexer"}],"stopReason":"length","timestamp":1761700021000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "Cut off: the model reached its output limit"
+shot build/headless-shots/vis_failures-vis_stops.png 260 60 600 500

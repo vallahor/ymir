@@ -1,0 +1,38 @@
+# 02-uiux P7: Settings → Appearance → Reduce motion (off headless: macOS's setting is not read there). On, the running
+# tool's verb is drawn once (no shimmer band: `dump Running` lists it once, not once per slice) and the working dot is
+# steady; the rail's jump to a message is instant (rail.txt has the animated one).
+size 1400 900
+wait "Send a prompt to start"
+click "<Oct_Gear>"
+click "=Appearance"
+wait "Reduce motion"
+expect "No shimmer on running work"
+# the toggle at the row's right end
+click "=Reduce motion" x=813
+wait 200
+shot build/headless-shots/a11y_motion-a11y_motion_settings.png 280 560 560 140
+click "=Close (Esc)"
+wait "Send a prompt to start"
+# Settings does not restore composer focus. Click its text body at this fixed size.
+click 550 820
+type "check it"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"check it"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"check it"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"sleep 5"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"sleep 5"}}
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+expect "· 1 running"
+expect-not "sleep 5"
+# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
+click "Work · 1 tool"
+wait "sleep 5"
+dump Running
+shot build/headless-shots/a11y_motion-a11y_motion_working.png 260 120 500 100 scale 2
+agent {"type":"tool_execution_end","toolCallId":"t1","toolName":"bash","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait-gone "=Running"

@@ -1,0 +1,19 @@
+# A1-07: Stop keeps the streamed text; an "Interrupted" notice row shows under it; the user's own
+# stop shows no toast.
+# reference: src/agent/adapter.odin:487 (no message error notice for stopReason aborted), :498,
+# :132 and :189 (run_settled adds the marker "Interrupted" as a System item)
+include lib/start_turn.txt
+call start_turn "go"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"word word "}}
+wait "word word"
+click "<Square>"
+agent-expect clear_queue
+agent-expect abort
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"word word "}],"stopReason":"aborted","timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled","aborted":true}
+wait "Interrupted"
+expect "word word"
+# one exact "Interrupted": the timeline mark, not also an error toast
+expect-not "=Interrupted" #2

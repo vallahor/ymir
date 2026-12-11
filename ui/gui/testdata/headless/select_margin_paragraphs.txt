@@ -1,0 +1,17 @@
+# Drag from the left outer margin across two paragraphs to the right margin; Cmd+C copies both.
+size 1600 900
+wait "Send a prompt to start"
+type "explain"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"explain"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"explain"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"First margin paragraph.\n\nSecond margin paragraph."}],"timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "Second margin paragraph."
+drag "First margin paragraph." x=270 "Second margin paragraph." x=1040
+key cmd+c
+expect-clip "=First margin paragraph.\n\nSecond margin paragraph."

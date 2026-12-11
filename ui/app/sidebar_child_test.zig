@@ -1,0 +1,2595 @@
+//! Exercise the row controls with pointer input, and read subagent events on the normal link.
+const std = @import("std");
+const ymui = @import("ymui");
+const client = @import("ymir_client");
+const link = @import("link.zig");
+const read_host_ready = @import("link_test.zig").read_host_ready;
+const subagent_tabs = @import("subagent_tabs.zig");
+const App = @import("app.zig").App;
+const T = std.testing;
+const gpa = T.allocator;
+const Testing = ymui.testing.Testing;
+
+const Screen = struct {
+    app: App,
+    ctx: *ymui.Context,
+    t: Testing,
+
+    fn init() !Screen {
+        return .{
+            .app = .init(gpa),
+            .ctx = try ymui.Context.create(gpa, .{}),
+            .t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1)),
+        };
+    }
+
+    fn deinit(s: *Screen) void {
+        s.t.deinit();
+        s.ctx.destroy(gpa);
+        s.app.deinit();
+    }
+
+    fn frame(s: *Screen) !void {
+        _ = try s.t.settle(s.ctx, &s.app);
+    }
+
+    fn click(s: *Screen, tag: []const u8) !void {
+        try s.t.click_tag(s.ctx, tag);
+        try s.frame();
+    }
+
+    fn open_menu(s: *Screen, tag: []const u8) !void {
+        const position = try Testing.center_of(s.ctx, tag);
+        try s.t.push(.{ .mouse = .{
+            .button = .right,
+            .action = .press,
+            .position = position,
+        } });
+        try s.frame();
+    }
+
+    fn dismiss(s: *Screen, tag: []const u8) !void {
+        try s.open_menu(tag);
+        try s.click("session_dismiss_subagents");
+    }
+
+    fn shown(s: *const Screen, tag: []const u8) bool {
+        return s.ctx.find_tag(tag) != null;
+    }
+
+    fn load_subagents(s: *Screen, rows: []const client.wire.SubagentInfo) !void {
+        try T.expect(!s.app.load_subagents(rows));
+        try s.frame();
+    }
+
+    fn subagent_update(s: *Screen, comptime data: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const json = "{\"session\":\"root\",\"type\":\"subagent.updated\",\"data\":" ++ data ++ "}";
+        const event = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, json, .{});
+        try T.expectEqual(.applied, try link.apply(&s.app, scratch, .{ .event = event }));
+        try s.frame();
+    }
+
+    fn selected(s: *Screen, tag: []const u8) !bool {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const box = s.ctx.box_of(id) orelse return error.TagNotFound;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .rectangle or c.data == .none) continue;
+            if (!std.meta.eql(c.box, box)) continue;
+            if (s.ctx.data.items[@backingInt(c.data)].color == .selection) return true;
+        }
+        return false;
+    }
+
+    /// The data of the one icon drawn inside the row `tag`.
+    fn row_icon(s: *Screen, tag: []const u8) !ymui.command.UserData {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+        var found: ?ymui.command.UserData = null;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .text or c.data == .none) continue;
+            const data = s.ctx.data.items[@backingInt(c.data)];
+            if (data.icon == .none) continue;
+            const center: ymui.metrics.Point = .{
+                .x = c.box.x + c.box.width / 2,
+                .y = c.box.y + c.box.height / 2,
+            };
+            if (!row.contains(center)) continue;
+            if (found != null) return error.TooManyIcons;
+            found = data;
+        }
+        return found orelse error.IconNotFound;
+    }
+
+    /// The box of the text command `text` drawn inside the row `tag`.
+    fn text_box(s: *const Screen, tag: []const u8, text: []const u8) !ymui.metrics.Rect {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .text) continue;
+            if (!std.mem.eql(u8, text, s.ctx.event_text(c.kind.text.text))) continue;
+            const center: ymui.metrics.Point = .{
+                .x = c.box.x + c.box.width / 2,
+                .y = c.box.y + c.box.height / 2,
+            };
+            if (row.contains(center)) return c.box;
+        }
+        return error.TextNotFound;
+    }
+
+    fn owner(s: *Screen) !void {
+        try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+        try s.app.set_current("root");
+        try s.frame();
+        try T.expect(s.ctx.find_tag("subagent_fold_0") == null);
+        try s.app.subagents.update(.{ .session = "child", .state = "failed" });
+        try s.frame();
+    }
+};
+
+test "sidebar session row: selection fill follows the open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "alpha", .title = "Alpha session", .status = .idle },
+        .{ .id = "beta", .title = "Beta session", .status = .idle },
+    });
+    try s.app.set_current("alpha");
+    try s.frame();
+    try T.expect(try s.selected("session_0"));
+    try T.expect(!(try s.selected("session_1")));
+    // The current row keeps the pyramid and takes the current tint; the other row has none
+    // (lesson 205).
+    const current_ink = s.ctx.options.theme.session_current_ink orelse return error.NoCurrentInk;
+    const current_icon = try s.row_icon("session_0");
+    try T.expectEqual(.pyramid, current_icon.icon);
+    try T.expectEqual(.focus, current_icon.color);
+    try T.expectEqual(current_ink, current_icon.ink_override.?);
+    const other_icon = try s.row_icon("session_1");
+    try T.expectEqual(.pyramid, other_icon.icon);
+    try T.expectEqual(null, other_icon.ink_override);
+
+    try s.click("session_1");
+    const intent = s.app.take_intent();
+    try T.expectEqual(.open, std.meta.activeTag(intent));
+    try T.expectEqual(1, intent.open);
+    // Apply the successful open as the link would, then move the pointer off both rows.
+    try s.app.set_current("beta");
+    try s.t.push(.{ .motion = .{ .position = .{ .x = 700, .y = 650 } } });
+    try s.frame();
+    try T.expect(!(try s.selected("session_0")));
+    try T.expect(try s.selected("session_1"));
+}
+
+test "GUI spacing: sidebar subagent rows use their own height" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const original = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    s.app.spacing.scale = 150;
+    try s.frame();
+    try T.expectEqual(original, s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?);
+    s.app.spacing.subagent_row = 30;
+    try s.frame();
+    const edited = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try T.expectEqual(original.height + 6, edited.height);
+}
+
+// reference: src/gui/app_sidebar.odin:862-878 (arrow, title, then subagent_detail) and
+// docs/lessons/decision/gui-sidebar-session-row-then-subagent-rows-with-an-arrow-super.md
+test "sidebar subagent tree: a default subagent row is arrow, name, then status and counts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    // A default subagent's role icon, the square, in its state's color (lesson 205).
+    const arrow = try s.row_icon("child_0_0");
+    try T.expectEqual(.square, arrow.icon);
+    try T.expectEqual(.danger, arrow.color);
+    // Title on the first line; status (i18n wbar_status) under it at the same left edge.
+    const title = try s.text_box("child_0_0", "Unnamed subagent");
+    const status = try s.text_box("child_0_0", "Failed");
+    try T.expectEqual(title.x, status.x);
+    try T.expect(status.y >= title.y + title.height);
+    // An unknown diff shows the reference's "—" at the right edge (padding 8).
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const counts = try s.text_box("child_0_0", "—");
+    try T.expectApproxEqAbs(row.x + row.width - 8, counts.x + counts.width, 1);
+    try T.expect(counts.y > title.y);
+}
+
+// reference: src/gui/app_ctxmenu.odin:131 (Escape closes the menu); the menu opens at the
+//   pointer (audit 1202 M7 drew it at x=12, y=805).
+test "sidebar subagent menu: it opens at the pointer; Escape and an outside click close it" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const position = try Testing.center_of(s.ctx, "child_0_0");
+    try s.open_menu("child_0_0");
+    const card = s.ctx.box_of(s.ctx.find_tag("target_menu").?).?;
+    try T.expectApproxEqAbs(position.x, card.x, 1);
+    try T.expectApproxEqAbs(position.y, card.y, 1);
+    try s.t.press_key(.escape, .{});
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_menu"));
+    try s.t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = card.x + card.width + 200, .y = card.y },
+    } });
+    try s.frame();
+    try T.expect(!s.shown("target_menu"));
+}
+
+// reference: src/gui/app_ctxmenu.odin:155 (Resume row for a paused subagent), :292 (case 104).
+// no reference test: git grep -n -E 'target_resume|subagent_resume\(' a0301b53d
+//   -- 'src/gui/*_test.odin'
+test "sidebar subagent menu: Resume shows for a paused subagent and asks subagents/resume" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_menu"));
+    try T.expect(!s.shown("target_resume"));
+    s.app.side.target_menu.clear();
+    try s.app.subagents.update(.{ .session = "child", .state = "running", .paused = true });
+    try s.frame();
+    try s.open_menu("child_0_0");
+    try T.expect(s.shown("target_resume"));
+    _ = try s.text_box("target_resume", "Resume");
+    try s.click("target_resume");
+    try T.expect(!s.shown("target_menu"));
+    try T.expectEqual(.subagent_resume, std.meta.activeTag(s.app.take_intent()));
+    try T.expectEqualStrings("child", s.app.pending_resume.?.get());
+}
+
+// reference: src/gui/app_sidebar_card.odin:20-55 (subagent_card_view), :152-213 (side_card)
+test "sidebar subagent card: hover shows the card beside the row, line by line" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try T.expect(!s.shown("subagent_card"));
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    const card = s.ctx.box_of(s.ctx.find_tag("subagent_card") orelse return error.NoCard).?;
+    // margin 8 to the right of the row, at the row's top.
+    try T.expectApproxEqAbs(row.x + row.width + 8, card.x, 1);
+    try T.expectApproxEqAbs(row.y, card.y, 1);
+    // Without description or task brief, no Description row is shown.
+    const lines = [_][]const u8{
+        "Subagent",
+        "Unnamed subagent",
+        "Failed",
+        "Why it failed: No error details recorded.",
+        "Click to open its transcript",
+    };
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("subagent_card", "Description: No description available."),
+    );
+    var bottom = card.y;
+    for (lines) |line| {
+        const box = try s.text_box("subagent_card", line);
+        try T.expect(box.y >= bottom);
+        bottom = box.y + box.height;
+    }
+    try T.expect(bottom <= card.y + card.height);
+}
+
+/// A full roster: a chain of 32 nested subagents, then 32 subagents of the session.
+fn full_tree(s: *Screen) !void {
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    var ids: [64][8]u8 = undefined;
+    var rows: [64]client.wire.SubagentInfo = undefined;
+    for (&rows, &ids, 0..) |*row, *id, i| {
+        const text = try std.mem.print(id, "yw_{d:0>2}", .{i});
+        const nested = i > 0 and i < 32;
+        row.* = .{
+            .session = text,
+            .state = "done",
+            .name = "audit subagent",
+            .parent_id = if (nested) rows[i - 1].session else "",
+            .depth = if (nested) @intCast(i) else 0,
+        };
+    }
+    try s.load_subagents(&rows);
+}
+
+// no reference test: git grep -n -E 'depth|indent' a0301b53d -- src/gui/app_sidebar.odin
+//   (it indents each level with no cap; audit 1202 M8 shows labels past the sidebar edge)
+test "sidebar subagent tree: the indent stops at the fourth level" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try full_tree(&s);
+    try T.expectEqual(0, s.ctx.clay_error_count);
+    const list = s.ctx.box_of(s.ctx.find_tag("sessions") orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    const first = try s.text_box("child_0_0", "audit subagent");
+    const second = try s.text_box("child_0_1", "audit subagent");
+    const fourth = try s.text_box("child_0_3", "audit subagent");
+    try T.expect(second.x > first.x);
+    try T.expectEqual(fourth.x, (try s.text_box("child_0_4", "audit subagent")).x);
+    for ([_][]const u8{ "child_0_3", "child_0_8", "child_0_12" }) |tag| {
+        const label = try s.text_box(tag, "audit subagent");
+        try T.expectEqual(fourth.x, label.x);
+        try T.expect(label.x + label.width <= list.x + list.width);
+    }
+}
+
+// no reference test: git grep -n 'wtip_r' a0301b53d -- src/gui (the reference keeps the card
+//   while the pointer stays; audit 1202 B4 shows it over the opened tab)
+test "sidebar children: a click closes the hover card until the pointer leaves the row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try s.click("child_0_0");
+    try T.expect(s.app.active_subagent_tab() != null);
+    try T.expect(!s.app.side.hover_card.active);
+    try s.t.move_to(s.ctx, "session_0");
+    try s.frame();
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+}
+
+test "sidebar children: fold and expand without selecting a row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "▾ 1") != null);
+    try s.click("subagent_fold_0");
+    try T.expect(s.ctx.find_tag("child_0_0") == null);
+    try T.expect(s.ctx.find_tag("session_0") != null);
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expectEqual(.none, s.app.take_intent());
+    try s.click("subagent_fold_0");
+    try T.expect(s.ctx.find_tag("child_0_0") != null);
+}
+
+test "sidebar children: a repeated owner cannot replace the session page or repeat a roster" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const before = s.app.side.item_count;
+    try T.expectError(error.DuplicateSessionId, s.app.set_sessions(&.{
+        .{ .id = "root", .title = "First copy", .status = .running },
+        .{ .id = "other", .status = .idle },
+        .{ .id = "root", .title = "Second copy", .status = .interrupted },
+    }));
+    try s.frame();
+    try T.expectEqual(1, s.app.session_count());
+    try T.expectEqualStrings("", s.app.session_title(0));
+    try T.expectEqual(.idle, s.app.session_status(0));
+    try T.expectEqual(before, s.app.side.item_count);
+    try T.expect(s.ctx.find_tag("child_0_0") != null);
+    try T.expect(try s.selected("session_0"));
+}
+
+test "sidebar children: a subagent gets the selection and the owner takes it back" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    try T.expect(try s.selected("session_0"));
+    try T.expect(!try s.selected("child_0_0"));
+    try s.click("child_0_0");
+    try T.expect(try s.selected("child_0_0"));
+    try T.expect(!try s.selected("session_0"));
+    try T.expect(s.ctx.find_tag("prompt") == null);
+    try s.click("session_0");
+    try T.expect(try s.selected("session_0"));
+    try T.expect(!try s.selected("child_0_0"));
+    try T.expect(s.ctx.find_tag("prompt") != null);
+}
+
+test "sidebar children: a modal opening on the same frame consumes the child click" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    // "/settings" is not a local command: Manage skills opens settings with a key.
+    s.app.palette.skill_rows = false;
+    try s.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
+    try s.frame();
+    try s.click("status_more");
+    try s.click("status_more_skills");
+    try T.expect(s.app.skills.shown);
+    try s.t.press_key(.end, .{});
+    try s.t.press_key(.enter, .{});
+    try s.t.click_tag(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.palette.shown);
+    try T.expectEqual(null, s.app.active_subagent_tab());
+}
+
+fn reply(comptime id: u32, comptime result: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ std.fmt.comptimePrint("{d}", .{id}) ++
+        ",\"result\":" ++ result ++ "}\n";
+}
+
+// reference: src/gui/app_sessions.odin:251 (show_open: the session shown until now goes on in
+// the background) and src/gui/app_sessions_test.odin:50: no unsubscribe on a switch.
+test "sidebar children: switch owners by run id and show resumed state from the socket" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = T.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try client.fixture.safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("socket root: {t}", .{err});
+    const path = try arena.print("{s}/sidebar", .{root});
+    const addr: std.Io.net.UnixAddress = try .init(path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var c: client.Client = try .init(gpa, io, .{ .name = "sidebar", .timeout_ms = 1000 });
+    defer c.deinit();
+    try c.connect(path);
+    var peer = try server.accept(io);
+    defer peer.close(io);
+    var w = peer.writer(io, &.{});
+    const session = "{\"id\":\"b\",\"status\":\"idle\",\"last_seq\":0}";
+    const roster = "{\"session\":\"wanted\",\"state\":\"failed\"}";
+    const sessions = "{\"sessions\":[{\"id\":\"a\",\"status\":\"idle\"}," ++
+        "{\"id\":\"b\",\"status\":\"idle\"},{\"id\":\"c\",\"status\":\"idle\"}]}";
+    const vanished = "{\"session\":\"gone\",\"state\":\"done\"}";
+    try w.interface.writeAll(comptime reply(1, sessions) ++ reply(2, "{}") ++
+        reply(3, "{\"subagents\":[" ++ roster ++ "]}") ++
+        reply(4, "{\"subagents\":[" ++ vanished ++ "]}") ++
+        reply(5, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++ session ++
+            ",\"subagents\":[{\"session\":\"other\",\"state\":\"done\"}," ++ roster ++ "]}}") ++
+        reply(6, "{\"session\":" ++ session ++ "}"));
+    // The test peer serves only these calls; do not send a settings or grammar request.
+    c.served = .empty;
+    inline for (.{
+        .@"project/sessions", .@"subagents/list",      .@"session/subscribe",
+        .@"session/read",     .@"session/unsubscribe",
+    }) |method| c.served.insert(method);
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_current("a");
+    s.app.grammars.checked = true;
+    const project: link.Project = .{ .id = "p" };
+    try link.load_sessions(&s.app, &c, arena, project);
+    try s.frame();
+    try s.click("child_1_0");
+    try link.perform(&s.app, &c, arena, project);
+    try s.frame();
+    try T.expectEqualStrings("b", s.app.current().?);
+    try T.expectEqualStrings("wanted", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+    try T.expect(try s.selected("child_1_1"));
+    try s.click("session_1"); // Only the sidebar draws the state now.
+    const states = [_][]const u8{ "queued", "running", "done", "queued", "running" };
+    const labels = [_][]const u8{ "Queued", "Running", "Done", "Queued", "Running" };
+    for (states, labels, 1..) |state, label, n| {
+        try w.interface.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
+            "{{\"session\":\"b\",\"type\":\"subagent.updated\",\"seq\":{d},\"data\":" ++
+            "{{\"session\":\"wanted\",\"state\":\"{s}\"}}}}}}\n", .{ n, state });
+        try T.expect(try read_host_ready(&s.app, &c, arena, project));
+        try s.frame();
+        try T.expectEqualStrings(state, @tagName(s.app.subagents.states[1]));
+        try T.expect(std.mem.find(u8, s.t.recorded(), label) != null);
+        try T.expectEqual(2, s.app.subagent_count());
+    }
+
+    // The background row for "gone" still exists. Its owner's fresh roster replaces it.
+    const owner = "{\"id\":\"c\",\"status\":\"idle\",\"last_seq\":0}";
+    const present = "{\"session\":\"replacement\",\"state\":\"running\"}";
+    const snapshot = "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++
+        owner ++ ",\"subagents\":[" ++ present ++ "]}}";
+    // The session left stays subscribed in the background (F22): no unsubscribe.
+    try w.interface.writeAll(comptime reply(7, snapshot) ++
+        reply(8, "{\"session\":" ++ owner ++ "}"));
+    try s.click("child_2_1");
+    try link.perform(&s.app, &c, arena, project);
+    try s.frame();
+    try T.expectEqualStrings("c", s.app.current().?);
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expect(try s.selected("session_2"));
+    try T.expect(!try s.selected("child_2_0"));
+}
+
+const RUNNING: client.wire.SubagentInfo = .{ .session = "work", .state = "running" };
+const DONE: client.wire.SubagentInfo = .{ .session = "review", .state = "done" };
+const OTHER: client.wire.SubagentInfo = .{ .session = "foreign", .state = "running" };
+
+fn dismiss_owner(s: *Screen) !void {
+    s.app.subagents_cleanup_s = -1;
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .running },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    try s.app.set_current("root");
+}
+
+// reference: src/gui/app_subagents.odin:756
+//   (dismiss_subagents: drops this owner's rows and tabs; its runs go on)
+test "dismiss subagents: the menu hides only this owner's rows and tabs, not its runs" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.app.side.background.append("other", &.{OTHER}, &.{});
+    try s.load_subagents(&.{ RUNNING, DONE });
+    try s.click("child_0_1");
+    s.app.toggle_subagent_tab_pin(s.app.active_subagent_tab().?);
+    try s.click("child_0_0");
+    try T.expect(s.shown("subagent_tab_0"));
+    try T.expect(s.shown("subagent_tab_1"));
+    try T.expect(s.shown("subagent_bar_title"));
+    try T.expectEqual(.subagent_read, s.app.take_intent());
+    // The view changed: its own diff loads (app_subagent_git.odin:89-96, subagent_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
+    const revision = s.app.timeline.revision;
+
+    try s.open_menu("session_0");
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"Dismiss subagents\"") != null);
+    try s.t.move_to(s.ctx, "session_dismiss_subagents");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    const tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    try T.expectEqualStrings(
+        "Remove this session's subagents from the sidebar and close their tabs",
+        s.ctx.event_text(tip.text),
+    );
+    try T.expect(tip.owner == s.ctx.find_tag("session_dismiss_subagents").?);
+    try s.click("session_dismiss_subagents");
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+    try T.expect(!s.shown("subagent_fold_0"));
+    try T.expect(!s.shown("subagent_tab_0"));
+    try T.expect(!s.shown("subagent_tab_1"));
+    try T.expect(!s.shown("subagent_bar_title"));
+    try T.expect(s.shown("prompt"));
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expect(s.shown("child_1_0"));
+    try T.expectEqualStrings("root", s.app.current().?);
+    try T.expectEqual(revision, s.app.timeline.revision);
+    try T.expectEqual(.running, s.app.session_status(0));
+    try T.expectEqual(2, s.app.subagent_count());
+    try T.expectEqual(.running, s.app.subagents.states[0]);
+    try T.expectEqual(.done, s.app.subagents.states[1]);
+    // The menu must not send an interrupt, a subagent cancel, or any other command. Main is
+    // on screen again: its own diff loads (src/gui/app_panel_keep.odin:141-160, then
+    // src/gui/app_subagent_git.odin:75-96).
+    try T.expectEqual(.load_diff, s.app.take_intent());
+    try T.expectEqual(.none, s.app.take_intent());
+    try s.open_menu("session_0");
+    try T.expect(!s.shown("session_dismiss_subagents"));
+}
+
+// reference: src/gui/app_subagents.odin:756
+//   (dismiss_subagents on a background owner: the current session's view stays)
+test "dismiss subagents: a background owner loses its parked tabs without changing Main" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.app.set_current("other");
+    try s.load_subagents(&.{OTHER});
+    try s.click("child_1_0");
+    s.app.toggle_subagent_tab_pin(0);
+    try s.app.set_current("root");
+    try s.app.side.background.append("other", &.{OTHER}, &.{});
+    try s.load_subagents(&.{RUNNING});
+    try s.click("child_0_0");
+    try T.expectEqual(.subagent_read, s.app.take_intent());
+    // The view changed: its own diff loads (app_subagent_git.odin:89-96, subagent_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
+    try s.dismiss("session_1");
+    try T.expect(!s.shown("child_1_0"));
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("subagent_tab_0"));
+    try T.expect(s.shown("subagent_bar_title"));
+    try T.expectEqualStrings("work", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+    try T.expectEqual(.none, s.app.take_intent());
+    try s.app.set_current("other");
+    try s.load_subagents(&.{OTHER});
+    try T.expect(!s.shown("child_1_0"));
+    try T.expectEqual(0, s.app.subagent_tab_count());
+    try T.expectEqual(.running, s.app.subagents.states[0]);
+}
+
+// reference: src/gui/app_subagents_dismiss_test.odin:105
+//   (test_dismissed_running_subagent_stays_dismissed)
+test "dismiss subagents: running and ambiguous failures stay hidden until a known end" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_subagents(&.{RUNNING});
+    try s.dismiss("session_0");
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"failed\"}");
+    try T.expectEqual(.failed, s.app.subagents.states[0]);
+    try T.expect(!s.shown("child_0_0"));
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try T.expectEqual(0, s.app.subagent_tab_count());
+
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"done\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"queued\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(s.shown("child_0_0"));
+    // A subagent tab opens only when the user selects it (user decision 2026-12-02).
+    try T.expect(!s.shown("subagent_tab_0"));
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expectEqual(.none, s.app.take_intent());
+}
+
+test "dismiss subagents: full rosters drop absent ended entries, but hold live entries" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_subagents(&.{ RUNNING, DONE });
+    try s.dismiss("session_0");
+    try s.load_subagents(&.{});
+    try s.load_subagents(&.{ DONE, RUNNING });
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+    try T.expectEqual(0, s.app.subagent_tab_count());
+
+    try s.click("crumb_subagent");
+    try s.click("crumb_pick_work");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("subagent_tab_0"));
+    try T.expect(s.shown("subagent_bar_title"));
+    try T.expectEqualStrings("work", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+    try T.expectEqual(.subagent_read, s.app.take_intent());
+}
+
+// no reference test: git grep -n -i -E 'sweep.*(tab|view|select)|(tab|view|select).*sweep'
+//   a0301b53d -- 'src/gui/*_test.odin'
+test "dismiss subagents: cleanup waits for the transcript to close and skips live runs" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    try s.load_subagents(&.{ RUNNING, DONE });
+    try s.click("child_0_0");
+    s.app.toggle_subagent_tab_pin(0);
+    try s.click("child_0_1");
+    // A pinned tab stays when the user leaves it, so the sweep is what closes it.
+    s.app.toggle_subagent_tab_pin(1);
+    s.t.clock_ms += 2000;
+    try s.frame();
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("subagent_bar_title"));
+    try s.click("main_tab");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("subagent_tab_1"));
+    s.t.clock_ms += 1000;
+    try s.frame();
+    try T.expect(!s.shown("child_0_1"));
+    try T.expect(!s.shown("subagent_tab_1"));
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("subagent_tab_0"));
+    try T.expectEqual(.done, s.app.subagents.states[1]);
+
+    try s.subagent_update("{\"session\":\"review\",\"state\":\"running\"}");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(!s.shown("subagent_tab_1"));
+    try T.expectEqual(null, s.app.active_subagent_tab());
+}
+
+// reference: src/gui/app_subagents.odin:670 (subagent_listed: an ended subagent with no tab is not
+//   listed); audit 1202 M9: ended subagents came back on each restart.
+test "dismiss subagents: a restart lists no subagent whose cleanup time passed while it was off" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old = DONE;
+    old.ended_ms = ended_ms;
+    var recent: client.wire.SubagentInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.load_subagents(&.{ RUNNING, old, recent });
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    // The other ended 5 s ago: it goes 5 s later, not a whole delay after the start.
+    try T.expectEqual(2, s.app.listed_subagent_count(0));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_subagent_count(0));
+}
+
+// no reference test: git grep -n 'subagents_sweep' a0301b53d -- src/gui (it sweeps each open
+//   session; audit 1202 M9: a restart with no open session kept a row's ended subagents)
+test "dismiss subagents: a background row's ended subagents go by wall time, with no open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    s.app.subagents_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    var old: client.wire.SubagentInfo = .{ .session = "old", .state = "done" };
+    old.ended_ms = ended_ms;
+    var recent: client.wire.SubagentInfo = .{ .session = "recent", .state = "done" };
+    recent.ended_ms = ended_ms + 15_000;
+    try s.app.side.background.append("other", &.{ OTHER, old, recent }, &.{});
+    s.app.wall_ms = ended_ms + 20_000;
+    try s.frame();
+    try T.expectEqual(2, s.app.listed_subagent_count(1));
+    s.t.clock_ms += 5_000;
+    s.app.wall_ms += 5_000;
+    try s.frame();
+    try T.expectEqual(1, s.app.listed_subagent_count(1));
+}
+
+const NOW_MS: i64 = 1_800_000_000_000;
+const LEAD: client.wire.SubagentInfo = .{
+    .session = "lead",
+    .state = "running",
+    .parent_id = "sup:root",
+    .started_ms = NOW_MS - (2 * 60 + 5) * 60_000,
+    .diff_add = 12,
+    .diff_del = 3,
+    .diff_ready = true,
+};
+const SUB: client.wire.SubagentInfo = .{
+    .session = "sub",
+    .state = "running",
+    .parent_id = "lead",
+    .depth = 1,
+    .started_ms = NOW_MS - 7 * 60_000,
+};
+const SUB_DONE: client.wire.SubagentInfo = .{
+    .session = "sub_done",
+    .state = "done",
+    .parent_id = "lead",
+    .depth = 1,
+    .started_ms = NOW_MS - 5 * 3600_000,
+    .ended_ms = NOW_MS - 3 * 3600_000,
+    .diff_add = 4,
+    .diff_del = 1,
+    .diff_ready = true,
+};
+
+/// The subagent rows of `owner`: the lead's elapsed time and counts, its running child's elapsed
+/// time, and its ended child's age and counts.
+fn expect_row_times(s: *const Screen, owner: u32) !void {
+    var tag: [32]u8 = undefined;
+    const lead = try std.mem.print(&tag, "child_{d}_0", .{owner});
+    _ = try s.text_box(lead, "2h 5m");
+    _ = try s.text_box(lead, "+12");
+    _ = try s.text_box(lead, "-3");
+    var tag_1: [32]u8 = undefined;
+    _ = try s.text_box(try std.mem.print(&tag_1, "child_{d}_1", .{owner}), "7m");
+    var tag_2: [32]u8 = undefined;
+    const ended = try std.mem.print(&tag_2, "child_{d}_2", .{owner});
+    _ = try s.text_box(ended, "3h");
+    _ = try s.text_box(ended, "+4");
+    _ = try s.text_box(ended, "-1");
+}
+
+// reference: src/gui/app_sidebar.odin:845-853 (draw_subagent: a running subagent shows
+//   elapsed_short(now - started), an ended one age_short(now - ended)) and :876 (subagent_detail)
+test "sidebar subagent rows: the open session's subagent and nested children show time and counts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.load_subagents(&.{ LEAD, SUB, SUB_DONE });
+    try expect_row_times(&s, 0);
+}
+
+// reference: src/gui/app_sidebar.odin:845-853 (draw_subagent draws a background session's
+//   subagents the same way)
+test "sidebar subagent rows: a background session's subagent and nested children show time" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.app.side.background.append("other", &.{ LEAD, SUB, SUB_DONE }, &.{});
+    try s.frame();
+    try expect_row_times(&s, 1);
+}
+
+// no reference test: the user asked on 2026-12-02 that a subagent tab opens only on selection;
+//   the reference opens running subagents by themselves (src/gui/app_subagents.odin, wtab_adopt).
+test "subagent tabs: the running roster adds no tab and keeps the selected tab's focus" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_subagents(&.{ RUNNING, DONE });
+    try T.expectEqual(0, s.app.subagent_tab_count());
+    try T.expectEqual(null, s.app.active_subagent_tab());
+    try T.expectEqual(.none, s.app.take_intent());
+
+    try s.click("child_0_1");
+    try T.expectEqualStrings("review", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+    try T.expectEqual(.subagent_read, s.app.take_intent());
+    // The view changed: its own diff loads (app_subagent_git.odin:89-96, subagent_git_ensure).
+    try T.expectEqual(.load_diff, s.app.take_intent());
+    try s.subagent_update("{\"session\":\"second\",\"state\":\"running\"}");
+    try T.expectEqual(1, s.app.subagent_tab_count());
+    try T.expectEqualStrings("review", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+    try T.expectEqual(.none, s.app.take_intent());
+
+    s.app.close_subagent_tab(0);
+    try s.subagent_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expectEqual(0, s.app.subagent_tab_count());
+    try T.expect(s.shown("child_0_0"));
+    try s.app.set_current("other");
+    try s.app.set_current("root");
+    try s.load_subagents(&.{ DONE, RUNNING, .{ .session = "second", .state = "running" } });
+    try T.expectEqual(0, s.app.subagent_tab_count());
+    try T.expect(s.shown("child_0_1"));
+    try s.click("child_0_1");
+    try T.expectEqualStrings("work", s.app.subagent_tab_id(s.app.active_subagent_tab().?));
+}
+
+// reference: src/gui/app_sidebar.odin:1243-1252 (the hover card replaces the row tooltip).
+test "dismiss subagents: a subagent tooltip appears on hover but not through the menu" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_subagents(&.{RUNNING});
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    // The hover card (src/gui/app_sidebar.odin:1243-1252) replaces the row tooltip.
+    try T.expect(s.shown("subagent_card"));
+
+    try s.open_menu("session_0");
+    try T.expect(s.shown("session_dismiss_subagents"));
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    try T.expect(!s.shown("subagent_card"));
+}
+
+// no reference test: git grep -n -e wcu_waiting_in -e wcu_open_project a0301b53d --
+// 'src/*_test.odin' finds none; the row is src/gui/app_ctxmenu.odin:191, its action :277
+test "project menu: the cleanup row opens the modal for the project's waiting subagents" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{ .session = "w_wait", .state = "done", .needs_you = true, .result = "dirty tree" },
+        .{ .session = "w_run", .state = "running" },
+    });
+    try s.open_menu("project_0");
+    try T.expect(s.shown("project_subagent_cleanup"));
+    try s.click("project_subagent_cleanup");
+    try T.expect(s.app.cleanup.open);
+    try T.expect(s.app.cleanup.project);
+    try T.expectEqual(1, s.app.cleanup.run_count);
+    try T.expectEqualStrings("w_wait", s.app.cleanup.items()[0].id());
+}
+
+// reference: testdata/headless/sidebar_menus.txt:49-59 (Pin project, open again, Escape).
+test "project menu: after a pick, the menu opened again at the same point closes on Escape" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    // The composer has the keys, as after a send: an open menu keeps the focus from it.
+    s.app.focus = .composer;
+    try s.frame();
+    try T.expect(s.ctx.focus == s.ctx.find_tag("prompt").?);
+    try s.open_menu("project_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.click("project_pin");
+    try T.expect(!s.shown("ctx_menu"));
+    try s.open_menu("project_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.t.press_key(.escape, .{});
+    try s.frame();
+    try T.expect(!s.shown("ctx_menu"));
+}
+
+// no reference test: user report 2026-12-05 (a right-click menu stayed open after a click on
+//   another row); the kit Menu closes on a press outside its card.
+test "session menu: a click on another session row closes it" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "alpha", .title = "Alpha session", .status = .idle },
+        .{ .id = "beta", .title = "Beta session", .status = .idle },
+    });
+    try s.app.set_current("alpha");
+    try s.frame();
+    try s.open_menu("session_0");
+    try T.expect(s.shown("ctx_menu"));
+    // The card opens at the pointer and covers the row's center: press left of the card.
+    const card = s.ctx.box_of(s.ctx.find_tag("ctx_menu").?).?;
+    const row = s.ctx.box_of(s.ctx.find_tag("session_1").?).?;
+    try T.expect(row.x < card.x - 4);
+    const point: ymui.metrics.Point = .{ .x = row.x + 2, .y = row.center().y };
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    try s.frame();
+    try T.expect(!s.shown("ctx_menu"));
+    try s.open_menu("session_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.click("project_0");
+    try T.expect(!s.shown("ctx_menu"));
+}
+
+// no reference test: the reference roster had no need-you group (user decision 2026-12-04).
+test "sidebar: subagents whose cleanup needs you take no slot and show as one count row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{ .session = "w_wait_1", .state = "done", .needs_you = true },
+        .{ .session = "w_run_1", .state = "running" },
+        .{ .session = "w_wait_2", .state = "failed", .needs_you = true },
+        .{ .session = "w_run_2", .state = "queued" },
+        .{ .session = "w_run_3", .state = "sleeping" },
+    });
+    try T.expectEqual(3, s.app.subagent_count());
+    try T.expect(s.shown("child_0_2"));
+    try T.expect(!s.shown("child_0_3"));
+    try T.expect(s.shown("subagent_need_you_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "2 need you") != null);
+    try T.expect(!s.shown("subagent_more_0"));
+    // The project menu's cleanup still lists both.
+    try s.open_menu("project_0");
+    try s.click("project_subagent_cleanup");
+    try T.expectEqual(2, s.app.cleanup.run_count);
+}
+
+test "sidebar: need-you row hover card and click open per-subagent cleanup" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "w_wait_1",
+            .name = "Drop the cache",
+            .state = "done",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /wt/yr-3 (branch b3) has uncommitted changes",
+        },
+        .{ .session = "w_run_1", .state = "running" },
+        .{
+            .session = "w_wait_2",
+            .name = "Tune the parser",
+            .state = "failed",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /wt/yr-1 has uncommitted changes\n- and a second line of why",
+        },
+    });
+    try T.expect(s.shown("subagent_need_you_0"));
+    const pos = try Testing.center_of(s.ctx, "subagent_need_you_0");
+    try s.t.push(.{ .motion = .{ .position = pos } });
+    try s.frame();
+    try T.expectEqual(ymui.command.PointerShape.hand, s.ctx.extras.pointer);
+
+    const card = s.t.recorded();
+    const first_heading = std.mem.find(u8, card, "Its cleanup waits for you:") orelse
+        return error.TestUnexpectedResult;
+    const dup_heading = std.mem.findPos(
+        u8,
+        card,
+        first_heading + 1,
+        "Its cleanup waits for you:",
+    );
+    try T.expect(dup_heading == null);
+    try T.expect(std.mem.find(u8, card, "Description:") == null);
+    try T.expect(std.mem.find(u8, card, "and a second line of why") == null);
+    try T.expect(std.mem.find(u8, card, "Click to keep, retry or discard its files") != null);
+
+    try s.click("subagent_need_you_0");
+    try T.expect(s.app.cleanup.open);
+    try T.expectEqual(2, s.app.cleanup.run_count);
+    const modal = s.t.recorded();
+    try T.expect(std.mem.find(u8, modal, "Cleanup waits for you") != null);
+    try T.expect(std.mem.find(u8, modal, "Keep files") != null);
+    try T.expect(std.mem.find(u8, modal, "Retry cleanup") != null);
+    try T.expect(std.mem.find(u8, modal, "Discard changes…") != null);
+    try T.expect(std.mem.find(u8, modal, "Keep all") != null);
+    try T.expect(std.mem.find(u8, modal, "Retry all") != null);
+    try T.expect(std.mem.find(u8, modal, "and a second line of why") != null);
+    // Moving onto the need-you row behind the modal backdrop must not revive its hover card.
+    try s.t.push(.{ .motion = .{ .position = pos } });
+    try s.frame();
+    const click_hint = "Click to keep, retry or discard its files";
+    try T.expect(std.mem.find(u8, s.t.recorded(), click_hint) == null);
+}
+
+// no reference test: the reference cut the roster at its slots with no row (user decision
+// 2026-12-04: a visible "+N more" row).
+test "sidebar: live subagents past the slots show as a +N more row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    var rows: [slots + 3]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
+    }
+    try T.expect(s.app.load_subagents(&rows));
+    try T.expectEqual(slots, s.app.subagent_count());
+    try s.frame();
+    // The list's end comes into view: the row is the last line.
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+3 more") != null);
+    try T.expect(!s.shown("subagent_need_you_0"));
+}
+
+// no reference test: the reference cut the roster at its slots with no row (user decision
+// 2026-12-04: a visible "+N more" row).
+test "sidebar: a live subagent event with every slot taken counts in the +N more row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    var rows: [slots]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
+    }
+    try s.load_subagents(&rows);
+    try T.expectEqual(0, s.app.subagent_counts(0).more);
+    // A new live subagent finds no slot: it counts once, also when its events repeat.
+    try s.app.update_subagent(.{ .session = "w_new", .state = "running" });
+    try s.app.update_subagent(.{ .session = "w_new", .state = "running" });
+    try T.expectEqual(slots, s.app.subagent_count());
+    try T.expectEqual(1, s.app.subagent_counts(0).more);
+    try s.frame();
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+1 more") != null);
+    // A need-you end moves it to the need-you row; another end keeps it in the count, as an
+    // ended subagent with no row.
+    try s.app.update_subagent(.{ .session = "w_new", .state = "done", .needs_you = true });
+    try T.expectEqual(0, s.app.subagent_counts(0).more);
+    try T.expectEqual(1, s.app.subagent_counts(0).need_you);
+    try s.app.update_subagent(.{ .session = "w_gone", .state = "running" });
+    try s.app.update_subagent(.{ .session = "w_gone", .state = "cancelled" });
+    try T.expectEqual(1, s.app.subagent_counts(0).more);
+    try T.expectEqual(1, s.app.subagent_counts(0).need_you);
+}
+
+// reference: src/gui/app_sidebar.odin:579, src/gui/app_tabs.odin:401-405,
+// src/gui/app_header.odin:673
+test "ellipsis: long subagent row, subagent tab, and session crumb truncate with ellipsis" {
+    var s = try Screen.init();
+    defer s.deinit();
+    const long_session =
+        "Very long session title that overflows the breadcrumb pill maximum width easily";
+    const long_subagent =
+        "Very long subagent title that overflows both the sidebar row and the center tab strip";
+    try s.app.set_sessions(&.{.{ .id = "root", .title = long_session, .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{.{
+        .session = "w_long",
+        .state = "running",
+        .name = long_subagent,
+    }});
+    // The user opens and pins the subagent's tab, then goes back to Main: a running subagent
+    // opens no tab by itself, and Main closes an unpinned one.
+    s.app.open_subagent(0);
+    s.app.toggle_subagent_tab_pin(0);
+    s.app.activate_subagent_tab(null);
+    try s.frame();
+    const recorded = s.t.recorded();
+    // None of the three clipped labels draws the full raw string without an ellipsis.
+    try T.expect(std.mem.find(u8, recorded, long_subagent) == null);
+    try T.expect(std.mem.find(u8, recorded, long_session) == null);
+    // The subagent tab truncates at 28 codepoints with "…" (app_tabs.odin:397-405).
+    try T.expect(std.mem.find(u8, recorded, "Very long subagent title tha…") != null);
+    // At least one sidebar subagent row and session crumb end with "…".
+    try T.expect(std.mem.find(u8, recorded, "Very long session title") != null);
+    try T.expect(std.mem.find(u8, recorded, "…\"") != null);
+}
+
+// reference: src/gui/app_sidebar.odin:740-765 (the icon, a fit column with the title over the
+// reason, and the rest of the row share the row's vertical center)
+test "sidebar session row: a failed row centers its icon and its title over its reason" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "s1", .title = "Alpha session", .status = .idle }});
+    s.app.sessions.items[0].failed = true;
+    s.app.sessions.items[0].set_fail_msg("429");
+    try s.frame();
+    const row = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
+    const title = try s.text_box("session_0", "Alpha session");
+    const reason = try s.text_box("session_0", "Failed: 429");
+    // The reason sits right under the title: no dead room between them.
+    try T.expectEqual(title.y + title.height, reason.y);
+    // The title and the reason together take the row's vertical center.
+    const middle = row.y + row.height / 2;
+    try T.expectApproxEqAbs(middle, (title.y + reason.y + reason.height) / 2, 1);
+    // The status icon takes the same center.
+    var icon_box: ?ymui.metrics.Rect = null;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].icon == .none) continue;
+        if (c.box.x >= title.x or !row.contains(c.box.center())) continue;
+        icon_box = c.box;
+    }
+    const icon = icon_box orelse return error.IconNotFound;
+    try T.expectApproxEqAbs(middle, icon.y + icon.height / 2, 1);
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: the role
+// icon sits on the name line, aligned with the title, not in the middle of the two lines.
+test "sidebar subagent tree: the role icon on the name line, the state under the name" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const title = try s.text_box("child_0_0", "Unnamed subagent");
+    const state = try s.text_box("child_0_0", "Failed");
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    var anchor: ?ymui.command.InkAnchor = null;
+    var icon: ?ymui.metrics.Rect = null;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        const data = s.ctx.data.items[@backingInt(c.data)];
+        if (data.icon != .square or !row.contains(c.box.center())) continue;
+        anchor = data.ink_anchor;
+        icon = c.box;
+    }
+    const tile = icon orelse return error.IconNotFound;
+    const title_middle = title.y + title.height / 2;
+    // The tile shares the title's middle; its ink centers on the title's capitals.
+    try T.expectApproxEqAbs(title_middle, tile.y + tile.height / 2, 0.5);
+    const ink = anchor orelse return error.IconNotFound;
+    try T.expect(ink == .adjacent_text);
+    try T.expectEqual(.capital, ink.adjacent_text.center);
+    try T.expectEqual(title, s.ctx.box_of(ink.adjacent_text.id).?);
+    // Not the middle of the two-line row.
+    try T.expect(@abs(row.y + row.height / 2 - (tile.y + tile.height / 2)) > 4);
+    try T.expect(tile.x + tile.width <= title.x);
+    // The state line starts under the name, below it.
+    try T.expectEqual(title.x, state.x);
+    try T.expect(state.y >= title.y + title.height);
+}
+
+/// The `.faint` line rectangles that cross the box of row `tag`.
+fn tree_lines(s: *const Screen, tag: []const u8, out: []ymui.metrics.Rect) ![]ymui.metrics.Rect {
+    const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    var count: usize = 0;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .rectangle or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].color != .faint) continue;
+        if (c.box.width > 1 and c.box.height > 1) continue;
+        if (!row.contains(c.box.center())) continue;
+        if (count == out.len) return error.TooManyLines;
+        out[count] = c.box;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// The box of the one icon `icon` drawn inside row `tag`.
+fn row_icon_box(s: *const Screen, tag: []const u8, icon: ymui.command.Icon) !ymui.metrics.Rect {
+    const row = s.ctx.box_of(s.ctx.find_tag(tag) orelse return error.TagNotFound) orelse
+        return error.TagNotFound;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(c.data)].icon != icon) continue;
+        if (row.contains(c.box.center())) return c.box;
+    }
+    return error.IconNotFound;
+}
+
+/// The one line in `lines` that holds the point (x, y).
+fn line_at(lines: []const ymui.metrics.Rect, x: f32, y: f32) !ymui.metrics.Rect {
+    for (lines) |line| {
+        if (x >= line.x and x <= line.x + line.width and y >= line.y and y <= line.y + line.height)
+            return line;
+    }
+    return error.LineNotFound;
+}
+
+// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: icon tree
+// lines; the reference draws an arrow and no lines (src/gui/app_sidebar.odin:599-612).
+test "sidebar subagent tree: lines run from each parent's icon into each child's icon" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.load_subagents(&.{ LEAD, SUB, SUB_DONE });
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const pyramid = try row_icon_box(&s, "session_0", .pyramid);
+    const session = s.ctx.box_of(s.ctx.find_tag("session_0").?).?;
+    const trunk = pyramid.x + pyramid.width / 2;
+    // The session row: one line from the pyramid's bottom half on through the row gap (rule
+    // A11) to the lead's row.
+    const lead_row = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try T.expect(lead_row.y > session.y + session.height);
+    const session_lines = try tree_lines(&s, "session_0", &buffer);
+    try T.expectEqual(1, session_lines.len);
+    const leave = session_lines[0];
+    try T.expectApproxEqAbs(trunk, leave.x + leave.width / 2, 0.01);
+    try T.expect(leave.y > pyramid.y + pyramid.height / 2);
+    try T.expect(leave.y < pyramid.y + pyramid.height);
+    try T.expectApproxEqAbs(lead_row.y, leave.y + leave.height, 0.01);
+    // The lead: the trunk down to the square's middle and an elbow into its left edge; no
+    // sibling follows, so the trunk stops there; a line leaves the square's bottom.
+    const lead = try row_icon_box(&s, "child_0_0", .square);
+    const lead_middle = lead.y + lead.height / 2;
+    const lead_x = lead.x + lead.width / 2;
+    const lead_lines = try tree_lines(&s, "child_0_0", &buffer);
+    try T.expectEqual(3, lead_lines.len);
+    const down = try line_at(lead_lines, trunk, lead_row.y + 0.5);
+    try T.expectApproxEqAbs(lead_row.y, down.y, 0.01);
+    try T.expectApproxEqAbs(lead_middle + 0.5, down.y + down.height, 0.01);
+    const elbow = try line_at(lead_lines, (trunk + lead.x) / 2, lead_middle);
+    try T.expectApproxEqAbs(lead_middle, elbow.y + elbow.height / 2, 0.01);
+    try T.expect(elbow.x + elbow.width > lead.x);
+    try T.expect(elbow.x + elbow.width < lead_x - 4);
+    const child = try line_at(lead_lines, lead_x, lead_row.y + lead_row.height - 0.5);
+    try T.expect(child.y > lead_middle + 4);
+    try T.expect(child.y < lead.y + lead.height);
+    // The line runs on through the subagent gap to the next row (user decision 2026-12-05).
+    const sub_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
+    try T.expect(sub_row.y > lead_row.y + lead_row.height);
+    try T.expectApproxEqAbs(sub_row.y, child.y + child.height, 0.01);
+    // The first child: one indent right; its parent's line goes on to the second child.
+    const sub = try row_icon_box(&s, "child_0_1", .square);
+    try T.expectApproxEqAbs(lead_x + 14, sub.x + sub.width / 2, 0.01);
+    const sub_lines = try tree_lines(&s, "child_0_1", &buffer);
+    try T.expectEqual(3, sub_lines.len);
+    const on = try line_at(sub_lines, lead_x, sub_row.y + sub_row.height - 0.5);
+    const last_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
+    try T.expectApproxEqAbs(last_row.y, on.y + on.height, 0.01);
+    // The last child: an elbow only, the trunk ends at its middle.
+    const last_lines = try tree_lines(&s, "child_0_2", &buffer);
+    try T.expectEqual(2, last_lines.len);
+    try T.expectError(error.LineNotFound, line_at(last_lines, lead_x, last_row.y +
+        last_row.height - 0.5));
+}
+
+/// The color of the text command `text` inside row `tag`.
+fn text_color(s: *const Screen, tag: []const u8, text: []const u8) !ymui.command.ColorToken {
+    const box = try s.text_box(tag, text);
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none or !std.meta.eql(c.box, box)) continue;
+        return s.ctx.data.items[@backingInt(c.data)].color;
+    }
+    return error.TextNotFound;
+}
+
+// reference: src/gui/app_subagent_diff_test.odin:605 and :461 (recorded_subagent_draw_counts: a
+//   polled subagent draws +4 in add color and -2 in remove color, no "—"; a subagent with no
+//   counts draws "—")
+test "sidebar subagent rows: a running subagent shows its git counts; no counts show a dash" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.app.subagents.update(.{ .session = "edits", .state = "running" });
+    try s.app.subagents.update(.{ .session = "none", .state = "running" });
+    try s.frame();
+    _ = try s.text_box("child_0_0", "—");
+    _ = try s.text_box("child_0_1", "—");
+    const SubagentDiff = @import("SubagentDiff.zig");
+    const candidate: SubagentDiff.Candidate = .of(
+        "edits",
+        s.app.subagents.states[0],
+        &s.app.subagents.meta[0],
+        s.app.wall_ms,
+    );
+    const counts: SubagentDiff.Counts = .{ .added = 377, .deleted = 8 };
+    s.app.subagent_diff.finish(candidate, s.app.wall_ms, .{ .counts = counts });
+    try s.frame();
+    try T.expectEqual(.success, try text_color(&s, "child_0_0", "+377"));
+    try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));
+    try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
+    _ = try s.text_box("child_0_1", "—");
+}
+
+test "sidebar subagent card: task brief replaces empty description up to 2 lines" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "with_task",
+            .state = "running",
+            .task = "Investigate stale worktrees\nKeep uncommitted edits safe\nThird line cut",
+        },
+        .{
+            .session = "empty_task",
+            .state = "failed",
+        },
+    });
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.shown("subagent_card"));
+    _ = try s.text_box("subagent_card", "Task: Investigate stale worktrees");
+    _ = try s.text_box("subagent_card", "Keep uncommitted edits safe…");
+    try T.expectError(error.TextNotFound, s.text_box("subagent_card", "Third line cut"));
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("subagent_card", "Description: No description available."),
+    );
+
+    try s.t.move_to(s.ctx, "child_0_1");
+    try s.frame();
+    try T.expect(s.shown("subagent_card"));
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("subagent_card", "Description: No description available."),
+    );
+}
+
+/// First drawn text command inside `tag` that starts with `prefix` and has no icon.
+fn row_text_prefix(s: *const Screen, tag: []const u8, prefix: []const u8) ![]const u8 {
+    const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+    const box = s.ctx.box_of(id) orelse return error.TagNotFound;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        const center: ymui.metrics.Point = .{
+            .x = c.box.x + c.box.width / 2,
+            .y = c.box.y + c.box.height / 2,
+        };
+        if (!box.contains(center)) continue;
+        const txt = s.ctx.event_text(c.kind.text.text);
+        if (std.mem.startsWith(u8, txt, prefix)) return txt;
+    }
+    return error.TextNotFound;
+}
+
+/// True when any non-icon text command drawn right of `min_x` equals `want`.
+fn has_card_text(s: *const Screen, min_x: f32, want: []const u8) bool {
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.box.x < min_x) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        if (std.mem.eql(u8, s.ctx.event_text(c.kind.text.text), want)) return true;
+    }
+    return false;
+}
+
+/// True when any non-icon text command drawn right of `min_x` starts with `prefix`.
+fn has_card_prefix(s: *const Screen, min_x: f32, prefix: []const u8) bool {
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.box.x < min_x) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        if (std.mem.startsWith(u8, s.ctx.event_text(c.kind.text.text), prefix)) return true;
+    }
+    return false;
+}
+
+test "derived display title: sidebar row, hover card and tab for short, long and review" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Main", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "yw_sup",
+            .state = "running",
+            .role = "orchestrator",
+            .agent = "subagent",
+            .name = "WT: subagent tree",
+            .parent_id = "sup:root",
+            .started_ms = 1000,
+        },
+        .{
+            .session = "yw_dx",
+            .state = "running",
+            .agent = "subagent",
+            .name = "DX: diff budgets",
+            .parent_id = "sup:root",
+            .started_ms = 2000,
+        },
+        .{
+            .session = "yw_rev_plain",
+            .state = "running",
+            .agent = "reviewer",
+            .of = "yw_dx",
+            .name = "DX review",
+            .parent_id = "sup:root",
+            .started_ms = 3000,
+        },
+        .{
+            .session = "yw_rev_topic",
+            .state = "running",
+            .agent = "reviewer",
+            .of = "yw_dx",
+            .name = "DX sandbox review",
+            .parent_id = "sup:root",
+            .started_ms = 4000,
+        },
+        .{
+            .session = "yw_long",
+            .state = "running",
+            .agent = "subagent",
+            .name = "K24: elements API gaps (dashed border, tab shapes, child_offset scroll)" ++
+                " and old boxes",
+            .parent_id = "sup:root",
+            .started_ms = 5000,
+        },
+        .{
+            .session = "yw_ora",
+            .state = "running",
+            .role = "oracle",
+            .agent = "consultant",
+            .name = "",
+            .parent_id = "sup:root",
+            .started_ms = 6000,
+        },
+    });
+
+    // Sidebar rows draw role icons and normalized derived titles.
+    try T.expectEqual(.diamond, (try s.row_icon("child_0_0")).icon);
+    _ = try s.text_box("child_0_0", "WT subagent tree");
+
+    try T.expectEqual(.square, (try s.row_icon("child_0_1")).icon);
+    _ = try s.text_box("child_0_1", "DX diff budgets");
+
+    // Reviewers with `of` and `agent="reviewer"` get the circle icon and "review of <CODE>".
+    try T.expectEqual(.circle, (try s.row_icon("child_0_2")).icon);
+    _ = try s.text_box("child_0_2", "review of DX");
+
+    try T.expectEqual(.circle, (try s.row_icon("child_0_3")).icon);
+    _ = try s.text_box("child_0_3", "review of DX · sandbox");
+
+    // Long name normalizes "K24: " -> "K24 " and clips with ellipsis inside the sidebar row.
+    try T.expectEqual(.square, (try s.row_icon("child_0_4")).icon);
+    const long_row = try row_text_prefix(&s, "child_0_4", "K24 elements API");
+    try T.expect(std.mem.endsWith(u8, long_row, "…"));
+
+    // Oracle with empty name gets triangle icon and "Oracle" fallback.
+    try T.expectEqual(.triangle, (try s.row_icon("child_0_5")).icon);
+    _ = try s.text_box("child_0_5", "Oracle");
+
+    // Hover card for reviewer draws derived title and raw name · id identity.
+    const row_box = s.ctx.box_of(s.ctx.find_tag("child_0_3").?).?;
+    try s.t.move_to(s.ctx, "child_0_3");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_text(&s, row_box.x + row_box.width, "review of DX · sandbox"));
+    try T.expect(has_card_text(
+        &s,
+        row_box.x + row_box.width,
+        "DX sandbox review · yw_rev_topic",
+    ));
+
+    // Hover card for long subagent draws normalized derived title.
+    try s.t.move_to(s.ctx, "child_0_4");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_prefix(&s, row_box.x + row_box.width, "K24 elements API gaps"));
+
+    // Tab titles draw derived labels (clipped at 28 runes for long names).
+    try s.click("child_0_1");
+    _ = try s.text_box("subagent_tab_0", "DX diff budgets");
+    try s.click("child_0_2");
+    _ = try s.text_box("subagent_tab_0", "review of DX");
+    try s.click("child_0_4");
+    const long_tab = try row_text_prefix(&s, "subagent_tab_0", "K24 elements API gaps");
+    try T.expect(std.mem.endsWith(u8, long_tab, "…"));
+}
+
+test "sidebar tree: workflow role renders layers_2 icon, Workflow label, and child connector" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "yw_wf",
+            .state = "running",
+            .role = "workflow",
+            .agent = "workflow",
+            .name = "deploy",
+            .parent_id = "sup:root",
+            .started_ms = 1000,
+        },
+        .{
+            .session = "yw_sub",
+            .state = "running",
+            .role = "subagent",
+            .agent = "subagent",
+            .name = "step one",
+            .parent_id = "yw_wf",
+            .depth = 1,
+            .started_ms = 2000,
+        },
+    });
+    try T.expectEqual(.layers_2, (try s.row_icon("child_0_0")).icon);
+    try T.expectEqual(.square, (try s.row_icon("child_0_1")).icon);
+    // Hover card shows "Workflow" metadata label.
+    const row_box = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_text(&s, row_box.x + row_box.width, "Workflow"));
+}
+
+// no reference test: the reference roster had no slot rule for dismissed subagents (user shots
+//   2026-12-05: "+6 more" and no row while 6 subagents ran).
+test "sidebar: a dismissed ended subagent takes no slot from a running one" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_subagents(&.{DONE});
+    try s.dismiss("session_0");
+    const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    var rows: [slots + 1]client.wire.SubagentInfo = undefined;
+    var ids: [slots][16]u8 = undefined;
+    for (rows[0..slots], &ids, 0..) |*row, *bytes, i| {
+        const live = i < 6;
+        row.* = .{
+            .session = try std.mem.print(bytes, "w_{d}", .{i}),
+            .state = if (live) "running" else "done",
+        };
+    }
+    rows[slots] = DONE;
+    const partial = s.app.load_subagents(&rows);
+    try s.frame();
+    try T.expectEqual(slots, s.app.subagent_count());
+    for (rows[0..6]) |row| try T.expect(s.app.subagents.find(row.session) != null);
+    try T.expect(s.app.subagents.find(DONE.session) == null);
+    try T.expectEqual(0, s.app.subagent_counts(0).more);
+    try T.expect(!partial);
+    // The dismissal holds: the next roster still gives the subagent no slot.
+    try T.expect(!s.app.load_subagents(&rows));
+    try T.expect(s.app.subagents.find(DONE.session) == null);
+    try T.expectEqual(0, s.app.subagent_counts(0).more);
+}
+
+// no reference test: the reference cut the roster with no "+N more" row (user shots
+//   2026-12-05: "+6 more" and no row while 6 subagents ran).
+test "sidebar: running subagents get rows before 70 ended ones; +N more counts the rest" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [76]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        const live = i < 6;
+        row.* = .{
+            .session = try std.mem.print(bytes, "w_{d}", .{i}),
+            .state = if (live) "running" else "done",
+        };
+    }
+    try T.expect(s.app.load_subagents(&rows));
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    for (rows[0..6]) |row| try T.expect(s.app.subagents.find(row.session) != null);
+    try T.expectEqual(@as(u32, 12), s.app.subagent_counts(0).more);
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    // Initially paginated to SUBAGENT_ROWS (16): 48 hidden loaded + 12 beyond the 64-slot cap.
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+60 more") != null);
+    // Expand all loaded rows; the 12 runs beyond the 64-slot cap remain in "+12 more".
+    for (0..3) |_| {
+        try s.click("subagent_more_0");
+        s.app.side.first = std.math.maxInt(u32);
+        try s.frame();
+    }
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more") != null);
+}
+
+test "sidebar dots: shows Awaiting, Failed, running statuses and folds to open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "a1", .title = "alpha one", .status = .idle },
+        .{ .id = "a2", .title = "alpha two", .status = .idle },
+        .{ .id = "a3", .title = "alpha three", .status = .idle },
+        .{ .id = "b1", .title = "beta one", .status = .idle },
+        .{ .id = "sc1", .title = "scratch one", .status = .idle },
+    });
+    try s.app.set_current("a1");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const sel_json =
+        \\{"session":"a1","seq":1,"type":"request.opened","data":{"request":"s1",
+        \\"session":"a1","kind":"select","title":"Pick a lockfile","options":["Allow","Block"]}}
+    ;
+    const sel_ev = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, sel_json, .{});
+    try T.expectEqual(.applied, try link.apply(&s.app, scratch, .{ .event = sel_ev }));
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Pick a lockfile") != null);
+
+    // alpha one awaits the lockfile pick, beta one fails with "boom", scratch one runs.
+    s.app.sessions.items[0].status = .running;
+    s.app.sessions.items[0].set_waiting_prompt("Pick a lockfile", false);
+    s.app.sessions.items[3].failed = true;
+    s.app.sessions.items[3].set_fail_msg("boom");
+    s.app.sessions.items[4].status = .running;
+    try s.app.set_current("a2");
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Awaiting: Pick a lock") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Failed: boom") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "running") != null);
+
+    // Click the "Sessions" header to fold the list: only the open session stays visible.
+    try s.click("project_0");
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha two") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha one") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha three") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "beta one") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "scratch one") == null);
+}
+
+test "sidebar dependent: finished code subagent stays with Waiting for review until reviewer ends" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    try s.load_subagents(&.{
+        .{
+            .session = "code_1",
+            .state = "done",
+            .role = "subagent",
+            .agent = "subagent",
+            .name = "DX code",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "rev_1",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "code_1",
+            .name = "DX review",
+            .started_ms = 1_500,
+        },
+    });
+    // View the finished code subagent, then leave its tab for Main.
+    try s.click("child_0_0");
+    s.app.toggle_subagent_tab_pin(0);
+    try s.click("main_tab");
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Code subagent stays in the tree with "Waiting for review" and reviewer nests under it.
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    const code_title = try s.text_box("child_0_0", "DX code");
+    const rev_title = try s.text_box("child_0_1", "review of DX");
+    try T.expect(rev_title.x > code_title.x);
+    _ = try s.text_box("child_0_0", "Waiting for review");
+    const forest = s.app.side.forest_cache.slice();
+    try T.expectEqual(@as(usize, 2), forest.len);
+    try T.expectEqual(@as(u8, 0), forest[0].depth);
+    try T.expectEqual(@as(u8, 1), forest[1].depth);
+
+    // Once the reviewer finishes, the code subagent returns to "Done" and auto-dismiss resumes.
+    try s.subagent_update(
+        "{\"session\":\"rev_1\",\"state\":\"done\",\"role\":\"reviewer\"," ++
+            "\"agent\":\"reviewer\",\"of\":\"code_1\",\"name\":\"DX review\",\"ended_ms\":6000}",
+    );
+    _ = try s.text_box("child_0_0", "Done");
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+}
+
+test "sidebar dependent: auto-dismissed code subagent reappears when live reviewer starts" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    const ended_ms: i64 = 1_800_000_000_000;
+    s.app.wall_ms = ended_ms + 5_000;
+    const code_row: client.wire.SubagentInfo = .{
+        .session = "code_2",
+        .state = "done",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "DX code",
+        .ended_ms = ended_ms,
+    };
+    try s.load_subagents(&.{code_row});
+    // Auto-dismiss already hid code_2.
+    try T.expect(!s.shown("child_0_0"));
+
+    // Live reviewer arrives via update: code_2 reappears as parent with Waiting for review.
+    try s.subagent_update(
+        "{\"session\":\"rev_2\",\"state\":\"running\",\"role\":\"reviewer\"," ++
+            "\"agent\":\"reviewer\",\"of\":\"code_2\",\"name\":\"DX review\"}",
+    );
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    const code_title = try s.text_box("child_0_0", "DX code");
+    const rev_title = try s.text_box("child_0_1", "review of DX");
+    try T.expect(rev_title.x > code_title.x);
+    _ = try s.text_box("child_0_0", "Waiting for review");
+
+    // Full roster reload while reviewer is still live keeps code_2 in the tree too.
+    try s.load_subagents(&.{
+        code_row,
+        .{
+            .session = "rev_2",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "code_2",
+            .name = "DX review",
+        },
+    });
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    _ = try s.text_box("child_0_0", "Waiting for review");
+}
+
+test "sidebar dependent: live child or non-reviewer of holds parent with Waiting on subagent" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    try s.load_subagents(&.{
+        .{
+            .session = "parent_a",
+            .state = "done",
+            .role = "subagent",
+            .agent = "subagent",
+            .name = "Parent A",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "child_b",
+            .state = "running",
+            .role = "subagent",
+            .agent = "subagent",
+            .parent_id = "parent_a",
+            .name = "Child B",
+        },
+        .{
+            .session = "target_c",
+            .state = "done",
+            .role = "subagent",
+            .agent = "subagent",
+            .name = "Target C",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "dep_d",
+            .state = "running",
+            .role = "subagent",
+            .agent = "subagent",
+            .of = "target_c",
+            .name = "Integrate D",
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Parent A stays with "Waiting on subagent" and Child B nests under it.
+    const parent_box = try s.text_box("child_0_0", "Parent A");
+    const child_box = try s.text_box("child_0_1", "Child B");
+    try T.expect(child_box.x > parent_box.x);
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+
+    // Target C stays with "Waiting on subagent" for non-reviewer `of` dependent D.
+    const target_box = try s.text_box("child_0_2", "Target C");
+    const dep_box = try s.text_box("child_0_3", "Integrate D");
+    try T.expect(dep_box.x > target_box.x);
+    _ = try s.text_box("child_0_2", "Waiting on subagent");
+
+    // Once Child B ends, Parent A returns to "Done" and auto-dismisses after cleanup delay.
+    try s.subagent_update(
+        "{\"session\":\"child_b\",\"state\":\"done\",\"role\":\"subagent\"," ++
+            "\"agent\":\"subagent\",\"parent_id\":\"parent_a\"," ++
+            "\"name\":\"Child B\",\"ended_ms\":6000}",
+    );
+    _ = try s.text_box("child_0_0", "Done");
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
+}
+
+test "sidebar dependent: cyclic dependencies terminate safely and render" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    try s.load_subagents(&.{
+        .{
+            .session = "cyc_a",
+            .state = "done",
+            .role = "subagent",
+            .parent_id = "cyc_b",
+            .name = "Cycle A",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "cyc_b",
+            .state = "running",
+            .role = "subagent",
+            .parent_id = "cyc_a",
+            .name = "Cycle B",
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("child_0_1"));
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+
+    // When both cycle members are ended, neither holds the other and both auto-dismiss.
+    try s.subagent_update(
+        "{\"session\":\"cyc_b\",\"state\":\"done\",\"role\":\"subagent\"," ++
+            "\"parent_id\":\"cyc_a\",\"name\":\"Cycle B\",\"ended_ms\":6000}",
+    );
+    s.t.clock_ms += 1_500;
+    try s.frame();
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+}
+
+test "sidebar dependent: transitive chain keeps grandparent and parent with distinct wait labels" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.subagents_cleanup_s = 1;
+    try s.load_subagents(&.{
+        .{
+            .session = "sup_1",
+            .state = "done",
+            .role = "orchestrator",
+            .agent = "orchestrator",
+            .name = "Plan lead",
+            .ended_ms = 1_000,
+        },
+        .{
+            .session = "code_1",
+            .state = "done",
+            .role = "subagent",
+            .agent = "subagent",
+            .parent_id = "sup_1",
+            .name = "DX code",
+            .ended_ms = 2_000,
+        },
+        .{
+            .session = "rev_1",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .parent_id = "sup_1",
+            .of = "code_1",
+            .name = "DX review",
+            .started_ms = 2_500,
+        },
+    });
+    s.t.clock_ms += 5_000;
+    try s.frame();
+
+    // Transitive wait: sup_1 waits on subagent, code_1 waits for review, rev_1 nests at depth 2.
+    const sup_box = try s.text_box("child_0_0", "Plan lead");
+    const code_box = try s.text_box("child_0_1", "DX code");
+    const rev_box = try s.text_box("child_0_2", "review of DX");
+    try T.expect(code_box.x > sup_box.x);
+    try T.expect(rev_box.x > code_box.x);
+    _ = try s.text_box("child_0_0", "Waiting on subagent");
+    _ = try s.text_box("child_0_1", "Waiting for review");
+    const forest = s.app.side.forest_cache.slice();
+    try T.expectEqual(@as(usize, 3), forest.len);
+    try T.expectEqual(@as(u8, 0), forest[0].depth);
+    try T.expectEqual(@as(u8, 1), forest[1].depth);
+    try T.expectEqual(@as(u8, 2), forest[2].depth);
+}
+
+test "sidebar dependent: background session keeps finished parent with live reviewer nested" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .idle },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    try s.app.set_current("other");
+    try s.app.set_current("root");
+    s.app.subagents_cleanup_s = 10;
+    const ended_ms: i64 = 1_800_000_000_000;
+    s.app.wall_ms = ended_ms + 30_000;
+    try s.app.side.background.append("other", &.{
+        .{
+            .session = "bg_code",
+            .state = "done",
+            .role = "subagent",
+            .agent = "subagent",
+            .name = "BG code",
+            .ended_ms = ended_ms,
+        },
+        .{
+            .session = "bg_rev",
+            .state = "running",
+            .role = "reviewer",
+            .agent = "reviewer",
+            .of = "bg_code",
+            .name = "BG review",
+            .started_ms = ended_ms + 1_000,
+        },
+    }, &.{});
+    try s.frame();
+
+    // Background sweep does not dismiss bg_code while bg_rev is live; nesting and status hold.
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(1));
+    const code_box = try s.text_box("child_1_0", "BG code");
+    const rev_box = try s.text_box("child_1_1", "review of BG");
+    try T.expect(rev_box.x > code_box.x);
+    _ = try s.text_box("child_1_0", "Waiting for review");
+
+    // Explicit session dismissal still hides both rows together.
+    try s.dismiss("session_1");
+    try T.expectEqual(@as(u32, 0), s.app.listed_subagent_count(1));
+    try T.expect(!s.shown("child_1_0"));
+    try T.expect(!s.shown("child_1_1"));
+}
+
+test "sidebar session switch: leaving a session preserves live subagents and live updates" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "sess_a", .title = "Session A", .status = .idle },
+        .{ .id = "sess_b", .title = "Session B", .status = .idle },
+    });
+    try s.app.set_current("sess_a");
+    try s.app.update_subagent(.{
+        .session = "sub_live",
+        .state = "running",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Build fix",
+        .started_ms = 1_000,
+    });
+    try s.frame();
+    _ = try s.text_box("child_0_0", "Build fix");
+
+    // Switching away flushes sess_a's live subagents into the background roster.
+    try s.app.switch_session("sess_b", .existing);
+    try s.frame();
+    try T.expectEqual(@as(u32, 1), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+
+    // Background subagent.updated adds a second live subagent and updates the first in place.
+    try s.app.update_background_subagent("sess_a", .{
+        .session = "sub_live",
+        .state = "sleeping",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Build fix",
+    });
+    try s.app.update_background_subagent("sess_a", .{
+        .session = "sub_second",
+        .state = "queued",
+        .role = "subagent",
+        .agent = "subagent",
+        .name = "Lint pass",
+    });
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+    _ = try s.text_box("child_0_1", "Lint pass");
+
+    // Seeding back when returning to sess_a restores both rows immediately.
+    try s.app.switch_session("sess_a", .existing);
+    s.app.seed_subagents_from_background("sess_a");
+    try s.frame();
+    try T.expectEqual(@as(u32, 2), s.app.listed_subagent_count(0));
+    _ = try s.text_box("child_0_0", "Build fix");
+    _ = try s.text_box("child_0_1", "Lint pass");
+}
+
+test "subagent_tabs: background remove adjusts earlier owner ranges after out-of-order upsert" {
+    // Case 1: need_you_ranges bumped on earlier owner s_0 by upsert on later owner s_1.
+    var bg_ny: subagent_tabs.Background = .{};
+    try bg_ny.append("s_0", &.{.{ .session = "w_0", .state = "running" }}, &.{});
+    try bg_ny.append("s_1", &.{.{ .session = "w_1", .state = "running" }}, &.{});
+    try bg_ny.upsert("s_1", .{ .session = "ny_1", .state = "done", .needs_you = true }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_ny.need_you_kept);
+
+    bg_ny.remove("s_1");
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_kept);
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_of("s_0").len);
+
+    try bg_ny.upsert("s_0", .{ .session = "ny_0", .state = "failed", .needs_you = true }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_ny.need_you_of("s_0").len);
+    try T.expectEqualStrings("ny_0", bg_ny.need_you_of("s_0")[0].id.get());
+    try bg_ny.upsert("s_0", .{ .session = "w_0b", .state = "queued" }, &.{});
+    try T.expectEqual(@as(u32, 2), bg_ny.range("s_0").count);
+    bg_ny.remove("s_0");
+    try T.expectEqual(@as(u32, 0), bg_ny.owner_count);
+    try T.expectEqual(@as(u32, 0), bg_ny.count);
+    try T.expectEqual(@as(u32, 0), bg_ny.need_you_kept);
+
+    // Case 2: regular ranges bumped on earlier owner s_0 by upsert on later owner s_1.
+    var bg_reg: subagent_tabs.Background = .{};
+    try bg_reg.append("s_0", &.{.{
+        .session = "ny_a",
+        .state = "done",
+        .needs_you = true,
+    }}, &.{});
+    try bg_reg.append("s_1", &.{.{
+        .session = "ny_b",
+        .state = "done",
+        .needs_you = true,
+    }}, &.{});
+    try bg_reg.upsert("s_1", .{ .session = "run_1", .state = "running" }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_reg.count);
+
+    bg_reg.remove("s_1");
+    try T.expectEqual(@as(u32, 0), bg_reg.count);
+    try T.expectEqual(@as(u32, 0), bg_reg.range("s_0").count);
+
+    try bg_reg.upsert("s_0", .{ .session = "run_0", .state = "running" }, &.{});
+    try T.expectEqual(@as(u32, 1), bg_reg.range("s_0").count);
+    try T.expectEqual(subagent_tabs.State.running, bg_reg.find_state("s_0", "run_0").?);
+    bg_reg.remove("s_0");
+    try T.expectEqual(@as(u32, 0), bg_reg.owner_count);
+    try T.expectEqual(@as(u32, 0), bg_reg.count);
+    try T.expectEqual(@as(u32, 0), bg_reg.need_you_kept);
+}
+
+fn planned_child_count(app: *const App, owner: u32) u32 {
+    var n: u32 = 0;
+    for (app.side.lines()) |item| switch (item.line) {
+        .child => |c| if (c.owner == owner) {
+            n += 1;
+        },
+        else => {},
+    };
+    return n;
+}
+
+fn has_planned_subagent(app: *const App, owner: u32, id: []const u8) bool {
+    const idx = app.subagents.find(id) orelse return false;
+    for (app.side.lines()) |item| switch (item.line) {
+        .child => |c| if (c.owner == owner and c.index == @backingInt(idx)) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "sidebar subagent tree: connector lines clip to sessions viewport and never overlap footer" {
+    const heights = [_]f32{ 220, 235, 250, 265, 280, 295, 310 };
+    var saw_clipped_child = false;
+    for (heights) |height| {
+        var s: Screen = .{
+            .app = .init(gpa),
+            .ctx = try ymui.Context.create(gpa, .{}),
+            .t = .init(gpa, .pixels(.{ .width = 1400, .height = height }, 1)),
+        };
+        defer s.deinit();
+        try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+        try s.app.set_current("root");
+        try s.load_subagents(&.{
+            .{ .session = "w_lead", .state = "running", .name = "Lead" },
+            .{ .session = "w_sub1", .state = "running", .name = "Sub 1", .parent_id = "w_lead" },
+            .{ .session = "w_sub2", .state = "running", .name = "Sub 2", .parent_id = "w_lead" },
+            .{ .session = "w_sib", .state = "running", .name = "Sibling" },
+            .{ .session = "w_sib2", .state = "running", .name = "Sibling 2" },
+        });
+        const list_id = s.ctx.find_tag("sessions") orelse return error.TagNotFound;
+        const list = s.ctx.box_of(list_id) orelse return error.TagNotFound;
+        const foot_id = s.ctx.find_tag("side_foot") orelse return error.TagNotFound;
+        const foot = s.ctx.box_of(foot_id) orelse return error.TagNotFound;
+        const list_bottom = list.y + list.height;
+        try T.expect(foot.y >= list_bottom - 0.01);
+
+        // Confirm at least one height exercises a child row partially crossing the list bottom.
+        for (0..5) |idx| {
+            var tag_buf: [24]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "child_0_{d}", .{idx}) catch unreachable;
+            if (s.ctx.find_tag(tag)) |id| {
+                if (s.ctx.box_of(id)) |box| {
+                    if (box.y < list_bottom and box.y + box.height > list_bottom + 1) {
+                        saw_clipped_child = true;
+                    }
+                }
+            }
+        }
+
+        // Every faint 1 px tree connector inside the sidebar column must stay within `sessions`.
+        var tree_segments: u32 = 0;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .rectangle or c.data == .none) continue;
+            if (s.ctx.data.items[@backingInt(c.data)].color != .faint) continue;
+            if (c.box.width > 1.01 and c.box.height > 1.01) continue;
+            if (c.box.x < list.x or c.box.x >= list.x + list.width) continue;
+            tree_segments += 1;
+            try T.expect(c.box.y >= list.y - 0.01);
+            try T.expect(c.box.y + c.box.height <= list_bottom + 0.01);
+            try T.expect(c.box.y + c.box.height <= foot.y + 0.01);
+        }
+        try T.expect(tree_segments > 0);
+    }
+    try T.expect(saw_clipped_child);
+}
+
+test "sidebar: clicking +N more expands hidden subagents and Show less collapses back" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [24]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        const id = try std.mem.print(bytes, "w_{d:0>2}", .{i});
+        // Place a live reviewer nested under a finished late parent to verify ancestor retention.
+        if (i == 22) {
+            row.* = .{ .session = id, .state = "done", .name = "Finished parent" };
+        } else if (i == 23) {
+            row.* = .{
+                .session = id,
+                .state = "running",
+                .name = "Live reviewer",
+                .parent_id = rows[22].session,
+            };
+        } else {
+            row.* = .{
+                .session = id,
+                .state = if (i < 2) "running" else "done",
+                .name = "Worker",
+            };
+        }
+    }
+    try s.load_subagents(&rows);
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    // Scroll to the bottom so "+8 more" is visible and clickable.
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(!s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+8 more") != null);
+    // Active nested reviewer and its finished parent are kept in the initial planned slice.
+    try T.expect(has_planned_subagent(&s.app, 0, "w_22"));
+    try T.expect(has_planned_subagent(&s.app, 0, "w_23"));
+
+    // Clicking "+8 more" expands the remaining 8 loaded rows and exposes "Show less".
+    try s.click("subagent_more_0");
+    try T.expectEqual(@as(u32, 24), planned_child_count(&s.app, 0));
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Show less") != null);
+
+    // Clicking "Show less" collapses back to SUBAGENT_ROWS and restores "+8 more".
+    try s.click("subagent_less_0");
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(!s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+8 more") != null);
+}
+
+test "sidebar: +N more pages through 64 loaded subagents, indicates limit, and collapses" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [76]client.wire.SubagentInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{
+            .session = try std.mem.print(bytes, "r_{d:0>2}", .{i}),
+            .state = if (i < 4) "running" else "done",
+        };
+    }
+    try T.expect(s.app.load_subagents(&rows));
+    try s.frame();
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+
+    // Page through all 64 loaded items in SUBAGENT_MORE (16) increments.
+    const expected_shown = [_]u32{ 32, 48, 64 };
+    for (expected_shown) |want| {
+        s.app.side.wheeled = true;
+        s.app.side.first = std.math.maxInt(u32);
+        try s.frame();
+        try T.expect(s.shown("subagent_more_0"));
+        try s.click("subagent_more_0");
+        try T.expectEqual(want, planned_child_count(&s.app, 0));
+    }
+
+    // At the 64-run cap, "+12 more (limit 64)" and "Show less" both show; clicking explains cap.
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more (limit 64)") != null);
+    const toasts_before = s.app.toasts.items().len;
+    try s.click("subagent_more_0");
+    try T.expectEqual(toasts_before + 1, s.app.toasts.items().len);
+    try T.expectEqual(@as(u32, 64), planned_child_count(&s.app, 0));
+
+    // Clicking "Show less" collapses back to SUBAGENT_ROWS.
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try s.click("subagent_less_0");
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+}
+
+test "sidebar: running subagent row displays live model and effort badge before completion" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 360;
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{
+        .{
+            .session = "r_neon",
+            .name = "coder",
+            .state = "running",
+            .model = "antigravity/gemini-4-neon",
+            .effort = .high,
+        },
+        .{
+            .session = "r_opus",
+            .name = "reviewer",
+            .state = "running",
+            .model = "anthropic/claude-opus-4-6",
+            .effort = .high,
+        },
+    });
+    try T.expect(s.shown("subagent_model_badge"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Neon High") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Opus High") != null);
+}
+
+test "sidebar: compact association chip shows single ref or +N summary with bounded hover popover" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_none", .title = "Plain session", .status = .idle },
+        .{ .id = "s_one", .title = "fix{issue=\"#123\"} single ref", .status = .idle },
+        .{
+            .id = "s_many",
+            .title = "fix{issue=\"#123\"} fix{pr=\"#45\"} #200 PR #99",
+            .status = .running,
+        },
+    });
+    try s.app.set_current("s_many");
+    try s.frame();
+
+    // 0 refs -> no chip; 1 ref -> single chip "#123"; 4 refs -> "#123 +3".
+    try T.expect(!s.shown("session_assoc_0"));
+    try T.expect(s.shown("session_assoc_1"));
+    try T.expect(s.shown("session_assoc_2"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"#123\"") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"#123 +3\"") != null);
+    try T.expect(!s.shown("assoc_popover"));
+
+    // Hovering the single-ref chip does not open the multi-item popover.
+    try s.t.move_to(s.ctx, "session_assoc_1");
+    try s.frame();
+    try T.expect(!s.shown("assoc_popover"));
+
+    // Hovering the multi-ref chip opens the bounded hover popover listing all 4 items.
+    try s.t.move_to(s.ctx, "session_assoc_2");
+    try s.frame();
+    const pop_id = s.ctx.find_tag("assoc_popover") orelse return error.MissingAssocPopover;
+    const box = s.ctx.box_of(pop_id) orelse return error.MissingAssocPopoverBox;
+    try T.expect(box.x >= 0 and box.y >= 0);
+    try T.expect(box.x + box.width <= 1400);
+    try T.expect(box.y + box.height <= 900);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Linked (4)") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "PR #45") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "#200") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "PR #99") != null);
+
+    // Clicking an item in the popover records activation and closes the popover.
+    try s.click("assoc_item_1");
+    try T.expect(!s.shown("assoc_popover"));
+    try T.expect(s.app.side.last_activated_assoc != null);
+    try T.expectEqualStrings("PR #45", s.app.side.last_activated_assoc.?.view().label);
+}
+
+test "sidebar: Waiting on you derives live count, routes clicks, and hides when cleared" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "s_app", .title = "Deploy lane", .status = .running },
+        .{ .id = "s_ask", .title = "Design lane", .status = .running },
+        .{ .id = "s_mcp", .title = "GitHub sync", .status = .running },
+        .{ .id = "s_cur", .title = "Active lane", .status = .idle },
+    });
+    try s.app.set_current("s_cur");
+    try s.frame();
+
+    // Empty state -> hidden (zero visual noise).
+    var list: sidebar.WaitingList = .{};
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 0), list.count());
+    try T.expect(!s.shown("waiting_on_you"));
+
+    // Pending approval + ask_user + wait_continue -> count 3.
+    s.app.sessions.items[0].set_waiting_prompt("Allow bash command?", false);
+    s.app.sessions.items[1].set_waiting_prompt("Which branch should we target?", true);
+    s.app.continuation.set(1_700_000_000_000, true, "in 5m", "Resume integration");
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 3), list.count());
+    try T.expectEqual(sidebar.WaitingKind.approval, list.slice()[0].kind);
+    try T.expectEqual(sidebar.WaitingKind.ask_user, list.slice()[1].kind);
+    try T.expectEqual(sidebar.WaitingKind.wait_continue, list.slice()[2].kind);
+    try s.frame();
+    try T.expect(s.shown("waiting_on_you"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Waiting on you (3)") != null);
+
+    // Add MCP auth waiting prompt -> count 4 with .mcp_auth kind.
+    s.app.sessions.items[2].set_waiting_prompt("Authenticate MCP server github", false);
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 4), list.count());
+    try T.expectEqual(sidebar.WaitingKind.mcp_auth, list.slice()[2].kind);
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Waiting on you (4)") != null);
+
+    // Clicking the pill expands actionable items; clicking item 0 jumps to s_app.
+    try s.click("waiting_on_you");
+    try T.expect(s.shown("waiting_item_0"));
+    try T.expect(s.shown("waiting_item_1"));
+    try T.expect(s.shown("waiting_item_2"));
+    try T.expect(s.shown("waiting_item_3"));
+    try s.click("waiting_item_0");
+    try T.expectEqual(@as(u32, 0), s.app.selected);
+    try T.expectEqual(@import("app.zig").Intent{ .open = 0 }, s.app.take_intent());
+    try T.expect(!s.app.side.waiting_expanded);
+
+    // Clearing all live waiting conditions drops count to 0 and hides the pill automatically.
+    s.app.sessions.items[0].set_waiting_prompt("", false);
+    s.app.sessions.items[1].set_waiting_prompt("", false);
+    s.app.sessions.items[2].set_waiting_prompt("", false);
+    s.app.continuation.clear();
+    sidebar.derive_waiting_items(&s.app, &list);
+    try T.expectEqual(@as(usize, 0), list.count());
+    try s.frame();
+    try T.expect(!s.shown("waiting_on_you"));
+}
+
+test "sidebar subagent card: suppresses detail and prior tooltips so never two hovers" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_subagents(&.{RUNNING});
+    try s.frame();
+
+    // Hover directly over the subagent detail line (which carries status_tip) and wait past 500 ms.
+    const row = s.ctx.box_of(s.ctx.find_tag("child_0_0") orelse return error.NoRow).?;
+    try s.t.script.push(.{ .motion = .{
+        .position = .{ .x = row.x + 36, .y = row.y + row.height - 6 },
+    } });
+    try s.frame();
+    s.t.clock_ms += 600;
+    try s.frame();
+
+    try T.expect(s.shown("subagent_card"));
+    try T.expectEqual(null, s.ctx.tooltip_request);
+    try T.expectEqual(.idle, s.ctx.tooltip_state.phase);
+
+    // Warm handoff: if another tooltip was already visible, moving onto the subagent row
+    // dismisses it immediately instead of leaving a closing tooltip beside the hover card.
+    s.ctx.tooltip_state.phase = .visible;
+    s.ctx.tooltip_state.owner = s.ctx.find_tag("session_0") orelse return error.NoSession;
+    try s.t.script.push(.{ .motion = .{ .position = .{ .x = row.x + 40, .y = row.y + 8 } } });
+    try s.frame();
+
+    try T.expect(s.shown("subagent_card"));
+    try T.expectEqual(null, s.ctx.tooltip_request);
+    try T.expectEqual(.idle, s.ctx.tooltip_state.phase);
+}
+
+const FakeHost = @import("link_test.zig").FakeHost;
+const settle_open = @import("link_test.zig").settle_open;
+const find_async_id = @import("link_test.zig").find_async_id;
+const read_ready = @import("link_test.zig").read_ready;
+const add_project_group = @import("sidebar.zig").add_project_group;
+
+fn subscribe_reply(
+    comptime id: u32,
+    comptime session: []const u8,
+    comptime subagents: []const u8,
+) []const u8 {
+    return reply(id, "{\"last_seq\":1,\"snapshot\":{\"snapshot_seq\":1,\"session\":" ++
+        "{\"id\":\"" ++ session ++ "\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "\"subagents\":[" ++ subagents ++ "]}}");
+}
+
+/// Two project groups on a fake host that serves subscribe: A with `s_a`, and B with a full
+/// page of 5 sessions whose rosters were read with the page.
+const Groups = struct {
+    host: FakeHost,
+    c: client.Client,
+    peer: std.Io.net.Stream,
+    w: std.Io.net.Stream.Writer,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(g: *Groups, s: *Screen) !void {
+        const io = T.io;
+        g.host = try .init(io);
+        errdefer g.host.deinit(io);
+        g.c = try .init(gpa, io, .{ .name = "side-groups", .timeout_ms = 1000 });
+        errdefer g.c.deinit();
+        try g.c.connect(g.host.path());
+        g.peer = try g.host.server.accept(io);
+        g.w = g.peer.writer(io, &.{});
+        g.arena_state = .init(gpa);
+        g.c.served = .empty;
+        g.c.served.insert(.@"session/subscribe");
+        g.c.served.insert(.@"session/unsubscribe");
+        s.app.set_project_root("/work/a");
+        s.app.grammars.checked = true;
+        try T.expectEqual(0, try add_project_group(&s.app, "/work/a"));
+        try T.expectEqual(1, try add_project_group(&s.app, "/work/b"));
+        try s.app.set_project_sessions(&.{.{ .id = "s_a", .status = .running }}, 0);
+        try s.app.set_project_sessions(&.{
+            .{ .id = "s_b", .status = .idle },
+            .{ .id = "b_1", .status = .running },
+            .{ .id = "b_2", .status = .running },
+            .{ .id = "b_3", .status = .running },
+            .{ .id = "b_4", .status = .running },
+        }, 1);
+        // The roster page of group B, as `install_group` appends it: each row has a live run.
+        const owners = [_][]const u8{ "s_b", "b_1", "b_2", "b_3", "b_4" };
+        const runs = [_][]const u8{ "bw_0", "bw_1", "bw_2", "bw_3", "bw_4" };
+        for (owners, runs) |owner, run| {
+            try s.app.side.background.append(owner, &.{
+                .{ .session = run, .state = "running" },
+            }, &.{});
+        }
+    }
+
+    fn deinit(g: *Groups) void {
+        g.arena_state.deinit();
+        g.peer.close(T.io);
+        g.c.deinit();
+        g.host.deinit(T.io);
+    }
+
+    /// A sidebar click on the session row of `id`, and the frames that show it.
+    fn open(g: *Groups, s: *Screen, id: []const u8, line: []const u8) !void {
+        const arena = g.arena_state.allocator();
+        const row = s.app.find_session(id) orelse return error.NoSession;
+        var tag_buffer: [32]u8 = undefined;
+        try s.click(try std.mem.print(&tag_buffer, "session_{d}", .{row}));
+        try g.w.interface.writeAll(line);
+        try link.perform(&s.app, &g.c, arena, .{ .root = "/work/a" });
+        try settle_open(&s.app, &g.c, arena);
+        try T.expectEqualStrings(id, s.app.current().?);
+        try s.frame();
+    }
+
+    /// A `subagent.updated` event of `owner`'s run `run`.
+    fn event(
+        g: *Groups,
+        s: *Screen,
+        owner: []const u8,
+        run: []const u8,
+        seq: i64,
+        state: []const u8,
+    ) !void {
+        const arena = g.arena_state.allocator();
+        var data: std.json.ObjectMap = .empty;
+        try data.put(arena, "session", .{ .string = run });
+        try data.put(arena, "state", .{ .string = state });
+        _ = try link.apply(&s.app, arena, .{ .event = .{
+            .session = owner,
+            .seq = seq,
+            .type = .@"subagent.updated",
+            .data = .{ .object = data },
+        } });
+    }
+};
+
+test "sidebar groups: a session of another group keeps the left owner's running rows" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    try s.frame();
+    const running = "{\"session\":\"w_1\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"running\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(1, "s_a", running));
+    const owner = s.app.find_session("s_a") orelse return error.NoSession;
+    try T.expectEqual(2, planned_child_count(&s.app, owner));
+
+    try g.open(&s, "s_b", comptime subscribe_reply(2, "s_b", ""));
+    try T.expect(!s.app.is_current(owner));
+    try T.expectEqual(2, s.app.listed_subagent_count(owner));
+    try T.expectEqual(2, planned_child_count(&s.app, owner));
+    const last = s.app.find_session("b_4") orelse return error.NoSession;
+    try T.expectEqual(1, planned_child_count(&s.app, last));
+}
+
+test "sidebar groups: a subagent that ends while its owner is not open shows its end state" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    try s.frame();
+    const running = "{\"session\":\"w_1\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"running\"}," ++
+        "{\"session\":\"w_3\",\"state\":\"running\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(1, "s_a", running));
+    try g.open(&s, "s_b", comptime subscribe_reply(2, "s_b", ""));
+
+    const ends = [_]subagent_tabs.State{ .done, .failed, .cancelled };
+    const runs = [_][]const u8{ "w_1", "w_2", "w_3" };
+    for (ends, runs, 0..) |end, run, k| {
+        try g.event(&s, "s_a", run, 2 + @as(i64, @intCast(k)), @tagName(end));
+    }
+    for (ends, runs) |end, run| {
+        const state = s.app.side.background.find_state("s_a", run) orelse
+            return error.NoSubagent;
+        try T.expectEqual(end, state);
+    }
+
+    // The host's snapshot of the owner lists the end states.
+    const ended = "{\"session\":\"w_1\",\"state\":\"done\"}," ++
+        "{\"session\":\"w_2\",\"state\":\"failed\"}," ++
+        "{\"session\":\"w_3\",\"state\":\"cancelled\"}";
+    try g.open(&s, "s_a", comptime subscribe_reply(3, "s_a", ended));
+    for (ends, runs) |end, run| {
+        const found = s.app.subagents.find(run) orelse return error.NoSubagent;
+        try T.expectEqual(end, s.app.subagents.states[@backingInt(found)]);
+    }
+}
+
+test "sidebar groups: a stale list still ends a row that the open read from the roster cache" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Screen.init();
+    defer s.deinit();
+    var g: Groups = undefined;
+    try g.init(&s);
+    defer g.deinit();
+    g.c.served.insert(.@"subagents/list");
+    try s.frame();
+    const arena = g.arena_state.allocator();
+    // b_4 was never open: its row is from the page read, and bw_4 ended later with no event.
+    try g.open(&s, "b_4", comptime subscribe_reply(1, "b_4", ""));
+    const seeded = s.app.subagents.find("bw_4") orelse return error.NoSubagent;
+    try T.expectEqual(.running, s.app.subagents.states[@backingInt(seeded)]);
+    try link.perform(&s.app, &g.c, arena, .{ .root = "/work/a" });
+    const list_id = find_async_id(&g.c, .subagents_list, "b_4") orelse return error.NoList;
+
+    // An event of another owner comes before the list reply: the reply is stale.
+    try g.event(&s, "s_b", "bw_0", 2, "running");
+    try g.w.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"subagents\":[" ++
+            "{{\"session\":\"bw_4\",\"state\":\"done\"}}]}}}}\n",
+        .{list_id},
+    );
+    for (0..64) |_| {
+        if (!g.c.has_async_tag(.subagents_list, "b_4")) break;
+        _ = try read_ready(&s.app, &g.c, arena, .{ .root = "/work/a" });
+    } else return error.NoReply;
+    const found = s.app.subagents.find("bw_4") orelse return error.NoSubagent;
+    try T.expectEqual(.done, s.app.subagents.states[@backingInt(found)]);
+}

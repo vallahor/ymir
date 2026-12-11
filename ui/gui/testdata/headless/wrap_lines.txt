@@ -1,0 +1,81 @@
+# Tool output and code blocks keep long lines whole by default (Settings: Wrap long lines in the chat): an expanded
+# output scrolls sideways (wheel x, a selection drag to its edge); its Wrap button wraps that block only.
+# Sideways edge scrolling caps each frame's time step at 50 ms. Keep the
+# held drag and all 70 steps, but drive its UI clock instead of sleeping 3.5 s.
+def edge_half_second
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+advance 50
+end
+def edge_scroll
+call edge_half_second
+call edge_half_second
+call edge_half_second
+call edge_half_second
+call edge_half_second
+call edge_half_second
+call edge_half_second
+end
+size 1400 900
+wait "Send a prompt to start"
+type "run"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "run"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "run"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "long-out"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "long-out"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "start_of_long_output word00 word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 TAIL_OF_OUTPUT\nsecond line"}]}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+click "1 tool"
+click "long-out"
+expect "=start_of_long_output word00 word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 TAIL_OF_OUTPUT"
+expect "=Wrap"
+shot build/headless-shots/wrap_lines-wrap_lines_1.png 260 120 900 200
+dump ""
+# trackpad sideways: the line moves (the same op, drawn further left)
+wheel "start_of_long_output" 0 2000
+shot build/headless-shots/wrap_lines-wrap_lines_2.png 260 120 900 200
+wheel "start_of_long_output" 0 -2000
+# a selection drag held at the box's right edge scrolls it there: the copy reaches the line's end
+down "start_of_long_output" x=330
+move "start_of_long_output" x=600
+move "start_of_long_output" x=838
+call edge_scroll
+up 838 220
+key cmd+c
+expect-clip "TAIL_OF_OUTPUT"
+# its Wrap button wraps this output only
+click "=Wrap"
+wait "No wrap"
+expect-not "=start_of_long_output word00 word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 TAIL_OF_OUTPUT"
+expect "TAIL_OF_OUTPUT"
+# a code block: the same (Settings' default, the drag to its edge)
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700002000}}
+agent {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "```python\nfirst_code_line = v00 + v01 + v02 + v03 + v04 + v05 + v06 + v07 + v08 + v09 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39 + LASTWORD\n```\n"}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "```python\nfirst_code_line = v00 + v01 + v02 + v03 + v04 + v05 + v06 + v07 + v08 + v09 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39 + LASTWORD\n```\n"}], "timestamp": 1761700002000}}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+wait "first_code_line"
+dump ""
+expect-not "LASTWORD"
+down "first_code_line" x=300
+move "first_code_line" x=600
+move "first_code_line" x=838
+call edge_scroll
+# The code line is at y=478..498 after the wrapped tool block. Release in that
+# same line; the old tool-output y=220 clears the code selection on release.
+up 838 488
+key cmd+c
+expect-clip "first_code_line"
+expect-clip "LASTWORD"

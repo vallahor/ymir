@@ -1,0 +1,36 @@
+# The thinking row: brain icon, "Thinking for 1s" while it thinks (timed live), "Thought for …" after, a one-line preview;
+# a click opens the text (Markdown, muted). A message not timed live takes the time to the next model call's message.
+wait "Send a prompt to start"
+type "fix the build"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "fix the build"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "fix the build"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "**Planning the fix**\n\nThe build fails in `main.go`. I should read it first."}}
+# a turn with no tool yet draws its thinking row open, with no tool group
+expect-not "0 tools"
+expect "=Thinking"
+expect "=Planning the fix"
+agent {"type": "message_update", "assistantMessageEvent": {"type": "thinking_end"}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "**Planning the fix**\n\nThe build fails in `main.go`. I should read it first."}, {"type": "toolCall", "id": "t1", "name": "read", "arguments": {"path": "main.go"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "read", "args": {"path": "main.go"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "read", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+# the ended message names its thinking "Thought"
+expect "=Thought"
+# not timed live (no deltas): 12 s to the next message
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700003000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "The *import* is missing.\nAdd it."}], "timestamp": 1761700003000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700015000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixed."}], "timestamp": 1761700015000}}
+dump ""
+expect "=Thought for 12s"
+expect "=The import is missing."
+click "=Thought for 12s"
+expect "=Add it."
+expect-not "=The import is missing."
+click "=Thought for 12s"
+expect-not "=Add it."
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}

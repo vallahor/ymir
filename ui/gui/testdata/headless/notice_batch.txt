@@ -1,0 +1,18 @@
+size 1400 900
+wait "Send a prompt to start"
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"#1 from yw_one:\none body\n\n#2 from yw_two, the answer to your #3:\ntwo body"}}
+wait "yw_one · Message → me"
+wait "yw_two · Reply to #3 → me"
+expect "one body"
+expect "two body"
+expect-not "#2 from"
+expect-not "=Steer"
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":"[ymir wake] a message came\n\n#12 from first:\nfirst body\n\n#13 from second, the answer to your #4:\nsecond body\n\nYour turn: src/batch.odin is yours now. Release it (claim release) when done."}}
+wait "first · Message → me"
+wait "second · Reply to #4 → me"
+wait "ymir · Claim granted"
+expect "src/batch.odin is yours now."
+expect-not "#13 from"
+expect-not "Your turn:"
+quit

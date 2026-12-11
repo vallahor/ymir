@@ -1,0 +1,30 @@
+size 1400 900
+wait "subagent: Waiting f" 8000
+# Default sidebar is 260; reproduce the reported roughly 312 px width.
+drag 260 300 312 300
+move 900 800
+wait "=Done" 8000
+expect-not "Done · Cleanup pending"
+expect-not "<Clock>"
+expect-not "<Broom>"
+expect "subagent: Waiting f"
+expect "Preserve saved"
+expect-not "card-diff-finite: awaiting"
+dump
+shot build/headless-shots/sidebar_layout_followup-after-1x.png 0 80 316 390 scale 1
+drag 312 600 260 600
+dump
+shot build/headless-shots/sidebar_layout_followup-260-1x.png 0 80 264 390 scale 1
+drag 260 600 210 600
+dump
+shot build/headless-shots/sidebar_layout_followup-210-1x.png 0 80 214 390 scale 1
+density 2
+dump
+shot build/headless-shots/sidebar_layout_followup-210-2x.png 0 80 214 390 scale 0.5
+drag 210 600 260 600
+dump
+shot build/headless-shots/sidebar_layout_followup-260-2x.png 0 80 264 390 scale 0.5
+drag 260 600 312 600
+dump
+shot build/headless-shots/sidebar_layout_followup-after-2x.png 0 80 316 390 scale 0.5
+quit

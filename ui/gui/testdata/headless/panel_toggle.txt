@@ -1,0 +1,8 @@
+# Smoke journey for toggling side panels from header buttons (both right and left panel hide/restore checks live in ui/app/dock_app_test.zig).
+size 1400 900
+wait "Send a prompt to start"
+click "<Panel_Right>"
+wait-gone "=Diff"
+click "<Panel_Right>"
+wait "=Diff"
+quit

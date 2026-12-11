@@ -1,0 +1,1988 @@
+//! Native Git (and colocated Jujutsu `jj`) right-pane panel: toolbar (branch, ahead/behind,
+//! Fetch / Pull / Push), paused-operation & conflict banner, 5 tabs (`Status`, `Files`/`Changes`,
+//! `Branches`/`Bookmarks`, `Commits`/`Log`, `Stash`/`Operations`), inline stage/unstage/discard
+//! per file & hunk, commit composer (message, Amend, Commit, Push, Undo), confirmation strip,
+//! keyboard navigation (`1`-`5`, `j`/`k`, `Space`, `Enter`, `d`, `s`, `c`, `y`, `Esc`), and
+//! per-session `view_keep` state preservation.
+//!
+//! Reference layout and labels: `src/gui/app_git_panel.odin`, `src/gui/app_git_tabs.odin`,
+//! `src/gui/app_branches.odin`, `src/gui/app_commits.odin`, and `src/gui/app_panel_keep.odin`
+//! at `a0301b53d`.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
+const kit = ymui.components;
+const ymir_client = @import("ymir_client");
+const jj_panel = @import("jj_panel.zig");
+
+const wire = ymir_client.wire;
+const Allocator = std.mem.Allocator;
+const Context = ymui.Context;
+const Icon = ymui.command.Icon;
+const ColorToken = ymui.command.ColorToken;
+const assert = std.debug.assert;
+
+pub const Error = ymui.context.Error;
+
+pub const MSG_BYTES_MAX: usize = 1024;
+pub const INPUT_BYTES_MAX: usize = 256;
+pub const CONFIRM_REF_BYTES_MAX: usize = 256;
+pub const OPEN_KEYS_MAX: usize = 64;
+
+/// Tabs of the Git panel (`src/gui/app_git_tabs.odin:36`).
+pub const Tab = enum(u8) {
+    status,
+    files,
+    branches,
+    commits,
+    stash,
+
+    /// Exact tab label for Git vs colocated jj (`src/gui/app_git_tabs.odin:441-460`).
+    pub fn label(tab: Tab, is_jj: bool) []const u8 {
+        if (is_jj) {
+            return switch (tab) {
+                .status => "Status",
+                .files => "Changes",
+                .branches => "Bookmarks",
+                .commits => "Log",
+                .stash => "Operations",
+            };
+        }
+        return switch (tab) {
+            .status => "Status",
+            .files => "Files",
+            .branches => "Branches",
+            .commits => "Commits",
+            .stash => "Stash",
+        };
+    }
+
+    pub fn from_digit(ch: u8) ?Tab {
+        return switch (ch) {
+            '1' => .status,
+            '2' => .files,
+            '3' => .branches,
+            '4' => .commits,
+            '5' => .stash,
+            else => null,
+        };
+    }
+};
+
+/// Active confirmation strip prompt (`src/gui/app_git_tabs.odin:78`).
+pub const Confirm = enum(u8) {
+    none,
+    delete_branch,
+    drop_stash,
+    reset_hard,
+    abandon,
+    remove_tree,
+    discard_file,
+    discard_all,
+};
+
+/// Paused Git or jj conflict state (`src/gui/app_commits.odin:262-268`).
+pub const OpState = enum(u8) {
+    none,
+    merging,
+    rebasing,
+    cherry_picking,
+    jj_conflict,
+
+    pub fn banner_title(op: OpState) []const u8 {
+        return switch (op) {
+            .none => "",
+            .merging => "Merge in progress",
+            .rebasing => "Rebase in progress",
+            .cherry_picking => "Cherry-pick in progress",
+            .jj_conflict => jj_panel.Strings.conflict_banner,
+        };
+    }
+};
+
+/// Stash creation checkboxes (`src/gui/app_git_tabs.odin:80`).
+pub const StashFlags = packed struct(u8) {
+    untracked: bool = true,
+    staged: bool = false,
+    keep: bool = false,
+    _pad: u5 = 0,
+};
+
+/// A single hunk in an inline file diff.
+pub const Hunk = struct {
+    header: []const u8,
+    preview: []const u8 = "",
+    staged: bool = false,
+};
+
+/// A changed file in the staged or working tree (`src/gui/app_git_panel.odin:24-30`).
+pub const FileEntry = struct {
+    path: []const u8,
+    from: []const u8 = "",
+    status: wire.VcsFileStatus = .modified,
+    add: u32 = 0,
+    del: u32 = 0,
+    staged: bool = false,
+    working: bool = false,
+    hunks: []const Hunk = &.{},
+};
+
+/// Input stat record used to build the merged Status file list (`gp_files`).
+pub const StatInput = struct {
+    path: []const u8,
+    from: []const u8 = "",
+    status: wire.VcsFileStatus = .modified,
+    add: u32 = 0,
+    del: u32 = 0,
+};
+
+/// A local or remote branch (`src/gui/app_git_tabs.odin:1103`).
+pub const BranchEntry = struct {
+    name: []const u8,
+    remote: bool = false,
+    current: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+};
+
+/// A commit in history (`src/gui/app_git_tabs.odin:1260`).
+pub const CommitEntry = struct {
+    hash: []const u8,
+    short: []const u8,
+    subject: []const u8,
+    author: []const u8 = "",
+    age: []const u8 = "",
+    is_head: bool = false,
+    has_conflict: bool = false,
+};
+
+/// A stash entry (`src/gui/app_git_tabs.odin:1455`).
+pub const StashEntry = struct {
+    ref: []const u8,
+    message: []const u8,
+    age: []const u8 = "",
+};
+
+/// A git worktree entry (`src/gui/app_git_panel.odin`).
+pub const WorktreeEntry = struct {
+    path: []const u8,
+    branch: []const u8,
+    is_current: bool = false,
+};
+
+/// Agent prompt presets from the Status tab (`src/gui/app_git_panel.odin:300-350`).
+pub const AgentAsk = enum(u8) {
+    commit,
+    review,
+    merge,
+    rebase,
+    resolve,
+};
+
+/// Reset mode for commits (`src/gui/app_git_tabs.odin:1360`).
+pub const ResetMode = enum(u8) {
+    soft,
+    mixed,
+    hard,
+};
+
+/// Action emitted by user interaction in the Git panel.
+pub const Action = union(enum) {
+    stage_file: []const u8,
+    unstage_file: []const u8,
+    stage_all,
+    unstage_all,
+    stage_hunk: struct { path: []const u8, hunk: u32 },
+    unstage_hunk: struct { path: []const u8, hunk: u32 },
+    discard_file: []const u8,
+    discard_hunk: struct { path: []const u8, hunk: u32 },
+    discard_all,
+    commit: struct { message: []const u8, amend: bool },
+    undo_commit,
+    fetch,
+    pull,
+    push,
+    checkout_branch: []const u8,
+    create_branch: []const u8,
+    delete_branch: []const u8,
+    rename_branch: struct { old_name: []const u8, new_name: []const u8 },
+    merge_branch: []const u8,
+    rebase_branch: []const u8,
+    cherry_pick: []const u8,
+    revert_commit: []const u8,
+    reset_commit: struct { hash: []const u8, mode: ResetMode },
+    stash_create: struct { message: []const u8, flags: StashFlags },
+    stash_apply: []const u8,
+    stash_pop: []const u8,
+    stash_drop: []const u8,
+    remove_worktree: []const u8,
+    ask_agent: AgentAsk,
+    op_continue,
+    op_abort,
+    copy_text: []const u8,
+    jj: jj_panel.Action,
+};
+
+/// Exact strings matching `src/i18n/i18n.odin` at `a0301b53d`.
+pub const Strings = struct {
+    pub const no_repo = "Not a git repository";
+    pub const no_repo_text = "Open a project in a git (or jj) repository to stage, commit and manage branches here.";
+    pub const changes = "Changes";
+    pub const no_changes = "No uncommitted changes";
+    pub const stage_all = "Stage all";
+    pub const unstage_all = "Unstage all";
+    pub const discard_all = "Discard all";
+    pub const stage = "Stage";
+    pub const unstage = "Unstage";
+    pub const discard = "Discard";
+    pub const stage_hunk = "Stage hunk";
+    pub const unstage_hunk = "Unstage hunk";
+    pub const ask_agent = "Ask the agent";
+    pub const ag_commit = "Commit";
+    pub const ag_review = "Review";
+    pub const ag_merge = "Merge…";
+    pub const ag_rebase = "Rebase…";
+    pub const ag_resolve = "Resolve with agent";
+    pub const msg_hint = "Commit message";
+    pub const amend = "Amend";
+    pub const commit = "Commit";
+    pub const commit_1 = "Commit 1 file";
+    pub const push = "Push";
+    pub const pull = "Pull";
+    pub const fetch = "Fetch";
+    pub const undo = "Undo";
+    pub const need_msg = "Write a commit message first";
+    pub const nothing_staged = "Stage changes to commit";
+    pub const new_branch_hint = "New branch from here…";
+    pub const create = "Create";
+    pub const local = "Local";
+    pub const remote = "Remote";
+    pub const no_branches = "No local branches";
+    pub const checkout = "Checkout";
+    pub const rename = "Rename";
+    pub const delete = "Delete";
+    pub const copy_name = "Copy name";
+    pub const copy_hash = "Copy hash";
+    pub const worktrees = "Worktrees";
+    pub const remove = "Remove";
+    pub const history = "History";
+    pub const no_commits = "No commits";
+    pub const show_more = "Show more…";
+    pub const cherry_pick = "Cherry-pick";
+    pub const revert = "Revert";
+    pub const reset_soft = "Reset soft";
+    pub const reset_mixed = "Reset mixed";
+    pub const reset_hard = "Reset hard";
+    pub const stash_btn = "Stash";
+    pub const stash_msg = "A message for the stash (optional)";
+    pub const opt_untracked = "Untracked files";
+    pub const opt_staged = "Staged only";
+    pub const opt_keep = "Keep index";
+    pub const no_stashes = "No stashes";
+    pub const apply = "Apply";
+    pub const pop = "Pop";
+    pub const drop = "Drop";
+    pub const cancel = "Cancel";
+    pub const op_continue = "Continue";
+    pub const op_abort = "Abort";
+    pub const keys_git = "j/k move · Enter open · Space stage / checkout / apply · d discard / delete / drop · s stash · c commit · y copy · 1–5 tabs · Esc";
+    pub const keys_jj = "j/k move · Enter open · Space split / new on · d discard / abandon · c describe · y copy · 1–5 tabs · Esc";
+};
+
+/// Per-session preserved Git panel state (`src/gui/app_git_tabs.odin:130-177`, `view_keep.txt`).
+pub const Keep = struct {
+    seen: bool = false,
+    tab: Tab = .status,
+    scroll: [5]f32 = .{ 0, 0, 0, 0, 0 },
+    commit_msg_bytes: [MSG_BYTES_MAX]u8 = undefined,
+    commit_msg_len: u32 = 0,
+    amend: bool = false,
+    open_hashes: [OPEN_KEYS_MAX]u64 = undefined,
+    open_hashes_len: u8 = 0,
+
+    pub fn clear(k: *Keep) void {
+        k.* = .{};
+    }
+};
+
+/// Merges staged and working stat streams by path, sorted lexicographically by path.
+/// reference: src/gui/app_git_panel.odin:35-60 (gp_files)
+pub fn merge_files(
+    gpa: Allocator,
+    staged: []const StatInput,
+    working: []const StatInput,
+    is_jj: bool,
+) Allocator.Error![]FileEntry {
+    var list: std.ArrayListUnmanaged(FileEntry) = .empty;
+    errdefer list.deinit(gpa);
+
+    if (!is_jj) {
+        for (staged) |s| {
+            const idx = find_file_index(list.items, s.path) orelse blk: {
+                try list.append(gpa, .{
+                    .path = s.path,
+                    .from = s.from,
+                    .status = s.status,
+                    .add = s.add,
+                    .del = s.del,
+                    .staged = true,
+                    .working = false,
+                });
+                break :blk list.items.len - 1;
+            };
+            list.items[idx].staged = true;
+            list.items[idx].status = s.status;
+            list.items[idx].add = s.add;
+            list.items[idx].del = s.del;
+            list.items[idx].from = s.from;
+        }
+    }
+
+    for (working) |s| {
+        if (find_file_index(list.items, s.path)) |idx| {
+            if (!list.items[idx].staged) list.items[idx].status = s.status;
+            list.items[idx].add += s.add;
+            list.items[idx].del += s.del;
+            list.items[idx].working = true;
+        } else {
+            try list.append(gpa, .{
+                .path = s.path,
+                .from = s.from,
+                .status = s.status,
+                .add = s.add,
+                .del = s.del,
+                .staged = false,
+                .working = true,
+            });
+        }
+    }
+
+    std.sort.pdq(FileEntry, list.items, {}, struct {
+        fn less(_: void, a: FileEntry, b: FileEntry) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less);
+
+    return list.toOwnedSlice(gpa);
+}
+
+fn find_file_index(items: []const FileEntry, path: []const u8) ?usize {
+    for (items, 0..) |it, i| {
+        if (std.mem.eql(u8, it.path, path)) return i;
+    }
+    return null;
+}
+
+/// Native Git & colocated Jujutsu panel.
+pub const Panel = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    has_repo: bool = false,
+    is_jj: bool = false,
+    busy: bool = false,
+    loading: bool = false,
+    tab: Tab = .status,
+    /// Current branch name (empty if detached or no repo).
+    branch_bytes: [128]u8 = undefined,
+    branch_len: u8 = 0,
+    detached: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    has_upstream: bool = false,
+    op_state: OpState = .none,
+    unmerged_count: u32 = 0,
+
+    /// Merged file list (`Status` and `Files` tabs).
+    files: std.ArrayListUnmanaged(FileEntry) = .empty,
+    /// Local & remote branches (`Branches` tab).
+    branches: std.ArrayListUnmanaged(BranchEntry) = .empty,
+    /// Worktrees (`Branches` tab).
+    worktrees: std.ArrayListUnmanaged(WorktreeEntry) = .empty,
+    /// Commit history (`Status` preview and `Commits`/`Log` tab).
+    commits: std.ArrayListUnmanaged(CommitEntry) = .empty,
+    has_more_commits: bool = false,
+    /// Stashes (`Stash` tab).
+    stashes: std.ArrayListUnmanaged(StashEntry) = .empty,
+
+    /// Expanded row keys (`"p|<path>"`, `"b|<name>"`, `"c|<hash>"`, `"z|<ref>"`).
+    open_hashes: [OPEN_KEYS_MAX]u64 = undefined,
+    open_hashes_len: u8 = 0,
+
+    /// Commit composer state.
+    commit_msg_bytes: [MSG_BYTES_MAX]u8 = undefined,
+    commit_msg_len: u32 = 0,
+    amend: bool = false,
+    can_undo_commit: bool = false,
+
+    /// Branches tab new-branch input.
+    new_branch_bytes: [INPUT_BYTES_MAX]u8 = undefined,
+    new_branch_len: u32 = 0,
+
+    /// Stash tab message & flags.
+    stash_msg_bytes: [INPUT_BYTES_MAX]u8 = undefined,
+    stash_msg_len: u32 = 0,
+    stash_flags: StashFlags = .{},
+
+    /// Confirmation strip state.
+    confirm: Confirm = .none,
+    confirm_ref_bytes: [CONFIRM_REF_BYTES_MAX]u8 = undefined,
+    confirm_ref_len: u16 = 0,
+
+    /// Keyboard selection row index within the active tab.
+    cursor: u32 = 0,
+    scroll: [5]f32 = .{ 0, 0, 0, 0, 0 },
+    keyboard_focused: bool = false,
+
+    /// Colocated Jujutsu sub-state.
+    jj: jj_panel.State,
+
+    /// Pending action to be dispatched by `app.zig`.
+    pending_action: ?Action = null,
+    /// Validation / feedback toast text.
+    last_toast: ?[]const u8 = null,
+
+    pub fn init(gpa: Allocator) Panel {
+        return .{
+            .gpa = gpa,
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .jj = jj_panel.State.init(gpa),
+        };
+    }
+
+    pub fn deinit(panel: *Panel) void {
+        panel.files.deinit(panel.gpa);
+        panel.branches.deinit(panel.gpa);
+        panel.worktrees.deinit(panel.gpa);
+        panel.commits.deinit(panel.gpa);
+        panel.stashes.deinit(panel.gpa);
+        panel.jj.deinit();
+        panel.arena.deinit();
+    }
+
+    pub fn branch(panel: *const Panel) []const u8 {
+        return panel.branch_bytes[0..panel.branch_len];
+    }
+
+    pub fn set_branch(panel: *Panel, name: []const u8, detached: bool, ahead: u32, behind: u32, has_upstream: bool) void {
+        const n = @min(name.len, panel.branch_bytes.len);
+        @memcpy(panel.branch_bytes[0..n], name[0..n]);
+        panel.branch_len = @intCast(n);
+        panel.detached = detached;
+        panel.ahead = ahead;
+        panel.behind = behind;
+        panel.has_upstream = has_upstream;
+        panel.has_repo = true;
+    }
+
+    pub fn commit_msg(panel: *const Panel) []const u8 {
+        return panel.commit_msg_bytes[0..panel.commit_msg_len];
+    }
+
+    pub fn set_commit_msg(panel: *Panel, msg: []const u8) void {
+        const n = @min(msg.len, panel.commit_msg_bytes.len);
+        @memcpy(panel.commit_msg_bytes[0..n], msg[0..n]);
+        panel.commit_msg_len = @intCast(n);
+    }
+
+    pub fn confirm_ref(panel: *const Panel) []const u8 {
+        return panel.confirm_ref_bytes[0..panel.confirm_ref_len];
+    }
+
+    pub fn ask_confirm(panel: *Panel, kind: Confirm, ref: []const u8) void {
+        panel.confirm = kind;
+        const n = @min(ref.len, panel.confirm_ref_bytes.len);
+        @memcpy(panel.confirm_ref_bytes[0..n], ref[0..n]);
+        panel.confirm_ref_len = @intCast(n);
+    }
+
+    pub fn clear_confirm(panel: *Panel) void {
+        panel.confirm = .none;
+        panel.confirm_ref_len = 0;
+    }
+
+    pub fn set_tab(panel: *Panel, tab: Tab) void {
+        if (panel.tab == tab) return;
+        panel.tab = tab;
+        panel.cursor = 0;
+        panel.clear_confirm();
+    }
+
+    pub fn take_action(panel: *Panel) ?Action {
+        if (panel.pending_action) |a| {
+            panel.pending_action = null;
+            return a;
+        }
+        if (panel.jj.take_action()) |ja| {
+            return .{ .jj = ja };
+        }
+        return null;
+    }
+
+    pub fn is_open(panel: *const Panel, prefix: []const u8, key: []const u8) bool {
+        const h = hash_key(prefix, key);
+        for (panel.open_hashes[0..panel.open_hashes_len]) |item| {
+            if (item == h) return true;
+        }
+        return false;
+    }
+
+    pub fn toggle_open(panel: *Panel, prefix: []const u8, key: []const u8) void {
+        const h = hash_key(prefix, key);
+        for (panel.open_hashes[0..panel.open_hashes_len], 0..) |item, i| {
+            if (item == h) {
+                panel.open_hashes[i] = panel.open_hashes[panel.open_hashes_len - 1];
+                panel.open_hashes_len -= 1;
+                return;
+            }
+        }
+        if (panel.open_hashes_len < OPEN_KEYS_MAX) {
+            panel.open_hashes[panel.open_hashes_len] = h;
+            panel.open_hashes_len += 1;
+        }
+    }
+
+    fn hash_key(prefix: []const u8, key: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(prefix);
+        hasher.update("|");
+        hasher.update(key);
+        return hasher.final();
+    }
+
+    /// Saves the panel's view state for the active session (`src/gui/app_git_tabs.odin:147-163`).
+    pub fn save_keep(panel: *const Panel, keep: *Keep) void {
+        keep.seen = true;
+        keep.tab = panel.tab;
+        keep.scroll = panel.scroll;
+        keep.commit_msg_len = panel.commit_msg_len;
+        @memcpy(keep.commit_msg_bytes[0..panel.commit_msg_len], panel.commit_msg_bytes[0..panel.commit_msg_len]);
+        keep.amend = panel.amend;
+        keep.open_hashes_len = panel.open_hashes_len;
+        @memcpy(keep.open_hashes[0..panel.open_hashes_len], panel.open_hashes[0..panel.open_hashes_len]);
+    }
+
+    /// Restores the panel's view state when returning to a session (`src/gui/app_git_tabs.odin:165-177`).
+    /// For a session never seen before, resets to the first tab (`Status`).
+    pub fn load_keep(panel: *Panel, keep: *const Keep) void {
+        if (!keep.seen) {
+            panel.tab = .status;
+            panel.scroll = .{ 0, 0, 0, 0, 0 };
+            panel.commit_msg_len = 0;
+            panel.amend = false;
+            panel.open_hashes_len = 0;
+            panel.cursor = 0;
+            panel.clear_confirm();
+            return;
+        }
+        panel.tab = keep.tab;
+        panel.scroll = keep.scroll;
+        panel.commit_msg_len = keep.commit_msg_len;
+        @memcpy(panel.commit_msg_bytes[0..keep.commit_msg_len], keep.commit_msg_bytes[0..keep.commit_msg_len]);
+        panel.amend = keep.amend;
+        panel.open_hashes_len = keep.open_hashes_len;
+        @memcpy(panel.open_hashes[0..keep.open_hashes_len], keep.open_hashes[0..keep.open_hashes_len]);
+        panel.cursor = 0;
+        panel.clear_confirm();
+    }
+
+    pub fn set_files(panel: *Panel, entries: []const FileEntry) Allocator.Error!void {
+        panel.files.clearRetainingCapacity();
+        const alloc = panel.arena.allocator();
+        for (entries) |e| {
+            var hunks_copy: []Hunk = &.{};
+            if (e.hunks.len > 0) {
+                hunks_copy = try alloc.alloc(Hunk, e.hunks.len);
+                for (e.hunks, 0..) |h, i| {
+                    hunks_copy[i] = .{
+                        .header = try alloc.dupe(u8, h.header),
+                        .preview = try alloc.dupe(u8, h.preview),
+                        .staged = h.staged,
+                    };
+                }
+            }
+            try panel.files.append(panel.gpa, .{
+                .path = try alloc.dupe(u8, e.path),
+                .from = try alloc.dupe(u8, e.from),
+                .status = e.status,
+                .add = e.add,
+                .del = e.del,
+                .staged = e.staged,
+                .working = e.working,
+                .hunks = hunks_copy,
+            });
+        }
+    }
+
+    pub fn set_branches(panel: *Panel, entries: []const BranchEntry) Allocator.Error!void {
+        panel.branches.clearRetainingCapacity();
+        const alloc = panel.arena.allocator();
+        for (entries) |b| {
+            try panel.branches.append(panel.gpa, .{
+                .name = try alloc.dupe(u8, b.name),
+                .remote = b.remote,
+                .current = b.current,
+                .ahead = b.ahead,
+                .behind = b.behind,
+            });
+        }
+    }
+
+    pub fn set_commits(panel: *Panel, entries: []const CommitEntry, has_more: bool) Allocator.Error!void {
+        panel.commits.clearRetainingCapacity();
+        const alloc = panel.arena.allocator();
+        for (entries) |c| {
+            try panel.commits.append(panel.gpa, .{
+                .hash = try alloc.dupe(u8, c.hash),
+                .short = try alloc.dupe(u8, c.short),
+                .subject = try alloc.dupe(u8, c.subject),
+                .author = try alloc.dupe(u8, c.author),
+                .age = try alloc.dupe(u8, c.age),
+                .is_head = c.is_head,
+                .has_conflict = c.has_conflict,
+            });
+        }
+        panel.has_more_commits = has_more;
+    }
+
+    pub fn set_stashes(panel: *Panel, entries: []const StashEntry) Allocator.Error!void {
+        panel.stashes.clearRetainingCapacity();
+        const alloc = panel.arena.allocator();
+        for (entries) |s| {
+            try panel.stashes.append(panel.gpa, .{
+                .ref = try alloc.dupe(u8, s.ref),
+                .message = try alloc.dupe(u8, s.message),
+                .age = try alloc.dupe(u8, s.age),
+            });
+        }
+    }
+
+    pub fn set_worktrees(panel: *Panel, entries: []const WorktreeEntry) Allocator.Error!void {
+        panel.worktrees.clearRetainingCapacity();
+        const alloc = panel.arena.allocator();
+        for (entries) |w| {
+            try panel.worktrees.append(panel.gpa, .{
+                .path = try alloc.dupe(u8, w.path),
+                .branch = try alloc.dupe(u8, w.branch),
+                .is_current = w.is_current,
+            });
+        }
+    }
+
+    pub fn staged_count(panel: *const Panel) u32 {
+        var n: u32 = 0;
+        for (panel.files.items) |f| {
+            if (f.staged) n += 1;
+        }
+        return n;
+    }
+
+    pub fn working_count(panel: *const Panel) u32 {
+        var n: u32 = 0;
+        for (panel.files.items) |f| {
+            if (f.working) n += 1;
+        }
+        return n;
+    }
+
+    /// Submits a commit using the composer message. Refuses empty messages in Git mode or
+    /// when nothing is staged (unless amending).
+    pub fn submit_commit(panel: *Panel) bool {
+        if (panel.busy) return false;
+        const msg = std.mem.trim(u8, panel.commit_msg(), " \t\r\n");
+        if (panel.is_jj) {
+            if (panel.working_count() == 0 and msg.len == 0) {
+                panel.last_toast = jj_panel.Strings.nothing;
+                return false;
+            }
+            panel.pending_action = .{ .jj = .{ .commit = msg } };
+            return true;
+        }
+        if (panel.staged_count() == 0 and !panel.amend) {
+            panel.last_toast = Strings.nothing_staged;
+            return false;
+        }
+        if (msg.len == 0) {
+            panel.last_toast = Strings.need_msg;
+            return false;
+        }
+        panel.pending_action = .{ .commit = .{ .message = msg, .amend = panel.amend } };
+        return true;
+    }
+
+    /// Executes the active confirmation prompt (`src/gui/app_git_tabs.odin:1654-1666`).
+    pub fn confirm_yes(panel: *Panel) void {
+        const ref = panel.confirm_ref();
+        switch (panel.confirm) {
+            .none => {},
+            .delete_branch => panel.pending_action = .{ .delete_branch = ref },
+            .drop_stash => panel.pending_action = .{ .stash_drop = ref },
+            .reset_hard => panel.pending_action = .{ .reset_commit = .{ .hash = ref, .mode = .hard } },
+            .abandon => panel.pending_action = .{ .jj = .{ .abandon = ref } },
+            .remove_tree => panel.pending_action = .{ .remove_worktree = ref },
+            .discard_file => panel.pending_action = .{ .discard_file = ref },
+            .discard_all => panel.pending_action = .discard_all,
+        }
+        panel.confirm = .none;
+    }
+
+    /// Handles a keyboard shortcut when the Git panel holds focus (`src/gui/app_git_tabs.odin:504-588`).
+    pub fn handle_key(panel: *Panel, key: ymui.event.Key) bool {
+        if (key.code == .escape) {
+            if (panel.confirm != .none) {
+                panel.clear_confirm();
+                return true;
+            }
+            panel.keyboard_focused = false;
+            return true;
+        }
+        if (panel.confirm != .none and key.code == .enter) {
+            panel.confirm_yes();
+            return true;
+        }
+        if (key.code == .enter and (key.mods.super or key.mods.ctrl)) {
+            return panel.submit_commit();
+        }
+        if (key.code == .down or (key.code == .codepoint and key.codepoint == 'j')) {
+            panel.cursor += 1;
+            return true;
+        }
+        if (key.code == .up or (key.code == .codepoint and key.codepoint == 'k')) {
+            if (panel.cursor > 0) panel.cursor -= 1;
+            return true;
+        }
+        if (key.code == .codepoint and !key.mods.ctrl and !key.mods.super and !key.mods.alt) {
+            const cp = key.codepoint;
+            if (cp >= '1' and cp <= '5') {
+                if (Tab.from_digit(@intCast(cp))) |t| {
+                    panel.set_tab(t);
+                    return true;
+                }
+            }
+            if (cp == ' ' and panel.tab == .files and panel.cursor < panel.files.items.len) {
+                const f = panel.files.items[panel.cursor];
+                if (panel.is_jj) {
+                    _ = panel.jj.request_split_file(f.path, panel.commit_msg());
+                } else if (f.staged and !f.working) {
+                    panel.pending_action = .{ .unstage_file = f.path };
+                } else {
+                    panel.pending_action = .{ .stage_file = f.path };
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Draws the complete Git / jj panel inside the right pane.
+    pub fn draw(panel: *Panel, ctx: *Context, width: f32) Error!void {
+        _ = width;
+        const pane = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_panel").size_full().overflow_hidden());
+        defer pane.end(ctx);
+
+        if (panel.jj.bare_jj) {
+            try jj_panel.State.draw_bare_notice(ctx);
+            return;
+        }
+        if (!panel.has_repo) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_loading",
+                    "git_loading_spinner",
+                    "Loading repository…",
+                );
+            } else {
+                try draw_no_repo(ctx);
+            }
+            return;
+        }
+
+        try panel.draw_toolbar(ctx);
+        try panel.draw_op_banner(ctx);
+        try panel.draw_tabs(ctx);
+        try panel.draw_confirm_strip(ctx);
+
+        {
+            const panel_body = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .flex_col().tag("git_panel_body").size_full().overflow_y_hidden());
+            defer panel_body.end(ctx);
+
+            switch (panel.tab) {
+                .status => try panel.draw_status_tab(ctx),
+                .files => try panel.draw_files_tab(ctx),
+                .branches => if (panel.is_jj)
+                    try panel.jj.draw_bookmarks_tab(ctx)
+                else
+                    try panel.draw_branches_tab(ctx),
+                .commits => try panel.draw_commits_tab(ctx),
+                .stash => if (panel.is_jj)
+                    try panel.jj.draw_operations_tab(ctx)
+                else
+                    try panel.draw_stash_tab(ctx),
+            }
+        }
+
+        if (panel.tab == .status or panel.tab == .files) {
+            try panel.draw_composer(ctx);
+        }
+
+        if (panel.keyboard_focused) {
+            try panel.draw_key_hints(ctx);
+        }
+    }
+
+    fn draw_loading(
+        ctx: *Context,
+        tag: []const u8,
+        spinner_tag: []const u8,
+        text: []const u8,
+    ) Error!void {
+        const row = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().at(@src()).tag(tag).w(.grow).p(.sm).gap(.sm).items_center(),
+        );
+        defer row.end(ctx);
+        try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
+        _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .role = .small });
+    }
+
+    fn draw_no_repo(ctx: *Context) Error!void {
+        _ = try kit.EmptyState.new(Strings.no_repo)
+            .tag("git_no_repo")
+            .icon(.git_branch)
+            .description(Strings.no_repo_text)
+            .show(ctx, @src());
+    }
+
+    fn draw_toolbar(panel: *Panel, ctx: *Context) Error!void {
+        const toolbar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_toolbar").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().border(.hairline)
+            .border_sides(.{ .bottom = true }));
+        defer toolbar.end(ctx);
+
+        const br = if (panel.branch_len > 0) panel.branch() else if (panel.is_jj) "@" else "HEAD";
+        _ = try ymui.Button.draw(ctx, @src(), br, .{
+            .tag = "git_branch_chip",
+            .icon = .git_branch,
+            .variant = .subtle,
+            .size = .compact,
+        });
+
+        if (panel.ahead > 0 or panel.behind > 0) {
+            var ab_buf: [32]u8 = undefined;
+            const ab = std.mem.print(&ab_buf, "↑{d} ↓{d}", .{ panel.ahead, panel.behind }) catch "";
+            _ = try ymui.label(ctx, @src(), ab, .{
+                .tag = "git_ahead_behind",
+                .color = .muted,
+                .role = .small,
+            });
+        }
+
+        try ymui.spacer(ctx, @src(), .none);
+
+        if (try ymui.Button.draw(ctx, @src(), Strings.fetch, .{
+            .tag = "git_fetch",
+            .icon = .refresh,
+            .variant = .subtle,
+            .size = .compact,
+            .disabled = panel.busy,
+        })) {
+            panel.pending_action = .fetch;
+            ctx.refresh(@src());
+        }
+
+        if (!panel.is_jj) {
+            if (try ymui.Button.draw(ctx, @src(), Strings.pull, .{
+                .tag = "git_pull",
+                .variant = .subtle,
+                .size = .compact,
+                .disabled = panel.busy or !panel.has_upstream,
+            })) {
+                panel.pending_action = .pull;
+                ctx.refresh(@src());
+            }
+        }
+
+        var push_buf: [32]u8 = undefined;
+        const push_label = if (panel.ahead > 0)
+            std.mem.print(&push_buf, "Push ↑{d}", .{panel.ahead}) catch Strings.push
+        else
+            Strings.push;
+        if (try ymui.Button.draw(ctx, @src(), push_label, .{
+            .tag = "git_push",
+            .variant = .secondary,
+            .size = .compact,
+            .disabled = panel.busy,
+        })) {
+            panel.pending_action = if (panel.is_jj) .{ .jj = .push } else .push;
+            ctx.refresh(@src());
+        }
+    }
+
+    fn draw_op_banner(panel: *Panel, ctx: *Context) Error!void {
+        if (panel.is_jj and panel.jj.has_conflicts()) {
+            try panel.jj.draw_conflict_banner(ctx);
+            return;
+        }
+        if (panel.op_state == .none) return;
+
+        const op_banner = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_op_banner").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
+            .border(.hairline).border_sides(.{ .bottom = true }));
+        defer op_banner.end(ctx);
+
+        _ = try ymui.label(ctx, @src(), "", .{ .icon = .triangle_alert, .color = .warning });
+        _ = try ymui.label(ctx, @src(), panel.op_state.banner_title(), .{
+            .tag = "git_op_title",
+            .role = .small,
+        });
+        try ymui.spacer(ctx, @src(), .none);
+
+        if (panel.unmerged_count > 0) {
+            if (try ymui.Button.draw(ctx, @src(), Strings.ag_resolve, .{
+                .tag = "git_op_resolve",
+                .variant = .secondary,
+                .size = .compact,
+            })) {
+                panel.pending_action = .{ .ask_agent = .resolve };
+                ctx.refresh(@src());
+            }
+        }
+
+        if (panel.op_state == .cherry_picking or panel.op_state == .merging or panel.op_state == .rebasing) {
+            if (try ymui.Button.draw(ctx, @src(), Strings.op_continue, .{
+                .tag = "git_op_continue",
+                .variant = .primary,
+                .size = .compact,
+                .disabled = panel.busy or panel.unmerged_count > 0,
+            })) {
+                panel.pending_action = .op_continue;
+                ctx.refresh(@src());
+            }
+            if (try ymui.Button.draw(ctx, @src(), Strings.op_abort, .{
+                .tag = "git_op_abort",
+                .variant = .danger,
+                .size = .compact,
+                .disabled = panel.busy,
+            })) {
+                panel.pending_action = .op_abort;
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    fn draw_tabs(panel: *Panel, ctx: *Context) Error!void {
+        const tabs = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("git_tabs")
+            .w(.grow).p(.xs).gap(.xs).items_center().border(.hairline)
+            .border_sides(.{ .bottom = true }));
+        defer tabs.end(ctx);
+
+        const all_tabs = [_]Tab{ .status, .files, .branches, .commits, .stash };
+        for (all_tabs, 0..) |t, idx| {
+            const name = t.label(panel.is_jj);
+            const count: usize = switch (t) {
+                .files => panel.files.items.len,
+                .stash => if (!panel.is_jj) panel.stashes.items.len else 0,
+                else => 0,
+            };
+            var lbl_buf: [48]u8 = undefined;
+            const lbl = if (count > 0)
+                std.mem.print(&lbl_buf, "{s} {d}", .{ name, count }) catch name
+            else
+                name;
+            var tag_buf: [24]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "git_tab_{d}", .{idx}) catch "git_tab";
+            if (try ymui.Button.draw(ctx, @src(), lbl, .{
+                .key = .{ .number = idx },
+                .tag = tag,
+                .variant = .subtle,
+                .size = .compact,
+                .on = panel.tab == t,
+            })) {
+                panel.set_tab(t);
+                panel.keyboard_focused = true;
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    fn draw_confirm_strip(panel: *Panel, ctx: *Context) Error!void {
+        if (panel.confirm == .none) return;
+
+        const confirm_strip = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_confirm_strip").w(.grow).px(.sm).py(.xs).gap(.xs).items_center().bg(.code)
+            .border(.hairline).border_color(.danger));
+        defer confirm_strip.end(ctx);
+
+        const ref = panel.confirm_ref();
+        const short = ref[0..@min(ref.len, 12)];
+        var msg_buf: [320]u8 = undefined;
+        const msg: []const u8 = switch (panel.confirm) {
+            .none => "",
+            .delete_branch => std.mem.print(&msg_buf, "Delete branch {s}? Unmerged commits on it are lost.", .{ref}) catch "Delete branch?",
+            .drop_stash => std.mem.print(&msg_buf, "Drop {s}? Its changes are lost.", .{ref}) catch "Drop stash?",
+            .reset_hard => std.mem.print(&msg_buf, "Reset hard to {s}? Uncommitted changes and later commits are lost.", .{short}) catch "Reset hard?",
+            .abandon => std.mem.print(&msg_buf, "Abandon change {s}?", .{short}) catch "Abandon change?",
+            .remove_tree => std.mem.print(&msg_buf, "Remove the worktree at {s}?", .{ref}) catch "Remove worktree?",
+            .discard_file => std.mem.print(&msg_buf, "Discard changes to {s}?", .{ref}) catch "Discard file?",
+            .discard_all => std.mem.print(&msg_buf, "Discard all changes in {d} files?", .{panel.working_count()}) catch "Discard all?",
+        };
+        const yes_label: []const u8 = switch (panel.confirm) {
+            .none => "",
+            .delete_branch => Strings.delete,
+            .drop_stash => Strings.drop,
+            .reset_hard => Strings.reset_hard,
+            .abandon => jj_panel.Strings.abandon,
+            .remove_tree => Strings.remove,
+            .discard_file, .discard_all => Strings.discard,
+        };
+
+        _ = try ymui.label(ctx, @src(), msg, .{ .tag = "git_confirm_msg", .role = .small });
+        try ymui.spacer(ctx, @src(), .none);
+
+        if (try ymui.Button.draw(ctx, @src(), Strings.cancel, .{
+            .tag = "git_confirm_no",
+            .variant = .subtle,
+            .size = .compact,
+        })) {
+            panel.clear_confirm();
+            ctx.refresh(@src());
+        }
+        if (try ymui.Button.draw(ctx, @src(), yes_label, .{
+            .tag = "git_confirm_yes",
+            .variant = .danger,
+            .size = .compact,
+        })) {
+            panel.confirm_yes();
+            ctx.refresh(@src());
+        }
+    }
+
+    fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
+        const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_status_tab"));
+        defer status_tab.end(ctx);
+
+        // Changes header + Stage all / Unstage all
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            var hdr_buf: [48]u8 = undefined;
+            const hdr = std.mem.print(&hdr_buf, "{s} ({d})", .{ Strings.changes, panel.files.items.len }) catch Strings.changes;
+            _ = try ymui.label(ctx, @src(), hdr, .{ .role = .bold });
+            try ymui.spacer(ctx, @src(), .none);
+
+            if (!panel.is_jj and panel.files.items.len > 0) {
+                const all_staged = panel.staged_count() == panel.files.items.len and panel.working_count() == 0;
+                const btn_label = if (all_staged) Strings.unstage_all else Strings.stage_all;
+                if (try ymui.Button.draw(ctx, @src(), btn_label, .{
+                    .tag = "git_status_stage_all",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = if (all_staged) .unstage_all else .stage_all;
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        if (panel.files.items.len == 0) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_status_loading",
+                    "git_status_loading_spinner",
+                    "Loading changes…",
+                );
+            } else if (try kit.EmptyState.new(Strings.no_changes)
+                .variant(.compact)
+                .tag("git_status_empty")
+                .icon(.circle_check)
+                .description("Edit a file or fetch to see changes here.")
+                .action(Strings.fetch)
+                .action_tag("git_status_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
+        } else {
+            for (panel.files.items, 0..) |f, idx| {
+                const status_file_id = try ctx.make_id(@src(), .{ .number = idx });
+                const status_file = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(status_file_id).tag("git_status_file"));
+                defer status_file.end(ctx);
+
+                if (!panel.is_jj) {
+                    const full = f.staged and !f.working;
+                    const mixed = f.staged and f.working;
+                    var checked = f.staged;
+                    if (try ymui.Checkbox.new(.{ .number = idx }).checked(&checked)
+                        .tag("git_status_box").mixed(mixed).disabled(panel.busy)
+                        .show(ctx, @src()))
+                    {
+                        panel.pending_action = if (full)
+                            .{ .unstage_file = f.path }
+                        else
+                            .{ .stage_file = f.path };
+                        ctx.refresh(@src());
+                    }
+                }
+
+                if (try ymui.Button.draw(ctx, @src(), f.path, .{
+                    .key = .{ .number = idx },
+                    .tag = "git_status_file_open",
+                    .variant = .subtle,
+                    .size = .compact,
+                })) {
+                    panel.set_tab(.files);
+                    if (!panel.is_open("p", f.path)) panel.toggle_open("p", f.path);
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        // Ask the agent
+        _ = try ymui.label(ctx, @src(), Strings.ask_agent, .{ .tag = "git_ask_agent_hdr", .role = .bold });
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.xs));
+            defer row.end(ctx);
+
+            const has_files = panel.files.items.len > 0;
+            if (try ymui.Button.draw(ctx, @src(), Strings.ag_commit, .{
+                .tag = "git_ag_commit",
+                .variant = .secondary,
+                .size = .compact,
+                .disabled = !has_files,
+            })) {
+                panel.pending_action = .{ .ask_agent = .commit };
+                ctx.refresh(@src());
+            }
+            if (try ymui.Button.draw(ctx, @src(), Strings.ag_review, .{
+                .tag = "git_ag_review",
+                .icon = .eye,
+                .variant = .secondary,
+                .size = .compact,
+                .disabled = !has_files,
+            })) {
+                panel.pending_action = .{ .ask_agent = .review };
+                ctx.refresh(@src());
+            }
+            if (!panel.is_jj and !panel.detached) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.ag_merge, .{
+                    .tag = "git_ag_merge",
+                    .variant = .secondary,
+                    .size = .compact,
+                })) {
+                    panel.pending_action = .{ .ask_agent = .merge };
+                    ctx.refresh(@src());
+                }
+            }
+            if (!panel.detached or panel.is_jj) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.ag_rebase, .{
+                    .tag = "git_ag_rebase",
+                    .variant = .secondary,
+                    .size = .compact,
+                })) {
+                    panel.pending_action = .{ .ask_agent = .rebase };
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        // Recent History preview
+        if (panel.commits.items.len > 0) {
+            _ = try ymui.label(ctx, @src(), Strings.history, .{ .role = .bold });
+            const limit = @min(panel.commits.items.len, 5);
+            for (panel.commits.items[0..limit], 0..) |c, idx| {
+                const row_id = try ctx.make_id(@src(), .{ .number = idx });
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(row_id));
+                defer row.end(ctx);
+                _ = try ymui.label(ctx, @src(), c.short, .{ .color = .muted, .role = .small });
+                _ = try ymui.label(ctx, @src(), c.subject, .{ .role = .small });
+            }
+        }
+    }
+
+    fn draw_files_tab(panel: *Panel, ctx: *Context) Error!void {
+        const files_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_files_tab"));
+        defer files_tab.end(ctx);
+
+        const n_staged = panel.staged_count();
+        const n_working = panel.working_count();
+
+        // Staged changes section (Git only)
+        if (!panel.is_jj and n_staged > 0) {
+            {
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .at(@src()));
+                defer row.end(ctx);
+
+                var hdr_buf: [48]u8 = undefined;
+                const hdr = std.mem.print(&hdr_buf, "Staged changes ({d})", .{n_staged}) catch "Staged changes";
+                _ = try ymui.label(ctx, @src(), hdr, .{ .tag = "git_staged_hdr", .role = .bold });
+                try ymui.spacer(ctx, @src(), .none);
+
+                if (try ymui.Button.draw(ctx, @src(), Strings.unstage_all, .{
+                    .tag = "git_unstage_all",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .unstage_all;
+                    ctx.refresh(@src());
+                }
+            }
+
+            for (panel.files.items, 0..) |f, idx| {
+                if (!f.staged) continue;
+                try panel.draw_file_section_row(ctx, f, idx, true);
+            }
+        }
+
+        // Unstaged / Working copy @ section
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            var hdr_buf: [48]u8 = undefined;
+            const hdr = if (panel.is_jj)
+                std.mem.print(&hdr_buf, jj_panel.Strings.working_copy_fmt, .{n_working}) catch "Working copy @"
+            else
+                std.mem.print(&hdr_buf, "Changes ({d})", .{n_working}) catch "Changes";
+            _ = try ymui.label(ctx, @src(), hdr, .{ .tag = "git_changes_hdr", .role = .bold });
+            try ymui.spacer(ctx, @src(), .none);
+
+            if (!panel.is_jj and n_working > 0) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.stage_all, .{
+                    .tag = "git_stage_all",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .stage_all;
+                    ctx.refresh(@src());
+                }
+                if (try ymui.Button.draw(ctx, @src(), Strings.discard_all, .{
+                    .tag = "git_discard_all",
+                    .variant = .danger,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.ask_confirm(.discard_all, "");
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        if (n_working == 0 and (panel.is_jj or n_staged == 0)) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_files_loading",
+                    "git_files_loading_spinner",
+                    "Loading changes…",
+                );
+            } else if (try kit.EmptyState.new(
+                if (panel.is_jj) jj_panel.Strings.nothing else Strings.no_changes,
+            )
+                .variant(.compact)
+                .tag("git_files_empty")
+                .icon(.circle_check)
+                .description("Your working tree is clean.")
+                .action(Strings.fetch)
+                .action_tag("git_files_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
+        } else {
+            for (panel.files.items, 0..) |f, idx| {
+                if (!f.working) continue;
+                try panel.draw_file_section_row(ctx, f, idx, false);
+            }
+        }
+    }
+
+    fn draw_file_section_row(panel: *Panel, ctx: *Context, f: FileEntry, idx: usize, staged_half: bool) Error!void {
+        const key_num: usize = idx * 2 + (if (staged_half) @as(usize, 1) else 0);
+        const opened = panel.is_open("p", f.path);
+
+        const column_id = try ctx.make_id(@src(), .{ .number = key_num });
+        const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(column_id)
+            .flex_col().w(.grow).gap(.xs));
+        defer column.end(ctx);
+
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            if (try ymui.Button.draw(ctx, @src(), f.path, .{
+                .key = .{ .number = key_num },
+                .tag = if (staged_half) "git_staged_file" else "git_working_file",
+                .icon = ymui.components.Chevron.icon_of(opened),
+                .variant = .subtle,
+                .size = .compact,
+                .on = opened,
+            })) {
+                panel.toggle_open("p", f.path);
+                ctx.refresh(@src());
+            }
+            try ymui.spacer(ctx, @src(), .none);
+
+            if (staged_half) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.unstage, .{
+                    .key = .{ .number = key_num },
+                    .tag = "git_unstage_btn",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .{ .unstage_file = f.path };
+                    ctx.refresh(@src());
+                }
+            } else {
+                const act_label = if (panel.is_jj) jj_panel.Strings.commit_file else Strings.stage;
+                if (try ymui.Button.draw(ctx, @src(), act_label, .{
+                    .key = .{ .number = key_num },
+                    .tag = if (panel.is_jj) "jj_commit_file_btn" else "git_stage_btn",
+                    .icon = if (panel.is_jj) .none else .plus,
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    if (panel.is_jj) {
+                        _ = panel.jj.request_split_file(f.path, panel.commit_msg());
+                    } else {
+                        panel.pending_action = .{ .stage_file = f.path };
+                    }
+                    ctx.refresh(@src());
+                }
+                if (try ymui.Button.draw(ctx, @src(), Strings.discard, .{
+                    .key = .{ .number = key_num + 1000 },
+                    .tag = "git_discard_btn",
+                    .variant = .danger,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.ask_confirm(.discard_file, f.path);
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        if (opened) {
+            for (f.hunks, 0..) |h, h_idx| {
+                if (!panel.is_jj and h.staged != staged_half) continue;
+                const inner_column_id = try ctx.make_id(@src(), .{ .number = h_idx });
+                const inner_column = try elements.open(ctx).begin_and_close(ctx, div()
+                    .with_id(inner_column_id).flex_col().w(.grow).px(.sm).gap(.xs).bg(.code));
+                defer inner_column.end(ctx);
+
+                {
+                    const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                        .at(@src()));
+                    defer row.end(ctx);
+
+                    _ = try ymui.label(ctx, @src(), h.header, .{ .color = .muted, .role = .small });
+                    try ymui.spacer(ctx, @src(), .none);
+
+                    const hunk_label = if (panel.is_jj)
+                        jj_panel.Strings.split_hunk
+                    else if (staged_half)
+                        Strings.unstage_hunk
+                    else
+                        Strings.stage_hunk;
+
+                    if (try ymui.Button.draw(ctx, @src(), hunk_label, .{
+                        .key = .{ .number = h_idx },
+                        .tag = if (panel.is_jj) "jj_split_hunk" else if (staged_half) "git_unstage_hunk" else "git_stage_hunk",
+                        .variant = .subtle,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        if (panel.is_jj) {
+                            _ = panel.jj.request_split_hunk(f.path, @intCast(h_idx), panel.commit_msg());
+                        } else if (staged_half) {
+                            panel.pending_action = .{ .unstage_hunk = .{ .path = f.path, .hunk = @intCast(h_idx) } };
+                        } else {
+                            panel.pending_action = .{ .stage_hunk = .{ .path = f.path, .hunk = @intCast(h_idx) } };
+                        }
+                        ctx.refresh(@src());
+                    }
+
+                    if (!staged_half) {
+                        if (try ymui.Button.draw(ctx, @src(), Strings.discard, .{
+                            .key = .{ .number = h_idx + 1000 },
+                            .tag = "git_discard_hunk",
+                            .variant = .danger,
+                            .size = .compact,
+                            .disabled = panel.busy,
+                        })) {
+                            panel.pending_action = .{ .discard_hunk = .{ .path = f.path, .hunk = @intCast(h_idx) } };
+                            ctx.refresh(@src());
+                        }
+                    }
+                }
+
+                if (h.preview.len > 0) {
+                    _ = try ymui.label(ctx, @src(), h.preview, .{ .role = .small });
+                }
+            }
+        }
+    }
+
+    fn draw_composer(panel: *Panel, ctx: *Context) Error!void {
+        const composer = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_composer").w(.grow).p(.sm).gap(.xs).border(.hairline)
+            .border_sides(.{ .top = true }));
+        defer composer.end(ctx);
+
+        if (panel.is_jj) {
+            try panel.jj.draw_stack(ctx);
+        }
+
+        var buf: ymui.TextField.TextBuffer = .{
+            .bytes = &panel.commit_msg_bytes,
+            .len = panel.commit_msg_len,
+        };
+        const res = try ymui.TextField.new(.none).value(&buf)
+            .tag("git_commit_msg")
+            .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
+            .enter(.submit)
+            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .show(ctx, @src());
+        panel.commit_msg_len = buf.len;
+        if (res.submitted) {
+            _ = panel.submit_commit();
+            ctx.refresh(@src());
+        }
+
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            if (!panel.is_jj) {
+                if (try ymui.Checkbox.new(.none).label(Strings.amend).checked(&panel.amend)
+                    .tag("git_amend").disabled(panel.busy).show(ctx, @src()))
+                {
+                    ctx.refresh(@src());
+                }
+            } else {
+                if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
+                    .tag = "jj_squash_btn",
+                    .variant = .secondary,
+                    .size = .compact,
+                    .disabled = panel.busy or panel.working_count() == 0,
+                })) {
+                    panel.pending_action = .{ .jj = .{ .squash = "@" } };
+                    ctx.refresh(@src());
+                }
+            }
+
+            if (panel.can_undo_commit and !panel.is_jj) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.undo, .{
+                    .tag = "git_undo_commit",
+                    .variant = .subtle,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .undo_commit;
+                    ctx.refresh(@src());
+                }
+            }
+
+            try ymui.spacer(ctx, @src(), .none);
+
+            const n_staged = panel.staged_count();
+            var commit_buf: [48]u8 = undefined;
+            const commit_label = if (panel.is_jj)
+                Strings.commit
+            else if (n_staged == 1)
+                Strings.commit_1
+            else if (n_staged > 1)
+                std.mem.print(&commit_buf, "Commit {d} files", .{n_staged}) catch Strings.commit
+            else
+                Strings.commit;
+
+            if (try ymui.Button.draw(ctx, @src(), commit_label, .{
+                .tag = "git_commit_btn",
+                .variant = .primary,
+                .size = .compact,
+                .disabled = panel.busy,
+            })) {
+                _ = panel.submit_commit();
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    fn draw_branches_tab(panel: *Panel, ctx: *Context) Error!void {
+        const branches_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_branches_tab"));
+        defer branches_tab.end(ctx);
+
+        // New branch input + Create
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            var buf: ymui.TextField.TextBuffer = .{
+                .bytes = &panel.new_branch_bytes,
+                .len = panel.new_branch_len,
+            };
+            const res = try ymui.TextField.new(.none).value(&buf)
+                .tag("git_new_branch_input")
+                .placeholder(Strings.new_branch_hint)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
+            panel.new_branch_len = buf.len;
+            const name = std.mem.trim(u8, buf.text(), " \t\r\n");
+
+            const clicked = try ymui.Button.draw(ctx, @src(), Strings.create, .{
+                .tag = "git_create_branch_btn",
+                .variant = .primary,
+                .size = .compact,
+                .disabled = panel.busy or name.len == 0,
+            });
+            if ((clicked or res.submitted) and name.len > 0 and !panel.busy) {
+                panel.pending_action = .{ .create_branch = name };
+                panel.new_branch_len = 0;
+                ctx.refresh(@src());
+            }
+        }
+
+        // Local branches
+        _ = try ymui.label(ctx, @src(), Strings.local, .{ .role = .bold });
+        var local_count: usize = 0;
+        for (panel.branches.items, 0..) |b, idx| {
+            if (b.remote) continue;
+            local_count += 1;
+            try panel.draw_branch_row(ctx, b, idx);
+        }
+        if (local_count == 0) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_branches_loading",
+                    "git_branches_loading_spinner",
+                    "Loading branches…",
+                );
+            } else {
+                _ = try kit.EmptyState.new(Strings.no_branches)
+                    .variant(.compact)
+                    .tag("git_branches_empty")
+                    .icon(.git_branch)
+                    .description("Enter a branch name above to create one.")
+                    .show(ctx, @src());
+            }
+        }
+
+        // Remote branches
+        var remote_shown = false;
+        for (panel.branches.items, 0..) |b, idx| {
+            if (!b.remote) continue;
+            if (!remote_shown) {
+                _ = try ymui.label(ctx, @src(), Strings.remote, .{ .role = .bold });
+                remote_shown = true;
+            }
+            try panel.draw_branch_row(ctx, b, idx);
+        }
+
+        // Worktrees
+        if (panel.worktrees.items.len > 0) {
+            _ = try ymui.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
+            for (panel.worktrees.items, 0..) |wt, idx| {
+                const row_id = try ctx.make_id(@src(), .{ .number = idx });
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .with_id(row_id));
+                defer row.end(ctx);
+                _ = try ymui.label(ctx, @src(), wt.branch, .{ .role = .small });
+                _ = try ymui.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
+                try ymui.spacer(ctx, @src(), .none);
+                if (!wt.is_current) {
+                    if (try ymui.Button.draw(ctx, @src(), Strings.remove, .{
+                        .key = .{ .number = idx },
+                        .tag = "git_wt_remove",
+                        .variant = .danger,
+                        .size = .compact,
+                    })) {
+                        panel.ask_confirm(.remove_tree, wt.path);
+                        ctx.refresh(@src());
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_branch_row(panel: *Panel, ctx: *Context, b: BranchEntry, idx: usize) Error!void {
+        const opened = panel.is_open("b", b.name);
+        const column_id = try ctx.make_id(@src(), .{ .number = idx });
+        const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+            .with_id(column_id));
+        defer column.end(ctx);
+
+        if (try ymui.Button.draw(ctx, @src(), b.name, .{
+            .key = .{ .number = idx },
+            .tag = "git_branch_row",
+            .icon = if (b.current) .check else .git_branch,
+            .variant = .subtle,
+            .size = .compact,
+            .on = opened or b.current,
+        })) {
+            panel.toggle_open("b", b.name);
+            ctx.refresh(@src());
+        }
+
+        if (opened) {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                .at(@src()));
+            defer row.end(ctx);
+
+            if (!b.current) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.checkout, .{
+                    .key = .{ .number = idx * 4 },
+                    .tag = "git_br_checkout",
+                    .variant = .secondary,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .{ .checkout_branch = b.name };
+                    ctx.refresh(@src());
+                }
+            }
+            if (!b.remote and !b.current) {
+                if (try ymui.Button.draw(ctx, @src(), Strings.delete, .{
+                    .key = .{ .number = idx * 4 + 1 },
+                    .tag = "git_br_delete",
+                    .variant = .danger,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.ask_confirm(.delete_branch, b.name);
+                    ctx.refresh(@src());
+                }
+            }
+            if (try ymui.Button.draw(ctx, @src(), Strings.copy_name, .{
+                .key = .{ .number = idx * 4 + 2 },
+                .tag = "git_br_copy",
+                .variant = .subtle,
+                .size = .compact,
+            })) {
+                panel.pending_action = .{ .copy_text = b.name };
+                ctx.refresh(@src());
+            }
+        }
+    }
+
+    fn draw_commits_tab(panel: *Panel, ctx: *Context) Error!void {
+        const commits_tab = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .tag("git_commits_tab").w(.grow).p(.sm).gap(.xs));
+        defer commits_tab.end(ctx);
+
+        if (panel.commits.items.len == 0) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_commits_loading",
+                    "git_commits_loading_spinner",
+                    "Loading commits…",
+                );
+            } else if (try kit.EmptyState.new(Strings.no_commits)
+                .variant(.compact)
+                .tag("git_commits_empty")
+                .icon(.history)
+                .description("Make a commit on the Status tab or fetch history.")
+                .action(Strings.fetch)
+                .action_tag("git_commits_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
+            return;
+        }
+
+        for (panel.commits.items, 0..) |c, idx| {
+            const opened = panel.is_open("c", c.hash);
+            const column_id = try ctx.make_id(@src(), .{ .number = idx });
+            const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(column_id));
+            defer column.end(ctx);
+
+            var lbl_buf: [256]u8 = undefined;
+            const row_label = if (panel.is_jj and c.is_head and c.has_conflict)
+                std.mem.print(&lbl_buf, "@ (conflict)  {s}", .{c.subject}) catch "@ (conflict)"
+            else
+                std.mem.print(&lbl_buf, "{s}  {s}", .{ c.short, c.subject }) catch c.subject;
+
+            if (try ymui.Button.draw(ctx, @src(), row_label, .{
+                .key = .{ .number = idx },
+                .tag = "git_commit_row",
+                .variant = .subtle,
+                .size = .compact,
+                .on = opened,
+            })) {
+                panel.toggle_open("c", c.hash);
+                ctx.refresh(@src());
+            }
+
+            if (opened) {
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer row.end(ctx);
+
+                if (panel.is_jj) {
+                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.edit, .{
+                        .key = .{ .number = idx * 5 },
+                        .tag = "jj_log_edit",
+                        .variant = .secondary,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.pending_action = .{ .jj = .{ .edit = c.hash } };
+                        ctx.refresh(@src());
+                    }
+                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.squash, .{
+                        .key = .{ .number = idx * 5 + 1 },
+                        .tag = "jj_log_squash",
+                        .variant = .secondary,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.pending_action = .{ .jj = .{ .squash = c.hash } };
+                        ctx.refresh(@src());
+                    }
+                    if (try ymui.Button.draw(ctx, @src(), jj_panel.Strings.abandon, .{
+                        .key = .{ .number = idx * 5 + 2 },
+                        .tag = "jj_log_abandon",
+                        .variant = .danger,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.ask_confirm(.abandon, c.hash);
+                        ctx.refresh(@src());
+                    }
+                } else {
+                    if (try ymui.Button.draw(ctx, @src(), Strings.cherry_pick, .{
+                        .key = .{ .number = idx * 5 },
+                        .tag = "git_cm_cherry",
+                        .variant = .secondary,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.pending_action = .{ .cherry_pick = c.hash };
+                        ctx.refresh(@src());
+                    }
+                    if (try ymui.Button.draw(ctx, @src(), Strings.revert, .{
+                        .key = .{ .number = idx * 5 + 1 },
+                        .tag = "git_cm_revert",
+                        .variant = .secondary,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.pending_action = .{ .revert_commit = c.hash };
+                        ctx.refresh(@src());
+                    }
+                    if (try ymui.Button.draw(ctx, @src(), Strings.reset_hard, .{
+                        .key = .{ .number = idx * 5 + 2 },
+                        .tag = "git_cm_reset_hard",
+                        .variant = .danger,
+                        .size = .compact,
+                        .disabled = panel.busy,
+                    })) {
+                        panel.ask_confirm(.reset_hard, c.hash);
+                        ctx.refresh(@src());
+                    }
+                }
+
+                if (try ymui.Button.draw(ctx, @src(), Strings.copy_hash, .{
+                    .key = .{ .number = idx * 5 + 3 },
+                    .tag = "git_cm_copy",
+                    .variant = .subtle,
+                    .size = .compact,
+                })) {
+                    panel.pending_action = .{ .copy_text = c.hash };
+                    ctx.refresh(@src());
+                }
+            }
+        }
+
+        if (panel.has_more_commits) {
+            _ = try ymui.Button.draw(ctx, @src(), Strings.show_more, .{
+                .tag = "git_commits_more",
+                .variant = .subtle,
+                .size = .compact,
+            });
+        }
+    }
+
+    fn draw_stash_tab(panel: *Panel, ctx: *Context) Error!void {
+        const stash_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_stash_tab"));
+        defer stash_tab.end(ctx);
+
+        // Stash composer
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer row.end(ctx);
+
+            var buf: ymui.TextField.TextBuffer = .{
+                .bytes = &panel.stash_msg_bytes,
+                .len = panel.stash_msg_len,
+            };
+            const res = try ymui.TextField.new(.none).value(&buf)
+                .tag("git_stash_msg")
+                .placeholder(Strings.stash_msg)
+                .enter(.submit)
+                .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+                .show(ctx, @src());
+            panel.stash_msg_len = buf.len;
+
+            const clicked = try ymui.Button.draw(ctx, @src(), Strings.stash_btn, .{
+                .tag = "git_stash_create",
+                .variant = .primary,
+                .size = .compact,
+                .disabled = panel.busy,
+            });
+            if ((clicked or res.submitted) and !panel.busy) {
+                panel.pending_action = .{ .stash_create = .{
+                    .message = std.mem.trim(u8, buf.text(), " \t\r\n"),
+                    .flags = panel.stash_flags,
+                } };
+                panel.stash_msg_len = 0;
+                ctx.refresh(@src());
+            }
+        }
+
+        {
+            const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
+                .gap(.sm));
+            defer row.end(ctx);
+
+            var untracked = panel.stash_flags.untracked;
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_untracked).checked(&untracked)
+                .tag("git_stash_untracked").show(ctx, @src()))
+            {
+                panel.stash_flags.untracked = untracked;
+                ctx.refresh(@src());
+            }
+            var staged_only = panel.stash_flags.staged;
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_staged).checked(&staged_only)
+                .tag("git_stash_staged").show(ctx, @src()))
+            {
+                panel.stash_flags.staged = staged_only;
+                ctx.refresh(@src());
+            }
+            var keep_idx = panel.stash_flags.keep;
+            if (try ymui.Checkbox.new(.none).label(Strings.opt_keep).checked(&keep_idx)
+                .tag("git_stash_keep").show(ctx, @src()))
+            {
+                panel.stash_flags.keep = keep_idx;
+                ctx.refresh(@src());
+            }
+        }
+
+        if (panel.stashes.items.len == 0) {
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_stash_loading",
+                    "git_stash_loading_spinner",
+                    "Loading stashes…",
+                );
+            } else {
+                _ = try kit.EmptyState.new(Strings.no_stashes)
+                    .variant(.compact)
+                    .tag("git_stash_empty")
+                    .icon(.archive)
+                    .description("Save work in progress using the Stash button above.")
+                    .show(ctx, @src());
+            }
+            return;
+        }
+
+        for (panel.stashes.items, 0..) |st, idx| {
+            const opened = panel.is_open("z", st.ref);
+            const column_id = try ctx.make_id(@src(), .{ .number = idx });
+            const column = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.new()
+                .with_id(column_id));
+            defer column.end(ctx);
+
+            var lbl_buf: [256]u8 = undefined;
+            const row_label = std.mem.print(&lbl_buf, "{s}  {s}", .{ st.ref, st.message }) catch st.ref;
+            if (try ymui.Button.draw(ctx, @src(), row_label, .{
+                .key = .{ .number = idx },
+                .tag = "git_stash_row",
+                .variant = .subtle,
+                .size = .compact,
+                .on = opened,
+            })) {
+                panel.toggle_open("z", st.ref);
+                ctx.refresh(@src());
+            }
+
+            if (opened) {
+                const row = try elements.open(ctx).begin_and_close(ctx, kit.FoldEntry.actions()
+                    .at(@src()));
+                defer row.end(ctx);
+
+                if (try ymui.Button.draw(ctx, @src(), Strings.apply, .{
+                    .key = .{ .number = idx * 3 },
+                    .tag = "git_stash_apply",
+                    .variant = .secondary,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .{ .stash_apply = st.ref };
+                    ctx.refresh(@src());
+                }
+                if (try ymui.Button.draw(ctx, @src(), Strings.pop, .{
+                    .key = .{ .number = idx * 3 + 1 },
+                    .tag = "git_stash_pop",
+                    .variant = .secondary,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.pending_action = .{ .stash_pop = st.ref };
+                    ctx.refresh(@src());
+                }
+                if (try ymui.Button.draw(ctx, @src(), Strings.drop, .{
+                    .key = .{ .number = idx * 3 + 2 },
+                    .tag = "git_stash_drop",
+                    .variant = .danger,
+                    .size = .compact,
+                    .disabled = panel.busy,
+                })) {
+                    panel.ask_confirm(.drop_stash, st.ref);
+                    ctx.refresh(@src());
+                }
+            }
+        }
+    }
+
+    fn draw_key_hints(panel: *const Panel, ctx: *Context) Error!void {
+        const key_hints = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("git_key_hints").w(.grow).px(.sm).py(.xs).border(.hairline)
+            .border_sides(.{ .top = true }));
+        defer key_hints.end(ctx);
+
+        _ = try ymui.label(ctx, @src(), if (panel.is_jj) Strings.keys_jj else Strings.keys_git, .{
+            .color = .muted,
+            .role = .small,
+        });
+    }
+};

@@ -1,0 +1,79 @@
+# The center's tabs with a /btw and subagents: Main, /btw (always second, whatever the order of the others), then the
+# subagents' tabs; the strip is the same in Main, in the /btw and in a subagent. The sidebar lists the /btw under its
+# session, first among its subagents, and its copy of the session is no session row of its own. A run the /btw started
+# is its session's (run_owner): the /btw's copy of it adds no second tab, and its × keeps it closed. Fixture
+# btw_tabs.sh (two of ymir's subagents running in the session's folder).
+size 1400 900
+wait "Parser refactored." 5000
+wait "=Alpha task" 8000
+expect "=Beta task"
+key cmd+n
+wait "=/btw" 3000
+agent-expect get_messages 3000
+
+type "what did you change?"
+key enter
+agent-expect prompt 3000 "what did you change?"
+expect-order "/btw" "Alpha task"
+expect-order "/btw" "Beta task"
+# the /btw delegates: yw_1 (the session's run Alpha, a copy) and a run of its own
+agent {"type":"agent_start"}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"acp_delegate","args":{"agent":"subagent","task":"Alpha task"}}
+agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"started"}],"details":{"kind":"delegate","runId":"yw_1","agent":"subagent","task":"Alpha task","status":"running"}},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"d2","toolName":"acp_delegate","args":{"agent":"subagent","task":"Gamma task"}}
+agent {"type":"tool_execution_end","toolCallId":"d2","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"started"}],"details":{"kind":"delegate","runId":"del_gamma_1","agent":"subagent","task":"Gamma task","status":"running"}},"isError":false}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "=Unnamed subagent" 3000
+expect-order "/btw" "Unnamed subagent"
+# Alpha once: the /btw's copy is not a tab of its own
+expect "=Alpha task"
+move 700 700
+expect-not "=Alpha task" #3
+# the sidebar: the session, then its /btw, then its subagents, at a subagent row's pitch (docs/spacing.md); one session row
+expect-gap "refactor the p…" "/btw: what did you change?" 8
+expect-gap "/btw: what did you change?" "Beta task" 8 1 2
+# Subagent titles include status/counts and centered progress before the next title.
+expect-gap "Beta task" "Alpha task" 38 2 2
+expect "Running"
+expect-not "refactor the p…" #2
+# × on Alpha (its menu's Close tab): gone, and the /btw's copy does not bring it back
+rclick "=Alpha task"
+wait "=Close tab" 3000
+click "=Close tab"
+expect "=Alpha task"
+expect-not "=Alpha task" #2
+expect "=Beta task"
+# a subagent tab opens that subagent; in it, the /btw tab stays second and Alpha stays closed
+click "=Beta task"
+wait "Back to main" 3000
+expect "=Beta task" #3
+expect-order "/btw" "Beta task"
+expect-not "=Alpha task" #2
+# back to the /btw from the subagent, then Main: the same strip
+click "=/btw"
+wait "=Unnamed subagent" 3000
+expect-not "=Beta task" #3
+expect "=Beta task"
+expect-not "=Alpha task" #2
+click "=Main"
+wait "=Auto · sandbox ▾" 3000
+expect-order "/btw" "Beta task"
+expect-not "=Alpha task" #2
+# Oracle is fixed immediately after Main, before /btw and subagent tabs.
+click "=/btw"
+wait "/btw: what did you change?" 3000
+agent-bg main {"type":"agent_start"}
+agent-oracle main
+wait "=Oracle" 3000
+agent-expect get_messages 3000
+expect-order "Oracle" "/btw" "Beta task"
+click "=Oracle" #2  # the strip's (#1: the sidebar row, above)
+wait "=Ask · sandbox ▾" 3000
+expect-order "Oracle" "/btw" "Beta task"
+click "=/btw"
+wait "=Auto · sandbox ▾" 3000
+expect "=Oracle"
+# after all these visits of the /btw, still one row for the session (a /btw copy is no session)
+expect-not "refactor the p…" #2
+quit

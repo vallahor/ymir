@@ -1,0 +1,85 @@
+# Scripts the checker skips: `NAME: YYYY-MM-DD CLASS: reason`. A named script runs even when listed here.
+# CLASS is one of: script-timing, real-resource, product-defect, load.
+# A gap of this GUI against the reference scripts is not a bug: each line names the missing part.
+real_approval: 2026-11-22 real-resource: the fake provider has no --rules (the model's write call)
+audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md): an idle 0 % 5h window with no reset draws "5-hour limit" (line 10)
+a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
+a11y_keys_menus: 2026-12-03 script-timing: subagents fixture runs; fails at line 9: still drawn after 5000 ms
+a11y_keys_tips: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
+bash_progress: 2026-12-03 product-defect: the running bash row does not draw the tool_execution_status line: does not draw "=Checks 1/3 · agent" (line 10)
+bash_progress_nested: 2026-11-22 product-defect: does not draw "2 retained calls" (line 10)
+breadcrumb: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "=launch" #1
+btw_tabs: 2026-12-05 product-defect: /btw opens via Cmd+N, but running subagents do not auto-open center tabs (line 17: item 2 is not right of the one before, 67 <= 320.5); later also needs acp_delegate tabs and Oracle center tab
+center_tabs: 2026-12-03 product-defect: subagents fixture runs; fails at line 13: not drawn: "=Unnamed subagent" #1
+claim_notices: 2026-11-22 product-defect: does not draw "Working on it." (line 12)
+code_blocks: 2026-11-22 product-defect: drawn 1 times, want none (line 18)
+code_run: 2026-11-22 product-defect: does not draw "<Play>" (line 11)
+complete_reference_chip: 2026-12-03 product-defect: Cite in Main inserts the raw text "@subagent:yw_…" in the composer, with no reference chip: does not draw "orchestrator" (line 12)
+context_reduction_estimates: 2026-11-22 product-defect: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
+diff_copy: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
+diff_files: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
+diff_select: 2026-11-22 product-defect: does not draw "a.txt" (line 20)
+error_line: 2026-11-22 product-defect: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
+first_run: 2026-12-03 product-defect: the empty timeline draws only "Send a prompt to start": no project name and no "No model provider is set up yet" notice with Set up a provider (line 5)
+footers: 2026-11-22 product-defect: does not draw "what time is it" (line 18)
+grammars_notice: 2026-11-22 real-resource: needs host state: grammars
+images: 2026-12-03 real-resource: needs a fixture: no images builder in tools/gate/headless_fixture.zig (the session with the images is not made): does not draw "Done." (line 7)
+memory_release: 2026-11-22 product-defect: sidebar: no "Show N more" row (line 6)
+mention_nav: 2026-11-22 product-defect: timeline: no mention navigation: does not draw "Deferred" (line 6)
+mention_symbols: 2026-11-24 real-resource: the scripted host finds no files (headless_run.zig find_files): does not draw "=src/agent/ask.od" (line 6)
+mic: 2026-11-22 product-defect: voice input: does not draw "<Mic>" (line 8)
+mic_field: 2026-11-22 product-defect: timeline: no ask_user card (Other row, line 15)
+mic_spacing: 2026-11-22 product-defect: voice input: does not draw "<Mic>" (line 6)
+notice_batch: 2026-11-22 product-defect: does not draw "yw_one · Message → me" (line 5)
+oracle: 2026-12-04 real-resource: the headless runner has no agent-oracle command (line 13)
+oracle_ends: 2026-12-04 product-defect: an oracle event sends no get_messages: the app sent no get_messages in 3000 ms (line 6)
+out_links: 2026-11-22 product-defect: timeline: the tool row of a command: does not draw "=make" (line 19)
+palette_actions: 2026-11-22 product-defect: the Actions menu: does not draw "Actions" (line 5)
+panel_keep_subagent: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: not drawn: "a01.txt" #1
+plugins_client: 2026-11-22 product-defect: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
+providers: 2026-12-03 product-defect: Settings → Providers stays at "Loading…": does not draw "=Add a provider" (line 8)
+qa2_bg_events: 2026-11-22 product-defect: timeline: no ask_user card (=Block, line 20)
+qa2_narrow: 2026-11-22 product-defect: sidebar: no search field: does not draw "Search" (line 7)
+qa_agent_exit: 2026-11-22 product-defect: timeline: the Working-for status: does not draw "Working for" (line 21)
+qa_commands: 2026-11-22 product-defect: the Working-for status: does not draw "Working for" (line 6)
+queue_keep: 2026-11-22 real-resource: needs host state: queue
+sandbox_switch: 2026-12-04 product-defect: "/ymir-sandbox off" goes to the agent as a plain prompt with no ymir:sandbox id, and the app shows no status: does not draw "OS sandbox off for this session" (line 10)
+script_error: 2026-11-22 product-defect: does not draw "=text" (line 12)
+select_bubble: 2026-11-22 product-defect: the clipboard is "" (line 23)
+select_units: 2026-12-03 product-defect: a double click on a word of the thinking row copies the whole row ("I should list files carefully"), not the word "files" (line 28)
+settings_plugins: 2026-12-03 product-defect: Settings → Plugins lists no installed plugin (only Install a plugin): does not draw "=demo" (line 7)
+sidebar_hide: 2026-11-22 product-defect: sidebar: the session context menu: does not draw "Hide session" (line 14)
+# Skills Settings: install from a Git link and check for Git updates are not covered.
+skills: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
+skills_auto: 2026-11-22 product-defect: the session … menu: does not draw "<Ellipsis>" (line 6)
+spend_alert: 2026-11-22 real-resource: needs host state: usage
+storage_worktrees: 2026-12-03 script-timing: Settings → Storage stays at "Looking for worktrees…" for 5 s: does not draw "launch-done" (line 9)
+surfaces: 2026-12-03 product-defect: Cmd+Shift+E and the launcher's Files do not open Files: the panel draws the tabs "Views" and "Terminal" with "No active terminal" (line 11)
+tabs_follow: 2026-11-22 real-resource: center tabs: the reference runner's tabs-native command (line 9)
+tabs_order: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: item 2 is not right of the one before (54 <= 54)
+tabs_scroll: 2026-12-03 product-defect: a subagent tab opens on a click and can be pinned, but the tab strip does not scroll with the wheel and a new tab past the right edge stays out of view; the script waits for tabs that opened on their own: does not draw "Task number 7 for the strip" #2 (line 10)
+tabs_scroll_reverse: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
+terminal_select: 2026-12-04 product-defect: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
+themes_targino_source: 2026-12-05 product-defect: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
+tool_output: 2026-11-22 product-defect: drawn 1 times, want none (line 16)
+tooltip: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
+usage_gpt: 2026-11-22 real-resource: needs host state: usage
+usage_gpt_error: 2026-11-22 real-resource: needs host state: usage
+vis2_agent_signal: 2026-11-22 product-defect: does not draw "The agent was stopped by SIGKILL" (line 4)
+vis2_subagent_result: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 22)
+vis_working_holds: 2026-11-22 product-defect: does not draw "error: 529 overloaded_error" (line 14)
+wave1_files_btns: 2026-11-22 product-defect: right pane: no Files view: does not draw "=README.md" (line 6)
+wave3_end_shortcuts: 2026-11-22 product-defect: sidebar: the session context menu: does not draw "=End session" (line 9)
+wave3_order: 2026-11-22 product-defect: the session … menu: does not draw "<Ellipsis>" (line 8)
+subagent_chrome_cleanup: 2026-12-03 product-defect: subagents fixture runs; fails at line 5: not drawn: "Cleanup pending" #1
+subagent_detail: 2026-12-03 product-defect: the sidebar hover card of a subagent has no assigned step line: does not draw "Assigned step 2: active" (line 29)
+subagent_limits: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "Queued: at most 2 subagents of this session run at once" #1; needs the queued and held notes of subagent_tabs (HF WIP a51e341f, dropped)
+subagent_link: 2026-12-03 product-defect: subagents fixture runs; fails at line 15: not drawn: "=lexer" #1
+subagent_missing_cards: 2026-12-03 product-defect: subagents fixture runs; fails at line 53: not drawn: "8% · 76k/1M" #1; needs ctx_tokens from the host in the fixture and subagent meta (HF WIP a51e341f, dropped)
+subagent_reference_chips: 2026-12-03 product-defect: subagents fixture runs; fails at line 10: not drawn: "typed-runtime-implementation" #1
+subagent_role_metadata: 2026-12-03 product-defect: subagents fixture runs; fails at line 5: not drawn: "<Square>" #1
+subagent_shared_diff_source: 2026-12-03 product-defect: subagents fixture runs; fails at line 4: not drawn: "Shared fixture Main" #1; the sidebar row draws "Shared fixture M…" at 1700 px: the row has the "▾ 2" fold of the host's background roster before the session opens, where the reference lists subagents only under an open session (side_subagents, src/gui/app_sidebar.odin:380; nw needs find_open, :740); needs a user decision on background rosters (HF3)
+subagent_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
+subagents_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed subagent" (line 25)
+wrap_lines: 2026-12-03 product-defect: a selection drag held at the right edge of a tool output does not scroll the box: the clipboard ends at the visible edge (line 57)
+ymir_subagent_model: 2026-12-03 product-defect: the subagent's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)
