@@ -1099,11 +1099,49 @@ test "codemode: a successful read helper misses expect=fail" {
     try testing.expect(std.mem.find(u8, r.result.text, "pick passed (expected fail)") != null);
 }
 
+test "codemode: a helper takes expect= from its result options table too" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("read({path='a'}, {expect='fail'})", r.opts());
+    try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
+    // A helper that raises: the options table's expect='any' gives its error as the value.
+    try r.go("return type(tests({packages={'x'}}, {expect='any'}))", r.opts());
+    try testing.expectEqualStrings("string", r.result.text);
+}
+
 test "codemode: a helper that raises returns its error under expect=any" {
     var r: Run = .init();
     defer r.deinit();
     try r.go("return type(pick{expect='any'})", r.opts());
     try testing.expectEqualStrings("string", r.result.text);
+}
+
+test "codemode: a local whose statement did not run after an outcome stop is nil" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local p = "a"
+        \\local b = run({command="t", fail=true})
+        \\write{path=p, always=true}
+        \\local q = "b"
+        \\write{path=type(q), always=true}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"nil\"}", r.fake.calls.items[2]);
+}
+
+test "codemode stream on: a local whose statement did not run after an outcome stop is nil" {
+    var r: Run = .init();
+    defer r.deinit();
+    // A streamed batch puts its locals in the slots past the earlier ones: the call of
+    // line 3 leaves its function in the slot that q takes.
+    const args = "{\"code\":\"local p = 'a'\\nlocal b = run({command='t', fail=true})\\n" ++
+        "write{path=p, always=true}\\nlocal q = 'b'\\nwrite{path=type(q), always=true}\"}";
+    const result = try prerun_stream(&r, args, false, 0, "nil");
+    try testing.expect(result.is_error);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"nil\"}", r.fake.calls.items[2]);
 }
 
 test "codemode: a read helper accepts always=true after an outcome stop" {

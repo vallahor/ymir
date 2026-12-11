@@ -3232,8 +3232,8 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return out;
 }
 
-/// The expect= field of a helper's named arguments ("ok" when none), and the arguments the
-/// helper takes: without a text expect= and without always=.
+/// The expect= field of a helper's named arguments, else of its result options table ("ok"
+/// when none), and the arguments the helper takes: without a text expect= and without always=.
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
@@ -3241,11 +3241,35 @@ fn entry_expect(
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
-    if (args.len == 0 or args[0].kind != .table) return args;
-    const t = args[0].u.t;
+    if (args.len == 0) return args;
+    var copied: ?[]Value = null;
+    if (args[0].kind == .table) {
+        if (try without_expect(ev, name, args[0].u.t, form)) |copy| {
+            copied = try ev.arena.dupe(Value, args);
+            copied.?[0] = copy;
+        }
+    }
+    // NAME(args, {expect="any"}): the result options table gives expect= when the
+    // arguments do not.
+    if (!form.explicit and args.len > 1 and object_table(ev, args[1])) {
+        const options = args[1].u.t;
+        if (value.raw_get_str(&ev.o, options, "expect").kind == .string) {
+            if (try without_expect(ev, name, options, form)) |copy| {
+                const out = copied orelse try ev.arena.dupe(Value, args);
+                out[1] = copy;
+                copied = out;
+            }
+        }
+    }
+    return copied orelse args;
+}
+
+/// Reads expect= and always= of the table `t` into `form`; a copy of `t` without them, or
+/// null when `t` has neither.
+fn without_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!?Value {
     const e = value.raw_get_str(&ev.o, t, "expect");
     const always = value.raw_get_str(&ev.o, t, "always");
-    if (e.kind != .string and always.kind == .nil) return args;
+    if (e.kind != .string and always.kind == .nil) return null;
     if (e.kind == .string) {
         const text = value.as_str(&ev.o, e);
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
@@ -3278,9 +3302,7 @@ fn entry_expect(
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    const out = try ev.arena.dupe(Value, args);
-    out[0] = value.table_value(copy);
-    return out;
+    return value.table_value(copy);
 }
 
 /// A helper's result table whose ok is not the expected outcome, or check's true or false that
