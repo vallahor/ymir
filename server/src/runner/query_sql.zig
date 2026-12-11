@@ -707,7 +707,7 @@ fn run_single(
             }
         } else {
             saved_spec_json = try serialize_object(arena, effective_obj);
-            assigned_qid = try session.qids.save(
+            assigned_qid = try session.save_qid(
                 saved_spec_json,
                 effective_offset,
                 effective_limit,
