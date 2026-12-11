@@ -1573,7 +1573,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     scout.session = "s2";
     const other = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expect(other.failed);
-    try testing.expectEqualStrings("scout id belongs to another session or worktree", other.text);
+    try testing.expectEqualStrings("qid belongs to another session or worktree", other.text);
     const mixed = try scout.call(arena, "{\"recall\":\"s1-ab\",\"path\":\"src\"}", false);
     try testing.expectStringStartsWith(mixed.text, "recall takes only recall=<id>");
     // json=true gives the packet as JSON and stores nothing.
@@ -1661,7 +1661,7 @@ fn check_reference_recall_refusals(arena: Allocator, fixture: *Fixture, args: []
         want: []const u8,
     }{
         .{ .args = args, .session = "other", .want = "another session" },
-        .{ .args = "{\"recall\":\"s9-zz\"}", .want = "unknown or expired scout id" },
+        .{ .args = "{\"recall\":\"s9-zz\"}", .want = "unknown or expired qid" },
         .{ .args = args, .rule = .file, .want = "recall blocked: private" },
         .{ .args = args, .rule = .root, .want = "recall blocked: private root" },
         .{
@@ -4223,7 +4223,12 @@ test "scout tool: no recall id when a cited path cannot fit" {
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, path) != null);
     try expect_text("", (try object(arena, result.details_json)).get("recall").?.string);
-    try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "unknown or expired scout id; rerun the query");
+    try expect_refusal(
+        &fixture.scout,
+        arena,
+        "{\"recall\":\"s1-ab\"}",
+        "unknown or expired qid; rerun the query",
+    );
 }
 
 test "scout tool: recall compares with the text the query read, not the file at store time" {

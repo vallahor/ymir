@@ -1899,7 +1899,7 @@ test "reference scout: clone evidence into a subagent session" {
     const id = try clone_evidence_id(first.text);
     for ([_]struct { []const u8, []const u8 }{
         .{ "[{\"clone\":\"s1\",\"evidence\":\"forged\"}]", "only clone=\"<qid>\"" },
-        .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired scout id" },
+        .{ "[{\"clone\":\"s9-zz\"}]", "unknown or expired qid" },
     }) |case| {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, case[0], .{});
         const refused = try subagent.prepare(arena, sender, value, null, "");

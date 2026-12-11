@@ -98,8 +98,8 @@ pub const Why = enum {
     pub fn text(why: Why) []const u8 {
         return switch (why) {
             .found => "",
-            .foreign => "scout id belongs to another session or worktree",
-            .unknown => "unknown or expired scout id; rerun the query",
+            .foreign => "qid belongs to another session or worktree",
+            .unknown => "unknown or expired qid; rerun the query",
         };
     }
 };
