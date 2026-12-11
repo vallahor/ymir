@@ -656,7 +656,9 @@ fn parse_list_item_start(line: []const u8) ListItemStart {
     } else {
         return .none;
     }
-    if (rest.len >= 4 and rest[0] == '[' and rest[2] == ']' and (rest[3] == ' ' or rest[3] == '\t')) {
+    if (rest.len >= 4 and rest[0] == '[' and rest[2] == ']' and
+        (rest[3] == ' ' or rest[3] == '\t'))
+    {
         if (rest[1] == 'x' or rest[1] == 'X') return .skip;
         if (rest[1] == ' ') rest = std.mem.trimStart(u8, rest[4..], " \t");
     }
@@ -1697,7 +1699,12 @@ pub fn on_lane_merge_from_roots(
         }
     }
 
-    const project = resolve_backlog_project(scratch, io, project_root, project_id) catch |err| blk: {
+    const project = resolve_backlog_project(
+        scratch,
+        io,
+        project_root,
+        project_id,
+    ) catch |err| blk: {
         std.log.warn("commitments: project resolve failed on lane merge {s}: {t}", .{
             run_id,
             err,
@@ -1705,7 +1712,15 @@ pub fn on_lane_merge_from_roots(
         break :blk project_root;
     };
 
-    const rep = on_lane_merge(db, planner_db, scratch, project, run_id, commit_ref, now_ms) catch |err| {
+    const rep = on_lane_merge(
+        db,
+        planner_db,
+        scratch,
+        project,
+        run_id,
+        commit_ref,
+        now_ms,
+    ) catch |err| {
         std.log.warn("commitments: lane merge close failed for {s}: {t}", .{ run_id, err });
         return "";
     };
@@ -2496,70 +2511,4 @@ test "commitments store: on_lane_merge closes owned requests and keeps parted co
     const req_done = (try backlog.get(planner, arena, "p1", r_parted)).?;
     try testing.expectEqual(backlog.State.done, req_done.state);
     try testing.expectEqualStrings("sha_wiring", req_done.done_ref);
-}
-
-test "commitments store: on_lane_merge lists unowned open items and stays empty when none" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var refusal: store.Refusal = .{};
-    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
-    defer pdb.close();
-
-    // 1. Owned lane merges with no unowned open commitments -> unowned_open empty, summary "".
-    const c_lane = (try add(pdb, .{
-        .text = "Owned lane work",
-        .kind = .feature,
-        .source = .{ .decision = "docs/lane.md" },
-        .run = "yw_m1",
-    }, 10)).ok;
-    const rep0 = try on_lane_merge(pdb, null, arena, "p1", "yw_m1", "sha1", 20);
-    try testing.expectEqual(@as(usize, 1), rep0.merged_commitments.len);
-    try testing.expectEqual(c_lane, rep0.merged_commitments[0]);
-    try testing.expectEqual(@as(usize, 0), rep0.unowned_open.len);
-    try testing.expectEqualStrings("", try format_unowned_open_summary(arena, rep0.unowned_open));
-
-    // 2. Add 4 unowned open items (including one long text) and merge another lane.
-    _ = (try add(pdb, .{
-        .text = "Fix hook lock",
-        .kind = .fix,
-        .source = .{ .decision = "q.md" },
-    }, 21)).ok;
-    _ = (try add(pdb, .{
-        .text = "Add bench suite",
-        .kind = .bench,
-        .source = .{ .decision = "q.md" },
-    }, 22)).ok;
-    _ = (try add(pdb, .{
-        .text = "A very long commitment description that exceeds sixty bytes so truncation keeps it short",
-        .kind = .feature,
-        .source = .{ .decision = "q.md" },
-    }, 23)).ok;
-    _ = (try add(pdb, .{
-        .text = "Fourth open item",
-        .kind = .cleanup,
-        .source = .{ .decision = "q.md" },
-    }, 24)).ok;
-    _ = (try add(pdb, .{
-        .text = "Second lane work",
-        .kind = .fix,
-        .source = .{ .decision = "docs/lane2.md" },
-        .run = "yw_m2",
-    }, 25)).ok;
-
-    const rep1 = try on_lane_merge(pdb, null, arena, "p1", "yw_m2", "sha2", 30);
-    const chk = try check(pdb, arena);
-    try testing.expectEqual(chk.unowned_open.len, rep1.unowned_open.len);
-    try testing.expectEqual(@as(usize, 4), rep1.unowned_open.len);
-
-    const summary = try format_unowned_open_summary(arena, rep1.unowned_open);
-    try testing.expect(std.mem.startsWith(
-        u8,
-        summary,
-        "open unowned commitments (4): #2 Fix hook lock, #3 Add bench suite, #4 ",
-    ));
-    try testing.expect(std.mem.endsWith(u8, summary, "... (+1 more)"));
-    try testing.expect(std.mem.find(u8, summary, "Fourth open item") == null);
-    try testing.expect(std.unicode.utf8ValidateSlice(summary));
 }

@@ -4032,7 +4032,7 @@ test "subagents cleanup: parse_git_cherry edge cases" {
     );
 }
 
-test "subagents cleanup: merged lane finish names unowned open commitments and stays unchanged when none" {
+test "subagents cleanup: merged finish lists unowned commitments or keeps text" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -4116,7 +4116,7 @@ test "subagents cleanup: merged lane finish names unowned open commitments and s
     const exp1 = try std.mem.print(&exp1_buf, "removed: {s} and the branch ymir/yw_c1", .{tree1});
     try testing.expectEqualStrings(exp1, s.actor.get(idx1).cleanup_why);
 
-    // Case 2: 2 unowned open commitments + 1 owned by yw_c2 -> closes yw_c2's and names the 2 unowned.
+    // Case 2: 2 unowned open + 1 owned by yw_c2 -> closes yw_c2's and names the 2 unowned.
     _ = try commitments.add(t.db, .{
         .text = "Fix crash on exit",
         .kind = .fix,
@@ -4151,7 +4151,8 @@ test "subagents cleanup: merged lane finish names unowned open commitments and s
     var exp2_buf: [1400]u8 = undefined;
     const exp2 = try std.mem.print(
         &exp2_buf,
-        "removed: {s} and the branch ymir/yw_c2; open unowned commitments (2): #1 Fix crash on exit, #2 Add bench suite",
+        "removed: {s} and the branch ymir/yw_c2; " ++
+            "open unowned commitments (2): #1 Fix crash on exit, #2 Add bench suite",
         .{tree2},
     );
     try testing.expectEqualStrings(exp2, s.actor.get(idx2).cleanup_why);

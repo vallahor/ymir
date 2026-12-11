@@ -1598,13 +1598,13 @@ test "commitments S4: file=PATH imports queue markdown once and skips duplicates
         \\
         \\-- Refusals: missing file, empty path, file with no items, invalid kind.
         \\local ok_miss, msg_miss = pcall(commitment, {file='no-such-queue.md'})
-        \\assert(not ok_miss and msg_miss:find('cannot read file', 1, true) ~= nil, tostring(msg_miss))
+        \\assert(not ok_miss and msg_miss:find('cannot read file', 1, true) ~= nil, msg_miss)
         \\local ok_blank, msg_blank = pcall(commitment, {file='   '})
-        \\assert(not ok_blank and msg_blank == 'commitment: file path must not be empty', tostring(msg_blank))
+        \\assert(not ok_blank and msg_blank == 'commitment: file path must not be empty', msg_blank)
         \\local ok_empty, msg_empty = pcall(commitment, {file='empty.md'})
-        \\assert(not ok_empty and msg_empty:find('no queue items found', 1, true) ~= nil, tostring(msg_empty))
+        \\assert(not ok_empty and msg_empty:find('no queue items found', 1, true) ~= nil, msg_empty)
         \\local ok_kind, msg_kind = pcall(commitment, {file='simple.md', kind='nope'})
-        \\assert(not ok_kind and msg_kind:find('invalid kind', 1, true) ~= nil, tostring(msg_kind))
+        \\assert(not ok_kind and msg_kind:find('invalid kind', 1, true) ~= nil, msg_kind)
         \\
         \\local q = query{from='commitments', order='id'}
         \\assert(q.count == 7, 'expected 7 rows, got ' .. tostring(q.count))
@@ -1612,4 +1612,74 @@ test "commitments S4: file=PATH imports queue markdown once and skips duplicates
         \\return 'ok'
     );
     try testing.expectEqualStrings("ok", out2);
+}
+
+test "commitments S4: on_lane_merge lists unowned open items and stays empty when none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+
+    // 1. Owned lane merges with no unowned open commitments -> unowned_open empty, summary "".
+    const c_lane = (try commitments.add(pdb, .{
+        .text = "Owned lane work",
+        .kind = .feature,
+        .source = .{ .decision = "docs/lane.md" },
+        .run = "yw_m1",
+    }, 10)).ok;
+    const rep0 = try commitments.on_lane_merge(pdb, null, arena, "p1", "yw_m1", "sha1", 20);
+    try testing.expectEqual(@as(usize, 1), rep0.merged_commitments.len);
+    try testing.expectEqual(c_lane, rep0.merged_commitments[0]);
+    try testing.expectEqual(@as(usize, 0), rep0.unowned_open.len);
+    try testing.expectEqualStrings(
+        "",
+        try commitments.format_unowned_open_summary(arena, rep0.unowned_open),
+    );
+
+    // 2. Add 4 unowned open items (including one long text) and merge another lane.
+    _ = (try commitments.add(pdb, .{
+        .text = "Fix hook lock",
+        .kind = .fix,
+        .source = .{ .decision = "q.md" },
+    }, 21)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Add bench suite",
+        .kind = .bench,
+        .source = .{ .decision = "q.md" },
+    }, 22)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "A very long commitment description that exceeds sixty bytes " ++
+            "so truncation keeps it short",
+        .kind = .feature,
+        .source = .{ .decision = "q.md" },
+    }, 23)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Fourth open item",
+        .kind = .cleanup,
+        .source = .{ .decision = "q.md" },
+    }, 24)).ok;
+    _ = (try commitments.add(pdb, .{
+        .text = "Second lane work",
+        .kind = .fix,
+        .source = .{ .decision = "docs/lane2.md" },
+        .run = "yw_m2",
+    }, 25)).ok;
+
+    const rep1 = try commitments.on_lane_merge(pdb, null, arena, "p1", "yw_m2", "sha2", 30);
+    const chk = try commitments.check(pdb, arena);
+    try testing.expectEqual(chk.unowned_open.len, rep1.unowned_open.len);
+    try testing.expectEqual(@as(usize, 4), rep1.unowned_open.len);
+
+    const summary = try commitments.format_unowned_open_summary(arena, rep1.unowned_open);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        summary,
+        "open unowned commitments (4): #2 Fix hook lock, #3 Add bench suite, #4 ",
+    ));
+    try testing.expect(std.mem.endsWith(u8, summary, "... (+1 more)"));
+    try testing.expect(std.mem.find(u8, summary, "Fourth open item") == null);
+    try testing.expect(std.unicode.utf8ValidateSlice(summary));
 }
