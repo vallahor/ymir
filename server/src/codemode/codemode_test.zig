@@ -8309,3 +8309,23 @@ test "codemode: grep depth= keeps the files down to that depth on the native sea
         );
     }
 }
+
+test "codemode: grep under a folder leaves out what an ignore file above it hides, on both routes" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.createDirPath(io, "deep/two");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "deep/two/d.txt", .data = "alpha two\n" });
+    // The rule is in the top folder, above the searched folder `deep`.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = ".ignore", .data = "/deep/one/\n" });
+    const arena = tree.memory.allocator();
+    for ([_][]const u8{ "alpha|omega", "alpha" }) |pattern| {
+        for ([_][]const u8{ "", ", expand='none'" }) |route| {
+            try tree.expect_text("deep/two/d.txt: 1\n", try arena.print(
+                "text(grep{{pattern='{s}', path='deep', count=true{s}}})",
+                .{ pattern, route },
+            ));
+        }
+    }
+}

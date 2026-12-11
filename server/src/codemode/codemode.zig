@@ -8907,6 +8907,13 @@ fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailur
     return helpers.text_result(ev, counted);
 }
 
+/// The script's deadline for a scan of grep{}, on the awake clock of the scan's check; null
+/// with no clock.
+fn scan_deadline_ms(runner: *const Runner) ?i64 {
+    if (runner.clock.io == null) return null;
+    return runner.clock.deadline;
+}
+
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
@@ -8978,11 +8985,20 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             .root_path = runner.options.root,
             .finder = if (runner.options.explore) |ex| ex.finder else null,
             .stop = runner.options.stop,
+            .deadline_ms = scan_deadline_ms(runner),
             .scratch_gpa = backing,
         };
         const res = unified_grep.execute(scratch_arena.allocator(), &ctx, req) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Timeout => {
+                    // The script's deadline passed in the scan: the run stops as at any point.
+                    try eval.check_stop(ev, 0);
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_grep.format_error(ev.arena, err, req.path),
+                    );
+                },
                 else => return eval.throw_at_caller(
                     ev,
                     try unified_grep.format_error(ev.arena, err, req.path),
@@ -9374,6 +9390,7 @@ fn execute_native_fast_path(
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .deadline_ms = scan_deadline_ms(runner),
                 .scratch_gpa = runner.gpa,
             };
             const res = unified_grep.execute(scratch, &ctx, .{
@@ -9382,6 +9399,14 @@ fn execute_native_fast_path(
                 .depth = ld.max_depth orelse 1,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Timeout => {
+                    // The script's deadline passed in the scan: the run stops as at any point.
+                    try eval.check_stop(ev, 0);
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_grep.format_error(ev.arena, err, ld.path),
+                    );
+                },
                 else => return eval.throw_at_caller(
                     ev,
                     try unified_grep.format_error(ev.arena, err, ld.path),
@@ -9394,6 +9419,7 @@ fn execute_native_fast_path(
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .deadline_ms = scan_deadline_ms(runner),
                 .scratch_gpa = runner.gpa,
             };
             const res = unified_grep.execute(scratch, &ctx, .{
@@ -9403,6 +9429,14 @@ fn execute_native_fast_path(
                 .depth = ff.max_depth,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Timeout => {
+                    // The script's deadline passed in the scan: the run stops as at any point.
+                    try eval.check_stop(ev, 0);
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_grep.format_error(ev.arena, err, ff.path),
+                    );
+                },
                 else => return eval.throw_at_caller(
                     ev,
                     try unified_grep.format_error(ev.arena, err, ff.path),
@@ -9415,6 +9449,7 @@ fn execute_native_fast_path(
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
+                .deadline_ms = scan_deadline_ms(runner),
                 .scratch_gpa = runner.gpa,
             };
             const res = unified_grep.execute(scratch, &ctx, .{
@@ -9425,6 +9460,14 @@ fn execute_native_fast_path(
                 .case = if (fg.ignore_case) .insensitive else .sensitive,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Timeout => {
+                    // The script's deadline passed in the scan: the run stops as at any point.
+                    try eval.check_stop(ev, 0);
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_grep.format_error(ev.arena, err, fg.path),
+                    );
+                },
                 else => return eval.throw_at_caller(
                     ev,
                     try unified_grep.format_error(ev.arena, err, fg.path),

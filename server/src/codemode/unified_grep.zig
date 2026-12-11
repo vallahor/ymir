@@ -424,6 +424,7 @@ pub fn execute(
             root_dir,
             candidates,
             req,
+            try matcher_of(arena, req.pattern.?, req.regex),
             ignore_case,
             &regex_cache,
             max_rows,
@@ -435,7 +436,7 @@ pub fn execute(
             ctx,
             root_dir,
             candidates,
-            req,
+            try matcher_of(arena, req.pattern.?, req.regex),
             ignore_case,
             &regex_cache,
             max_rows,
@@ -675,12 +676,19 @@ fn walk_dir(
     else
         try std.fs.path.join(arena, &.{ ctx.root_path, norm_base });
     const in_git = try Ignore.in_repository(arena, ctx.io, start_abs);
+    // The ignore files of the folders above the start apply under it, as in rg and the harness
+    // walk: a search under `src` keeps out what the top `.gitignore` hides.
+    var outer: Ignore.Folder = if (is_workspace_relative(norm_base))
+        try ignore.above_levels(arena, ctx.io, ctx.root_path, norm_base)
+    else
+        .{};
+    outer.git = in_git;
 
     var stack: std.ArrayList(WalkFrame) = .empty;
     try stack.append(arena, .{
         .rel_dir = norm_base,
         .depth = 0,
-        .folder = .{ .levels = Ignore.LEVELS_NONE, .git = in_git },
+        .folder = outer,
     });
 
     var out: std.ArrayList(CandidateFile) = .empty;
@@ -833,6 +841,7 @@ fn run_content_mode(
     root_dir: Io.Dir,
     candidates: []const CandidateFile,
     req: GrepRequest,
+    matcher: Matcher,
     ignore_case: bool,
     regex_cache: *regex.Cache,
     max_rows: u32,
@@ -859,6 +868,8 @@ fn run_content_mode(
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
+        // A file with none of the literals has no matching line: skip the split and the lines.
+        if (!matcher.may_match(bytes, ignore_case)) continue;
 
         const lines = try line_finder.split_lines(file_arena, bytes);
         var entries_opt: ?[]const read_defs.Entry = null;
@@ -868,8 +879,7 @@ fn run_content_mode(
             const col_opt = try match_line(
                 scratch_gpa,
                 line_text,
-                pattern,
-                req.regex,
+                matcher,
                 ignore_case,
                 regex_cache,
             );
@@ -957,13 +967,12 @@ fn run_count_mode(
     ctx: *const GrepContext,
     root_dir: Io.Dir,
     candidates: []const CandidateFile,
-    req: GrepRequest,
+    matcher: Matcher,
     ignore_case: bool,
     regex_cache: *regex.Cache,
     max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
-    const pattern = req.pattern.?;
     var rows: std.ArrayList(CountRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
     var total_hits: u32 = 0;
@@ -981,6 +990,8 @@ fn run_count_mode(
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
+        // A file with none of the literals has no matching line: skip the split and the lines.
+        if (!matcher.may_match(bytes, ignore_case)) continue;
 
         const lines = try line_finder.split_lines(file_arena, bytes);
         var file_hits: u32 = 0;
@@ -988,8 +999,7 @@ fn run_count_mode(
             const col_opt = try match_line(
                 scratch_gpa,
                 line_text,
-                pattern,
-                req.regex,
+                matcher,
                 ignore_case,
                 regex_cache,
             );
@@ -1051,21 +1061,97 @@ fn read_text(
     return bytes;
 }
 
+/// The most alternatives a regex may have to match as literals.
+const LITERALS_MAX: u32 = 16;
+
+/// How a content search matches a line: one literal, literal alternatives, or a regex.
+const Matcher = union(enum) {
+    literal: []const u8,
+    literals: []const []const u8,
+    regex: []const u8,
+
+    /// False only when no line of `bytes` can match: none of the literals is in the bytes.
+    fn may_match(matcher: Matcher, bytes: []const u8, ignore_case: bool) bool {
+        switch (matcher) {
+            .literal => |literal| return find_literal(bytes, literal, ignore_case) != null,
+            .literals => |literals| {
+                for (literals) |literal| {
+                    if (find_literal(bytes, literal, ignore_case) != null) return true;
+                }
+                return false;
+            },
+            .regex => return true,
+        }
+    }
+};
+
+/// The matcher of `pattern`. A regex of literal alternatives (printable ASCII; `\` only before
+/// punctuation) matches as those literals: the same first column with no regex machine per line.
+fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
+    if (!use_regex) return .{ .literal = pattern };
+    var alternatives: std.ArrayList([]const u8) = .empty;
+    var current: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < pattern.len) : (index += 1) {
+        const byte = pattern[index];
+        if (!std.ascii.isPrint(byte)) return .{ .regex = pattern };
+        switch (byte) {
+            '|' => {
+                if (current.items.len == 0) return .{ .regex = pattern };
+                if (alternatives.items.len + 1 >= LITERALS_MAX) return .{ .regex = pattern };
+                try alternatives.append(arena, current.items);
+                current = .empty;
+            },
+            '\\' => {
+                if (index + 1 == pattern.len) return .{ .regex = pattern };
+                const next = pattern[index + 1];
+                const punctuation = std.ascii.isPrint(next) and next != ' ' and
+                    !std.ascii.isAlphanumeric(next);
+                if (!punctuation) return .{ .regex = pattern };
+                try current.append(arena, next);
+                index += 1;
+            },
+            '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$' => return .{
+                .regex = pattern,
+            },
+            else => try current.append(arena, byte),
+        }
+    }
+    if (current.items.len == 0) return .{ .regex = pattern };
+    try alternatives.append(arena, current.items);
+    if (alternatives.items.len == 1) return .{ .literal = alternatives.items[0] };
+    return .{ .literals = alternatives.items };
+}
+
+/// The first byte of `literal` in `line_text`, ASCII letter case ignored or not.
+fn find_literal(line_text: []const u8, literal: []const u8, ignore_case: bool) ?usize {
+    if (ignore_case) return std.ascii.findIgnoreCase(line_text, literal);
+    return std.mem.find(u8, line_text, literal);
+}
+
 fn match_line(
     arena: Allocator,
     line_text: []const u8,
-    pattern: []const u8,
-    use_regex: bool,
+    matcher: Matcher,
     ignore_case: bool,
     cache: *regex.Cache,
 ) GrepError!?u32 {
-    if (!use_regex) {
-        const idx = if (ignore_case)
-            std.ascii.findIgnoreCase(line_text, pattern)
-        else
-            std.mem.find(u8, line_text, pattern);
-        return if (idx) |pos| @intCast(pos + 1) else null;
-    }
+    const pattern = switch (matcher) {
+        .literal => |literal| {
+            const pos = find_literal(line_text, literal, ignore_case) orelse return null;
+            return @intCast(pos + 1);
+        },
+        // The leftmost start of any alternative, as the regex gives.
+        .literals => |literals| {
+            var first: ?usize = null;
+            for (literals) |literal| {
+                const pos = find_literal(line_text, literal, ignore_case) orelse continue;
+                if (first == null or pos < first.?) first = pos;
+            }
+            return if (first) |pos| @intCast(pos + 1) else null;
+        },
+        .regex => |pattern| pattern,
+    };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
     _ = regex.exec_cached(
@@ -1642,4 +1728,57 @@ test "unified_grep: limit and call options parse, and scratch_gpa bounds regex a
     try testing.expectEqual(@as(usize, 2), res.rows.content.len);
     // Per-file buffers and Pike VM runs must stay on scratch_gpa, not grow output arena.
     try testing.expect(after_bytes - before_bytes < 64 * 1024);
+}
+
+test "unified_grep: a regex of literal alternatives matches as literals, at the regex's columns" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The routing decision: only plain alternatives become literals.
+    const two = try matcher_of(arena, "Open_Tool|open_tool", true);
+    try testing.expectEqual(2, two.literals.len);
+    try testing.expectEqualStrings("Open_Tool", two.literals[0]);
+    try testing.expectEqualStrings("open_tool", two.literals[1]);
+    try testing.expectEqualStrings("json.clone_value", (try matcher_of(
+        arena,
+        "json\\.clone_value",
+        true,
+    )).literal);
+    const colons = try matcher_of(arena, "std::string", true);
+    try testing.expectEqualStrings("std::string", colons.literal);
+    try testing.expectEqualStrings("a|b", (try matcher_of(arena, "a|b", false)).literal);
+    const regexes = [_][]const u8{
+        "fn\\s+\\w+", "^tool_started|args", "a||b", "a|", "(?i)ab", "a\\",
+    };
+    for (regexes) |pattern| {
+        try testing.expectEqualStrings(pattern, (try matcher_of(arena, pattern, true)).regex);
+    }
+
+    // The same lines and first columns as the regex machine, on seeded random lines.
+    const patterns = [_][]const u8{
+        "ab|ba", "a_b|B:", "ab",      "a\\.b",             "a::b|b a",
+        "A|b",   "a\\|b",  "b\\-a|a", "map_entry|ab ::|_",
+    };
+    const alphabet = "abAB_:.| -";
+    var cache: regex.Cache = .empty;
+    defer cache.deinit(testing.allocator);
+    var prng: std.Random.DefaultPrng = .init(0x5eed_1211);
+    const random = prng.random();
+    var line_buffer: [24]u8 = undefined;
+    for (0..2000) |_| {
+        const line = line_buffer[0..random.uintAtMost(usize, line_buffer.len)];
+        for (line) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        for (patterns) |pattern| {
+            const fast = try matcher_of(arena, pattern, true);
+            try testing.expect(fast != .regex);
+            for ([_]bool{ false, true }) |ignore_case| {
+                const slow: Matcher = .{ .regex = pattern };
+                try testing.expectEqual(
+                    try match_line(testing.allocator, line, slow, ignore_case, &cache),
+                    try match_line(testing.allocator, line, fast, ignore_case, &cache),
+                );
+            }
+        }
+    }
 }
