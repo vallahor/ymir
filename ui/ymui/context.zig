@@ -58,7 +58,7 @@ pub const Options = struct {
     /// Elements and texts of one frame (bounded by `clay_elements_max`).
     elements_max: u32 = 4096,
     commands_max: u32 = 8192,
-    /// Clay's internal element / hashmap / render-command capacity; grows up to `CLAY_ELEMENTS_MAX`.
+    /// Clay's element, hashmap, and command limit; grows up to `CLAY_ELEMENTS_MAX`.
     clay_elements_max: u32 = CLAY_ELEMENTS_DEFAULT,
     /// Clay's persistent measured-word cache capacity; grows up to `CLAY_MEASURE_WORDS_MAX`.
     clay_measure_words_max: u32 = CLAY_MEASURE_WORDS_DEFAULT,
@@ -1426,11 +1426,9 @@ pub const Context = struct {
         const kind = ctx.clay_error orelse return false;
         if (!ctx.clay_error_logged.contains(kind)) {
             ctx.clay_error_logged.insert(kind);
-            err_out.print(
-                "ymir: layout error: {t}: {s}\n",
-                .{ kind, ctx.clay_error_text() },
-            ) catch {};
-            err_out.flush() catch {};
+            write_layout_error(err_out, kind, ctx.clay_error_text()) catch |err| {
+                log.warn("layout error write failed: {t}", .{err});
+            };
         }
         if (!is_capacity_error(kind)) return false;
 
@@ -1518,6 +1516,15 @@ pub const Context = struct {
         return .{ .start = @intCast(start), .len = @intCast(len) };
     }
 };
+
+fn write_layout_error(
+    err_out: *std.Io.Writer,
+    kind: clay.ErrorType,
+    detail: []const u8,
+) std.Io.Writer.Error!void {
+    try err_out.print("ymir: layout error: {t}: {s}\n", .{ kind, detail });
+    try err_out.flush();
+}
 
 /// True when a Clay error comes from an internal arena, element, hashmap, or text cache limit.
 pub fn is_capacity_error(kind: clay.ErrorType) bool {

@@ -391,7 +391,14 @@ fn show(
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
         const frames_max = options.frames_max;
-        const reason = try gui.window.run(renderer, ctx, screen, frames_max, report_or_null, err_out);
+        const reason = try gui.window.run(
+            renderer,
+            ctx,
+            screen,
+            frames_max,
+            report_or_null,
+            err_out,
+        );
         // The app with no state folder is an app path: its quit goes to gui.log too.
         if (options.mode == .app) try gui.exit_report.write_quit(err_out, reason);
         try report.finish();
@@ -1198,7 +1205,9 @@ fn app_loop(
         // draws when the main window drew (the app changed) or its own frame is due.
         try floats.sync(app.gpa, renderer.io, app);
         const floats_changed = main_drew or app.take_dock_redraw();
-        if (try floats.draw(app, ctx, floats_changed, loop.err_out)) pending = pending orelse .intent;
+        if (try floats.draw(app, ctx, floats_changed, loop.err_out)) {
+            pending = pending orelse .intent;
+        }
         try floats.sync(app.gpa, renderer.io, app);
         app.toasts.live_ms = renderer.now_ms();
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;

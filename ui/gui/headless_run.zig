@@ -1801,19 +1801,21 @@ const Runner = struct {
         } else if (runner.options.fixture) |path| {
             session_path.find(runner.app, runner.io, .{ .fixture = path });
         }
-        const frame = ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app) catch |err| switch (err) {
-            error.LayoutFailed => {
-                const grew = if (runner.err_out) |out|
-                    runner.ctx.recover_layout_error(runner.gpa, out)
-                else blk: {
-                    var buf: [1024]u8 = undefined;
-                    var stderr = std.Io.File.stderr().writer(runner.io, &buf);
-                    break :blk runner.ctx.recover_layout_error(runner.gpa, &stderr.interface);
-                };
-                runner.screen.event_list.clear();
-                return grew or host_changed;
-            },
-            else => |other| return other,
+        const frame = ymui.renderer.run_frame(
+            runner.ctx,
+            runner.screen,
+            runner.app,
+        ) catch |err| {
+            if (err != error.LayoutFailed) return err;
+            const grew = if (runner.err_out) |out|
+                runner.ctx.recover_layout_error(runner.gpa, out)
+            else blk: {
+                var buf: [1024]u8 = undefined;
+                var stderr = std.Io.File.stderr().writer(runner.io, &buf);
+                break :blk runner.ctx.recover_layout_error(runner.gpa, &stderr.interface);
+            };
+            runner.screen.event_list.clear();
+            return grew or host_changed;
         };
         if (@import("skill_install.zig").perform(
             runner.app,

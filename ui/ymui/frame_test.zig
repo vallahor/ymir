@@ -747,7 +747,11 @@ test "ymui frame: non-capacity clay errors do not grow capacity and log once per
     try std.testing.expectEqual(context.CLAY_ELEMENTS_DEFAULT, ctx.clay_elements_max);
     try std.testing.expectEqual(context.CLAY_MEASURE_WORDS_DEFAULT, ctx.clay_measure_words_max);
     const logged = err_writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, logged, "ymir: layout error: percentage_over_1: ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logged, "ymir: layout error: duplicate_id: ") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, logged, "ymir: layout error: percentage_over_1: ") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, logged, "ymir: layout error: duplicate_id: ") != null,
+    );
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, logged, "\n"));
 }
