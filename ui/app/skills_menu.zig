@@ -232,7 +232,8 @@ pub const SkillsMenu = struct {
         top: f32,
     ) Error!void {
         const card = ctx.box_of(menu.detail_card);
-        const pointer = ctx.pointer;
+        // The card follows each move toward it, not only the moves over a row.
+        const pointer = ctx.pointer_any();
         var toward = false;
         if (card) |box| {
             const center = box.x + box.width / 2;

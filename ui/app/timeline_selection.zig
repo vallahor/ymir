@@ -677,8 +677,9 @@ pub fn input_with_skips(
     // reference: src/gui/app_select.odin:456-468 (past the top or bottom, the drag scrolls that
     // way each frame, and the end follows the text at that edge)
     if (s.capture != .none and s.drag_moved) {
-        s.edge = shared.edge_delta(ctx.pointer.y, lane.box.y, lane.box.y + lane.box.height);
-        if (s.edge != 0) s.extend(ctx, sources, lane, ctx.pointer);
+        const pointer = ctx.pointer_any();
+        s.edge = shared.edge_delta(pointer.y, lane.box.y, lane.box.y + lane.box.height);
+        if (s.edge != 0) s.extend(ctx, sources, lane, pointer);
     }
 }
 

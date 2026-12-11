@@ -240,6 +240,52 @@ pub const FakeHost = struct {
     }
 };
 
+test "link: one read pass drains the ready messages within its time budget" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    // The events come before the initialize reply: the handshake queues all of them.
+    var buffer: [4096]u8 = undefined;
+    var writer = peer.writer(io, &buffer);
+    const events = 300;
+    for (0..events) |index| try writer.interface.print("{{\"jsonrpc\":\"2.0\"," ++
+        "\"method\":\"event\",\"params\":{{\"session\":\"s_other\"," ++
+        "\"type\":\"item.delta\",\"data\":{{" ++
+        "\"item\":\"a1\",\"field\":\"text\",\"offset\":{d},\"text\":\"x\"}}}}}}\n", .{index});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1," ++
+        "\"result\":{\"protocol_version\":1," ++
+        "\"server_info\":{\"name\":\"ymir-server\",\"version\":\"0.1.0-dev\"}," ++
+        "\"client\":{\"id\":\"c_1\",\"level\":\"drive\"}," ++
+        "\"capabilities\":{\"methods\":[\"initialize\"]}}}\n");
+    try writer.interface.flush();
+    _ = try client.handshake(arena);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    const start = std.Io.Timestamp.now(io, .awake);
+    _ = try link.read_connected(&app, &client, arena, .{ .root = "/repo" });
+    const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+    var left: u32 = 0;
+    for (0..events) |_| {
+        _ = try client.poll_message(arena) orelse break;
+        left += 1;
+    }
+    // Only a pass that used its whole budget leaves messages; it reads 256 first.
+    if (elapsed_ms < link.READ_BUDGET_MS) try testing.expectEqual(0, left);
+    try testing.expect(left <= events - 256);
+}
+
 test "link: an error reply to project/sessions and to session/create is a notice; the app goes on" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

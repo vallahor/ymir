@@ -247,11 +247,11 @@ pub fn translate(
         },
         c.SDL_EVENT_MOUSE_MOTION => {
             const motion = &sdl_event.motion;
-            try list.append(gpa, .{ .motion = .{
+            try list.append_motion(gpa, .{
                 .position = .{ .x = motion.x, .y = motion.y },
                 .mods = options.pointer_mods,
                 .button = held_button(motion.state),
-            } });
+            });
         },
         c.SDL_EVENT_MOUSE_WHEEL => try list.append(
             gpa,

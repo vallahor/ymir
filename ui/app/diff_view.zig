@@ -2644,7 +2644,7 @@ fn draw_bar(
 ) Error!void {
     var hovered: ?u32 = null;
     if (ctx.hovered(target)) {
-        const y = ctx.pointer.y - target.box.y;
+        const y = ctx.pointer_tracked(target.box).y - target.box.y;
         for (view.body.hits[0..view.body.count]) |hit| {
             if (y < hit.y or y >= hit.y + hit.height) continue;
             hovered = hit.file;

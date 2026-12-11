@@ -59,7 +59,7 @@ fn inspect(frame_metrics: metrics.Metrics) !void {
     try std.testing.expect(leaf.value.box.height > 0);
     try t.move_to(ctx, "count");
     _ = try t.settle(ctx, &gallery);
-    try std.testing.expectEqual(leaf.value.box.center(), ctx.pointer);
+    try std.testing.expectEqual(leaf.value.box.center(), ctx.pointer_position);
     try std.testing.expectError(error.TagNotFound, t.move_to(ctx, "missing"));
     try t.click_tag(ctx, "increment");
     _ = try t.settle(ctx, &gallery);

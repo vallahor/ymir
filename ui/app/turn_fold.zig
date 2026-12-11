@@ -116,32 +116,24 @@ pub fn compute_into(
     }
 }
 
-/// Computes fold metadata for every row in `timeline`.
-pub fn compute(
-    timeline: *const Timeline,
-    live: bool,
-    turn_seen: bool,
-    open: *const OpenSet,
-    out: []Fold,
-) void {
-    compute_into(timeline, live, turn_seen, open, out, 0);
-}
-
 /// Keeps turns with failed tools, notices (including `x-ymir/notice` automatic rows), mid-turn
 /// user steers, subagents, visible comm/plan tools, or a live group the user opened out of the turn
 /// fold so their answers, groups, and failures stay directly visible (reference:
 /// a0301b53d:src/gui/app_compact_live.odin:81-83, 121-122; src/agent/fold.odin:53-59). Normal
 /// finished turns keep their turn fold summary row. A settled blank reply stays dropped and
 /// "(empty response)" stays (user decision turn-fold-keeps-real-replies-visible).
+/// `from` is 0 or a user prompt: the turns before its own keep their folds.
 pub fn clear_tool_turns(
     timeline: *const Timeline,
     out: []Fold,
     groups_open: *const OpenSet,
+    from: u32,
 ) void {
     const count = timeline.row_count();
     assert(out.len == count);
+    assert(from <= count);
     var turns: OpenSet = .empty;
-    for (out, 0..) |fold, index| {
+    for (out[from..], from..) |fold, index| {
         const row = timeline.row(@intCast(index));
         const open_group = index < ROWS_MAX and groups_open.isSet(index);
         const marks = open_group or is_failed_tool(row) or switch (row.kind) {
@@ -153,7 +145,7 @@ pub fn clear_tool_turns(
         };
         if (marks and fold.turn < ROWS_MAX) turns.set(fold.turn);
     }
-    for (out, 0..) |*fold, index| {
+    for (out[from..], from..) |*fold, index| {
         if (fold.turn >= ROWS_MAX or !turns.isSet(fold.turn)) continue;
         const blank = is_settled_blank_reply(timeline.row(@intCast(index)));
         fold.* = .{
@@ -206,6 +198,17 @@ fn starts_run(timeline: *const Timeline, from: u32) bool {
         if (is_user_prompt(row)) return false;
     }
     return false;
+}
+
+/// The user prompt that starts the turn of row `index`; 0 before the first prompt.
+pub fn turn_start(timeline: *const Timeline, index: u32) u32 {
+    assert(index < timeline.row_count());
+    var i: u32 = index + 1;
+    while (i > 0) {
+        i -= 1;
+        if (is_user_prompt(timeline.row(i))) return i;
+    }
+    return 0;
 }
 
 fn last_user_prompt(timeline: *const Timeline) ?u32 {
@@ -491,7 +494,7 @@ test "turn_fold: folds finished turn work and respects open and live" {
 
     var open: OpenSet = .empty;
     var f: [7]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     // 0 user, 1 reasoning, 2 assistant commentary, 3 tool, 4 final "done", 5 user, 6 assistant
     try testing.expect(!f[0].hidden and f[1].hidden and f[2].hidden and f[3].hidden);
     try testing.expect(f[4].head and f[4].folded and !f[4].hidden);
@@ -501,18 +504,18 @@ test "turn_fold: folds finished turn work and respects open and live" {
     try testing.expectEqual(@as(u32, 2), f[6].turn);
 
     open.set(1);
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(!f[1].hidden and !f[2].hidden and !f[3].hidden);
     try testing.expect(f[4].head and !f[4].folded);
 
     // A run in progress: its turn is shown whole; earlier turns still fold.
     open.unset(1);
-    compute(&tl, true, true, &open, &f);
+    compute_into(&tl, true, true, &open, &f, 0);
     try testing.expect(f[1].hidden and f[4].head);
 
     try load_snapshot(&tl, arena, TURN_A);
     var f1: [5]Fold = undefined;
-    compute(&tl, true, true, &open, &f1);
+    compute_into(&tl, true, true, &open, &f1, 0);
     try testing.expect(!f1[1].hidden and !f1[2].hidden and !f1[3].hidden and !f1[4].head);
 }
 
@@ -543,8 +546,8 @@ test "turn_fold: failed turn stays whole, routine finished turn folds with summa
     var open: OpenSet = .empty;
     var groups_open: OpenSet = .empty;
     var f: [7]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f, &groups_open);
+    compute_into(&tl, false, true, &open, &f, 0);
+    clear_tool_turns(&tl, &f, &groups_open, 0);
     // Turn 1 (rows 0 to 2) has a failed tool: nothing hidden, no head.
     for (f[0..3]) |fold| {
         try testing.expect(!fold.hidden);
@@ -561,8 +564,8 @@ test "turn_fold: failed turn stays whole, routine finished turn folds with summa
 
     // An explicitly opened live group keeps turn 2 unfolded too.
     groups_open.set(5);
-    compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f, &groups_open);
+    compute_into(&tl, false, true, &open, &f, 0);
+    clear_tool_turns(&tl, &f, &groups_open, 0);
     try testing.expect(!f[4].hidden and !f[5].hidden and !f[6].head);
 }
 
@@ -588,8 +591,8 @@ test "turn_fold: a turn with failed tool shown whole keeps the blank reply rules
     var open: OpenSet = .empty;
     var groups_open: OpenSet = .empty;
     var f: [4]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f, &groups_open);
+    compute_into(&tl, false, true, &open, &f, 0);
+    clear_tool_turns(&tl, &f, &groups_open, 0);
     try testing.expect(!f[1].hidden);
     try testing.expect(!f[2].hidden and !f[2].head);
     try testing.expect(f[3].hidden and !f[3].empty_response);
@@ -603,8 +606,8 @@ test "turn_fold: a turn with failed tool shown whole keeps the blank reply rules
         ,
     );
     var f2: [3]Fold = undefined;
-    compute(&tl, false, true, &open, &f2);
-    clear_tool_turns(&tl, &f2, &groups_open);
+    compute_into(&tl, false, true, &open, &f2, 0);
+    clear_tool_turns(&tl, &f2, &groups_open, 0);
     try testing.expect(!f2[2].hidden and f2[2].empty_response);
 }
 
@@ -625,7 +628,7 @@ test "turn_fold: no answer or orphan items do not fold" {
     );
     var open: OpenSet = .empty;
     var f: [2]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     for (f) |item| try testing.expect(!item.hidden and !item.head);
 
     try load_snapshot(
@@ -635,7 +638,7 @@ test "turn_fold: no answer or orphan items do not fold" {
         ,
     );
     var f2: [1]Fold = undefined;
-    compute(&tl, false, true, &open, &f2);
+    compute_into(&tl, false, true, &open, &f2, 0);
     try testing.expect(!f2[0].hidden and !f2[0].head and f2[0].turn == 0);
 }
 
@@ -654,7 +657,7 @@ test "turn_fold: compute_into from any prompt equals full compute" {
     var full: [14]Fold = undefined;
     var out: [14]Fold = undefined;
     for ([_]bool{ false, true }) |live| {
-        compute(&tl, live, true, &open, full[0..n]);
+        compute_into(&tl, live, true, &open, full[0..n], 0);
         for (0..n) |u| {
             if (tl.row(@intCast(u)).kind != .user_message) continue;
             @memcpy(out[0 .. u + 1], full[0 .. u + 1]);
@@ -687,7 +690,7 @@ test "turn_fold: wake notice splits turn into two fold segments" {
     );
     var open: OpenSet = .empty;
     var f: [8]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(f[4].head and !f[4].hidden);
     try testing.expect(f[1].hidden and f[2].hidden and f[3].hidden);
     try testing.expect(f[7].head and !f[7].hidden and f[6].hidden);
@@ -714,7 +717,7 @@ test "turn_fold: status marker with no following assistant is not a boundary" {
     );
     var open: OpenSet = .empty;
     var f: [6]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(f[4].head and !f[4].hidden);
     try testing.expectEqual(@as(u32, 0), f[4].first);
     try testing.expect(!f[5].hidden and !f[5].head);
@@ -741,7 +744,7 @@ test "turn_fold: drops settled blank reply when turn has real reply, keeps empty
     );
     var open: OpenSet = .empty;
     var f: [4]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(!f[0].hidden);
     try testing.expect(f[1].hidden);
     try testing.expect(f[2].head and !f[2].hidden);
@@ -756,7 +759,7 @@ test "turn_fold: drops settled blank reply when turn has real reply, keeps empty
         ,
     );
     var f2: [3]Fold = undefined;
-    compute(&tl, false, true, &open, &f2);
+    compute_into(&tl, false, true, &open, &f2, 0);
     try testing.expect(!f2[2].hidden and f2[2].empty_response);
 }
 
@@ -781,7 +784,7 @@ test "turn_fold: a blank message that more tools follow is not an empty response
     );
     var open: OpenSet = .empty;
     var f: [4]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     for (f) |fold| {
         try testing.expect(!fold.empty_response);
         try testing.expect(!fold.hidden);
@@ -815,7 +818,7 @@ test "turn_fold: keeps answer before sign-off separated only by housekeeping too
     );
     var open: OpenSet = .empty;
     var f: [5]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(f[1].hidden);
     try testing.expect(!f[2].hidden);
     try testing.expect(f[3].hidden);
@@ -859,7 +862,7 @@ test "turn_fold: counts subagent, msg, and plan tools as real work blocking sign
         );
         try load_snapshot(&tl, arena, json);
         var f: [4]Fold = undefined;
-        compute(&tl, false, true, &open, &f);
+        compute_into(&tl, false, true, &open, &f, 0);
         try testing.expect(f[1].hidden);
         try testing.expect(f[3].head and !f[3].hidden);
     }
@@ -891,7 +894,7 @@ test "turn_fold: keeps reply before answered ask_user and before mid-turn steer"
     );
     var open: OpenSet = .empty;
     var f: [8]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
+    compute_into(&tl, false, true, &open, &f, 0);
     try testing.expect(f[1].hidden);
     try testing.expect(f[2].hidden);
     try testing.expect(!f[3].hidden);
@@ -958,8 +961,8 @@ test "turn_fold: mid-turn automatic notice and steer keep their turn unfolded" {
     var open: OpenSet = .empty;
     var groups_open: OpenSet = .empty;
     var f: [17]Fold = undefined;
-    compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f, &groups_open);
+    compute_into(&tl, false, true, &open, &f, 0);
+    clear_tool_turns(&tl, &f, &groups_open, 0);
 
     // Turn 1 (notice): unfolded, intermediate answer and both tools visible.
     for (f[0..6]) |fold| {

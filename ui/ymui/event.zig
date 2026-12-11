@@ -198,6 +198,21 @@ pub const EventList = struct {
         try list.events.append(gpa, .{ .data = data });
     }
 
+    /// A motion takes the place of a motion at the end of the list with its button and keys:
+    /// a frame reads where the pointer is, not each place it crossed.
+    pub fn append_motion(list: *EventList, gpa: std.mem.Allocator, motion: Motion) Error!void {
+        if (list.events.items.len > 0) {
+            const last = &list.events.items[list.events.items.len - 1].data;
+            if (last.* == .motion and last.motion.button == motion.button and
+                last.motion.mods.eql(motion.mods))
+            {
+                last.motion.position = motion.position;
+                return;
+            }
+        }
+        try list.append(gpa, .{ .motion = motion });
+    }
+
     /// Copy text into the list; the span names it in later events.
     pub fn append_text(
         list: *EventList,
@@ -334,6 +349,26 @@ test "the event list keeps text by span and describes each event" {
     list.clear();
     try testing.expectEqual(0, list.events.items.len);
     try testing.expectEqual(0, list.bytes.items.len);
+}
+
+test "the event list keeps the last of the motions in a row with one button and keys" {
+    const gpa = testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    try list.append_motion(gpa, .{ .position = .{ .x = 1, .y = 1 } });
+    try list.append_motion(gpa, .{ .position = .{ .x = 2, .y = 2 } });
+    try list.append_motion(gpa, .{ .position = .{ .x = 3, .y = 3 }, .button = .left });
+    try list.append_motion(gpa, .{ .position = .{ .x = 4, .y = 4 }, .button = .left });
+    try list.append_motion(gpa, .{ .position = .{ .x = 5, .y = 5 }, .mods = .{ .shift = true } });
+    try list.append(gpa, .focus_lost);
+    try list.append_motion(gpa, .{ .position = .{ .x = 6, .y = 6 } });
+    const items = list.events.items;
+    try testing.expectEqual(5, items.len);
+    try testing.expectEqual(Point{ .x = 2, .y = 2 }, items[0].data.motion.position);
+    try testing.expectEqual(Point{ .x = 4, .y = 4 }, items[1].data.motion.position);
+    try testing.expectEqual(MouseButton.left, items[1].data.motion.button.?);
+    try testing.expectEqual(Point{ .x = 5, .y = 5 }, items[2].data.motion.position);
+    try testing.expectEqual(Point{ .x = 6, .y = 6 }, items[4].data.motion.position);
 }
 
 test "the event list refuses events past its limit" {

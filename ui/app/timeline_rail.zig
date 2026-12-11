@@ -56,8 +56,11 @@ pub const Rail = struct {
     active: u32 = 0,
     /// The last frame's card: the pointer over it keeps it open.
     card: ?Rect = null,
-    /// The row of each user message, ascending; rebuilt each frame.
+    /// The row of each user message with text, ascending.
     users: std.ArrayList(u32) = .empty,
+    /// The timeline revision that `users` matches: a timeline takes a new one at each change
+    /// of a row, a clear and a page of older rows. Null: build `users` again.
+    users_revision: ?u32 = null,
 
     pub fn deinit(rail: *Rail, gpa: Allocator) void {
         rail.users.deinit(gpa);
@@ -67,6 +70,27 @@ pub const Rail = struct {
     pub fn reset(rail: *Rail) void {
         rail.active = 0;
         rail.card = null;
+    }
+
+    /// Another timeline shows: `users` is built again.
+    pub fn forget(rail: *Rail) void {
+        rail.users.clearRetainingCapacity();
+        rail.users_revision = null;
+    }
+
+    /// The rows of the user messages with text, built again only when the timeline changed.
+    pub fn sync_users(rail: *Rail, gpa: Allocator, timeline: *const Timeline) Error![]const u32 {
+        if (rail.users_revision == timeline.revision) return rail.users.items;
+        rail.users_revision = null;
+        rail.users.clearRetainingCapacity();
+        for (0..timeline.row_count()) |index| {
+            const row = timeline.row(@intCast(index));
+            if (row.kind != .user_message) continue;
+            if (std.mem.trim(u8, row.body, " \t\r\n").len == 0) continue;
+            try rail.users.append(gpa, @intCast(index));
+        }
+        rail.users_revision = timeline.revision;
+        return rail.users.items;
     }
 };
 
@@ -88,17 +112,7 @@ pub const Input = struct {
 pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32 {
     const scale = ctx.metrics.line / 20;
     const area = input.area;
-    rail.users.clearRetainingCapacity();
-    if (!input.hidden) {
-        const timeline = input.timeline;
-        for (0..timeline.row_count()) |index| {
-            const row = timeline.row(@intCast(index));
-            if (row.kind != .user_message) continue;
-            if (std.mem.trim(u8, row.body, " \t\r\n").len == 0) continue;
-            try rail.users.append(gpa, @intCast(index));
-        }
-    }
-    const users = rail.users.items;
+    const users: []const u32 = if (input.hidden) &.{} else try rail.sync_users(gpa, input.timeline);
     const n: u32 = @intCast(users.len);
     const gutter = input.left - area.x;
     const hit_w = @min(HIT_MAX, @floor(gutter / scale) - LEFT) * scale;
@@ -146,14 +160,13 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
     const interaction = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     const free = ctx.capture == .none or ctx.capture == id;
     const over_card = free and rail.active > 0 and rail.active <= n and
-        if (rail.card) |card| card.contains(ctx.pointer) else false;
-    const over_nav = show_nav and
-        (prev_box.contains(ctx.pointer) or next_box.contains(ctx.pointer));
-    const in_hit = free and !over_card and !over_nav and hit.contains(ctx.pointer);
+        if (rail.card) |card| ctx.pointer_in(card) else false;
+    const over_nav = show_nav and (ctx.pointer_in(prev_box) or ctx.pointer_in(next_box));
+    const in_hit = free and !over_card and !over_nav and ctx.pointer_in(hit);
     const act: ?u32 = if (over_card)
         rail.active - 1
     else if (in_hit)
-        hover(ctx.pointer.y, box.y, h, n, m)
+        hover(ctx.pointer_tracked(hit).y, box.y, h, n, m)
     else
         null;
 
@@ -745,4 +758,45 @@ test "timeline rail: messages share strips when the box is short" {
     }
     try expectEqual(null, hover(5, 0, 10, 0, 0));
     try expectEqual(2, hover(1, 0, 2, 5, 1));
+}
+
+test "timeline rail: the user rows follow a changed row and a page of older rows" {
+    const testing = std.testing;
+    const wire = ymir_client.wire;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},
+        \\ "history_cursor":"3","items":[
+        \\ {"id":"u_1","kind":"user_message","status":"completed","data":{"text":"one"}},
+        \\ {"id":"u_2","kind":"user_message","status":"completed","data":{"text":" "}},
+        \\ {"id":"a_1","kind":"agent_message","status":"completed","data":{"text":"done"}}]}
+    , options));
+    var rail: Rail = .{};
+    defer rail.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{0}, try rail.sync_users(testing.allocator, &timeline));
+    try testing.expectEqualSlices(u32, &.{0}, try rail.sync_users(testing.allocator, &timeline));
+
+    // The blank prompt takes a text: it is a user row now.
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"u_2",
+        \\ "kind":"user_message","status":"completed","data":{"text":"two"}}}
+    , options);
+    try testing.expectEqual(.applied, try timeline.apply(arena, event));
+    const changed = try rail.sync_users(testing.allocator, &timeline);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, changed);
+
+    // A page of older rows moves every row.
+    const page = try std.json.parseFromSliceLeaky(wire.ItemsResult, arena,
+        \\{"items":[
+        \\ {"id":"u_0","kind":"user_message","status":"completed","data":{"text":"zero"}}
+        \\],"next":"1"}
+    , options);
+    try testing.expectEqual(1, try timeline.prepend(arena, page));
+    const moved = try rail.sync_users(testing.allocator, &timeline);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, moved);
 }
