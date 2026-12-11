@@ -18,6 +18,7 @@ const FocusState = @import("../agent/focus.zig");
 const SESSION_PREFIX = @import("../subagent/actor.zig").SESSION_PREFIX;
 const subagent_wire = @import("../subagent/wire.zig");
 const backlog = @import("../subagent/backlog.zig");
+const planner = @import("../subagent/planner.zig");
 const FoldController = @import("../backend/fold.zig");
 const notice = @import("../agent/notice.zig");
 
@@ -146,6 +147,7 @@ const VTABLE: notes.Sources.VTable = .{
     .fold_ledger = fold_ledger,
     .keeper_backlog = keeper_backlog,
     .folded = folded,
+    .plan_work = plan_work,
     .sleep_wait = sleep_wait,
 };
 
@@ -401,6 +403,18 @@ fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
     return .{ .db = subagents.planner_db, .project = subagents.backlog_project };
 }
 
+/// The plan is the session's: a subagent reads none. A failed read gives none too: the guide
+/// then acts as it does in a session with no plan.
+fn plan_work(context: *anyopaque) notes.PlanWork {
+    const subagents = if (from(context).subagents) |*subagents| subagents else return .none;
+    const me = subagents.push.me;
+    if (!std.mem.startsWith(u8, me, SESSION_PREFIX)) return .none;
+    return planner.open_work(subagents.planner_db, me[SESSION_PREFIX.len..]) catch |err| {
+        std.log.warn("notes: the plan was not read: {t}", .{err});
+        return .none;
+    };
+}
+
 fn folded(context: *anyopaque) void {
     const owner = from(context);
     owner.lesson_hints.on_fold();
@@ -638,6 +652,52 @@ test "note sources: without coordination no subagent counts and no status line" 
         "",
         try agent_sources.vtable.focus(agent_sources.context, testing.allocator, &.{}),
     );
+}
+
+test "note sources: the plan work of a session counts its open edit steps; a subagent has none" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(gpa, testing.io, clock.clock(), null, "/nowhere"),
+        .subagents = .init(gpa, testing.io, clock.clock(), db, planner_db, "sup:s_1"),
+    };
+    defer note_sources.deinit();
+    const session = note_sources.sources();
+    try testing.expectEqual(notes.PlanWork.none, session.vtable.plan_work(session.context));
+    const created = try planner.create(planner_db, "/p", "s_1", "Ship", "", &.{
+        .{ .title = "code a", .kind = .code },
+        .{ .title = "review a", .kind = .review },
+        .{ .title = "fix b", .kind = .fix },
+        .{ .title = "plain" },
+    }, 10);
+    if (created != .ok) return error.TestUnexpectedResult;
+    const id = created.ok;
+    try testing.expectEqual(
+        notes.PlanWork{ .open = .{ .plan = id, .edit_steps = 2 } },
+        session.vtable.plan_work(session.context),
+    );
+    // A step that ended is not open.
+    const ended = try planner.set_step(planner_db, gpa, id, 1, .{ .state = .done }, 20);
+    if (ended != .ok) return error.TestUnexpectedResult;
+    try testing.expectEqual(
+        notes.PlanWork{ .open = .{ .plan = id, .edit_steps = 1 } },
+        session.vtable.plan_work(session.context),
+    );
+    // A subagent reads no plan of its own: it keeps the guide of a session with no plan.
+    var child_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(gpa, testing.io, clock.clock(), null, "/nowhere"),
+        .subagents = .init(gpa, testing.io, clock.clock(), db, planner_db, "yw_1"),
+    };
+    defer child_sources.deinit();
+    const child = child_sources.sources();
+    try testing.expectEqual(notes.PlanWork.none, child.vtable.plan_work(child.context));
 }
 
 test "note sources: a script's read miss outside the error flag gets its lesson line" {

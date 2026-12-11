@@ -7,7 +7,7 @@
 //!   C4 a test failed again after a fix in the same file at another line: each try with that
 //!      test, revert(m) between
 //!   C7 a compile check passed after a change: the named tests, then the changed packages; once
-//!      per session, and only when no edit is pending
+//!      per session, and only when no edit is pending (also no open plan step that edits)
 //!   C9 every changed file is a test file and no tests ran: red with expect="fail", the fix, green
 //! C1 and C4 need mark{} and revert(m): without them (`Options.revert` false) they stay off and
 //! the loose line shows.
@@ -75,6 +75,8 @@ pub const Options = struct {
     expect: bool = true,
     /// The edit takes near=LINE: C1 gives one edits entry per failing line, each with near=.
     near: bool = false,
+    /// The open steps of the session's plan that edit code: C7 waits for the last one to end.
+    edit_steps: u32 = 0,
 };
 
 /// The composite of the phase's signal (its introduction, a line feed, its filled snippet), or
@@ -97,7 +99,7 @@ pub fn composite(state: *State, arena: Allocator, options: Options) error{OutOfM
                 state.verify_call,
                 "check",
             ))
-                return c7(state, arena);
+                return c7(state, arena, options);
             // The red run uses the expect outcome rule.
             const red = state.phase == .changed and state.signal == .edit and !state.tested;
             if (red and options.expect) return c9(state, arena);
@@ -339,9 +341,11 @@ fn write_c4(w: *Writer, path: []const u8, verify_call: []const u8) Writer.Error!
         "revert(m)\nend", .{verify_call});
 }
 
-fn c7(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
+fn c7(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]const u8 {
     // No tests cover a doc.
     if (state.docs_only()) return "";
+    // A later step of the plan edits again: the once-per-session line waits for the last one.
+    if (options.edit_steps > 0) return "";
     // Once per session.
     if (!c7_due(state) or !try once(state, "C7")) return "";
     const tests = named(state);

@@ -253,6 +253,8 @@ pub const Context = struct {
     subagent: bool = false,
     /// The plan of the session (0: none).
     plan: i64 = 0,
+    /// The open steps of the plan that edit code: C7 waits for the last one to end.
+    edit_steps: u32 = 0,
     /// The text blocks of the answer that made the batch: its "Done when:" line.
     answer: []const []const u8 = &.{},
     /// The codemode has mark{} and revert(m): the C1 and C4 composites use them.
@@ -381,6 +383,7 @@ pub fn turn(
         .revert = context.revert,
         .expect = state.expect,
         .near = guide.pieces.contains(.near),
+        .edit_steps = context.edit_steps,
     };
     const composites = guide.pieces.contains(.composite);
     var line: []const u8 = undefined;

@@ -12,6 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const StepState = @import("../subagent/planner.zig").StepState;
+pub const PlanWork = @import("../subagent/planner.zig").Work;
 const sqlite = @import("../store/sqlite.zig");
 
 /// A receiver longer than this is not compared: no chain pattern.
@@ -94,6 +95,8 @@ pub const Sources = struct {
         keeper_backlog: *const fn (context: *anyopaque) ?KeeperBacklog = none_keeper_backlog,
         /// A fold took the old tool results out of the context.
         folded: *const fn (context: *anyopaque) void = none_folded,
+        /// The open plan of the agent's session and its open steps that edit.
+        plan_work: *const fn (context: *anyopaque) PlanWork = none_plan_work,
         /// Waits up to `ms` and ends early when mail comes for this agent or one of its
         /// subagents ends, or at `stop`.
         sleep_wait: *const fn (
@@ -150,6 +153,10 @@ fn none_keeper_backlog(_: *anyopaque) ?KeeperBacklog {
 }
 
 fn none_folded(_: *anyopaque) void {}
+
+fn none_plan_work(_: *anyopaque) PlanWork {
+    return .none;
+}
 
 fn none_sleep(_: *anyopaque, _: u32, _: *const std.atomic.Value(bool)) SleepEnd {
     return .{ .why = .unavailable };
