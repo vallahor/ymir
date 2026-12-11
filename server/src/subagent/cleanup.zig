@@ -273,8 +273,9 @@ pub const Refused = union(enum) {
     no_bundle,
     /// `git bundle verify` failed for the written bundle.
     bundle_verify_failed,
-    /// The git bundle exceeded `branch_ledger.BUNDLE_BYTES_MAX`.
-    bundle_too_large,
+    /// The git bundle exceeded `branch_ledger.BUNDLE_BYTES_MAX`; the commits of the branch
+    /// whose patch is not in the base.
+    bundle_too_large: u32,
 
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
@@ -291,9 +292,17 @@ pub const Refused = union(enum) {
                 "evidence move failed: {s}",
                 .{reason[0..@min(reason.len, ERROR_MAX / 2)]},
             ) catch "evidence move failed",
-            .no_bundle => branch_ledger.bundle_refusal_text(error.BundleFailed),
-            .bundle_verify_failed => branch_ledger.bundle_refusal_text(error.BundleVerifyFailed),
-            .bundle_too_large => branch_ledger.bundle_refusal_text(error.BundleTooLarge),
+            .no_bundle => branch_ledger.bundle_refusal_text(buffer, error.BundleFailed, 0),
+            .bundle_verify_failed => branch_ledger.bundle_refusal_text(
+                buffer,
+                error.BundleVerifyFailed,
+                0,
+            ),
+            .bundle_too_large => |count| branch_ledger.bundle_refusal_text(
+                buffer,
+                error.BundleTooLarge,
+                count,
+            ),
         };
     }
 };
@@ -471,17 +480,22 @@ pub fn remove_for_run(
         (try merge_kind_of(io, memory, root, branch, options.base)) == .patch_equivalent;
     var prepared: ?branch_ledger.PreparedBundle = null;
     if (branch.len != 0 and !patch_equivalent_own_branch) {
+        var diagnostics: branch_ledger.BundleDiagnostics = .{};
+        var bundle_options = options;
+        bundle_options.diagnostics = &diagnostics;
         prepared = branch_ledger.prepare_bundle(
             io,
             memory,
             root,
             branch,
             bundle_path,
-            options,
+            bundle_options,
         ) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.BundleVerifyFailed => return .{ .refused = .bundle_verify_failed },
-            error.BundleTooLarge => return .{ .refused = .bundle_too_large },
+            error.BundleTooLarge => return .{
+                .refused = .{ .bundle_too_large = diagnostics.unmerged_commits },
+            },
             else => return .{ .refused = .no_bundle },
         };
     }

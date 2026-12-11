@@ -626,11 +626,11 @@ test "branch ledger: A2 verify_bundle rejects corrupt bundle and refusal text is
         error.BundleVerifyFailed,
         branch_ledger.verify_bundle(io, memory, root, corrupt),
     );
+    var err_buf: [256]u8 = undefined;
     try testing.expectEqualStrings(
         "branch delete refused: git bundle verification failed",
-        branch_ledger.bundle_refusal_text(error.BundleVerifyFailed),
+        branch_ledger.bundle_refusal_text(&err_buf, error.BundleVerifyFailed, 0),
     );
-    var err_buf: [256]u8 = undefined;
     try testing.expectEqualStrings(
         "branch delete refused: git bundle verification failed",
         (@as(cleanup.Refused, .bundle_verify_failed)).text(&err_buf),
@@ -774,16 +774,139 @@ test "branch ledger: A4 oversized bundle is refused and keeps worktree and branc
         .{ .base = "main", .max_bytes = 1024 },
         true,
     );
-    try testing.expectEqual(cleanup.Outcome{ .refused = .bundle_too_large }, outcome);
+    try testing.expectEqual(cleanup.Outcome{ .refused = .{ .bundle_too_large = 1 } }, outcome);
     var err_buf: [256]u8 = undefined;
     try testing.expectEqualStrings(
-        "branch delete refused: git bundle exceeds the 64 MiB limit",
+        "branch delete refused: git bundle exceeds the 64 MiB limit; " ++
+            "commits of the branch not in the base by patch (git cherry): 1",
         outcome.refused.text(&err_buf),
     );
     // Oversized bundle file was removed; worktree and branch both stay intact.
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bundle_path, .{}));
     _ = try Io.Dir.cwd().statFile(io, wt_dir, .{});
     try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_big"));
+}
+
+/// A repository whose main was rewritten: branch `old` keeps the history before the rewrite
+/// (a 512 KiB blob and one more commit), main holds the same patches as new commits
+/// (`cherry-pick -x`), and `lane` adds `lane.txt` on top of `old`. The merge-base of `lane`
+/// and main is the rewrite point, so merge-base..lane holds the old history too.
+fn init_rewritten_repo(
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    lane: []const u8,
+) !void {
+    try init_test_repo(io, gpa, arena, root);
+    try git_run(io, gpa, root, &.{ "switch", "-q", "-c", "old" });
+    const big = try arena.alloc(u8, 512 * 1024);
+    var prng = std.Random.DefaultPrng.init(0x0ddba11);
+    prng.fill(big);
+    const big_path = try std.fs.path.join(arena, &.{ root, "big.bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = big_path, .data = big });
+    try git_run(io, gpa, root, &.{ "add", "big.bin" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "old history" });
+    const second_path = try std.fs.path.join(arena, &.{ root, "second.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = second_path, .data = "second\n" });
+    try git_run(io, gpa, root, &.{ "add", "second.txt" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "old second" });
+    try git_run(io, gpa, root, &.{ "switch", "-q", "-c", lane });
+    const lane_path = try std.fs.path.join(arena, &.{ root, "lane.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = lane_path, .data = "lane work\n" });
+    try git_run(io, gpa, root, &.{ "add", "lane.txt" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "lane work" });
+    try git_run(io, gpa, root, &.{ "switch", "-q", "main" });
+    try git_run(io, gpa, root, &.{ "cherry-pick", "-x", "main..old" });
+}
+
+test "branch ledger: rewritten history with every patch in main deletes the branch, no bundle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_rewritten_repo(io, gpa, arena, root, "ymir/yw_rw1");
+    try git_run(io, gpa, root, &.{ "cherry-pick", "-x", "ymir/yw_rw1" });
+    const tip = try @import("safe_root").run_git(arena, io, .{
+        .args = &.{ "rev-parse", "refs/heads/ymir/yw_rw1" },
+        .cwd = .{ .path = root },
+    });
+    if (tip.term != .exited or tip.term.exited != 0) return error.GitFailed;
+
+    // The compare-and-delete of subagent cleanup (housekeeping `remove_row`).
+    const memory = try arena.alloc(u8, 128 * 1024);
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_rw1").?;
+    const outcome = try branch_ledger.delete_ref_with_bundle(
+        io,
+        memory,
+        root,
+        "ymir/yw_rw1",
+        std.mem.trim(u8, tip.stdout, " \n"),
+        bundle_path,
+        .{ .base = "main", .max_bytes = 64 * 1024 },
+    );
+    try testing.expectEqual(branch_ledger.BundleOutcome.not_needed, outcome);
+    try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_rw1")));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bundle_path, .{}));
+}
+
+test "branch ledger: rewritten history with an unmerged patch bundles only that commit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_rewritten_repo(io, gpa, arena, root, "ymir/yw_rw2");
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_rw2").?;
+
+    // A limit below the one commit's bundle: refused, and the text names the count.
+    var diagnostics: branch_ledger.BundleDiagnostics = .{};
+    try testing.expectError(error.BundleTooLarge, branch_ledger.delete_branch_with_bundle(
+        io,
+        memory,
+        root,
+        "ymir/yw_rw2",
+        bundle_path,
+        .{ .base = "main", .max_bytes = 16, .diagnostics = &diagnostics },
+        true,
+    ));
+    try testing.expectEqual(1, diagnostics.unmerged_commits);
+    var text_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "branch delete refused: git bundle exceeds the 64 MiB limit; " ++
+            "commits of the branch not in the base by patch (git cherry): 1",
+        branch_ledger.bundle_refusal_text(&text_buf, error.BundleTooLarge, 1),
+    );
+    try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_rw2"));
+
+    // The bundle holds the lane commit, not the 512 KiB blob of the old history.
+    const outcome = try branch_ledger.delete_branch_with_bundle(
+        io,
+        memory,
+        root,
+        "ymir/yw_rw2",
+        bundle_path,
+        .{ .base = "main", .max_bytes = 64 * 1024 },
+        true,
+    );
+    try testing.expectEqual(branch_ledger.BundleOutcome.written, outcome);
+    try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_rw2")));
+    const stat = try Io.Dir.cwd().statFile(io, bundle_path, .{});
+    try testing.expect(stat.size < 64 * 1024);
+    try branch_ledger.verify_bundle(io, memory, root, bundle_path);
 }
 
 test "branch ledger: A5 force discard bundles before removing worktree or branch" {

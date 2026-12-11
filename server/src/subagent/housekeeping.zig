@@ -977,16 +977,22 @@ fn remove_row(
     if (row.has_branch) {
         const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, repo.root, row.id) orelse "";
         const base_ref = if (row.base.len != 0) row.base else repo.base;
+        var diagnostics: branch_ledger.BundleDiagnostics = .{};
         prepared = branch_ledger.prepare_bundle(
             repo.io,
             &git_mem,
             repo.root,
             row.branch,
             bundle_path,
-            .{ .base = base_ref },
+            .{ .base = base_ref, .diagnostics = &diagnostics },
         ) catch |err| {
+            var text_buf: [256]u8 = undefined;
             row.action = .refused;
-            row.why = branch_ledger.bundle_refusal_text(err);
+            row.why = try arena.dupe(u8, branch_ledger.bundle_refusal_text(
+                &text_buf,
+                err,
+                diagnostics.unmerged_commits,
+            ));
             return;
         };
     }
