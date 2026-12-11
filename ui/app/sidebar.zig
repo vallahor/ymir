@@ -3402,11 +3402,14 @@ fn draw_session(
         var detail = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .w(.{ .fixed = detail_width }).justify_end().items_center());
         const active_s = app.sessions.items[index].active_s;
+        // A press gives the pin button the capture, and then the row is not hovered: the
+        // button stays while it is hovered or held, or its release finds no button.
+        const pin_shown = hit.hovered or pin_hit.hovered or pin_hit.pressed;
         if (cmd_jump) {
             var cmd_buf: [TAG_BYTES_MAX]u8 = undefined;
             const cmd_text = std.mem.print(&cmd_buf, "⌘{d}", .{session.jump_n}) catch "";
             try detail.lower(ctx, kit.SideRow.meta(cmd_text, .faint));
-        } else if (hit.hovered and ctx.metrics.unit == .pixel and !ungrouped) {
+        } else if (pin_shown and ctx.metrics.unit == .pixel and !ungrouped) {
             const pinned = session_pinned(app, index);
             const pin_tip = if (pinned) "Unpin session" else "Pin session";
             _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, .{
