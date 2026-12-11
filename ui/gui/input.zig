@@ -53,9 +53,14 @@ pub const Outcome = enum(u8) {
     paste,
     /// The host watch woke the loop.
     wake,
-    /// The window closed or the app quit (Cmd+Q).
-    quit,
+    /// The window's close button.
+    window_close,
+    /// The app quit (Cmd+Q).
+    app_quit,
 };
+
+/// The quit that a window asks of its loop.
+pub const Quit = enum(u8) { window_close, app_quit };
 
 pub const Options = struct {
     /// The modifier state at the event, for the pointer events (SDL gives it to keys only).
@@ -222,7 +227,8 @@ pub fn translate(
     const kind = sdl_event.type;
     if (options.wake_type != 0 and kind == options.wake_type) return .wake;
     switch (kind) {
-        c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => return .quit,
+        c.SDL_EVENT_QUIT => return .app_quit,
+        c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => return .window_close,
         c.SDL_EVENT_WINDOW_EXPOSED => return .expose,
         c.SDL_EVENT_WINDOW_RESIZED,
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,

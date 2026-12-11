@@ -60,7 +60,8 @@ test "quit dialog: asks only with live subagents, Remember persists, second quit
     const o2 = q.request(&setting, false, live.len);
     try testing.expect(o2.should_quit);
     try testing.expect(o2.pause_subagents);
-    try testing.expect(!q.open and q.go);
+    try testing.expect(!q.open);
+    try testing.expectEqual(.guard, q.go);
     try testing.expectEqual(QuitSubagents.ask, setting);
 
     // Remember = true + .keep persists setting.
@@ -147,7 +148,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
     try t.push(.{ .key = .{ .code = .escape } });
     _ = try ymui.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!screen.quit.open);
-    try testing.expect(!screen.quit.go);
+    try testing.expectEqual(null, screen.quit.go);
 
     // Reopen and press Enter -> Stop and save.
     screen.quit.open = true;
@@ -155,7 +156,7 @@ test "quit dialog: modal draws subagent list with overflow, Remember toggle, and
     try t.push(.{ .key = .{ .code = .enter } });
     _ = try ymui.renderer.run_frame(ctx, &t, &screen);
     try testing.expect(!screen.quit.open);
-    try testing.expect(screen.quit.go);
+    try testing.expectEqual(.guard, screen.quit.go);
     const out = screen.quit.take_outcome() orelse return error.TestUnexpectedResult;
     try testing.expect(out.should_quit and out.pause_subagents);
 }

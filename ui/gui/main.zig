@@ -77,16 +77,21 @@ const FIXTURE_BYTES_MAX = 4 << 20;
 /// The smallest capture side in logical pixels; the largest is `gui.png.SIDE_MAX` physical.
 const SIDE_MIN = 64;
 
-pub fn main(os_init: std.process.Init) !u8 {
+pub fn main(os_init: std.process.Init) u8 {
     // Windows: std's Threaded with the park fix (shared/io_threaded.zig).
     var threaded: ?io_threaded.Threaded = null;
     defer if (threaded) |*t| t.deinit();
     const init = io_threaded.process_init(os_init, &threaded);
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (oneshot.wanted(args[1..])) return oneshot.main_run(init, args[1..]);
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     const err_out = &stderr.interface;
+    // An error from the run writes its name and trace: gui.log then says why the GUI ended.
+    return gui.exit_report.exit_code(err_out, run_gui(init, err_out), @errorReturnTrace());
+}
+
+fn run_gui(init: std.process.Init, err_out: *std.Io.Writer) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (oneshot.wanted(args[1..])) return oneshot.main_run(init, args[1..]);
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buffer);
     const out = &stdout.interface;
@@ -385,7 +390,10 @@ fn show(
         defer ctx.destroy(gpa);
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-        try gui.window.run(renderer, ctx, screen, options.frames_max, report_or_null);
+        const frames_max = options.frames_max;
+        const reason = try gui.window.run(renderer, ctx, screen, frames_max, report_or_null);
+        // The app with no state folder is an app path: its quit goes to gui.log too.
+        if (options.mode == .app) try gui.exit_report.write_quit(err_out, reason);
         try report.finish();
         return 0;
     };
@@ -745,20 +753,26 @@ fn app_screen(
     ctx.clipboard = gui.input.clipboard;
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
-    while (try app_loop(renderer, ctx, app, connection, &arena_state, .{
-        .frames_max = options.frames_max,
-        .report = report_or_null,
-        .project_folder = project_folder,
-        .state_dir = persistence.directory(),
-        .state_root = persistence.root,
-        .environ = init.environ_map,
-    }) == .reload) {
-        // Rebuild & reload: the state is saved, then the new binary takes this process
-        // (src/gui/app_rebuild.odin:151, dev_exec). It returns only when that failed.
-        persistence.save_on_exit(io, gpa, app, app.project_root());
-        const why = reload_in_place(io, app, project_folder);
-        app.rebuild.reload_failed(&app.composer, why, renderer.now_ms());
-    }
+    const reason = while (true) {
+        switch (try app_loop(renderer, ctx, app, connection, &arena_state, .{
+            .frames_max = options.frames_max,
+            .report = report_or_null,
+            .project_folder = project_folder,
+            .state_dir = persistence.directory(),
+            .state_root = persistence.root,
+            .environ = init.environ_map,
+        })) {
+            .quit => |reason| break reason,
+            .reload => {
+                // Rebuild & reload: the state is saved, then the new binary takes this process
+                // (src/gui/app_rebuild.odin:151, dev_exec). It returns only when that failed.
+                persistence.save_on_exit(io, gpa, app, app.project_root());
+                const why = reload_in_place(io, app, project_folder);
+                app.rebuild.reload_failed(&app.composer, why, renderer.now_ms());
+            },
+        }
+    };
+    try gui.exit_report.write_quit(err_out, reason);
     persistence.save_on_exit(io, gpa, app, app.project_root());
     try report.finish();
     return 0;
@@ -796,8 +810,19 @@ fn reload_in_place(io: std.Io, app: *const App, project_folder: []const u8) []co
     return @errorName(err);
 }
 
-/// How the frame loop ended: the window closed, or Rebuild & reload asks a restart.
-const LoopEnd = enum(u8) { closed, reload };
+/// How the frame loop ended: a quit with its reason, or Rebuild & reload asks a restart.
+const LoopEnd = union(enum) {
+    quit: gui.exit_report.QuitReason,
+    reload,
+};
+
+/// The reason of a quit that the quit dialog's state allows.
+fn quit_of(go: ymir_app.QuitDialog.Go) gui.exit_report.QuitReason {
+    return switch (go) {
+        .guard => .quit_dialog,
+        .host_closing => .host_closing,
+    };
+}
 
 const Loop = struct {
     frames_max: ?u32,
@@ -966,15 +991,18 @@ fn app_loop(
     };
     defer floats.deinit(app.gpa);
     // The program's loop: it ends when the quit guard approves or after `frames_max`.
-    while (!app.quit_dialog.go) {
-        if (renderer.quit_requested) {
-            if (app.request_quit(renderer.now_ms())) break;
-            renderer.quit_requested = false;
+    while (true) {
+        if (app.quit_dialog.go) |go| return .{ .quit = quit_of(go) };
+        if (renderer.quit_request) |request| {
+            if (app.request_quit(renderer.now_ms())) {
+                return .{ .quit = gui.exit_report.of_request(request) };
+            }
+            renderer.quit_request = null;
             pending = .input;
         }
         if (app.quit_dialog.phase == .pausing and
             app.quit_dialog.stop_settled(renderer.now_ms(), ymir_app.QuitDialog.QUIT_STOP_MAX_MS))
-            break;
+            return .{ .quit = .pause_settled };
         defer _ = arena_state.reset(.{
             .retain_with_limit = gui.memory_limits.FRAME_ARENA_KEPT_BYTES,
         });
@@ -1020,7 +1048,7 @@ fn app_loop(
                     pending = if (frames_max != null) .forced else null;
                     frames += 1;
                     if (frames_max) |limit| {
-                        if (frames >= limit) return .closed;
+                        if (frames >= limit) return .{ .quit = .frames_max };
                     }
                     break :drew;
                 },
@@ -1149,7 +1177,7 @@ fn app_loop(
                 }
             }
             if (frames_max) |limit| {
-                if (frames >= limit) return .closed;
+                if (frames >= limit) return .{ .quit = .frames_max };
             }
         }
         // A floating window opens or closes after the frame that changed the tree, and it
@@ -1160,7 +1188,7 @@ fn app_loop(
         try floats.sync(app.gpa, renderer.io, app);
         app.toasts.live_ms = renderer.now_ms();
         if (connection.pump(app, arena, renderer.now_ms())) pending = .host;
-        if (app.quit_dialog.go) break;
+        if (app.quit_dialog.go) |go| return .{ .quit = quit_of(go) };
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         if (image_jobs.pump(app, renderer)) pending = .intent;
         const wake_type = renderer.wake_type;
@@ -1211,7 +1239,6 @@ fn app_loop(
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input and renderer.input_due(ctx)) schedule.input = true;
     }
-    return .closed;
 }
 
 /// Starts the build that Rebuild & reload asks, and gives an ended build to the app; a failed

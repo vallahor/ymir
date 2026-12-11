@@ -19,6 +19,7 @@ const Context = ymui.Context;
 const TextBuffer = ymui.Editor.TextBuffer;
 const elements = ymui.elements;
 const div = elements.div;
+const Picker = ymui.components.Picker;
 const RemoteError = ymir_client.client.RemoteError;
 const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
@@ -899,9 +900,15 @@ pub const Composer = struct {
         return composer.tokens.expand(arena, composer.text());
     }
 
+    /// A cite chip takes at most this share of the wrap width, so that the prompt typed after it
+    /// stays on the chip's line (user bug 12-06). A longer label is cut with "…".
+    const CITE_WIDTH_SHARE_MAX = 0.5;
+
     const ChipHookCtx = struct {
         composer: *Composer,
         gpa: Allocator,
+        /// The widest cite chip in this frame's wrap width.
+        cite_width_max: f32,
         failed: ?Allocator.Error = null,
 
         fn draw(
@@ -913,7 +920,7 @@ pub const Composer = struct {
             kind: ymui.metrics.LabelType,
         ) ymui.context.Error!bool {
             const self: *ChipHookCtx = @ptrCast(@alignCast(context));
-            return self.composer.chip_draw(ctx, chip, id, start, kind);
+            return self.composer.chip_draw(ctx, chip, id, start, kind, self.cite_width_max);
         }
 
         fn find(
@@ -933,7 +940,7 @@ pub const Composer = struct {
             token: []const u8,
         ) f32 {
             const self: *const ChipHookCtx = @ptrCast(@alignCast(context));
-            return self.composer.chip_width(ctx, role, token);
+            return self.composer.chip_width(ctx, role, token, self.cite_width_max);
         }
 
         fn sync(context: *anyopaque, draft: []const u8) void {
@@ -957,6 +964,7 @@ pub const Composer = struct {
         id: ymui.Id,
         start: u32,
         kind: ymui.metrics.LabelType,
+        cite_width_max: f32,
     ) ymui.context.Error!bool {
         const image = if (std.mem.startsWith(u8, chip, mention_file.TOK_PAD) and
             std.mem.endsWith(u8, chip, mention_file.TOK_END))
@@ -964,7 +972,7 @@ pub const Composer = struct {
         else
             null;
         const resolved_image = image orelse
-            return composer.text_chip_draw(ctx, chip, id, start, kind);
+            return composer.text_chip_draw(ctx, chip, id, start, kind, cite_width_max);
         composer.image_preview.add(id, resolved_image);
         if (ctx.metrics.unit != .pixel) return false;
         const remove = if (ctx.target_of(id)) |target| hit: {
@@ -1023,9 +1031,14 @@ pub const Composer = struct {
         ctx: *const Context,
         role: ymui.metrics.TextRole,
         token: []const u8,
+        cite_width_max: f32,
     ) f32 {
         if (std.mem.startsWith(u8, token, mention_file.TOK_PAD)) {
-            return ctx.text_size(role, token).width;
+            const natural = ctx.text_size(role, token).width;
+            if (composer.tokens.info_of(token)) |info| {
+                if (info.kind == .quote) return @min(natural, cite_width_max);
+            }
+            return natural;
         }
         if (mention_file.subagent_chip_id(token, &composer.triggers)) |wid| {
             if (composer.subagents.find(wid)) |entry| {
@@ -1075,46 +1088,61 @@ pub const Composer = struct {
         id: ymui.Id,
         start: u32,
         kind: ymui.metrics.LabelType,
+        cite_width_max: f32,
     ) ymui.context.Error!bool {
         if (ctx.metrics.unit != .pixel) return false;
         const pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height);
         if (composer.tokens.info_of(chip)) |info| {
+            const natural = ctx.text_size(kind.role, chip).width;
+            const advance = if (info.kind == .quote) @min(natural, cite_width_max) else natural;
             const look: Images.ChipLook = switch (info.kind) {
                 .quote, .subagent => .{
                     .pitch = pitch,
-                    .advance = ctx.text_size(kind.role, chip).width,
+                    .advance = advance,
                     .ink = .accent,
                     .icon = .message_square,
                     .file_icon = null,
                 },
                 .symbol => .{
                     .pitch = pitch,
-                    .advance = ctx.text_size(kind.role, chip).width,
+                    .advance = advance,
                     .ink = .accent,
                     .icon = .at_sign,
                     .file_icon = null,
                 },
                 .diff, .file => .{
                     .pitch = pitch,
-                    .advance = ctx.text_size(kind.role, chip).width,
+                    .advance = advance,
                     .ink = .accent,
                     .file_icon = if (info.path.len > 0) .from_path(info.path) else .default,
                 },
                 .image => .{
                     .pitch = pitch,
-                    .advance = ctx.text_size(kind.role, chip).width,
+                    .advance = advance,
                     .ink = .accent,
                     .file_icon = .image,
                 },
                 .paste, .text => .{
                     .pitch = pitch,
-                    .advance = ctx.text_size(kind.role, chip).width,
+                    .advance = advance,
                     .ink = .accent,
                     .icon = .file,
                     .file_icon = null,
                 },
             };
-            try Images.draw_chip(ctx, id, mention_file.chip_label(chip), look);
+            const label = mention_file.chip_label(chip);
+            if (advance == natural) {
+                try Images.draw_chip(ctx, id, label, look);
+                return true;
+            }
+            // The capped cite keeps the room of its icon and its end; the label takes the rest.
+            const room = advance - ctx.text_size(kind.role, mention_file.TOK_PAD).width -
+                ctx.text_size(kind.role, mention_file.TOK_END).width;
+            var cut_buffer: [mention_file.LABEL_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined;
+            const shown = Picker.clip_head_utf8(ctx, kind, label, room, &cut_buffer);
+            try Images.draw_chip(ctx, id, shown, look);
+            // The cut label shows whole on hover (ymir-ui D9).
+            try ymui.Tooltip.new(id).text(label).side(.above).show(ctx);
             return true;
         }
         const st = composer.chip_state(id);
@@ -1573,10 +1601,13 @@ pub const Composer = struct {
         );
         const top: f32 = @floatFromInt(metrics.space(.sm));
         const inner = metrics.gap(.toolbar_pad);
-        const minimum = 3 * metrics.line;
+        // Two lines at least: the line gap of a chip line must not leave the field one line,
+        // which centers its text.
+        const minimum = @max(3 * metrics.line, 2 * pitch + 2 * inner + top);
         const cap = @max(minimum, pane_height * 0.30);
         const ExtentChipHook = struct {
             composer: *const Composer,
+            cite_width_max: f32,
 
             fn find_chip(
                 context: *anyopaque,
@@ -1595,7 +1626,7 @@ pub const Composer = struct {
                 token: []const u8,
             ) f32 {
                 const self: *const @This() = @ptrCast(@alignCast(context));
-                return self.composer.chip_width(frame_ctx, role, token);
+                return self.composer.chip_width(frame_ctx, role, token, self.cite_width_max);
             }
 
             fn draw_chip(
@@ -1610,7 +1641,10 @@ pub const Composer = struct {
             }
         };
         const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
-        var extent_hook: ExtentChipHook = .{ .composer = composer };
+        var extent_hook: ExtentChipHook = .{
+            .composer = composer,
+            .cite_width_max = wrap_width(metrics, width) * CITE_WIDTH_SHARE_MAX,
+        };
         const caret = @min(composer.caret_to orelse composer.caret, composer.len);
         const lines = ymui.Editor.desired_line_count_with_chips(
             ctx,
@@ -1645,10 +1679,12 @@ pub const Composer = struct {
     }
 
     fn min_line_height(composer: *const Composer, ctx: *const Context) f32 {
-        // A chip takes the reference line pitch, and the text beside it centers in that line
-        // (reference: src/gui/app_layout.odin:94, src/gui/app_tokens.odin:341).
+        // A chip takes the reference line pitch (src/gui/app_layout.odin:94) and a line gap
+        // below it, so that the next line does not touch the chip (user bug 12-06). The chip
+        // and the text beside it center in the line: the text sits on the chip's baseline.
         if (ctx.metrics.unit == .pixel and composer.has_any_chip()) {
-            return ctx.metrics.chat.body_line;
+            const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+            return ctx.metrics.chat.body_line + gap;
         }
         return 0;
     }
@@ -1896,7 +1932,11 @@ pub const Composer = struct {
             .ctx = ctx,
             .width = wrap_width(frame_metrics, options.width),
         };
-        var chip_hook_ctx: ChipHookCtx = .{ .composer = composer, .gpa = gpa };
+        var chip_hook_ctx: ChipHookCtx = .{
+            .composer = composer,
+            .gpa = gpa,
+            .cite_width_max = wrap_width(frame_metrics, options.width) * CITE_WIDTH_SHARE_MAX,
+        };
         const input = try composer.field_menu.draw_editor(
             ctx,
             @src(),

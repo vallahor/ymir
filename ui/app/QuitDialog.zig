@@ -70,9 +70,19 @@ pub const PausePhase = enum(u8) {
     done,
 };
 
+/// Who lets the program end.
+pub const Go = enum(u8) {
+    /// The quit guard: a quit with no live subagent, a remote or remembered choice, or the
+    /// dialog's answer.
+    guard,
+    /// The host told its clients to close.
+    host_closing,
+};
+
 open: bool = false,
 remember: bool = false,
-go: bool = false,
+/// Set when the program may end; null while it runs.
+go: ?Go = null,
 phase: PausePhase = .idle,
 pause_started_ms: u64 = 0,
 pause_pending: u32 = 0,
@@ -246,22 +256,22 @@ pub fn request(
         return q.answer(.stop, setting);
     }
     if (live_count == 0) {
-        q.go = true;
+        q.go = .guard;
         return .{ .should_quit = true };
     }
     switch (quit_choice(setting.*, remote)) {
         .stop => {
-            q.go = true;
+            q.go = .guard;
             return .{ .should_quit = true, .pause_subagents = true };
         },
         .keep => {
-            q.go = true;
+            q.go = .guard;
             return .{ .should_quit = true };
         },
         .ask => {
             q.open = true;
             q.remember = false;
-            q.go = false;
+            q.go = null;
             q.phase = .idle;
             return .{};
         },
@@ -277,7 +287,7 @@ pub fn answer(q: *QuitDialog, how: QuitSubagents, setting: *QuitSubagents) Outco
     }
     q.open = false;
     q.remember = false;
-    q.go = true;
+    q.go = .guard;
     return .{
         .should_quit = true,
         .pause_subagents = how == .stop,

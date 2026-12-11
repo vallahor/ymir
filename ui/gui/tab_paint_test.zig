@@ -1692,6 +1692,12 @@ test "composer paint: inline file chip keeps line pitch and horizontal gap at de
         try std.testing.expectApproxEqAbs(chip_mid, b.y + b.height / 2, 1.0);
         try std.testing.expectApproxEqAbs(chip_mid, a.y + a.height / 2, 1.0);
         try expect(n.y >= chip.y + chip.height);
-        try std.testing.expectApproxEqAbs(chip.y + 1.5 * chip.height, n.y + n.height / 2, 1.0);
+        // One chip pitch and one line gap below the chip.
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        try std.testing.expectApproxEqAbs(
+            chip.y + 1.5 * chip.height + gap,
+            n.y + n.height / 2,
+            1.0,
+        );
     }
 }
