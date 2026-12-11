@@ -1,0 +1,37 @@
+# Regression: own successful edit counts, and the same counter column for a single and a failed group.
+size 1400 900
+include lib/start_turn.txt
+call start_turn "edit count regression"
+agent {"type":"tool_execution_start","toolCallId":"single","toolName":"edit","args":{"path":"/tmp/ymir-wt/yw_regression/src/single.odin","old":"old","new":"new\ntwo\nthree"}}
+agent {"type":"tool_execution_end","toolCallId":"single","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"@@ -1,1 +1,3 @@\n-old\n+new\n+two\n+three\n"}},"isError":false}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Single edit finished."}]}}
+agent {"type":"tool_execution_start","toolCallId":"read","toolName":"read","args":{"path":"src/long_descriptive_filename_for_the_group.odin"}}
+agent {"type":"tool_execution_end","toolCallId":"read","toolName":"read","result":{"content":[{"type":"text","text":"ok"}],"details":{}},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"group","toolName":"edit","args":{"path":"/tmp/ymir-wt/yw_regression/src/group.odin","old":"old","new":"new\ntwo\nthree"}}
+agent {"type":"tool_execution_end","toolCallId":"group","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}],"details":{"patch":"@@ -1,1 +1,3 @@\n-old\n+new\n+two\n+three\n"}},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"failed","toolName":"edit","args":{"path":"src/failed.odin","old":"missing","new":"none"}}
+agent {"type":"tool_execution_end","toolCallId":"failed","toolName":"edit","result":{"content":[{"type":"text","text":"edit failed"}],"details":{"patch":"@@ -1,1 +1,3 @@\n-old\n+new\n+two\n+three\n"}},"isError":true}
+call end_turn
+# The existing numerical compact summary now has an explicit Show/Hide affordance.
+expect "Show Work"
+expect "Failed to edit"
+# Direct patched edits stay visible in Zig (1921157); the read row sits behind "1 tool".
+click "1 tool"
+move 20 700
+expect "+3" #2
+expect "-1" #2
+expect "Failed to edit"
+dump ""
+expect-x "+3" 1 "+3" 2
+expect-x "-1" 1 "-1" 2
+# The changes card still aligns with the two successful tool rows.
+# +6 #1 is the inline header total; #2 is the right-aligned directory counter.
+expect-x "+3" 1 "+6" 2 2
+expect "Failed to edit"
+shot build/headless-shots/edit_counts-ymir-edit-counts.png 280 130 560 170 scale 1
+# Narrow chat: the failure tail and the counters survive.
+size 1000 900
+expect "Failed to edit"
+expect-x "+3" 1 "+3" 2
+expect-x "-1" 1 "-1" 2
+quit

@@ -1,0 +1,14 @@
+# The queue survives a quit (app_queue_keep.odin): alpha one comes back with its queued row (and its image) and its
+# composer's image; the image tokens are tokens again, not stale text.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+wait "queued look at"
+# The queued row loads before the selected session's composer arrives.
+wait-session aaa 3000
+expect "draft with  "
+expect-not "[Image #1]"
+# the row still sends its image
+click "=Send now"
+agent-expect prompt 3000 "queued look at [Image #1]"
+quit

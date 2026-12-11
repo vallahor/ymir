@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.ymir.gui</string>
+<key>CFBundleName</key><string>ymir</string>
+<key>NSMicrophoneUsageDescription</key><string>Record your voice to enter text in the composer.</string>
+</dict></plist>

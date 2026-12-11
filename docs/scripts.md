@@ -263,9 +263,9 @@ No Lua tool remains in `tools/` or in any `build.zig` step; only `tools/codemode
 | bench_arm | nothing in this repository; the external bench runner, by hand | 2026-11-23 | moved: `tools/bench_arm.zig` |
 | capture_slash_menu | nothing; a checkpoint capture of one fixture, which `ymir --fixture --capture` makes directly | 2026-11-23 | deleted as dead |
 | codemode_bench | by hand | 2026-11-21 | moved: `tools/codemode_bench.zig`; the chunks stay as data in `tools/codemode_bench_chunks.lua` |
-| gui_idle | moved to `../ymir-gui` | 2026-11-23 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
-| gui_pacing_probe | moved to `../ymir-gui` | 2026-11-22 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
-| gui_scroll_probe | moved to `../ymir-gui` | 2026-11-22 | moved to Zig, then moved to `../ymir-gui` (lesson 369) |
+| gui_idle | by hand (`zig build gui_idle`) | 2026-11-23 | moved: `tools/gui_idle.zig` |
+| gui_pacing_probe | by hand (`zig build gui_pacing_probe`) | 2026-11-22 | moved: `tools/gui_pacing_probe.zig` |
+| gui_scroll_probe | by hand (`zig build gui_scroll_probe`) | 2026-11-22 | moved: `tools/gui_scroll_probe.zig` |
 | hostlink_probe | docs/metrics/p9.md | 2026-11-28 | moved: `tools/hostlink_probe.zig`, with `tools/host_link.zig` |
 | p0_driver | docs/metrics/p0.md | 2026-11-23 | moved: `tools/p0_driver.zig` |
 | p9_probe | nothing: since 517d9061 it exits 2 at its first line; it drove a probe of the other repository | 2026-11-23 | deleted as dead |

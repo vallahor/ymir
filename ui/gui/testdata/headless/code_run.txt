@@ -1,0 +1,19 @@
+# A shell fence's Run button types its command into a terminal and runs it (console: only the prompted lines); the
+# second Run reuses that terminal.
+include lib/start_turn.txt
+call start_turn "show commands"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Try:\n\n```sh\necho RUN_$((40+2))\n```\n\nThen:\n\n```console\n$ echo C''D\nC D output\n```\n"}],"timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "RUN_"
+move "RUN_"
+wait "<Play>"
+click "<Play>"
+wait "=Terminal 1"
+wait "RUN_42" 10000
+move "=output"
+click "<Play>"
+wait "=CD" 10000
+expect-not "=Terminal 2"
+quit

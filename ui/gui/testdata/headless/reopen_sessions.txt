@@ -1,0 +1,11 @@
+# The host app is lazy: the sessions open when ymir last quit (state.json open_sessions: alpha two and a gone one) do
+# not open again at start. The view waits for a first prompt, and no row has an agent (no Close session in its menu).
+size 1400 900
+wait "Send a prompt to start"
+expect "Send a prompt to start"
+rclick "alpha two"
+expect-not "=Close session"
+key escape
+rclick "alpha one"
+expect-not "=Close session"
+quit

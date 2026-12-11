@@ -1,0 +1,18 @@
+# Settings owns input: the scrim closes it without changing the selected session.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+wait 300
+key cmd+,
+wait "Search settings"
+click 8 157
+wait-gone "Search settings"
+key cmd+,
+wait "Search settings"
+key cmd+,
+wait-gone "Search settings"
+key cmd+,
+wait "Search settings"
+click "Close (Esc)"
+wait-gone "Search settings"
+quit

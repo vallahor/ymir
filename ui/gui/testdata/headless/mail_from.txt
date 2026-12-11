@@ -1,0 +1,32 @@
+# Automatic messages are compact notice rows, not user bubbles.
+size 1400 900
+wait "Send a prompt to start"
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"#35 from yw_1a1a3015b98_3703_1:\n50401: corrigido em 33797d7"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","ymirNotice":true,"content":[{"type":"text","text":"#35 from yw_1a1a3015b98_3703_1:\n50401: corrigido em 33797d7"}],"timestamp":1761700000000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "yw_1a1a3015b98_3703_1 · Message → me"
+expect-not "=Steer"
+expect "50401: corrigido"
+# a subagent's view: main's steer into its running turn, a wake with mail, a wake with none
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir steer from sup:/s/main.jsonl]\nuse the v2 API"}],"timestamp":1761700000001,"ymirNotice":true}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir steer from sup:/s/main.jsonl]\nuse the v2 API"}],"timestamp":1761700000001,"ymirNotice":true}}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir wake] a message came\n\n#8 from yw_2, the answer to your #3:\nok"}],"timestamp":1761700000002,"ymirNotice":true}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir wake] a message came\n\n#8 from yw_2, the answer to your #3:\nok"}],"timestamp":1761700000002,"ymirNotice":true}}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir urgent message] #9 from yw_5:\nstop now"}],"timestamp":1761700000003,"ymirNotice":true}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir urgent message] #9 from yw_5:\nstop now"}],"timestamp":1761700000003,"ymirNotice":true}}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir wake] yw_2 ended"}],"timestamp":1761700000004,"ymirNotice":true}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir wake] yw_2 ended"}],"timestamp":1761700000004,"ymirNotice":true}}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] While you were busy, your oracle answered #9 from yw_4.\nQ: which API?\nA: v2"}],"timestamp":1761700000006,"ymirNotice":true}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] While you were busy, your oracle answered #9 from yw_4.\nQ: which API?\nA: v2"}],"timestamp":1761700000006,"ymirNotice":true}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+wait "orchestrator · Message → me"
+expect "yw_2 · Reply to #3 → me"
+expect "yw_5 · Message → me"
+expect "ymir · Wake"
+expect "oracle · Message → me"
+expect-not "=Steer"
+quit

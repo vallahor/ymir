@@ -1,0 +1,123 @@
+# Native subagent repository +4/-2 must remain visible at narrow and wide sidebar widths.
+size 1400 900
+wait "subagent: Count" 8000
+# Include session-only usage in the configured format: a subagent must omit it.
+click "<Oct_Gear>"
+wait 800
+click "=Status bar"
+wait 300
+click "=Default" x=700
+key cmd+a
+type "{ctx} {tokens} {cost} {fill} {usage}"
+key esc
+key esc
+wait 300
+wait "+4" 8000
+expect "-2"
+expect-not "+232"
+expect-not "-17"
+# Scoped progress remains available through planner/details, not a third sidebar line.
+move 900 800
+dump
+shot build/headless-shots/subagent_missing_cards-narrow-1x.png 0 80 264 230 scale 1
+drag 260 600 212 600
+expect "+4"
+expect "-2"
+density 2
+expect "+4"
+expect "-2"
+dump
+shot build/headless-shots/subagent_missing_cards-narrow-2x.png 0 80 216 230 scale 0.5
+density 1
+drag 212 600 480 600
+expect "+4"
+expect "-2"
+dump
+shot build/headless-shots/subagent_missing_cards-wide.png 0 80 484 230 scale 1
+# Prime the main panel plan cache before subagent focus hides the launcher.
+click "<Plus>"
+wait "=Plan"
+click "=Plan"
+wait "P2 · Current plan B"
+# find_text sorts top-to-bottom/left-to-right: the first exact Count is its tab.
+wait "=subagent: Count" #1 5000
+click "=subagent: Count" #1
+wait "=Counting now" 5000
+wait "=Main" 5000
+# Close Diff to reserve center width for the full configured subagent status row.
+key cmd+d
+wait "planner"
+# No observed phase is supplied: activity truthfully falls back to Running.
+expect "=Running"
+expect "claude-sonnet-4-6"
+expect "8% · 76k/1M"
+expect "=↑12k"
+expect "=↓1.1k"
+expect "=$0.42"
+expect-not "Fake Model"
+expect-not "$1.23"
+expect-not "=↑50k"
+expect-not "haiku"
+expect-not "unknown"
+# Inspect this subagent's own plan rather than the already cached foreign Plan B.
+wait "=Main"
+click "planner"
+wait "P1 · open"
+expect "- Read the old parser"
+expect "- Write the new lexer"
+expect "- Wire it in"
+# Full Plan surface renders Todo as its state icon, not a redundant text label.
+expect "<Circle>"
+expect-not "<Circle>" #2
+click "<X>"
+# The planner surface is session-scoped. Return to the subagent for footer checks.
+wait "=subagent: Count" #1 5000
+click "=subagent: Count" #1
+wait "=Counting now"
+wait "planner"
+dump
+shot build/headless-shots/subagent_missing_cards-header-wide.png 480 40 910 100 scale 1
+shot build/headless-shots/subagent_missing_cards-footer-wide.png 480 790 910 100 scale 1
+size 800 900
+expect "=Main"
+expect "planner"
+expect "=Running"
+expect "claude-sonnet"
+expect-not "unknown"
+expect-not "haiku"
+expect-not "$1.23"
+dump
+shot build/headless-shots/subagent_missing_cards-header-narrow.png 480 40 310 100 scale 1
+shot build/headless-shots/subagent_missing_cards-footer-narrow.png 480 790 310 100 scale 1
+density 2
+expect "planner"
+expect "claude-sonnet"
+expect-not "unknown"
+dump
+shot build/headless-shots/subagent_missing_cards-header-narrow-2x.png 480 40 310 100 scale 0.5
+shot build/headless-shots/subagent_missing_cards-footer-narrow-2x.png 480 790 310 100 scale 0.5
+density 1
+size 1400 900
+# Settle the resize before resolving pointer coordinates in the wider header.
+wait 300
+# Reopen Diff through its visible header control.
+click "<Panel_Right>"
+wait "=Diff"
+wait 300
+click "=Diff"
+wait "=Worktree changes"
+click "=Worktree changes"
+click "=All recorded edits"
+wait "Transcript patches" 5000
+wait "detail.odin" 5000
+expect "+4"
+expect "-2"
+# draw_path emits directory and basename separately.
+expect "src/"
+expect "detail.odin"
+expect "other.odin"
+expect-not "+232"
+expect-not "-17"
+dump
+shot build/headless-shots/subagent_missing_cards-diff.png 480 80 610 370 scale 1
+quit

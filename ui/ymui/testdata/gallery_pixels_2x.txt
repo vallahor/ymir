@@ -1,0 +1,56 @@
+frame pixel 720x560
+rectangle 0,0 720x560 color=background radius=none tag=gallery
+text 24,34 70x20 role=h2 color=text "Gallery"
+text 643,37 14x14 role=ui color=muted "≡" icon=menu
+text 677,37 14x14 role=ui color=muted "×" icon=close
+text 24,88 64x16 role=bold color=strong "Controls"
+border 24,108 672x1 color=border kind=thin radius=none width=0,0,1,0
+rectangle 24,122 56x28 color=input radius=round tag=save
+text 36,128 32x16 role=ui color=strong "Save"
+border 24,122 56x28 color=border kind=thin radius=round width=1,1,1,1 tag=save
+text 102,128 48x16 role=ui color=text "Cancel"
+rectangle 172,122 48x28 color=input radius=round tag=off
+text 184,128 24x16 role=ui color=faint "Off"
+border 172,122 48x28 color=border kind=thin radius=round width=1,1,1,1 tag=off
+text 235,129 14x14 role=ui color=muted "+" icon=plus
+rectangle 24,168 36x20 color=accent radius=bubble
+rectangle 42,170 16x16 color=strong radius=card
+text 68,170 80x16 role=ui color=text "Wrap lines"
+rectangle 158,171 14x14 color=input radius=checkbox
+border 158,171 14x14 color=border kind=thin radius=checkbox width=1,1,1,1
+text 178,171 49x14 role=small color=muted "Compact"
+rectangle 24,202 160x28 color=input radius=group tag=mode
+rectangle 26,204 52x24 color=selection radius=inner tag=mode.0
+text 36,208 32x16 role=ui color=strong "List"
+text 88,208 32x16 role=ui color=muted "Grid"
+text 140,208 32x16 role=ui color=muted "Tree"
+border 24,202 160x28 color=border kind=thin radius=group width=1,1,1,1 tag=mode
+scissor_start 24,236 672x22
+rectangle 24,236 672x22 color=input radius=field tag=name
+text 30,239 32x16 role=ui color=faint_text "Name"
+border 24,236 672x22 color=border kind=hairline radius=field width=1,1,1,1 tag=name
+scissor_end 0,0 0x0
+scissor_start 24,264 672x54
+rectangle 24,264 672x54 color=input radius=field tag=notes
+text 27,267 40x16 role=ui color=faint_text "Notes"
+border 24,264 672x54 color=border kind=hairline radius=field width=1,1,1,1 tag=notes
+scissor_end 0,0 0x0
+scissor_start 24,324 672x128
+rectangle 24,324 656x32 color=selection radius=round tag=item_1
+text 32,332 48x16 role=ui color=strong "Item 1"
+text 32,364 48x16 role=ui color=text "Item 2"
+text 32,396 48x16 role=ui color=text "Item 3"
+text 32,428 48x16 role=ui color=text "Item 4"
+scissor_end 0,0 0x0
+scissor_start 24,324 672x128
+scissor_end 0,0 0x0
+scissor_start 24,324 672x128
+rectangle 687,328 6x24 color=muted radius=pill tag=vbar_thumb
+scissor_end 0,0 0x0
+popup_shadow 324,508 380x36 z=5
+rectangle 324,508 380x36 z=5 color=surface radius=card tag=toast
+scissor_start 336,518 324x16 z=5
+text 336,518 40x16 z=5 role=ui color=text "Saved"
+scissor_end 0,0 0x0
+text 674,518 16x16 z=5 role=ui color=faint "×" icon=close
+border 324,508 380x36 color=border_focus kind=thin radius=card width=1,1,1,1 tag=toast

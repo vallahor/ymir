@@ -1,0 +1,14 @@
+# Native Plugins remain reachable with no extension skills. Skills stays disabled.
+wait "Send a prompt to start"
+click "<Ellipsis>"
+expect "Skills (0)"
+expect "=Plugins"
+move "Skills (0)"
+advance 1000
+expect "No skills found for this project"
+click "Skills (0)"
+expect "Skills (0)"
+expect "=Plugins"
+# The disabled tab keeps the bar open; the subscription fixture covers Plugins.
+key esc
+expect-not "Skills (0)"

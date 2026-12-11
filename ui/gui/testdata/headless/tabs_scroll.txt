@@ -1,0 +1,45 @@
+# Tab strips scroll sideways with the wheel (either axis) when their tabs overflow; no bar.
+size 1000 900
+wait "Compare role icons"
+wait "Task number 1 for the strip" 8000
+expect-not "PRIVATE SCROLL INSTRUCTIONS"
+# the (vertical) wheel over the strip moves the tabs left: the first subagent tab leaves the view, the last comes in
+wheel 300 48 600
+settle
+dump "Task number"
+expect "Task number 7 for the strip" #2
+# P645.37: the sidebar now fits this full title after removing subagent actions.
+# Exactly one visible occurrence is the sidebar; a second would be the tab.
+expect-not "Task number 1 for the strip" #2
+# a sideways wheel moves them back
+wheel 300 48 0 -600
+settle
+expect "Task number 1 for the strip" #2
+expect-not "Task number 7 for the strip" #2
+# Native setup has no collapsed chat tool. Chevron_Left belongs only to the strip.
+# The right arrow shows the next hidden tab and takes the pointer from the tab under it.
+expect "<Chevron_Right>"
+expect-not "<Chevron_Left>"
+click "<Chevron_Right>"
+settle
+expect "<Chevron_Left>"
+expect "=Main"
+click "<Chevron_Right>"
+settle
+expect "Task number 2 for the strip"
+expect "=Compare role icons"
+click "<Chevron_Left>"
+settle
+click "<Chevron_Left>"
+settle
+expect "Task number 1 for the strip"
+# Main is the last one that way (each click shows the next hidden tab whole)
+click "<Chevron_Left>"
+settle
+expect-not "<Chevron_Left>"
+# Ctrl+Tab to a hidden tab brings it into view whole
+key ctrl+shift+tab
+key ctrl+shift+tab
+settle
+expect "Task number 7 for the strip"
+quit

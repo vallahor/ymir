@@ -1,0 +1,65 @@
+# The per-turn digest on the fold row (P5): "Show Work · 9s · edited 2 files +1 · ran 2 commands · 1 failed ›", from the
+# turn's tools (tool_group_summary); the commands, then the files leave when the row is narrow.
+size 1600 800
+wait "Send a prompt to start"
+type "fix the build"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "fix the build"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "fix the build"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "ls"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "ls"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t2", "name": "read", "arguments": {"path": "src/main.go"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "read", "args": {"path": "src/main.go"}}
+agent {"type": "tool_execution_end", "toolCallId": "t2", "toolName": "read", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t3", "name": "read", "arguments": {"path": "src/util.go"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t3", "toolName": "read", "args": {"path": "src/util.go"}}
+agent {"type": "tool_execution_end", "toolCallId": "t3", "toolName": "read", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t4", "name": "edit", "arguments": {"path": "src/main.go", "edits": []}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t4", "toolName": "edit", "args": {"path": "src/main.go", "edits": []}}
+agent {"type": "tool_execution_end", "toolCallId": "t4", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t5", "name": "bash", "arguments": {"command": "cargo test"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t5", "toolName": "bash", "args": {"command": "cargo test"}}
+agent {"type": "tool_execution_end", "toolCallId": "t5", "toolName": "bash", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Now building."}, {"type": "toolCall", "id": "t6", "name": "bash", "arguments": {"command": "make"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t6", "toolName": "bash", "args": {"command": "make"}}
+agent {"type": "tool_execution_end", "toolCallId": "t6", "toolName": "bash", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": true}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t7", "name": "read", "arguments": {"path": "a.go"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t7", "toolName": "read", "args": {"path": "a.go"}}
+agent {"type": "tool_execution_end", "toolCallId": "t7", "toolName": "read", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t8", "name": "read", "arguments": {"path": "b.go"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t8", "toolName": "read", "args": {"path": "b.go"}}
+agent {"type": "tool_execution_end", "toolCallId": "t8", "toolName": "read", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t9", "name": "write", "arguments": {"path": "c.go", "content": "x"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t9", "toolName": "write", "args": {"path": "c.go", "content": "x"}}
+agent {"type": "tool_execution_end", "toolCallId": "t9", "toolName": "write", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700009000}}
+agent {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "All done."}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "All done."}], "timestamp": 1761700009000}}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+# The existing numerical compact summary now has an explicit Show/Hide affordance.
+expect "Show Work"
+expect "make"
+expect "5 tools"
+click "5 tools"
+expect "main.go"
+expect "util.go"
+expect "=Edited"
+shot build/headless-shots/vis3_turn-vis3_turn.png 260 60 1000 300
+# narrow: the commands go first, then the files; the duration and failures stay
+size 1000 800
+expect "make"
+expect "5 tools"
+shot build/headless-shots/vis3_turn-vis3_turn_narrow.png 0 60 1000 300

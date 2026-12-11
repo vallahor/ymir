@@ -1,0 +1,345 @@
+//! Header controls: mode descriptions/highlight/gate chip, menu_place, project/subagent menus.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const wire = @import("ymir_client").wire;
+const app_file = @import("app.zig");
+const App = app_file.App;
+const Intent = app_file.Intent;
+const status_file = @import("status.zig");
+const crumb_menu = @import("crumb_menu.zig");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+
+// reference: src/gui/app_header.odin:787
+test "header: mode_highlight times Full access and mode_chip reflects gate state" {
+    var h: status_file.ModeHighlight = .{};
+    try testing.expect(!status_file.mode_highlight(&h, .auto, true, 10, 1000));
+    try testing.expect(status_file.mode_highlight(&h, .full, true, 10, 1000));
+    try testing.expect(status_file.mode_highlight(&h, .full, true, 10, 10_999));
+    try testing.expect(!status_file.mode_highlight(&h, .full, true, 10, 11_000));
+    // quiet=false keeps highlight on past the timer.
+    try testing.expect(status_file.mode_highlight(&h, .full, false, 10, 50_000));
+    // Leaving Full and re-entering restarts the timer.
+    try testing.expect(!status_file.mode_highlight(&h, .auto, true, 10, 51_000));
+    try testing.expect(status_file.mode_highlight(&h, .full, true, 10, 52_000));
+
+    var st: status_file.Status = .{};
+    var buf: [64]u8 = undefined;
+    st.gate_state = .no_gate;
+    const no_gate = st.mode_chip(&buf, false);
+    try testing.expectEqualStrings("⚠ no security gate", no_gate.text);
+    try testing.expectEqual(ymui.command.ColorToken.danger, no_gate.color);
+
+    st.gate_state = .unverified;
+    const unv = st.mode_chip(&buf, false);
+    try testing.expectEqualStrings("gate unverified", unv.text);
+    try testing.expectEqual(ymui.command.ColorToken.faint_text, unv.color);
+
+    st.gate_state = .pending;
+    st.pending_mode = .full;
+    const pend = st.mode_chip(&buf, false);
+    try testing.expectEqualStrings("Full access …", pend.text);
+    try testing.expectEqual(ymui.command.ColorToken.faint_text, pend.color);
+
+    st.gate_state = .ok;
+    st.current[status_file.MODE_SETTING] = @backingInt(status_file.Mode.full);
+    _ = st.update_mode_highlight(1000);
+    try testing.expectEqual(ymui.command.ColorToken.warning, st.mode_chip(&buf, false).color);
+    _ = st.update_mode_highlight(12_000);
+    try testing.expectEqual(ymui.command.ColorToken.muted, st.mode_chip(&buf, false).color);
+}
+
+// reference: src/gui/app_header.odin:385
+test "header: menu_place places below, flips above when tight, and clamps horizontally" {
+    const vp: ymui.metrics.Size = .{ .width = 800, .height = 600 };
+    const top_anchor: ymui.metrics.Rect = .{ .x = 50, .y = 30, .width = 100, .height = 24 };
+    const below = crumb_menu.menu_place(top_anchor, 220, 200, vp, 1);
+    try testing.expectEqual(@as(f32, 58), below.y);
+    try testing.expectEqual(@as(f32, 200), below.height);
+
+    // Near bottom: more room above than below -> flips above anchor.
+    const bot_anchor: ymui.metrics.Rect = .{ .x = 740, .y = 540, .width = 50, .height = 24 };
+    const above = crumb_menu.menu_place(bot_anchor, 220, 200, vp, 1);
+    try testing.expect(above.y + above.height <= bot_anchor.y);
+    try testing.expect(above.x + above.width <= vp.width - 8);
+}
+
+// reference: src/gui/app_header.odin:434
+test "header: project crumb menu lists Open, Recent (capped at 8), and New session" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    const sessions = [_]wire.SessionSummary{
+        .{ .id = "s_0", .title = "Active", .status = .idle },
+        .{ .id = "s_1", .title = "R1", .status = .idle },
+        .{ .id = "s_2", .title = "R2", .status = .idle },
+        .{ .id = "s_3", .title = "R3", .status = .idle },
+        .{ .id = "s_4", .title = "R4", .status = .idle },
+        .{ .id = "s_5", .title = "R5", .status = .idle },
+        .{ .id = "s_6", .title = "R6", .status = .idle },
+        .{ .id = "s_7", .title = "R7", .status = .idle },
+        .{ .id = "s_8", .title = "R8", .status = .idle },
+        .{ .id = "s_9", .title = "R9", .status = .idle },
+    };
+    try app.set_sessions(&sessions);
+    try app.set_current("s_0");
+
+    var entries_buf: [crumb_menu.PROJECT_ENTRIES_MAX]crumb_menu.ProjectEntry = undefined;
+    const entries = app.project_menu_entries(&entries_buf);
+    // 1 open + 8 recent cap = 9 entries (s_9 capped out).
+    try testing.expectEqual(@as(usize, 9), entries.len);
+    try testing.expect(entries[0].open);
+    try testing.expect(!entries[1].open);
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    try t.click_tag(ctx, "crumb_project");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Open\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Recent\"") != null);
+    try testing.expect(ctx.find_tag("crumb_project_new") != null);
+
+    try t.click_tag(ctx, "crumb_project_new");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.create, app.take_intent());
+}
+
+// reference: src/gui/app_header.odin:539
+test "header: subagents menu shows fork parent lineage and selects parent session" {
+    try testing.expectEqual(@as(u32, 0), crumb_menu.subagent_item_row(0, 0));
+    try testing.expectEqual(@as(u32, 2), crumb_menu.subagent_item_row(1, 0));
+    try testing.expectEqual(@as(u32, 1), crumb_menu.subagent_item_row(1, 2));
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    try app.set_sessions(&.{
+        .{ .id = "s_parent", .title = "Parent Session", .status = .idle },
+        .{
+            .id = "s_child",
+            .title = "Child Session",
+            .status = .idle,
+            .parent = .{ .session = "s_parent", .item = "i_1" },
+        },
+    });
+    try app.set_current("s_child");
+    const parent = app.lineage_parent() orelse return error.MissingParent;
+    try testing.expectEqual(@as(u32, 0), parent.session_index);
+    try testing.expectEqualStrings("Parent Session", parent.title);
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    try t.click_tag(ctx, "crumb_session");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("crumb_parent") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "forked from Parent Session") != null);
+
+    try t.click_tag(ctx, "crumb_parent");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent{ .open = 0 }, app.take_intent());
+}
+
+// reference: src/gui/app_header.odin:643
+test "header: header_title precedence, session menu button, and header_close focus restore" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    try testing.expectEqualStrings("New session", app.header_title());
+
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Sidebar Title", .status = .idle }});
+    try app.set_current("s_1");
+    try testing.expectEqualStrings("Sidebar Title", app.header_title());
+
+    app.set_session_name("s_1", "Renamed Title");
+    try testing.expectEqualStrings("Renamed Title", app.header_title());
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Header session menu button opens the session actions card.
+    try t.click_tag(ctx, "session_menu");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("session_copy_id") != null);
+    try testing.expect(ctx.find_tag("session_close") != null);
+
+    // header_close closes model filter popup and restores composer focus.
+    app.palette.shown = true;
+    app.palette.from_footer = true;
+    app.palette.level = .models;
+    app.focus = .timeline;
+    app.header_close(ctx);
+    try testing.expect(!app.palette.shown);
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+}
+
+test "header menus: keyboard wraps model list and drives mode menu with draft kept" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.focus = .composer;
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try app.set_current("s_1");
+    app.status.set_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    app.status.set_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+    app.status.gate_state = .ok;
+    const models = [_]wire.ModelInfo{
+        .{ .provider = "fake", .id = "fake-large", .name = "Fake Large" },
+        .{ .provider = "fake", .id = "fake-medium", .name = "Fake Medium" },
+        .{ .provider = "fake", .id = "fake-mini", .name = "Fake Mini" },
+        .{ .provider = "other", .id = "other-large", .name = "Other Large" },
+        .{ .provider = "other", .id = "other-small", .name = "Other Small" },
+    };
+    try app.palette.fill(gpa, .{}, .{ .models = &models }, &.{});
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Send a prompt to start") != null);
+
+    const cmd_k: ymui.event.Data = .{
+        .key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } },
+    };
+    // Cmd+K -> "model" -> Enter opens model menu; Down Down Enter picks fake-mini and keeps open.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Actions") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.down, .{});
+    try t.press_key(.down, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const pick1 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(pick1));
+    const w1 = app.palette.write_of(pick1.write_setting).?;
+    try testing.expectEqualStrings("fake/fake-mini", w1.value.string);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // Up from the first model wraps to the last (other-small).
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const pick2 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(pick2));
+    const w2 = app.palette.write_of(pick2.write_setting).?;
+    try testing.expectEqualStrings("other/other-small", w2.value.string);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // End, Home, Esc closes without picking.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try t.press_key(.end, .{});
+    try t.press_key(.home, .{});
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // Mode from Cmd+K ("mode: read") sets read_only and updates mode chip.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("mode: read");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Actions") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode1 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode1));
+    const mw1 = app.palette.write_of(mode1.write_setting).?;
+    try testing.expectEqualStrings("read-only", mw1.value.string);
+    app.status.set_setting(.{ .key = "mode", .value = mw1.value });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Read-only · sandbox ▾") != null);
+
+    // Mode menu by keys: End (Full access), Up (Auto), Enter.
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.end, .{});
+    try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode2 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode2));
+    const mw2 = app.palette.write_of(mode2.write_setting).?;
+    try testing.expectEqualStrings("auto", mw2.value.string);
+    app.status.set_setting(.{ .key = "mode", .value = mw2.value });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Auto · sandbox ▾") != null);
+
+    // Enter with mode menu open and nothing lit picks nothing and preserves composer "draft".
+    try t.write_text("draft");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") == null);
+    try testing.expectEqualStrings("draft", app.composer.text());
+    try testing.expect(std.mem.find(u8, t.recorded(), "draft") != null);
+
+    // Last input wins: Down lights Read-only, mouse moves onto Full access, Enter picks full.
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &app);
+    var full_box: ?ymui.metrics.Rect = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Full access")) {
+            full_box = cmd.box;
+            break;
+        }
+    }
+    try t.push(.{ .motion = .{ .position = (full_box orelse return error.MissingFull).center() } });
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode3 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode3));
+    const mw3 = app.palette.write_of(mode3.write_setting).?;
+    try testing.expectEqualStrings("full", mw3.value.string);
+    try testing.expectEqualStrings("draft", app.composer.text());
+}

@@ -1,0 +1,17 @@
+# A new size lays the screen out again: a narrow window hides the sidebar, a wide one shows it.
+size 1400 900
+wait "Send a prompt to start"
+agent-start
+expect "=Sessions"
+expect "=$0.00"
+size 600 500
+wait-gone "=Sessions"
+expect "Send a prompt to start"
+expect "=$0.00"
+expect-not "no model"
+size 1400 900
+wait "=Sessions"
+# An untitled session reads "New session" in the title and in its sidebar row (reference:
+# src/gui/app_sidebar.odin:238); the title draws first, so the row is match #2.
+expect "=New session" #2
+quit

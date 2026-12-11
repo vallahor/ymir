@@ -57,8 +57,8 @@ The release includes both licences.
 | stb_image, stb_image_resize2, stb_image_write | v2.32, v2.50, v1.18 (`server/vendor/stb/ORIGIN.md`) | ymir-server | MIT or public domain | `server/vendor/stb/LICENSE` (release: `stb_image-LICENSE`) |
 
 A release has `ymir-server`, `ymir-tui`, and `ymir` (on Windows, `ymir-server.exe`), plus `libfff_c` and the
-server and TUI licences in `licenses/`. Third-party notices for the desktop GUI (`ymir-gui`, SDL3, Clay,
-fonts, icons, themes, and sherpa-onnx) live in `../ymir-gui`.
+server and TUI licences in `licenses/`. The desktop GUI (`ymir-gui`) installs its licences (SDL3, Clay,
+stb, fonts, icons, themes, and sherpa-onnx) under `share/licenses/ymir-gui/` and `share/licenses/clay/`.
 
 ## Used by the build only
 

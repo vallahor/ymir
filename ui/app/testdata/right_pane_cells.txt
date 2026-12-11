@@ -1,0 +1,162 @@
+frame cell 150x16
+rectangle 0,0 150x16 color=tab_bar radius=none tag=app
+scissor_start 63.5,0 6x1
+text 64.5,0 4x1 role=ui color=muted "ymir"
+scissor_end 0,0 0x0
+text 70.5,0 1x1 role=small color=faint "›" icon=chevron_right
+scissor_start 72.5,0 13x1
+text 73.5,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 85.5,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 147,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 147,0 1x1 color=selection radius=round tag=toggle_side
+text 147,0 1x1 role=ui color=strong "◧" icon=panel_left
+rectangle 148,0 1x1 color=selection radius=round tag=toggle_diff
+text 148,0 1x1 role=ui color=strong "◨" icon=panel_right
+scissor_start 0,1 28x15
+rectangle 0,1 28x15 color=surface radius=none tag=sidebar_card
+text 0,1 1x1 role=ui color=muted "⌕" icon=oct_search
+text 2,1 6x1 role=ui color=muted "Search"
+text 24,1 1x1 role=ui color=muted "◉" icon=eye
+text 25,1 1x1 role=ui color=muted "⊞" icon=folder_plus
+text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
+scissor_start 0,2 27x13
+rectangle 0,2 27x4 color=background radius=round
+text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
+scissor_start 2,2 23x1
+text 2,2 4x1 role=bold color=strong "ymir"
+scissor_end 0,0 0x0
+text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
+text 2,3 1x1 role=ui color=accent "△" icon=pyramid
+scissor_start 4,3 19x1
+text 4,3 14x1 role=medium color=text "Fix the parser"
+scissor_end 0,0 0x0
+rectangle 0,4 27x1 color=selection radius=round tag=session_1
+text 2,4 1x1 role=ui color=focus "△" icon=pyramid
+scissor_start 4,4 19x1
+text 4,4 11x1 role=medium color=strong "New session"
+scissor_end 0,0 0x0
+text 2,5 1x1 role=ui color=warning "△" icon=pyramid
+scissor_start 4,5 19x1
+text 4,5 14x1 role=medium color=text "Write the docs"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 0,15 1x1 role=ui color=muted "⚙" icon=oct_gear
+border 0,1 28x15 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 28,1 77x15
+rectangle 28,1 77x1 color=tab_bar radius=none tag=center_tabs
+rectangle 28,1 6x1 color=tab_active radius=round tag=main_tab
+text 29,1 4x1 role=small color=text "Main"
+text 35,1 1x1 role=ui color=muted "+" icon=plus
+text 55.5,2 22x1 role=ui color=muted "Send a prompt to start"
+scissor_start 29,11 75x4
+rectangle 29,11 75x4 color=background radius=pill tag=prompt_card
+scissor_start 30,12 73x1
+scissor_end 0,0 0x0
+scissor_start 30,13 73x1
+scissor_start 30,13 1x1
+text 30,13 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 89,13 10x1
+text 90,13 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 100,13 1x1
+text 100,13 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 102,13 1x1
+rectangle 102,13 1x1 color=border radius=pill tag=send
+text 102,13 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 29,11 75x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 28,15 77x1
+text 28,15 1x1 role=small color=muted "…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 105,1 45x15
+rectangle 105,1 45x15 color=surface radius=none tag=right_card
+rectangle 106,1 9.5x1 color=surface radius=round tag=panel_tab
+text 107,1 1x1 role=ui color=text "±" icon=file_diff
+text 109,1 4x1 role=small color=text "Diff"
+text 114,1 1x1 role=ui color=muted "×" icon=close
+text 146,1 1x1 role=ui color=muted "+" icon=plus
+text 148,1 1x1 role=ui color=muted "⤢" icon=expand
+scissor_start 106,2 44x1
+text 108,2 7x1 role=ui color=text "Changes"
+text 115,2 1x1 role=small color=faint "▾" icon=chevron_down
+scissor_start 117,2 4x1
+text 117,2 4x1 role=small color=muted "feat"
+scissor_end 0,0 0x0
+text 121,2 1x1 role=small color=faint "→" icon=arrow_right
+text 123,2 4x1 role=small color=text "main"
+text 127,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 130,2 2x1 role=mono color=success "+2"
+text 133,2 2x1 role=mono color=danger "-1"
+text 135,2 1x1 role=ui color=muted "↻" icon=refresh
+text 137,2 1x1 role=ui color=muted "⊟" icon=collapse_all
+rectangle 139,2 4x1 color=background radius=card tag=views
+rectangle 139,2 2x1 color=selection radius=round tag=stacked
+text 139,2 1x1 role=ui color=strong "☰" icon=stacked
+text 141,2 1x1 role=ui color=muted "◫" icon=split
+rectangle 143,2 2x1 color=selection radius=round tag=wrap
+text 143,2 1x1 role=ui color=strong "↩" icon=wrap
+rectangle 145,2 2x1 color=selection radius=round tag=ws
+text 145,2 1x1 role=ui color=strong "¶" icon=whitespace
+text 147,2 1x1 role=ui color=muted "⊢" icon=tree
+border 106,2 44x1 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+scissor_end 0,0 0x0
+scissor_start 106,3 44x13
+scissor_start 106,3 44x1
+rectangle 106,3 44x1 color=raised radius=none tag=file_0
+text 107,3 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,3 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,3 9x1
+text 111,3 4x1 role=ui color=muted "src/"
+text 115,3 5x1 role=ui color=strong "x.lua"
+scissor_end 0,0 0x0
+text 120,3 1x1 role=ui color=faint "⧉" icon=copy
+text 122,3 1x1 role=ui color=faint "▯" icon=file
+text 145,3 2x1 role=mono color=success "+1"
+text 147,3 2x1 role=mono color=danger "-1"
+scissor_end 0,0 0x0
+text 107,4 1x1 role=mono color=faint "1"
+rectangle 108,4 1x1 color=border radius=none
+text 110,4 3x1 role=mono color=text "top"
+rectangle 106,5 44x1 color=diff_remove radius=none tag=diff_line_1
+rectangle 106,5 1x1 color=danger radius=none
+text 107,5 1x1 role=mono color=danger "2"
+rectangle 108,5 1x1 color=border radius=none
+text 110,5 7x1 role=mono color=text "    old"
+rectangle 106,6 44x1 color=diff_add radius=none tag=diff_line_2
+rectangle 106,6 1x1 color=success radius=none
+text 107,6 1x1 role=mono color=success "2"
+rectangle 108,6 1x1 color=border radius=none
+text 110,6 7x1 role=mono color=text "    new" code=keyword
+scissor_start 106,7 44x1
+rectangle 106,7 44x1 color=raised radius=none tag=file_1
+text 107,7 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,7 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,7 9x1
+text 111,7 9x1 role=ui color=success "notes.txt"
+scissor_end 0,0 0x0
+text 120,7 1x1 role=ui color=faint "⧉" icon=copy
+text 122,7 1x1 role=ui color=faint "▯" icon=file
+text 147,7 2x1 role=mono color=success "+1"
+scissor_end 0,0 0x0
+rectangle 106,8 44x1 color=diff_add radius=none tag=diff_line_3
+rectangle 106,8 1x1 color=success radius=none
+text 107,8 1x1 role=mono color=success "1"
+rectangle 108,8 1x1 color=border radius=none
+text 110,8 4x1 role=mono color=text "Note"
+scissor_end 0,0 0x0
+border 105,1 45x15 color=border kind=thin radius=none width=1,0,0,0 tag=right_card
+scissor_end 0,0 0x0
+rectangle 109,12 40x3 z=5 color=surface radius=round tag=toast
+scissor_start 110,13 29x1 z=5
+text 110,13 20x1 z=5 role=ui color=text "model not found: foo"
+scissor_end 0,0 0x0
+text 141,13 4x1 z=5 role=ui color=text "Copy"
+text 147,13 1x1 z=5 role=ui color=muted "×" icon=close
+border 109,12 40x3 color=danger kind=thin radius=round width=1,1,1,1 tag=toast

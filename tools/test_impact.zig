@@ -1,7 +1,7 @@
 //! Test roots for a lane. The full gate does not use this selector.
 const std = @import("std");
 
-pub const Root = enum { server, client, tui, tools };
+pub const Root = enum { server, client, tui, ymui, app, gui, tools };
 pub const Roots = std.EnumSet(Root);
 
 const DIFF_BYTES_MAX = 1_000_000; // std.Build.run's stdout limit.
@@ -23,6 +23,9 @@ pub fn path_roots(path: []const u8) Roots {
     const exact = std.StaticStringMap(Roots).initComptime(.{
         .{ "docs/configuration.md", Roots.initMany(&.{ .server, .tools }) },
         .{ "server/src/zip_pack.zig", Roots.full }, // release tool
+        .{ "server/tests/gui_state.zig", Roots.initOne(.gui) },
+        .{ "shared/io_threaded.zig", Roots.initOne(.gui) },
+        .{ "shared/native_subscription.zig", Roots.initMany(&.{ .app, .gui }) },
         .{ "tools/test_impact.zig", Roots.full },
     });
     if (exact.get(path)) |roots| return roots;
@@ -35,8 +38,11 @@ pub fn path_roots(path: []const u8) Roots {
         .{ "server/src/", .initOne(.server) },
         .{ "server/tests/", .initOne(.server) },
         .{ "tools/", .initOne(.tools) },
-        .{ "ui/client/", .initMany(&.{ .client, .tui, .tools }) },
+        .{ "ui/client/", .initMany(&.{ .client, .tui, .ymui, .app, .gui, .tools }) },
         .{ "ui/tui/", .initOne(.tui) },
+        .{ "ui/ymui/", .initMany(&.{ .ymui, .app, .gui }) },
+        .{ "ui/app/", .initMany(&.{ .app, .gui }) },
+        .{ "ui/gui/", .initOne(.gui) },
     }) |rule| if (std.mem.startsWith(u8, path, rule[0])) return rule[1];
     return .full;
 }
@@ -71,6 +77,8 @@ fn revision(b: *std.Build, ref: []const u8) []const u8 {
 fn binary_root(path: []const u8) Root {
     const exact = std.StaticStringMap(Root).initComptime(.{
         .{ "server/src/root.zig", .server },
+        .{ "server/tests/gui_state.zig", .gui },
+        .{ "shared/io_threaded.zig", .gui },
         .{ "shared/pty.zig", .server },
         .{ "shared/safe_root.zig", .tools },
         .{ "shared/Version.zig", .tools },
@@ -80,6 +88,9 @@ fn binary_root(path: []const u8) Root {
         .{ "tools/", .tools },
         .{ "ui/client/", .client },
         .{ "ui/tui/", .tui },
+        .{ "ui/ymui/", .ymui },
+        .{ "ui/app/", .app },
+        .{ "ui/gui/", .gui },
     }) |rule| if (std.mem.startsWith(u8, path, rule[0])) return rule[1];
     std.process.fatal("test_impact: unknown test root {s}", .{path});
 }
@@ -277,7 +288,12 @@ test "test impact: unknown, shared and wire changes broaden the union" {
         "tools/test_impact.zig\x00",
     }) |path| try expect_roots(path, .full);
     try expect_roots("ui/tui/screen.zig\x00unknown\x00", .full);
-    try expect_roots("ui/client/client.zig\x00", .initMany(&.{ .client, .tui, .tools }));
+    try expect_roots(
+        "ui/client/client.zig\x00",
+        .initMany(&.{ .client, .tui, .ymui, .app, .gui, .tools }),
+    );
+    try expect_roots("ui/gui/main.zig\x00", .initOne(.gui));
+    try expect_roots("ui/ymui/root.zig\x00", .initMany(&.{ .ymui, .app, .gui }));
 }
 
 test "test impact: empty and truncated diffs cannot give a green lane" {

@@ -1,0 +1,218 @@
+//! The components on top of the elements: flex rows and columns, a spacer, an icon button, a
+//! list item, a checkbox and a divider. Each takes `@src()` first, tokens and a style; it reads
+//! its events before it draws (`element.interact`), and a tab stop shows the focus ring after Tab
+//! only.
+
+const std = @import("std");
+const command = @import("command.zig");
+const id_file = @import("id.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Id = id_file.Id;
+const Key = id_file.Key;
+const BoxOptions = element.BoxOptions;
+const SourceLocation = std.lang.SourceLocation;
+
+/// Opens a row: its children go from left to right.
+pub fn row_begin(ctx: *Context, src: SourceLocation, options: BoxOptions) Error!Id {
+    var row = options;
+    row.direction = .row;
+    return element.box_begin(ctx, src, row);
+}
+
+/// Opens a column: its children go from top to bottom.
+pub fn column_begin(ctx: *Context, src: SourceLocation, options: BoxOptions) Error!Id {
+    var column = options;
+    column.direction = .column;
+    return element.box_begin(ctx, src, column);
+}
+
+pub const row_end = element.box_end;
+pub const column_end = element.box_end;
+
+/// Takes the space that is left in its row or column.
+pub fn spacer(ctx: *Context, src: SourceLocation, key: Key) Error!void {
+    _ = try element.box_begin(ctx, src, .{ .key = key, .width = .grow, .height = .grow });
+    element.box_end(ctx);
+}
+
+pub const Orientation = enum(u8) { horizontal, vertical };
+
+pub const DividerOptions = struct {
+    key: Key = .none,
+    orientation: Orientation = .horizontal,
+};
+
+/// A line across its row (vertical) or column (horizontal): a box as thick as a thin border,
+/// with its border on one side.
+pub fn divider(ctx: *Context, src: SourceLocation, options: DividerOptions) Error!void {
+    const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    _ = try element.box_begin(ctx, src, switch (options.orientation) {
+        .horizontal => .{
+            .key = options.key,
+            .width = .grow,
+            .height = .{ .fixed = thickness },
+            .border = .thin,
+            .border_sides = .{ .left = false, .right = false, .bottom = false },
+        },
+        .vertical => .{
+            .key = options.key,
+            .width = .{ .fixed = thickness },
+            .height = .grow,
+            .border = .thin,
+            .border_sides = .{ .right = false, .top = false, .bottom = false },
+        },
+    });
+    element.box_end(ctx);
+}
+
+pub const ListItemOptions = struct {
+    /// Height before UI scaling; cells fit their content.
+    height: f32 = 32,
+    key: Key = .none,
+    tag: []const u8 = "",
+    selected: bool = false,
+    disabled: bool = false,
+    icon: command.Icon = .none,
+    tab_index: u16 = 0,
+};
+
+/// A row of a list as wide as the list: the selected row is filled. True on a click or on
+/// Enter or Space.
+pub fn list_item(ctx: *Context, src: SourceLocation, text: []const u8, options: ListItemOptions) Error!bool {
+    return item(ctx, src, text, options, null);
+}
+
+pub fn menu_item(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    hint: []const u8,
+    options: ListItemOptions,
+) Error!bool {
+    return item(ctx, src, text, options, hint);
+}
+
+fn item(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    options: ListItemOptions,
+    hint: ?[]const u8,
+) Error!bool {
+    const id = try ctx.make_id(src, options.key);
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+    const states = hit.states(options.selected, options.disabled);
+    const resolved = try element.resolve_hover(ctx, src, id, .list, states);
+    const pixel = ctx.metrics.unit == .pixel;
+    const height = if (hint != null) 26 else options.height;
+    try element.styled_open(ctx, id, resolved, .{
+        .height = if (pixel) .{ .fixed = height * ctx.metrics.line / 20 } else .fit,
+        .align_y = .center,
+        .overlay_border = true,
+        .padding = if (pixel) .none else .xs,
+        .padding_x = if (pixel) if (hint != null) .row_gap else .md else null,
+        .gap = if (pixel) .md else .sm,
+        .width = .grow,
+        .tag = options.tag,
+        .semantic = .list_item,
+        .accessible_label = text,
+    });
+    const mark = if (options.icon != .none)
+        try element.label(ctx, src, options.icon.glyph(), .{
+            .key = .{ .text = "icon" },
+            .color = resolved.text(),
+            .icon = options.icon,
+            .wrap = .none,
+        })
+    else
+        null;
+    const title = try element.label(ctx, src, text, .{
+        .color = if (options.disabled or hint == null) resolved.text() else .strong,
+        .mods = resolved.focus_mark(&ctx.metrics),
+        .wrap = .none,
+    });
+    if (mark) |icon| {
+        if (text.len > 0) ctx.align_icon_to_label(icon, title);
+    }
+    if (hint) |key| {
+        if (key.len != 0) {
+            try spacer(ctx, @src(), .none);
+            _ = try element.label(ctx, @src(), key, .{
+                .role = .small,
+                .color = if (options.disabled) .faint else .faint_text,
+                .wrap = .none,
+            });
+        }
+    }
+    ctx.close();
+    return hit.fired();
+}
+
+pub const CheckboxOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    disabled: bool = false,
+    tab_index: u16 = 0,
+};
+
+/// A checked setting: its box and label share one pointer and keyboard target.
+pub fn checkbox(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    on: *bool,
+    options: CheckboxOptions,
+) Error!bool {
+    const id = try ctx.make_id(src, options.key);
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+    if (hit.fired()) on.* = !on.*;
+    const pixel = ctx.metrics.unit == .pixel;
+    try element.box_open(ctx, id, .{
+        .tag = options.tag,
+        .semantic = .toggle,
+        .accessible_label = text,
+        .states = hit.states(on.*, options.disabled),
+        .align_y = .center,
+        .gap = .toolbar_pad,
+        .border = if (pixel and hit.ring) .thin else .none,
+        .border_color = .focus,
+        .overlay_border = true,
+    });
+    const side: element.Sizing = .{ .fixed = if (pixel) 14 * ctx.metrics.line / 20 else 1 };
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = side,
+        .height = side,
+        .align_x = .center,
+        .align_y = .center,
+        .overlay_border = true,
+        .radius = .checkbox,
+        .fill = if (on.*) .accent else .input,
+        .border = if (pixel) .thin else .none,
+        .border_color = if (hit.hovered) .border_focus else .border,
+    });
+    if (on.*) _ = try element.label(ctx, @src(), command.Icon.check.glyph(), .{
+        .icon = .check,
+        .icon_size = .small,
+        .color = .surface,
+        .wrap = .none,
+    });
+    ctx.close();
+    _ = try element.label(ctx, @src(), text, .{
+        .color = if (options.disabled) .faint else if (hit.hovered) .text else .muted,
+        .mods = .{ .underline = !pixel and hit.ring },
+        .role = .small,
+        .wrap = .none,
+    });
+    ctx.close();
+    return hit.fired();
+}

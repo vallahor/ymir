@@ -1,0 +1,13 @@
+# real --text Recorded
+# Row 166: -c opens the newer of two sessions in this project. Another project's session
+# was active last. No click or prompt may be needed to see the existing transcript.
+expect "=new cobalt sample"
+expect "=Recorded" #2
+expect-not "=old copper sample"
+expect-not "=foreign zinc sample"
+expect-not "Send a prompt to start"
+# The sidebar controls and composer must remain available alongside the reopened timeline.
+expect "<Square_Pen>"
+expect "<Oct_Gear>"
+type "unsent draft"
+expect "unsent draft"

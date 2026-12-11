@@ -1,0 +1,79 @@
+frame pixel 900x300
+rectangle 0,0 900x300 color=tab_bar radius=none tag=app
+rectangle 2,2 896x30 color=title_bar radius=none tag=title
+scissor_start 380.5,5 122x24
+text 384.5,9 112x16 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 506.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 849,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 851,7 20x20 color=selection radius=inner tag=toggle_side
+text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 256x266
+rectangle 2,34 256x264 color=surface radius=card
+rectangle 14,46 160x32 color=title_bar radius=round tag=side_search
+text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
+text 48,54 48x16 role=ui color=muted "Search"
+text 179,55 14x14 role=ui color=muted "◉" icon=eye
+text 201,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 240x170
+rectangle 10,84 240x68 color=background radius=card
+text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 50,92 162x16
+text 50,92 64x16 role=bold color=strong "Sessions"
+scissor_end 0,0 0x0
+text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+rectangle 14,118 232x30 color=selection radius=round tag=session_0
+text 33,126 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,125 142x16
+text 58,125 112x16 role=medium color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 210,126 28x14 role=small color=faint "idle"
+scissor_end 0,0 0x0
+text 13,269 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 233,269 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+scissor_end 0,0 0x0
+scissor_start 260,32 638x266
+rectangle 260,32 638x32 color=tab_bar radius=none tag=center_tabs
+rectangle 260,34 48x30 color=tab_active radius=round tag=main_tab
+text 270,41.5 28x14 role=small color=text "Main"
+rectangle 260,63 48x1 color=accent radius=none tag=active_tab_line
+text 314,41.5 14x14 role=ui color=muted "+" icon=plus
+rectangle 260,64 638x234 color=background radius=card
+text 491,106 176x16 role=ui color=muted "Send a prompt to start"
+scissor_start 280,148 572x16
+text 280,148 192x16 role=ui color=danger "conflict: a command runs" tag=notice
+scissor_end 0,0 0x0
+text 861,149 14x14 role=ui color=faint "×" icon=close
+composer_hill 563,168 32x18
+text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 268,186 622x100
+rectangle 268,186 622x100 color=input radius=pill tag=prompt_card
+scissor_start 274,190 610x60
+text 280,196 56x16 role=ui color=text "Fix the"
+text 280,212 48x16 role=ui color=text "parser"
+text 280,228 24x16 role=ui color=text "now"
+scissor_end 0,0 0x0
+scissor_start 268,250 622x36
+scissor_start 276,250 28x28
+text 282,256 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 309,250 116x28
+text 317,257 98x14 role=small color=muted "Select model ▾"
+scissor_end 0,0 0x0
+scissor_start 740,250 74x28
+text 748,257 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 815,250 28x28
+text 821,256 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,250 28x28
+rectangle 854,250 28x28 color=text radius=pill tag=send
+text 860,256 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 268,186 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 304,228 1x16 shape=bar

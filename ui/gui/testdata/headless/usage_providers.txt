@@ -1,0 +1,22 @@
+# No advertisement means no account view. A supported host can also report no source.
+usage-host 1795435201000 "[]"
+expect-not "=Usage"
+usage-host 1795435201000 "[\"x-ymir/usage\"]"
+usage-reply usage_data/usage_providers_1.json
+# An unavailable reply has no windows: the row shows no usage part
+# (reference app_statusrow.odin:209).
+expect-not "=Usage"
+expect-not "=0%"
+fake-model openrouter test
+advance 1000
+usage-reply usage_data/usage_providers_2.json
+expect "=$2.50"
+expect "=25%"
+move "=$2.50"
+wait "=OpenRouter usage"
+expect "=Credits left"
+expect "=Monthly limit"
+expect "=25% used"
+move 10 10
+wait-gone "=Credits left"
+quit

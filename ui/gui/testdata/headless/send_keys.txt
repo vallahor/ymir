@@ -1,0 +1,20 @@
+# While a run is busy: Enter queues the prompt (a row at the end of the timeline, agent gets nothing), Cmd+Enter steers
+# it into the running turn; the footer hint says so.
+size 1400 900
+wait "Send a prompt to start"
+type "start"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "for later"
+wait "Enter queues · ⌘Enter steers"
+key enter
+wait "Send now"
+expect "for later"
+type "right now"
+key cmd+enter
+agent-expect prompt 3000 "\"streamingBehavior\":\"steer\""

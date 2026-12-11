@@ -1,0 +1,12 @@
+# The launch's session is lazy: agent-start starts it before its first prompt, so the sidebar lists it; the agent gets
+# no command.
+size 1400 900
+wait "Send a prompt to start"
+wait "=Sessions"
+# An untitled session reads "New session" in the title and in its sidebar row (reference:
+# src/gui/app_sidebar.odin:238); the title draws first, so the row is match #2.
+expect-not "=New session" #2
+agent-start
+wait "=New session" #2
+agent-expect-not prompt
+quit

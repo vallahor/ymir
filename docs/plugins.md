@@ -117,7 +117,7 @@ and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
        not count.
      - A global disable stops the calls of an active plugin in each working tree that has no enabled row of its
        own.
-   - Settings > Plugins in `../ymir-gui` has the same choice: "All projects" (`global`) or "This project" (the
+   - Settings > Plugins in `ymir-gui` has the same choice: "All projects" (`global`) or "This project" (the
      default) applies to the next Trust and switch click; Install has no scope.
    - `inspect` (and `x-ymir/plugin/inspect`) gives each plugin's `scope`: `project`, `global`, or null for no row.
      Tests: `server/src/plugin/host.zig` "plugin host: a project disable beats a global enable and keeps the

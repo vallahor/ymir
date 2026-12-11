@@ -1,0 +1,20 @@
+# Settings: values that are names or picked sizes are a field with a list (every value seen at once, the default
+# marked), not a −/+ stepper; the list opens on the current value, a pick shows at once; rows have descriptions.
+size 1400 1400
+wait "Main"
+click "<Oct_Gear>"
+click "=Context"
+wait "=Context summary"
+wheel "=Context summary" -20
+wait "=Keep"
+click "=15K"
+wait "=15K (default)"
+wait 100
+click "=60K"
+wait-gone "=15K (default)"
+wait "=60K"
+click "=Subagents"
+wait "=Subagent review"
+wheel "=Subagent review" -25
+wait "The profile every project uses"
+quit

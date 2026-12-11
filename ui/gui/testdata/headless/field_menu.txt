@@ -1,0 +1,33 @@
+# A right click on a text field opens its edit menu (app_field_menu.odin): Cut / Copy / Paste / Select All through the
+# field's own keys; the composer's adds Attach files…, Insert file, Dictate and Clear prompt (Undo brings it back).
+size 1400 900
+wait "Send a prompt to start"
+type "hello world"
+rclick "hello world"
+wait "=Select All"
+expect "=Clear prompt"
+expect "=Insert file"
+shot build/headless-shots/field_menu-composer.png 250 500 700 400 scale 0.6
+click "=Select All"
+rclick "hello world"
+click "=Cut"
+wait-gone "hello world"
+clip "hello world"
+rclick 550 820
+click "=Paste"
+wait "hello world"
+rclick "hello world"
+click "=Clear prompt"
+wait-gone "hello world"
+key cmd+z
+wait "hello world"
+# another field: Settings search has the edit menu too, without the composer's rows
+key cmd+,
+wait "Search settings"
+click "Search settings"
+type "font"
+rclick "font"
+wait "=Select All"
+expect-not "Clear prompt"
+key escape
+quit

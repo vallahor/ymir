@@ -1,0 +1,39 @@
+# The Diff view's sideways bar: it shows while the pointer is over the code or over the bar,
+# and no row text sits under it (user report 2026-12-04).
+size 1400 600
+density 1
+wait "Send a prompt to start"
+type "edit"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "edit", "args": {"path": "src/wide.zig"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/wide.zig\n+++ b/src/wide.zig\n@@ -1,41 +1,41 @@\n-old_start\n+WIDE_START wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide wide \n context line 1\n context line 2\n context line 3\n context line 4\n context line 5\n context line 6\n context line 7\n context line 8\n context line 9\n context line 10\n context line 11\n context line 12\n context line 13\n context line 14\n context line 15\n context line 16\n context line 17\n context line 18\n context line 19\n context line 20\n context line 21\n context line 22\n context line 23\n context line 24\n context line 25\n context line 26\n context line 27\n context line 28\n context line 29\n context line 30\n context line 31\n context line 32\n context line 33\n context line 34\n context line 35\n context line 36\n context line 37\n context line 38\n context line 39\n context line 40\n"}}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+click "=Changes"
+click "=All recorded edits"
+wait "context line 1"
+# Turn wrap off so the wide line overflows and shows the sideways bar.
+click "<Text_Wrap>"
+# Away from the list: no bar.
+move 100 300
+wait 400
+expect-fill 900 591 #121112
+# The pointer over the code: the bar shows at the list's bottom, below the last row.
+move 1000 300
+wait 100
+expect-fill 900 591 #a98d92
+shot build/headless-shots/diff_hbar-content-s1.png 850 400 550 200
+density 2
+shot build/headless-shots/diff_hbar-content-s2.png 850 400 550 200
+density 1
+# The pointer over the bar: it stays drawn (user report 2026-12-04: it vanished).
+move 900 591
+wait 400
+expect-fill 900 591 #a98d92
+shot build/headless-shots/diff_hbar-bar-s1.png 850 400 550 200
+density 2
+shot build/headless-shots/diff_hbar-bar-s2.png 850 400 550 200
+density 1
+quit

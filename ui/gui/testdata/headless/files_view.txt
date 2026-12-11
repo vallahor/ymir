@@ -1,0 +1,50 @@
+# A File tab (app_files.odin): Markdown opens as its preview (Source shows the text), a binary file shows a notice,
+# lines picked on the numbers go to the prompt as the diff's ref token, ⌘F finds in the file, Cmd+C copies the picked
+# lines. files_view.sh: files_tree.sh's repo.
+size 1400 900
+wait "Send a prompt to start"
+# the panel's + launcher
+click "<Plus>"
+wait "=Files"
+click "=Files"
+wait "=README.md"
+click "=README.md"
+wait "Title here"
+expect-not "# Title here"
+click "=Source"
+wait "# Title here"
+expect "Some **bold** words."
+click "=Preview"
+wait-gone "# Title here"
+# a binary
+click "=Files"
+click "=blob.bin"
+wait "Binary file, 3 KB"
+# a 60-line text file: drag on the numbers of lines 3-7, Add to prompt, a comment, sent as the diff's ref envelope
+click "=Files"
+click "Filter files"
+type "main.txt"
+key enter
+wait "line 3 of main"
+drag 872 145 872 224
+wait "Add to prompt"
+expect "=Prompt"
+key cmd+c
+expect-clip "line 7 of main"
+click "Add to prompt"
+wait "Add a comment…"
+type "look"
+key cmd+enter
+wait-gone "Add a comment…"
+expect "L3–7" # the token (its spaces are NBSPs)
+key enter
+agent-expect prompt "<diff-ref file=\"src/main.txt\" lines=\"3-7\">\n line 3 of main"
+# find
+click "line 20 of main"
+key cmd+f
+wait "Find in file"
+type "line 5"
+wait "1/11"
+key esc
+wait-gone "Find in file"
+quit

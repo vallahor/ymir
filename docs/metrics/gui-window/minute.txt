@@ -1,0 +1,2 @@
+idle 60.080s: build=2 present=2 (both unchanged)
+resize pid 79804: build=3 present=3 reason=input drawable=960x540 -> 961x508

@@ -1,0 +1,20 @@
+# A failed codemode call keeps its nested calls under its own row: no "Work · 0 tools" group of loose rows.
+include lib/start_turn.txt
+density 1
+size 1400 900
+call start_turn "read and build"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"p","name":"codemode","arguments":{"code":"text(read{path=\"src/main.zig\"})\ntext(run{cmd=\"zig build\"})"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"p","toolName":"codemode","args":{"code":"text(read{path=\"src/main.zig\"})\ntext(run{cmd=\"zig build\"})"}}
+agent {"type":"tool_execution_start","toolCallId":"p/1","parentToolCallId":"p","toolName":"read","args":{"path":"src/main.zig"}}
+agent {"type":"tool_execution_end","toolCallId":"p/1","parentToolCallId":"p","toolName":"read","result":{"content":[{"type":"text","text":"const std = @import(\"std\");"}]},"isError":false}
+agent {"type":"tool_execution_start","toolCallId":"p/2","parentToolCallId":"p","toolName":"bash","args":{"command":"zig build"}}
+agent {"type":"tool_execution_end","toolCallId":"p/2","parentToolCallId":"p","toolName":"bash","result":{"content":[{"type":"text","text":"error: build failed"}]},"isError":false}
+agent {"type":"tool_execution_end","toolCallId":"p","toolName":"codemode","result":{"content":[{"type":"text","text":"error: build failed\n[stopped]"}]},"isError":true}
+wait "=Script"
+dump
+shot build/headless-shots/codemode_calls-s1.png 260 100 900 300
+shot build/headless-shots/codemode_calls-s2.png 260 100 900 300 scale 2
+expect-not "0 tools"
+expect "=zig build"
+call end_turn

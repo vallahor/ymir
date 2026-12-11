@@ -1,0 +1,145 @@
+frame pixel 800x800
+rectangle 0,0 800x800 color=tab_bar radius=none tag=app
+rectangle 2,2 796x30 color=title_bar radius=none tag=title
+scissor_start 342.5,5 98x24
+text 346.5,9 88x16 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
+text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 160x766
+rectangle 2,34 160x764 color=surface radius=card
+rectangle 14,46 64x32 color=title_bar radius=round tag=side_search
+text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
+text 48,54 16x16 role=ui color=muted "S…"
+text 83,55 14x14 role=ui color=muted "◉" icon=eye
+text 105,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 127,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 144x670
+rectangle 10,84 144x132 color=background radius=card
+text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 50,92 66x16
+text 50,92 64x16 role=bold color=strong "Sessions"
+scissor_end 0,0 0x0
+text 127,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 33,126 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,125 84x16
+text 58,125 80x16 role=medium color=text "Fix the p…"
+scissor_end 0,0 0x0
+rectangle 14,150 136x30 color=selection radius=round tag=session_1
+text 33,158 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,157 84x16
+text 58,157 80x16 role=medium color=strong "Rename th…"
+scissor_end 0,0 0x0
+text 33,190 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,189 84x16
+text 58,189 80x16 role=medium color=text "Write the…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 13,769 14x14 role=ui color=muted "⚙" icon=oct_gear
+text 137,769 14x14 role=ui color=muted "⫴" icon=chart_no_axes_column
+scissor_end 0,0 0x0
+scissor_start 164,32 634x766
+rectangle 164,32 634x32 color=tab_bar radius=none tag=center_tabs
+rectangle 164,34 48x30 color=tab_active radius=round tag=main_tab
+text 174,41.5 28x14 role=small color=text "Main"
+text 218,41.5 14x14 role=ui color=muted "+" icon=plus
+rectangle 164,64 634x734 color=background radius=card
+scissor_start 188,80 586x590
+rectangle 660,80 114x37.5 color=title_bar radius=bubble tag=user_bubble
+text 672,88 88x16 role=ui color=strong "Rename them"
+border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
+text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
+text 216,154.75 144x16 role=ui color=muted "Hide Work · 1 tool"
+text 759,154.75 16x16 role=ui color=muted "▾" icon=chevron_down
+text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
+text 216,178.25 48x16 role=ui color=tool "Edited"
+text 272,178.25 16x16 role=ui color=muted "▯" icon=file
+text 294,178.25 40x16 role=ui color=text "a.zig"
+rectangle 188,199 586x21.5 color=diff_remove radius=none
+rectangle 188,199 2x21.5 color=danger radius=none
+text 208,199 8x16 role=mono color=danger "-"
+text 224,199 96x16 role=mono color=text "const a = 1;"
+rectangle 188,220.5 586x21.5 color=diff_remove radius=none
+rectangle 188,220.5 2x21.5 color=danger radius=none
+text 208,220.5 8x16 role=mono color=danger "-"
+text 224,220.5 96x16 role=mono color=text "const b = 2;"
+rectangle 188,242 586x21.5 color=diff_add radius=none
+rectangle 188,242 2x21.5 color=success radius=none
+text 208,242 8x16 role=mono color=success "+"
+text 224,242 128x16 role=mono color=text "const alpha = 1;"
+rectangle 188,263.5 586x21.5 color=diff_add radius=none
+rectangle 188,263.5 2x21.5 color=success radius=none
+text 208,263.5 8x16 role=mono color=success "+"
+text 224,263.5 120x16 role=mono color=text "const beta = 2;"
+rectangle 188,285 586x21.5 color=diff_remove radius=none
+rectangle 188,285 2x21.5 color=danger radius=none
+text 208,285 8x16 role=mono color=danger "-"
+text 224,285 112x16 role=mono color=text "fn f() void {}"
+rectangle 188,306.5 586x21.5 color=diff_remove radius=none
+rectangle 188,306.5 2x21.5 color=danger radius=none
+text 208,306.5 8x16 role=mono color=danger "-"
+text 224,306.5 112x16 role=mono color=text "fn g() void {}"
+rectangle 188,328 586x21.5 color=diff_add radius=none
+rectangle 188,328 2x21.5 color=success radius=none
+text 208,328 8x16 role=mono color=success "+"
+text 224,328 144x16 role=mono color=text "fn first() void {}"
+rectangle 188,349.5 586x21.5 color=diff_add radius=none
+rectangle 188,349.5 2x21.5 color=success radius=none
+text 208,349.5 8x16 role=mono color=success "+"
+text 224,349.5 152x16 role=mono color=text "fn second() void {}"
+rectangle 188,371 586x21.5 color=diff_add radius=none
+rectangle 188,371 2x21.5 color=success radius=none
+text 208,371 8x16 role=mono color=success "+"
+text 224,371 144x16 role=mono color=text "fn third() void {}"
+scissor_start 188,396.5 586x43.5
+rectangle 188,396.5 586x43.5 color=title_bar radius=card tag=tool_output
+text 202,408.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+scissor_end 0,0 0x0
+text 702,446.25 28x14 role=small color=faint_text "Wrap"
+text 742,446.25 28x14 role=small color=faint_text "Copy"
+text 192,475.25 16x16 role=ui color=danger "✎" icon=square_pen
+text 216,475.25 112x16 role=ui color=tool "Failed to edit"
+text 336,475.25 16x16 role=ui color=muted "▯" icon=file
+text 358,475.25 40x16 role=ui color=text "b.zig"
+text 758,475.25 16x16 role=ui color=danger "×" icon=close
+text 192,498.75 16x16 role=ui color=muted "±" icon=file_diff
+text 216,498.75 40x16 role=bold color=text "c.zig"
+text 208,519.5 88x16 role=mono color=text "--- a/c.zig"
+text 208,541 88x16 role=mono color=text "+++ b/c.zig"
+text 208,562.5 88x16 role=mono color=text "@@ -1 +1 @@"
+rectangle 188,584 586x21.5 color=diff_remove radius=none
+rectangle 188,584 2x21.5 color=danger radius=none
+text 208,584 8x16 role=mono color=danger "-"
+text 224,584 24x16 role=mono color=text "old"
+rectangle 188,605.5 586x21.5 color=diff_add radius=none
+rectangle 188,605.5 2x21.5 color=success radius=none
+text 208,605.5 8x16 role=mono color=success "+"
+text 224,605.5 24x16 role=mono color=text "new"
+scissor_end 0,0 0x0
+composer_hill 465,672 32x18
+text 474,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
+scissor_start 172,690 618x96
+rectangle 172,690 618x96 color=input radius=pill tag=prompt_card
+scissor_start 178,694 606x56
+scissor_end 0,0 0x0
+scissor_start 172,750 618x36
+scissor_start 180,750 28x28
+text 186,756 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 640,750 74x28
+text 648,757 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 715,750 28x28
+text 721,756 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,750 28x28
+rectangle 754,750 28x28 color=off radius=pill tag=send
+text 760,756 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 172,690 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0

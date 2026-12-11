@@ -1,0 +1,76 @@
+# Tabs the user orders: drag and drop, right-click Pin / Move / Close…, kept per session.
+size 2000 900
+wait "Compare role icons"
+type "go"
+key enter
+agent-expect prompt
+wait "=Delta task that runs long" 8000
+expect-not "PRIVATE TAB INSTRUCTIONS"
+expect-order "Alpha task that runs long" "Bravo task that runs long" "Charlie task that runs long" "Delta task that runs long"
+# drag Charlie before Alpha (the first subagent tab: Main stays first)
+down "Charlie task that runs long"
+move 600 48
+move 330 48
+up 330 48
+settle
+expect-order "Charlie task that runs long" "Alpha task that runs long" "Bravo task that runs long" "Delta task that runs long"
+# a click on a tab after a drag still opens it (the drag ended)
+click "Alpha task that runs long"
+# Admission uses the actual native subagent view, not a provider transport setup.
+# The objective is centered in the read-only subagent bar, below the tabs.
+move 700 400
+move 692 86
+wait "Runs on its own"
+click "Back t"
+# Pin Delta: it goes first, with a pin
+rclick "Delta task that runs long"
+click "=Pin tab"
+settle
+expect-order "Delta task that runs long" "Charlie task that runs long" "Alpha task that runs long" "Bravo task that runs long"
+expect "<Oct_Pin>"
+# a drag of an unpinned tab stops after the pinned ones
+down "Bravo task that runs long"
+move 600 48
+move 320 48
+up 320 48
+settle
+expect-order "Delta task that runs long" "Bravo task that runs long" "Charlie task that runs long" "Alpha task that runs long"
+# Move to start / end keep to the tab's group
+rclick "Alpha task that runs long"
+click "=Move to start"
+settle
+expect-order "Delta task that runs long" "Alpha task that runs long" "Bravo task that runs long" "Charlie task that runs long"
+rclick "Alpha task that runs long"
+click "=Move to end"
+settle
+expect-order "Delta task that runs long" "Bravo task that runs long" "Charlie task that runs long" "Alpha task that runs long"
+# Close tabs to the right of Bravo: Charlie and Alpha go, the pinned Delta stays
+rclick "Bravo task that runs long"
+click "=Close tabs to the right"
+settle
+expect-order "Delta task that runs long" "Bravo task that runs long"
+expect "=Delta task that runs long" #2
+expect "=Bravo task that runs long" #2
+# P645.37: the full sidebar title remains. Only a second (tab) occurrence is forbidden.
+expect "=Charlie task that runs long"
+expect-not "=Charlie task that runs long" #2
+expect "=Alpha task that runs long"
+expect-not "=Alpha task that runs long" #2
+# unpinned, Delta is the first of the others; Close other tabs from Bravo closes it
+rclick "Delta task that runs long"
+click "=Unpin tab"
+settle
+expect-not "<Oct_Pin>"
+expect-order "Delta task that runs long" "Bravo task that runs long"
+rclick "Bravo task that runs long"
+click "=Close other tabs"
+settle
+expect "=Bravo task that runs long" #2
+expect "=Delta task that runs long"
+expect-not "=Delta task that runs long" #2
+# the right panel's tabs have the menu too
+rclick "=Diff"
+expect "=Pin tab"
+expect "=Close tab"
+key escape
+quit

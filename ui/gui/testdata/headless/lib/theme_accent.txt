@@ -1,0 +1,16 @@
+# The example theme (examples/themes/accent-buttons.json, put in the private HOME by lib/theme_accent.sh) through
+# Settings → Appearance; Settings closes again. Include it where Settings is closed.
+click "<Oct_Gear>"
+click "=Appearance"
+wait "=Interface theme"
+# the load runs on a thread; the button reads "Loading themes…" until it ends, and the end closes an open theme
+# list (themes_pump): wait for the label after the first load (it starts with the app) and after the reload
+wait "=Reload themes"
+click "=Reload themes"
+wait "=Reload themes"
+click "=Classic (default)"
+wait "Accent buttons"
+click "Accent buttons"
+wait-gone "=Targino"
+key cmd+,
+wait-gone "Search settings"

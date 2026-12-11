@@ -1,0 +1,41 @@
+# Error toasts (bottom right): Copy, ✕, hide after a while; Settings → Recent errors keeps them. Contrast stepper.
+wait "Send a prompt to start"
+agent {"type":"response","command":"set_model","success":false,"error":"model not found: foo"}
+wait "model not found: foo"
+expect "Copy"
+shot build/headless-shots/toasts-toast.png
+click "=Copy"
+expect "=Copied"
+shot build/headless-shots/toasts-toast2.png 1000 650 400 250
+click "<X>" #2
+wait-gone "model not found: foo"
+agent {"type":"response","command":"set_model","success":false,"error":"second failure"}
+wait "second failure"
+move 400 300
+advance 8000 # the toast runs out
+wait-gone "second failure" 12000
+shot build/headless-shots/toasts-toast_x.png 1000 650 400 250
+# Settings: Contrast steps by 10 %; both errors under Recent errors (newest first)
+click "<Oct_Gear>"
+click "=Appearance"
+wait "Contrast"
+expect "=100%" #2
+# The workspace under the Settings modal draws its <Plus> icons first: click Contrast's +.
+click "=Contrast" x=1134
+expect "=110%"
+shot build/headless-shots/toasts-contrast110.png
+click "−" #2
+click "−" #2
+click "−" #2
+click "−" #2
+click "−" #2
+click "−" #2
+expect "=50%"
+shot build/headless-shots/toasts-contrast50.png
+wheel "=General" -20 # (the nav is taller than the window here)
+wait 200
+click "=Advanced"
+wait "Recent errors"
+expect "second failure"
+expect "model not found: foo"
+shot build/headless-shots/toasts-errors.png

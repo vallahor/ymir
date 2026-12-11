@@ -1,0 +1,29 @@
+# Settings → Chat → Reverse tab scrolling: the wheel over an overflowing tab strip moves its tabs the other way
+# (tabs_scroll.txt has the default).
+size 1400 900
+wait "Compare role icons"
+click "<Oct_Gear>"
+click "=Chat"
+wait "Reverse tab scrolling"
+# The switch is at the right end of the row (x=1096..1132).
+click "=Reverse tab scrolling" x=1114
+wait 200
+shot build/headless-shots/tabs_scroll_reverse-tabs_rev_set.png 448 260 704 76 1
+click "=Close (Esc)"
+size 1000 900
+wait "Compare role icons"
+wait "Task number 1 for the strip" 8000
+expect-not "PRIVATE SCROLL INSTRUCTIONS"
+# the sideways wheel that moves them back by default moves them left here: the first subagent tab leaves, the last comes in
+wheel 300 48 0 -600
+settle
+expect "Task number 7 for the strip" #2
+# P645.37: the sidebar now fits this full title after removing subagent actions.
+# Exactly one visible occurrence is the sidebar; a second would be the tab.
+expect-not "Task number 1 for the strip" #2
+# the vertical wheel moves them back
+wheel 300 48 600
+settle
+expect "Task number 1 for the strip" #2
+expect-not "Task number 7 for the strip" #2
+quit

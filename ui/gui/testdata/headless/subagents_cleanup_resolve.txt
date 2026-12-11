@@ -1,0 +1,104 @@
+# A subagent whose cleanup waits for a person (src/subagent_host/cleanup_resolve.odin): its row is amber "awaiting cleanup";
+# the hover card fits one physical cleanup line; the cleanup panel retains the full multiline reason;
+# Keep files ends it (the row goes) and leaves every file. The project header's menu cleans up the rest. Fixture
+# subagents_cleanup_resolve.sh.
+# These interaction checks use logical coordinates and do not inspect Retina pixels.
+density 1
+size 1400 900
+wait "split the cleanup"
+click "split the cleanup"
+key esc
+# Expose sidebar rows and enter through the awaiting-cleanup count row.
+drag 260 300 480 300
+wait "3 need you" 8000
+move "3 need you"
+wait "Its cleanup waits for you:"
+expect "Its cleanup waits for you:" #1
+expect-not "Its cleanup waits for you:" #2
+expect-not "Description:"
+expect-not "No description available."
+expect-not "and a second line of why"
+dump "Its cleanup waits for you:"
+click "3 need you"
+wait "Keep files"
+expect "subagent: Tune the parser"
+move "3 need you"
+expect-not "Description:"
+expect-not "Click to keep, retry or discard its files"
+expect "and a second line of why"
+# The modal close affordance is the same cancellation as Escape.
+click 1250 300
+wait-gone "Keep files"
+click "3 need you"
+wait "Keep files"
+expect "Retry cleanup"
+expect "Discard changes…"
+expect "and a second line of why"
+key esc
+wait-gone "Keep files"
+# Discard: a confirmation lists what goes (its worktree and branch); Cancel and Esc go back, the row stays
+click "3 need you"
+wait "Keep files"
+expect "subagent: Drop the cache"
+click "Discard changes…" #1
+wait "Discard its changes?"
+wait-gone "Reading what it would remove…"
+# The path and conjunction wrap independently from the branch at this modal width.
+dump "worktree"
+dump "branch b3"
+wait "b3"
+expect "branch"
+expect "launch-yr3"
+expect "and"
+expect "These go for good"
+expect "- worktree /"
+click "=Cancel"
+wait-gone "Discard its changes?"
+expect "Keep files"
+click "Discard changes…" #1
+wait "b3"
+expect "branch"
+expect "launch-yr3"
+expect "and"
+key esc
+wait-gone "Discard its changes?"
+expect "Keep files"
+expect "Drop the cache"
+key esc
+wait-gone "Keep files"
+expect "3 need you"
+# …and Discard removes them: the row goes
+click "3 need you"
+wait "Keep files"
+click "Discard changes…" #1
+wait "b3"
+expect "branch"
+expect "launch-yr3"
+expect "and"
+click "=Discard"
+wait "Discarded"
+wait "2 need you" 8000
+click "2 need you"
+wait "Keep files"
+expect-not "Drop the cache"
+expect "subagent: Tune the parser"
+click "Keep files" #2
+wait-gone "Keep files" 8000
+wait "1 need you" 8000
+click "1 need you"
+wait "Keep files"
+expect-not "Tune the par"
+expect "Fuzz the lexer"
+key esc
+wait-gone "Keep files"
+# the project header: one confirmation for every run of the project that waits
+rclick 70 88
+wait "Clean up 1 subagent…"
+click "Clean up 1 subagent…"
+wait "Keep all"
+expect "Retry all"
+expect "/nowhere/yr-2 has uncommitted changes"
+click "Keep all"
+wait-gone "1 need you" 8000
+drag 480 300 260 300
+quit

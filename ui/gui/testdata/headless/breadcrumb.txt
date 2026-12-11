@@ -1,0 +1,38 @@
+# The header's breadcrumb: project ▾ › session ▾ › subagent ▾. The project lists its sessions and a new one; the session
+# (and the subagent part) lists Main and the session's subagents; picking a subagent opens it, Main goes back. Model and
+# security mode are chips in the composer's footer, their menus open upwards.
+size 1400 900
+wait "Send a prompt to start"
+expect-not "Review the parser"
+# Both hover fills leave the same clear space beside the separator.
+move "=launch"
+shot build/headless-shots/breadcrumb-project-hover.png 250 0 700 55 scale 1
+move "=New session"
+shot build/headless-shots/breadcrumb-session-hover.png 250 0 700 55 scale 1
+dump "<Oct_Chevron_Right>"
+click "<Oct_Folder>"
+expect "New session"
+key escape
+type "go"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "d1", "name": "acp_delegate", "arguments": {"agent": "reviewer", "task": "Review the parser"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "d1", "toolName": "acp_delegate", "args": {"agent": "reviewer", "task": "Review the parser"}}
+agent {"type": "tool_execution_end", "toolCallId": "d1", "toolName": "acp_delegate", "result": {"content": [{"type": "text", "text": "started"}], "details": {"kind": "delegate", "runId": "del_breadcrumb_1", "agent": "reviewer", "task": "Review the parser", "status": "running"}}, "isError": false}
+# the session has a subagent now: the subagent part shows Main
+wait "Main" 3000
+click "Main"
+expect "=Unnamed subagent"
+expect "Working"
+click "=reviewer"
+wait "Runs on its own" 3000
+# viewing it: the subagent part names it; Main in its menu goes back
+click "=Unnamed subagent" #1
+click "Main" #1
+wait-gone "Runs on its own" 3000
+# the model chip in the footer: its menu opens above it
+click "Fake Model"
+expect "fake-model"
+key escape

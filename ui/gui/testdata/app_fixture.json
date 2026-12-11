@@ -1,0 +1,29 @@
+{
+  "project": "ymir",
+  "sessions": [
+    {"id": "s_alpha", "title": "Fix the parser tests", "status": "idle"},
+    {"id": "s_beta", "title": "Add a frame capture to the GUI", "status": "running"},
+    {"id": "s_gamma", "title": "Review the release notes", "status": "idle"}
+  ],
+  "current": "s_beta",
+  "snapshot": {"snapshot_seq": 9, "session": {"id": "s_beta", "status": "idle", "last_seq": 9},
+    "items": [
+      {"id": "i_1", "kind": "user_message", "status": "completed",
+        "data": {"text": "Run the tests\nand fix them"}},
+      {"id": "i_2", "kind": "agent_message", "status": "completed",
+        "data": {"text": "I run them:\n```zig\nzig build test\n```\nDone: **2** tests fixed."}},
+      {"id": "i_3", "kind": "tool_call", "status": "completed",
+        "data": {"tool": "script", "args": {"code": "x"}, "output": "two\nlines", "x-ymir/call_id": "c_1"}},
+      {"id": "i_4", "kind": "tool_call", "status": "failed",
+        "data": {"tool": "bash", "args": {"command": "false"}, "parent": "i_3", "x-ymir/call_id": "c_1/1"}},
+      {"id": "i_5", "kind": "notice", "status": "completed",
+        "data": {"level": "info", "text": "Context folded"}}
+    ]},
+  "diff": {"head": "main", "base": "main", "files": [
+    {"path": "ui/app/diff_view.zig", "add": 142},
+    {"path": "ui/app/toasts.zig", "add": 61},
+    {"path": "docs/gui-parity.md", "add": 23},
+    {"path": "build.zig", "add": 12}
+  ]},
+  "disk_free": 16106127360
+}

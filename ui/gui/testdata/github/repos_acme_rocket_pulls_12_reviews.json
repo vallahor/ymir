@@ -1,0 +1,20 @@
+[
+ {
+  "user": {
+   "login": "octocat"
+  },
+  "state": "CHANGES_REQUESTED",
+  "body": "Please escape the user name.",
+  "submitted_at": "2026-01-03T08:06:00Z",
+  "html_url": "https://github.com/acme/rocket/pull/12#pullrequestreview-3"
+ },
+ {
+  "user": {
+   "login": "monalisa"
+  },
+  "state": "APPROVED",
+  "body": "",
+  "submitted_at": "2026-01-04T12:00:00Z",
+  "html_url": "https://github.com/acme/rocket/pull/12#pullrequestreview-4"
+ }
+]

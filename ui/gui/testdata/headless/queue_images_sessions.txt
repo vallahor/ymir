@@ -1,0 +1,43 @@
+# Queued images belong to their session: a row queued in one session (here the /btw) never shows or sends the images
+# of another session's queued row (they were one list for all sessions, so rows picked up each other's images).
+size 1400 900
+wait "Parser refactored." 5000
+wait "=Auto · sandbox ▾" 3000
+type "start"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "main row "
+drop testdata/headless/dot.png
+key enter
+wait "main row"
+expect "Image"
+# another session: a busy run there, a row without images
+click "<Plus>"
+click "=/btw"
+wait "=/btw" 3000
+
+wait-gone "main row" 3000
+type "side question"
+key enter
+agent-expect prompt 3000 "side question"
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700002000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Thinking aside."}}
+wait "Thinking aside."
+type "btw row"
+key enter
+wait "btw row"
+expect-not "Image"
+click "=Send now"
+agent-expect prompt 3000 "btw row"
+# back in Main its row still has its image
+click "=Main"
+wait "main row"
+expect "Image"
+quit

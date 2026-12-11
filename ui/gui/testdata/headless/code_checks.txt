@@ -1,0 +1,14 @@
+# Settings → Code checks: the checkers (odin check, go vet, ruff, …) and language servers the agent's check / lsp tools
+# use; a formatter row shows under an enabled checker that has one; a switch writes the user's checks.json.
+size 1400 1800
+wait "Main"
+click "<Oct_Gear>"
+click "=Code checks"
+wait "=Checkers"
+expect "odin check {dir} -vet -no-entry-point"
+expect "=Format odin files"
+wheel "=Checkers" -25
+wait "=Language servers"
+expect "ols (lsp)"
+shot build/headless-shots/code_checks-code_checks.png 300 60 1100 900 scale 0.6
+quit

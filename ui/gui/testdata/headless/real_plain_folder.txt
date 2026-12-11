@@ -1,0 +1,29 @@
+# real --tool-name codemode --tool-args plain_edit.json --text `plain-file.txt:3` --delay 450
+size 1400 900
+wait "=Start chat"
+click "=Start chat"
+wait "=Send a prompt to start"
+type "Change the plain file"
+key enter
+wait "=No recorded patches."
+wait "=plain-file.txt:3" 20000
+wait "=All recorded edits"
+wait "=plain-file.txt"
+wait "=Plain-folder file contents."
+wait "=Edited plain folder contents."
+expect "=3"
+expect-not "No recorded patches."
+click "=plain-file.txt"
+wait-gone "=Edited plain folder contents."
+click "=plain-file.txt:3"
+wait "=Edited plain folder contents."
+expect "=All recorded edits"
+expect "=3"
+expect-not "vcs/diff failed:"
+click "<Plus>"
+wait "=Files"
+click "=Files"
+wait "=plain-file.txt"
+click "=plain-file.txt"
+wait "=Edited plain folder contents."
+quit

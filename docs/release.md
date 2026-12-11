@@ -41,8 +41,8 @@ share one OUT. NAME is:
 `ymir-server update --install` takes `ymir-VERSION-OS-ARCH.zip` of its system, the variant with fff. OS is `macos`,
 `linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are stripped and unsigned.
 
-The desktop GUI ships as a second, independent zip (`ymir-gui-VERSION-OS-ARCH.zip`) built from `../ymir-gui`
-(`zig build release`); it expects `ymir` (`ymir-server`) to be installed.
+The desktop GUI binary (`ymir-gui`) builds from this repository (`zig build gui -Doptimize=ReleaseFast` or
+`zig build -Dui=gui -Doptimize=ReleaseFast`) and connects to `ymir-server`.
 
 ## Publish
 

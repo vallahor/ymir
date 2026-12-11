@@ -1,0 +1,8 @@
+# An unrecognized HTTP 200 is inspectable, not a fabricated 0% or fresh empty success.
+wait "Send a prompt to start"
+fake-model openai-codex gpt-6.1-sol
+wait "no answer" 5000
+move "no answer"
+wait "ChatGPT usage"
+expect "refresh failed: no answer"
+quit

@@ -1,0 +1,56 @@
+# Known stable IDs become named chips in both transcript directions.
+include lib/start_turn.txt
+size 1100 820
+wait "Subagent reference target" 8000
+call start_turn "\"orchestrator\" \"typed-runtime-implementation\" (subagent ID: yw_da91e6f9c88e15b4)"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Known yw_da91e6f9c88e15b4 and `yw_0123456789abcdef`. Unknown yw_aaaaaaaaaaaaaaaa. [external yw_da91e6f9c88e15b4](https://example.org).\n\n```text\nyw_da91e6f9c88e15b4\n```"}],"timestamp":1761700001000}}
+call end_turn
+wait "Known"
+expect "typed-runtime-implementation"
+expect "lexer"
+dump
+expect "yw_aaaaaaaaaaaaaaaa."
+expect "yw_da91e6f9c88e15b4"
+# Display labels map back to the full stable IDs for selection and copy.
+drag 346 98 520 119
+key cmd+c
+expect-clip "\"orchestrator\" \"typed-runtime-implementation\" (subagent ID: yw_da91e6f9c88e15b4)"
+key escape
+drag 289 203 488 203
+key cmd+c
+expect-clip "yw_da91e6f9c88e15b4"
+key escape
+# User and assistant chips share the same stable target. The drag pressed on the chip: its tooltip stays muted until
+# the pointer leaves it (ui.tooltip), so come back to it.
+move 700 700
+move 380 203
+wait "typed-runtime-implementation · orchestrator"
+dump
+shot "build/subagent-reference-chips.png" 275 82 380 330
+# Pinned crop/dump: second line of the user chip, below its tooltip.
+click 425 119
+wait "Stable subagent click reached the" 5000
+expect "intended transcript"
+dump
+# The bounded subagent bar ellipsizes its return label at this panel width.
+click "Back t"
+wait "Known"
+click "=typed-runtime-implementation"
+dump
+wait "Stable subagent click reached the" 5000
+expect "intended transcript"
+# The bounded subagent bar ellipsizes its return label at this panel width.
+click "Back t"
+wait "Known"
+click "=lexer"
+wait "Tokens done, keywords next" 5000
+# The bounded subagent bar ellipsizes its return label at this panel width.
+click "Back t"
+wait "Known"
+# Narrow cards still wrap without changing the source IDs.
+size 720 820
+wait "Known"
+expect "typed-runtime-implementation"
+dump
+quit

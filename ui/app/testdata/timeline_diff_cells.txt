@@ -1,0 +1,93 @@
+frame cell 80x24
+rectangle 0,0 80x24 color=tab_bar radius=none tag=app
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 80x23
+rectangle 0,1 80x1 color=tab_bar radius=none tag=center_tabs
+rectangle 0,1 6x1 color=tab_active radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x17
+rectangle 67,2 12x1 color=raised radius=round tag=user_bubble
+text 67.5,2 11x1 role=ui color=text "Rename them"
+rectangle 1,3 78x1 color=selection radius=none
+text 1,3 1x1 role=ui color=muted "‹" icon=chevron_left
+text 3,3 18x1 role=ui color=muted "Hide Work · 1 tool"
+text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
+rectangle 1,4 78x1 color=selection radius=none
+text 1,4 1x1 role=ui color=muted "✎" icon=square_pen
+text 3,4 6x1 role=ui color=tool "Edited"
+rectangle 10,4 6x1 color=raised radius=round
+text 10,4 1x1 role=ui color=muted "▯" icon=file
+text 11,4 5x1 role=ui color=text "a.zig"
+rectangle 1,5 78x1 color=diff_remove radius=none
+text 4,5 1x1 role=mono color=danger "-"
+text 5,5 12x1 role=mono color=text "const a = 1;"
+rectangle 1,6 78x1 color=diff_remove radius=none
+text 4,6 1x1 role=mono color=danger "-"
+text 5,6 12x1 role=mono color=text "const b = 2;"
+rectangle 1,7 78x1 color=diff_add radius=none
+text 4,7 1x1 role=mono color=success "+"
+text 5,7 16x1 role=mono color=text "const alpha = 1;"
+rectangle 1,8 78x1 color=diff_add radius=none
+text 4,8 1x1 role=mono color=success "+"
+text 5,8 15x1 role=mono color=text "const beta = 2;"
+rectangle 1,9 78x1 color=diff_remove radius=none
+text 4,9 1x1 role=mono color=danger "-"
+text 5,9 14x1 role=mono color=text "fn f() void {}"
+rectangle 1,10 78x1 color=diff_remove radius=none
+text 4,10 1x1 role=mono color=danger "-"
+text 5,10 14x1 role=mono color=text "fn g() void {}"
+rectangle 1,11 78x1 color=diff_add radius=none
+text 4,11 1x1 role=mono color=success "+"
+text 5,11 18x1 role=mono color=text "fn first() void {}"
+rectangle 1,12 78x1 color=diff_add radius=none
+text 4,12 1x1 role=mono color=success "+"
+text 5,12 19x1 role=mono color=text "fn second() void {}"
+rectangle 1,13 78x1 color=selection radius=none
+text 4,13 13x1 role=mono color=faint "… 1 more line"
+text 1,14 1x1 role=ui color=danger "✎" icon=square_pen
+text 3,14 14x1 role=ui color=tool "Failed to edit"
+rectangle 18,14 6x1 color=raised radius=round
+text 18,14 1x1 role=ui color=muted "▯" icon=file
+text 19,14 5x1 role=ui color=text "b.zig"
+text 78,14 1x1 role=ui color=danger "×" icon=close
+text 1,15 1x1 role=ui color=muted "±" icon=file_diff
+text 3,15 5x1 role=bold color=text "c.zig"
+text 4,16 11x1 role=mono color=text "--- a/c.zig"
+text 4,17 11x1 role=mono color=text "+++ b/c.zig"
+text 4,18 11x1 role=mono color=text "@@ -1 +1 @@"
+scissor_end 0,0 0x0
+scissor_start 1,19 78x4
+rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,20 76x1
+scissor_end 0,0 0x0
+scissor_start 2,21 76x1
+scissor_start 2,21 1x1
+text 2,21 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 64,21 10x1
+text 65,21 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,21 1x1
+text 75,21 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,21 1x1
+rectangle 77,21 1x1 color=border radius=pill tag=send
+text 77,21 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,19 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 0,23 80x1
+text 0,23 1x1 role=small color=muted "…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+rectangle 33,18 14x1 z=10 color=surface radius=pill tag=scroll_to_end
+text 33,18 1x1 z=10 role=ui color=muted "↓" icon=arrow_down
+text 34,18 13x1 z=10 role=small color=muted "Scroll to end"

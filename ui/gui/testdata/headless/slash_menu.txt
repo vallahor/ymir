@@ -1,0 +1,23 @@
+# The composer's "/" menu: ymir's own commands first (/compact, /btw, /plan), the agent's internal ones hidden
+# (/ymir-mode). "/compact" or "/compress" sent compresses the context like the meter's button: nothing is sent as a prompt.
+size 1400 900
+wait "=Auto · sandbox ▾" 3000
+type "/"
+settle
+expect "=/compact"
+expect "=/btw"
+expect "=/plan"
+expect-not "=/ymir-mode"
+key escape
+key cmd+a backspace
+type "/compress"
+key escape
+key enter
+agent-expect compact 2000
+agent-expect-not prompt
+type "/comp"
+settle
+key enter
+key enter
+agent-expect compact 2000
+agent-expect-not prompt

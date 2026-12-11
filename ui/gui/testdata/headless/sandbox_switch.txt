@@ -1,0 +1,20 @@
+# The mode chip shows the mode and the OS sandbox, two switches (docs/design/security-policy.md 2.4): on by default.
+# /ymir-sandbox off goes to the agent (it writes the session layer) and shows its status; a bad value shows the usage.
+# Settings → Security: the sandbox switch beside the mode picker.
+size 1400 900
+wait "=Auto · sandbox ▾" 3000
+type "/ymir-sandbox off"
+key escape
+key enter
+agent-expect prompt 2000 "/ymir-sandbox off"
+wait "OS sandbox off for this session" 3000
+key cmd+a backspace
+type "/ymir-sandbox maybe"
+key escape
+key enter
+wait "Usage: /ymir-sandbox on|off" 3000
+click "<Oct_Gear>"
+click "=Security"
+wait "=OS sandbox for bash" 3000
+expect "=Mode for new projects"
+quit

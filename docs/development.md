@@ -136,9 +136,11 @@ full gate does not hold the merge (user decision 2026-12-03,
   `ReleaseFast` measurement.
 - Gate and restart builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
-  - `zig build restart` builds `main` (reusing `DIR/release-SHA` if present), updates `DIR/current`,
-    and restarts the host (`-Dbuild_only` builds without restarting; `zig build stop` stops the
-    running host and connected clients). Desktop GUI builds and restarts live in `../ymir-gui`.
+  - `zig build restart [-Dui=tui|gui|both]` builds `main` (default `-Dui=tui`: server + TUI in
+    `DIR/release-SHA`; `-Dui=gui`: server + GUI in `DIR/release-SHA` and `DIR/gui-release-SHA` with
+    no TUI compiled; `-Dui=both`: server + TUI + GUI), updates `DIR/current` (and `DIR/gui-current`
+    for `gui`/`both`), and restarts the host and installed GUI (`-Dbuild_only` builds and updates
+    pointers without restarting; `zig build stop` stops the running host and connected clients).
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
   that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
   only. A gate failure gets a fix lane immediately while other lanes continue.

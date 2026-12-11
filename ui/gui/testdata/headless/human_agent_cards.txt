@@ -1,0 +1,65 @@
+# Isolated scripted agent only. Unit tests own exact physical-line and narrow-window geometry.
+size 1400 900
+density 1
+wait "Supervise the stats" 5000
+wait "Keep entry" 8000
+move 120 180
+wait "=Keep entry storage reliable" 3000
+dump
+expect "entry-store-slug · yw_s"
+expect "Description: Preserve saved entries"
+expect "=Subagent"
+expect "Now:"
+expect-not "INTERNAL ONLY"
+expect-not "/private/source"
+expect-not "AGENTS.md"
+dump "Description:"
+shot build/headless-shots/human_agent_cards-subagent.png 285 60 470 500 scale 1
+# A legacy orchestrator has an identity, not an invented human objective or leaked task.
+move 900 800
+wait 800
+move "=legacy-review-slug"
+wait "=legacy-review-slug" 3000
+expect "=Orchestrator"
+wait "Task: Tally the rest" 3000
+expect-not "Description: No description"
+expect-not "Description: Tally"
+expect-not "Description: Preserve saved entries"
+dump "Task:"
+shot build/headless-shots/human_agent_cards-legacy-orchestrator.png 285 60 470 500 scale 1
+# Opening the subagent still selects its unchanged execution transcript.
+click "=Keep entry storage reliable"
+wait "Counting now" 5000
+dclick "=Counting now"
+key cmd+c
+expect-clip "=Counting"
+# Fixed 1400x900, density 1 fixture: target the first title line at y=180.
+# A substring also matches the top tab. The new run must verify this row target.
+dump "Keep entry"
+move "=Keep entry storage reliable" #2
+wait "=Keep entry storage reliable" 3000
+key cmd+c
+expect-clip "=Counting"
+click "=Main"
+wait "Supervise the stats" 5000
+# The correlated fake Oracle creates a separate conversation without a real prompt.
+agent {"type":"agent_start"}
+agent-oracle ppp "Resolve waiting subagent questions" "Answer waiting subagents from the main session context, and ask the user when a decision needs their input."
+wait "=Oracle" 3000
+oracle-ready 5000
+# Fake get_state projects optional display fields from the native Oracle seed header.
+agent-bg fork {"type":"agent_start"}
+agent-bg fork {"type":"extension_ui_request","id":"human-card-confirm","method":"confirm","title":"Allow storage change?","message":"Confirm the objective."}
+wait "=Oracle: needs you" 3000
+move "=Oracle: needs you"
+dump "Oracle"
+dump "Description:"
+dump "Resolve waiting"
+wait "=Resolve waiting subagent questions" 3000
+expect "Description: Answer waiting subagents"
+expect "Now:"
+expect-not "[ymir oracle]"
+expect-not "INTERNAL ONLY"
+dump "Description:"
+shot build/headless-shots/human_agent_cards-oracle.png 285 30 470 540 scale 1
+quit

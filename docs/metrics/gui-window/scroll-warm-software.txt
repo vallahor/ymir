@@ -1,0 +1,17 @@
+scroll upward: dirty=48/48 copied_px=109915 repaint_px=86693 copies=9
+scroll downward: dirty=48/48 copied_px=109915 repaint_px=86693 copies=9
+scroll changed_row: dirty=48/48 copied_px=52955 repaint_px=143653 copies=5
+scroll popup: dirty=48/48 copied_px=93531 repaint_px=103077 copies=13
+scroll jump: dirty=48/48 copied_px=0 repaint_px=196608 copies=0
+scroll wrong_hint: dirty=48/48 copied_px=0 repaint_px=196608 copies=0
+scroll unrelated_damage: dirty=1/56 copied_px=0 repaint_px=4096 copies=0
+scroll sequence: 26/31 frames reused pixels
+wheel narrow full: commands=113 measure_calls=12 measure_bytes=60 sdl_fill=79 texture=233 flush=0 atlas_rgba_bytes=3600 movement=28.5
+wheel narrow cached: commands=113 measure_calls=12 measure_bytes=60 sdl_fill=109 texture=92 flush=2 atlas_rgba_bytes=3600 movement=28.5
+wheel: cell phase=ready dy=57 overlap copies=11 scroll_px=75384 repaint_px=137608/212992
+wheel: overlap=183048 clean_overlap=60160 dirty_overlap=122888 copied=75384
+wheel window_warm full: commands=57 measure_calls=11 measure_bytes=58 sdl_fill=42 texture=132 flush=0 atlas_rgba_bytes=0 movement=58
+wheel window_warm cached: commands=57 measure_calls=11 measure_bytes=58 sdl_fill=80 texture=80 flush=2 atlas_rgba_bytes=0 movement=58
+wheel: cell phase=ready dy=58 overlap copies=8 scroll_px=45128 repaint_px=163768/208896
+wheel: overlap=199472 clean_overlap=126080 dirty_overlap=73392 copied=45128
+Build Summary: 16/16 steps succeeded; 29/29 tests passed
