@@ -502,6 +502,25 @@ pub const Buffer = struct {
         }
     }
 
+    /// The terminal scrolled up by `count` rows: the rows move up, and the rows at the bottom
+    /// become blank.
+    pub fn scroll_up(buffer: *Buffer, count: u32) void {
+        const shift: usize = @min(count, buffer.rows);
+        if (shift == 0) return;
+        const cells = buffer.cells.slice();
+        const total = cells.len;
+        const moved = @as(usize, buffer.cols) * shift;
+        const texts = cells.items(.text);
+        const widths = cells.items(.width);
+        const styles = cells.items(.style);
+        @memmove(texts[0 .. total - moved], texts[moved..]);
+        @memmove(widths[0 .. total - moved], widths[moved..]);
+        @memmove(styles[0 .. total - moved], styles[moved..]);
+        @memset(texts[total - moved ..], .blank);
+        @memset(widths[total - moved ..], 1);
+        @memset(styles[total - moved ..], .{});
+    }
+
     /// Two cells show the same thing: equal text (clusters by bytes), width and style (links
     /// by URL).
     pub fn same_cell(a: *const Buffer, a_position: u32, b: *const Buffer, b_position: u32) bool {

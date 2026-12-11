@@ -188,6 +188,8 @@ const Screen = struct {
     terminal: vt.Terminal,
     tail: [TAIL_BYTES_MAX]u8 = undefined,
     tail_len: usize = 0,
+    /// Every byte the program wrote so far.
+    bytes_read: u64 = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -196,6 +198,7 @@ const Screen = struct {
             const count = c.read(master, &chunk, chunk.len);
             if (count <= 0) return;
             const bytes = chunk[0..@intCast(count)];
+            screen.bytes_read += bytes.len;
             // The leave sequence starts with CAN, which the model logs as a warning: it only
             // ends a sequence a write cut, and ymir-tui's writes end whole.
             var parts = std.mem.splitScalar(u8, bytes, 0x18);
@@ -351,22 +354,17 @@ fn readable(fd: posix.fd_t) !void {
 }
 
 fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Method) !Request {
-    // Each client call waits for a reply before it issues the next request.
-    var buffer: [4096]u8 = undefined;
-    const file: std.Io.File = .{ .handle = peer.socket.handle, .flags = .{ .nonblocking = false } };
-    const deadline = discover.timeout_of(testing.io, METHOD_TIMEOUT_MS);
-    const line = try discover.wait_line(testing.io, file, "", &buffer, deadline);
-    const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    try testing.expectEqual(method, message.method);
-    return message;
-}
-
-/// The next request from a reader that keeps the bytes after the line.
-fn take_request(reader: *std.Io.Reader, arena: std.mem.Allocator, method: wire.Method) !Request {
-    const line = try reader.takeDelimiter('\n') orelse return error.EndOfStream;
+    // The client may send more requests before a reply: the read takes one byte at a time, so
+    // the bytes after the line stay on the socket for the next call.
+    var buffer: [16 << 10]u8 = undefined;
+    var len: usize = 0;
+    const line = for (0..buffer.len) |_| {
+        try readable(peer.socket.handle);
+        const count = c.read(peer.socket.handle, buffer[len..].ptr, 1);
+        if (count != 1) return error.EndOfStream;
+        if (buffer[len] == '\n') break buffer[0..len];
+        len += 1;
+    } else return error.LineTooLong;
     const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -1226,11 +1224,9 @@ test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, 
     // Press Enter to switch to s_new: must unsubscribe s_1 then subscribe s_new. The subscribe
     // does not wait for the unsubscribe reply: both requests can come in one read.
     try write_all(pty.master, "\r");
-    var pair_buffer: [4096]u8 = undefined;
-    var pair = peer.reader(testing.io, &pair_buffer);
-    const unsub_req = try take_request(&pair.interface, arena, .@"session/unsubscribe");
+    const unsub_req = try request(peer, arena, .@"session/unsubscribe");
     try testing.expectEqualStrings("s_1", unsub_req.params.object.get("session").?.string);
-    const sub_req = try take_request(&pair.interface, arena, .@"session/subscribe");
+    const sub_req = try request(peer, arena, .@"session/subscribe");
     try respond(peer, unsub_req.id, "{}");
     try testing.expectEqualStrings("s_new", sub_req.params.object.get("session").?.string);
     try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_new", "Fix auth v2"));
@@ -2536,8 +2532,15 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer, vcs branch, cost, sub, us
     }
 }
 
-const REQUEST_METHODS = U1_INIT_METHODS ++ ",\"request/respond\"";
+const REQUEST_METHODS = U1_INIT_METHODS ++
+    ",\"request/respond\",\"subagents/list\",\"session/items\"";
 const REQUEST_SESSION = "s_req";
+const REQUEST_SETTINGS =
+    "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
+    "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
+    "{\"key\":\"mode\",\"value\":\"ask\"}," ++
+    "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
+    "{\"key\":\"theme\",\"value\":\"targino\"}]}";
 const REQUEST_ROWS = 24;
 const REQUEST_COLUMNS = 80;
 
@@ -2562,6 +2565,27 @@ const RequestRig = struct {
     seq: i64 = 1,
 
     fn start(rig: *RequestRig) !void {
+        try rig.connect();
+        const arena = rig.arena_state.allocator();
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/subscribe",
+            try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/read",
+            try empty_read_json(arena, REQUEST_SESSION, "Asks"),
+        );
+        try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+        try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
+        try rig.wait_for("Asks");
+    }
+
+    /// Starts ymir-tui and answers the calls up to `session/create`.
+    fn connect(rig: *RequestRig) !void {
         const io = testing.io;
         const gpa = testing.allocator;
         rig.h = try TestHarness.init();
@@ -2593,7 +2617,19 @@ const RequestRig = struct {
         errdefer rig.arena_state.deinit();
         rig.seq = 1;
         const arena = rig.arena_state.allocator();
+        try rig.initialize();
+        try exchange(
+            rig.peer,
+            arena,
+            .@"session/create",
+            "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
+                "\",\"title\":\"Asks\",\"status\":\"idle\"}}",
+        );
+    }
 
+    /// Answers `initialize` and reads `initialized` on the link.
+    fn initialize(rig: *RequestRig) !void {
+        const arena = rig.arena_state.allocator();
         const init_reply =
             "{\"protocol_version\":1,\"server_info\":{\"name\":\"test host\",\"version\":\"1\"}," ++
             "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
@@ -2603,40 +2639,9 @@ const RequestRig = struct {
         const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
         var initialized: [notification.len]u8 = undefined;
         try readable(rig.peer.socket.handle);
-        var reader = rig.peer.reader(io, &.{});
+        var reader = rig.peer.reader(testing.io, &.{});
         try reader.interface.readSliceAll(&initialized);
         try testing.expectEqualStrings(notification, &initialized);
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/create",
-            "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
-                "\",\"title\":\"Asks\",\"status\":\"idle\"}}",
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/subscribe",
-            try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"),
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"session/read",
-            try empty_read_json(arena, REQUEST_SESSION, "Asks"),
-        );
-        try exchange(
-            rig.peer,
-            arena,
-            .@"settings/read",
-            "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
-                "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
-                "{\"key\":\"mode\",\"value\":\"ask\"}," ++
-                "{\"key\":\"tools_mode\",\"value\":\"codemode\"}," ++
-                "{\"key\":\"theme\",\"value\":\"targino\"}]}",
-        );
-        try exchange(rig.peer, arena, .@"commands/list", U1_COMMANDS_LIST);
-        try rig.wait_for("Asks");
     }
 
     fn deinit(rig: *RequestRig) void {
@@ -2903,4 +2908,277 @@ test "tui request host_closing: notice and clean exit" {
     const shown = try rig.screen.terminal.screens.active.dumpStringAlloc(gpa, .{ .screen = .{} });
     defer gpa.free(shown);
     try testing.expectEqual(1, std.mem.count(u8, shown, "Host is shutting down"));
+}
+
+/// A completed reasoning item of `REQUEST_SESSION`: two lines of thinking.
+const REASONING_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"item.completed\",\"data\":{" ++
+    "\"id\":\"r1\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"Check the build graph first.\\nThen run the tests.\"}}}}\n";
+const REASONING_COLLAPSED_GRID = "▸ Thinking · Check the build graph first.\n";
+const REASONING_EXPANDED_GRID =
+    "▾ Thinking\n" ++
+    "  Check the build graph first.\n" ++
+    "  Then run the tests.\n";
+
+test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T toggles" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    try send(rig.peer, REASONING_EVENT);
+    try rig.wait_for("▸ Thinking");
+    const head = vt_find_ascii(&rig.screen.terminal, "Thinking") orelse
+        return error.MissingThinking;
+    try testing.expectEqualStrings(REASONING_COLLAPSED_GRID, try rig.card_rows(head.y, head.y));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
+    // Muted text token of the Targino theme (#7e706c), dim.
+    try vt_expect_fg_rgb(&rig.screen.terminal, head.x, head.y, 0x7e, 0x70, 0x6c);
+    try testing.expect(vt_cell_style(&rig.screen.terminal, head.x, head.y).flags.faint);
+
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_for("▾ Thinking");
+    try testing.expectEqualStrings(REASONING_EXPANDED_GRID, try rig.card_rows(head.y, head.y + 2));
+    const body = vt_find_ascii(&rig.screen.terminal, "Then run the tests.") orelse
+        return error.MissingThinkingBody;
+    try vt_expect_fg_rgb(&rig.screen.terminal, body.x, body.y, 0x7e, 0x70, 0x6c);
+
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_for("▸ Thinking");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
+    try rig.quit();
+}
+
+/// `subagents/list` of `REQUEST_SESSION`: a finished run with its cost and a running run
+/// with no start time.
+const SUBAGENTS_LIST =
+    "{\"subagents\":[" ++
+    "{\"session\":\"yw_a\",\"state\":\"done\",\"name\":\"builder\",\"role\":\"worker\"," ++
+    "\"model\":\"fake/beta\",\"started_ms\":1000,\"ended_ms\":66000," ++
+    "\"usage\":{\"cost\":0.12}}," ++
+    "{\"session\":\"yw_b\",\"state\":\"running\",\"name\":\"tester\",\"role\":\"reviewer\"," ++
+    "\"model\":\"fake/gamma\"}]}";
+/// `subagent.updated`: the running run ends.
+const SUBAGENT_DONE_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":3,\"type\":\"subagent.updated\",\"data\":{" ++
+    "\"session\":\"yw_b\",\"state\":\"done\",\"name\":\"tester\",\"role\":\"reviewer\"," ++
+    "\"model\":\"fake/gamma\"}}}\n";
+/// `session/items` of the run `yw_b`.
+const SUBAGENT_ITEMS =
+    "{\"items\":[" ++
+    "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"Run the tests\"}}," ++
+    "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"All tests pass.\"}}]}";
+const SUBAGENTS_RUNNING_GRID =
+    "Subagents (2)\n" ++
+    "Up/Down: move  Enter: transcript  Esc: close\n" ++
+    "▸ builder         worker · fake/beta          done      1m5s    $0.12\n" ++
+    "  tester          reviewer · fake/gamma       running   -\n";
+const SUBAGENTS_DONE_GRID =
+    "Subagents (2)\n" ++
+    "Up/Down: move  Enter: transcript  Esc: close\n" ++
+    "  builder         worker · fake/beta          done      1m5s    $0.12\n" ++
+    "▸ tester          reviewer · fake/gamma       done      -\n";
+const SUBAGENT_TRANSCRIPT_HEAD =
+    "Transcript · tester · read-only\n" ++
+    "PgUp/PgDn: scroll  Esc: back\n";
+
+test "tui subagents: 80x24 Ctrl+S lists runs, updates states, Enter shows a transcript" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+
+    try write_all(rig.pty.master, "\x13");
+    const list = try request(rig.peer, arena, .@"subagents/list");
+    try testing.expectEqualStrings(REQUEST_SESSION, list.params.object.get("session").?.string);
+    try respond(rig.peer, list.id, SUBAGENTS_LIST);
+    try rig.wait_for("Subagents (2)");
+    try testing.expectEqualStrings(SUBAGENTS_RUNNING_GRID, try rig.card_rows(0, 3));
+
+    // The drawer follows `subagent.updated`: the ended run shows as done.
+    try write_all(rig.pty.master, "\x1b[B");
+    try send(rig.peer, SUBAGENT_DONE_EVENT);
+    try rig.wait_gone("running");
+    try testing.expectEqualStrings(SUBAGENTS_DONE_GRID, try rig.card_rows(0, 3));
+
+    try write_all(rig.pty.master, "\r");
+    const items = try request(rig.peer, arena, .@"session/items");
+    try testing.expectEqualStrings("yw_b", items.params.object.get("session").?.string);
+    try respond(rig.peer, items.id, SUBAGENT_ITEMS);
+    try rig.wait_for("All tests pass.");
+    try testing.expectEqualStrings(SUBAGENT_TRANSCRIPT_HEAD, try rig.card_rows(0, 1));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Run the tests") != null);
+    // Read-only: typed text does not reach the editor.
+    try write_all(rig.pty.master, "zz");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.wait_for("Subagents (2)");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.wait_gone("Subagents (2)");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "zz") == null);
+    try rig.quit();
+}
+
+/// Agent messages in the large session of "tui diff".
+const DIFF_MESSAGES = 1500;
+/// A frame after one typed character on the large session: the changed cells only.
+const DIFF_FRAME_BYTES_MAX = 256;
+/// Rows 16 to 19 after the key: the last messages, the rule and the editor.
+const DIFF_GRID =
+    "Message 1498: the build passed and the tests ran.\n" ++
+    "Message 1499: the build passed and the tests ran.\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> x\n";
+
+/// Waits until the program writes nothing for `quiet_ms`; the bytes it wrote stay counted.
+fn settle(rig: *RequestRig, quiet_ms: i32) !void {
+    for (0..POLLS_MAX * 4) |_| {
+        var pfd = [1]c.pollfd{.{ .fd = rig.pty.master, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, quiet_ms) == 0) return;
+        rig.screen.pump(rig.pty.master, &rig.stream);
+        if (rig.tui.poll_end()) return error.TuiEnded;
+    }
+    return error.NeverQuiet;
+}
+
+test "tui diff: 80x24 a key on a large session writes only the changed cells" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    for (0..DIFF_MESSAGES) |index| {
+        var buffer: [512]u8 = undefined;
+        const line = try std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+                REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"item.completed\",\"data\":{{" ++
+                "\"id\":\"m{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Message {d:0>4}: the build passed and the tests ran.\"}}" ++
+                "}}}}}}\n",
+            .{ index + 2, index, index },
+        );
+        try send(rig.peer, line);
+    }
+    try rig.wait_for("Message 1499:");
+    try settle(&rig, 300);
+
+    const before = rig.screen.bytes_read;
+    try write_all(rig.pty.master, "x");
+    try rig.wait_for("> x");
+    try settle(&rig, 300);
+    const frame_bytes = rig.screen.bytes_read - before;
+    try testing.expectEqualStrings(DIFF_GRID, try rig.card_rows(16, 19));
+    try testing.expect(frame_bytes <= DIFF_FRAME_BYTES_MAX);
+    try write_all(rig.pty.master, "\x7f");
+    try rig.wait_gone("> x");
+    try rig.quit();
+}
+
+const START_LOADING_LINE = "Loading session…";
+/// The empty chat rows 1 to 17.
+const START_BLANK_ROWS = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+/// Rows 0 to 21 before the host answers the calls that load the session: the chat holds
+/// the loading line, and the editor is ready.
+const START_LOADING_GRID =
+    START_LOADING_LINE ++ "\n" ++
+    START_BLANK_ROWS ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+/// Rows 0 to 21 after the answers: the empty session.
+const START_READY_GRID =
+    "\n" ++
+    START_BLANK_ROWS ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui start: 80x24 the first frame shows before the host answers the session calls" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.connect();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    // The four calls go out at once; none waits for the reply of another.
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    const read = try request(rig.peer, arena, .@"session/read");
+    const settings = try request(rig.peer, arena, .@"settings/read");
+    const commands = try request(rig.peer, arena, .@"commands/list");
+    try rig.wait_for(START_LOADING_LINE);
+    try rig.wait_for(U1_HINT_LINE);
+    try testing.expectEqualStrings(START_LOADING_GRID, try rig.card_rows(0, 21));
+
+    // The editor takes keys while the session loads.
+    try write_all(rig.pty.master, "x");
+    try rig.wait_for("> x");
+    try write_all(rig.pty.master, "\x7f");
+    try rig.wait_gone("> x");
+
+    try respond(rig.peer, commands.id, U1_COMMANDS_LIST);
+    try respond(rig.peer, settings.id, REQUEST_SETTINGS);
+    try respond(rig.peer, read.id, try empty_read_json(arena, REQUEST_SESSION, "Asks"));
+    try respond(rig.peer, subscribe.id, try empty_snapshot_json(arena, REQUEST_SESSION, "Asks"));
+    try rig.wait_for("Asks");
+    try rig.wait_gone(START_LOADING_LINE);
+    try testing.expectEqualStrings(START_READY_GRID, try rig.card_rows(0, 21));
+    try rig.quit();
+}
+
+const RECONNECT_LOST_LINE = "Host link lost; reconnecting (try 1 of 5)";
+const RECONNECT_BACK_LINE = "Reconnected to the host";
+/// Rows 0 to 21 after the link is back and the replay sent the next event.
+const RECONNECT_GRID =
+    "Built after the reconnect.\n" ++
+    RECONNECT_BACK_LINE ++ "\n" ++
+    START_BLANK_ROWS[1..] ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows a notice" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena_state.allocator();
+
+    // The link ends; `deinit` still closes the old socket when the new one does not come.
+    try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+    try readable(rig.h.listener.socket.handle);
+    const peer = try rig.h.listener.accept(io);
+    rig.peer.close(io);
+    rig.peer = peer;
+    try rig.wait_for(RECONNECT_LOST_LINE);
+    try rig.initialize();
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    const params = subscribe.params.object;
+    try testing.expectEqualStrings(REQUEST_SESSION, params.get("session").?.string);
+    try testing.expectEqual(1, params.get("after_seq").?.integer);
+    try testing.expectEqualStrings("none", params.get("snapshot").?.string);
+    try respond(rig.peer, subscribe.id, "{\"last_seq\":1}");
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Built after the reconnect.\"}}}}\n",
+    );
+    try rig.wait_for("Built after the reconnect.");
+    try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
+    try rig.quit();
 }

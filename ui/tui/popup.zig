@@ -925,6 +925,7 @@ pub const HelpOverlay = struct {
         .{ .group = .editor, .keys = "Backspace / Delete", .description = "Erase character" },
         .{ .group = .editor, .keys = "Up / Down", .description = "Recall previous / next prompt" },
         .{ .group = .navigation, .keys = "PageUp / PageDown", .description = "Scroll transcript" },
+        .{ .group = .navigation, .keys = "Ctrl+T", .description = "Show or hide thinking" },
         .{
             .group = .navigation,
             .keys = "Esc",
@@ -951,6 +952,7 @@ pub const HelpOverlay = struct {
             .description = "Browse and resume a previous session",
         },
         .{ .group = .overlays, .keys = "F3", .description = "Toggle provider usage panel" },
+        .{ .group = .overlays, .keys = "Ctrl+S", .description = "Show subagents" },
         .{ .group = .session, .keys = "/new", .description = "Start a new session" },
         .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
         .{ .group = .session, .keys = "/quit", .description = "Exit ymir-tui" },

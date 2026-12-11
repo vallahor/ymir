@@ -7,6 +7,7 @@ const wire = client_file.wire;
 const usage_format = client_file.usage_format;
 const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
+const Subagents = @import("subagents.zig");
 const popup = @import("popup.zig");
 const cells = @import("cells.zig");
 const diff = @import("diff.zig");
@@ -17,6 +18,7 @@ const Writer = std.Io.Writer;
 const Color = cells.Color;
 const Style = cells.Style;
 const Screen = @This();
+const assert = std.debug.assert;
 
 const BODY_BYTES_MAX = 64 << 10;
 const CHAT_BYTES_MAX = 2 << 20;
@@ -30,7 +32,10 @@ const EXPANDED_LINES_MAX: usize = 200;
 const NESTED_CHILDREN_MAX: usize = 64;
 pub const KEY_HINT_LINE =
     "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
-const CLEAR = "\x1b[0m\x1b[2J";
+/// The chat line while the snapshot of the session has not come.
+const LOADING_LINE = "Loading session…";
+/// Chat lines laid out past the visible rows, so a small scroll finds them.
+const VIEW_MARGIN_LINES = 8;
 const RESET = "\x1b[0m";
 const SYNC_START = "\x1b[?2026h\x1b[?25l";
 const SYNC_END = "\x1b[?2026l";
@@ -45,7 +50,27 @@ const Key = struct {
         return key.part > before.part;
     }
 };
-const Line = struct { end: u32, key: Key };
+const Line = struct { end: u32, cells_end: u32, key: Key };
+
+/// A cell of a laid-out line, for the frame buffer.
+const LineCell = struct {
+    x: u16,
+    /// The grapheme in `Lines.cell_text`; length 0: a blank.
+    text_start: u32,
+    text_len: u8,
+    style: Style,
+    link: []const u8,
+};
+
+/// The chat lines that may still go to the scrollback, and so need a layout.
+const Spool = union(enum) {
+    /// None: an overlay or a popup is open.
+    off,
+    /// Nothing went yet: up to `SCROLLBACK_LINES_MAX` lines above the visible ones.
+    all,
+    /// The lines after this one.
+    after: Key,
+};
 
 const LinkSpan = struct {
     start: u32,
@@ -86,6 +111,9 @@ const Lines = struct {
     text_bytes: std.ArrayList(u8) = .empty,
     text_styles: std.ArrayList(Style) = .empty,
     text_links: std.ArrayList(LinkSpan) = .empty,
+    /// The cells of each line, for the frame buffer; `Line.cells_end` ends a line.
+    cells: std.ArrayList(LineCell) = .empty,
+    cell_text: std.ArrayList(u8) = .empty,
     method: cells.WidthMethod,
     depth: diff.Depth,
     palette: theme.Palette,
@@ -109,6 +137,49 @@ const Lines = struct {
             .depth = depth,
             .palette = palette,
         };
+    }
+
+    /// Empty again, for the layout of another part.
+    fn reset(lines: *Lines) void {
+        lines.output.clearRetainingCapacity();
+        lines.lines.clearRetainingCapacity();
+        lines.cells.clearRetainingCapacity();
+        lines.cell_text.clearRetainingCapacity();
+        lines.style = .{};
+        lines.active_link = "";
+        lines.column = 0;
+    }
+
+    fn record_blank(lines: *Lines, x: u16, style: Style) !void {
+        if (style.eql(.{}) and lines.active_link.len == 0) return;
+        try lines.cells.append(lines.output.allocator, .{
+            .x = x,
+            .text_start = 0,
+            .text_len = 0,
+            .style = style,
+            .link = lines.active_link,
+        });
+    }
+
+    fn record_grapheme(lines: *Lines, x: u16, grapheme: *const cells.Grapheme, style: Style) !void {
+        if (grapheme.width == 0) return;
+        const space = grapheme.codepoints == 1 and grapheme.first == ' ';
+        if (grapheme.too_long or space) {
+            for (0..grapheme.width) |offset| {
+                try lines.record_blank(x + @as(u16, @intCast(offset)), style);
+            }
+            return;
+        }
+        const arena = lines.output.allocator;
+        const start: u32 = @intCast(lines.cell_text.items.len);
+        try lines.cell_text.appendSlice(arena, grapheme.slice());
+        try lines.cells.append(arena, .{
+            .x = x,
+            .text_start = start,
+            .text_len = @intCast(grapheme.slice().len),
+            .style = style,
+            .link = lines.active_link,
+        });
     }
 
     fn s_normal(lines: *const Lines) Style {
@@ -156,6 +227,7 @@ const Lines = struct {
         }
         try lines.lines.append(lines.output.allocator, .{
             .end = @intCast(w.end),
+            .cells_end = @intCast(lines.cells.items.len),
             .key = lines.key,
         });
         lines.key.part += 1;
@@ -174,6 +246,9 @@ const Lines = struct {
         if (limit == 0) return;
         try lines.apply_style(style);
         try lines.output.writer.splatByteAll(' ', limit);
+        for (0..limit) |offset| {
+            try lines.record_blank(lines.column + @as(u16, @intCast(offset)), style);
+        }
         lines.column += limit;
     }
 
@@ -181,7 +256,13 @@ const Lines = struct {
         const limit = @min(count, lines.width -| lines.column);
         if (limit == 0) return;
         try lines.apply_style(style);
-        for (0..limit) |_| try lines.output.writer.writeAll(glyph);
+        var segmenter: cells.Segmenter = .{ .text = glyph, .method = lines.method };
+        const grapheme = segmenter.next() orelse return;
+        assert(grapheme.width == 1);
+        for (0..limit) |offset| {
+            try lines.output.writer.writeAll(glyph);
+            try lines.record_grapheme(lines.column + @as(u16, @intCast(offset)), &grapheme, style);
+        }
         lines.column += limit;
     }
 
@@ -258,6 +339,7 @@ const Lines = struct {
         } else {
             try w.writeAll(grapheme.slice());
         }
+        try lines.record_grapheme(lines.column, grapheme, style);
         lines.column += grapheme.width;
     }
 
@@ -313,8 +395,8 @@ const Lines = struct {
         wrap_prefix_style: Style,
         wrap_bg: Color,
     ) !void {
-        std.debug.assert(indent <= lines.width);
-        std.debug.assert(text.styles.len == 0 or text.styles.len == text.bytes.len);
+        assert(indent <= lines.width);
+        assert(text.styles.len == 0 or text.styles.len == text.bytes.len);
         var end: usize = 0;
         for (0..text.bytes.len) |_| {
             const rest = text.bytes[end..];
@@ -464,32 +546,74 @@ fn row_bytes(row: timeline.RowView) usize {
     return @min(row.body.len, BODY_BYTES_MAX) + @min(row.extra.len, BODY_BYTES_MAX) + 512;
 }
 
-fn layout_chat(lines: *Lines, app: *const App, now_s: i64) !u32 {
-    const count = app.timeline.row_count();
+/// A tool call drawn inside its parent's card.
+fn nested_child(row: timeline.RowView, first: u32) bool {
+    if (row.kind != .tool_call or row.detail != .tool) return false;
+    const parent_index = row.detail.tool.parent.get() orelse return false;
+    return parent_index >= first;
+}
+
+/// Lays out the last rows: `lines_wanted` lines at least, and the lines `spool` may still
+/// send to the scrollback. Returns the first row that may still change.
+fn layout_chat(
+    lines: *Lines,
+    app: *const App,
+    now_s: i64,
+    lines_wanted: u32,
+    spool_from: Spool,
+) !u32 {
+    const source = app.chat_timeline();
+    const count = source.row_count();
     var first = count;
     var bytes: usize = 0;
     for (0..@min(count, CHAT_ITEMS_MAX)) |_| {
-        bytes += row_bytes(app.timeline.row(first - 1));
+        bytes += row_bytes(source.row(first - 1));
         if (bytes > CHAT_BYTES_MAX) break;
         first -= 1;
     }
     var stable_end = count;
-    const now_ms = now_s * 1000;
     for (first..count) |index| {
-        const row = app.timeline.row(@intCast(index));
+        const row = source.row(@intCast(index));
         if (row.state == .running or row.state == .pending) {
             stable_end = @min(stable_end, row.index);
         }
-        if (row.kind == .tool_call and row.detail == .tool) {
-            if (row.detail.tool.parent.get()) |parent_idx| {
-                if (parent_idx >= first) continue;
-            }
+    }
+    const now_ms = now_s * 1000;
+    // Measure the rows from the end: the rows above the start would not show.
+    const gpa = lines.output.allocator;
+    var measure = Lines.init(gpa, lines.width, lines.method, lines.depth, lines.palette);
+    const lines_max = lines_wanted + SCROLLBACK_LINES_MAX;
+    var start = count;
+    var measured: u32 = 0;
+    while (start > first) {
+        if (measured >= lines_wanted) {
+            const more = switch (spool_from) {
+                .off => false,
+                .all => measured < lines_max,
+                .after => |key| measured < lines_max and start - 1 >= key.item,
+            };
+            if (!more) break;
         }
+        start -= 1;
+        const row = source.row(start);
+        if (nested_child(row, first)) continue;
+        measure.reset();
+        try draw_row(&measure, app, row, first, count, now_ms);
+        measured += @intCast(measure.lines.items.len);
+    }
+    for (start..count) |index| {
+        const row = source.row(@intCast(index));
+        if (nested_child(row, first)) continue;
         lines.key = .{ .item = row.index, .part = 0 };
         try draw_row(lines, app, row, first, count, now_ms);
     }
-    if (app.notice().len > 0) {
+    if (app.loading_session()) {
         lines.key = .{ .item = count, .part = 0 };
+        try lines.put(LOADING_LINE, lines.s_dim(), false);
+        try lines.newline();
+    }
+    if (app.notice().len > 0) {
+        lines.key = .{ .item = count, .part = 1 };
         try lines.put(app.notice(), lines.s_dim(), false);
         try lines.newline();
     }
@@ -516,11 +640,37 @@ fn draw_row(
         },
         .tool_call => try draw_tool_card(lines, app, row, body, first, count, now_ms),
         .command => try draw_command_card(lines, app, row, body),
+        .reasoning => try draw_reasoning(lines, body, app.thinking_shown),
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
             try draw_notice_card(lines, row, body);
         },
         else => return,
+    }
+}
+
+/// A thinking row: muted and dim. Collapsed, it is one line with the first line of the text;
+/// Ctrl+T shows the whole text of every thinking row.
+fn draw_reasoning(lines: *Lines, body: []const u8, shown: bool) !void {
+    const text = std.mem.trim(u8, body, " \t\r\n");
+    if (text.len == 0) return;
+    const style = lines.s_dim();
+    if (!shown) {
+        const first_end = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        try lines.put("▸ Thinking · ", style, false);
+        try lines.put(std.mem.trimEnd(u8, text[0..first_end], "\r"), style, false);
+        try lines.newline();
+        return;
+    }
+    try lines.put("▾ Thinking", style, false);
+    try lines.newline();
+    const indent: u16 = if (lines.width > 4) 2 else 0;
+    var source = std.mem.splitScalar(u8, text, '\n');
+    for (0..text.len + 1) |_| {
+        const line = std.mem.trimEnd(u8, source.next() orelse break, "\r");
+        try lines.put_spaces(indent, .{});
+        if (line.len > 0) try lines.put_words(.{ .bytes = line, .plain = style }, indent);
+        try lines.newline();
     }
 }
 
@@ -1006,7 +1156,7 @@ fn draw_codemode_card(
     const self_index = timeline.RowIndex.of(row.index);
     for (first..count) |idx| {
         if (idx == row.index) continue;
-        const candidate = app.timeline.row(@intCast(idx));
+        const candidate = app.chat_timeline().row(@intCast(idx));
         if (candidate.kind != .tool_call or candidate.detail != .tool) continue;
         if (candidate.detail.tool.parent != self_index) continue;
         if (child_count < NESTED_CHILDREN_MAX) {
@@ -1073,7 +1223,7 @@ fn draw_codemode_card(
     // Do not repeat a single child's command text when collapsed; Ctrl+O reveals the Lua wrapper.
     const skip_dup_script = blk: {
         if (app.tools_expanded or child_count != 1 or script.len == 0) break :blk false;
-        const only = app.timeline.row(children[0]);
+        const only = app.chat_timeline().row(children[0]);
         const end = std.mem.findAny(u8, only.subject, "\r\n") orelse only.subject.len;
         const subj = only.subject[0..end];
         break :blk subj.len > 0 and std.mem.find(u8, script, subj) != null;
@@ -1093,7 +1243,7 @@ fn draw_codemode_card(
     // Nested child calls rendered as a tree under the codemode card.
     var any_child_patch = false;
     for (children[0..child_count], 0..) |c_idx, i| {
-        const child = app.timeline.row(c_idx);
+        const child = app.chat_timeline().row(c_idx);
         const c_tool = child.detail.tool;
         const is_last = i + 1 == child_count;
         const conn_style: Style = .{ .fg = lines.palette.border_focus, .bg = bg };
@@ -1914,6 +2064,121 @@ fn layout_help(lines: *Lines, app: *App, height: u16) !void {
     }
 }
 
+/// Column where each field of a subagent row starts.
+const SUBAGENT_WHO_COLUMN = 18;
+const SUBAGENT_STATE_COLUMN = 46;
+const SUBAGENT_ELAPSED_COLUMN = 56;
+const SUBAGENT_COST_COLUMN = 64;
+
+fn layout_subagents(lines: *Lines, app: *const App, height: u16, now_ms: i64) !void {
+    const drawer = &app.subagents;
+    var title_buffer: [32]u8 = undefined;
+    const title =
+        std.mem.print(&title_buffer, "Subagents ({d})", .{drawer.count}) catch "Subagents";
+    try lines.put(title, lines.s_bold(), false);
+    try lines.newline();
+    try lines.put("Up/Down: move  Enter: transcript  Esc: close", lines.s_dim(), false);
+    try lines.newline();
+    const page: u32 = height -| 3;
+    if (drawer.count == 0) {
+        try lines.put("No subagents in this session.", lines.s_dim(), false);
+        try lines.newline();
+    }
+    const first: u32 = if (drawer.choice >= page) drawer.choice + 1 - page else 0;
+    const end: u32 = @min(drawer.count, first + page);
+    for (drawer.list()[first..end], first..) |*entry, index| {
+        const selected = index == drawer.choice;
+        const name_style = if (selected) lines.s_bold() else lines.s_normal();
+        try lines.put(if (selected) "▸ " else "  ", .{ .fg = lines.palette.accent }, false);
+        try put_clipped(lines, entry.name(), name_style, SUBAGENT_WHO_COLUMN - 1);
+        try pad_to(lines, SUBAGENT_WHO_COLUMN);
+        const who_style = lines.s_normal();
+        if (entry.role().len > 0) {
+            try put_clipped(lines, entry.role(), who_style, SUBAGENT_STATE_COLUMN - 1);
+            if (entry.model().len > 0) {
+                try put_clipped(lines, " · ", who_style, SUBAGENT_STATE_COLUMN - 1);
+            }
+        }
+        try put_clipped(lines, entry.model(), who_style, SUBAGENT_STATE_COLUMN - 1);
+        try pad_to(lines, SUBAGENT_STATE_COLUMN);
+        try put_clipped(
+            lines,
+            if (entry.state) |state| @tagName(state) else "unknown",
+            .{ .fg = subagent_state_color(lines.palette, entry.state) },
+            SUBAGENT_ELAPSED_COLUMN - 1,
+        );
+        try pad_to(lines, SUBAGENT_ELAPSED_COLUMN);
+        var elapsed_buffer: [24]u8 = undefined;
+        try lines.put(subagent_elapsed(&elapsed_buffer, entry, now_ms), lines.s_dim(), false);
+        if (entry.cost) |cost| {
+            try pad_to(lines, SUBAGENT_COST_COLUMN);
+            var cost_buffer: [32]u8 = undefined;
+            const text = std.mem.print(&cost_buffer, "${d:.2}", .{cost}) catch "$?";
+            try lines.put(text, lines.s_normal(), false);
+        }
+        try lines.newline();
+    }
+    if (drawer.left_out > 0) {
+        var more_buffer: [48]u8 = undefined;
+        const more =
+            std.mem.print(&more_buffer, "… {d} more not shown", .{drawer.left_out}) catch "";
+        try lines.put(more, lines.s_dim(), false);
+        try lines.newline();
+    }
+    if (app.notice().len > 0) {
+        try lines.put(app.notice(), lines.s_dim(), false);
+        try lines.newline();
+    }
+}
+
+fn layout_transcript_head(lines: *Lines, app: *const App) !void {
+    const drawer = &app.subagents;
+    assert(drawer.view == .transcript);
+    assert(drawer.shown < drawer.count);
+    try lines.put("Transcript · ", lines.s_bold(), false);
+    try lines.put(drawer.list()[drawer.shown].name(), lines.s_bold(), false);
+    try lines.put(" · read-only", lines.s_dim(), false);
+    try lines.newline();
+    try lines.put("PgUp/PgDn: scroll  Esc: back", lines.s_dim(), false);
+    try lines.newline();
+}
+
+fn subagent_state_color(pal: theme.Palette, state: ?Subagents.State) Color {
+    const known = state orelse return pal.muted;
+    return switch (known) {
+        .queued, .running, .sleeping => pal.warning,
+        .done => pal.success,
+        .failed, .died => pal.danger,
+        .cancelled => pal.muted,
+    };
+}
+
+/// "-" when the start is unknown; an ended run stops at its end time.
+fn subagent_elapsed(buffer: *[24]u8, entry: *const Subagents.Entry, now_ms: i64) []const u8 {
+    if (entry.started_ms <= 0) return "-";
+    const ended = if (entry.state) |state| state.ended() else false;
+    const end_ms = if (entry.ended_ms > 0) entry.ended_ms else if (ended) return "-" else now_ms;
+    const text = format_duration(buffer, end_ms - entry.started_ms, 0, .completed, now_ms);
+    return if (text.len == 0) "-" else text;
+}
+
+/// Spaces up to `column`; one space when the text reached it.
+fn pad_to(lines: *Lines, column: u16) !void {
+    const count: u16 = if (lines.column < column) column - lines.column else 1;
+    try lines.put_spaces(count, .{});
+}
+
+/// Puts the graphemes of `text` that end before `end_column`.
+fn put_clipped(lines: *Lines, text: []const u8, style: Style, end_column: u16) !void {
+    const limit = @min(end_column, lines.width);
+    var segmenter: cells.Segmenter = .{ .text = text, .method = lines.method };
+    for (0..text.len) |_| {
+        const grapheme = segmenter.next() orelse break;
+        if (lines.column + grapheme.width > limit) break;
+        try lines.put_grapheme(&grapheme, style);
+    }
+}
+
 const UsageError = std.mem.Allocator.Error || Writer.Error;
 
 fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
@@ -2121,10 +2386,11 @@ fn spool(
     height: u16,
     tail_start: usize,
     stable_end: u32,
-) tty.Error!void {
+) tty.Error!u32 {
     // Explicit LF on the primary screen enters real scrollback on terminals which do not
     // save lines displaced by CSI S. Never spool a still-changing assistant or tool row.
     const first = tail_start -| SCROLLBACK_LINES_MAX;
+    var spooled: u32 = 0;
     for (first..tail_start) |index| {
         const line = chat.lines.items[index];
         if (line.key.item >= stable_end) break;
@@ -2135,21 +2401,31 @@ fn spool(
         try at(terminal, height - 1, 0);
         try terminal.write("\r\n");
         screen.exported = line.key;
+        spooled += 1;
     }
+    return spooled;
 }
 
+/// Lays out the frame in `back`, then writes the cells that differ from `front` (all of them
+/// after `clear`) and swaps the buffers: `front` holds what the terminal shows.
 pub fn draw(
     screen: *Screen,
     arena: Allocator,
     terminal: *tty.Tty,
     app: *App,
-    size: tty.CellSize,
+    front: *cells.Buffer,
+    back: *cells.Buffer,
+    clear: bool,
     method: cells.WidthMethod,
     depth: diff.Depth,
     now_s: i64,
 ) !void {
-    const width = @max(1, @min(size.columns, cells.COLS_MAX));
-    const height = @max(1, @min(size.rows, cells.ROWS_MAX));
+    assert(front.cols == back.cols);
+    assert(front.rows == back.rows);
+    if (front.cols == 0 or front.rows == 0) return;
+    back.clear();
+    const width = front.cols;
+    const height = front.rows;
     const pal = theme.palette(app.theme_preset);
     var chat = Lines.init(arena, width - 1, method, depth, pal);
     var prompt = Lines.init(arena, width, method, depth, pal);
@@ -2174,7 +2450,7 @@ pub fn draw(
     var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_rows: u16 = 0;
     const overlay_open = app.setting != null or app.status.usage.shown or
-        app.resume_picker.open or app.help_overlay.open;
+        app.resume_picker.open or app.help_overlay.open or app.subagents.open;
     const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
@@ -2201,59 +2477,97 @@ pub fn draw(
     if (app.status.usage.shown) {
         chat.width = width;
         try layout_usage(&chat, &app.status.usage);
-        try terminal.write(CLEAR);
-        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.help_overlay.open) {
         chat.width = width;
         try layout_help(&chat, app, text_rows);
-        try terminal.write(CLEAR);
-        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.subagents.open) {
+        chat.width = width;
+        switch (app.subagents.view) {
+            .list => {
+                try layout_subagents(&chat, app, text_rows, now_s * 1000);
+                paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+            },
+            .transcript => {
+                var head = Lines.init(arena, width, method, depth, pal);
+                try layout_transcript_head(&head, app);
+                const head_rows: u16 = @intCast(@min(head.lines.items.len, text_rows));
+                paint_lines(back, &head, 0, head_rows, 0);
+                const body_rows = text_rows - head_rows;
+                app.page_rows = @max(1, body_rows);
+                const drawer = &app.subagents;
+                const wanted: u32 = body_rows + @as(u32, drawer.scroll) + VIEW_MARGIN_LINES;
+                _ = try layout_chat(&chat, app, now_s, wanted, .off);
+                const count = chat.lines.items.len;
+                drawer.scroll = @intCast(@min(drawer.scroll, count -| body_rows));
+                const end = count - drawer.scroll;
+                paint_lines(back, &chat, end -| body_rows, end, head_rows);
+            },
+        }
     } else if (app.resume_picker.open) {
         chat.width = width;
         try layout_resume(&chat, app, text_rows, now_s);
-        try terminal.write(CLEAR);
-        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.setting) |setting| {
         try layout_settings(&chat, app, setting, text_rows);
         if (app.notice().len > 0) {
             try chat.put(app.notice(), chat.s_dim(), false);
             try chat.newline();
         }
-        try terminal.write(CLEAR);
-        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else {
-        const stable_end = try layout_chat(&chat, app, now_s);
+        const spool_from: Spool = if (popup_rows > 0)
+            .off
+        else if (screen.exported) |key|
+            .{ .after = key }
+        else
+            .all;
+        const wanted: u32 = chat_rows + @as(u32, @intCast(app.page_offset)) + VIEW_MARGIN_LINES;
+        const stable_end = try layout_chat(&chat, app, now_s, wanted, spool_from);
         const count = chat.lines.items.len;
         if (popup_rows == 0) {
-            try screen.spool(terminal, &chat, height, count -| area_above_prompt, stable_end);
+            const tail_start = count -| area_above_prompt;
+            const spooled = try screen.spool(terminal, &chat, height, tail_start, stable_end);
+            // Each spooled line scrolled the terminal up by one row.
+            front.scroll_up(spooled);
         }
-        try terminal.write(CLEAR);
         const tail_start = count -| chat_rows;
         app.page_offset = @intCast(@min(app.page_offset, tail_start));
         const end = count - app.page_offset;
-        try draw_lines(terminal, &chat, end -| chat_rows, end, 0);
+        paint_lines(back, &chat, end -| chat_rows, end, 0);
         if (popup_rows > 0) {
-            try draw_lines(terminal, &cmd_lines, 0, popup_rows, chat_rows);
+            paint_lines(back, &cmd_lines, 0, popup_rows, chat_rows);
         }
         if (frame_rows == 2) {
             const focused = !app.command_popup.open and card == null;
             const overflow = prompt.lines.items.len -| PROMPT_ROWS_MAX;
             var top_rule = Lines.init(arena, width, method, depth, pal);
             try layout_editor_rule(&top_rule, focused, app.busy, overflow);
-            try draw_lines(terminal, &top_rule, 0, 1, frame_top_row);
+            paint_lines(back, &top_rule, 0, 1, frame_top_row);
             var bottom_rule = Lines.init(arena, width, method, depth, pal);
             try layout_editor_rule(&bottom_rule, focused, false, 0);
-            try draw_lines(terminal, &bottom_rule, 0, 1, frame_bottom_row);
+            paint_lines(back, &bottom_rule, 0, 1, frame_bottom_row);
         }
-        try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
+        paint_lines(back, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
         if (hint_rows > 0) {
             var hint = Lines.init(arena, width, method, depth, pal);
             try hint.put(KEY_HINT_LINE, hint.s_dim(), false);
             try hint.newline();
-            try draw_lines(terminal, &hint, 0, 1, hint_row);
+            paint_lines(back, &hint, 0, 1, hint_row);
         }
     }
-    try draw_lines(terminal, &status, 0, status_rows, text_rows);
+    paint_lines(back, &status, 0, status_rows, text_rows);
+    if (clear) front.clear();
+    var out: Writer.Allocating = .init(arena);
+    _ = try diff.diff(front, back, &out.writer, .{
+        .depth = depth,
+        .method = method,
+        .clear = clear,
+        .sync = false,
+    });
+    try terminal.write(out.written());
+    std.mem.swap(cells.Buffer, front, back);
     const show_cursor = !overlay_open and card == null and prompt_rows > 0;
     if (card_cursor) |position| {
         if (position.y < popup_rows) {
@@ -2268,16 +2582,24 @@ pub fn draw(
     try terminal.flush();
 }
 
-fn draw_lines(
-    terminal: *tty.Tty,
-    lines: *const Lines,
-    first: usize,
-    end: usize,
-    row: u16,
-) tty.Error!void {
+/// Puts the lines `first` to `end` in `back` from `row` down; rows past the screen clip.
+fn paint_lines(back: *cells.Buffer, lines: *const Lines, first: usize, end: usize, row: u16) void {
     for (first..end, 0..) |index, offset| {
-        try at(terminal, row + @as(u16, @intCast(offset)), 0);
-        try terminal.write(lines.row_text(index));
+        const y: i32 = @as(i32, row) + @as(i32, @intCast(offset));
+        const cells_first = if (index > 0) lines.lines.items[index - 1].cells_end else 0;
+        const line_cells = lines.cells.items[cells_first..lines.lines.items[index].cells_end];
+        for (line_cells) |cell| {
+            var style = cell.style;
+            style.link = back.add_link(cell.link);
+            if (cell.text_len == 0) {
+                back.put(cell.x, y, .blank, 1, style);
+                continue;
+            }
+            const bytes = lines.cell_text.items[cell.text_start..][0..cell.text_len];
+            var segmenter: cells.Segmenter = .{ .text = bytes, .method = lines.method };
+            const grapheme = segmenter.next() orelse continue;
+            back.put_grapheme(cell.x, y, &grapheme, style);
+        }
     }
 }
 
