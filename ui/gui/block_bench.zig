@@ -88,6 +88,8 @@ const Bench = struct {
     commands: std.ArrayList(Command) = .empty,
     /// The state folder that Storage measures; null outside the Storage case.
     state_dir: ?Io.Dir = null,
+    /// The digest of the last frame's commands: the same drawing gives the same digest.
+    digest: u64 = 0,
 
     /// One frame of the app loop: the host lines, the draw with `images` over the app, the
     /// image loads and the Storage sizes, as main.zig `app_loop` orders them.
@@ -116,6 +118,7 @@ const Bench = struct {
             .events = renderer.events(),
             .now_ms = renderer.now_ms(),
         });
+        bench.digest = digest_of(&frame_value);
         if (images.len > 0) {
             bench.commands.clearRetainingCapacity();
             try bench.commands.appendSlice(bench.gpa, frame_value.commands);
@@ -198,9 +201,13 @@ pub fn main(init: std.process.Init) !u8 {
     _ = try bench.frame(null, &.{});
 
     var json_bytes: usize = 0;
+    var digests: [3]u64 = undefined;
     const open = try open_session(&bench, folder_path, &json_bytes);
+    digests[0] = bench.digest;
     const images = try show_images(&bench, folder, folder_path);
+    digests[1] = bench.digest;
     const storage = try open_storage(&bench, folder);
+    digests[2] = bench.digest;
 
     try out.print("bench_block open_items={d} snapshot_mib={d:.1} images={d}x{d}x{d}" ++
         " storage_entries={d} storage_depth={d}\n", .{
@@ -216,8 +223,29 @@ pub fn main(init: std.process.Init) !u8 {
     try images.load.print(out, "images_new");
     try images.again.print(out, "images_evicted");
     try storage.print(out, "storage_open");
+    try out.print("last_frame_digest open={x} images={x} storage={x}\n", .{
+        digests[0],
+        digests[1],
+        digests[2],
+    });
     try out.flush();
     return 0;
+}
+
+/// The boxes, layers, kinds and texts of `frame`'s commands.
+fn digest_of(frame: *const ymui.Frame) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    for (frame.commands) |command| {
+        const box = [4]f32{ command.box.x, command.box.y, command.box.width, command.box.height };
+        hasher.update(std.mem.asBytes(&box));
+        hasher.update(std.mem.asBytes(&command.z));
+        hasher.update(@tagName(command.kind));
+        switch (command.kind) {
+            .text => |text| hasher.update(frame.bytes(text.text)),
+            else => {},
+        }
+    }
+    return hasher.final();
 }
 
 /// The nanoseconds since `start`; `start` moves to now.
