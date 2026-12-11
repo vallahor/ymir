@@ -3002,22 +3002,30 @@ fn raw_read_lines(ev: *Eval, table: TableId) LuaFailure!void {
     if (value.raw_get_str(&ev.o, table, "lines").kind != .nil) return;
     const content = value.raw_get_str(&ev.o, table, "content");
     if (content.kind != .string) return;
-    const bytes = try ev.arena.dupe(u8, value.as_str(&ev.o, content));
+    const list = try line_list(ev, try ev.arena.dupe(u8, value.as_str(&ev.o, content)));
+    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(list.table));
+    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
+    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(list.count));
+    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(list.count));
+}
+
+const LineList = struct { table: TableId, count: u32 };
+
+/// The lines of `bytes` as a list, without their line ends. `bytes` is outside the engine's
+/// byte store: the store can move while the lines go into it.
+fn line_list(ev: *Eval, bytes: []const u8) LuaFailure!LineList {
     const lines = try value.new_table(&ev.o, ev.arena, 0, .array);
     var rest = bytes;
-    var index: u32 = 0;
+    var count: u32 = 0;
     while (rest.len != 0) {
         const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
         const text = std.mem.trimEnd(u8, rest[0..end], "\r");
-        index += 1;
+        count += 1;
         const line = try value.str_copy(&ev.o, ev.arena, text);
-        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(index), line);
+        try value.raw_set(&ev.o, ev.arena, lines, value.int_value(count), line);
         rest = if (end == rest.len) "" else rest[end + 1 ..];
     }
-    try value.raw_set_str(&ev.o, ev.arena, table, "lines", value.table_value(lines));
-    try value.raw_set_str(&ev.o, ev.arena, table, "first", value.int_value(1));
-    try value.raw_set_str(&ev.o, ev.arena, table, "last", value.int_value(index));
-    try value.raw_set_str(&ev.o, ev.arena, table, "total", value.int_value(index));
+    return .{ .table = lines, .count = count };
 }
 
 /// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
@@ -8641,7 +8649,15 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_val(ev, et, "total", value.int_value(@intCast(entry.total)));
         try set_val(ev, et, "truncated", value.bool_value(entry.truncated));
         switch (entry.payload) {
-            .text => |s| try set_str(ev, et, "content", s),
+            .text => |s| {
+                try set_str(ev, et, "content", s);
+                // A whole file has the line list of the paged form too; s:lines() of the
+                // plain result still gives the iterator.
+                if (res.mode == .whole) {
+                    const list = try line_list(ev, s);
+                    try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
+                }
+            },
             .lines => |ls| {
                 const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                 for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
@@ -8683,7 +8699,11 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
             try set_val(ev, out, "last", value.int_value(@intCast(entry.last)));
             try set_val(ev, out, "total", value.int_value(@intCast(entry.total)));
             switch (entry.payload) {
-                .text => |s| try set_str(ev, out, "content", s),
+                .text => |s| {
+                    try set_str(ev, out, "content", s);
+                    const lines = value.raw_get_str(&ev.o, et, "lines");
+                    if (lines.kind != .nil) try set_val(ev, out, "lines", lines);
+                },
                 .lines => try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines")),
                 .json_value => {
                     const dv = value.raw_get_str(&ev.o, et, "data");

@@ -1339,6 +1339,28 @@ test "codemode reference: native tool fields" {
     try testing.expectEqualStrings("beta", try project.read("b.txt"));
 }
 
+test "codemode reference: a structured whole read has the documented fields" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\nbeta\ngamma\n");
+    try project.start_with(.{ .outcome = .empty }, null, null);
+    defer project.session.deinit();
+    const code =
+        \\local t = read({path='a.txt', whole=true},{structured=true})
+        \\assert(t.path == 'a.txt' and t.first == 1 and t.last == 3 and t.total == 3)
+        \\assert(type(t.lines) == 'table', 'lines is ' .. type(t.lines))
+        \\assert(#t.lines == 3 and t.lines[1] == 'alpha' and t.lines[3] == 'gamma')
+        \\assert(t.content == 'alpha\nbeta\ngamma\n')
+        \\local s, n = read{path='a.txt', whole=true}, 0
+        \\for line in s:lines() do n = n + 1 end
+        \\assert(n == 3 and s.lines[2] == 'beta')
+        \\return 'whole fields'
+    ;
+    const result = try project.run("whole-fields", code, true);
+    try reference_success(result, "whole fields");
+}
+
 // reference: src/agent_core/codemode_navigation_test.odin:167
 test "codemode reference: missing read recovery and lock" {
     var project: ReferenceProject = undefined;
