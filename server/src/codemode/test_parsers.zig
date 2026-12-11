@@ -518,24 +518,36 @@ pub fn has_zig_build_counts(text: []const u8) bool {
 /// The bytes of a Zig failure's message: its lines before the first frame.
 const ZIG_MESSAGE_MAX: usize = 600;
 
-/// `zig build test` and `zig test`: an "error: 'MODULE.test.NAME' failed:" block is a failure
-/// with its message and its stack frames (the standard library's are left out); its place is
-/// the frame of the test function. A compile error is a "build" failure. The counts come from
-/// the "Build Summary" line or from zig test's "N passed; M skipped; K failed." line; a run that
-/// printed none and no failure passed with no count.
+/// `zig build test` and `zig test`: an "error: 'MODULE.test.NAME' failed:" block of the build
+/// runner, or a "N/M MODULE.test.NAME...FAIL (ERROR)" line of the plain test runner (a test binary
+/// run without the build runner, as tools/test_impact.zig runs a filtered one), is a failure with
+/// its message and its stack frames (the standard library's are left out); its place is the
+/// frame of the test function. A compile error is a "build" failure. The counts come from the
+/// "Build Summary" line and from each binary's "N passed; M skipped; K failed." or "All N tests
+/// passed." line, summed; a run that printed none and no failure passed with no count.
 pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var r: Report = .{};
     var failures: std.ArrayList(Failure) = .empty;
     var frames: std.ArrayList(Frame) = .empty;
     var message: std.ArrayList(u8) = .empty;
-    var open = false;
+    // The failure whose following lines are its message and frames, by the runner that printed
+    // it: the build runner indents them, the plain runner does not.
+    var open: enum { none, build_runner, plain_runner } = .none;
     // The open failure showed a frame: its message lines are over.
     var framed = false;
     var counted = false;
+    // The plain runner's test whose result line has not come yet: its output is the message.
+    var running: ?ZigPlain = null;
     var listed: std.ArrayList(test_report.Passed) = .empty;
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
-        if (open and (starts(s, " ") or starts(s, "\t"))) {
+        const block = switch (open) {
+            .none => false,
+            .build_runner => starts(s, " ") or starts(s, "\t"),
+            // The plain runner's frames, each with its indented source line and caret line.
+            .plain_runner => starts(s, " ") or starts(s, "\t") or zig_frame(trim(s)) != null,
+        };
+        if (block) {
             const t = trim(s);
             const f = &failures.items[failures.items.len - 1];
             if (zig_frame(t)) |frame| {
@@ -548,38 +560,57 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
                     frame.path,
                 ) and frames.items.len < test_report.FRAMES_MAX) try frames.append(arena, frame);
                 f.frames = frames.items;
-            } else if (!framed and t.len > 0 and message.items.len < ZIG_MESSAGE_MAX) {
-                if (message.items.len > 0) try message.append(arena, ' ');
-                try message.appendSlice(arena, utf8_cut(t, ZIG_MESSAGE_MAX - message.items.len));
+            } else if (open == .build_runner and !framed) {
+                try add_message(arena, &message, t);
                 f.message = message.items;
             }
             continue;
         }
-        open = false;
+        open = .none;
+        // The plain runner's step: a test's result line, or the next line of the running test.
+        var step: ?ZigResult = null;
+        if (zig_plain(s)) |plain| {
+            message = .empty;
+            running = plain;
+            step = plain.result;
+        } else if (zig_counts(s)) |counts| {
+            counted = true;
+            r.passed +|= counts.passed;
+            r.failed +|= counts.failed;
+            r.skipped +|= counts.skipped;
+            continue;
+        } else if (running != null) {
+            step = zig_result(s) orelse .{ .output = s };
+        }
+        if (step) |result| {
+            const plain = running.?;
+            switch (result) {
+                .output => |line| try add_message(arena, &message, trim(line)),
+                .ok => {
+                    running = null;
+                    try list_zig_pass(arena, &listed, plain.full);
+                    r.listed = listed.items;
+                },
+                .skip => running = null,
+                .fail => |err| {
+                    running = null;
+                    if (try add_plain_failure(arena, &failures, plain, message.items, err)) {
+                        frames = .empty;
+                        framed = false;
+                        open = .plain_runner;
+                    }
+                },
+            }
+            continue;
+        }
         if (zig_failed(s)) |full| {
             if (failures.items.len >= ITEMS_MAX) continue;
-            const cut = std.mem.find(u8, full, ".test.");
-            try failures.append(arena, .{
-                .name = if (cut) |c| full[c + ".test.".len ..] else full,
-                .pkg = if (cut) |c| full[0..c] else "",
-                .log_excerpt = s,
-            });
+            try failures.append(arena, zig_failure(full, s));
             // Each failure gets its own lists.
             frames = .empty;
             message = .empty;
-            open = true;
+            open = .build_runner;
             framed = false;
-            continue;
-        }
-        if (zig_pass(s)) |pass| {
-            try test_report.list_pass(arena, &listed, pass);
-            r.listed = listed.items;
-        }
-        if (zig_counts(s)) |counts| {
-            counted = true;
-            r.passed = counts.passed;
-            r.failed = counts.failed;
-            r.skipped = counts.skipped;
             continue;
         }
         const d = test_report.parse_line(s) orelse continue;
@@ -608,16 +639,89 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
     return r;
 }
 
-/// The explicit success line from zig test, such as "1/2 pkg.test.name...OK".
-fn zig_pass(s: []const u8) ?test_report.Passed {
-    if (!ends(s, "...OK")) return null;
-    const count, const full = std.mem.cutScalar(u8, s[0 .. s.len - "...OK".len], ' ') orelse
-        return null;
+/// What the plain test runner printed for a test after its "N/M FULL..." start.
+const ZigResult = union(enum) {
+    ok,
+    skip,
+    /// "FAIL (ERROR)": the error's name.
+    fail: []const u8,
+    /// A line of the test's own output; the result comes on a later line.
+    output: []const u8,
+};
+
+const ZIG_RESULTS = std.StaticStringMap(ZigResult).initComptime(.{
+    .{ "OK", ZigResult.ok },
+    .{ "SKIP", ZigResult.skip },
+});
+
+/// The result that line `s` is; null: the test's output.
+fn zig_result(s: []const u8) ?ZigResult {
+    if (ZIG_RESULTS.get(s)) |result| return result;
+    if (!starts(s, "FAIL (") or !ends(s, ")")) return null;
+    return .{ .fail = s["FAIL (".len .. s.len - 1] };
+}
+
+/// A line of the plain test runner, "N/M FULL...REST".
+const ZigPlain = struct { full: []const u8, result: ZigResult, line: []const u8 };
+
+fn zig_plain(s: []const u8) ?ZigPlain {
+    const count, const after = std.mem.cutScalar(u8, s, ' ') orelse return null;
     const left, const right = std.mem.cutScalar(u8, count, '/') orelse return null;
     if (leading_int(left).len != left.len or left.len == 0) return null;
     if (leading_int(right).len != right.len or right.len == 0) return null;
-    const module, const name = std.mem.cut(u8, full, ".test.") orelse return null;
-    return .{ .name = name, .package = module };
+    // A name with "..." in it: a result at the line's end follows the last one.
+    const last = std.mem.findLast(u8, after, "...") orelse return null;
+    if (zig_result(after[last + "...".len ..])) |result| {
+        if (last == 0) return null;
+        return .{ .full = after[0..last], .result = result, .line = s };
+    }
+    const first = std.mem.find(u8, after, "...").?;
+    if (first == 0) return null;
+    const rest = after[first + "...".len ..];
+    return .{ .full = after[0..first], .result = .{ .output = rest }, .line = s };
+}
+
+/// The failure of a plain runner's test: its output as the message, else its error. False: the
+/// list is full.
+fn add_plain_failure(
+    arena: Allocator,
+    failures: *std.ArrayList(Failure),
+    plain: ZigPlain,
+    message: []const u8,
+    err: []const u8,
+) Allocator.Error!bool {
+    if (failures.items.len >= ITEMS_MAX) return false;
+    var f = zig_failure(plain.full, plain.line);
+    f.message = if (message.len > 0) message else err;
+    try failures.append(arena, f);
+    return true;
+}
+
+/// The failure of the full test name MODULE.test.NAME, with its first output line.
+fn zig_failure(full: []const u8, line: []const u8) Failure {
+    const cut = std.mem.find(u8, full, ".test.");
+    return .{
+        .name = if (cut) |c| full[c + ".test.".len ..] else full,
+        .pkg = if (cut) |c| full[0..c] else "",
+        .log_excerpt = line,
+    };
+}
+
+/// A message line joins the message while it is under ZIG_MESSAGE_MAX bytes.
+fn add_message(arena: Allocator, message: *std.ArrayList(u8), t: []const u8) Allocator.Error!void {
+    if (t.len == 0 or message.items.len >= ZIG_MESSAGE_MAX) return;
+    if (message.items.len > 0) try message.append(arena, ' ');
+    try message.appendSlice(arena, utf8_cut(t, ZIG_MESSAGE_MAX - message.items.len));
+}
+
+/// A passed test of the full name MODULE.test.NAME in the listed passes.
+fn list_zig_pass(
+    arena: Allocator,
+    listed: *std.ArrayList(test_report.Passed),
+    full: []const u8,
+) Allocator.Error!void {
+    const module, const name = std.mem.cut(u8, full, ".test.") orelse return;
+    try test_report.list_pass(arena, listed, .{ .name = name, .package = module });
 }
 
 /// The full test name of an "error: 'NAME' failed:" line; null: not one.
@@ -1416,6 +1520,38 @@ test "test_report zig: failures with their message, place and frames; compile er
     // A quiet pass has no count: it passed uncounted, not "nothing ran".
     const quiet = try test_report.parse(arena, .zig, "");
     try testing.expectEqual(@as(u32, 1), quiet.ok_uncounted);
+}
+
+test "test_report zig: a filtered run's plain test runner lines give failures and summed counts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // zig build test_server -Dfilter=...: tools/test_impact.zig runs each test binary without
+    // the build runner's protocol, so the test runner prints its own lines.
+    const output = @embedFile("testdata/test_report/zig_plain.txt");
+    const r = try test_report.parse(arena, .zig, output);
+    try expect_same(r, 1, &.{
+        .{
+            .name = "fails",
+            .path = "/w/src/a_test.zig",
+            .line = 8,
+            .message = "expected 1, found 2",
+        },
+    });
+    try testing.expectEqualStrings("a_test", r.failures[0].pkg);
+    // The standard library's frames are left out.
+    try testing.expectEqual(@as(usize, 1), r.failures[0].frames.len);
+    try testing.expectEqualStrings("test.fails", r.failures[0].frames[0].symbol);
+    // A failure that printed nothing has its error as the message; each binary's count adds up.
+    const two = try test_report.parse(
+        arena,
+        .zig,
+        "1/1 b_test.test.x...OK\nAll 1 tests passed.\n1/2 c_test.test.y...OK\n" ++
+            "2/2 c_test.test.z...FAIL (TestUnexpectedResult)\n1 passed; 0 skipped; 1 failed.\n",
+    );
+    try expect_same(two, 2, &.{
+        .{ .name = "z", .path = "", .line = 0, .message = "TestUnexpectedResult" },
+    });
 }
 
 test "test_report odin: a name filter that matched no test is a failure, never a pass" {

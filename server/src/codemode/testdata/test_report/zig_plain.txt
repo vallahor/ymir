@@ -1,0 +1,22 @@
+info: server/src/a_test.zig
+1/2 a_test.test.passes...OK
+2/2 a_test.test.fails...expected 1, found 2
+FAIL (TestExpectedEqual)
+/zig/lib/std/testing.zig:93:17: 0x1008d2793 in expectEqualInner__func_999 (test)
+                return error.TestExpectedEqual;
+                ^
+/zig/lib/std/testing.zig:57:5: 0x1008d27f3 in expectEqual (test)
+    return expectEqualInner(T, expected, actual);
+    ^
+/w/src/a_test.zig:8:5: 0x1008d2833 in test.fails (test)
+    try std.testing.expectEqual(1, 2);
+    ^
+1 passed; 0 skipped; 1 failed.
+test_server
++- run exe test_impact failure
+error: process exited with code 1
+failed command: cd . && ./.zig-cache/o/216bbe19dc182845/test_impact 2 passes fails ./.zig-cache/o/a334/stdout ./.zig-cache/o/8e03/test server/src/a_test.zig
+
+Build Summary: 118/120 steps succeeded (1 failed)
+test_server transitive failure
++- run exe test_impact failure

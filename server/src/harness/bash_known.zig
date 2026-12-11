@@ -201,15 +201,9 @@ pub fn single_test(
     for (config.runners) |runner| {
         const kind = std.meta.stringToEnum(checks_config.Kind, runner.id) orelse continue;
         if (kind != .tests) continue;
-        const prefix = try bare_words(arena, try std.mem.join(arena, " ", runner.run));
-        var count: usize = 0;
-        for (prefix) |word| {
-            if (eql(word, "{args}")) break;
-            if (std.mem.find(u8, word, "{names}") != null) break;
-            count += 1;
-        }
-        if (count == 0 or words.len < count) continue;
-        if (same_words(prefix[0..count], words[0..count])) {
+        const prefix = try runner_prefix(arena, &runner);
+        if (prefix.len == 0 or words.len < prefix.len) continue;
+        if (same_words(prefix, words[0..prefix.len])) {
             return if (runner.format.len == 0) .lines else test_report.format_of(runner.format);
         }
     }
@@ -293,13 +287,9 @@ fn runner_match(
 ) Allocator.Error!?Known {
     for (project.runners) |*r| {
         const id = std.meta.stringToEnum(checks_config.Kind, r.id) orelse continue;
-        const rw = try bare_words(arena, try std.mem.join(arena, " ", r.run));
-        if (rw.len == 0 or !eql(rw[0], w[0])) continue;
-        var n: usize = 1;
-        if (rw.len > 1 and std.mem.findScalar(u8, rw[1], '{') == null) {
-            if (w.len < 2 or !eql(w[1], rw[1])) continue;
-            n = 2;
-        }
+        const rw = try runner_prefix(arena, r);
+        if (rw.len == 0 or w.len < rw.len or !same_words(rw, w[0..rw.len])) continue;
+        const n = rw.len;
         const format: test_report.Format = if (r.format.len > 0)
             test_report.format_of(r.format)
         else switch (id) {
@@ -317,6 +307,24 @@ fn runner_match(
         };
     }
     return null;
+}
+
+/// The words that start each command of runner `r`: its run words up to the first placeholder,
+/// `{args}` as the runner's own args, without the wrappers that bare_words drops.
+fn runner_prefix(
+    arena: Allocator,
+    r: *const checks_config.Runner,
+) Allocator.Error![]const []const u8 {
+    var literal: std.ArrayList([]const u8) = .empty;
+    for (r.run) |word| {
+        if (eql(word, "{args}")) {
+            try literal.appendSlice(arena, r.args);
+            break;
+        }
+        if (std.mem.findScalar(u8, word, '{') != null) break;
+        try literal.append(arena, word);
+    }
+    return bare_words(arena, try std.mem.join(arena, " ", literal.items));
 }
 
 fn has_tests_runner(project: Project) bool {
@@ -1453,6 +1461,38 @@ test "bash known: the project's runners and checks come before the table" {
     try testing.expect(k.tests and !k.runner);
     k = try known_command(arena, "./test.sh outline", &table, null);
     try testing.expectEqual(KnownKind.none, k.kind);
+}
+
+test "bash known: a runner's own args are part of its command; other commands keep their kind" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const table = try languages.merge(arena, &.{});
+    // The tests runner of this repository's .ymir/checks.json.
+    const runners = [_]checks_config.Runner{.{
+        .id = "tests",
+        .run = &.{ "zig", "build", "{args}", "-Dfilter={name}" },
+        .args = &.{"test_server"},
+        .format = "zig",
+    }};
+    const project: Project = .{ .runners = &runners };
+    var k = try known_command(arena, "zig build test_server -Dfilter=x", &table, project);
+    try testing.expect(k.runner);
+    try testing.expectEqual(test_report.Format.zig, k.format.?);
+    try testing.expectEqualStrings("zig build test_server", k.label);
+    k = try known_command(arena, "zig build check", &table, project);
+    try testing.expectEqual(KnownKind.check, k.kind);
+    try testing.expect(!k.runner);
+    const context: Context = .{
+        .io = testing.io,
+        .config = .{ .runners = &runners, .languages = table },
+    };
+    try testing.expectEqual(
+        test_report.Format.zig,
+        (try single_test(arena, context, "zig build test_server -Dfilter=x")).?,
+    );
+    // A build step that is not the runner's is never a reused test run.
+    try testing.expect(try single_test(arena, context, "zig build gate") == null);
 }
 
 test "bash known: a check's diagnostics with their definitions and the check{} hint" {
