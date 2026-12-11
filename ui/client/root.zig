@@ -16,6 +16,8 @@ pub const wire = @import("wire.zig");
 pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");
 pub const host_pipe = @import("host_pipe.zig");
+pub const Link = @import("Link.zig");
+pub const Wake = @import("Wake.zig");
 pub const timeline = @import("timeline.zig");
 pub const lua_display = @import("lua_display.zig");
 pub const fixture = @import("fixture.zig");
@@ -26,5 +28,6 @@ pub const Message = client.Message;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("client_test.zig");
+    _ = @import("client_link_test.zig");
     _ = @import("usage_wire_test.zig");
 }

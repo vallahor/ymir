@@ -292,8 +292,8 @@ fn app_loop(
             renderer.clear_next = false;
         }
         var handles: [1]u32 = undefined;
-        const ready: []const u32 = if (client.socket_handle()) |handle| ready: {
-            handles[0] = @intCast(handle);
+        const ready: []const u32 = if (client.wait_handle()) |handle| ready: {
+            handles[0] = handle;
             break :ready &handles;
         } else &.{};
         const delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;

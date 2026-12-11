@@ -364,6 +364,17 @@ fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Metho
     return message;
 }
 
+/// The next request from a reader that keeps the bytes after the line.
+fn take_request(reader: *std.Io.Reader, arena: std.mem.Allocator, method: wire.Method) !Request {
+    const line = try reader.takeDelimiter('\n') orelse return error.EndOfStream;
+    const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    try testing.expectEqual(method, message.method);
+    return message;
+}
+
 fn send(peer: std.Io.net.Stream, bytes: []const u8) !void {
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(bytes);
@@ -1212,12 +1223,15 @@ test "tui session: /resume picker hides 0-turn rows, filters, renames, trashes, 
         try testing.expect(std.mem.find(u8, shown, "Refactor db") == null);
     }
 
-    // Press Enter to switch to s_new: must unsubscribe s_1 then subscribe s_new.
+    // Press Enter to switch to s_new: must unsubscribe s_1 then subscribe s_new. The subscribe
+    // does not wait for the unsubscribe reply: both requests can come in one read.
     try write_all(pty.master, "\r");
-    const unsub_req = try request(peer, arena, .@"session/unsubscribe");
+    var pair_buffer: [4096]u8 = undefined;
+    var pair = peer.reader(testing.io, &pair_buffer);
+    const unsub_req = try take_request(&pair.interface, arena, .@"session/unsubscribe");
     try testing.expectEqualStrings("s_1", unsub_req.params.object.get("session").?.string);
+    const sub_req = try take_request(&pair.interface, arena, .@"session/subscribe");
     try respond(peer, unsub_req.id, "{}");
-    const sub_req = try request(peer, arena, .@"session/subscribe");
     try testing.expectEqualStrings("s_new", sub_req.params.object.get("session").?.string);
     try respond(peer, sub_req.id, try empty_snapshot_json(arena, "s_new", "Fix auth v2"));
     try exchange(

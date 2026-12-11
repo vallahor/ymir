@@ -6,6 +6,7 @@ const wire = @import("wire.zig");
 const client_module = @import("client.zig");
 const fixture_file = @import("fixture.zig");
 const timeline_module = @import("timeline.zig");
+const Wake = @import("Wake.zig");
 
 const testing = std.testing;
 const Client = client_module.Client;
@@ -120,7 +121,7 @@ test "client: a real host: initialize, create a session, start a turn and read i
     try testing.expectEqualStrings("a titled session", listed.sessions[0].title);
 
     // The runner wrote the create's title to session.db before the turn: a new snapshot has it.
-    try client.unsubscribe(arena, session);
+    _ = try client.unsubscribe(session);
     const again = try client.subscribe(arena, .{ .session = session, .snapshot = .full });
     try testing.expectEqualStrings("a titled session", again.snapshot.?.session.title);
 }
@@ -343,13 +344,12 @@ test "session/stats batch: the Zig client keeps a completion after the reply and
     var writer = peer.writer(io, &.{});
     // A reply nobody waits for and the first part of an event: the reply goes, the part stays.
     try writer.interface.writeAll(reply ++ event[0..part]);
-    for (0..POLLS_MAX) |_| {
-        try testing.expectEqual(null, try client.poll_message(arena));
-        if (client.read_end == part) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
-    try testing.expectEqual(part, client.read_end);
-    try testing.expectEqual(0, client.read_start);
+    const wake = client.wait_handle() orelse return error.NoHandle;
+    try testing.expect(try Wake.wait_ready(wake, TIMEOUT_MS));
+    try testing.expectEqual(null, try client.poll_message(arena));
+    // The part is no line: nothing waits, and the handle does not wake the loop.
+    try testing.expectEqual(null, try client.poll_message(arena));
+    try testing.expect(!try Wake.wait_ready(wake, 0));
 
     // The rest of the line: the whole event.
     try writer.interface.writeAll(event[part..]);
