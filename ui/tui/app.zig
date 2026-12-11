@@ -6,6 +6,7 @@ const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
+const Subagents = @import("subagents.zig");
 const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
@@ -259,6 +260,8 @@ choice: u32 = 0,
 resume_picker: popup.ResumePicker,
 command_popup: popup.CommandPopup,
 help_overlay: popup.HelpOverlay = .{},
+/// Ctrl+S: the runs of the session and the transcript of one of them.
+subagents: Subagents,
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
@@ -288,6 +291,7 @@ pub fn init(
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
         .command_popup = .init(gpa),
+        .subagents = .init(gpa),
         .project = project,
         .folder = std.fs.path.basename(cwd),
         .cwd = cwd,
@@ -299,6 +303,7 @@ pub fn init(
 pub fn deinit(app: *App) void {
     app.clear_requests();
     app.command_popup.deinit();
+    app.subagents.deinit();
     app.resume_picker.deinit();
     app.models_arena.deinit();
     app.timeline.deinit();
@@ -408,6 +413,7 @@ pub fn format_cost(app: *const App, buf: *[usage_format.TEXT_MAX]u8) []const u8 
 }
 
 pub fn update_subagent(app: *App, info: wire.SubagentInfo) void {
+    app.subagents.update(info);
     if (info.workflow) |wf| {
         const line = subagent_activity.workflow_line(.{
             .name = wf.name,
@@ -520,6 +526,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.setting = null;
         app.resume_picker.close();
         app.help_overlay.close();
+        app.subagents.reset();
         app.command_popup.clear_remote();
         app.tools_expanded = false;
         app.thinking_shown = false;
@@ -1021,7 +1028,7 @@ pub fn input(
                     .approval, .select, .confirm => {},
                 }
             } else if (app.setting == null and !app.status.usage.shown and
-                !app.resume_picker.open and !app.help_overlay.open)
+                !app.resume_picker.open and !app.help_overlay.open and !app.subagents.open)
             {
                 app.insert(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
@@ -1032,7 +1039,7 @@ pub fn input(
     };
     const usage = &app.status.usage;
     if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
-        !app.help_overlay.open and usage.available())
+        !app.help_overlay.open and !app.subagents.open and usage.available())
     {
         if (key.action == .press) usage.shown = !usage.shown;
         return false;
@@ -1043,6 +1050,10 @@ pub fn input(
     }
     if (app.help_overlay.open) {
         _ = app.help_overlay.handle_key(key, app.page_rows);
+        return false;
+    }
+    if (app.subagents.open) {
+        try app.subagents_input(client, arena, key);
         return false;
     }
     if (app.resume_picker.open) {
@@ -1103,6 +1114,12 @@ pub fn input(
         if (key.action == .press) app.thinking_shown = !app.thinking_shown;
         return false;
     }
+    if (key.code == .codepoint and key.codepoint == 's' and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) try app.open_subagents(client, arena);
+        return false;
+    }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
         return false;
@@ -1146,6 +1163,50 @@ fn open_help(app: *App) void {
     app.resume_picker.close();
     app.command_popup.close();
     app.help_overlay.show();
+}
+
+/// The timeline the chat lays out: the transcript of a subagent while the drawer shows it.
+pub fn chat_timeline(app: *const App) *const Timeline {
+    if (app.subagents.open and app.subagents.view == .transcript) return &app.subagents.transcript;
+    return &app.timeline;
+}
+
+fn open_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.help_overlay.close();
+    app.resume_picker.close();
+    app.command_popup.close();
+    app.subagents.show();
+    if (app.session_len == 0 or !client.serves(.@"subagents/list")) return;
+    const result = client.call(arena, .@"subagents/list", .{ .session = app.session() }) catch |err|
+        switch (err) {
+            error.Remote => return app.report(client, err),
+            else => |rest| return rest,
+        };
+    app.subagents.replace(result.subagents);
+    app.subagents.show();
+}
+
+fn subagents_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
+    switch (app.subagents.handle_key(key, app.page_rows)) {
+        .none => {},
+        .close => app.subagents.close(),
+        .open_transcript => |index| {
+            if (!client.serves(.@"session/items")) {
+                app.set_notice("This host does not serve subagent transcripts");
+                return;
+            }
+            const page = client.call(arena, .@"session/items", .{
+                .session = app.subagents.list()[index].session(),
+                .limit = Subagents.TRANSCRIPT_ITEMS_MAX,
+            }) catch |err| switch (err) {
+                error.Remote => return app.report(client, err),
+                else => |rest| return rest,
+            };
+            try app.subagents.show_transcript(arena, index, page);
+        },
+    }
 }
 
 fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {

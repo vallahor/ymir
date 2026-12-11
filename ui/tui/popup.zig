@@ -952,6 +952,7 @@ pub const HelpOverlay = struct {
             .description = "Browse and resume a previous session",
         },
         .{ .group = .overlays, .keys = "F3", .description = "Toggle provider usage panel" },
+        .{ .group = .overlays, .keys = "Ctrl+S", .description = "Show subagents" },
         .{ .group = .session, .keys = "/new", .description = "Start a new session" },
         .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
         .{ .group = .session, .keys = "/quit", .description = "Exit ymir-tui" },

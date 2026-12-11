@@ -2536,7 +2536,8 @@ test "tui u2 footer: 120x40 and 80x24 two-line footer, vcs branch, cost, sub, us
     }
 }
 
-const REQUEST_METHODS = U1_INIT_METHODS ++ ",\"request/respond\"";
+const REQUEST_METHODS = U1_INIT_METHODS ++
+    ",\"request/respond\",\"subagents/list\",\"session/items\"";
 const REQUEST_SESSION = "s_req";
 const REQUEST_ROWS = 24;
 const REQUEST_COLUMNS = 80;
@@ -2944,5 +2945,79 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
     try write_all(rig.pty.master, "\x14");
     try rig.wait_for("▸ Thinking");
     try testing.expect(vt_find_ascii(&rig.screen.terminal, "Then run the tests.") == null);
+    try rig.quit();
+}
+
+/// `subagents/list` of `REQUEST_SESSION`: a finished run with its cost and a running run
+/// with no start time.
+const SUBAGENTS_LIST =
+    "{\"subagents\":[" ++
+    "{\"session\":\"yw_a\",\"state\":\"done\",\"name\":\"builder\",\"role\":\"worker\"," ++
+    "\"model\":\"fake/beta\",\"started_ms\":1000,\"ended_ms\":66000," ++
+    "\"usage\":{\"cost\":0.12}}," ++
+    "{\"session\":\"yw_b\",\"state\":\"running\",\"name\":\"tester\",\"role\":\"reviewer\"," ++
+    "\"model\":\"fake/gamma\"}]}";
+/// `subagent.updated`: the running run ends.
+const SUBAGENT_DONE_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":3,\"type\":\"subagent.updated\",\"data\":{" ++
+    "\"session\":\"yw_b\",\"state\":\"done\",\"name\":\"tester\",\"role\":\"reviewer\"," ++
+    "\"model\":\"fake/gamma\"}}}\n";
+/// `session/items` of the run `yw_b`.
+const SUBAGENT_ITEMS =
+    "{\"items\":[" ++
+    "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"Run the tests\"}}," ++
+    "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"All tests pass.\"}}]}";
+const SUBAGENTS_RUNNING_GRID =
+    "Subagents (2)\n" ++
+    "Up/Down: move  Enter: transcript  Esc: close\n" ++
+    "▸ builder         worker · fake/beta          done      1m5s    $0.12\n" ++
+    "  tester          reviewer · fake/gamma       running   -\n";
+const SUBAGENTS_DONE_GRID =
+    "Subagents (2)\n" ++
+    "Up/Down: move  Enter: transcript  Esc: close\n" ++
+    "  builder         worker · fake/beta          done      1m5s    $0.12\n" ++
+    "▸ tester          reviewer · fake/gamma       done      -\n";
+const SUBAGENT_TRANSCRIPT_HEAD =
+    "Transcript · tester · read-only\n" ++
+    "PgUp/PgDn: scroll  Esc: back\n";
+
+test "tui subagents: 80x24 Ctrl+S lists runs, updates states, Enter shows a transcript" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+
+    try write_all(rig.pty.master, "\x13");
+    const list = try request(rig.peer, arena, .@"subagents/list");
+    try testing.expectEqualStrings(REQUEST_SESSION, list.params.object.get("session").?.string);
+    try respond(rig.peer, list.id, SUBAGENTS_LIST);
+    try rig.wait_for("Subagents (2)");
+    try testing.expectEqualStrings(SUBAGENTS_RUNNING_GRID, try rig.card_rows(0, 3));
+
+    // The drawer follows `subagent.updated`: the ended run shows as done.
+    try write_all(rig.pty.master, "\x1b[B");
+    try send(rig.peer, SUBAGENT_DONE_EVENT);
+    try rig.wait_gone("running");
+    try testing.expectEqualStrings(SUBAGENTS_DONE_GRID, try rig.card_rows(0, 3));
+
+    try write_all(rig.pty.master, "\r");
+    const items = try request(rig.peer, arena, .@"session/items");
+    try testing.expectEqualStrings("yw_b", items.params.object.get("session").?.string);
+    try respond(rig.peer, items.id, SUBAGENT_ITEMS);
+    try rig.wait_for("All tests pass.");
+    try testing.expectEqualStrings(SUBAGENT_TRANSCRIPT_HEAD, try rig.card_rows(0, 1));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "Run the tests") != null);
+    // Read-only: typed text does not reach the editor.
+    try write_all(rig.pty.master, "zz");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.wait_for("Subagents (2)");
+    try write_all(rig.pty.master, "\x1b");
+    try rig.wait_gone("Subagents (2)");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "zz") == null);
     try rig.quit();
 }
