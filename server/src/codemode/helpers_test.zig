@@ -1601,6 +1601,17 @@ test "codemode helpers: pick keeps the fields of each item" {
             .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
                 "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
         },
+        // A grep{} or query{} result holds its items in rows.
+        .{
+            .source = "local r = pick({rows={{path='a',line=1,text='x'},{path='b',line=2}}, " ++
+                "qid='q1', text='t'}, {'text'}) return tostring(r)..' | '..r.total",
+            .text = "a:1 text=x\nb:2 text=nil | 2",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {rows={{a=1}}, qid='q1', text='t'}, {'zz'}))",
+            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
+                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+        },
         .{ .source = "return tostring(pick(json.null, {'path'}).total)", .text = "0" },
         .{
             .source = "return tostring(pick({items={}, more=json.null}, {'a'}).truncated)",

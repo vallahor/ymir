@@ -600,8 +600,10 @@ const Runner = struct {
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
-    failed_read_can_continue: bool = false,
     kept_read_error: ?KeptReadError = null,
+    /// The script ran to its end and its only errors are of reads: no call with an effect was
+    /// refused, and no other error or limit ended it.
+    read_miss: bool = false,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
@@ -745,11 +747,25 @@ const Runner = struct {
 
 /// After a read fails, later reads can run without replacing the original failure.
 const KeptReadError = struct {
+    /// The index + 1 of the failed call in `calls`; 0: the error has no call of its own.
     call: u32,
+    /// The tool whose error it is; "": the script's error.
     name: []const u8,
     message: []const u8,
+    /// The index of the statement that failed.
+    stmt: u32,
+    after: After = .reads,
     tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
     ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    /// What came after the kept error.
+    const After = enum {
+        /// Each later statement ran, failed as a read, or was skipped for a value of a failed
+        /// read.
+        reads,
+        /// A call with an effect was refused, or the script raised an error of its own.
+        stopped,
+    };
 
     fn taint(kept: *KeptReadError, arena: Allocator, statement: *const failure_module.Stmt) Allocator.Error!void {
         for (statement.writes) |binding| try kept.tainted.put(arena, binding, {});
@@ -3378,7 +3394,10 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
     if (runner.gate_err.len == 0 and ev.stmt_index < runner.statements.len) {
         const statement = &runner.statements[ev.stmt_index];
         if (statement.bindings_complete and statement.effect != .write) {
-            if (runner.kept_read_error == null) runner.kept_read_error = failed_read(ev, runner);
+            const read_error = try failed_read(ev, runner, statement);
+            if (runner.kept_read_error) |*kept| {
+                if (read_error == null) kept.after = .stopped;
+            } else runner.kept_read_error = read_error;
             if (runner.kept_read_error) |*kept| {
                 try kept.taint(runner.arena, statement);
                 runner.miss = .{};
@@ -3386,29 +3405,60 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
             }
         }
     }
-    if (runner.kept_read_error != null) return false;
+    if (runner.kept_read_error) |*kept| {
+        kept.after = .stopped;
+        return false;
+    }
     if (!runner.options.outcome.contains(.expect)) return false;
     return recover_cleanup(ev, runner);
 }
 
-fn failed_read(ev: *const Eval, runner: *const Runner) ?KeptReadError {
-    if (!runner.failed_read_can_continue or ev.err.kind != .string) return null;
-    if (!std.mem.eql(u8, value.as_str(&ev.o, ev.err), runner.failed_err)) return null;
+/// The error of the statement that failed, when the statement only reads: the failed read call
+/// of a tool, or the error a read helper raised itself (a missing path, a git timeout, a
+/// refused field). Null: a statement without a read call stops the script.
+fn failed_read(
+    ev: *Eval,
+    runner: *const Runner,
+    statement: *const failure_module.Stmt,
+) LuaFailure!?KeptReadError {
+    assert(statement.effect != .write);
+    if (ev.err.kind != .string) return null;
+    const message = value.as_str(&ev.o, ev.err);
+    const by_tool = runner.failed_tool.len > 0 and std.mem.eql(u8, message, runner.failed_err);
     var index = runner.calls.items.len;
-    while (index > 0) {
+    while (by_tool and index > 0) {
         index -= 1;
         const call = runner.calls.items[index];
         if (call.stmt != ev.stmt_index) break;
         if (!call.read or !call.failed) continue;
         if (!std.mem.eql(u8, call.name, runner.failed_tool)) continue;
-        return .{ .call = @intCast(index + 1), .name = runner.failed_tool, .message = runner.failed_err };
+        return .{
+            .call = @intCast(index + 1),
+            .name = runner.failed_tool,
+            .message = runner.failed_err,
+            .stmt = ev.stmt_index,
+        };
     }
-    return null;
+    if (statement.effect != .read) return null;
+    if (by_tool) return .{
+        .call = 0,
+        .name = runner.failed_tool,
+        .message = runner.failed_err,
+        .stmt = ev.stmt_index,
+    };
+    const noted = try @import("../lua/origin.zig").with_note(ev, message);
+    return .{
+        .call = 0,
+        .name = "",
+        .message = try runner.arena.dupe(u8, noted),
+        .stmt = ev.stmt_index,
+    };
 }
 
 /// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
-fn refuse_after_read_error(ev: *Eval, runner: *const Runner) LuaFailure!void {
-    const kept = runner.kept_read_error orelse return;
+fn refuse_after_read_error(ev: *Eval, runner: *Runner) LuaFailure!void {
+    const kept = if (runner.kept_read_error) |*kept| kept else return;
+    kept.after = .stopped;
     ev.unsupported = true;
     return eval.throw(ev, kept.message);
 }
@@ -3481,26 +3531,35 @@ fn call_helper_bash(
     return eval.call_value(ev, bash, args);
 }
 
-fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const index: usize = @intCast(
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
-    );
-    const tool = runner.tools[index];
+/// The fields and the form of a call NAME(args, options), as the script gave them.
+const CallFields = struct {
+    /// The table of the fields, or nil.
+    fields: Value,
+    form: CallForm,
+};
+
+/// Reads the arguments of a call of `name`: the options in each place a script can give them,
+/// then the refusal of a value without a name and of a removed control. `helper_call`: the
+/// call comes from a helper, with its own options table.
+fn call_fields(
+    ev: *Eval,
+    name: []const u8,
+    args: []const Value,
+    helper_call: bool,
+) LuaFailure!CallFields {
     var form: CallForm = .{};
     // A value that is no table gives the call no arguments.
     const given = lib.arg(args, 0);
     var fields = if (given.kind == .table) given else NIL;
     const options = lib.arg(args, 1);
-    const more = lib.arg(args, 2);
     var structured: ?bool = null;
-    if (runner.helper_call and options.kind == .table) {
+    if (helper_call and options.kind == .table) {
         // A helper's own call: NAME(args, {structured=true, expect="any"}).
         structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
         const expect_value = value.raw_get_str(&ev.o, options.u.t, "expect");
-        try read_expect(ev, tool.name, expect_value, &form);
+        try read_expect(ev, name, expect_value, &form);
     } else {
-        structured = try call_options(ev, tool.name, options, more, &form);
+        structured = try call_options(ev, name, options, lib.arg(args, 2), &form);
     }
     // NAME{{structured=true}}: the one list item is the options table.
     if (structured == null and options.kind == .nil and object_table(ev, fields) and
@@ -3517,7 +3576,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (!named_only(ev, fields.u.t)) return eval.throw(ev, try ev.arena.print(
             "{s}: every argument needs a name, as in {{path=\"a\", offset=10}}; a value " ++
                 "without name= was given",
-            .{tool.name},
+            .{name},
         ));
     }
     // structured=boolean among the fields is the option when the options table has none.
@@ -3534,8 +3593,21 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     form.structured = structured orelse false;
     if (fields.kind == .table) {
-        if (try removed_control(ev, tool.name, fields.u.t)) |why| return eval.throw(ev, why);
+        if (try removed_control(ev, name, fields.u.t)) |why| return eval.throw(ev, why);
     }
+    return .{ .fields = fields, .form = form };
+}
+
+fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const index: usize = @intCast(
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
+    );
+    const tool = runner.tools[index];
+    const given = lib.arg(args, 0);
+    const read = try call_fields(ev, tool.name, args, runner.helper_call);
+    const fields = read.fields;
+    var form = read.form;
     var dropped: []const []const u8 = &.{};
     // The field check sees a table or no argument; another value is ignored.
     if (tool.strict and (given.kind == .nil or given.kind == .table)) {
@@ -4998,9 +5070,6 @@ fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     const runner = runner_of(ev);
     runner.failed_tool = try runner.arena.dupe(u8, name);
     runner.failed_err = try runner.arena.dupe(u8, text);
-    // A helper takes its tool result before returning. Its own error does not enter
-    // the direct read recovery path, but the summary still names the failed tool.
-    runner.failed_read_can_continue = runner.helper_depth == 0;
     return eval.throw(ev, text);
 }
 
@@ -5233,13 +5302,9 @@ const CONSULT_CALL_TOOL: Tool = .{
     .strict = false,
 };
 
-/// Starts `agent.summarize` or `agent.orchestrator` through `.agent` (recording a nested "coord"
-/// call when coordination is wired, matching main).
-fn call_agent_start(
-    ev: *Eval,
-    raw_args_json: []const u8,
-    payload: []const u8,
-) LuaFailure![]const Value {
+/// Starts `agent.summarize` or `agent.orchestrator` through `.agent`. With coordination, the
+/// nested "coord" call records the call that runs: the agent helper and `payload`.
+fn call_agent_start(ev: *Eval, payload: []const u8) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const link = runner.options.coordination;
     if (link != null) {
@@ -5250,7 +5315,7 @@ fn call_agent_start(
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const result = if (link != null) blk: {
-        const nested_args = try coord_args(ev.arena, .subagent, raw_args_json);
+        const nested_args = try coord_args(ev.arena, .agent, payload);
         const call = try begin_nested(
             ev,
             runner,
@@ -5311,7 +5376,7 @@ fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]c
         .ok => {},
     }
     const payload = try payload_with_agent_action(ev.arena, .summarize, args_json);
-    return call_agent_start(ev, args_json, payload);
+    return call_agent_start(ev, payload);
 }
 
 fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -5325,47 +5390,14 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
         .ok => {},
     }
     const payload = try payload_with_agent_action(ev.arena, .orchestrator, args_json);
-    return call_agent_start(ev, args_json, payload);
+    return call_agent_start(ev, payload);
 }
 
 fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
-    var form: CallForm = .{};
-    const given = lib.arg(args, 0);
-    var fields = if (given.kind == .table) given else NIL;
-    var structured = try call_options(ev, "consult", lib.arg(args, 1), lib.arg(args, 2), &form);
-    if (structured == null and lib.arg(args, 1).kind == .nil and object_table(ev, fields) and
-        value.raw_len(&ev.o, fields.u.t) == 1)
-    {
-        const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
-        const first = value.raw_get(&ev.o, fields.u.t, one);
-        if (first.kind == .table and only_structured(ev, first.u.t)) {
-            structured = value.raw_get_str(&ev.o, first.u.t, "structured").u.b;
-            fields = try copy_without(ev, fields.u.t, one);
-        }
-    }
-    if (fields.kind == .table and !named_only(ev, fields.u.t)) {
-        return eval.throw(
-            ev,
-            "consult: every argument needs a name, as in {path=\"a\", offset=10}; " ++
-                "a value without name= was given",
-        );
-    }
-    if (structured == null and object_table(ev, fields)) {
-        const st = value.raw_get_str(&ev.o, fields.u.t, "structured");
-        if (st.kind == .bool) {
-            structured = st.u.b;
-            fields = try copy_without(ev, fields.u.t, try value.str_copy(
-                &ev.o,
-                ev.arena,
-                "structured",
-            ));
-        }
-    }
-    form.structured = structured orelse false;
-    if (fields.kind == .table) {
-        if (try removed_control(ev, "consult", fields.u.t)) |why| return eval.throw(ev, why);
-    }
+    const read = try call_fields(ev, "consult", args, false);
+    const fields = read.fields;
+    var form = read.form;
     const args_json = try call_args(ev, &CONSULT_CALL_TOOL, fields, &form, &.{});
     const payload = try payload_with_agent_action(ev.arena, .oracle, args_json);
     const link = runner.options.coordination;
@@ -7266,6 +7298,9 @@ fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
 fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.kept_read_error) |kept| {
         if (end == .stopped) return end;
+        // The chunk that reaches its end fails with its first kept error; a limit has its own.
+        runner.read_miss = end == .failed and kept.after == .reads and
+            std.mem.eql(u8, runner.err, kept.message);
         runner.failed_tool = kept.name;
         runner.failed_err = kept.message;
         runner.err = kept.message;
@@ -7497,7 +7532,13 @@ fn syntax_text(
 fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_module.Failure {
     const calls = runner.calls.items;
     const stmts = runner.statements;
-    if (calls.len == 0 or stmts.len == 0) return null;
+    if (stmts.len == 0) return null;
+    // With no call that ended, only a kept read error with statements that ran after it has
+    // more to say than the lists of the script's call sites.
+    if (calls.len == 0) {
+        const kept = runner.kept_read_error orelse return null;
+        if (kept.ran.count() == 0) return null;
+    }
     var failed: u32 = 0;
     if (tool_failed) {
         var i = calls.len;
@@ -7513,9 +7554,11 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     // call or the error line, with the last call as a fallback.
     if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
     if (runner.kept_read_error) |kept| failed = kept.call;
-    var at: usize = calls[calls.len - 1].stmt;
+    var at: usize = if (calls.len > 0) calls[calls.len - 1].stmt else 0;
     if (runner.refused_statement) |refused| {
         at = refused;
+    } else if (runner.kept_read_error) |kept| {
+        at = kept.stmt;
     } else if (failed > 0) {
         at = calls[failed - 1].stmt;
     } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
@@ -7905,7 +7948,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     return .{
         .text = text,
         .details_json = details,
-        .failed = end != .done,
+        // A read missed and the script printed: the output is valid and the error is a part
+        // of the text. The result is an error only when it has nothing else.
+        .failed = end != .done and !(runner.read_miss and runner.texts.items.len > 0),
         .state_changed = runner.state_changed,
         .tool_calls = @intCast(runner.calls.items.len),
         .nested = runner.nested.items,
@@ -8725,6 +8770,12 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
 }
 
+/// The fields a field error of grep{} names: the request's fields, then the two of the native
+/// search.
+const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "body" };
+/// The fields grep{} takes: the named ones and the old names of the native search.
+const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "ignoreCase", "in", "list" };
+
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     const native_keys = [_][]const u8{
         "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
@@ -8768,6 +8819,12 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         }
     }
 
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, fields_val.u.t, &GREP_ACCEPTED, &problems);
+    if (problems.items.len > 0) return eval.throw(
+        ev,
+        try tool_fields.refusal(ev.arena, "grep", problems.items, &GREP_FIELDS),
+    );
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
     const req = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

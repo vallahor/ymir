@@ -325,6 +325,62 @@ pub fn choices_of(
     return out.items;
 }
 
+/// The check of a helper that refuses an unknown field. `problems` gets one entry for each
+/// key of `t` that is no field of `fields` and no call option, in the order of the names: the
+/// key, and the field it is a typo of.
+pub fn unknown_fields(
+    ev: *Eval,
+    t: TableId,
+    fields: []const []const u8,
+    problems: *std.ArrayList([]const u8),
+) LuaFailure!void {
+    var unknown: [FIELDS_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    var more = false;
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) continue;
+        const k = value.as_str(&ev.o, next.k);
+        if (contains(fields, k) or is_option(k)) continue;
+        if (count == FIELDS_MAX) {
+            more = true;
+            break;
+        }
+        unknown[count] = try ev.arena.dupe(u8, k);
+        count += 1;
+    }
+    std.mem.sort([]const u8, unknown[0..count], {}, text_less);
+    for (unknown[0..count]) |k| {
+        const near = typo_of(k, fields, &.{}, true);
+        try problems.append(ev.arena, if (near.len > 0)
+            try ev.arena.print("unknown field {s} (did you mean {s}?)", .{ k, near })
+        else
+            try ev.arena.print("unknown field {s}", .{k}));
+    }
+    if (more) try problems.append(
+        ev.arena,
+        try ev.arena.print("more than {d} unknown fields", .{FIELDS_MAX}),
+    );
+}
+
+/// The one error of a field check: "NAME: problem; problem; fields: a, b".
+pub fn refusal(
+    arena: Allocator,
+    name: []const u8,
+    problems: []const []const u8,
+    fields: []const []const u8,
+) Allocator.Error![]const u8 {
+    assert(problems.len > 0);
+    return arena.print("{s}: {s}; fields: {s}", .{
+        name,
+        try std.mem.join(arena, "; ", problems),
+        try std.mem.join(arena, ", ", fields),
+    });
+}
+
 /// The field k is a typo of (comand, pth), or "". any: every field may be the one
 /// meant; else only the required and behavior fields.
 pub fn typo_of(
