@@ -1599,6 +1599,49 @@ test "harness bash: a wait loop that greps a file that cannot be there does not 
     );
     try testing.expect(!found.failed);
     try testing.expect(std.mem.startsWith(u8, found.text, "ended\n"));
+
+    // A relative path starts at the working folder of the command.
+    try put_file(fixture.root, "build/there.log", "DONE\n");
+    const relative = fixture.bash(
+        \\{"command":"until grep -q DONE out.log; do sleep 5; done","timeout":1}
+    );
+    try testing.expect(relative.failed);
+    try testing.expectEqualStrings("Error: this wait loop greps out.log, which does not " ++
+        "exist, and no other word of the command names it: the loop cannot end. No command " ++
+        "ran.\nNext step: grep{path=\"<its folder>\"} lists the files there. When a job makes " ++
+        "the file later, wait_for{path=\"out.log\", match=\"<text>\", seconds=N} waits with a " ++
+        "limit.", relative.text);
+    // A `cd` at the start moves it: the refusal names the path from the working folder.
+    const moved = fixture.bash(
+        \\{"command":"cd build && while ! grep -q DONE ./out.log; do sleep 5; done","timeout":1}
+    );
+    try testing.expect(moved.failed);
+    try testing.expectEqualStrings("Error: this wait loop greps build/out.log, which does not " ++
+        "exist, and no other word of the command names it: the loop cannot end. No command " ++
+        "ran.\nNext step: grep{path=\"<its folder>\"} lists the files there. When a job makes " ++
+        "the file later, wait_for{path=\"build/out.log\", match=\"<text>\", seconds=N} waits " ++
+        "with a limit.", moved.text);
+    try testing.expectEqualStrings(moved.text, fixture.bash(
+        \\{"command":"cd build && while ! grep -q DONE ./out.log; do sleep 5; done",
+        \\ "background":true}
+    ).text);
+    // A file that is there, in the working folder and in the folder of the `cd`.
+    for ([_][]const u8{
+        \\{"command":"until grep -q DONE build/there.log; do sleep 5; done; echo ended"}
+        ,
+        \\{"command":"cd build && until grep -q DONE there.log; do sleep 5; done; echo ended"}
+        ,
+    }) |args_json| {
+        const there = fixture.bash(args_json);
+        try testing.expect(!there.failed);
+        try testing.expect(std.mem.startsWith(u8, there.text, "ended\n"));
+    }
+    // With no such folder the cd fails and the loop does not start: the command runs.
+    const no_folder = fixture.bash(
+        \\{"command":"cd nowhere-ymir && until grep -q DONE out.log; do sleep 5; done"}
+    );
+    try testing.expectEqual(null, std.mem.find(u8, no_folder.text, "this wait loop"));
+    try testing.expect(std.mem.find(u8, no_folder.text, "nowhere-ymir") != null);
 }
 
 test "harness bash: a background job is started, read and killed" {
