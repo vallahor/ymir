@@ -1605,7 +1605,7 @@ const AsyncVoidCase = enum {
     cancel_bad_message,
 };
 
-test "oneshot: async request/respond, turn/interrupt, and subagents/cancel ignore Remote but fail on Timeout and BadMessage" {
+test "oneshot: async void RPCs ignore Remote and fail on Timeout or BadMessage" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
