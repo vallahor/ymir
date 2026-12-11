@@ -9306,8 +9306,3 @@ test "codemode helpers: every helper has a usage line and a return text" {
     try std.testing.expect(is_coordination(.plan));
     try std.testing.expect(!is_coordination(.pick));
 }
-
-test "codemode helpers: agent and ask_user are tools, not script globals" {
-    try std.testing.expect(!is_coordination(.agent));
-    try std.testing.expect(!is_coordination(.ask_user));
-}

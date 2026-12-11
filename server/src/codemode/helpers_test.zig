@@ -7126,3 +7126,8 @@ test "codemode git: PolicyGate refusal, effect ordering stop, and signature/cont
     errdefer std.debug.print("sigs: {s}\n", .{sigs.text});
     try testing.expectEqualStrings("sig-ok", sigs.text);
 }
+
+test "codemode helpers: agent and ask_user are tools, not script globals" {
+    try testing.expect(!helpers.is_coordination(.agent));
+    try testing.expect(!helpers.is_coordination(.ask_user));
+}

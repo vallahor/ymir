@@ -1408,45 +1408,6 @@ test "msg_send_each: in a script, msg send to an array sends once per id; a bad 
     try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
 }
 
-test "runner coordination: agent.oracle refuses consultant recursion and empty question" {
-    const gpa = testing.allocator;
-    var clock: clock_module.FakeClock = .{};
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, testing.io, clock.clock(), .{
-        .project_db = ":memory:",
-        .planner_db = ":memory:",
-        .caller = .{ .id = "yw_consult", .session = "s_1", .cwd = "/p", .role = .consultant },
-    });
-    defer coordination.deinit();
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const stop: std.atomic.Value(bool) = .init(false);
-
-    const recursion = try Coordination.helper_call(
-        &coordination,
-        arena.allocator(),
-        .agent,
-        "{\"action\":\"oracle\",\"question\":\"Which file?\"}",
-        &stop,
-    );
-    try testing.expect(recursion.failed);
-    try testing.expectEqualStrings(
-        "consult: a consultant asks no consultant (no recursion)",
-        recursion.text,
-    );
-
-    coordination.coordinator.caller.role = .main;
-    const missing = try Coordination.helper_call(
-        &coordination,
-        arena.allocator(),
-        .agent,
-        "{\"action\":\"oracle\"}",
-        &stop,
-    );
-    try testing.expect(missing.failed);
-    try testing.expectEqualStrings("consult: the question is empty", missing.text);
-}
-
 /// C6: a subagent, a reviewer or a specialist starts nothing; the route gives the text. A
 /// consultant and an oracle keep the start refusals of their own paths.
 fn subagent_start_refusal(
@@ -26369,75 +26330,6 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     host.stop.store(true, .release);
     host_thread.join();
     joined = true;
-}
-
-test "route: helper_call admits subagent_wait for every role and gates management verbs" {
-    const gpa = testing.allocator;
-    const stop: std.atomic.Value(bool) = .init(false);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    for (std.enums.values(run_module.Role)) |role| {
-        var clock: clock_module.FakeClock = .{};
-        var coordination: Coordination = undefined;
-        try coordination.open(gpa, testing.io, clock.clock(), .{
-            .project_db = ":memory:",
-            .planner_db = ":memory:",
-            .caller = .{ .id = "yw_role", .session = "s_wait", .cwd = "/p", .role = role },
-        });
-        defer coordination.deinit();
-
-        const waited = try Coordination.helper_call(
-            &coordination,
-            arena,
-            .subagent_wait,
-            "{\"ids\":[]}",
-            &stop,
-        );
-        try testing.expect(!waited.failed);
-        try testing.expectEqualStrings("{}", waited.text);
-
-        const listed = try Coordination.helper_call(
-            &coordination,
-            arena,
-            .subagent_list,
-            "{}",
-            &stop,
-        );
-        const starter = switch (role) {
-            .main, .orchestrator, .workflow => true,
-            .subagent, .reviewer, .specialist, .consultant, .oracle => false,
-        };
-        try testing.expectEqual(!starter, listed.failed);
-        if (!starter) {
-            try testing.expect(std.mem.startsWith(u8, listed.text, "subagent management: not "));
-        }
-    }
-
-    // agent_call enforces route admission before use_plan on non-main callers with step/plan.
-    {
-        var clock: clock_module.FakeClock = .{};
-        var coordination: Coordination = undefined;
-        try coordination.open(gpa, testing.io, clock.clock(), .{
-            .project_db = ":memory:",
-            .planner_db = ":memory:",
-            .caller = .{ .id = "yw_sub", .session = "s_plan", .cwd = "/p", .role = .subagent },
-        });
-        defer coordination.deinit();
-        const res = try Coordination.helper_call(
-            &coordination,
-            arena,
-            .agent,
-            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1,\"plan\":999}",
-            &stop,
-        );
-        try testing.expect(res.failed);
-        try testing.expectEqualStrings(
-            "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
-            res.text,
-        );
-    }
 }
 
 test {

@@ -4838,7 +4838,7 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         try testing.expectEqualStrings("no subagents", o_status.text);
     }
 
-    // Orchestrator is refused agent start verbs with clean text (no enum tags), allows agent.status.
+    // Orchestrator is refused agent start verbs cleanly (no enum tags) and allows agent.status.
     var orch_rig: Rig = undefined;
     try orch_rig.init();
     defer orch_rig.deinit();
