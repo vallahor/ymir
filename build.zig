@@ -344,14 +344,14 @@ pub fn build(b: *std.Build) void {
     p0_driver.has_side_effects = true;
     b.step("p0_driver", "Run the P1 process driver on this build's server")
         .dependOn(&p0_driver.step);
-    // `zig build bench_arm -- APP_TREE DIR | --clean DIR`: the Zig server arm of the bench
-    // runner. The tool builds the ReleaseFast server itself, with the app's build id.
+    // `zig build bench_arm -- DIR | --clean DIR`: the Zig server arm of the bench runner. The
+    // tool installs this checkout, ReleaseFast, with `--prefix DIR`.
     const bench_arm = b.addRunArtifact(tool_exe(b, "bench_arm"));
     bench_arm.setCwd(b.path("."));
     bench_arm.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     bench_arm.addPassthruArgs();
     bench_arm.has_side_effects = true;
-    b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
+    b.step("bench_arm", "Make a bench arm dir (DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
     // `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]`: the codemode chunks
     // on this build's server and on the BASE_BIN evaluator, timed per process.

@@ -77,19 +77,33 @@ pub const PreparedBundle = struct {
     path: []const u8 = "",
 };
 
+/// What `create_bundle` found, for the refusal text.
+pub const BundleDiagnostics = struct {
+    /// Commits of the branch whose patch is not in the target (`git cherry` "+" lines).
+    unmerged_commits: u32 = 0,
+};
+
 /// Policy options for `create_bundle` and `prepare_bundle`.
 pub const BundleOptions = struct {
     /// Target ref or commit SHA used to compute `merge-base`; empty defaults to `HEAD`.
     base: []const u8 = "",
     /// Maximum allowed bundle size in bytes.
     max_bytes: u64 = BUNDLE_BYTES_MAX,
+    /// Filled for the caller of this one call; null: not wanted.
+    diagnostics: ?*BundleDiagnostics = null,
 };
 
-/// Model-visible refusal text for a bundle failure.
-pub fn bundle_refusal_text(err: BundleError) []const u8 {
+/// Model-visible refusal text for a bundle failure. `unmerged_commits`: from
+/// `BundleDiagnostics`; `buffer` holds the text of a too-large bundle.
+pub fn bundle_refusal_text(buffer: []u8, err: BundleError, unmerged_commits: u32) []const u8 {
+    const too_large = "branch delete refused: git bundle exceeds the 64 MiB limit";
     return switch (err) {
         error.BundleVerifyFailed => "branch delete refused: git bundle verification failed",
-        error.BundleTooLarge => "branch delete refused: git bundle exceeds the 64 MiB limit",
+        error.BundleTooLarge => std.mem.print(
+            buffer,
+            too_large ++ "; commits of the branch not in the base by patch (git cherry): {d}",
+            .{unmerged_commits},
+        ) catch too_large,
         else => "branch delete refused: no git bundle was written",
     };
 }
@@ -871,10 +885,11 @@ pub fn verify_bundle(
     if (!has_refs) return error.BundleVerifyFailed;
 }
 
-/// Writes a size-bounded, verified git bundle of `<merge-base>..refs/heads/<branch>` to
-/// `bundle_path`. When `base..tip` is empty (branch is already in target), writes no file and
-/// returns `.not_needed`. Refuses if bundling fails, exceeds `options.max_bytes`, or fails
-/// `git bundle verify`.
+/// Writes a size-bounded, verified git bundle of the branch commits whose patch is not in the
+/// target (`git cherry` "+" commits) to `bundle_path`. When every patch is in the target
+/// (also after a history rewrite, where merge-base..tip holds the old history), writes no file
+/// and returns `.not_needed`. Refuses if bundling fails, exceeds `options.max_bytes`, or fails
+/// `git bundle verify`; `options.diagnostics` gets the count of "+" commits.
 pub fn create_bundle(
     io: Io,
     memory: []u8,
@@ -895,12 +910,13 @@ pub fn create_bundle(
     }, &tip_buf)) orelse return error.BundleFailed;
 
     var mb_buf: [SHA_BYTES_MAX]u8 = undefined;
-    const target = if (options.base.len == 0) "HEAD" else options.base;
+    var target: []const u8 = if (options.base.len == 0) "HEAD" else options.base;
     const mb = (try run_git_line(io, memory, repo_root, &.{
         "merge-base", target, ref,
     }, &mb_buf)) orelse blk: {
         if (options.base.len == 0 or std.mem.eql(u8, options.base, "HEAD"))
             return error.BundleFailed;
+        target = "HEAD";
         break :blk (try run_git_line(io, memory, repo_root, &.{
             "merge-base", "HEAD", ref,
         }, &mb_buf)) orelse return error.BundleFailed;
@@ -909,11 +925,38 @@ pub fn create_bundle(
     // Branch is fully merged into target (0 commits ahead): tip is already in target.
     if (std.mem.eql(u8, mb, tip)) return .not_needed;
 
+    // The `git cherry` "+" commits: no merges, patch not in the target. `rev-list` counts
+    // them with a bounded output, where `git cherry` prints a line per commit of
+    // merge-base..tip (thousands after a history rewrite).
+    var symmetric_buf: [2 * REF_BYTES_MAX + 3]u8 = undefined;
+    const symmetric = std.mem.print(&symmetric_buf, "{s}...{s}", .{ target, ref }) catch
+        return error.PathTooLong;
+    var count_buf: [16]u8 = undefined;
+    const count_text = (try run_git_line(io, memory, repo_root, &.{
+        "rev-list", "--count", "--cherry-pick", "--right-only", "--no-merges", symmetric,
+    }, &count_buf)) orelse return error.BundleFailed;
+    const unmerged = std.fmt.parseInt(u32, count_text, 10) catch return error.BundleFailed;
+    if (options.diagnostics) |diagnostics| diagnostics.unmerged_commits = unmerged;
+    if (unmerged == 0) return .not_needed;
+
+    // Bundle from the parent of the oldest "+" commit: a "+" commit is never an ancestor of
+    // an older one in topological order, so the range holds them all. A list longer than
+    // the git output limit keeps merge-base..tip; the size limit then refuses with the count.
+    var oldest_buf: [GIT_OUTPUT_MAX]u8 = undefined;
+    const listed = try run_git_line(io, memory, repo_root, &.{
+        "rev-list",     "--reverse",   "--topo-order", "--cherry-pick",
+        "--right-only", "--no-merges", symmetric,
+    }, &oldest_buf);
+    var start_buf: [SHA_BYTES_MAX + 1]u8 = undefined;
+    const start = if (listed) |lines| std.mem.print(&start_buf, "{s}^", .{
+        std.mem.sliceTo(lines, '\n'),
+    }) catch return error.PathTooLong else mb;
+
     if (std.fs.path.dirname(bundle_path)) |parent| {
         Io.Dir.cwd().createDirPath(io, parent) catch return error.DirCreateFailed;
     }
-    var range_buf: [SHA_BYTES_MAX + 2 + REF_BYTES_MAX]u8 = undefined;
-    const range = std.mem.print(&range_buf, "{s}..{s}", .{ mb, ref }) catch
+    var range_buf: [SHA_BYTES_MAX + 3 + REF_BYTES_MAX]u8 = undefined;
+    const range = std.mem.print(&range_buf, "{s}..{s}", .{ start, ref }) catch
         return error.PathTooLong;
     const ok = try run_git(io, memory, repo_root, &.{
         "bundle", "create", bundle_path, range,

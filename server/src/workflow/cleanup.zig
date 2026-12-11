@@ -471,16 +471,24 @@ pub fn run_cleanup(
             },
         }
     } else if (br_row) |br| {
+        var diagnostics: branch_ledger.BundleDiagnostics = .{};
+        var delete_opts = bundle_opts;
+        delete_opts.diagnostics = &diagnostics;
         const bundle_out = branch_ledger.delete_branch_with_bundle(
             io,
             mem,
             project_root,
             br.path,
             bundle_path,
-            bundle_opts,
+            delete_opts,
             is_auto_prunable,
         ) catch |err| {
-            return refuse_outcome(arena, branch_ledger.bundle_refusal_text(err));
+            var text_buf: [cleanup_module.ERROR_MAX]u8 = undefined;
+            return refuse_outcome(arena, branch_ledger.bundle_refusal_text(
+                &text_buf,
+                err,
+                diagnostics.unmerged_commits,
+            ));
         };
         did_remove_br = true;
         if (bundle_out == .written) {
@@ -836,21 +844,29 @@ pub fn cleanup_merged_lane(
             },
         }
     } else if (br_name.len > 0) {
+        var diagnostics: branch_ledger.BundleDiagnostics = .{};
+        var delete_opts = bundle_opts;
+        delete_opts.diagnostics = &diagnostics;
         _ = branch_ledger.delete_branch_with_bundle(
             opts.io,
             mem,
             project_root,
             br_name,
             bundle_path,
-            bundle_opts,
+            delete_opts,
             false,
         ) catch |err| {
+            var text_buf: [cleanup_module.ERROR_MAX]u8 = undefined;
             return .{
                 .outcome = .refused,
                 .summary_written = true,
                 .archive_path = archived.archive_path,
                 .archived_files = archived.files_copied,
-                .reason = branch_ledger.bundle_refusal_text(err),
+                .reason = try arena.dupe(u8, branch_ledger.bundle_refusal_text(
+                    &text_buf,
+                    err,
+                    diagnostics.unmerged_commits,
+                )),
             };
         };
         did_remove_br = true;

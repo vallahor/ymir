@@ -1,42 +1,47 @@
-//! The Zig server arm of the bench runner: one BENCH_BUILD dir with an app build and this server.
+//! The Zig server arm of the bench runner: one install of this checkout, built for speed.
 //!
-//!   zig build bench_arm -- APP_TREE DIR
+//!   zig build bench_arm -- DIR
 //!   zig build bench_arm -- --clean DIR
 //!
-//! APP_TREE is a git checkout of the app with a finished build: build/ymir and
-//! build/ymir.server-build. The tool builds this server (`zig build -j1 -Doptimize=ReleaseFast
-//! -Dbuild_id=ID`) in the current folder, the repository root, with ID, the first field of
-//! build/ymir.server-build, so the app takes it as its own server. It makes DIR (it must not
-//! exist):
-//!   DIR/.git                     a shared clone of APP_TREE with HEAD at its commit (no files
-//!                                checked out)
-//!   DIR/.bench-arm               the marker: --clean removes only a dir that has it
-//!   DIR/build/ymir               the app
-//!   DIR/build/ymir.server-build  the app's server build record
-//!   DIR/build/ymir-server        this server, built with ID
-//!   DIR/build/libfff_c.dylib     when APP_TREE has it
-//! and prints DIR. The bench runner takes it as BENCH_BUILD=DIR (with COMMIT, the commit of
-//! APP_TREE). The app then links its sessions to DIR/build/ymir-server. The runner's CTX_AT
-//! reaches this server through the env: a main session folds past CTX_AT tokens, over the
-//! `context` setting's `at`. --clean DIR removes such a dir. Env ZIG: the zig binary (default:
-//! zig on PATH; the build step sets it). Exit 0 on success, 1 on a failure, 2 on a usage error.
+//! Run it in the checkout of the arm (its worktree): the tool installs that checkout with
+//! `zig build -j1 -Doptimize=ReleaseFast --prefix DIR` and checks that the server starts
+//! (`DIR/bin/ymir-server --version`). It makes DIR (it must not exist):
+//!   DIR/.bench-arm          the marker: --clean removes only a dir that has it
+//!   DIR/bin/ymir-server     the server; the bench runner takes this path
+//!   DIR/bin/libfff_c.dylib  from the fff package of the build, else from env YMIR_FFF_LIB
+//! and prints DIR. --clean DIR removes such a dir. Env ZIG: the zig binary (default: zig on
+//! PATH; the build step sets it). Exit 0 on success, 1 on a failure, 2 on a usage error.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const common = @import("gate/common.zig");
 
-const USAGE = "usage: zig build bench_arm -- APP_TREE DIR | --clean DIR";
+const USAGE = "usage: zig build bench_arm -- DIR | --clean DIR";
 const BUILD_SECONDS_MAX = 3600;
-const GIT_SECONDS_MAX = 300;
 const VERSION_SECONDS_MAX = 30;
 const COPY_SECONDS_MAX = 300;
 /// The file that marks a dir this tool made, and its text. The text stays the one that
 /// tools/bench_arm.lua wrote, so --clean still removes the dirs it made.
 const MARKER = ".bench-arm";
 const MARKER_TEXT = "made by tools/bench_arm.lua\n";
-const BUILD_ID_DIGITS = 64;
+const SERVER_NAME = "ymir-server";
+/// The fff library that ymir-server loads from beside its binary (server/src/search/fff.zig).
+const FFF_NAME = "libfff_c.dylib";
+const FFF_ENV = "YMIR_FFF_LIB";
 
 const Failure = error{ Failed, OutOfMemory };
+
+/// The command line after `--`.
+const Command = union(enum) {
+    make: []const u8,
+    clean: []const u8,
+
+    fn parse(args: []const []const u8) ?Command {
+        if (args.len == 2 and !std.mem.startsWith(u8, args[1], "--")) return .{ .make = args[1] };
+        if (args.len == 3 and std.mem.eql(u8, args[1], "--clean")) return .{ .clean = args[2] };
+        return null;
+    }
+};
 
 const Arm = struct {
     arena: std.mem.Allocator,
@@ -82,75 +87,44 @@ const Arm = struct {
         try a.print("removed {s}\n", .{dir});
     }
 
-    fn make(a: *Arm, repo: []const u8, app: []const u8, dir: []const u8, zig: []const u8) !void {
+    fn make(
+        a: *Arm,
+        repo: []const u8,
+        dir: []const u8,
+        zig: []const u8,
+        fff_env: ?[]const u8,
+    ) Failure!void {
         const cwd = Io.Dir.cwd();
         if (!common.exists(a.io, cwd, try common.join(a.arena, &.{ repo, "build.zig" }))) {
             return a.fail(1, "no build.zig in {s}", .{repo});
         }
         if (common.exists(a.io, cwd, dir)) return a.fail(1, "{s} exists", .{dir});
-        const record_path = try common.join(a.arena, &.{ app, "build", "ymir.server-build" });
-        const record = try common.read_or_null(a.arena, a.io, cwd, record_path) orelse
-            return a.fail(1, "no build/ymir.server-build in {s}", .{app});
-        const id = build_id(record) orelse return a.fail(
-            1,
-            "the first field of build/ymir.server-build is not a 64-digit build id",
-            .{},
-        );
-        if (!common.exists(a.io, cwd, try common.join(a.arena, &.{ app, "build", "ymir" }))) {
-            return a.fail(1, "no build/ymir in {s}", .{app});
-        }
-        const commit = first_hex(try a.run(&.{
-            "git", "-C", app, "rev-parse", "--verify", "HEAD^{commit}",
-        }, .{ .timeout_seconds = GIT_SECONDS_MAX }));
-
-        // The server first: a failed build leaves no dir.
-        _ = try a.run(&.{
-            zig,
-            "build",
-            "-j1",
-            "-Doptimize=ReleaseFast",
-            try a.arena.print("-Dbuild_id={s}", .{id}),
-        }, .{ .cwd = repo, .timeout_seconds = BUILD_SECONDS_MAX });
-        const server = try common.join(a.arena, &.{ repo, "zig-out", "bin", "ymir-server" });
-        const version = try a.run(&.{ server, "--version" }, .{
-            .timeout_seconds = VERSION_SECONDS_MAX,
-        });
-        if (std.mem.find(u8, version, id) == null) {
-            return a.fail(1, "the server reports another build id: {s}", .{version});
-        }
-
-        _ = try a.run(&.{ "git", "clone", "-q", "--shared", "--no-checkout", app, dir }, .{
-            .timeout_seconds = GIT_SECONDS_MAX,
-        });
         // The marker first: --clean can remove a dir that a later step left half made.
+        cwd.createDirPath(a.io, dir) catch |err| return a.fail(1, "{s}: {t}", .{ dir, err });
         cwd.writeFile(a.io, .{
             .sub_path = try common.join(a.arena, &.{ dir, MARKER }),
             .data = MARKER_TEXT,
         }) catch |err| return a.fail(1, "{s}/{s}: {t}", .{ dir, MARKER, err });
-        // HEAD at the commit with no checkout: the runner checks HEAD only, and the files are
-        // not needed.
-        _ = try a.run(&.{ "git", "-C", dir, "update-ref", "--no-deref", "HEAD", commit }, .{
-            .timeout_seconds = GIT_SECONDS_MAX,
+
+        _ = try a.run(&build_argv(zig, dir), .{
+            .cwd = repo,
+            .timeout_seconds = BUILD_SECONDS_MAX,
         });
-        const build = try common.join(a.arena, &.{ dir, "build" });
-        Io.Dir.createDirAbsolute(a.io, build, .default_dir) catch |err|
-            return a.fail(1, "{s}: {t}", .{ build, err });
-        const fff = try common.join(a.arena, &.{ app, "build", "libfff_c.dylib" });
-        const files = [_][]const u8{
-            try common.join(a.arena, &.{ app, "build", "ymir" }),
-            record_path,
-            server,
-            fff,
-        };
-        const count: usize = if (common.exists(a.io, cwd, fff)) files.len else files.len - 1;
-        for (files[0..count]) |file| {
-            _ = try a.run(&.{ "cp", "-p", file, build }, .{ .timeout_seconds = COPY_SECONDS_MAX });
-        }
-        const head = first_hex(try a.run(&.{ "git", "-C", dir, "rev-parse", "HEAD" }, .{
-            .timeout_seconds = GIT_SECONDS_MAX,
-        }));
-        if (!std.mem.eql(u8, head, commit)) {
-            return a.fail(1, "{s} HEAD is {s}, not {s}", .{ dir, head, commit });
+        const bin = try common.join(a.arena, &.{ dir, "bin" });
+        const server = try common.join(a.arena, &.{ bin, SERVER_NAME });
+        _ = try a.run(&.{ server, "--version" }, .{ .timeout_seconds = VERSION_SECONDS_MAX });
+        // The build installs fff only when its package was fetched; the env names a copy.
+        const fff = try common.join(a.arena, &.{ bin, FFF_NAME });
+        if (!common.exists(a.io, cwd, fff)) {
+            if (fff_env) |source| {
+                _ = try a.run(&.{ "cp", "-p", source, fff }, .{
+                    .timeout_seconds = COPY_SECONDS_MAX,
+                });
+            } else {
+                try a.print("no {s} in {s} and no {s}: the server searches without fff\n", .{
+                    FFF_NAME, bin, FFF_ENV,
+                });
+            }
         }
         try a.print("{s}\n", .{dir});
     }
@@ -160,22 +134,9 @@ const Arm = struct {
     }
 };
 
-/// The first run of hex digits in text, or "" when it has none.
-fn first_hex(text: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < text.len and !std.ascii.isHex(text[start])) start += 1;
-    var end = start;
-    while (end < text.len and std.ascii.isHex(text[end])) end += 1;
-    return text[start..end];
-}
-
-/// The build id: the record's first field, 64 hex digits followed by a space.
-fn build_id(record: []const u8) ?[]const u8 {
-    var end: usize = 0;
-    while (end < record.len and std.ascii.isHex(record[end])) end += 1;
-    if (end == record.len or !common.is_space(record[end])) return null;
-    if (end != BUILD_ID_DIGITS) return null;
-    return record[0..end];
+/// The install of the checkout into DIR: the server, the clients and fff when fetched.
+fn build_argv(zig: []const u8, dir: []const u8) [6][]const u8 {
+    return .{ zig, "build", "-j1", "-Doptimize=ReleaseFast", "--prefix", dir };
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -192,7 +153,8 @@ pub fn main(init: std.process.Init) !u8 {
     const output: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
 
     var arm: Arm = .{ .arena = arena, .io = io, .output = output };
-    const result = run_arm(&arm, args, init.environ_map.get("ZIG") orelse "zig");
+    const zig = init.environ_map.get("ZIG") orelse "zig";
+    const result = run_arm(&arm, args, zig, init.environ_map.get(FFF_ENV));
     result catch |err| switch (err) {
         error.Failed => {
             try output.print_err("bench_arm: {s}\n", .{arm.why});
@@ -200,34 +162,67 @@ pub fn main(init: std.process.Init) !u8 {
         },
         else => |rest| return rest,
     };
+    try output.out.flush();
     return 0;
 }
 
-fn run_arm(arm: *Arm, args: []const [:0]const u8, zig: []const u8) !void {
+fn run_arm(
+    arm: *Arm,
+    args: []const [:0]const u8,
+    zig: []const u8,
+    fff_env: ?[]const u8,
+) !void {
     if (builtin.os.tag == .windows) {
         return arm.fail(2, "the bench runner does not run on Windows", .{});
     }
+    const words = try arm.arena.alloc([]const u8, args.len);
+    for (words, args) |*word, arg| word.* = arg;
+    const command = Command.parse(words) orelse return arm.fail(2, USAGE, .{});
     const cwd = try std.process.currentPathAlloc(arm.io, arm.arena);
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--clean")) {
-        if (args.len != 3) return arm.fail(2, USAGE, .{});
-        return arm.clean(try arm.absolute(cwd, args[2]));
+    switch (command) {
+        .clean => |dir| return arm.clean(try arm.absolute(cwd, dir)),
+        // The repository: the build step runs the tool in the checkout's root.
+        .make => |dir| return arm.make(cwd, try arm.absolute(cwd, dir), zig, fff_env),
     }
-    if (args.len != 3) return arm.fail(2, USAGE, .{});
-    // The repository: the build step runs the tool in the repository root.
-    return arm.make(cwd, try arm.absolute(cwd, args[1]), try arm.absolute(cwd, args[2]), zig);
 }
 
-test "bench arm reads the build id and the commit" {
-    // no reference test: build tool moved from tools/bench_arm.lua; proof:
-    // bench_arm-lua.txt and bench_arm-zig.txt in the lane's run folder
-    const id = "1111111111111111111111111111111111111111111111111111111111111111";
-    try std.testing.expectEqualStrings(id, build_id(id ++ " other\n").?);
-    try std.testing.expectEqualStrings(id, build_id(id ++ "\tx").?);
-    try std.testing.expectEqual(null, build_id(id));
-    try std.testing.expectEqual(null, build_id(id[1..] ++ " other"));
-    try std.testing.expectEqual(null, build_id(id ++ "1 other"));
-    try std.testing.expectEqual(null, build_id("g" ++ id ++ " other"));
-    try std.testing.expectEqualStrings("ab12", first_hex("ab12\n"));
-    try std.testing.expectEqualStrings("ab12", first_hex("  ab12 cd"));
-    try std.testing.expectEqualStrings("", first_hex("\n"));
+test "bench arm: one DIR makes an arm of this checkout; --clean DIR removes it" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("arm", (Command.parse(&.{ "bench_arm", "arm" }) orelse
+        return error.NoCommand).make);
+    try testing.expectEqualStrings("arm", (Command.parse(&.{ "bench_arm", "--clean", "arm" }) orelse
+        return error.NoCommand).clean);
+    // The old form named an app tree first; it is a usage error now.
+    try testing.expectEqual(null, Command.parse(&.{ "bench_arm", "app", "arm" }));
+    try testing.expectEqual(null, Command.parse(&.{ "bench_arm", "--clean" }));
+    try testing.expectEqual(null, Command.parse(&.{"bench_arm"}));
+    const argv = build_argv("zig", "/arms/a");
+    const expected = [_][]const u8{
+        "zig", "build", "-j1", "-Doptimize=ReleaseFast", "--prefix", "/arms/a",
+    };
+    for (expected, argv) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "bench arm: --clean removes a marked dir and refuses another" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var out_buffer: [512]u8 = undefined;
+    var err_buffer: [512]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buffer);
+    var err: Io.Writer = .fixed(&err_buffer);
+    var arm: Arm = .{ .arena = arena, .io = io, .output = .{ .out = &out, .err = &err } };
+
+    try tmp.dir.createDirPath(io, "arm/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "arm/" ++ MARKER, .data = MARKER_TEXT });
+    try tmp.dir.createDirPath(io, "other");
+    try testing.expectError(error.Failed, arm.clean(try common.join(arena, &.{ root, "other" })));
+    try testing.expect(common.exists(io, tmp.dir, "other"));
+    try arm.clean(try common.join(arena, &.{ root, "arm" }));
+    try testing.expect(!common.exists(io, tmp.dir, "arm"));
 }

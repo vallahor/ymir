@@ -5757,10 +5757,12 @@ test "host: x-ymir/host/shutdown validates auth/params, notifies clients and sto
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    // A short root under the system temp folder: a checkout's `.zig-cache/tmp` path can make
+    // the socket path longer than `sun_path`.
+    const base = try @import("safe_root").create_host_root(gpa, io);
     defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("host shutdown test cleanup: {t}", .{err});
     const listen_dir = try paths.join(gpa, .native, &.{ base, "listen" });
     defer gpa.free(listen_dir);
     try std.Io.Dir.cwd().createDirPath(io, listen_dir);
