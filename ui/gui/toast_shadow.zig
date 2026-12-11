@@ -54,7 +54,7 @@ comptime {
 }
 
 // Gaussian CDF along the rounded box's signed distance (exact at a straight, isolated edge).
-// Abramowitz and Stegun 7.1.26 approximates erfc; keep the same formula in toast_shadow.metal.
+// Abramowitz and Stegun 7.1.26 approximates erfc.
 fn gaussian_tail(distance: f32, sigma: f32) f32 {
     const z = distance * (-std.math.sqrt1_2 / sigma);
     const a = @abs(z);

@@ -28,6 +28,7 @@ test {
     _ = @import("cache_image_test.zig");
     _ = @import("glyph_batch_test.zig");
     _ = @import("replay_bins_test.zig");
+    _ = @import("shadow_batch_test.zig");
     _ = @import("cache_coverage_test.zig");
     _ = @import("cache_mutations.zig");
     _ = @import("window_test.zig");
@@ -299,6 +300,6 @@ fn expect_metal_pixels(renderer: *Renderer, expected: gui.png.Image) !void {
         }
     }
     // SDL software blending and Metal UNORM blending can round differently by one step.
-    std.debug.print("Metal toast: largest GPU/software channel difference {d}\n", .{largest});
+    std.debug.print("Metal toast: largest Metal/software channel difference {d}\n", .{largest});
     try testing.expect(largest <= 1);
 }
