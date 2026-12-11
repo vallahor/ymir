@@ -3749,11 +3749,13 @@ const BatchEnd = struct { edited: bool, report_candidate: bool };
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
 fn batch_needs_guide_print(slots: []const Slot) bool {
     const Direct = enum { codemode, read, grep, find, ls, edit, write };
+    var has_codemode = false;
     for (slots) |slot| {
         if (!slot.allowed) continue;
-        if (std.meta.stringToEnum(Direct, slot.call.name) == null) return true;
+        const kind = std.meta.stringToEnum(Direct, slot.call.name) orelse return true;
+        if (kind == .codemode) has_codemode = true;
     }
-    return false;
+    return slots.len > 1 and has_codemode;
 }
 
 fn run_batch(native: *Native) TurnError!BatchEnd {
@@ -3956,6 +3958,7 @@ fn prepare_finished_batch(
                 slot.result.unrecorded_effect
             else
                 null,
+            .tree_before = slot.result.tree_before,
             .tree_diff = slot.result.tree_diff,
             .tree_after = slot.result.tree_after,
         };
@@ -7620,4 +7623,29 @@ test "agent H30: slow git census does not block startup and deinit cancels clean
 
     // Immediate teardown cancels the running census and frees everything without leaks.
     project.deinit();
+}
+
+test "agent: batch_needs_guide_print ensures print for multi-call batches with codemode" {
+    const testing = std.testing;
+    const make_slot = struct {
+        fn s(name: []const u8) Slot {
+            return .{
+                .call = .{ .id = "c", .name = name, .args_json = "{}" },
+                .arena = .init(testing.allocator),
+                .allowed = true,
+            };
+        }
+    }.s;
+    const single_cm = [_]Slot{make_slot("codemode")};
+    try testing.expect(!batch_needs_guide_print(&single_cm));
+    const single_read = [_]Slot{make_slot("read")};
+    try testing.expect(!batch_needs_guide_print(&single_read));
+    const multi_read = [_]Slot{ make_slot("read"), make_slot("grep") };
+    try testing.expect(!batch_needs_guide_print(&multi_read));
+    const cm_and_read = [_]Slot{ make_slot("codemode"), make_slot("read") };
+    try testing.expect(batch_needs_guide_print(&cm_and_read));
+    const two_cm = [_]Slot{ make_slot("codemode"), make_slot("codemode") };
+    try testing.expect(batch_needs_guide_print(&two_cm));
+    const direct_bash = [_]Slot{make_slot("bash")};
+    try testing.expect(batch_needs_guide_print(&direct_bash));
 }

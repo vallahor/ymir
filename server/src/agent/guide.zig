@@ -235,9 +235,11 @@ pub const Call = struct {
     nested: []const Call = &.{},
     /// For a codemode call: whether an unrecorded mutating helper ran (null: unknown/synthetic).
     unrecorded_effect: ?bool = null,
-    /// Precomputed tree diff from a script's own tree scan, reused to avoid a duplicate git call.
+    /// Precomputed tree print before the script's first shell/MCP/git-write call.
+    tree_before: ?tree_print.Print = null,
+    /// Precomputed tree diff across shell/MCP/git-write calls inside a codemode script.
     tree_diff: ?tree_print.Tree.Diff = null,
-    /// Precomputed post-script tree print, reused to avoid a duplicate git call.
+    /// Precomputed tree print after the script's last shell/MCP/git-write call.
     tree_after: ?tree_print.Print = null,
 };
 
@@ -305,6 +307,10 @@ pub fn pick(guide: *Guide, kind: Kind) bool {
     return true;
 }
 
+fn prints_equal(a: tree_print.Print, b: tree_print.Print) bool {
+    return a.git == b.git and a.hash == b.hash and std.mem.eql(u8, a.base_id(), b.base_id());
+}
+
 fn tree(guide: *const Guide, io: std.Io, cwd: []const u8) tree_print.Tree {
     return .{
         .io = io,
@@ -360,18 +366,25 @@ pub fn turn(
     }
     if (has_shell) {
         const precomputed: ?struct { diff: tree_print.Tree.Diff, after: ?tree_print.Print } = blk: {
-            if (calls.len == 1) {
-                if (calls[0].tree_diff) |d| {
-                    if (calls[0].tree_after != null or d == .unchanged) {
-                        break :blk .{ .diff = d, .after = calls[0].tree_after };
+            if (calls.len != 1) break :blk null;
+            const d = calls[0].tree_diff orelse break :blk null;
+            if (calls[0].tree_after == null and d != .unchanged and !has_mutation) break :blk null;
+            if (guide.print) |prev| {
+                if (!guide.print_stale) {
+                    if (calls[0].tree_before) |before| {
+                        if (!prints_equal(before, prev)) break :blk null;
+                    } else if (!(d == .unchanged and calls[0].tree_after == null)) {
+                        break :blk null;
                     }
                 }
             }
-            break :blk null;
+            break :blk .{ .diff = d, .after = calls[0].tree_after };
         };
         if (precomputed) |res| {
             const in_git = if (res.after) |after|
                 after.git
+            else if (calls[0].tree_before) |before|
+                before.git
             else if (guide.print) |p|
                 p.git
             else
@@ -384,6 +397,8 @@ pub fn turn(
             if (res.after) |after| {
                 guide.print = after;
                 guide.print_stale = false;
+            } else if (has_mutation or res.diff != .unchanged) {
+                guide.print_stale = true;
             }
         } else if (guide.print) |before| {
             const res = try guide.tree(context.io, context.cwd).diff_print(guide.gpa, before);

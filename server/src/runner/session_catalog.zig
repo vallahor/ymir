@@ -409,6 +409,8 @@ pub const SessionCatalog = struct {
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.stop_tooling_census();
+        session.codemode.spec.cancel(session.gpa, session.io);
+        session.codemode.spec.join(session.io);
         session.gpa.free(session.tooling_root);
         session.harness.context.finder = null;
         session.harness.context.search_scope = null;
@@ -740,6 +742,7 @@ const HarnessView = struct {
             .wire_details = result.wire_details,
             .failed = result.failed,
             .outline_read = result.outline_read,
+            .reuse_skipped = result.reuse_skipped,
             .nav = result.nav,
         };
     }

@@ -3056,6 +3056,7 @@ test "guide: pure read codemode, edit-only, and precomputed tree_diff batches sk
         .name = "codemode",
         .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
         .unrecorded_effect = false,
+        .tree_before = base_print,
         .tree_diff = .unchanged,
         .tree_after = next_print,
     }};
@@ -3063,14 +3064,107 @@ test "guide: pure read codemode, edit-only, and precomputed tree_diff batches sk
     try testing.expectEqual(next_print, guide.print.?);
     try testing.expect(!guide.print_stale);
 
+    // Matching tree_before when print_stale is false also reuses precomputed diff without git.
+    const third_print: tree_print.Print = .{ .hash = 101, .git = true };
+    const shell_matching = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = next_print,
+        .tree_diff = .unchanged,
+        .tree_after = third_print,
+    }};
+    _ = try guide.turn(arena, ctx, &shell_matching, false);
+    try testing.expectEqual(third_print, guide.print.?);
+    try testing.expect(!guide.print_stale);
+
     // TestReuse-skipped shell batch (.tree_diff = .unchanged, .tree_after = null) keeps print.
     const reuse_hit = [_]Call{.{
         .name = "codemode",
         .nested = &.{.{ .name = "bash", .args = "{\"command\":\"./test.sh a > log 2>&1\"}" }},
         .unrecorded_effect = false,
+        .tree_before = third_print,
         .tree_diff = .unchanged,
         .tree_after = null,
     }};
     _ = try guide.turn(arena, ctx, &reuse_hit, false);
-    try testing.expectEqual(next_print, guide.print.?);
+    try testing.expectEqual(third_print, guide.print.?);
+    try testing.expect(!guide.print_stale);
+
+    // Shell + edit batch with tree_after = null (post-shell edit) marks print_stale = true.
+    const shell_and_edit = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{
+            .{ .name = "bash", .args = "{\"command\":\"make\"}" },
+            .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" },
+        },
+        .unrecorded_effect = false,
+        .tree_before = third_print,
+        .tree_diff = .unchanged,
+        .tree_after = null,
+    }};
+    _ = try guide.turn(arena, ctx, &shell_and_edit, false);
+    try testing.expect(guide.print_stale);
+}
+
+test "guide: detects between-turn writes and multi-call codemode shell changes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var env_map = try testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var git_env = try tree_print.git_environment(testing.allocator, &env_map);
+    defer git_env.deinit();
+    try git_env.put("GIT_CEILING_DIRECTORIES", std.fs.path.dirname(cwd).?);
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    guide.git_env = &git_env;
+    try guide.begin(testing.io, cwd);
+    const p0 = guide.print.?;
+
+    // External process / background job mutates the tree between turns.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ext.txt", .data = "external\n" });
+    const tree: tree_print.Tree = .{ .io = testing.io, .cwd = cwd, .git_env = &git_env };
+    const p1 = try tree.take(testing.allocator, .{});
+    try testing.expect(p1.hash != p0.hash);
+
+    // Single codemode call reports .unchanged from its own p1->p1 scan, but guide compares
+    // tree_before (p1) against guide.print (p0), falls back to diff_print, and detects the change.
+    const ctx: Context = .{ .io = testing.io, .cwd = cwd };
+    const between_turn = [_]Call{.{
+        .name = "codemode",
+        .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+        .unrecorded_effect = false,
+        .tree_before = p1,
+        .tree_diff = .unchanged,
+        .tree_after = p1,
+    }};
+    _ = try guide.turn(arena, ctx, &between_turn, false);
+    try testing.expect(guide.mutated);
+    try testing.expectEqual(p1.hash, guide.print.?.hash);
+    try testing.expect(!guide.print_stale);
+
+    // Multi-call batch with codemode ignores single-call precomputed diff and scans against print.
+    var g2: Guide = .init(testing.allocator);
+    defer g2.deinit();
+    g2.git_env = &git_env;
+    try g2.ensure_print(testing.io, cwd);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "multi.txt", .data = "from multi\n" });
+    const multi_batch = [_]Call{
+        .{
+            .name = "codemode",
+            .nested = &.{.{ .name = "bash", .args = "{\"command\":\"make\"}" }},
+            .unrecorded_effect = false,
+            .tree_before = p1,
+            .tree_diff = .unchanged,
+            .tree_after = p1,
+        },
+        .{ .name = "read", .args = "{\"path\":\"a.txt\"}" },
+    };
+    _ = try g2.turn(arena, ctx, &multi_batch, false);
+    try testing.expect(g2.mutated);
 }

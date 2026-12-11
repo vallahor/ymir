@@ -89,6 +89,8 @@ pub const Result = struct {
     nested: []const Nested = &.{},
     /// A script ran a mutating native helper without a nested catalog record.
     unrecorded_effect: bool = false,
+    /// Tree print before the script's first shell/MCP/git-write call, for guide baseline check.
+    tree_before: ?@import("tree_print.zig").Print = null,
     /// Tree diff computed by the script across its shell/MCP/git-write calls, reused by guide.
     tree_diff: ?@import("tree_print.zig").Tree.Diff = null,
     /// Tree print after the script's last shell/MCP/git-write call, reused by guide.

@@ -1280,6 +1280,7 @@ pub fn run(
         if (!stop.load(.acquire) and cache.skip_shell(io, command, epoch)) return .{
             .text = "",
             .details_json = "{\"exit\":0,\"ms\":0}",
+            .reuse_skipped = true,
         };
     };
     const eligible = is_bash and !background and options.bash_purpose == .tool and
@@ -1301,6 +1302,7 @@ pub fn run(
         if (stop.load(.acquire)) return interrupted();
         var result = hit.result;
         result.text = try TestReuse.append_note(arena, result.text, hit.note);
+        result.reuse_skipped = true;
         return result;
     };
     // A heavy build: the disk floor first, then a build slot. A foreground run frees it when

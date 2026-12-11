@@ -54,6 +54,8 @@ pub const Result = struct {
     outline_read: bool = false,
     /// A foreground shell exited successfully by itself. Not sent over the wire.
     test_passed: bool = false,
+    /// TestReuse skipped running the shell for this call. Not sent over the wire.
+    reuse_skipped: bool = false,
     /// A navigation line for the model ("[in Name first-last]"; "" none): it follows a direct
     /// call's text and a script's output, never the text a script gets.
     nav: []const u8 = "",

@@ -213,7 +213,12 @@ fn expect_log(
 ) Allocator.Error!void {
     const reuse = if (claim) |claimed| claimed.reuse else null;
     if (claim != null and reuse == null) return;
-    const stamp = if (reuse) |proof| proof.stamp else (try harness.test_stamp(arena)) orelse return;
+    var print_opt: ?@import("../agent/tree_print.zig").Print = null;
+    const stamp = if (reuse) |proof| proof.stamp else blk: {
+        const both = try harness.test_stamp_and_print(arena, harness.context.root);
+        print_opt = both.print;
+        break :blk both.stamp orelse return;
+    };
     const io = harness.context.io;
     const query = try reuse_query(arena, args);
     const cache = &harness.test_reuse;
@@ -222,6 +227,8 @@ fn expect_log(
         .shell = TestReuse.key(shell),
         .key = query.key,
         .stamp = stamp,
+        .print = print_opt,
+        .cwd_key = TestReuse.key(harness.context.root),
         .spec_job = if (reuse) |proof| proof.job else null,
         // A claim must collect its job's result, not answer from an earlier pass.
         .hit = if (claim == null) try cache.lookup(arena, io, .helper, stamp, query) else null,

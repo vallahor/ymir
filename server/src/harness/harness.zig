@@ -775,6 +775,7 @@ fn transfer_result_to_arena(
         .failed = result.failed,
         .image = result.image,
         .outline_read = result.outline_read,
+        .reuse_skipped = result.reuse_skipped,
         .nav = result.nav,
     };
     const fields = [_]*[]const u8{
@@ -853,6 +854,7 @@ fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error
         .failed = result.failed,
         .image = result.image,
         .outline_read = result.outline_read,
+        .reuse_skipped = result.reuse_skipped,
         .nav = try arena.dupe(u8, result.nav),
     };
 }

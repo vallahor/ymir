@@ -994,6 +994,10 @@ pub fn run(
     };
     defer secrets.known.deinit(gpa);
     secrets.refresh();
+    // Must outlive `session_catalog` (whose deinit joins `SpecTests` worker threads) and
+    // `session_tools` (whose harness holds `&git_env`).
+    var git_env = try @import("../agent/tree_print.zig").git_environment(gpa, init.environ_map);
+    defer git_env.deinit();
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (subagent_run != null) launch else root,
@@ -1226,8 +1230,6 @@ pub fn run(
     defer highlighter.deinit();
     const explore_env = init.environ_map.get(explore_module.ENV);
     session_catalog.codemode.explore.pieces = explore_module.pieces_of(explore_env);
-    var git_env = try @import("../agent/tree_print.zig").git_environment(gpa, init.environ_map);
-    defer git_env.deinit();
     session_catalog.codemode.workspace.?.git_env = &git_env;
     session_catalog.codemode.outcome = outcome;
     session_tools.harness.git_env = &git_env;

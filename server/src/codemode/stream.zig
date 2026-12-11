@@ -454,6 +454,7 @@ pub fn finish(
         .failed = result.failed,
         .state_changed = result.state_changed,
         .unrecorded_effect = result.unrecorded_effect,
+        .tree_before = result.tree_before,
         .tree_diff = result.tree_diff,
         .tree_after = result.tree_after,
         .tool_calls = result.tool_calls,

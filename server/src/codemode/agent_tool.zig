@@ -171,7 +171,8 @@ pub fn deinit(tool: *AgentTool) void {
     tool.kept.deinit();
     tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
-    // The session's end ends the job; the state goes with the tool.
+    // Cancel pending starts before join so teardown never spawns new speculative work.
+    tool.spec.cancel(tool.gpa, tool.io);
     tool.spec.join(tool.io);
     tool.spec.deinit(tool.gpa);
 }
@@ -658,10 +659,17 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8, gen: u64) Allocat
     }) catch return;
     // Its shell's pid (the start text "(pid N)"): the claim's wait checks that it lives, a
     // discard sends its group TERM first.
-    const at = std.mem.find(u8, result.text, "(pid ") orelse return;
-    const rest = result.text[at + "(pid ".len ..];
-    const end = std.mem.findScalar(u8, rest, ')') orelse return;
-    const pid = std.fmt.parseInt(i32, rest[0..end], 10) catch return;
+    const pid: i32 = blk: {
+        const at = std.mem.find(u8, result.text, "(pid ") orelse break :blk 0;
+        const rest = result.text[at + "(pid ".len ..];
+        const end = std.mem.findScalar(u8, rest, ')') orelse break :blk 0;
+        break :blk std.fmt.parseInt(i32, rest[0..end], 10) catch 0;
+    };
+    if (tool.spec.is_superseded(gen)) {
+        try SpecTests.kill_job(link, arena, details.job, pid);
+        return;
+    }
+    if (pid <= 0) return;
     try tool.spec.started(tool.gpa, .{
         .job = details.job,
         .pid = pid,
@@ -669,6 +677,7 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8, gen: u64) Allocat
         .log = log,
         .print = print,
         .reuse_stamp = reuse_stamp,
+        .gen = gen,
     });
 }
 
@@ -917,6 +926,7 @@ fn result_with_details(
         .details = try result.patch_coverage.append_to(arena, id, text, details, result.failed),
         .nested = result.nested,
         .unrecorded_effect = result.unrecorded_effect,
+        .tree_before = result.tree_before,
         .tree_diff = result.tree_diff,
         .tree_after = result.tree_after,
         .ops = result.ops,

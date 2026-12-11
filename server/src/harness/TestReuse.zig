@@ -50,6 +50,8 @@ pub const Pending = struct {
     shell: Key,
     key: Key,
     stamp: Stamp,
+    print: ?tree_print.Print = null,
+    cwd_key: Key = @splat(0),
     spec_job: ?u32 = null,
     hit: ?Hit = null,
     served: bool = false,
@@ -151,6 +153,23 @@ pub fn matches_shell(cache: *TestReuse, io: Io, shell: []const u8, match: Match)
     return (match == .ticket or pending.hit != null) and
         !pending.served and cache.current(pending.stamp) and
         std.mem.eql(u8, &pending.shell, &key(shell));
+}
+
+/// Returns the tree print captured alongside the pending test stamp when the pending entry
+/// still matches `shell` and `cwd`. Avoids a second pre-call git scan before running `bash`.
+pub fn pending_print(
+    cache: *TestReuse,
+    io: Io,
+    shell: []const u8,
+    cwd: []const u8,
+) ?tree_print.Print {
+    cache.mutex.lockUncancelable(io);
+    defer cache.mutex.unlock(io);
+    const pending = cache.pending orelse return null;
+    if (pending.served or !cache.current(pending.stamp)) return null;
+    if (!std.mem.eql(u8, &pending.shell, &key(shell))) return null;
+    if (!std.mem.eql(u8, &pending.cwd_key, &key(cwd))) return null;
+    return pending.print;
 }
 
 /// Bash calls this only after admission. Do not expose a report before that check.

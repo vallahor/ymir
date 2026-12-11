@@ -1443,6 +1443,71 @@ test "codemode helpers: a bash that changes the tree, in git or not, gives the c
     }
 }
 
+test "codemode helpers: shell mutations always scan and post-shell edits clear tree_after" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "b\na\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "del.txt", .data = "bye\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var env = try git_env(arena, root);
+    try env.put("GIT_CEILING_DIRECTORIES", std.fs.path.dirname(root).?);
+    _ = try private_shell(
+        arena,
+        root,
+        "git init -q && git add -A && " ++
+            "git -c user.name=t -c user.email=t@example.com commit -qm base",
+    );
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = root,
+        .git_env = &env,
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var changed: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS, .shell_root = root };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .root = root,
+        .checks = .{ .io = testing.io },
+        .outcome_changed = &changed,
+        .files = workspace.files(),
+    };
+    // Commands missed by heuristic classifiers (find -delete, sort -o, >& redirect) still scan.
+    const cmds = [_][]const u8{
+        "run{cmd='find . -maxdepth 1 -name del.txt -delete'}",
+        "run{cmd='sort -o sorted.txt a.txt'}",
+        "run{cmd='echo hi >& out.txt'}",
+    };
+    for (cmds) |script| {
+        changed.store(false, .release);
+        const res = try codemode.run(testing.allocator, arena, fake.catalog(), script, options);
+        try testing.expect(!res.failed);
+        try testing.expect(changed.load(.acquire));
+        const tp = @import("../agent/tree_print.zig");
+        try testing.expectEqual(tp.Tree.Diff.changed, res.tree_diff);
+        try testing.expect(
+            std.mem.find(u8, res.text, "tree: changed by the bash or MCP calls at line 1") != null,
+        );
+    }
+    // A write/edit after a shell call in the same script invalidates tree_after (null, not stale).
+    const shell_then_write = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "run{cmd='echo ok'}; write{path='post.txt', content='hello\\n'}",
+        options,
+    );
+    try testing.expect(!shell_then_write.failed);
+    try testing.expect(shell_then_write.tree_before != null);
+    try testing.expectEqual(
+        @as(?@import("../agent/tree_print.zig").Print, null),
+        shell_then_write.tree_after,
+    );
+}
+
 test "codemode helpers: a failure without frames gets the frames of its log in the project" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

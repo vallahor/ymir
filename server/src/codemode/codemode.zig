@@ -75,7 +75,6 @@ const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const tree_print = @import("../agent/tree_print.zig");
-const guide_phase = @import("../agent/guide_phase.zig");
 const Finder = @import("../scout/finder.zig");
 const git_report = @import("git_report.zig");
 const git_run = @import("../git/run.zig");
@@ -4039,8 +4038,8 @@ fn begin_nested(
         },
         .mcp, .other => {},
     }
-    const track_tree = try needs_tree_check(runner, target, args_json);
-    const print = if (track_tree) try shared_before_print(runner) else null;
+    const track_tree = needs_tree_check(runner, target);
+    const print = if (track_tree) try shared_before_print(runner, target, args_json) else null;
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
         const path = try call_path(runner.arena, args_json);
@@ -4146,65 +4145,55 @@ fn begin_nested(
 }
 
 /// Whether a nested call can mutate the working tree and needs a before/after tree scan.
-/// Skips pure read-only shell commands, internal git/refs queries, and TestReuse cache hits.
+/// Every real shell or MCP call scans; native read fast paths bypass the shell completely,
+/// internal git/refs queries cannot mutate, and confirmed TestReuse skips omit the after scan.
 fn needs_tree_check(
     runner: *Runner,
     target: catalog_module.CallName,
-    args_json: []const u8,
-) Allocator.Error!bool {
+) bool {
     const wants_any = runner.trace != null or runner.options.outcome.contains(.guide) or
         (runner.options.outcome.contains(.pass) and runner.options.outcome_changed != null);
     if (!wants_any) return false;
-    switch (target) {
-        .mcp => return true,
-        .other => return false,
+    return switch (target) {
+        .mcp => true,
+        .other => false,
         .builtin => |kind| {
             if (harness_catalog.lane_of(kind) != .bash) return false;
-            switch (runner.bash_purpose) {
-                .git_query, .refs_scan, .spec_test => return false,
-                .test_runner => {
-                    if (runner.options.test_reuse) |cache| if (runner.options.io) |io| {
-                        const Args = struct { command: []const u8 = "", background: bool = false };
-                        const parsed = std.json.parseFromSliceLeaky(
-                            Args,
-                            runner.arena,
-                            args_json,
-                            .{ .ignore_unknown_fields = true },
-                        ) catch Args{};
-                        if (!parsed.background and parsed.command.len > 0 and
-                            cache.matches_shell(io, parsed.command, .hit))
-                        {
-                            runner.tree_reuse_skipped = true;
-                            return false;
-                        }
-                    };
-                    return true;
-                },
-                .tool => {
-                    const Args = struct { command: []const u8 = "", background: bool = false };
-                    const parsed = std.json.parseFromSliceLeaky(Args, runner.arena, args_json, .{
-                        .ignore_unknown_fields = true,
-                    }) catch Args{};
-                    if (!parsed.background and parsed.command.len > 0 and
-                        !try guide_phase.shell_may_mutate_cwd(
-                            runner.arena,
-                            parsed.command,
-                            runner.options.root,
-                        ))
-                    {
-                        return false;
-                    }
-                    return true;
-                },
-            }
+            return switch (runner.bash_purpose) {
+                .git_query, .refs_scan, .spec_test => false,
+                .test_runner, .tool => true,
+            };
         },
-    }
+    };
 }
 
 /// Takes (or reuses) a single before-call tree print shared by trace, outcome_pass, and guide.
-fn shared_before_print(runner: *Runner) Allocator.Error!?tree_print.Print {
+fn shared_before_print(
+    runner: *Runner,
+    target: catalog_module.CallName,
+    args_json: []const u8,
+) Allocator.Error!?tree_print.Print {
     const files = runner.options.files orelse return null;
     const tree = files.tree orelse return null;
+    if (target == .builtin and harness_catalog.lane_of(target.builtin) == .bash and
+        runner.bash_purpose == .test_runner)
+    {
+        if (runner.options.test_reuse) |cache| if (runner.options.io) |io| {
+            const Args = struct { command: []const u8 = "", background: bool = false };
+            const parsed = std.json.parseFromSliceLeaky(
+                Args,
+                runner.arena,
+                args_json,
+                .{ .ignore_unknown_fields = true },
+            ) catch Args{};
+            if (!parsed.background and parsed.command.len > 0) {
+                if (cache.pending_print(io, parsed.command, runner.options.root)) |before| {
+                    if (runner.tree_first_before == null) runner.tree_first_before = before;
+                    return before;
+                }
+            }
+        };
+    }
     const before = if (runner.tree_current != null and !runner.tree_dirty)
         runner.tree_current.?
     else
@@ -4306,29 +4295,37 @@ fn record_nested(
     const name = target.spelling();
     var call_tree_changed: ?bool = null;
     if (call.print) |before| {
-        const files = runner.options.files.?;
-        const tree = files.tree.?;
-        const is_bash_lane = switch (target) {
-            .builtin => |kind| harness_catalog.lane_of(kind) == .bash,
-            .mcp, .other => false,
-        };
-        if (tree.diff_print) |dp| {
-            const res = try dp(files.context, runner.arena, before);
-            const was_changed = res.diff == .changed;
-            call_tree_changed = was_changed;
-            if (was_changed and is_bash_lane and runner.options.outcome.contains(.pass)) {
-                if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+        if (result.reuse_skipped) {
+            call_tree_changed = false;
+            runner.tree_reuse_skipped = true;
+            if (runner.tree_current == null and !runner.tree_dirty) {
+                runner.tree_current = before;
             }
-            runner.tree_current = res.print;
-            runner.tree_dirty = false;
-            runner.tree_last_after = res.print;
-            if (runner.tree_last_diff != null) runner.tree_multi_diff = true;
-            runner.tree_last_diff = res.diff;
         } else {
-            const was_changed = try tree.changed(files.context, runner.arena, before);
-            call_tree_changed = was_changed;
-            if (was_changed and is_bash_lane and runner.options.outcome.contains(.pass)) {
-                if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+            const files = runner.options.files.?;
+            const tree = files.tree.?;
+            const is_bash_lane = switch (target) {
+                .builtin => |kind| harness_catalog.lane_of(kind) == .bash,
+                .mcp, .other => false,
+            };
+            if (tree.diff_print) |dp| {
+                const res = try dp(files.context, runner.arena, before);
+                const was_changed = res.diff == .changed;
+                call_tree_changed = was_changed;
+                if (was_changed and is_bash_lane and runner.options.outcome.contains(.pass)) {
+                    if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+                }
+                runner.tree_current = res.print;
+                runner.tree_dirty = false;
+                runner.tree_last_after = res.print;
+                if (runner.tree_last_diff != null) runner.tree_multi_diff = true;
+                runner.tree_last_diff = res.diff;
+            } else {
+                const was_changed = try tree.changed(files.context, runner.arena, before);
+                call_tree_changed = was_changed;
+                if (was_changed and is_bash_lane and runner.options.outcome.contains(.pass)) {
+                    if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+                }
             }
         }
     }
@@ -8092,6 +8089,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         .unflagged = unflagged,
         .state_changed = runner.state_changed,
         .unrecorded_effect = runner.unrecorded_effect,
+        .tree_before = net_tree.before,
         .tree_diff = net_tree.diff,
         .tree_after = net_tree.after,
         .tool_calls = @intCast(runner.calls.items.len),
@@ -8103,6 +8101,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
 }
 
 const NetTreeOutcome = struct {
+    before: ?tree_print.Print = null,
     diff: ?tree_print.Tree.Diff = null,
     after: ?tree_print.Print = null,
 };
@@ -8110,23 +8109,39 @@ const NetTreeOutcome = struct {
 fn net_tree_outcome(runner: *Runner) Allocator.Error!NetTreeOutcome {
     if (!runner.tree_multi_diff) {
         if (runner.tree_last_diff == null and runner.tree_reuse_skipped) {
-            return .{ .diff = .unchanged, .after = null };
+            return .{
+                .before = runner.tree_first_before,
+                .diff = .unchanged,
+                .after = if (runner.tree_dirty) null else runner.tree_first_before,
+            };
         }
-        return .{ .diff = runner.tree_last_diff, .after = runner.tree_last_after };
+        return .{
+            .before = runner.tree_first_before,
+            .diff = runner.tree_last_diff,
+            .after = if (runner.tree_dirty) null else runner.tree_last_after,
+        };
     }
     const first = runner.tree_first_before orelse return .{};
     const last = runner.tree_last_after orelse return .{};
+    const after: ?tree_print.Print = if (runner.tree_dirty) null else last;
     if (first.git and last.git and std.mem.eql(u8, first.base_id(), last.base_id())) {
         return .{
+            .before = first,
             .diff = if (first.hash == last.hash) .unchanged else .changed,
-            .after = last,
+            .after = after,
         };
     }
-    if (runner.options.files) |files| if (files.tree) |tree| if (tree.diff_print) |dp| {
-        const res = try dp(files.context, runner.arena, first);
-        return .{ .diff = res.diff, .after = res.print };
+    if (!runner.tree_dirty) {
+        if (runner.options.files) |files| if (files.tree) |tree| if (tree.diff_print) |dp| {
+            const res = try dp(files.context, runner.arena, first);
+            return .{ .before = first, .diff = res.diff, .after = res.print };
+        };
+    }
+    return .{
+        .before = first,
+        .diff = if (runner.tree_dirty) null else runner.tree_last_diff,
+        .after = after,
     };
-    return .{ .diff = runner.tree_last_diff, .after = last };
 }
 
 test "codemode limits: the values of the model-facing limits table" {
@@ -8536,6 +8551,7 @@ fn drive_wait_loop(
                     .failed = false,
                     .state_changed = runner.state_changed,
                     .unrecorded_effect = runner.unrecorded_effect,
+                    .tree_before = net_tree.before,
                     .tree_diff = net_tree.diff,
                     .tree_after = net_tree.after,
                     .tool_calls = @intCast(runner.calls.items.len),
