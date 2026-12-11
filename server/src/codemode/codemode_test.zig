@@ -7719,6 +7719,12 @@ test "agent start actions record nested trace rows and stop after unread read er
                 "net: no file changed\nverified: none in this run",
             res.text,
         );
+        // The record of a start holds the call that ran: the agent helper with its action.
+        try testing.expectEqual(3, res.nested.len);
+        try testing.expectEqualStrings(
+            "{\"verb\":\"agent\",\"of\":\"session\",\"action\":\"summarize\"}",
+            res.nested[1].args_json,
+        );
     }
 
     // agent.status failure throws plainly (not tool_error "coord").

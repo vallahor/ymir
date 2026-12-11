@@ -5280,13 +5280,9 @@ const CONSULT_CALL_TOOL: Tool = .{
     .strict = false,
 };
 
-/// Starts `agent.summarize` or `agent.orchestrator` through `.agent` (recording a nested "coord"
-/// call when coordination is wired, matching main).
-fn call_agent_start(
-    ev: *Eval,
-    raw_args_json: []const u8,
-    payload: []const u8,
-) LuaFailure![]const Value {
+/// Starts `agent.summarize` or `agent.orchestrator` through `.agent`. With coordination, the
+/// nested "coord" call records the call that runs: the agent helper and `payload`.
+fn call_agent_start(ev: *Eval, payload: []const u8) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const link = runner.options.coordination;
     if (link != null) {
@@ -5297,7 +5293,7 @@ fn call_agent_start(
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const result = if (link != null) blk: {
-        const nested_args = try coord_args(ev.arena, .subagent, raw_args_json);
+        const nested_args = try coord_args(ev.arena, .agent, payload);
         const call = try begin_nested(
             ev,
             runner,
@@ -5358,7 +5354,7 @@ fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]c
         .ok => {},
     }
     const payload = try payload_with_agent_action(ev.arena, .summarize, args_json);
-    return call_agent_start(ev, args_json, payload);
+    return call_agent_start(ev, payload);
 }
 
 fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -5372,7 +5368,7 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
         .ok => {},
     }
     const payload = try payload_with_agent_action(ev.arena, .orchestrator, args_json);
-    return call_agent_start(ev, args_json, payload);
+    return call_agent_start(ev, payload);
 }
 
 fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
