@@ -8395,3 +8395,62 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
         try testing.expect(res.is_error);
     }
 }
+
+test "codemode grep: patterns groups hits by pattern and shares path, glob, and context" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a.txt",
+        .data = "head line\nalpha x\nmid line\nbeta y\ntail line\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "b.zig",
+        .data = "alpha z\ngamma w\n",
+    });
+
+    // Multi-pattern sharing path and glob, grouped by pattern, including 0-hit pattern
+    const res = try tree.run(
+        "text(grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'})",
+    );
+    try testing.expect(!res.is_error);
+    const alpha_pos = std.mem.find(u8, res.text, "summary: 2 occurrences of alpha in 2 files");
+    const beta_pos = std.mem.find(u8, res.text, "summary: 1 occurrence of beta in 1 file");
+    const omega_pos = std.mem.find(u8, res.text, "summary: 0 occurrences of omega in 0 files");
+    try testing.expect(alpha_pos != null);
+    try testing.expect(beta_pos != null);
+    try testing.expect(omega_pos != null);
+    try testing.expect(alpha_pos.? < beta_pos.?);
+    try testing.expect(beta_pos.? < omega_pos.?);
+    try testing.expect(std.mem.find(u8, res.text, "b.zig") == null);
+
+    // Structured groups, combined paths, and qid pipe into read
+    try tree.expect_text(
+        "3|alpha|2|beta|1|omega|0|3",
+        "local r=grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'}; " ++
+            "text(#r.groups..'|'..r.groups[1].pattern..'|'..r.groups[1].total..'|'.." ++
+            "r.groups[2].pattern..'|'..r.groups[2].total..'|'.." ++
+            "r.groups[3].pattern..'|'..r.groups[3].total..'|'..r.total)",
+    );
+
+    // Shared context=1 renders surrounding lines grouped by pattern
+    const ctx_res = try tree.run(
+        "text(grep{patterns={'alpha', 'beta'}, path='a.txt', context=1})",
+    );
+    try testing.expect(!ctx_res.is_error);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "head line") != null);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "mid line") != null);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "tail line") != null);
+
+    // Invalid combinations reject cleanly
+    for ([_][]const u8{
+        "grep{patterns={}, path='.'}",
+        "grep{patterns={''}, path='.'}",
+        "grep{patterns={123}, path='.'}",
+        "grep{pattern='alpha', patterns={'beta'}, path='.'}",
+    }) |bad| {
+        const fail = try tree.run(bad);
+        try testing.expect(fail.is_error);
+    }
+}

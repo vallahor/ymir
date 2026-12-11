@@ -398,10 +398,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, expect?:integer, " ++
         "dry?:boolean} -> {ok, files_changed, edits_applied, changed_paths, mode, text}. " ++
         "Atomic per call; old must match once (add context or near=LINE)." },
-    .{ "grep", "grep{pattern?:string, path?:string, glob?:string, regex?:boolean, " ++
-        "limit?:integer, kind?:string} -> {rows, paths, qid, text}. Omit pattern to list " ++
-        "files. Pipes directly via r.qid into read{paths=r.qid} and " ++
-        "edit{paths=r.qid, find=..., with=...}." },
+    .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
+        "regex?:boolean, limit?:integer, context?:integer, kind?:string} -> " ++
+        "{rows, paths, groups?, qid, text}. Omit pattern to list files. Pipes directly via " ++
+        "r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
         "env?:table, timeout?:integer, background?:boolean, job?:string, wait?:integer, " ++
         "kill?:boolean, status_only?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
@@ -524,8 +524,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "grep", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "pattern", "path",  "glob", "ext",     "regex", "case",
-                "count",   "limit", "max",  "context", "depth", "kind",
+                "pattern", "patterns", "path", "glob",    "ext",   "regex", "case",
+                "count",   "limit",    "max",  "context", "depth", "kind",
             },
             .required = &.{},
         },

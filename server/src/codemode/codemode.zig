@@ -9087,7 +9087,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     };
 
     // Enforce PolicyGate before scanning files.
-    const gate_tool = if (req.pattern != null) "grep" else "find";
+    const gate_tool = if (req.pattern != null or req.patterns.len > 0) "grep" else "find";
     if (try gate_check(ev, gate_tool, encoded)) |why| return eval.throw(ev, why);
 
     if (runner.options.root.len > 0 and runner.options.io != null) {
@@ -9179,8 +9179,43 @@ fn grep_result_to_lua(
     }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
 
+    try set_val(ev, out, "rows", value.table_value(try grep_rows_to_lua(ev, res.rows)));
+    if (res.groups.len > 0) {
+        const groups_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (res.groups, 0..) |grp, gidx| {
+            const gt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, gt, "pattern", grp.pattern);
+            try set_val(ev, gt, "total", value.int_value(@intCast(grp.total)));
+            try set_val(ev, gt, "truncated", value.bool_value(grp.truncated));
+            try set_str(ev, gt, "text", grp.text);
+            const gpaths = try value.new_table(&ev.o, ev.arena, 0, .array);
+            for (grp.unique_paths, 0..) |p, pidx| try set_idx_str(ev, gpaths, pidx + 1, p);
+            try set_val(ev, gt, "paths", value.table_value(gpaths));
+            try set_val(ev, gt, "rows", value.table_value(try grep_rows_to_lua(ev, grp.rows)));
+            try set_idx(ev, groups_tbl, gidx + 1, value.table_value(gt));
+        }
+        try set_val(ev, out, "groups", value.table_value(groups_tbl));
+    }
+    return helpers.text_result(ev, out);
+}
+
+fn grep_context_to_lua(
+    ev: *Eval,
+    lines: []const unified_grep.ContextLine,
+) LuaFailure!TableId {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (lines, 0..) |ln, idx| {
+        const item = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, item, "line", value.int_value(@intCast(ln.line)));
+        try set_str(ev, item, "text", ln.text);
+        try set_idx(ev, tbl, idx + 1, value.table_value(item));
+    }
+    return tbl;
+}
+
+fn grep_rows_to_lua(ev: *Eval, rows: unified_grep.Rows) LuaFailure!TableId {
     const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
-    switch (res.rows) {
+    switch (rows) {
         .content => |items| for (items, 0..) |row, idx| {
             const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
             try set_str(ev, rt, "path", row.path);
@@ -9189,6 +9224,14 @@ fn grep_result_to_lua(
             try set_str(ev, rt, "text", row.text);
             if (row.symbol) |sym| try set_str(ev, rt, "symbol", sym);
             if (row.kind) |knd| try set_str(ev, rt, "kind", knd);
+            if (row.before.len > 0) {
+                const before = try grep_context_to_lua(ev, row.before);
+                try set_val(ev, rt, "before", value.table_value(before));
+            }
+            if (row.after.len > 0) {
+                const after = try grep_context_to_lua(ev, row.after);
+                try set_val(ev, rt, "after", value.table_value(after));
+            }
             try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
         },
         .files => |items| for (items, 0..) |row, idx| {
@@ -9205,8 +9248,7 @@ fn grep_result_to_lua(
             try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
         },
     }
-    try set_val(ev, out, "rows", value.table_value(rows_tbl));
-    return helpers.text_result(ev, out);
+    return rows_tbl;
 }
 
 fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Error![]const u8 {
