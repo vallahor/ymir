@@ -7,6 +7,7 @@ const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
 const Subagents = @import("subagents.zig");
+const Pastes = @import("pastes.zig");
 const theme = @import("theme.zig");
 const wire = client_file.wire;
 const Client = client_file.Client;
@@ -232,6 +233,8 @@ editor: Editor = .{},
 draft: Editor = .{},
 /// The kills of the prompt and the dialog editors; it outlives a prompt.
 kill_ring: Editor.KillRing = .{},
+/// The text of the large pastes that the prompt shows as tokens.
+pastes: Pastes = .{},
 recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
@@ -293,6 +296,7 @@ pub fn deinit(app: *App) void {
     app.resume_picker.deinit();
     app.models_arena.deinit();
     app.queue_arena.deinit();
+    app.pastes.deinit(app.gpa);
     app.timeline.deinit();
     app.* = undefined;
 }
@@ -1091,7 +1095,7 @@ fn request_input(
 
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
 fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!bool {
-    const prompt = app.editor.text();
+    const prompt = try app.pastes.expand(arena, app.editor.text());
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0) return false;
     if (commands.get(trimmed)) |command| {
@@ -1131,6 +1135,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
         if (started.item.len > 0 or started.queued) app.busy = true;
     }
     app.editor = .{};
+    app.pastes.clear(app.gpa);
     app.recall_index = null;
     app.page_offset = 0;
     try app.command_popup.sync_editor("");
@@ -1180,6 +1185,32 @@ fn recall(app: *App, direction: enum { older, newer }) void {
     }
 }
 
+/// A large paste goes into the prompt as a token; a small one as its text.
+fn insert_paste(app: *App, text: []const u8) Error!void {
+    if (!Pastes.is_large(text)) return app.insert(text, .block);
+    const token = try app.pastes.add(app.gpa, text) orelse {
+        app.set_notice("Too many large pastes in the prompt");
+        return;
+    };
+    app.insert(token, .block);
+}
+
+/// An editor action on the prompt; a paste token goes, or the cursor passes it, whole.
+fn edit_prompt(app: *App, action: Editor.Action) void {
+    const editor = &app.editor;
+    const token = switch (action) {
+        .delete_back, .left => app.pastes.token_before(editor.text(), editor.cursor),
+        .delete_forward, .right => app.pastes.token_after(editor.text(), editor.cursor),
+        else => null,
+    } orelse return editor.apply(&app.kill_ring, action);
+    switch (action) {
+        .delete_back, .delete_forward => editor.erase_span(token.start, token.end),
+        .left => editor.move_to(token.start),
+        .right => editor.move_to(token.end),
+        else => unreachable,
+    }
+}
+
 fn insert(app: *App, bytes: []const u8, kind: Editor.InsertKind) void {
     if (!app.editor.insert(bytes, kind)) app.set_notice("Prompt is too long");
     app.recall_index = null;
@@ -1222,12 +1253,17 @@ fn is_ctrl(key: event.Key, codepoint: u21) bool {
         key.mods.ctrl and !key.mods.alt and !key.mods.super;
 }
 
+/// Whether more keys came in the same read as this event. A terminal without bracketed
+/// paste sends a paste as keys, faster than a person types them.
+pub const Batch = enum { last, more_keys };
+
 pub fn input(
     app: *App,
     client: *Client,
     arena: Allocator,
     data: event.Data,
     events: *const event.EventList,
+    batch: Batch,
 ) Error!InputOutcome {
     const key = switch (data) {
         .key => |key| key,
@@ -1245,7 +1281,7 @@ pub fn input(
             } else if (app.setting == null and !app.status.usage.shown and
                 !app.resume_picker.open and !app.help_overlay.open and !app.subagents.open)
             {
-                app.insert(events.text(paste.text), .block);
+                try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
             }
             return .stay;
@@ -1256,6 +1292,7 @@ pub fn input(
     if (is_ctrl(key, 'c')) {
         if (app.editor.len == 0) return .quit;
         app.editor.discard();
+        app.pastes.clear(app.gpa);
         app.recall_index = null;
         try app.command_popup.sync_editor("");
         return .stay;
@@ -1315,7 +1352,7 @@ pub fn input(
                 }
                 return .stay;
             },
-            .enter => if (!key.mods.shift and !key.mods.alt) {
+            .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
                     _ = app.editor.replace(entry.name);
                     app.command_popup.dismiss();
@@ -1355,16 +1392,17 @@ pub fn input(
     const editor = &app.editor;
     if (is_ctrl(key, 'd')) {
         if (editor.len == 0) return .quit;
-        editor.apply(&app.kill_ring, .delete_forward);
+        app.edit_prompt(.delete_forward);
     } else if (is_ctrl(key, 'g')) {
         return .edit_externally;
     } else if (Editor.Action.of(key)) |action| {
-        editor.apply(&app.kill_ring, action);
+        app.edit_prompt(action);
     } else switch (key.code) {
         // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
+        // Keys that follow in the same read are a paste: its line breaks do not send.
         .enter => if (key.mods.alt and app.busy) {
             return .of_quit(try app.submit(client, arena, .queue));
-        } else if (key.mods.shift or key.mods.alt) {
+        } else if (key.mods.shift or key.mods.alt or batch == .more_keys) {
             app.insert("\n", .typed);
         } else return .of_quit(try app.submit(client, arena, .steer)),
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),

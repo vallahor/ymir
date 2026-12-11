@@ -22,6 +22,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("cells_test.zig");
     _ = @import("editor_test.zig");
+    _ = @import("pastes.zig");
     _ = @import("app_screen_test.zig");
     _ = @import("oneshot_test.zig");
 }

@@ -3412,3 +3412,48 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     try expect_prompt(&rig, "");
     try rig.quit();
 }
+
+/// Rows 18 to 21 with a large paste in the prompt: one token on one row.
+const PASTE_GRID =
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    "> [Pasted 40 lines] tail\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter sends it all" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+    var body: std.Io.Writer.Allocating = .init(arena);
+    for (1..41) |line| {
+        if (line > 1) try body.writer.writeByte('\n');
+        try body.writer.print("line {d} of the paste", .{line});
+    }
+    const pasted = body.written();
+    try write_all(master, "\x1b[200~");
+    try write_all(master, pasted);
+    try write_all(master, "\x1b[201~");
+    try expect_prompt(&rig, "[Pasted 40 lines]");
+    // Backspace erases the whole token; undo brings it back with its text.
+    try write_all(master, "\x7f");
+    try expect_prompt(&rig, "");
+    try write_all(master, "\x1f");
+    try expect_prompt(&rig, "[Pasted 40 lines]");
+    try write_all(master, " tail");
+    try expect_prompt(&rig, "[Pasted 40 lines] tail");
+    try testing.expectEqualStrings(PASTE_GRID, try rig.card_rows(18, 21));
+    try write_all(master, "\r");
+    try rig.expect_turn(try std.mem.concat(arena, u8, &.{ pasted, " tail" }), "steer");
+    try expect_prompt(&rig, "");
+    // Without bracketed paste, a line break inside one burst of keys does not send.
+    try write_all(master, "one\rtwo");
+    try settle(&rig, 100);
+    try write_all(master, "\r");
+    try rig.expect_turn("one\ntwo", "steer");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}

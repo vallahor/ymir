@@ -465,8 +465,13 @@ fn app_loop(
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
         const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
-        for (events.events.items) |item| {
-            const outcome = app.input(client, arena, item.data, events) catch |err| failed: {
+        const items = events.events.items;
+        for (items, 0..) |item, index| {
+            const batch: App.Batch = if (index + 1 < items.len) switch (items[index + 1].data) {
+                .key => .more_keys,
+                else => .last,
+            } else .last;
+            const outcome = app.input(client, arena, item.data, events, batch) catch |err| failed: {
                 app.report(client, err);
                 break :failed .stay;
             };

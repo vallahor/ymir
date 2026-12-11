@@ -212,6 +212,20 @@ pub fn replace(editor: *Editor, bytes: []const u8) bool {
     return true;
 }
 
+/// Erases `first` to `end` as one undo step: a paste token goes whole.
+pub fn erase_span(editor: *Editor, first: u32, end: u32) void {
+    editor.erase(first, end, .{});
+    editor.cursor = first;
+    editor.last = .other;
+}
+
+/// Puts the cursor at `at`, the edge of a paste token.
+pub fn move_to(editor: *Editor, at: u32) void {
+    assert(at <= editor.len);
+    editor.cursor = at;
+    editor.last = .other;
+}
+
 /// Erases the text as one undo step: Ctrl+C on a draft.
 pub fn discard(editor: *Editor) void {
     editor.erase(0, editor.len, .{});
