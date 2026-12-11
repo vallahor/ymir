@@ -27,6 +27,11 @@ const MODELS_MAX = 4096;
 const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
+/// The open approvals and dialogs the TUI keeps; the oldest one shows as a card.
+pub const OPEN_REQUESTS_MAX = 16;
+/// The options of a select dialog that the TUI keeps; the rest are cut.
+const REQUEST_OPTIONS_MAX = 256;
+const HOST_CLOSING_NOTICE = "Host is shutting down";
 
 const RESUME_PAGE_LIMIT: i64 = 50;
 const RESUME_INITIAL_PAGES_MAX: u32 = 8;
@@ -121,6 +126,52 @@ const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
     .mode = "mode",
 });
 
+/// How a request card takes its answer.
+pub const RequestForm = enum { approval, select, confirm, input, editor };
+
+/// A copy of an open `wire.Request`: its text lives in its own arena until the answer.
+pub const OpenRequest = struct {
+    arena: std.heap.ArenaAllocator,
+    id: []const u8,
+    kind: wire.RequestKind,
+    title: []const u8,
+    reason: []const u8,
+    message: []const u8,
+    options: []const []const u8,
+    default_text: []const u8,
+    decisions: std.EnumSet(wire.ApprovalDecision),
+
+    pub fn form(request: *const OpenRequest) RequestForm {
+        return switch (request.kind) {
+            .tool, .command, .file_change => .approval,
+            .select => .select,
+            .confirm => .confirm,
+            .input => .input,
+            .editor => .editor,
+        };
+    }
+
+    /// The decision at `index` in the server's set, in the order of `wire.ApprovalDecision`.
+    pub fn decision_at(request: *const OpenRequest, index: u32) ?wire.ApprovalDecision {
+        var decisions = request.decisions.iterator();
+        var at: u32 = 0;
+        while (decisions.next()) |decision| : (at += 1) {
+            if (at == index) return decision;
+        }
+        return null;
+    }
+
+    /// The number of choices a card shows: decisions, options, or yes and no.
+    pub fn choice_count(request: *const OpenRequest) u32 {
+        return switch (request.form()) {
+            .approval => @intCast(request.decisions.count()),
+            .select => @intCast(request.options.len),
+            .confirm => 2,
+            .input, .editor => 0,
+        };
+    }
+};
+
 pub const Editor = struct {
     bytes: [PROMPT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
@@ -213,6 +264,16 @@ page_rows: u32 = 1,
 session_serial: u32 = 0,
 theme_preset: theme.Preset = .targino,
 tools_expanded: bool = false,
+/// The allocator of the open request copies.
+gpa: Allocator,
+requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
+request_count: u8 = 0,
+/// The chosen decision, option or yes/no of the oldest open request.
+request_choice: u32 = 0,
+/// The text of an input or editor dialog.
+request_editor: Editor = .{},
+/// The host sent `x-ymir/host/closing`: the frame loop ends.
+host_closing: bool = false,
 
 pub fn init(
     gpa: Allocator,
@@ -229,10 +290,12 @@ pub fn init(
         .folder = std.fs.path.basename(cwd),
         .cwd = cwd,
         .home = home,
+        .gpa = gpa,
     };
 }
 
 pub fn deinit(app: *App) void {
+    app.clear_requests();
     app.command_popup.deinit();
     app.resume_picker.deinit();
     app.models_arena.deinit();
@@ -439,6 +502,8 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
     try app.timeline.load(arena, snapshot);
     @memmove(app.session_bytes[0..id.len], id);
     app.session_len = @intCast(id.len);
+    app.clear_requests();
+    for (snapshot.requests) |request| _ = try app.push_request(request);
     app.set_title(snapshot.session.title);
     app.busy = app.timeline.turn_status == .running;
     app.recall_index = null;
@@ -506,7 +571,16 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
         const message = (try client.poll_message(arena)) orelse return changed;
         const update = switch (message) {
             .event => |update| update,
-            .request, .host_closing, .unknown => continue,
+            .request => |server_request| {
+                if (try app.push_request(server_request.request)) changed = true;
+                continue;
+            },
+            .host_closing => {
+                app.set_notice(HOST_CLOSING_NOTICE);
+                app.host_closing = true;
+                return true;
+            },
+            .unknown => continue,
         };
         if (!std.mem.eql(u8, update.session, app.session())) continue;
         if (update.seq) |seq| if (seq <= app.timeline.last_seq) continue;
@@ -611,7 +685,222 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
             ) catch return error.BadMessage;
             app.update_subagent(data);
         },
+        .@"request.opened" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.Request,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            _ = try app.push_request(data);
+        },
+        .@"request.resolved" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.RequestResolvedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            app.remove_request(data.request);
+        },
         else => {},
+    }
+}
+
+pub fn open_request(app: *const App) ?*const OpenRequest {
+    if (app.request_count == 0) return null;
+    return &app.requests[0];
+}
+
+/// Keeps a copy of an open request of this session; true when it is new.
+fn push_request(app: *App, request: wire.Request) Error!bool {
+    if (app.session_len == 0 or !std.mem.eql(u8, request.session, app.session())) return false;
+    for (app.requests[0..app.request_count]) |*kept| {
+        if (std.mem.eql(u8, kept.id, request.request)) return false;
+    }
+    if (app.request_count == OPEN_REQUESTS_MAX) {
+        app.set_notice("Too many open requests: answer one first");
+        return true;
+    }
+    var entry: OpenRequest = .{
+        .arena = .init(app.gpa),
+        .id = "",
+        .kind = request.kind,
+        .title = "",
+        .reason = "",
+        .message = "",
+        .options = &.{},
+        .default_text = "",
+        .decisions = .empty,
+    };
+    errdefer entry.arena.deinit();
+    const arena = entry.arena.allocator();
+    entry.id = try arena.dupe(u8, request.request);
+    entry.title = try arena.dupe(u8, request.title);
+    entry.reason = try arena.dupe(u8, request.reason);
+    entry.message = try arena.dupe(u8, request.message);
+    const options = request.options[0..@min(request.options.len, REQUEST_OPTIONS_MAX)];
+    const copies = try arena.alloc([]const u8, options.len);
+    for (copies, options) |*copy, option| copy.* = try arena.dupe(u8, option);
+    entry.options = copies;
+    entry.default_text = switch (request.default) {
+        .string => |text| try arena.dupe(u8, text),
+        else => "",
+    };
+    for (request.available_decisions) |decision| entry.decisions.insert(decision);
+    app.requests[app.request_count] = entry;
+    app.request_count += 1;
+    if (app.request_count == 1) app.focus_request();
+    return true;
+}
+
+fn remove_request(app: *App, id: []const u8) void {
+    for (app.requests[0..app.request_count], 0..) |*kept, index| {
+        if (!std.mem.eql(u8, kept.id, id)) continue;
+        kept.arena.deinit();
+        for (index + 1..app.request_count) |next| app.requests[next - 1] = app.requests[next];
+        app.request_count -= 1;
+        if (index == 0) app.focus_request();
+        return;
+    }
+}
+
+fn clear_requests(app: *App) void {
+    for (app.requests[0..app.request_count]) |*kept| kept.arena.deinit();
+    app.request_count = 0;
+    app.focus_request();
+}
+
+/// Sets the choice and the text of the card for the oldest open request.
+fn focus_request(app: *App) void {
+    app.request_choice = 0;
+    app.request_editor = .{};
+    const head = app.open_request() orelse return;
+    switch (head.form()) {
+        .select => for (head.options, 0..) |option, index| {
+            if (std.mem.eql(u8, option, head.default_text)) {
+                app.request_choice = @intCast(index);
+                break;
+            }
+        },
+        .input, .editor => _ = app.request_editor.replace(head.default_text),
+        .approval, .confirm => {},
+    }
+}
+
+/// Sends the answer of the oldest open request and closes its card.
+fn answer_request(app: *App, client: *Client, arena: Allocator, decision: wire.Value) Error!void {
+    const head = app.open_request() orelse return;
+    if (!client.serves(.@"request/respond")) {
+        app.set_notice("This host does not support request/respond");
+        return;
+    }
+    _ = try client.call(arena, .@"request/respond", .{
+        .session = app.session(),
+        .request = head.id,
+        .decision = decision,
+    });
+    app.remove_request(head.id);
+}
+
+fn answer_approval(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    decision: wire.ApprovalDecision,
+) Error!void {
+    const head = app.open_request() orelse return;
+    if (!head.decisions.contains(decision)) return;
+    try app.answer_request(client, arena, .{ .string = @tagName(decision) });
+}
+
+fn answer_dialog(app: *App, client: *Client, arena: Allocator, value: ?wire.Value) Error!void {
+    var object: std.json.ObjectMap = .empty;
+    if (value) |chosen| {
+        try object.put(arena, "value", chosen);
+    } else try object.put(arena, "cancelled", .{ .bool = true });
+    try app.answer_request(client, arena, .{ .object = object });
+}
+
+fn request_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+    events: *const event.EventList,
+) Error!void {
+    const head = app.open_request() orelse return;
+    const count = head.choice_count();
+    const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
+    const form = head.form();
+    switch (form) {
+        .approval => switch (key.code) {
+            .escape => {
+                const fallback: wire.ApprovalDecision =
+                    if (head.decisions.contains(.cancel)) .cancel else .deny;
+                try app.answer_approval(client, arena, fallback);
+            },
+            .left => app.request_choice -|= 1,
+            .right => app.request_choice = @min(app.request_choice + 1, count -| 1),
+            .tab => app.request_choice = if (key.mods.shift)
+                app.request_choice -| 1
+            else
+                @min(app.request_choice + 1, count -| 1),
+            .enter => if (head.decision_at(app.request_choice)) |decision| {
+                try app.answer_approval(client, arena, decision);
+            },
+            .codepoint => if (plain) {
+                const decision: wire.ApprovalDecision = switch (key.codepoint) {
+                    'y' => .once,
+                    's' => .session,
+                    'p' => .project,
+                    'n' => .deny,
+                    else => return,
+                };
+                try app.answer_approval(client, arena, decision);
+            },
+            else => {},
+        },
+        .select => switch (key.code) {
+            .escape => try app.answer_dialog(client, arena, null),
+            .up => app.request_choice -|= 1,
+            .down => app.request_choice = @min(app.request_choice + 1, count -| 1),
+            .enter => if (app.request_choice < count) {
+                const option = head.options[app.request_choice];
+                try app.answer_dialog(client, arena, .{ .string = option });
+            },
+            else => {},
+        },
+        .confirm => switch (key.code) {
+            .escape => try app.answer_dialog(client, arena, null),
+            .left, .right, .tab => app.request_choice = 1 - @min(app.request_choice, 1),
+            .enter => try app.answer_dialog(client, arena, .{ .bool = app.request_choice == 0 }),
+            .codepoint => if (plain) switch (key.codepoint) {
+                'y' => try app.answer_dialog(client, arena, .{ .bool = true }),
+                'n' => try app.answer_dialog(client, arena, .{ .bool = false }),
+                else => {},
+            },
+            else => {},
+        },
+        .input, .editor => {
+            const editor = &app.request_editor;
+            switch (key.code) {
+                .escape => try app.answer_dialog(client, arena, null),
+                .enter => if (form == .input or key.mods.alt or key.mods.ctrl) {
+                    try app.answer_dialog(client, arena, .{ .string = editor.text() });
+                } else if (!editor.insert("\n")) app.set_notice("Answer is too long"),
+                .codepoint => if (key.text.len > 0 and !editor.insert(events.text(key.text))) {
+                    app.set_notice("Answer is too long");
+                },
+                .left => editor.cursor = editor.left(),
+                .right => editor.cursor = editor.right(),
+                .backspace => editor.erase(editor.left(), editor.cursor),
+                .delete => editor.erase(editor.cursor, editor.right()),
+                .home => editor.cursor = 0,
+                .end => editor.cursor = editor.len,
+                else => {},
+            }
+        },
     }
 }
 
@@ -721,7 +1010,14 @@ pub fn input(
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
-            if (app.setting == null and !app.status.usage.shown and
+            if (app.open_request()) |head| {
+                switch (head.form()) {
+                    .input, .editor => if (!app.request_editor.insert(events.text(paste.text))) {
+                        app.set_notice("Answer is too long");
+                    },
+                    .approval, .select, .confirm => {},
+                }
+            } else if (app.setting == null and !app.status.usage.shown and
                 !app.resume_picker.open and !app.help_overlay.open)
             {
                 app.insert(events.text(paste.text));
@@ -755,6 +1051,10 @@ pub fn input(
             return false;
         }
         try app.settings_input(client, arena, setting, key);
+        return false;
+    }
+    if (app.request_count > 0) {
+        try app.request_input(client, arena, key, events);
         return false;
     }
     if (app.command_popup.open) {
@@ -933,6 +1233,7 @@ fn resume_input(
                 app.resume_picker.remove_entry(id);
                 if (app.session_len > 0 and std.mem.eql(u8, id, app.session())) {
                     app.session_len = 0;
+                    app.clear_requests();
                     app.set_title("");
                     app.timeline.clear();
                     app.session_serial +%= 1;
