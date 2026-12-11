@@ -55,6 +55,11 @@ pub const OPEN_REQUESTS_MAX = 16;
 /// The options of a select dialog that the TUI keeps; the rest are cut.
 const REQUEST_OPTIONS_MAX = 256;
 const HOST_CLOSING_NOTICE = "Host is shutting down";
+const LINK_LOST_NOTICE = "Host link lost; reconnecting (try {d} of {d})";
+const LINK_GONE_NOTICE = "Host link lost; no reply after {d} tries";
+const LINK_BACK_NOTICE = "Reconnected to the host";
+/// Two `u8` numbers fit in the longest link notice.
+const LINK_NOTICE_BYTES_MAX = LINK_LOST_NOTICE.len + 6;
 
 const RESUME_PAGE_LIMIT: i64 = 50;
 const RESUME_INITIAL_PAGES_MAX: u32 = 8;
@@ -470,6 +475,28 @@ fn set_title(app: *App, value: []const u8) void {
 fn set_notice(app: *App, value: []const u8) void {
     app.notice_len = @intCast(@min(value.len, app.notice_bytes.len));
     @memcpy(app.notice_bytes[0..app.notice_len], value[0..app.notice_len]);
+}
+
+/// The link to the host ended: try `try_number` of `tries_max` comes next.
+pub fn link_lost(app: *App, try_number: u8, tries_max: u8) void {
+    var buffer: [LINK_NOTICE_BYTES_MAX]u8 = undefined;
+    const text = std.mem.print(&buffer, LINK_LOST_NOTICE, .{ try_number, tries_max }) catch
+        unreachable;
+    app.set_notice(text);
+}
+
+/// The link to the host stayed lost after `tries_max` tries: the loop ends.
+pub fn link_gone(app: *App, tries_max: u8) void {
+    var buffer: [LINK_NOTICE_BYTES_MAX]u8 = undefined;
+    const text = std.mem.print(&buffer, LINK_GONE_NOTICE, .{tries_max}) catch unreachable;
+    app.set_notice(text);
+}
+
+/// The link to the host is back and its subscriptions replay. A session whose snapshot did not
+/// come loads again: its reply went with the old link.
+pub fn relinked(app: *App, client: *Client) Error!void {
+    app.set_notice(LINK_BACK_NOTICE);
+    if (app.loading_session()) try app.open(client, app.session());
 }
 
 pub fn report(app: *App, client: *const Client, err: Error) void {

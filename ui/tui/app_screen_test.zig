@@ -3133,3 +3133,51 @@ test "tui start: 80x24 the first frame shows before the host answers the session
     try testing.expectEqualStrings(START_READY_GRID, try rig.card_rows(0, 21));
     try rig.quit();
 }
+
+const RECONNECT_LOST_LINE = "Host link lost; reconnecting (try 1 of 5)";
+const RECONNECT_BACK_LINE = "Reconnected to the host";
+/// Rows 0 to 21 after the link is back and the replay sent the next event.
+const RECONNECT_GRID =
+    "Built after the reconnect.\n" ++
+    RECONNECT_BACK_LINE ++ "\n" ++
+    START_BLANK_ROWS[1..] ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    ">\n" ++
+    RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
+    U1_HINT_LINE ++ "\n";
+
+test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows a notice" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena_state.allocator();
+
+    // The link ends; `deinit` still closes the old socket when the new one does not come.
+    try testing.expectEqual(0, c.shutdown(rig.peer.socket.handle, c.SHUT.RDWR));
+    try readable(rig.h.listener.socket.handle);
+    const peer = try rig.h.listener.accept(io);
+    rig.peer.close(io);
+    rig.peer = peer;
+    try rig.wait_for(RECONNECT_LOST_LINE);
+    try rig.initialize();
+    const subscribe = try request(rig.peer, arena, .@"session/subscribe");
+    const params = subscribe.params.object;
+    try testing.expectEqualStrings(REQUEST_SESSION, params.get("session").?.string);
+    try testing.expectEqual(1, params.get("after_seq").?.integer);
+    try testing.expectEqualStrings("none", params.get("snapshot").?.string);
+    try respond(rig.peer, subscribe.id, "{\"last_seq\":1}");
+    try rig.wait_for(RECONNECT_BACK_LINE);
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"m1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Built after the reconnect.\"}}}}\n",
+    );
+    try rig.wait_for("Built after the reconnect.");
+    try testing.expectEqualStrings(RECONNECT_GRID, try rig.card_rows(0, 21));
+    try rig.quit();
+}
