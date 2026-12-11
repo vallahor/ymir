@@ -199,6 +199,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const McpSet = @import("../mcp/tools.zig").Set;
 const PolicyGate = @import("../policy/gate.zig");
+const query_session = @import("../runner/query_session.zig");
 
 fn file_catalog(
     harness: *FileHarness,
@@ -8173,6 +8174,29 @@ test "codemode: grep ext= keeps the files of the extensions on the native search
         "text(grep{pattern='alpha', path='.', ext=1})",
         "text(grep{pattern='alpha', path='.', ext=1, expand='none'})",
     );
+}
+
+test "codemode: the grep qid of a later script does not replace an earlier one in the session" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var handles = query_session.VirtualHandleStore.init(testing.allocator);
+    defer handles.deinit();
+    tree.session.codemode.virtual_handles = &handles;
+    for ([_][]const u8{ "a.txt", "b.zig" }) |path| {
+        const code = try std.mem.concat(tree.memory.allocator(), u8, &.{
+            "text(grep{pattern='alpha', path='",
+            path,
+            "'}.qid)",
+        });
+        const result = try tree.run(code);
+        errdefer std.debug.print("{s}\n{s}\n", .{ code, result.text });
+        try testing.expect(!result.is_error);
+    }
+    const first = handles.get("q1-gr") orelse return error.NoFirstHandle;
+    const second = handles.get("q2-gr") orelse return error.NoSecondHandle;
+    try testing.expectEqualStrings("a.txt", first.paths[0]);
+    try testing.expectEqualStrings("b.zig", second.paths[0]);
 }
 
 test "codemode: grep count=true counts each file on the native search route" {
