@@ -2303,8 +2303,8 @@ test "subagents scheduler: patch_workflow accepts matching journaled cleanup ste
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const refusal = try s.patch_workflow(arena.allocator(), wf, new_code);
-    try testing.expectEqual(@as(?[]const u8, null), refusal);
+    const patch = try s.patch_workflow(arena.allocator(), wf, new_code);
+    try testing.expectEqual(.resumed, std.meta.activeTag(patch));
     try testing.expectEqualStrings(new_code, s.actor.get(wf).workflow_code);
 
     const steps = try workflow_journal.journal_load(rig.t.db, arena.allocator(), "yw_wf");
@@ -2352,9 +2352,9 @@ test "subagents scheduler: patch_workflow refuses diverging journaled cleanup st
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const refusal = try s.patch_workflow(arena.allocator(), wf, diverging_code);
-    try testing.expect(refusal != null);
-    try testing.expect(std.mem.find(u8, refusal.?, "diverged at step 1") != null);
+    const patch = try s.patch_workflow(arena.allocator(), wf, diverging_code);
+    try testing.expectEqual(.refused, std.meta.activeTag(patch));
+    try testing.expect(std.mem.find(u8, patch.refused, "diverged at step 1") != null);
     try testing.expectEqualStrings(old_code, s.actor.get(wf).workflow_code);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf).state);
 

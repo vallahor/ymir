@@ -19,16 +19,16 @@ A worker is an actor with an address, a parent and an end. Its parent is the ses
 | Call | Worker run |
 |---|---|
 | start | `start{task, name?, model?, ...}` |
-| status | `worker{id = "yw_..."}` |
-| stop | `worker{id, cancel = true}` |
+| status | `subagent.status{id = "yw_..."}` |
+| stop | `subagent.cancel{id}` |
 | message | `msg{to = ID, text}` |
 | wait for the end | `wait{ids = {ID}}`, or `wait{mail = true}` |
 | plan step | `plan{}` starts a step's worker |
-| rename | `worker{id, name}` |
+| rename | `subagent{id, name}` |
 
 ### Worker names
 
-A start never refuses a worker because of its name (`start{}`, `worker{action = "start"}` and plan
+A start never refuses a worker because of its name (`start{}`, `subagent{}` and plan
 steps; `server/src/subagent/subagent_name.zig`):
 
 - The standard form: each run of blanks and controls is one space, the ends are trimmed, and a
@@ -38,8 +38,8 @@ steps; `server/src/subagent/subagent_name.zig`):
   of a plan step, else the first words of the task's first line (at most 6 words and 48 bytes, up
   to the end of its first sentence).
 - With no words to infer, the worker starts as `Unnamed worker`, and the start result ends with
-  `It needs a name: worker{id="yw_...", name="..."} renames it.`
-- `worker{id, name}` renames a run of the caller's tree: `Done: yw_... is now named NAME.`
+  `It needs a name: subagent{id="yw_...", name="..."} renames it.`
+- `subagent{id, name}` renames a run of the caller's tree: `Done: yw_... is now named NAME.`
 
 ## Recovery and policy of subagents
 
