@@ -2432,57 +2432,77 @@ fn text_box(ctx: *const Context, text: []const u8) ?ymui.metrics.Rect {
 }
 
 // reference: src/gui/app_tokens.odin:19-20 (TOK_END: the room after the label, the chip ends
-// 2 px before it), src/gui/app_tokens.odin:333-341 (draw_token) and src/ui/widgets.odin:78-118
-// (next_line: the spaces after the cut stay on the line, the next line starts after them).
-test "composer pixels: the text after a cite chip keeps one gap in every layout" {
-    // The card leaves a 298-point wrap width: the chip fits, the chip and a space do not.
-    var screen: Screen = .{};
-    try screen.init(.pixels(.{ .width = 342, .height = 400 }, 1));
-    defer screen.deinit();
-    _ = try screen.app.composer.append_cite(gpa, "> Posso abrir uma lane para isso", 0);
-    try screen.settle();
-    const chip_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
-    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
-    // The chip ends 2 points before the end of its token; the typed space follows.
-    const gap: f32 = 2 + 8;
-    // Empty after the chip: the caret stays on the chip's line, after the gap.
-    const empty = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
-    try testing.expectEqual(chip.x + chip.width + gap, empty.x);
-    const middle = empty.y + empty.height / 2;
-    try testing.expect(chip.y < middle and middle < chip.y + chip.height);
-    // The first character does not fit: it starts the next line at the text's left edge,
-    // with no space before it.
-    try screen.t.write_text("o");
-    try screen.settle();
-    const typed = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
-    const first = text_box(screen.ctx, "o") orelse return error.MissingText;
-    try testing.expectEqual(chip.x, first.x);
-    // The lines with a chip take the chip's pitch, and the text centers in its line
-    // (reference: src/ui/text_area.odin:465, src/gui/app_tokens.odin:341).
-    try testing.expectEqual(chip.y + 1.5 * chip.height, first.y + first.height / 2);
-    try testing.expectEqual(first.x + 8, typed.x);
-    // A wider card: the text joins the chip's line after the same gap.
-    screen.t.frame_metrics = .pixels(.{ .width = 558, .height = 400 }, 1);
-    try screen.settle();
-    const wide_id = screen.ctx.find_tag("chip") orelse return error.MissingChip;
-    const wide = screen.ctx.box_of(wide_id) orelse return error.MissingChip;
-    const joined = text_box(screen.ctx, " o") orelse return error.MissingText;
-    try testing.expectEqual(wide.x + wide.width + 2, joined.x);
-    const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
-    try testing.expectEqual(wide.x + wide.width + gap + 8, caret.x);
-    // Typing on wraps the words; the chip's line keeps the gap.
-    try screen.t.write_text(" problema que aparece quando o texto fica longo e quebra");
-    try screen.settle();
-    const wrapped = text_box(screen.ctx, " o problema que aparece ") orelse
-        return error.MissingText;
-    try testing.expectEqual(wide.x + wide.width + 2, wrapped.x);
-    // The space at the break stays on the chip's line; the next line starts at the word.
-    const next = text_box(screen.ctx, "quando o texto fica longo e quebra") orelse
-        return error.MissingText;
-    try testing.expectEqual(wide.x, next.x);
-    try testing.expectEqual(wrapped.y + chip.height, next.y);
-    try testing.expectEqual(wide.y, (screen.ctx.box_of(wide_id) orelse
-        return error.MissingChip).y);
+// 2 px before it) and src/ui/widgets.odin:78-118 (next_line: the spaces after the cut stay on
+// the line, the next line starts after them). User bug 12-06: the line after a chip has a line
+// gap, the text on the chip's line sits on the chip's text baseline, and the prompt after a cite
+// stays on the chip's line (the cite chip is cut with "…" and its tooltip has the whole label).
+test "composer pixels: a cite chip keeps the prompt on its line and a line gap below it" {
+    for ([_]f32{ 1, 2 }) |scale| {
+        // The card leaves a 298-point wrap width at each scale (the insets scale, the test
+        // face does not): the whole cite chip and a space do not fit.
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = 298 + 44 * scale, .height = 400 * scale }, scale));
+        defer screen.deinit();
+        const ctx = screen.ctx;
+        _ = try screen.app.composer.append_cite(gpa, "> Posso abrir uma lane para isso", 0);
+        try screen.settle();
+        const chip_id = ctx.find_tag("chip") orelse return error.MissingChip;
+        const chip = ctx.box_of(chip_id) orelse return error.MissingChip;
+        // The chip ends `inset` before the end of its token; the typed space follows.
+        const inset = 2 * scale;
+        // The advance of the typed space in the test face, at each scale.
+        const space = 8;
+        // Empty after the chip: the caret stays on the chip's line, after the gap.
+        const empty = (ctx.extras.caret orelse return error.MissingCaret).box;
+        try testing.expectEqual(chip.x + chip.width + inset + space, empty.x);
+        const middle = empty.y + empty.height / 2;
+        try testing.expect(chip.y < middle and middle < chip.y + chip.height);
+        // The first character goes on the chip's line, on the chip's text baseline.
+        try screen.t.write_text("o");
+        try screen.settle();
+        const label = text_in(ctx, chip, "…") orelse return error.MissingText;
+        const joined = text_box(ctx, " o") orelse return error.MissingText;
+        try testing.expectEqual(chip.x + chip.width + inset, joined.x);
+        try testing.expectEqual(label.y + label.height, joined.y + joined.height);
+        const typed = (ctx.extras.caret orelse return error.MissingCaret).box;
+        try testing.expectEqual(joined.x + joined.width, typed.x);
+        // Typing on wraps the words; the next line starts at the text's left edge, one line
+        // pitch and one line gap below the chip.
+        try screen.t.write_text(" problema que aparece quando o texto fica longo e quebra");
+        try screen.settle();
+        // The draft grows the card: read the chip again.
+        const wrapped = ctx.box_of(chip_id) orelse return error.MissingChip;
+        const next = line_below(ctx, wrapped) orelse return error.MissingText;
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        try testing.expectEqual(wrapped.x, next.x);
+        try testing.expectEqual(
+            wrapped.y + wrapped.height / 2 + wrapped.height + gap,
+            next.y + next.height / 2,
+        );
+        // The cut cite shows its whole label on hover (ymir-ui D9).
+        try expect_tip(&screen, "chip", "Quote\u{a0}·\u{a0}Posso\u{a0}abrir\u{a0}uma\u{a0}lane…");
+    }
+}
+
+/// The box of the first text command inside `area` that ends with `suffix`.
+fn text_in(ctx: *const Context, area: ymui.metrics.Rect, suffix: []const u8) ?ymui.metrics.Rect {
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.x < area.x or cmd.box.x + cmd.box.width > area.x + area.width) continue;
+        if (std.mem.endsWith(u8, ctx.event_text(cmd.kind.text.text), suffix)) return cmd.box;
+    }
+    return null;
+}
+
+/// The box of the first text line below `chip` that starts at the chip's left edge.
+fn line_below(ctx: *const Context, chip: ymui.metrics.Rect) ?ymui.metrics.Rect {
+    var found: ?ymui.metrics.Rect = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.box.x != chip.x) continue;
+        if (cmd.box.y < chip.y + chip.height) continue;
+        if (found == null or cmd.box.y < found.?.y) found = cmd.box;
+    }
+    return found;
 }
 
 test "composer chips: file path @reference draws chip with language icon and aligned caret" {
@@ -3350,10 +3370,11 @@ test "composer chips: inline chips keep line pitch on same and following line" {
             try testing.expectApproxEqAbs(chip.x + chip.width + 2 * scale, after.x, 0.5);
             try testing.expectApproxEqAbs(chip_mid, before.y + before.height / 2, 0.5);
             try testing.expectApproxEqAbs(chip_mid, after.y + after.height / 2, 0.5);
-            // Following line: sits one full chip pitch below, never overlapping the chip.
+            // Following line: one chip pitch and one line gap below, never overlapping the chip.
             try testing.expect(next.y >= chip.y + chip.height);
             const next_mid = next.y + next.height / 2;
-            try testing.expectApproxEqAbs(chip.y + 1.5 * chip.height, next_mid, 0.5);
+            const gap: f32 = @floatFromInt(screen.ctx.metrics.space(.sm));
+            try testing.expectApproxEqAbs(chip.y + 1.5 * chip.height + gap, next_mid, 0.5);
             try testing.expectApproxEqAbs(next_mid, caret.y + caret.height / 2, 0.5);
         }
     }
