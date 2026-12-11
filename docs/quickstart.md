@@ -12,7 +12,8 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binaries `ymir-server`, `ymir` (terminal UI and print mode), and `ymir-gui` (desktop GUI) are in
-`zig-out/bin`. Use `-Dui=tui` or `-Dui=gui` to build only one frontend. Keep the client binary next to
+`zig-out/bin`. Use `-Dui=tui` or `-Dui=gui` to select one frontend, or run `zig build tui`, `zig build gui`,
+or `zig build clients` to build client binaries without rebuilding `ymir-server`. Keep the client binary next to
 `ymir-server`: it starts the `ymir-server` beside it. To put them on PATH, read
 [install.md](install.md#put-it-on-path).
 

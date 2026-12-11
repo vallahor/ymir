@@ -964,8 +964,16 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .ghostty = ghostty,
     };
 
-    add_tui(b, opt, shared_ui, ui_test);
-    add_gui(b, opt, shared_ui);
+    const clients_step = b.step(
+        "clients",
+        "Build and install selected UI client(s) without ymir-server (-Dui=tui|gui|both)",
+    );
+    const tui_step = add_tui(b, opt, shared_ui, ui_test);
+    const gui_step = add_gui(b, opt, shared_ui);
+    if (opt.ui_mode != .gui and opt.target.result.os.tag != .windows) {
+        clients_step.dependOn(tui_step);
+    }
+    if (opt.ui_mode != .tui) clients_step.dependOn(gui_step);
 }
 
 fn add_tui(
@@ -973,17 +981,21 @@ fn add_tui(
     opt: UiOptions,
     shared_ui: SharedUi,
     ui_test: *std.Build.Step,
-) void {
+) *std.Build.Step {
+    const tui_step = b.step("tui", "Build and install ymir TUI without ymir-server");
     const run_tui_step = b.step("run_tui", "Run ymir");
     if (opt.ui_mode == .gui) {
-        const fail = b.addFail("run_tui requires -Dui=tui or -Dui=both");
+        const fail = b.addFail("TUI steps require -Dui=tui or -Dui=both");
+        tui_step.dependOn(&fail.step);
         run_tui_step.dependOn(&fail.step);
-        return;
+        return tui_step;
     }
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (opt.target.result.os.tag == .windows) {
-        run_tui_step.dependOn(&b.addFail("ymir TUI builds for POSIX targets only").step);
-        return;
+        const fail = b.addFail("ymir TUI builds for POSIX targets only");
+        tui_step.dependOn(&fail.step);
+        run_tui_step.dependOn(&fail.step);
+        return tui_step;
     }
 
     const tui = b.createModule(.{
@@ -1042,15 +1054,15 @@ fn add_tui(
     tui_test.addImport("state_paths", opt.state_paths);
     tui.addOptions("test_options", no_fixture_options);
     tui_test.addOptions("test_options", fixture_options);
-    b.installArtifact(exe);
+    tui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
     // library it builds its tables from (MIT and Unicode-3.0).
-    b.getInstallStep().dependOn(&b.addInstallFile(
+    tui_step.dependOn(&b.addInstallFile(
         shared_ui.ghostty.path("LICENSE"),
         "share/licenses/ymir/ghostty-LICENSE",
     ).step);
     const uucode = shared_ui.ghostty.builder.dependency("uucode", .{});
-    b.getInstallStep().dependOn(&b.addInstallFile(
+    tui_step.dependOn(&b.addInstallFile(
         uucode.path("LICENSE.md"),
         "share/licenses/ymir/uucode-LICENSE.md",
     ).step);
@@ -1059,16 +1071,17 @@ fn add_tui(
     for ([_][]const u8{ "uucode-LICENSE_unicode", "uucode-LICENSE_Bjoern_Hoehrmann" }) |name| {
         const source = b.path(b.fmt("licenses/{s}", .{name}));
         const licence = b.addInstallFile(source, b.fmt("share/licenses/ymir/{s}", .{name}));
-        b.getInstallStep().dependOn(&licence.step);
+        tui_step.dependOn(&licence.step);
     }
     // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
     if (shared_ui.ghostty.builder.lazyDependency("wuffs", .{})) |ghostty_wuffs| {
         if (ghostty_wuffs.builder.lazyDependency("wuffs", .{})) |wuffs| {
             const installed = "share/licenses/ymir/wuffs-LICENSE-MIT";
             const licence = b.addInstallFile(wuffs.path("LICENSE-MIT"), installed);
-            b.getInstallStep().dependOn(&licence.step);
+            tui_step.dependOn(&licence.step);
         }
     }
+    b.getInstallStep().dependOn(tui_step);
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
@@ -1080,11 +1093,12 @@ fn add_tui(
     })).step);
     opt.check.dependOn(&b.addExecutable(.{ .name = "ymir", .root_module = exe.root_module }).step);
     opt.check.dependOn(&b.addTest(.{ .root_module = tui }).step);
+    return tui_step;
 }
 
-fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
+fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) *std.Build.Step {
     const gui_test = b.step("gui_test", "Run the tests of ymui, ymir_app, and ymir-gui");
-    const gui_step = b.step("gui", "Build and install ymir-gui");
+    const gui_step = b.step("gui", "Build and install ymir-gui without ymir-server");
     const run_step = b.step("run_gui", "Run ymir-gui (arguments after --)");
     const headless_step = b.step("headless", "Run headless GUI scripts (SCRIPT... after --)");
     const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames");
@@ -1114,7 +1128,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
             icon_step,
             bench_elements_step,
         }) |step| step.dependOn(&fail.step);
-        return;
+        return gui_step;
     }
 
     opt.test_step.dependOn(gui_test);
@@ -1229,10 +1243,10 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     const sdl_host = b.lazyDependency("sdl", .{
         .target = b.graph.host,
         .optimize = opt.optimize,
-    }) orelse return;
-    const stb = b.lazyDependency("stb", .{}) orelse return;
-    const sans = b.lazyDependency("font_sans", .{}) orelse return;
-    const mono = b.lazyDependency("font_mono", .{}) orelse return;
+    }) orelse return gui_step;
+    const stb = b.lazyDependency("stb", .{}) orelse return gui_step;
+    const sans = b.lazyDependency("font_sans", .{}) orelse return gui_step;
+    const mono = b.lazyDependency("font_mono", .{}) orelse return gui_step;
     const fonts = fonts_module(b, sans, mono);
 
     const sdl_header = b.addTranslateC(.{
@@ -1285,8 +1299,8 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     const wuffs = shared_ui.ghostty.builder.lazyDependency("wuffs", .{
         .target = opt.target,
         .optimize = opt.optimize,
-    }) orelse return;
-    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return;
+    }) orelse return gui_step;
+    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return gui_step;
     gui.addImport("wuffs_c", wuffs_c);
 
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
@@ -1491,19 +1505,19 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
         cache_step.dependOn(&fail.step);
         if (opt.target.result.os.tag != .windows) {
             gui_step.dependOn(&fail.step);
-            return;
+            return gui_step;
         }
         const sdl_windows = b.lazyDependency("sdl", .{
             .target = opt.target,
             .optimize = opt.optimize,
-        }) orelse return;
+        }) orelse return gui_step;
         _ = install_gui(b, gui_step, .{
             .main_options = main_options,
             .strip = opt.strip,
             .sdl = sdl_windows,
         }, sdl_host, stb, shared_ui.clay_license);
         b.getInstallStep().dependOn(gui_step);
-        return;
+        return gui_step;
     }
 
     // Native SDL-linked tests, probes, benches, and profile_routes
@@ -1672,6 +1686,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, shared_ui: SharedUi) void {
     headless.step.dependOn(&opt.install_server.step);
     headless.has_side_effects = true;
     headless_step.dependOn(&headless.step);
+    return gui_step;
 }
 
 const GuiBench = struct {
