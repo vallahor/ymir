@@ -3193,6 +3193,73 @@ fn last_card_text_box(result: *const ymui.Frame, card: ymui.metrics.Rect) !ymui.
     return found orelse error.LabelNotShown;
 }
 
+/// A timeline of a message, a read call with 40 lines of `line` output, and 16 messages after.
+fn tall_output_frame(width: f32, line: []const u8) !MarkdownFrame {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    errdefer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = width, .height = 400 }, 1));
+    f.lines = 16;
+    const arena = f.arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (1..41) |n| try out.print(arena, "{d: >3} | {s}\n", .{ n, line });
+    var items: std.ArrayList(u8) = .empty;
+    try items.print(arena, "{{\"id\":\"u0\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+        "\"data\":{{\"text\":\"message\"}}}}", .{});
+    try items.print(arena, ",{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+        "\"data\":{{\"tool\":\"read\",\"args\":{{\"path\":\"a.zig\"}}," ++
+        "\"output\":{f}}}}}", .{std.json.fmt(out.items, .{})});
+    for (0..16) |m| try items.print(arena, ",{{\"id\":\"a{d}\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{{\"text\":\"after {d}\"}}}}", .{ m, m });
+    try f.load(try arena.print("{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\"," ++
+        "\"status\":\"idle\",\"last_seq\":1}},\"items\":[{s}]}}", .{items.items}));
+    _ = try f.frame();
+    _ = try f.frame();
+    const list_box = try tag_box(&f, "timeline");
+    const margin: ymui.metrics.Point = .{ .x = 4, .y = list_box.y + list_box.height / 2 };
+    try f.renderer.push(.{ .wheel = .{ .position = margin, .delta = .{ .x = 0, .y = -60 } } });
+    _ = try f.frame();
+    _ = try f.frame();
+    try open_group(&f);
+    f.view.set_open(1, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    return f;
+}
+
+test "scroll-chain: a wheel with sideways drift over an output at its end moves the timeline" {
+    const wide: [160]u8 = @splat('x');
+    for ([_]f32{ 600, 1400 }) |width| {
+        var f = try tall_output_frame(width, &wide);
+        defer f.deinit();
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        // The output opens on its last lines: a swipe down has nothing left to move in it.
+        try testing.expect((try tag_box(&f, "output_vbar")).height > 0);
+        const at_end = try tag_box(&f, "tool_output");
+        try swipe_over_output(&f, 2);
+        const chained = try tag_box(&f, "tool_output");
+        try testing.expect(chained.y < at_end.y);
+        // Up the output moves on its own; then a swipe down stays in it, not in the timeline.
+        try swipe_over_output(&f, -2);
+        const moved_up = try tag_box(&f, "tool_output");
+        try testing.expectEqual(chained.y, moved_up.y);
+        try swipe_over_output(&f, 1);
+        try testing.expectEqual(chained.y, (try tag_box(&f, "tool_output")).y);
+    }
+}
+
+fn swipe_over_output(f: *MarkdownFrame, down: f32) !void {
+    const box = try tag_box(f, "tool_output");
+    const swipe: ymui.event.Wheel = .{
+        .position = box.center(),
+        .delta = .{ .x = 0.1, .y = down },
+    };
+    try f.renderer.push(.{ .wheel = swipe });
+    _ = try f.frame();
+    _ = try f.frame();
+}
+
 test "sideways bar: code fence and output overlay the bottom pad at any scroll" {
     const pitch = ymui.metrics.RichText.MONO_PITCH;
     const pad_y = ymui.metrics.RichText.FENCE_PAD_Y;
