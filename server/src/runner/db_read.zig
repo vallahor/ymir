@@ -158,6 +158,10 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
             "table_info) runs here; writes, ATTACH and other pragmas are refused",
         error.Interrupted => "the query was stopped; narrow it with a LIMIT or fewer rows",
         error.SchemaTooLarge => "too many tables or columns to list",
+        error.TooBig => std.fmt.comptimePrint("a value over {d} bytes, or a table over {d} " ++
+            "rows, is not read; octet_length(col) reads the size of a value", .{
+            VALUE_BYTES_MAX, SNAPSHOT_ROWS_MAX,
+        }),
         else => @errorName(err),
     };
     return .{ .text = try arena.print("{s}: {s}", .{ helper, why }), .failed = true };
@@ -2097,6 +2101,8 @@ fn column_names(
     return names.written();
 }
 
+/// ?7 is the value limit of the connection. A message over it fails the whole statement when
+/// SQLite reads it, so the statement reads only its size and gives a row that says so.
 const TRANSCRIPT_SQL =
     \\SELECT n, at, role, tool, text FROM (
     \\ SELECT m.n, m.at, json_extract(m.data,'$.role') AS role,
@@ -2104,14 +2110,18 @@ const TRANSCRIPT_SQL =
     \\   CASE WHEN c.type='object' AND json_extract(c.value,'$.type')='toolCall'
     \\   THEN json_extract(c.value,'$.name') END, ',')
     \\   FROM json_each(m.data,'$.content') c), '') AS tool,
-    \\ coalesce(CASE WHEN json_type(m.data,'$.content')='text'
+    \\ CASE WHEN m.bytes>?7
+    \\   THEN '(not read: '||m.bytes||' bytes, over the limit of '||?7||' bytes)'
+    \\ ELSE coalesce(CASE WHEN json_type(m.data,'$.content')='text'
     \\   THEN json_extract(m.data,'$.content') END, (SELECT group_concat(CASE c.type
     \\   WHEN 'text' THEN c.value WHEN 'object' THEN CASE json_extract(c.value,'$.type')
     \\     WHEN 'text' THEN json_extract(c.value,'$.text')
     \\     WHEN 'toolCall' THEN 'call '||json_extract(c.value,'$.name')||' '||
     \\       coalesce(json_extract(c.value,'$.arguments'), '') END END, char(10))
-    \\   FROM json_each(m.data,'$.content') c), '') AS text
-    \\ FROM main.agent_message m WHERE m.n>=?1 AND m.n<=?6
+    \\   FROM json_each(m.data,'$.content') c), '') END AS text
+    \\ FROM (SELECT n, at, octet_length(data) AS bytes,
+    \\   CASE WHEN octet_length(data)<=?7 THEN data END AS data
+    \\   FROM main.agent_message WHERE n>=?1 AND n<=?6) m
     \\) WHERE (?2='' OR role=?2) AND (?3='' OR instr(','||tool||',', ','||?3||',')>0)
     \\ AND (?4='' OR instr(text,?4)>0)
 ;
@@ -2229,6 +2239,7 @@ fn select_messages(
         else => unreachable,
     }
     try statement.bind_int(6, through);
+    try statement.bind_int(7, VALUE_BYTES_MAX);
     var items: std.ArrayList(Message) = .empty;
     var bytes: usize = 0;
     var more = limit < 0;
@@ -2529,6 +2540,51 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     );
     try testing.expect(std.mem.find(u8, described.text, "password") == null);
     try testing.expect(std.mem.find(u8, described.text, "vault") == null);
+}
+
+test "db read: a message over the value limit is named and the other messages are read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT, password TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own answer', '');
+    );
+    // Message 2 holds 33 bytes of JSON around a content of VALUE_BYTES_MAX bytes.
+    comptime assert(VALUE_BYTES_MAX == 1048576);
+    try session.exec(
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES
+        \\ (1, 11, '{"role":"user","content":"before"}'),
+        \\ (2, 12, '{"role":"assistant","content":"' || printf('%.*c', 1048576, 'x') || '"}'),
+        \\ (3, 13, '{"role":"user","content":"after"}');
+    );
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    for ([_][]const u8{ "{}", "{\"last\":2000}", "{\"limit\":2000}" }) |args| {
+        const all = try transcript(place, testing.io, arena, args, &stop, null, .{});
+        try testing.expect(!all.failed);
+        try testing.expectEqualStrings("#1 user: before\n" ++
+            "#2 ?: (not read: 1048609 bytes, over the limit of 1048576 bytes)\n" ++
+            "#3 user: after", all.text);
+    }
+    // Another read over a limit is refused with the limits, not with the error name.
+    const refused = try refusal(arena, "transcript", error.TooBig);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings("transcript: a value over 1048576 bytes, or a table over " ++
+        "1000000 rows, is not read; octet_length(col) reads the size of a value", refused.text);
 }
 
 // reference: src/agent_core/db_query_test.odin:58
