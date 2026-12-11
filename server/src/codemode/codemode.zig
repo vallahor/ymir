@@ -3531,26 +3531,35 @@ fn call_helper_bash(
     return eval.call_value(ev, bash, args);
 }
 
-fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const index: usize = @intCast(
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
-    );
-    const tool = runner.tools[index];
+/// The fields and the form of a call NAME(args, options), as the script gave them.
+const CallFields = struct {
+    /// The table of the fields, or nil.
+    fields: Value,
+    form: CallForm,
+};
+
+/// Reads the arguments of a call of `name`: the options in each place a script can give them,
+/// then the refusal of a value without a name and of a removed control. `helper_call`: the
+/// call comes from a helper, with its own options table.
+fn call_fields(
+    ev: *Eval,
+    name: []const u8,
+    args: []const Value,
+    helper_call: bool,
+) LuaFailure!CallFields {
     var form: CallForm = .{};
     // A value that is no table gives the call no arguments.
     const given = lib.arg(args, 0);
     var fields = if (given.kind == .table) given else NIL;
     const options = lib.arg(args, 1);
-    const more = lib.arg(args, 2);
     var structured: ?bool = null;
-    if (runner.helper_call and options.kind == .table) {
+    if (helper_call and options.kind == .table) {
         // A helper's own call: NAME(args, {structured=true, expect="any"}).
         structured = value.truthy(value.raw_get_str(&ev.o, options.u.t, "structured"));
         const expect_value = value.raw_get_str(&ev.o, options.u.t, "expect");
-        try read_expect(ev, tool.name, expect_value, &form);
+        try read_expect(ev, name, expect_value, &form);
     } else {
-        structured = try call_options(ev, tool.name, options, more, &form);
+        structured = try call_options(ev, name, options, lib.arg(args, 2), &form);
     }
     // NAME{{structured=true}}: the one list item is the options table.
     if (structured == null and options.kind == .nil and object_table(ev, fields) and
@@ -3567,7 +3576,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (!named_only(ev, fields.u.t)) return eval.throw(ev, try ev.arena.print(
             "{s}: every argument needs a name, as in {{path=\"a\", offset=10}}; a value " ++
                 "without name= was given",
-            .{tool.name},
+            .{name},
         ));
     }
     // structured=boolean among the fields is the option when the options table has none.
@@ -3584,8 +3593,21 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     form.structured = structured orelse false;
     if (fields.kind == .table) {
-        if (try removed_control(ev, tool.name, fields.u.t)) |why| return eval.throw(ev, why);
+        if (try removed_control(ev, name, fields.u.t)) |why| return eval.throw(ev, why);
     }
+    return .{ .fields = fields, .form = form };
+}
+
+fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const index: usize = @intCast(
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
+    );
+    const tool = runner.tools[index];
+    const given = lib.arg(args, 0);
+    const read = try call_fields(ev, tool.name, args, runner.helper_call);
+    const fields = read.fields;
+    var form = read.form;
     var dropped: []const []const u8 = &.{};
     // The field check sees a table or no argument; another value is ignored.
     if (tool.strict and (given.kind == .nil or given.kind == .table)) {
@@ -5373,42 +5395,9 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
 
 fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
-    var form: CallForm = .{};
-    const given = lib.arg(args, 0);
-    var fields = if (given.kind == .table) given else NIL;
-    var structured = try call_options(ev, "consult", lib.arg(args, 1), lib.arg(args, 2), &form);
-    if (structured == null and lib.arg(args, 1).kind == .nil and object_table(ev, fields) and
-        value.raw_len(&ev.o, fields.u.t) == 1)
-    {
-        const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
-        const first = value.raw_get(&ev.o, fields.u.t, one);
-        if (first.kind == .table and only_structured(ev, first.u.t)) {
-            structured = value.raw_get_str(&ev.o, first.u.t, "structured").u.b;
-            fields = try copy_without(ev, fields.u.t, one);
-        }
-    }
-    if (fields.kind == .table and !named_only(ev, fields.u.t)) {
-        return eval.throw(
-            ev,
-            "consult: every argument needs a name, as in {path=\"a\", offset=10}; " ++
-                "a value without name= was given",
-        );
-    }
-    if (structured == null and object_table(ev, fields)) {
-        const st = value.raw_get_str(&ev.o, fields.u.t, "structured");
-        if (st.kind == .bool) {
-            structured = st.u.b;
-            fields = try copy_without(ev, fields.u.t, try value.str_copy(
-                &ev.o,
-                ev.arena,
-                "structured",
-            ));
-        }
-    }
-    form.structured = structured orelse false;
-    if (fields.kind == .table) {
-        if (try removed_control(ev, "consult", fields.u.t)) |why| return eval.throw(ev, why);
-    }
+    const read = try call_fields(ev, "consult", args, false);
+    const fields = read.fields;
+    var form = read.form;
     const args_json = try call_args(ev, &CONSULT_CALL_TOOL, fields, &form, &.{});
     const payload = try payload_with_agent_action(ev.arena, .oracle, args_json);
     const link = runner.options.coordination;
