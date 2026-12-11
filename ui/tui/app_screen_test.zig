@@ -3061,7 +3061,8 @@ test "tui diff: 80x24 a key on a large session writes only the changed cells" {
             "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
                 REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"item.completed\",\"data\":{{" ++
                 "\"id\":\"m{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
-                "\"data\":{{\"text\":\"Message {d:0>4}: the build passed and the tests ran.\"}}}}}}}}\n",
+                "\"data\":{{\"text\":\"Message {d:0>4}: the build passed and the tests ran.\"}}" ++
+                "}}}}}}\n",
             .{ index + 2, index, index },
         );
         try send(rig.peer, line);

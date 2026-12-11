@@ -198,7 +198,9 @@ pub fn handle_key(drawer: *Drawer, key: event.Key, page_rows: u32) Action {
             .down => if (drawer.choice + 1 < drawer.count) {
                 drawer.choice += 1;
             },
-            .enter => if (drawer.choice < drawer.count) return .{ .open_transcript = drawer.choice },
+            .enter => if (drawer.choice < drawer.count) {
+                return .{ .open_transcript = drawer.choice };
+            },
             else => {},
         },
         .transcript => switch (key.code) {

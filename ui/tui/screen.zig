@@ -246,7 +246,9 @@ const Lines = struct {
         if (limit == 0) return;
         try lines.apply_style(style);
         try lines.output.writer.splatByteAll(' ', limit);
-        for (0..limit) |offset| try lines.record_blank(lines.column + @as(u16, @intCast(offset)), style);
+        for (0..limit) |offset| {
+            try lines.record_blank(lines.column + @as(u16, @intCast(offset)), style);
+        }
         lines.column += limit;
     }
 
@@ -578,7 +580,8 @@ fn layout_chat(
     }
     const now_ms = now_s * 1000;
     // Measure the rows from the end: the rows above the start would not show.
-    var measure = Lines.init(lines.output.allocator, lines.width, lines.method, lines.depth, lines.palette);
+    const gpa = lines.output.allocator;
+    var measure = Lines.init(gpa, lines.width, lines.method, lines.depth, lines.palette);
     const lines_max = lines_wanted + SCROLLBACK_LINES_MAX;
     var start = count;
     var measured: u32 = 0;
@@ -2070,7 +2073,8 @@ const SUBAGENT_COST_COLUMN = 64;
 fn layout_subagents(lines: *Lines, app: *const App, height: u16, now_ms: i64) !void {
     const drawer = &app.subagents;
     var title_buffer: [32]u8 = undefined;
-    const title = std.mem.print(&title_buffer, "Subagents ({d})", .{drawer.count}) catch "Subagents";
+    const title =
+        std.mem.print(&title_buffer, "Subagents ({d})", .{drawer.count}) catch "Subagents";
     try lines.put(title, lines.s_bold(), false);
     try lines.newline();
     try lines.put("Up/Down: move  Enter: transcript  Esc: close", lines.s_dim(), false);
@@ -2116,7 +2120,8 @@ fn layout_subagents(lines: *Lines, app: *const App, height: u16, now_ms: i64) !v
     }
     if (drawer.left_out > 0) {
         var more_buffer: [48]u8 = undefined;
-        const more = std.mem.print(&more_buffer, "… {d} more not shown", .{drawer.left_out}) catch "";
+        const more =
+            std.mem.print(&more_buffer, "… {d} more not shown", .{drawer.left_out}) catch "";
         try lines.put(more, lines.s_dim(), false);
         try lines.newline();
     }

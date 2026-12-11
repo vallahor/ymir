@@ -638,7 +638,13 @@ fn poll_loading(app: *App, client: *Client, arena: Allocator) Error!bool {
     return changed;
 }
 
-fn poll_step(app: *App, client: *Client, arena: Allocator, comptime step: LoadStep, id: i64) Error!bool {
+fn poll_step(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    comptime step: LoadStep,
+    id: i64,
+) Error!bool {
     const reply = client.poll_async(arena, step.method(), id) catch |err| {
         app.loading.set(step, null);
         switch (err) {
@@ -680,7 +686,12 @@ fn start_ended(app: *App, state: StartState) void {
     if (app.start_state == .opening) app.start_state = state;
 }
 
-fn take_snapshot(app: *App, client: *Client, arena: Allocator, result: wire.SubscribeResult) Error!void {
+fn take_snapshot(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    result: wire.SubscribeResult,
+) Error!void {
     const snapshot = result.snapshot orelse return error.NoSnapshot;
     if (!std.mem.eql(u8, snapshot.session.id, app.session())) return error.BadMessage;
     try app.timeline.load(arena, snapshot);

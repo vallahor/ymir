@@ -307,7 +307,13 @@ fn clock_ms(io: std.Io) i64 {
 }
 
 /// `App.read_host` while the link is up; the end of the link starts the tries.
-fn read_link(app: *App, client: *Client, arena: std.mem.Allocator, again: *bool, link: *Link) !bool {
+fn read_link(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    again: *bool,
+    link: *Link,
+) !bool {
     if (link.* != .up) return false;
     return app.read_host(client, arena, again) catch |err| switch (err) {
         error.Closed, error.NotConnected => {
