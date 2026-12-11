@@ -1937,7 +1937,11 @@ pub fn run(
                 first_prompt,
                 run_row,
                 &session_catalog.codemode,
-                .{ .scout = &session_catalog.scout, .gate = gate.agent_gate() },
+                .{
+                    .scout = &session_catalog.scout,
+                    .gate = gate.agent_gate(),
+                    .parent_checkout = if (std.mem.eql(u8, root, launch)) null else root,
+                },
                 head,
             );
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });

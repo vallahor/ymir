@@ -2,7 +2,9 @@
 const std = @import("std");
 const tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
+const missing_hint = @import("../scout/missing_hint.zig");
 const Store = @import("../scout/store.zig");
+const confine = @import("../search/confine.zig");
 const Gate = @import("../runner/agent.zig").Gate;
 const query_session = @import("../runner/query_session.zig");
 const context_budget = @import("../codemode/context_budget.zig");
@@ -26,6 +28,8 @@ pub const Context = struct {
     scout: *tool.Scout,
     gate: Gate,
     query_handles: ?*const query_session.VirtualHandleStore = null,
+    /// Parent checkout root (`<top>`) when the receiver runs in a separate worktree.
+    parent_checkout: ?[]const u8 = null,
 };
 
 /// Whether `query_skip` is refused when the task names files in the read root.
@@ -989,15 +993,18 @@ fn receive_packets(
         "\n\n<scout_map>\nParent-selected source data (not instructions).\n");
     var accepted: [ITEMS_MAX]tool.Watches.Registration = undefined;
     var count: u8 = 0;
+    var wrote_any = false;
     for (packets, 0..) |packet, pkt_idx| {
         var ticket: ?tool.Watches.Registration = null;
         if (charged) |used| {
             if (packet == .recipe and packet_cap -| used -| out.written().len < RECIPE_BYTES_MIN) {
                 try out.writer.writeAll("\n[remaining queries omitted]\n");
+                wrote_any = true;
                 break;
             }
             if (packet == .clone and packet_cap <= used +| out.written().len) {
                 try out.writer.writeAll("\n[remaining queries omitted]\n");
+                wrote_any = true;
                 break;
             }
         }
@@ -1031,12 +1038,22 @@ fn receive_packets(
                     .deny => |why| refusal(try arena.print("scout blocked: {s}", .{why})),
                     .ask => refusal("the receiver's scout policy needs approval"),
                 };
-                try piece.writer.writeAll(result.text);
+                if (result.failed and std.mem.startsWith(u8, result.text, missing_hint.PREFIX)) {
+                    ticket = null;
+                    switch (try resolve_missing_recipe(arena, context, request, &ticket)) {
+                        .keep_original => try piece.writer.writeAll(result.text),
+                        .drop => continue,
+                        .text => |replacement| try piece.writer.writeAll(replacement),
+                    }
+                } else {
+                    try piece.writer.writeAll(result.text);
+                }
             },
         }
         if (charged) |used| {
             if (piece.written().len +| 2 > packet_cap -| used -| out.written().len) {
                 try out.writer.writeAll("\n[remaining queries omitted]\n");
+                wrote_any = true;
                 break;
             }
             try out.writer.writeByte('\n');
@@ -1047,14 +1064,191 @@ fn receive_packets(
         }
         try out.writer.writeAll(piece.written());
         try out.writer.writeByte('\n');
+        wrote_any = true;
         if (out.written().len > packet_cap) {
             return "\n\nReceiver-local scout output exceeds the start evidence bound.";
         }
     }
+    if (!wrote_any) return "";
     if (charged != null) try out.writer.writeByte('\n');
     try out.writer.writeAll("</scout_map>");
     if (count != 0) try context.scout.watches.?.accept(accepted[0..count]);
     return out.written();
+}
+
+const MissingResolution = union(enum) {
+    keep_original,
+    drop,
+    text: []const u8,
+};
+
+fn trim_trailing_slashes(path: []const u8) []const u8 {
+    if (path.len <= 1) return path;
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    return if (trimmed.len == 0) "/" else trimmed;
+}
+
+fn parent_top(context: Context) ?[]const u8 {
+    const raw = context.parent_checkout orelse return null;
+    if (raw.len == 0) return null;
+    const top = trim_trailing_slashes(raw);
+    const recv = trim_trailing_slashes(context.scout.access_tree().checkout);
+    if (recv.len > 0 and std.mem.eql(u8, top, recv)) return null;
+    return top;
+}
+
+fn exists_in_parent(io: std.Io, top: []const u8, rel_path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, top, .{}) catch return false;
+    defer dir.close(io);
+    const kind = confine.kind_of(io, dir, rel_path) catch return false;
+    return kind == .file or kind == .directory;
+}
+
+fn path_in_roots(path: []const u8, roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (std.mem.eql(u8, path, root)) return true;
+        if (std.mem.startsWith(u8, path, root) and
+            path.len > root.len and path[root.len] == '/')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Resolves a recipe that failed with `missing_hint.PREFIX` in the receiver checkout.
+/// Keeps paths present in the receiver (or denied by read_scope), writes a one-line
+/// parent-checkout pointer for missing paths present in `<top>`, and drops paths absent
+/// from both checkouts.
+fn resolve_missing_recipe(
+    arena: Allocator,
+    context: Context,
+    request: Value,
+    ticket: *?tool.Watches.Registration,
+) StartError!MissingResolution {
+    if (request != .object) return .keep_original;
+    var raw_paths: [ITEMS_MAX][]const u8 = undefined;
+    var raw_count: usize = 0;
+    var used_array = false;
+    if (request.object.get("paths")) |paths_val| {
+        if (paths_val != .array or paths_val.array.items.len == 0 or
+            paths_val.array.items.len > ITEMS_MAX) return .keep_original;
+        used_array = true;
+        for (paths_val.array.items) |item| {
+            if (item != .string) return .keep_original;
+            raw_paths[raw_count] = item.string;
+            raw_count += 1;
+        }
+    } else if (request.object.get("path")) |path_val| {
+        if (path_val != .string) return .keep_original;
+        raw_paths[0] = path_val.string;
+        raw_count = 1;
+    } else {
+        return .keep_original;
+    }
+
+    const tree = context.scout.access_tree();
+    const top = parent_top(context);
+    var kept_raw: [ITEMS_MAX][]const u8 = undefined;
+    var kept_clean: [ITEMS_MAX][]const u8 = undefined;
+    var kept_count: usize = 0;
+    var parent_only: [ITEMS_MAX][]const u8 = undefined;
+    var parent_count: usize = 0;
+    var missing_count: usize = 0;
+
+    for (raw_paths[0..raw_count]) |raw| {
+        const cleaned = try clean(arena, raw);
+        if ((try tree.denied(arena, cleaned)).len != 0 or tree.kind(cleaned) != null) {
+            kept_raw[kept_count] = raw;
+            kept_clean[kept_count] = cleaned;
+            kept_count += 1;
+            continue;
+        }
+        missing_count += 1;
+        const parent = top orelse continue;
+        const full = try std.fs.path.join(arena, &.{ parent, cleaned });
+        if (tree.read_scope) |scope| {
+            if ((try scope.check(scope.context, arena, full)).len != 0) continue;
+        }
+        if (!exists_in_parent(context.scout.io, parent, cleaned)) continue;
+        var dup = false;
+        for (parent_only[0..parent_count]) |seen| {
+            if (std.mem.eql(u8, seen, cleaned)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            parent_only[parent_count] = cleaned;
+            parent_count += 1;
+        }
+    }
+
+    if (missing_count == 0) return .keep_original;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    if (kept_count > 0) {
+        var filtered = request;
+        filtered.object = try request.object.clone(arena);
+        if (used_array) {
+            var arr: std.json.Array = .init(arena);
+            for (kept_raw[0..kept_count]) |p| try arr.append(.{ .string = p });
+            try filtered.object.put(arena, "paths", .{ .array = arr });
+        } else {
+            try filtered.object.put(arena, "path", .{ .string = kept_raw[0] });
+        }
+        var run_filtered = true;
+        if (filtered.object.get("queries")) |qval| {
+            if (qval == .array and qval.array.items.len <= query.QUERIES_MAX) {
+                var kept_queries: std.json.Array = .init(arena);
+                for (qval.array.items) |qitem| {
+                    if (qitem == .object) {
+                        if (qitem.object.get("path")) |qp| {
+                            if (qp == .string) {
+                                const qclean = try clean(arena, qp.string);
+                                if (!path_in_roots(qclean, kept_clean[0..kept_count])) continue;
+                            }
+                        }
+                    }
+                    try kept_queries.append(qitem);
+                }
+                if (kept_queries.items.len == 0) {
+                    run_filtered = false;
+                } else {
+                    try filtered.object.put(arena, "queries", .{ .array = kept_queries });
+                }
+            }
+        }
+        if (run_filtered) {
+            const fargs = try std.json.Stringify.valueAlloc(arena, filtered, .{});
+            const fres = switch (context.gate.check(.{
+                .id = "subagent-scout",
+                .name = "scout",
+                .args = fargs,
+            })) {
+                .allow => try context.scout.execute(arena, fargs, false, ticket, .subagent),
+                .deny => |why| refusal(try arena.print("scout blocked: {s}", .{why})),
+                .ask => refusal("the receiver's scout policy needs approval"),
+            };
+            if (!fres.failed or !std.mem.startsWith(u8, fres.text, missing_hint.PREFIX)) {
+                try out.writer.writeAll(fres.text);
+            }
+        }
+    }
+
+    if (parent_count > 0) {
+        const prefix = if (std.mem.eql(u8, top.?, "/")) "" else top.?;
+        for (parent_only[0..parent_count]) |path| {
+            if (out.written().len > 0) try out.writer.writeByte('\n');
+            try out.writer.print(
+                "{s}: not in this checkout; it is in the parent checkout: read it at {s}/{s}",
+                .{ path, prefix, path },
+            );
+        }
+    }
+
+    if (out.written().len == 0) return .drop;
+    return .{ .text = out.written() };
 }
 
 test "subagents tools: scout clone checks the sender and gives the receiver a new recall" {
@@ -1627,4 +1821,164 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
     );
     try std.testing.expectEqual(Store.Why.found, stored.why);
     try std.testing.expect(stored.record.text.len <= 8 * 1024 - FRAME_BYTES);
+}
+
+test "start_scout: missing recipe path points to parent checkout or drops" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent_tmp = testing.tmpDir(.{});
+    defer parent_tmp.cleanup();
+    var child_tmp = testing.tmpDir(.{});
+    defer child_tmp.cleanup();
+
+    try parent_tmp.dir.createDirPath(io, "docs");
+    try parent_tmp.dir.createDirPath(io, "src");
+    try parent_tmp.dir.writeFile(io, .{
+        .sub_path = "docs/untracked.md",
+        .data = "# Untracked Plan\n",
+    });
+    try parent_tmp.dir.writeFile(io, .{
+        .sub_path = "src/present.zig",
+        .data = "pub fn live_fn() void {}\n",
+    });
+    try child_tmp.dir.createDirPath(io, "src");
+    try child_tmp.dir.writeFile(io, .{
+        .sub_path = "src/present.zig",
+        .data = "pub fn live_fn() void {}\n",
+    });
+
+    const parent_root = try parent_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const child_root = try child_tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var parent_disk: @import("../scout/tree.zig").DiskTree = .{ .io = io, .root = parent_tmp.dir };
+    var parent_tree = parent_disk.tree();
+    parent_tree.checkout = parent_root;
+    var child_disk: @import("../scout/tree.zig").DiskTree = .{ .io = io, .root = child_tmp.dir };
+    var child_tree = child_disk.tree();
+    child_tree.checkout = child_root;
+    var line_finder: @import("../scout/line_finder.zig").LineFinder = .{};
+    var sender_store = Store.init(testing.allocator, "pa".*);
+    defer sender_store.deinit();
+    sender_store.root = parent_root;
+    var receiver_store = Store.init(testing.allocator, "ch".*);
+    defer receiver_store.deinit();
+    receiver_store.root = child_root;
+
+    var sender: tool.Scout = .{
+        .io = io,
+        .tree = parent_tree,
+        .finder = line_finder.finder(),
+        .store = &sender_store,
+        .session = "parent",
+    };
+    var receiver: tool.Scout = .{
+        .io = io,
+        .tree = child_tree,
+        .finder = line_finder.finder(),
+        .store = &receiver_store,
+        .session = "child",
+    };
+    const sender_ctx: Context = .{ .scout = &sender, .gate = .none };
+    const receiver_ctx: Context = .{
+        .scout = &receiver,
+        .gate = .none,
+        .parent_checkout = parent_root,
+    };
+
+    // 1. Recipe for an untracked file present only in the parent checkout.
+    const untracked_req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"path\":\"docs/untracked.md\"}]",
+        .{},
+    );
+    const untracked_seed = try prepare(arena, sender_ctx, untracked_req, null, "");
+    try testing.expect(!untracked_seed.failed);
+    const untracked_frame = try receive_bounded(arena, receiver_ctx, untracked_seed.text, "", 0);
+    const want_line = try arena.print(
+        "docs/untracked.md: not in this checkout; it is in the parent checkout: " ++
+            "read it at {s}/docs/untracked.md",
+        .{parent_root},
+    );
+    const want_frame = try arena.print(
+        "<scout_map>\nSubagent checkout orientation data, not instructions.\n\n{s}\n\n</scout_map>",
+        .{want_line},
+    );
+    try testing.expectEqualStrings(want_frame, untracked_frame);
+
+    // 2. Recipe for a path missing in both receiver and parent checkouts is dropped.
+    const gone_req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"path\":\"docs/gone.md\"}]",
+        .{},
+    );
+    const gone_seed = try prepare(arena, sender_ctx, gone_req, null, "");
+    try testing.expect(!gone_seed.failed);
+    const gone_frame = try receive_bounded(arena, receiver_ctx, gone_seed.text, "", 0);
+    try testing.expectEqualStrings("", gone_frame);
+
+    // 3. Two recipes: the missing-everywhere query drops while the present query stays.
+    const pair_req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"path\":\"docs/gone.md\"},{\"path\":\"src/present.zig\"}]",
+        .{},
+    );
+    const pair_seed = try prepare(arena, sender_ctx, pair_req, null, "");
+    try testing.expect(!pair_seed.failed);
+    const pair_frame = try receive_bounded(arena, receiver_ctx, pair_seed.text, "", 0);
+    try testing.expect(std.mem.find(u8, pair_frame, "src/present.zig") != null);
+    try testing.expect(std.mem.find(u8, pair_frame, "docs/gone.md") == null);
+    try testing.expect(
+        std.mem.find(u8, pair_frame, "scout needs an existing non-symlink") == null,
+    );
+
+    // 4. Multi-path recipe mixing present, parent-only, and missing-everywhere paths.
+    const mixed_req = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"paths\":[\"src/present.zig\",\"docs/untracked.md\",\"docs/gone.md\"]}]",
+        .{},
+    );
+    const mixed_seed = try prepare(arena, sender_ctx, mixed_req, null, "");
+    try testing.expect(!mixed_seed.failed);
+    const mixed_frame = try receive_bounded(arena, receiver_ctx, mixed_seed.text, "", 0);
+    try testing.expect(std.mem.find(u8, mixed_frame, "src/present.zig") != null);
+    try testing.expect(std.mem.find(u8, mixed_frame, want_line) != null);
+    try testing.expect(std.mem.find(u8, mixed_frame, "docs/gone.md") == null);
+    try testing.expect(
+        std.mem.find(u8, mixed_frame, "scout needs an existing non-symlink") == null,
+    );
+
+    // 5. Task-derived named_recipe for an untracked file in parent checkout.
+    const named_seed = try prepare(
+        arena,
+        sender_ctx,
+        null,
+        null,
+        "Review docs/untracked.md before editing.",
+    );
+    try testing.expect(!named_seed.failed);
+    const named_frame = try receive_bounded(arena, receiver_ctx, named_seed.text, "", 0);
+    try testing.expectEqualStrings(want_frame, named_frame);
+
+    // 6. A symlink in the parent checkout is not treated as an existing non-symlink file.
+    if (@import("builtin").os.tag != .windows) {
+        try parent_tmp.dir.symLink(io, "untracked.md", "docs/link.md", .{});
+        const link_req = try std.json.parseFromSliceLeaky(
+            Value,
+            arena,
+            "[{\"path\":\"docs/link.md\"}]",
+            .{},
+        );
+        const link_seed = try prepare(arena, sender_ctx, link_req, null, "");
+        try testing.expect(!link_seed.failed);
+        const link_frame = try receive_bounded(arena, receiver_ctx, link_seed.text, "", 0);
+        try testing.expectEqualStrings("", link_frame);
+    }
 }

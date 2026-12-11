@@ -23,6 +23,8 @@ const Close = struct {
     }
 };
 
+pub const PREFIX = "scout needs an existing non-symlink file or directory";
+
 /// Formats the missing-root error together with close names from the nearest existing directory.
 /// When `shown_path` is non-empty, appends `: <shown_path>` to the base error line.
 pub fn message(
@@ -32,9 +34,9 @@ pub fn message(
     shown_path: []const u8,
 ) Allocator.Error![]const u8 {
     const base = if (shown_path.len > 0)
-        try arena.print("scout needs an existing non-symlink file or directory: {s}", .{shown_path})
+        try arena.print(PREFIX ++ ": {s}", .{shown_path})
     else
-        "scout needs an existing non-symlink file or directory";
+        PREFIX;
     const suffix = try hint(arena, tree, path);
     if (suffix.len == 0) return base;
     return arena.print("{s}{s}", .{ base, suffix });
