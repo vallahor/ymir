@@ -3648,8 +3648,6 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
         \\write{path='a.txt', content='4'}
         \\write{path='b.txt', content='4'}
     , o);
-    // The result ends with the trace: no replace_all note follows it.
-    try testing.expect(std.mem.endsWith(u8, r.result.text, "verified: none in this run"));
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }
 

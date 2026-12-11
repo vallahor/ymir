@@ -2613,7 +2613,7 @@ test "codemode helpers: after a wait ended for mail, a later wait in the script 
     try testing.expect(std.mem.startsWith(u8, desk.seen, "subagent_wait "));
 }
 
-test "codemode helpers: an empty mail wait keeps its effect row" {
+test "codemode helpers: an empty mail wait that changed nothing has no trace" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2627,8 +2627,7 @@ test "codemode helpers: an empty mail wait keeps its effect row" {
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
             .source = "text(pcall(wait, {timeout = 1}))",
-            .text = "true\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
-                "  1,wait,ok,-\nnet: no file changed\nverified: none in this run",
+            .text = "true",
         },
     };
     for (cases) |c| {
@@ -3740,7 +3739,7 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
     });
 }
 
-test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
+test "codemode helpers: a Git query adds no shell call; direct bash adds one" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -3783,12 +3782,8 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
         "text(git({}))\ntext(run({command='printf shell'}, {structured=true}).text)",
         options,
     );
-    try testing.expect(std.mem.endsWith(
-        u8,
-        mixed.text,
-        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,run,ok,-\n" ++
-            "net: no file changed\nverified: none in this run",
-    ));
+    // The bash run changed nothing and passed: no trace.
+    try testing.expect(std.mem.endsWith(u8, mixed.text, "\nshell"));
     try testing.expectEqualStrings(
         "git_state {}\nbash {\"command\":\"printf shell\"}\n",
         fake.calls.items,

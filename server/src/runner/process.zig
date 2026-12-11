@@ -9665,8 +9665,8 @@ test "typed subagent wait: a named end has typed data and keeps two nested calls
     try testing.expect(!output.failed);
     // wait{ids=...} runs directly through coordination after the legacy subagent tool removal.
     try testing.expectEqual(0, output.subagent_calls);
-    const expected = "typed end" ++ comptime trace_tail(1, "  1,wait,ok,-");
-    try testing.expectEqualStrings(expected, output.text);
+    // The wait passed and changed nothing: no trace.
+    try testing.expectEqualStrings("typed end", output.text);
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.

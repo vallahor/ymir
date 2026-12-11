@@ -232,6 +232,9 @@ verified: none in this run
 Statements with an effect that did not run add `not_run[k]{line,code:raw}:` and a `why not run:` line. Golden case:
 `expect_fail`.
 
+A script whose calls all passed, changed no file or tree and had no effect gets no trace: the
+rows would only restate the script. A check alone that passes has none; its own report says ok.
+
 ### git
 
 Renderer: `codemode/git_report.zig:render`. The status lines are plain lines; the log is plain TOON.
