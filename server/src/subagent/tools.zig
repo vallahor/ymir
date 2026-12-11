@@ -847,8 +847,8 @@ pub const DecisionsArgs = struct {
 };
 
 /// Dispatches the native `agent` tool by closed `AgentAction` enum (`orchestrator`, `oracle`,
-/// `summarize`, `status`). `orchestrator` is main only; `oracle` checks `agent_start`;
-/// `summarize` routes through `start_with_options` (`may_call(.start)`); `status` checks
+/// `summarize`, `status`). `orchestrator` is main only; `oracle` has no role check (CS-1 keeps
+/// the role matrix of main); `summarize` routes through `start_with_options`; `status` checks
 /// `agent_read`.
 fn agent_dispatch(
     coordinator: *Coordinator,
