@@ -21,6 +21,10 @@ const READ_BYTES_MAX = 64 << 10;
 /// The reads of one pump: the program writes less than this many full chunks between polls.
 const READS_MAX = 64;
 const TAIL_BYTES_MAX = 256;
+/// The bytes of an OSC 52 sequence a test keeps.
+const CLIPBOARD_SEEN_BYTES_MAX = 1024;
+/// The bytes of the OSC 0 and OSC 9 sequences and the lone BELs a test keeps.
+const SIGNALS_SEEN_BYTES_MAX = 4096;
 const PATH_BYTES_MAX = 1024;
 /// TIOCSCTTY: the std constants of macOS do not have it.
 const SET_CONTROLLING_TERMINAL: u32 = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
@@ -190,6 +194,13 @@ const Screen = struct {
     tail_len: usize = 0,
     /// Every byte the program wrote so far.
     bytes_read: u64 = 0,
+    /// The last OSC 52 sequence the program wrote, whole, up to its ST.
+    clipboard_bytes: [CLIPBOARD_SEEN_BYTES_MAX]u8 = undefined,
+    clipboard_len: usize = 0,
+    /// The OSC 0 (title) and OSC 9 (notice, progress) sequences and the BELs outside an OSC
+    /// sequence, in the order the program wrote them; a test sets `signals_len` to 0.
+    signals_bytes: [SIGNALS_SEEN_BYTES_MAX]u8 = undefined,
+    signals_len: usize = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
     fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
@@ -204,7 +215,59 @@ const Screen = struct {
             var parts = std.mem.splitScalar(u8, bytes, 0x18);
             while (parts.next()) |part| stream.nextSlice(part);
             screen.keep_tail(bytes);
+            screen.keep_clipboard(bytes);
+            screen.keep_signals(bytes);
         }
+    }
+
+    /// Keeps the title, notice and progress sequences of `bytes` and each lone BEL; other OSC
+    /// sequences are skipped whole, so a BEL that ends one does not count.
+    fn keep_signals(screen: *Screen, bytes: []const u8) void {
+        var at: usize = 0;
+        while (at < bytes.len) {
+            if (bytes[at] == 0x07) {
+                screen.keep_signal(bytes[at..][0..1]);
+                at += 1;
+                continue;
+            }
+            if (!std.mem.startsWith(u8, bytes[at..], "\x1b]")) {
+                at += 1;
+                continue;
+            }
+            const st = std.mem.findPos(u8, bytes, at, "\x1b\\");
+            const bel = std.mem.findScalarPos(u8, bytes, at, 0x07);
+            const end = if (st) |st_at|
+                (if (bel) |bel_at| (if (bel_at < st_at) bel_at + 1 else st_at + 2) else st_at + 2)
+            else if (bel) |bel_at| bel_at + 1 else bytes.len;
+            const sequence = bytes[at..end];
+            const kept = std.mem.startsWith(u8, sequence, "\x1b]0;") or
+                std.mem.startsWith(u8, sequence, "\x1b]9;");
+            if (kept) screen.keep_signal(sequence);
+            at = end;
+        }
+    }
+
+    fn keep_signal(screen: *Screen, sequence: []const u8) void {
+        const length = @min(sequence.len, SIGNALS_SEEN_BYTES_MAX - screen.signals_len);
+        @memcpy(screen.signals_bytes[screen.signals_len..][0..length], sequence[0..length]);
+        screen.signals_len += length;
+    }
+
+    fn signals(screen: *const Screen) []const u8 {
+        return screen.signals_bytes[0..screen.signals_len];
+    }
+
+    /// Keeps an OSC 52 sequence of `bytes`: the frame that follows it may leave the tail.
+    fn keep_clipboard(screen: *Screen, bytes: []const u8) void {
+        const start = std.mem.find(u8, bytes, "\x1b]52;") orelse return;
+        const end = if (std.mem.findPos(u8, bytes, start, "\x1b\\")) |at| at + 2 else bytes.len;
+        const length = @min(end - start, CLIPBOARD_SEEN_BYTES_MAX);
+        @memcpy(screen.clipboard_bytes[0..length], bytes[start..][0..length]);
+        screen.clipboard_len = length;
+    }
+
+    fn clipboard(screen: *const Screen) []const u8 {
+        return screen.clipboard_bytes[0..screen.clipboard_len];
     }
 
     fn keep_tail(screen: *Screen, bytes: []const u8) void {
@@ -1515,7 +1578,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 12");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 16");
 
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
@@ -3513,5 +3576,325 @@ test "tui spinner: 80x24 the busy rule animates, counts seconds, stops at turn.c
     try rig.wait_gone("Esc to interrupt");
     const idle = RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n";
     try testing.expectEqualStrings(idle, try rig.card_rows(ACTIVITY_ROW, ACTIVITY_ROW));
+    try rig.quit();
+}
+
+/// The popup row of `/na`: the one built-in that matches, chosen.
+const SLASH_NAME_GRID = "> /name       Rename the session: /name <title>\n";
+/// The popup row of `/relo`: the server command only; the TUI has no `/reload`.
+const SLASH_RELOAD_GRID = "> /reload_settings  read settings and skills again\n";
+const SLASH_SESSION_NOTICE = "Session s_req · 0 turns · 85000 context tokens · $0.13";
+const SLASH_REPLY = "The build is green.";
+const SLASH_REPLY_EVENT =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+    REQUEST_SESSION ++ "\",\"seq\":3,\"type\":\"item.completed\",\"data\":{" ++
+    "\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+    "\"data\":{\"text\":\"" ++ SLASH_REPLY ++ "\"}}}}\n";
+
+/// The row that shows `needle`, with trailing spaces cut. `needle` has no space: a blank
+/// cell may hold no codepoint.
+fn row_of(rig: *RequestRig, needle: []const u8) ![]const u8 {
+    const at = vt_find_ascii(&rig.screen.terminal, needle) orelse return error.RowNotSeen;
+    return rig.card_rows(at.y, at.y);
+}
+
+test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // The popup lists the built-ins the host serves: 10 of 15, with 5 server commands and
+    // 1 skill. No `/compact`, `/export`, `/undo`, `/login` or `/logout` on this host.
+    try write_all(master, "/");
+    try rig.wait_for("1-8 of 16");
+    try write_all(master, "na");
+    try expect_prompt(&rig, "/na");
+    try rig.wait_gone("/help");
+    try testing.expectEqualStrings(SLASH_NAME_GRID, try row_of(&rig, "Rename"));
+    // Tab completes a command that takes an argument with a space after it.
+    try write_all(master, "\t");
+    try rig.wait_gone("Rename the session");
+    try expect_prompt(&rig, "/name");
+    try write_all(master, "Renamed\r");
+    const update = try request(rig.peer, arena, .@"session/update");
+    try testing.expectEqualStrings(REQUEST_SESSION, update.params.object.get("session").?.string);
+    try testing.expectEqualStrings("Renamed", update.params.object.get("title").?.string);
+    try respond(rig.peer, update.id, "{\"session\":{\"id\":\"" ++ REQUEST_SESSION ++
+        "\",\"title\":\"Renamed\",\"status\":\"idle\",\"last_seq\":2},\"seq\":2}");
+    try rig.wait_for("Session title: Renamed");
+    try expect_prompt(&rig, "");
+
+    // /session shows the id and the totals of `session/stats` as a notice.
+    try write_all(master, "/session\r");
+    try exchange(rig.peer, arena, .@"session/stats", STATS);
+    try rig.wait_for(SLASH_SESSION_NOTICE);
+    try testing.expectEqualStrings(SLASH_SESSION_NOTICE ++ "\n", try row_of(&rig, "s_req"));
+
+    // /copy puts the last reply on the clipboard with OSC 52.
+    try send(rig.peer, SLASH_REPLY_EVENT);
+    try rig.wait_for(SLASH_REPLY);
+    try write_all(master, "/copy\r");
+    try rig.wait_for("Copied the last reply");
+    var encoded: [std.base64.standard.Encoder.calcSize(SLASH_REPLY.len)]u8 = undefined;
+    const osc = try std.mem.concat(arena, u8, &.{
+        "\x1b]52;c;",
+        std.base64.standard.Encoder.encode(&encoded, SLASH_REPLY),
+        "\x1b\\",
+    });
+    try testing.expectEqualStrings(osc, rig.screen.clipboard());
+
+    // No `/reload` built-in: the host has no method for it, so only its own command shows.
+    try write_all(master, "/relo");
+    try expect_prompt(&rig, "/relo");
+    try rig.wait_gone("/help");
+    try testing.expectEqualStrings(SLASH_RELOAD_GRID, try row_of(&rig, "skills"));
+    try write_all(master, "\x15");
+    try rig.wait_gone("read settings and skills again");
+
+    // /skill:<name> turns the skill on with `skills/set`.
+    try write_all(master, "/zig");
+    try rig.wait_for("/skill:zig-lang");
+    try write_all(master, "\r");
+    const skill = try request(rig.peer, arena, .@"skills/set");
+    try testing.expectEqualStrings("zig-lang", skill.params.object.get("name").?.string);
+    try testing.expect(skill.params.object.get("on").?.bool);
+    try respond(rig.peer, skill.id, "{\"seq\":4}");
+    try rig.wait_for("Skill zig-lang: on");
+    try rig.quit();
+}
+
+/// The popup rows of `/mode a`: the modes that start with `a`.
+const SLASH_MODE_GRID =
+    "> /mode ask\n" ++
+    "  /mode auto\n";
+
+test "tui slash: 80x24 /mode a lists ask and auto; Tab, Enter write the mode" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+    try write_all(master, "/mode a");
+    try expect_prompt(&rig, "/mode a");
+    try rig.wait_for("/mode auto");
+    const first = vt_find_ascii(&rig.screen.terminal, "ask") orelse return error.RowNotSeen;
+    try testing.expectEqualStrings(SLASH_MODE_GRID, try rig.card_rows(first.y, first.y + 1));
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "read-only") == null);
+    try write_all(master, "\t");
+    try expect_prompt(&rig, "/mode ask");
+    try rig.wait_gone("/mode auto");
+    try write_all(master, "\r");
+    const write = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("mode", write.params.object.get("key").?.string);
+    try testing.expectEqualStrings("ask", write.params.object.get("value").?.string);
+    try respond(rig.peer, write.id, "{\"rev\":1,\"seq\":2}");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+const MENTION_METHODS =
+    ",\"command/exec\",\"command/interrupt\",\"x-ymir/files/find\",\"x-ymir/symbols/find\"";
+const MENTION_FILES =
+    "{\"paths\":[\"ui/tui/main.zig\",\"ui/print_main.zig\"],\"backend\":\"builtin\"}";
+const MENTION_SYMBOLS =
+    "{\"symbols\":[{\"path\":\"ui/tui/main.zig\",\"name\":\"app_loop\",\"kind\":\"function\"," ++
+    "\"line\":438}],\"state\":\"ready\"}";
+/// The popup rows of `@main`: the paths of `x-ymir/files/find`, in its order.
+const MENTION_FILES_GRID =
+    "> ui/tui/main.zig\n" ++
+    "  ui/print_main.zig\n";
+const MENTION_SYMBOL_GRID = "> ui/tui/main.zig:app_loop\n";
+const MENTION_FORBIDDEN = "only the local owner runs commands";
+
+fn mention_event(
+    comptime seq: []const u8,
+    comptime kind: []const u8,
+    comptime data: []const u8,
+) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+        REQUEST_SESSION ++ "\",\"seq\":" ++ seq ++ ",\"type\":\"" ++ kind ++ "\",\"data\":" ++
+        data ++ "}}\n";
+}
+
+/// Answers the find calls of `method` until the one for `query` comes; returns its params.
+fn answer_find(
+    rig: *RequestRig,
+    method: wire.Method,
+    query: []const u8,
+    result: []const u8,
+) !std.json.ObjectMap {
+    const arena = rig.arena_state.allocator();
+    for (0..16) |_| {
+        const call = try request(rig.peer, arena, method);
+        try respond(rig.peer, call.id, result);
+        const params = call.params.object;
+        const asked = params.get("query") orelse continue;
+        if (std.mem.eql(u8, asked.string, query)) return params;
+    }
+    return error.FindNotSeen;
+}
+
+test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !! forbidden" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .methods = MENTION_METHODS });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // `@main` lists the paths of `x-ymir/files/find`; Enter puts the chosen one in the prompt.
+    try write_all(master, "@main");
+    const files = try answer_find(&rig, .@"x-ymir/files/find", "main", MENTION_FILES);
+    try testing.expectEqualStrings(REQUEST_SESSION, files.get("session").?.string);
+    try rig.wait_for("print_main.zig");
+    const first = vt_find_ascii(&rig.screen.terminal, "ui/tui/main.zig") orelse
+        return error.RowNotSeen;
+    try testing.expectEqualStrings(MENTION_FILES_GRID, try rig.card_rows(first.y, first.y + 1));
+    try write_all(master, "\r");
+    try expect_prompt(&rig, "@ui/tui/main.zig");
+    try rig.wait_gone("print_main.zig");
+
+    // `@path:sym` asks `x-ymir/symbols/find` in that path; Tab puts the symbol in the prompt.
+    try write_all(master, "\x15@ui/tui/main.zig:app_lo");
+    const symbols = try answer_find(&rig, .@"x-ymir/symbols/find", "app_lo", MENTION_SYMBOLS);
+    try testing.expectEqualStrings("ui/tui/main.zig", symbols.get("path").?.string);
+    try rig.wait_for("main.zig:app_loop");
+    try testing.expectEqualStrings(MENTION_SYMBOL_GRID, try row_of(&rig, "main.zig:app_loop"));
+    try write_all(master, "\t");
+    try expect_prompt(&rig, "@ui/tui/main.zig:app_loop");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+
+    // `!echo hi` runs through `command/exec` with its output in the context; it streams into a
+    // command card, and Esc sends `command/interrupt` for its item.
+    try write_all(master, "!echo hi\r");
+    const exec = try request(rig.peer, arena, .@"command/exec");
+    try testing.expectEqualStrings("echo hi", exec.params.object.get("command").?.string);
+    try testing.expectEqual(false, exec.params.object.get("exclude").?.bool);
+    try respond(rig.peer, exec.id, "{\"item\":\"c1\",\"seq\":3}");
+    try expect_prompt(&rig, "");
+    try send(rig.peer, mention_event("3", "item.started", "{\"id\":\"c1\",\"kind\":\"command\"," ++
+        "\"status\":\"running\",\"data\":{\"command\":\"echo hi\"}}"));
+    try send(rig.peer, mention_event("4", "item.delta", "{\"item\":\"c1\",\"field\":\"output\"," ++
+        "\"offset\":0,\"text\":\"hi from the shell\"}"));
+    try rig.wait_for("hi from the shell");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "echo hi") != null);
+    try write_all(master, "\x1b");
+    const stop = try request(rig.peer, arena, .@"command/interrupt");
+    try testing.expectEqualStrings("c1", stop.params.object.get("item").?.string);
+    try respond(rig.peer, stop.id, "{\"seq\":5}");
+    try send(rig.peer, mention_event("5", "item.completed", "{\"id\":\"c1\"," ++
+        "\"kind\":\"command\"," ++
+        "\"status\":\"failed\",\"data\":{\"command\":\"echo hi\"," ++
+        "\"output\":\"hi from the shell\",\"exit\":130}}"));
+    try rig.wait_for("exit 130");
+
+    // `!!ls` keeps its output out of the context; a forbidden reply shows as a notice.
+    try write_all(master, "!!ls\r");
+    const hidden = try request(rig.peer, arena, .@"command/exec");
+    try testing.expectEqualStrings("ls", hidden.params.object.get("command").?.string);
+    try testing.expectEqual(true, hidden.params.object.get("exclude").?.bool);
+    try respond_error(rig.peer, hidden.id, "forbidden", MENTION_FORBIDDEN);
+    try rig.wait_for(MENTION_FORBIDDEN);
+    // The refused command stays in the prompt.
+    try expect_prompt(&rig, "!!ls");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+/// Waits until the program wrote `needle` in its title, notice and progress sequences.
+fn wait_signal(rig: *RequestRig, needle: []const u8) !void {
+    for (0..POLLS_MAX) |_| {
+        rig.screen.pump(rig.pty.master, &rig.stream);
+        if (std.mem.find(u8, rig.screen.signals(), needle) != null) return;
+        if (rig.tui.poll_end()) return error.TuiEnded;
+        var pfd = [1]c.pollfd{.{ .fd = rig.pty.master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, POLL_MS);
+    }
+    std.debug.print("signal not seen: {f}\n", .{std.zig.fmtString(needle)});
+    std.debug.print("seen: {f}\n", .{std.zig.fmtString(rig.screen.signals())});
+    return error.SignalNotSeen;
+}
+
+/// Sends a `turn.completed` event with `status`, then answers the stats call it makes.
+fn complete_turn(rig: *RequestRig, status: []const u8) !void {
+    rig.seq += 1;
+    var buffer: [256]u8 = undefined;
+    try send(rig.peer, try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+            "\"data\":{{\"status\":\"{s}\"}}}}}}\n",
+        .{ rig.seq, status },
+    ));
+    try exchange(rig.peer, rig.arena_state.allocator(), .@"session/stats", STATS);
+}
+
+const PROGRESS_ON = "\x1b]9;4;3\x1b\\";
+const PROGRESS_OFF = "\x1b]9;4;0\x1b\\";
+
+test "tui notify: title, progress, BEL and OSC 9 while unfocused, none while focused" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // The window title names the program, the project folder and the session.
+    const folder = std.fs.path.basename(rig.h.project_path());
+    const title = try std.mem.concat(arena, u8, &.{ "\x1b]0;ymir · ", folder, " · Asks\x1b\\" });
+    try wait_signal(&rig, title);
+
+    // Focus out: the key after it shows that the program read it.
+    try write_all(master, "\x1b[Ox");
+    try expect_prompt(&rig, "x");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    rig.screen.signals_len = 0;
+    try write_all(master, "start\r");
+    try rig.expect_turn("start", "steer");
+    try wait_signal(&rig, PROGRESS_ON);
+    try complete_turn(&rig, "completed");
+    try wait_signal(&rig, PROGRESS_OFF);
+    try testing.expectEqualStrings(
+        PROGRESS_ON ++ "\x07\x1b]9;ymir · Asks: turn done\x1b\\" ++ PROGRESS_OFF,
+        rig.screen.signals(),
+    );
+
+    // An approval that opens while unfocused rings too.
+    rig.screen.signals_len = 0;
+    try rig.ask("request/approval", "r1", REQUEST_APPROVAL_FIELDS);
+    try rig.wait_for("Run zig build");
+    try wait_signal(&rig, "\x1b\\");
+    try testing.expectEqualStrings(
+        "\x07\x1b]9;ymir · Asks: waits for an answer\x1b\\",
+        rig.screen.signals(),
+    );
+    try write_all(master, "n");
+    try rig.expect_respond("r1", .{ .decision = "deny" });
+    try rig.wait_gone("Run zig build");
+
+    // Focus in: a failed turn clears the progress and sends no notice.
+    try write_all(master, "\x1b[Ix");
+    try expect_prompt(&rig, "x");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    rig.screen.signals_len = 0;
+    try write_all(master, "again\r");
+    try rig.expect_turn("again", "steer");
+    try wait_signal(&rig, PROGRESS_ON);
+    try complete_turn(&rig, "failed");
+    try wait_signal(&rig, PROGRESS_OFF);
+    try testing.expectEqualStrings(PROGRESS_ON ++ PROGRESS_OFF, rig.screen.signals());
     try rig.quit();
 }

@@ -50,6 +50,8 @@ pub const AsyncKind = enum(u8) {
     untitled_project_sessions,
     /// `begin_subscribe`: the client keeps the session when its reply comes.
     session_subscribe,
+    files_find,
+    symbols_find,
 };
 
 pub const AsyncMeta = struct {

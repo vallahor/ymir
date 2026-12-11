@@ -553,6 +553,116 @@ test "tui session: resume picker hides 0-turn and child sessions, filters, renam
     try testing.expectEqual(ResumePicker.Action.exit, exit_action);
 }
 
+/// The built-in slash commands, in the order the popup lists them.
+pub const Command = enum {
+    help,
+    resume_session,
+    new,
+    settings,
+    compact,
+    name,
+    session,
+    mode,
+    @"export",
+    copy,
+    undo,
+    login,
+    logout,
+    hotkeys,
+    quit,
+
+    /// What a command takes after its name.
+    pub const Argument = enum { none, required, optional };
+
+    pub const Info = struct {
+        name: []const u8,
+        description: []const u8,
+        /// The wire method the command needs; the popup leaves the command out without it.
+        method: ?wire.Method = null,
+        argument: Argument = .none,
+    };
+
+    const INFOS: std.EnumArray(Command, Info) = .init(.{
+        .help = .{ .name = "/help", .description = "Show key bindings and commands" },
+        .resume_session = .{
+            .name = "/resume",
+            .description = "Browse and resume a previous session",
+            .method = .@"project/sessions",
+        },
+        .new = .{
+            .name = "/new",
+            .description = "Start a new session",
+            .method = .@"session/create",
+        },
+        .settings = .{
+            .name = "/settings",
+            .description = "Change model, effort, and access mode",
+            .method = .@"model/list",
+        },
+        .compact = .{
+            .name = "/compact",
+            .description = "Compact conversation context",
+            .method = .@"context/compact",
+        },
+        .name = .{
+            .name = "/name",
+            .description = "Rename the session: /name <title>",
+            .method = .@"session/update",
+            .argument = .required,
+        },
+        .session = .{
+            .name = "/session",
+            .description = "Show the session id and totals",
+            .method = .@"session/stats",
+        },
+        .mode = .{
+            .name = "/mode",
+            .description = "Set the access mode: /mode <mode>",
+            .method = .@"settings/write",
+            .argument = .optional,
+        },
+        .@"export" = .{
+            .name = "/export",
+            .description = "Write the session to a file",
+            .method = .@"session/export",
+        },
+        .copy = .{ .name = "/copy", .description = "Copy the last reply to the clipboard" },
+        .undo = .{
+            .name = "/undo",
+            .description = "Undo the file changes of the last turn",
+            .method = .@"files/undo",
+        },
+        .login = .{
+            .name = "/login",
+            .description = "Sign in to the provider of the model",
+            .method = .@"x-ymir/providers/signin",
+        },
+        .logout = .{
+            .name = "/logout",
+            .description = "Sign out of the provider of the model",
+            .method = .@"x-ymir/providers/signin",
+        },
+        .hotkeys = .{ .name = "/hotkeys", .description = "Show the key bindings" },
+        .quit = .{ .name = "/quit", .description = "Exit ymir-tui" },
+    });
+
+    const BY_NAME: std.StaticStringMap(Command) = .initComptime(pairs: {
+        const values = std.enums.values(Command);
+        var list: [values.len]struct { []const u8, Command } = undefined;
+        for (values, &list) |command, *pair| pair.* = .{ INFOS.get(command).name, command };
+        break :pairs list;
+    });
+
+    pub fn info(command: Command) Info {
+        return INFOS.get(command);
+    }
+
+    /// The command of a typed name such as `/name`; null for any other text.
+    pub fn parse(name: []const u8) ?Command {
+        return BY_NAME.get(name);
+    }
+};
+
 /// Inline fuzzy-filtered slash command popup hydrated from `commands/list` plus working built-ins.
 pub const CommandPopup = struct {
     pub const ENTRIES_MAX: u32 = 512;
@@ -563,12 +673,44 @@ pub const CommandPopup = struct {
         builtin,
         server,
         skill,
+        /// A value after a command name, such as `/mode ask`.
+        argument,
+        /// A path of `x-ymir/files/find`, after `@`.
+        file,
+        /// A definition of `x-ymir/symbols/find`, after `@path:`.
+        symbol,
+    };
+
+    /// What the popup lists: the commands, the values of `/mode`, or the paths and the
+    /// definitions that the host finds for an `@` mention.
+    pub const Listing = enum(u8) { commands, mode_values, files, symbols };
+
+    /// A find call the mention in the editor needs.
+    pub const Find = struct {
+        listing: Listing,
+        /// Before the `:` of `@path:sym`; empty for a files find.
+        path: []const u8,
+        query: []const u8,
+    };
+
+    const MODE_VALUES = client_file.status.SETTINGS[client_file.status.MODE_SETTING].values;
+    const MODE_ENTRIES: [MODE_VALUES.len]Entry = entries: {
+        var list: [MODE_VALUES.len]Entry = undefined;
+        for (MODE_VALUES, &list) |value, *entry| entry.* = .{
+            .name = "/mode " ++ value,
+            .description = "",
+            .source = .argument,
+            .command = .mode,
+        };
+        break :entries list;
     };
 
     pub const Entry = struct {
         name: []const u8,
         description: []const u8,
         source: Source,
+        /// The built-in command of a `.builtin` entry.
+        command: ?Command = null,
         skill_name: []const u8 = "",
         skill_on: bool = false,
     };
@@ -578,44 +720,25 @@ pub const CommandPopup = struct {
         score: i32,
     };
 
-    /// Working built-in TUI commands; later slices register their own entries here.
-    pub const BUILTINS = [_]Entry{
-        .{
-            .name = "/help",
-            .description = "Show key bindings and commands",
-            .source = .builtin,
-        },
-        .{
-            .name = "/resume",
-            .description = "Browse and resume a previous session",
-            .source = .builtin,
-        },
-        .{
-            .name = "/new",
-            .description = "Start a new session",
-            .source = .builtin,
-        },
-        .{
-            .name = "/settings",
-            .description = "Change model, effort, and access mode",
-            .source = .builtin,
-        },
-        .{
-            .name = "/compact",
-            .description = "Compact conversation context",
-            .source = .builtin,
-        },
-        .{
-            .name = "/quit",
-            .description = "Exit ymir-tui",
-            .source = .builtin,
-        },
-    };
+    const COMMANDS_COUNT = std.enums.values(Command).len;
 
     arena: std.heap.ArenaAllocator,
+    /// The built-ins whose wire method the host serves, in the order of `Command`.
+    builtins: [COMMANDS_COUNT]Entry = undefined,
+    builtin_count: u8 = 0,
     remote: std.ArrayList(Entry) = .empty,
+    /// The paths or definitions the last find reply gave; their text is in `found_arena`.
+    found_arena: std.heap.ArenaAllocator,
+    found: std.ArrayList(Entry) = .empty,
     matches: std.ArrayList(Match) = .empty,
     open: bool = false,
+    listing: Listing = .commands,
+    /// Where the `@` of the mention starts in the editor text.
+    mention_start: u32 = 0,
+    /// The mention the last find call asked for; its listing is `asked_listing`.
+    asked_bytes: [QUERY_BYTES_MAX]u8 = undefined,
+    asked_len: u16 = 0,
+    asked_listing: Listing = .commands,
     dismissed: bool = false,
     selected: u32 = 0,
     scroll: u32 = 0,
@@ -623,13 +746,38 @@ pub const CommandPopup = struct {
     query_len: u16 = 0,
 
     pub fn init(gpa: Allocator) CommandPopup {
-        return .{ .arena = .init(gpa) };
+        var popup: CommandPopup = .{ .arena = .init(gpa), .found_arena = .init(gpa) };
+        popup.set_served(.full);
+        return popup;
+    }
+
+    /// Lists the built-ins that need no method or a method in `served`.
+    pub fn set_served(popup: *CommandPopup, served: std.EnumSet(wire.Method)) void {
+        popup.builtin_count = 0;
+        for (std.enums.values(Command)) |command| {
+            const info = command.info();
+            if (info.method) |method| {
+                if (!served.contains(method)) continue;
+            }
+            popup.builtins[popup.builtin_count] = .{
+                .name = info.name,
+                .description = info.description,
+                .source = .builtin,
+                .command = command,
+            };
+            popup.builtin_count += 1;
+        }
+        popup.matches.clearRetainingCapacity();
+        popup.selected = 0;
+        popup.scroll = 0;
     }
 
     pub fn deinit(popup: *CommandPopup) void {
         const gpa = popup.arena.child_allocator;
         popup.matches.deinit(gpa);
         popup.remote.deinit(gpa);
+        popup.found.deinit(gpa);
+        popup.found_arena.deinit();
         popup.arena.deinit();
         popup.* = undefined;
     }
@@ -643,20 +791,95 @@ pub const CommandPopup = struct {
         popup.selected = 0;
         popup.scroll = 0;
         popup.query_len = 0;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        popup.asked_len = 0;
+        popup.asked_listing = .commands;
     }
 
     pub fn total_count(popup: *const CommandPopup) u32 {
-        return @intCast(BUILTINS.len + popup.remote.items.len);
+        return switch (popup.listing) {
+            .commands => @intCast(popup.builtin_count + popup.remote.items.len),
+            .mode_values => MODE_ENTRIES.len,
+            .files, .symbols => @intCast(popup.found.items.len),
+        };
     }
 
     pub fn entry_at(popup: *const CommandPopup, index: u32) *const Entry {
-        if (index < BUILTINS.len) return &BUILTINS[index];
-        return &popup.remote.items[index - BUILTINS.len];
+        switch (popup.listing) {
+            .commands => {},
+            .mode_values => return &MODE_ENTRIES[index],
+            .files, .symbols => return &popup.found.items[index],
+        }
+        if (index < popup.builtin_count) return &popup.builtins[index];
+        return &popup.remote.items[index - popup.builtin_count];
     }
 
+    /// The find call the mention in the editor needs: none when the last call asked for it.
+    pub fn find_wanted(popup: *const CommandPopup) ?Find {
+        if (!popup.open) return null;
+        switch (popup.listing) {
+            .commands, .mode_values => return null,
+            .files, .symbols => {},
+        }
+        const mention = popup.query();
+        const asked = popup.asked_bytes[0..popup.asked_len];
+        if (popup.asked_listing == popup.listing and std.mem.eql(u8, asked, mention)) return null;
+        if (popup.listing == .files) return .{ .listing = .files, .path = "", .query = mention };
+        // A query cut at `QUERY_BYTES_MAX` may lose its `:`.
+        const colon = std.mem.findScalar(u8, mention, ':') orelse return null;
+        return .{ .listing = .symbols, .path = mention[0..colon], .query = mention[colon + 1 ..] };
+    }
+
+    /// The find call for the mention in the editor went.
+    pub fn mark_asked(popup: *CommandPopup) void {
+        @memcpy(popup.asked_bytes[0..popup.query_len], popup.query());
+        popup.asked_len = popup.query_len;
+        popup.asked_listing = popup.listing;
+    }
+
+    /// The paths of a files find reply, best first.
+    pub fn set_found_files(
+        popup: *CommandPopup,
+        result: wire.FilesFindResult,
+    ) Allocator.Error!void {
+        const gpa = popup.arena.child_allocator;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        const a = popup.found_arena.allocator();
+        for (result.paths[0..@min(result.paths.len, ENTRIES_MAX)]) |path| {
+            try popup.found.append(gpa, .{
+                .name = try a.dupe(u8, path),
+                .description = "",
+                .source = .file,
+            });
+        }
+        if (popup.open) try popup.rebuild_matches(popup.query());
+    }
+
+    /// The definitions of a symbols find reply, best first, each as `path:name`.
+    pub fn set_found_symbols(
+        popup: *CommandPopup,
+        result: wire.SymbolsFindResult,
+    ) Allocator.Error!void {
+        const gpa = popup.arena.child_allocator;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        const a = popup.found_arena.allocator();
+        for (result.symbols[0..@min(result.symbols.len, ENTRIES_MAX)]) |symbol| {
+            try popup.found.append(gpa, .{
+                .name = try a.print("{s}:{s}", .{ symbol.path, symbol.name }),
+                .description = "",
+                .source = .symbol,
+            });
+        }
+        if (popup.open) try popup.rebuild_matches(popup.query());
+    }
+
+    /// A built-in name, listed or not, or a listed server command or skill.
     fn contains_name(popup: *const CommandPopup, name: []const u8) bool {
-        for (BUILTINS) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
+        for (std.enums.values(Command)) |command| {
+            if (std.ascii.eqlIgnoreCase(command.info().name, name)) return true;
         }
         for (popup.remote.items) |entry| {
             if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
@@ -721,27 +944,52 @@ pub const CommandPopup = struct {
         return popup.query_bytes[0..popup.query_len];
     }
 
+    /// What the popup lists for `editor_text`: a command name, `/mode ` and a word, or the
+    /// `@` mention that ends the text. The third value is where the listed word starts.
+    fn listing_of(editor_text: []const u8) ?struct { Listing, []const u8, u32 } {
+        if (editor_text.len == 0) return null;
+        if (editor_text[0] != '/') {
+            const start: u32 = if (std.mem.findLastAny(u8, editor_text, " \t\r\n")) |space|
+                @intCast(space + 1)
+            else
+                0;
+            const word = editor_text[start..];
+            if (word.len == 0 or word[0] != '@') return null;
+            const listing: Listing = if (std.mem.findScalar(u8, word, ':') != null)
+                .symbols
+            else
+                .files;
+            return .{ listing, word[1..], start };
+        }
+        const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
+            return .{ .commands, editor_text[1..], 0 };
+        if (Command.parse(editor_text[0..end]) != .mode) return null;
+        if (editor_text[end] != ' ') return null;
+        const word = editor_text[end + 1 ..];
+        if (std.mem.findAny(u8, word, " \t\r\n") != null) return null;
+        return .{ .mode_values, word, @intCast(end + 1) };
+    }
+
     pub fn sync_editor(popup: *CommandPopup, editor_text: []const u8) Allocator.Error!void {
-        const is_command_prefix = editor_text.len > 0 and
-            editor_text[0] == '/' and
-            std.mem.findAny(u8, editor_text, " \t\r\n") == null;
-        if (!is_command_prefix) {
+        const listing, const q, const start = listing_of(editor_text) orelse {
             popup.open = false;
             popup.dismissed = false;
             popup.query_len = 0;
             popup.selected = 0;
             popup.scroll = 0;
             return;
-        }
+        };
         if (popup.dismissed) {
             popup.open = false;
             return;
         }
-        const q = editor_text[1..];
         const capped_len: u16 = @intCast(@min(q.len, popup.query_bytes.len));
         const capped = q[0..capped_len];
-        const changed = !popup.open or !std.mem.eql(u8, capped, popup.query());
+        const changed = !popup.open or listing != popup.listing or
+            !std.mem.eql(u8, capped, popup.query());
         popup.open = true;
+        popup.listing = listing;
+        popup.mention_start = start;
         if (changed) {
             @memcpy(popup.query_bytes[0..capped_len], capped);
             popup.query_len = capped_len;
@@ -827,6 +1075,16 @@ pub const CommandPopup = struct {
     /// ASCII case-insensitive fuzzy ranker over command name (preferred) and description.
     pub fn fuzzy_score(entry: *const Entry, q: []const u8) ?i32 {
         if (q.len == 0) return 0;
+        switch (entry.source) {
+            .builtin, .server, .skill => {},
+            // A value matches by its start: `/mode a` lists `ask` and `auto`.
+            .argument => {
+                const value = entry.name[std.mem.findScalar(u8, entry.name, ' ').? + 1 ..];
+                return if (starts_with_ascii_ci(value, q)) 0 else null;
+            },
+            // The host found and ranked them for this query.
+            .file, .symbol => return 0,
+        }
         const candidate = if (entry.name.len > 0 and entry.name[0] == '/')
             entry.name[1..]
         else
@@ -1055,6 +1313,10 @@ pub const HelpOverlay = struct {
 test "tui u1: command popup merges builtins, server commands, skills, and fuzzy ranks" {
     var cmd = CommandPopup.init(testing.allocator);
     defer cmd.deinit();
+    // A host with no method for the built-ins: only the ones that need none show.
+    cmd.set_served(.empty);
+    try testing.expectEqual(@as(u32, 4), cmd.total_count());
+    cmd.set_served(.initMany(&.{ .@"project/sessions", .@"session/create", .@"model/list" }));
 
     try cmd.set_remote(.{
         .commands = &.{
@@ -1066,18 +1328,18 @@ test "tui u1: command popup merges builtins, server commands, skills, and fuzzy 
             .{ .name = "zig-lang", .description = "Zig 0.17.1 guidance", .on = false },
         },
     });
-    // 6 builtins + 2 unique server commands + 1 skill = 9 total.
-    try testing.expectEqual(@as(u32, 9), cmd.total_count());
+    // 7 builtins + 2 unique server commands + 1 skill = 10 total.
+    try testing.expectEqual(@as(u32, 10), cmd.total_count());
 
     try cmd.sync_editor("/");
     try testing.expect(cmd.open);
-    try testing.expectEqual(@as(u32, 9), cmd.match_count());
+    try testing.expectEqual(@as(u32, 10), cmd.match_count());
     try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
 
     // Move down past visible window (8 rows) scrolls window smoothly.
-    for (0..8) |_| cmd.move_down();
-    try testing.expectEqual(@as(u32, 8), cmd.selected);
-    try testing.expectEqual(@as(u32, 1), cmd.scroll);
+    for (0..9) |_| cmd.move_down();
+    try testing.expectEqual(@as(u32, 9), cmd.selected);
+    try testing.expectEqual(@as(u32, 2), cmd.scroll);
     try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
 
     // Fuzzy query "he" ranks /help first.

@@ -6,6 +6,7 @@ const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
 const popup = @import("popup.zig");
+const renderer = @import("renderer.zig");
 const Subagents = @import("subagents.zig");
 const Pastes = @import("pastes.zig");
 const theme = @import("theme.zig");
@@ -23,12 +24,14 @@ const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "
 /// The session that the launch opens: until it loads, its failure ends the program.
 pub const StartState = enum { opening, open, failed };
 
-/// A call `open` starts and the frames do not wait for.
+/// A call the frames do not wait for: the ones `open` starts, and the finds of an `@` mention.
 const LoadStep = enum {
     subscribe,
     session_read,
     settings,
     commands,
+    files_find,
+    symbols_find,
 
     fn method(comptime step: LoadStep) wire.Method {
         return switch (step) {
@@ -36,9 +39,14 @@ const LoadStep = enum {
             .session_read => .@"session/read",
             .settings => .@"settings/read",
             .commands => .@"commands/list",
+            .files_find => .@"x-ymir/files/find",
+            .symbols_find => .@"x-ymir/symbols/find",
         };
     }
 };
+
+/// The longest item id of a `!` command that Esc can interrupt.
+const COMMAND_ITEM_BYTES_MAX = 128;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
 const TOOLS_MODE = status_file.setting_index("tools_mode").?;
@@ -141,15 +149,7 @@ pub fn parse_launch(args: []const []const u8) LaunchError!Launch {
 }
 
 pub const ToolsMode = enum(u8) { all, codemode };
-const Command = enum { help, settings, new, resume_session, quit, compact };
-const commands: std.StaticStringMap(Command) = .initComptime(.{
-    .{ "/help", .help },
-    .{ "/settings", .settings },
-    .{ "/new", .new },
-    .{ "/resume", .resume_session },
-    .{ "/quit", .quit },
-    .{ "/compact", .compact },
-});
+const Command = popup.Command;
 pub const Setting = enum { model, effort, mode };
 const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
     .model = "model",
@@ -205,6 +205,21 @@ pub const OpenRequest = struct {
 
 pub const Editor = @import("editor.zig");
 
+/// A change that the terminal notifies while its window has no focus.
+pub const Alert = enum {
+    turn_done,
+    turn_failed,
+    request,
+
+    pub fn text(alert: Alert) []const u8 {
+        return switch (alert) {
+            .turn_done => "turn done",
+            .turn_failed => "turn failed",
+            .request => "waits for an answer",
+        };
+    }
+};
+
 timeline: Timeline,
 models_arena: std.heap.ArenaAllocator,
 models: []const wire.ModelInfo = &.{},
@@ -229,6 +244,10 @@ workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
 workflow_session_len: u8 = 0,
 status: status_file.Status = .{},
 busy: bool = false,
+/// The terminal window has the focus: its focus reports (mode 1004) change it.
+focused: bool = true,
+/// What the terminal notifies next: set only while the window has no focus.
+alert: ?Alert = null,
 /// When the client saw the running turn start, on the awake clock; null while none runs.
 turn_started_ms: ?i64 = null,
 editor: Editor = .{},
@@ -254,8 +273,11 @@ tools_expanded: bool = false,
 thinking_shown: bool = false,
 /// The load of the session that the launch opened.
 start_state: StartState = .open,
-/// The ids of the `open` calls whose replies did not come yet.
+/// The ids of the calls whose replies did not come yet.
 loading: std.enums.EnumArray(LoadStep, ?i64) = .initFill(null),
+/// The item of the last `!` command: Esc interrupts it while it runs.
+command_item_bytes: [COMMAND_ITEM_BYTES_MAX]u8 = undefined,
+command_item_len: u8 = 0,
 /// The allocator of the open request copies.
 gpa: Allocator,
 requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
@@ -309,6 +331,40 @@ fn session(app: *const App) []const u8 {
 
 pub fn title(app: *const App) []const u8 {
     return if (app.title_len > 0) app.title_bytes[0..app.title_len] else app.folder;
+}
+
+/// The window title: `ymir · <project folder> · <session title>`; a title past `buffer` is
+/// cut, because the terminal shows only its start.
+pub fn window_title(app: *const App, buffer: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_title(&w, app) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return w.buffered();
+}
+
+fn write_title(w: *std.Io.Writer, app: *const App) std.Io.Writer.Error!void {
+    try w.print("ymir · {s}", .{app.folder});
+    if (app.title_len > 0) try w.print(" · {s}", .{app.title_bytes[0..app.title_len]});
+}
+
+/// The text of a terminal notice: `ymir · <session title>: <change>`, cut at `buffer`.
+pub fn alert_text(app: *const App, alert: Alert, buffer: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    w.print("ymir · {s}: {s}", .{ app.title(), alert.text() }) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    return w.buffered();
+}
+
+/// The change to notify, once.
+pub fn take_alert(app: *App) ?Alert {
+    defer app.alert = null;
+    return app.alert;
+}
+
+fn raise(app: *App, alert: Alert) void {
+    if (!app.focused) app.alert = alert;
 }
 
 pub fn notice(app: *const App) []const u8 {
@@ -535,6 +591,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.page_offset = 0;
         app.session_serial +%= 1;
         app.set_notice("");
+        app.command_item_len = 0;
         app.workflow_len = 0;
         app.workflow_session_len = 0;
         app.editor = .{};
@@ -544,6 +601,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.help_overlay.close();
         app.subagents.reset();
         app.command_popup.clear_remote();
+        app.command_popup.set_served(client.served);
         app.tools_expanded = false;
         app.thinking_shown = false;
         app.branch_len = 0;
@@ -638,8 +696,56 @@ fn poll_step(
         },
         .settings => app.take_settings(result.settings),
         .commands => try app.command_popup.set_remote(result),
+        .files_find => try app.command_popup.set_found_files(result),
+        .symbols_find => try app.command_popup.set_found_symbols(result),
     }
     return true;
+}
+
+/// Asks the host for the paths or definitions of the `@` mention that ends the prompt.
+fn find_mentions(app: *App, client: *Client) Error!void {
+    if (app.session_len == 0) return;
+    const find = app.command_popup.find_wanted() orelse return;
+    switch (find.listing) {
+        .commands, .mode_values => unreachable,
+        .files => {
+            if (!client.serves(.@"x-ymir/files/find")) return;
+            if (app.loading.get(.files_find)) |id| client.cancel_async_id(id);
+            app.loading.set(.files_find, try client.begin_async(
+                .files_find,
+                .@"x-ymir/files/find",
+                .{ .session = app.session(), .query = find.query },
+                .{},
+            ));
+        },
+        .symbols => {
+            if (!client.serves(.@"x-ymir/symbols/find")) return;
+            if (app.loading.get(.symbols_find)) |id| client.cancel_async_id(id);
+            app.loading.set(.symbols_find, try client.begin_async(
+                .symbols_find,
+                .@"x-ymir/symbols/find",
+                .{
+                    .session = app.session(),
+                    .path = if (find.path.len > 0) find.path else null,
+                    .query = find.query,
+                },
+                .{},
+            ));
+        },
+    }
+    app.command_popup.mark_asked();
+}
+
+/// The item of the last `!` command while it runs.
+fn running_command(app: *const App) ?[]const u8 {
+    const item = app.command_item_bytes[0..app.command_item_len];
+    if (item.len == 0) return null;
+    // Before its first event the command runs too.
+    const index = app.timeline.find(item) orelse return item;
+    return switch (app.timeline.row(index).state) {
+        .pending, .running => item,
+        .completed, .failed => null,
+    };
 }
 
 /// The session the launch opened loaded, or failed to: a failure ends the program.
@@ -761,7 +867,10 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
         const update = switch (message) {
             .event => |update| update,
             .request => |server_request| {
-                if (try app.push_request(server_request.request)) changed = true;
+                if (try app.push_request(server_request.request)) {
+                    app.raise(.request);
+                    changed = true;
+                }
                 continue;
             },
             .host_closing => {
@@ -825,7 +934,21 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     switch (update.type) {
         .@"turn.started" => app.busy = true,
-        .@"turn.completed" => app.busy = false,
+        .@"turn.completed" => {
+            app.busy = false;
+            const data = std.json.parseFromValueLeaky(
+                wire.TurnCompletedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            switch (data.status) {
+                .completed => app.raise(.turn_done),
+                .failed => app.raise(.turn_failed),
+                // The user stopped it, or it still runs: nothing to call them back for.
+                .interrupted, .running => {},
+            }
+        },
         .@"session.updated" => {
             const data = std.json.parseFromValueLeaky(
                 wire.SessionUpdatedData,
@@ -884,7 +1007,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 update.data,
                 options,
             ) catch return error.BadMessage;
-            _ = try app.push_request(data);
+            if (try app.push_request(data)) app.raise(.request);
         },
         .@"request.resolved" => {
             const data = std.json.parseFromValueLeaky(
@@ -1104,19 +1227,49 @@ fn request_input(
     }
 }
 
+/// A typed built-in command and the text after its name.
+const Typed = struct { command: Command, argument: []const u8 };
+
+/// The built-in of a prompt such as `/name Build fixes`; null for a prompt or another command.
+fn typed_command(prompt: []const u8) ?Typed {
+    const end = std.mem.findAny(u8, prompt, " \t\r\n") orelse prompt.len;
+    const command = Command.parse(prompt[0..end]) orelse return null;
+    const argument = std.mem.trim(u8, prompt[end..], " \t\r\n");
+    if (argument.len > 0 and command.info().argument == .none) return null;
+    return .{ .command = command, .argument = argument };
+}
+
+/// A `!cmd` (output in the context) or `!!cmd` (output out of it) prompt.
+const ShellCommand = struct { command: []const u8, exclude: bool };
+
+fn shell_command(prompt: []const u8) ?ShellCommand {
+    if (prompt.len == 0 or prompt[0] != '!') return null;
+    const exclude = prompt.len > 1 and prompt[1] == '!';
+    const command = std.mem.trim(u8, prompt[if (exclude) 2 else 1..], " \t\r\n");
+    if (command.len == 0) return null;
+    return .{ .command = command, .exclude = exclude };
+}
+
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
-fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!bool {
+fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!InputOutcome {
     const prompt = try app.pastes.expand(arena, app.editor.text());
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-    if (trimmed.len == 0) return false;
-    if (commands.get(trimmed)) |command| {
-        switch (command) {
-            .help => app.open_help(),
-            .quit => return true,
-            .new => try app.create(client, arena),
-            .resume_session => try app.open_resume(client, arena),
-            .settings => try app.open_settings(client, arena),
-            .compact => try app.compact(client, arena),
+    if (trimmed.len == 0) return .stay;
+    var outcome: InputOutcome = .stay;
+    if (typed_command(trimmed)) |typed| {
+        outcome = try app.run_command(client, arena, typed.command, typed.argument);
+        if (outcome == .quit) return .quit;
+    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
+        if (app.session_len == 0) try app.create(client, arena);
+        const started = try client.call(arena, .@"command/exec", .{
+            .session = app.session(),
+            .command = shell.command,
+            .exclude = shell.exclude,
+        });
+        app.command_item_len = 0;
+        if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
+            @memcpy(app.command_item_bytes[0..started.item.len], started.item);
+            app.command_item_len = @intCast(started.item.len);
         }
     } else if (std.mem.startsWith(u8, trimmed, "/skill:") and client.serves(.@"skills/set")) {
         const skill_name = std.mem.trim(u8, trimmed["/skill:".len..], " \t");
@@ -1150,14 +1303,173 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     app.recall_index = null;
     app.page_offset = 0;
     try app.command_popup.sync_editor("");
-    return false;
+    return outcome;
+}
+
+fn run_command(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    command: Command,
+    argument: []const u8,
+) Error!InputOutcome {
+    const info = command.info();
+    if (info.method) |method| {
+        if (!client.serves(method)) {
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            app.set_notice(std.mem.print(&note, "This host does not support {s}", .{
+                info.name,
+            }) catch "This host does not support the command");
+            return .stay;
+        }
+    }
+    if (info.argument == .required and argument.len == 0) {
+        var note: [NOTICE_BYTES_MAX]u8 = undefined;
+        app.set_notice(std.mem.print(&note, "{s} needs text after it", .{info.name}) catch
+            "The command needs text after it");
+        return .stay;
+    }
+    switch (command) {
+        .help, .hotkeys => app.open_help(),
+        .quit => return .quit,
+        .new => try app.create(client, arena),
+        .resume_session => try app.open_resume(client, arena),
+        .settings => try app.open_settings(client, arena),
+        .compact => try app.compact(client, arena),
+        .name => try app.rename(client, arena, argument),
+        .session => try app.show_session(client, arena),
+        .mode => try app.set_mode(client, arena, argument),
+        .@"export" => try app.export_session(client, arena),
+        .copy => return app.copy_reply(),
+        .undo => try app.undo_files(client, arena),
+        .login => try app.sign_in(client, arena, .sign_in),
+        .logout => try app.sign_in(client, arena, .sign_out),
+    }
+    return .stay;
+}
+
+fn rename(app: *App, client: *Client, arena: Allocator, new_title: []const u8) Error!void {
+    if (app.session_len == 0) try app.create(client, arena);
+    const updated = try client.call(arena, .@"session/update", .{
+        .session = app.session(),
+        .title = new_title,
+    });
+    app.set_title(if (updated.session.title.len > 0) updated.session.title else new_title);
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Session title: {s}", .{app.title()}) catch
+        "Session renamed");
+}
+
+fn show_session(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("No session yet");
+        return;
+    }
+    const stats = try client.call(arena, .@"session/stats", .{ .session = app.session() });
+    app.apply_session_stats(stats);
+    var cost_buffer: [usage_format.TEXT_MAX]u8 = undefined;
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Session {s} · {d} turns · {d} context tokens · {s}", .{
+        app.session(),
+        stats.turns,
+        stats.context_tokens orelse 0,
+        app.format_cost(&cost_buffer),
+    }) catch app.session());
+}
+
+/// `/mode <mode>` writes the mode; `/mode` alone opens the mode picker.
+fn set_mode(app: *App, client: *Client, arena: Allocator, name: []const u8) Error!void {
+    if (name.len == 0) {
+        try app.open_settings(client, arena);
+        app.select_setting(.mode);
+        return;
+    }
+    for (MODE_NAMES) |mode_name| {
+        if (std.mem.eql(u8, mode_name, name)) {
+            if (app.session_len == 0) try app.create(client, arena);
+            return app.write_setting(client, arena, .mode, mode_name);
+        }
+    }
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "No mode {s}: read-only, ask, auto or full", .{name}) catch
+        "No such mode");
+}
+
+fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("No session to export");
+        return;
+    }
+    const written = try client.call(arena, .@"session/export", .{
+        .session = app.session(),
+        .target = .file,
+    });
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Exported to {s}", .{written.path orelse "?"}) catch
+        "Exported the session");
+}
+
+fn undo_files(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("No session to undo");
+        return;
+    }
+    const undone = try client.call(arena, .@"files/undo", .{ .session = app.session() });
+    if (undone.text.len > 0) return app.set_notice(undone.text);
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Restored {d} files", .{undone.restored.len}) catch
+        "Restored the files");
+}
+
+fn sign_in(app: *App, client: *Client, arena: Allocator, action: wire.SigninAction) Error!void {
+    const provider = app.provider_name();
+    if (provider.len == 0) {
+        app.set_notice("No provider in the model setting");
+        return;
+    }
+    if (app.session_len == 0) try app.create(client, arena);
+    const signed = try client.call(arena, .@"x-ymir/providers/signin", .{
+        .session = app.session(),
+        .provider = provider,
+        .action = action,
+    });
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(switch (action) {
+        .sign_in => if (signed.url) |url|
+            std.mem.print(&note, "Open {s} to sign in to {s}", .{ url, provider }) catch url
+        else
+            std.mem.print(&note, "Signed in to {s}", .{provider}) catch "Signed in",
+        .sign_out, .cancel => std.mem.print(&note, "Signed out of {s}", .{provider}) catch
+            "Signed out",
+    });
+}
+
+/// The text of the newest reply of the agent; null when there is none.
+pub fn last_reply(app: *const App) ?[]const u8 {
+    var index = app.timeline.row_count();
+    while (index > 0) {
+        index -= 1;
+        const row = app.timeline.row(index);
+        if (row.kind == .agent_message) return row.body;
+    }
+    return null;
+}
+
+/// `/copy`: the loop puts `last_reply` on the clipboard.
+fn copy_reply(app: *App) InputOutcome {
+    const reply = app.last_reply() orelse {
+        app.set_notice("No reply to copy");
+        return .stay;
+    };
+    if (reply.len > renderer.CLIPBOARD_BYTES_MAX) {
+        app.set_notice("The last reply is too long to copy");
+        return .stay;
+    }
+    app.set_notice("Copied the last reply");
+    return .copy_reply;
 }
 
 fn compact(app: *App, client: *Client, arena: Allocator) Error!void {
-    if (!client.serves(.@"context/compact")) {
-        app.set_notice("This host does not support /compact");
-        return;
-    }
     if (app.session_len == 0) {
         app.set_notice("No session to compact");
         return;
@@ -1253,6 +1565,8 @@ pub const InputOutcome = enum {
     quit,
     /// Ctrl+G: the loop gives the terminal to `$VISUAL` or `$EDITOR` on the prompt.
     edit_externally,
+    /// `/copy`: the loop puts `App.last_reply` on the clipboard.
+    copy_reply,
 
     fn of_quit(quit: bool) InputOutcome {
         return if (quit) .quit else .stay;
@@ -1278,6 +1592,14 @@ pub fn input(
 ) Error!InputOutcome {
     const key = switch (data) {
         .key => |key| key,
+        .focus_gained => {
+            app.focused = true;
+            return .stay;
+        },
+        .focus_lost => {
+            app.focused = false;
+            return .stay;
+        },
         .paste => |paste| {
             if (app.open_request()) |head| {
                 switch (head.form()) {
@@ -1294,6 +1616,7 @@ pub fn input(
             {
                 try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
+                try app.find_mentions(client);
             }
             return .stay;
         },
@@ -1358,16 +1681,20 @@ pub fn input(
             },
             .tab => {
                 if (app.command_popup.selected_entry()) |entry| {
-                    _ = app.editor.replace(entry.name);
-                    app.command_popup.dismiss();
+                    try app.complete_command(arena, entry);
                 }
                 return .stay;
             },
             .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
-                    _ = app.editor.replace(entry.name);
-                    app.command_popup.dismiss();
-                    return .of_quit(try app.submit(client, arena, .steer));
+                    const source = entry.source;
+                    const argument = entry_argument(entry);
+                    try app.complete_command(arena, entry);
+                    // A mention stays in the prompt; a command that needs its argument waits
+                    // for it in the editor.
+                    if (source == .file or source == .symbol) return .stay;
+                    if (argument == .required) return .stay;
+                    return app.submit(client, arena, .steer);
                 }
             },
             else => {},
@@ -1392,7 +1719,14 @@ pub fn input(
         return .stay;
     }
     if (key.code == .escape) {
-        if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        if (app.running_command()) |item| {
+            _ = try client.call(arena, .@"command/interrupt", .{
+                .session = app.session(),
+                .item = item,
+            });
+        } else if (app.busy) {
+            _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        }
         return .stay;
     }
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
@@ -1412,10 +1746,10 @@ pub fn input(
         // Enter steers the running turn; Alt+Enter queues a follow-up for after it.
         // Keys that follow in the same read are a paste: its line breaks do not send.
         .enter => if (key.mods.alt and app.busy) {
-            return .of_quit(try app.submit(client, arena, .queue));
+            return app.submit(client, arena, .queue);
         } else if (key.mods.shift or key.mods.alt or batch == .more_keys) {
             app.insert("\n", .typed);
-        } else return .of_quit(try app.submit(client, arena, .steer)),
+        } else return app.submit(client, arena, .steer),
         .codepoint => if (key.text.len > 0) app.insert(events.text(key.text), .typed),
         .up => if (key.mods.alt) {
             try app.dequeue(client, arena);
@@ -1426,7 +1760,40 @@ pub fn input(
         else => {},
     }
     try app.command_popup.sync_editor(app.editor.text());
+    // Keys that follow in the same read change the mention again: ask after the last one.
+    if (batch == .last) try app.find_mentions(client);
     return .stay;
+}
+
+/// The argument a built-in entry of the popup takes; none for any other entry.
+fn entry_argument(entry: *const popup.CommandPopup.Entry) Command.Argument {
+    if (entry.source != .builtin) return .none;
+    return entry.command.?.info().argument;
+}
+
+/// Puts the name of a popup entry in the editor. A command that takes text gets a space,
+/// and the popup lists its values. A path or a definition takes the place of its mention.
+fn complete_command(
+    app: *App,
+    arena: Allocator,
+    entry: *const popup.CommandPopup.Entry,
+) Error!void {
+    switch (entry.source) {
+        .builtin, .server, .skill, .argument => {},
+        .file, .symbol => {
+            const before = app.editor.text()[0..app.command_popup.mention_start];
+            const mention = try std.mem.concat(arena, u8, &.{ before, "@", entry.name, " " });
+            if (!app.editor.replace(mention)) app.set_notice("The prompt is too long");
+            app.command_popup.close();
+            return app.command_popup.sync_editor(app.editor.text());
+        },
+    }
+    const argument = entry_argument(entry);
+    _ = app.editor.replace(entry.name);
+    if (argument == .none) return app.command_popup.dismiss();
+    app.insert(" ", .typed);
+    app.command_popup.close();
+    try app.command_popup.sync_editor(app.editor.text());
 }
 
 fn open_help(app: *App) void {
@@ -1688,22 +2055,32 @@ fn settings_input(
             var buffer: [256]u8 = undefined;
             const value = app.choice_value(&buffer, setting, app.choice);
             if (value.len == 0) return;
-            const name = setting_names.get(setting);
-            _ = try client.call(arena, .@"settings/write", .{
-                .session = app.session(),
-                .scope = .session,
-                .key = name,
-                .value = .{ .string = value },
-            });
-            app.status.set_setting(.{
-                .key = name,
-                .value = .{ .string = value },
-                .scope = .session,
-            });
+            try app.write_setting(client, arena, setting, value);
             app.setting = null;
         },
         else => {},
     }
+}
+
+fn write_setting(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    setting: Setting,
+    value: []const u8,
+) Error!void {
+    const name = setting_names.get(setting);
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = .session,
+        .key = name,
+        .value = .{ .string = value },
+    });
+    app.status.set_setting(.{
+        .key = name,
+        .value = .{ .string = value },
+        .scope = .session,
+    });
 }
 
 test "tui: workflow line formats from subagent info and drops empty parts" {
