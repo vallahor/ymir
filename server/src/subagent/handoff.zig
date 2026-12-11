@@ -22,6 +22,7 @@ const query_module = @import("query.zig");
 const actor_module = @import("actor.zig");
 const context_budget = @import("../codemode/context_budget.zig");
 const Caller = @import("tools.zig").Caller;
+const CheckOrigin = @import("result.zig").Check.Origin;
 
 /// Maximum bytes kept for a single clipped line.
 pub const LINE_BYTES_MAX: usize = 200;
@@ -87,6 +88,7 @@ pub const PlanStep = struct {
 pub const CheckEntry = struct {
     cmd: []const u8,
     exit: i64,
+    origin: CheckOrigin = .claim,
 };
 
 pub const TypedResult = struct {
@@ -511,8 +513,14 @@ fn parse_check_entries(
             .integer => |n| n,
             else => 0,
         } else 0;
+        // A row with no origin, or with one this build does not know, is a claim: the label
+        // says no more than the stored row proves.
+        const origin: CheckOrigin = if (entry.object.get("origin")) |ov| switch (ov) {
+            .string => |word| std.meta.stringToEnum(CheckOrigin, word) orelse .claim,
+            else => .claim,
+        } else .claim;
         if (list.items.len < max) {
-            try list.append(arena, .{ .cmd = cmd_val.string, .exit = exit_val });
+            try list.append(arena, .{ .cmd = cmd_val.string, .exit = exit_val, .origin = origin });
         } else {
             more +|= 1;
         }
@@ -634,7 +642,7 @@ fn collect_last_checks(
         if (rev.items.len < CHECKS_MAX) {
             const raw_cmd = try red_green.record_cmd(arena, record);
             const cmd = if (raw_cmd.len > 0) raw_cmd else @tagName(record.kind);
-            try rev.append(arena, .{ .cmd = cmd, .exit = record.exit });
+            try rev.append(arena, .{ .cmd = cmd, .exit = record.exit, .origin = .recorded });
         } else {
             more +|= 1;
         }
@@ -1054,7 +1062,7 @@ fn write_typed_result(w: *Writer, wrote: *bool, tr: TypedResult) Writer.Error!vo
         try w.writeAll("\n  checks:");
         const win = head_window(tr.checks.len, RESULT_CHECKS_MAX);
         for (tr.checks[0..win.shown]) |entry| {
-            try w.print("\n  - exit {d}: ", .{entry.exit});
+            try w.print("\n  - exit {d} ({t}): ", .{ entry.exit, entry.origin });
             try write_clipped_line(w, entry.cmd, LINE_BYTES_MAX);
         }
         try write_more(w, win.cut +| tr.checks_more);
@@ -1157,7 +1165,7 @@ fn write_last_checks(
     try w.writeAll("Last checks:");
     const win = tail_window(checks.len, CHECKS_MAX);
     for (checks[win.start..]) |entry| {
-        try w.print("\n  - exit {d}: ", .{entry.exit});
+        try w.print("\n  - exit {d} ({t}): ", .{ entry.exit, entry.origin });
         try write_clipped_line(w, entry.cmd, LINE_BYTES_MAX);
     }
     try write_more(w, win.cut +| more);
@@ -1358,7 +1366,7 @@ test "subagents handoff: renders full packet matching golden" {
             .status = .issues,
             .summary = "Renderer works; non-git collector test still pending.",
             .checks = &.{
-                .{ .cmd = "zig build check", .exit = 0 },
+                .{ .cmd = "zig build check", .exit = 0, .origin = .recorded },
                 .{ .cmd = "zig build test_server -Dfilter=\"subagents handoff\"", .exit = 1 },
             },
             .checks_more = 1,
@@ -1395,8 +1403,12 @@ test "subagents handoff: renders full packet matching golden" {
         },
         .uncommitted_more = 2,
         .last_checks = &.{
-            .{ .cmd = "zig build check", .exit = 0 },
-            .{ .cmd = "zig build test_server -Dfilter=\"subagents handoff\"", .exit = 1 },
+            .{ .cmd = "zig build check", .exit = 0, .origin = .recorded },
+            .{
+                .cmd = "zig build test_server -Dfilter=\"subagents handoff\"",
+                .exit = 1,
+                .origin = .recorded,
+            },
         },
         .last_checks_more = 1,
         .open_questions = &.{"Should bench v4 trim transcript messages to 8?"},
@@ -1625,7 +1637,8 @@ test "subagents handoff: collector fills packet from db, planner, journal, mail,
         "yw_col_1",
         1900,
         "{\"status\":\"issues\",\"summary\":\"Partial collector pass\"," ++
-            "\"checks\":[{\"cmd\":\"zig build check\",\"exit\":0}]," ++
+            "\"checks\":[{\"cmd\":\"zig build check\",\"exit\":0,\"origin\":\"recorded\"}," ++
+            "{\"cmd\":\"./test.sh\",\"exit\":0}]," ++
             "\"issues\":[\"one open issue\"],\"not_checked\":[\"full gate\"]," ++
             "\"kind\":\"investigate\",\"result\":{\"open_questions\":[\"Which default?\"]," ++
             "\"decisions_needed\":[\"Pick bench cutoff\"]}}",
@@ -1685,6 +1698,12 @@ test "subagents handoff: collector fills packet from db, planner, journal, mail,
     try testing.expectEqual(@as(usize, 1), packet.uncommitted.len);
     try testing.expectEqualStrings("dirty.zig", packet.uncommitted[0]);
     try testing.expectEqual(@as(usize, 1), packet.last_checks.len);
+    try testing.expectEqual(CheckOrigin.recorded, packet.last_checks[0].origin);
+    // A stored row keeps its origin; a row stored without one is a claim.
+    const result_checks = packet.typed_result.?.checks;
+    try testing.expectEqual(@as(usize, 2), result_checks.len);
+    try testing.expectEqual(CheckOrigin.recorded, result_checks[0].origin);
+    try testing.expectEqual(CheckOrigin.claim, result_checks[1].origin);
     try testing.expectEqual(@as(usize, 1), packet.open_questions.len);
     try testing.expectEqualStrings("Which default?", packet.open_questions[0]);
     try testing.expectEqual(@as(usize, 1), packet.decisions_needed.len);

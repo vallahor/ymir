@@ -14,8 +14,8 @@ Typed result:
   status: issues
   summary: Renderer works; non-git collector test still pending.
   checks:
-  - exit 0: zig build check
-  - exit 1: zig build test_server -Dfilter="subagents handoff"
+  - exit 0 (recorded): zig build check
+  - exit 1 (claim): zig build test_server -Dfilter="subagents handoff"
   (1 more)
   issues:
   - non-git collector test not yet run
@@ -38,8 +38,8 @@ Uncommitted files:
   - server/src/subagent/resume_note.zig
   (2 more)
 Last checks:
-  - exit 0: zig build check
-  - exit 1: zig build test_server -Dfilter="subagents handoff"
+  - exit 0 (recorded): zig build check
+  - exit 1 (recorded): zig build test_server -Dfilter="subagents handoff"
   (1 more)
 Open questions:
   - Should bench v4 trim transcript messages to 8?
