@@ -20,6 +20,7 @@ const Profile = @import("../sandbox/profile.zig");
 const Clock = @import("../clock.zig").Clock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
+const lifeline = @import("../platform/lifeline.zig");
 const languages = @import("../settings/languages.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 
@@ -4313,9 +4314,7 @@ test "harness reference bash: background jobs wait, isolate, stop and end" {
     try testing.expect(cancelled.failed);
     try testing.expectEqualStrings("cancelled", try background_detail(arena, cancelled, "state"));
     try expect_reference_contains(cancelled.text, "cancelled");
-    for (pids) |pid| {
-        try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
-    }
+    for (pids) |pid| try expect_reference_pid_ended(pid);
 
     const killed = try reference_bg_start(&fixture,
         \\{"command":"sleep 600","background":true}
@@ -4338,9 +4337,13 @@ test "harness reference bash: background jobs wait, isolate, stop and end" {
     try testing.expectEqual(5, shells.job_numbers(&all).len);
     fixture.harness.deinit();
     session_ended = true;
-    for (last_pids) |pid| {
-        try testing.expectEqual(.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
-    }
+    for (last_pids) |pid| try expect_reference_pid_ended(pid);
+}
+
+/// The killed `sleep` is an orphan: it waits as a zombie until init reaps it, and kill(pid, 0)
+/// still answers for a zombie. A zombie has ended, so the check reads the process state.
+fn expect_reference_pid_ended(pid: i32) !void {
+    try testing.expect(lifeline.identify(testing.io, pid) == null);
 }
 
 fn reference_fresh_command(fixture: *Fixture, command: []const u8) !@import("procs.zig").Finished {
