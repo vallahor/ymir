@@ -601,8 +601,9 @@ const Runner = struct {
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
     kept_read_error: ?KeptReadError = null,
-    /// The script ran to its end and its only errors are of reads: no call with an effect was
-    /// refused, and no other error or limit ended it.
+    /// The script ran to its end and its only errors are of reads: no statement was skipped
+    /// for a value of a failed read, no call with an effect was refused, and no other error or
+    /// limit ended it.
     read_miss: bool = false,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
@@ -760,9 +761,10 @@ const KeptReadError = struct {
 
     /// What came after the kept error.
     const After = enum {
-        /// Each later statement ran, failed as a read, or was skipped for a value of a failed
-        /// read.
+        /// Each later statement ran or failed as a read.
         reads,
+        /// A later statement did not run: it uses a value of a failed read.
+        skipped,
         /// A call with an effect was refused, or the script raised an error of its own.
         stopped,
     };
@@ -3358,6 +3360,7 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         for (statement.reads) |binding| {
             if (kept.tainted.contains(binding)) {
                 try kept.taint(runner.arena, statement);
+                if (kept.after == .reads) kept.after = .skipped;
                 ev.skip_stmt = true;
                 return;
             }
