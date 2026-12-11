@@ -112,7 +112,7 @@ pub const Writer = struct {
     /// Store the data object of this event as its item row.
     pub const ItemSource = enum { event_data };
 
-    const AppendStatement = enum { top, event, item };
+    const AppendStatement = enum { top, event, item, supersede };
 
     fn prepare(
         writer: *Writer,
@@ -162,6 +162,11 @@ pub const Writer = struct {
                 .{ index.name, err },
             );
         }
+        // Older servers kept every update of a run. Rows left make the file large, not wrong.
+        drop_superseded(db) catch |err| std.log.warn(
+            "session: the superseded subagent rows were not dropped: {t}",
+            .{err},
+        );
         var writer: Writer = .{
             .gpa = gpa,
             .db = db,
@@ -264,6 +269,7 @@ pub const Writer = struct {
             if (attempt > 0 or top < seq) return error.Store;
             seq = top + 1;
         } else unreachable;
+        if (event.type == .@"subagent.updated") writer.supersede(seq) catch return error.Store;
         if (@TypeOf(item) == ItemSource) {
             writer.insert_item(seq, event.data.id, event.data.kind) catch return error.Store;
         } else if (@TypeOf(item) != @TypeOf(null)) {
@@ -297,6 +303,16 @@ pub const Writer = struct {
         try statement.bind_text(5, writer.scratch.written()[start..]);
         try statement.bind_int(6, at_ms);
         try statement.bind_text(7, writer.params.written());
+        _ = try statement.step();
+    }
+
+    /// A `subagent.updated` row holds the whole state of its run: the older rows of that run
+    /// go in the same transaction, so a replay gives the latest state and the table keeps one
+    /// row per run.
+    fn supersede(writer: *Writer, seq: i64) sqlite.Error!void {
+        const statement = try writer.prepare(.supersede, SUPERSEDE_SQL);
+        defer release(statement);
+        try statement.bind_int(1, seq);
         _ = try statement.step();
     }
 
@@ -346,6 +362,30 @@ pub const Writer = struct {
     }
 };
 
+/// The rows of a run's state: `worker.updated` is the name that older servers wrote. The run
+/// is `data.session` in both.
+const SUBAGENT_TYPES = "type IN ('subagent.updated', 'worker.updated')";
+const SUBAGENT_RUN = "json_extract(data, '$.data.session')";
+
+/// Drops the rows of the run of the row at seq ?1 that are older than it.
+const SUPERSEDE_SQL = "DELETE FROM event WHERE " ++ SUBAGENT_TYPES ++ " AND seq < ?1 AND " ++
+    SUBAGENT_RUN ++ " = (SELECT " ++ SUBAGENT_RUN ++ " FROM event WHERE seq = ?1)";
+
+/// The most superseded rows that one open drops; the rest go at the next open. Above the
+/// 208,000 rows of the largest session seen, so one open cleans it.
+const SUPERSEDED_ROWS_MAX: u32 = 1 << 18;
+
+/// Keeps the newest row of each run. The newest row of the table stays, so `MAX(seq)` and the
+/// next seq do not change. No VACUUM: the free pages take the next rows.
+fn drop_superseded(db: Db) sqlite.Error!void {
+    var statement = try db.prepare("DELETE FROM event WHERE seq IN (SELECT seq FROM event " ++
+        "WHERE " ++ SUBAGENT_TYPES ++ " AND seq NOT IN (SELECT MAX(seq) FROM event WHERE " ++
+        SUBAGENT_TYPES ++ " GROUP BY " ++ SUBAGENT_RUN ++ ") LIMIT ?1)");
+    defer statement.finalize();
+    try statement.bind_int(1, SUPERSEDED_ROWS_MAX);
+    _ = try statement.step();
+}
+
 fn seq_max(db: Db) sqlite.Error!i64 {
     var statement = try db.prepare("SELECT COALESCE(MAX(seq), 0) FROM event");
     defer statement.finalize();
@@ -390,8 +430,6 @@ pub const Failure = enum {
     read,
     /// A row or the snapshot does not fit in one message.
     limit,
-    /// A seq is missing in the replayed range.
-    gap,
 };
 
 pub const ReplayEvent = struct {
@@ -513,7 +551,8 @@ fn replay(
         if (request.stopped()) return .read;
         const seq = statement.column_int(0);
         const size = statement.column_int(1);
-        if (seq != result.cursor + 1) return .gap;
+        // A seq can be missing: a later `subagent.updated` row of its run dropped it.
+        assert(seq > result.cursor);
         if (size > frame.MESSAGE_BYTES_MAX - EVENT_PREFIX.len - 1) return .limit;
         const start = lines.items.len;
         try lines.appendSlice(gpa, EVENT_PREFIX);

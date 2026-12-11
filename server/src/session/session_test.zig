@@ -1183,3 +1183,113 @@ test "session: a writer makes the snapshot indexes on an old file; a cut keeps s
     try testing.expect(std.mem.find(u8, result.snapshot, skills) != null);
     try testing.expect(std.mem.endsWith(u8, result.snapshot, "\"history_cursor\":\"7\"}"));
 }
+
+/// The seq and `data` of each `subagent.updated` or `worker.updated` row, oldest first.
+fn subagent_rows(gpa: std.mem.Allocator, db: session.Db) ![]const []const u8 {
+    var statement = try db.prepare("SELECT seq, json_extract(data, '$.data.state') FROM event " ++
+        "WHERE type IN ('subagent.updated', 'worker.updated') ORDER BY seq");
+    defer statement.finalize();
+    var rows: std.ArrayList([]const u8) = .empty;
+    while (try statement.step()) {
+        try rows.append(gpa, try gpa.print("{d} {s}", .{
+            statement.column_int(0),
+            statement.column_text(1),
+        }));
+    }
+    return rows.items;
+}
+
+fn subagent_event(gpa: std.mem.Allocator, run: []const u8, state: []const u8) !protocol.Event {
+    const data = try gpa.print("{{\"session\":\"{s}\",\"state\":\"{s}\",\"task\":\"brief\"}}", .{
+        run, state,
+    });
+    return raw_event(.@"subagent.updated", null, data);
+}
+
+test "session: subagent.updated keeps one row per run; a replay gives each run's last state" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{\"id\":\"t_1\"}"), null);
+    // N updates of one run leave 1 row with the last payload.
+    for ([_][]const u8{ "queued", "running", "waiting", "done" }) |state| {
+        _ = try writer.append(T0, try subagent_event(arena, "yw_a", state), null);
+    }
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"5 done"}), try subagent_rows(
+        arena,
+        writer.db,
+    ));
+    // 2 runs leave 2 rows.
+    _ = try writer.append(T0, try subagent_event(arena, "yw_b", "queued"), null);
+    _ = try writer.append(T0, try subagent_event(arena, "yw_b", "running"), null);
+    _ = try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null);
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "5 done", "7 running" }),
+        try subagent_rows(arena, writer.db),
+    );
+
+    // A replay from seq 0 gives the latest state of each run, in seq order.
+    var replay = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .runner_ready = true,
+        .after_seq = 0,
+    });
+    defer replay.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, replay.failure);
+    try testing.expectEqual(@as(i64, 8), replay.cursor);
+    try testing.expect(!replay.more);
+    const seqs = try arena.alloc(i64, replay.events.len);
+    for (replay.events, seqs) |event, *seq| seq.* = event.seq;
+    try testing.expectEqualSlices(i64, &.{ 1, 5, 7, 8 }, seqs);
+    try testing.expect(std.mem.find(u8, replay.events[1].line, "\"state\":\"done\"") != null);
+    try testing.expect(std.mem.find(u8, replay.events[2].line, "\"state\":\"running\"") != null);
+    // The next event goes on after the last seq.
+    try testing.expectEqual(
+        @as(i64, 9),
+        try writer.append(T0, try subagent_event(arena, "yw_a", "gone"), null),
+    );
+}
+
+test "session: an open drops the subagent rows that a later row of the same run supersedes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    {
+        // Rows of an older server: every update of a run, and the old `worker.updated` name.
+        var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+        defer writer.close();
+        try writer.db.exec("INSERT INTO event (seq, type, at, data) VALUES " ++
+            "(1, 'worker.updated', 1, " ++
+            "'{\"data\":{\"session\":\"yw_a\",\"state\":\"queued\"}}'), " ++
+            "(2, 'subagent.updated', 1, " ++
+            "'{\"data\":{\"session\":\"yw_a\",\"state\":\"running\"}}'), " ++
+            "(3, 'turn.started', 1, '{}'), " ++
+            "(4, 'subagent.updated', 1, " ++
+            "'{\"data\":{\"session\":\"yw_b\",\"state\":\"queued\"}}'), " ++
+            "(5, 'subagent.updated', 1, " ++
+            "'{\"data\":{\"session\":\"yw_a\",\"state\":\"done\"}}'), " ++
+            "(6, 'worker.updated', 1, '{\"data\":{\"session\":\"yw_c\",\"state\":\"done\"}}')");
+    }
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "4 queued", "5 done", "6 done" }),
+        try subagent_rows(arena, writer.db),
+    );
+    try testing.expectEqual(
+        @as(i64, 7),
+        try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null),
+    );
+}
