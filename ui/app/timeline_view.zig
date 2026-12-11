@@ -2216,7 +2216,9 @@ pub const View = struct {
     /// rows the timeline changed since the last build (its change log), new rows and the rows
     /// from `check_from` lay out again; a change of the width or the user mark's width, a new
     /// measure generation or a timeline the log does not cover lays out every row.
-    const BuildMode = enum { full, incremental_width };
+    /// `incremental_lazy` is `incremental_width` with a clock for the fill budget: a build
+    /// that opens the rows leaves them to the draw (see `build_with`).
+    const BuildMode = enum { full, incremental_width, incremental_lazy };
 
     pub fn build(
         view: *View,
@@ -2291,6 +2293,16 @@ pub const View = struct {
             view.check_from = @min(view.check_from, old_count - 1);
         }
         view.built_busy = busy;
+        // A frame that opens the rows lays out none of them here. The rows are stale: the draw
+        // lays out the rows in view first (`relayout_around`), and the others settle within
+        // `TL_FILL_MS` a frame (`settle_width_batch`). Until then a row shows no lines.
+        // With no clock the budget is a row count, and the open lays out every row here.
+        // reference: src/virtual_list/virtual_list.odin:11-12
+        // Rows put before the first row lay out now: the list moves by their lines, so the row
+        // at the top stays at the top.
+        const lazy = old_count == 0 and mode == .incremental_lazy and view.prepended == 0;
+        // A new row has width_gen 0: another generation makes it stale.
+        if (lazy and view.width_gen == 0) view.width_gen = 1;
         try view.rows.appendNTimes(gpa, .{}, count - old_count);
         try view.folds.resize(gpa, count);
         try view.line_starts.resize(gpa, @as(usize, count) + 1);
@@ -2315,9 +2327,9 @@ pub const View = struct {
         }
         // The rows new since the last build; then the rows to check. A row the check lays out
         // again can move `check_from` only past itself.
-        for (old_count..count) |row| {
+        if (!lazy) for (old_count..count) |row| {
             try view.lay_out(gpa, timeline, @intCast(row), layout, running, true);
-        }
+        };
         if (view.check_from < old_count) {
             const check_width = mode == .full;
             for (view.check_from..old_count) |row| {
@@ -2334,7 +2346,7 @@ pub const View = struct {
         view.check_from = CHECK_NONE;
         view.revision = timeline.revision;
         if (old_count == 0) {
-            view.width_settle_next = count;
+            view.width_settle_next = if (lazy) 0 else count;
         } else if (view.width_settle_next == old_count) {
             // Appended rows were already laid out at the current width_gen.
             view.width_settle_next = count;
@@ -2443,7 +2455,8 @@ pub const View = struct {
 
     fn row_is_hidden(view: *const View, index: u32) bool {
         if (index < view.folds.items.len and view.folds.items[index].hidden) return true;
-        if (index + 1 < view.line_starts.items.len and
+        // A row that an open did not lay out yet has no lines and is not hidden.
+        if (view.rows.items[index].laid and index + 1 < view.line_starts.items.len and
             view.line_starts.items[index + 1] == view.line_starts.items[index])
         {
             return true;
@@ -5231,6 +5244,25 @@ fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!v
         .child(div().w(.grow).h(.grow)));
 }
 
+/// The timeline with no line to draw: an empty box with the hint.
+fn draw_empty(
+    view: *View,
+    ctx: *Context,
+    timeline: *const Timeline,
+    options: DrawOptions,
+    height: f32,
+) Error!void {
+    view.has_vbar = false;
+    view.fold_target_count = 0;
+    view.fold_targets_overflow = false;
+    const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
+        .w(.grow).h(.{ .fixed = height }).flex_col());
+    // A session whose rows draw no line (an open request: its card shows it) has started.
+    const hint = if (timeline.row_count() > 0) "" else options.empty;
+    try empty_hint(ctx, options.open, height, hint);
+    empty_tree.end(ctx);
+}
+
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
     view.selection.begin(ctx);
@@ -5320,7 +5352,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         (layout.width != view.wrap_width or layout.user_mark != view.user_mark);
     const running_turn = turn_card.running_turn(timeline, layout.live);
     const prepend_list = if (view.prepended > 0) view.last_list else .none;
-    const build_mode: View.BuildMode = if (view.vbar_redo_pending) .full else .incremental_width;
+    const timed = view.fill_clock != null or ctx.now_ns() != null;
+    const build_mode: View.BuildMode = if (view.vbar_redo_pending)
+        .full
+    else if (timed) .incremental_lazy else .incremental_width;
     view.vbar_redo_pending = false;
     try view.build_with(gpa, timeline, layout, build_mode, is_width_redo);
     if (view.prepended > 0) {
@@ -5361,17 +5396,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.working_turn_hash = 0;
     }
     var count = message_count + @intFromBool(running);
-    if (count == 0) {
-        view.has_vbar = false;
-        view.fold_target_count = 0;
-        view.fold_targets_overflow = false;
-        const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
-            .w(.grow).h(.{ .fixed = height }).flex_col());
-        // A session whose rows draw no line (an open request: its card shows it) has started.
-        const hint = if (timeline.row_count() > 0) "" else options.empty;
-        try empty_hint(ctx, options.open, height, hint);
-        empty_tree.end(ctx);
-        return;
+    // Rows that an open did not lay out yet show no lines: they are laid out below first.
+    if (count == 0 and !view.has_stale_width()) {
+        return draw_empty(view, ctx, timeline, options, height);
     }
     const rows_now = timeline.row_count();
     if (options.session) |sid| {
@@ -5517,6 +5544,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             count = message_count + @intFromBool(running);
         }
     }
+    if (count == 0) return draw_empty(view, ctx, timeline, options, height);
     var last_first: u32 = if (measured_rows)
         first_ending_at(view, ctx, count - 1, height)
     else
