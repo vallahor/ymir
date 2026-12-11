@@ -82,7 +82,9 @@ pub fn main(init: std.process.Init) !u8 {
     try report_sizes(out, "large", &renderer, &app, &frame_arena);
 
     try open(gpa, &frame_arena, &app, "s_small", SMALL_ITEMS);
-    try draw_frames(&renderer, ctx, &app, &commands, FRAMES, &.{});
+    // The small session draws past the idle frames of the large session's images.
+    const switched_frames = @max(FRAMES, gui.ImageStore.TEXTURE_IDLE_FRAMES + 1);
+    try draw_frames(&renderer, ctx, &app, &commands, switched_frames, &.{});
     usage.set(.switched, measure(&counter));
     try report_sizes(out, "switched", &renderer, &app, &frame_arena);
 

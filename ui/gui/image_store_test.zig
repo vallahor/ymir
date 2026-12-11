@@ -182,6 +182,30 @@ test "gui image_store: a cache hit refreshes the least recently used texture ord
     try std.testing.expectEqual(24, store.texture_bytes);
 }
 
+test "gui image_store: a texture no draw used for TEXTURE_IDLE_FRAMES frames is freed" {
+    var encoded = try sample_png();
+    defer encoded.deinit();
+    var probe: NativeProbe = .{};
+    var store: ImageStore = .init(.{});
+    defer store.deinit(gpa);
+    const idle = try store.register(gpa, encoded.written());
+    const drawn = try store.register(gpa, encoded.written());
+    store.promote(gpa, idle, .{ .handle = &probe, .destroy = NativeProbe.destroy });
+    for (0..ImageStore.TEXTURE_IDLE_FRAMES) |_| {
+        store.begin_frame(gpa);
+        _ = store.resolve(gpa, drawn).?;
+    }
+    try std.testing.expect(!probe.destroyed);
+    try std.testing.expectEqual(24, store.texture_bytes);
+    store.begin_frame(gpa);
+    try std.testing.expect(probe.destroyed);
+    try std.testing.expectEqual(12, store.texture_bytes);
+    // The id stays: the next draw decodes the kept encoded bytes again.
+    const again = store.resolve(gpa, idle).?.texture.rgba;
+    try std.testing.expectEqualSlices(u8, &(RED ++ GREEN ++ BLUE), again);
+    try std.testing.expectEqual(24, store.texture_bytes);
+}
+
 test "gui image_store: a corrupt PNG is a persistent failed id" {
     var store: ImageStore = .init(.{});
     defer store.deinit(gpa);

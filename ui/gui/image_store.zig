@@ -7,6 +7,11 @@ const assert = std.debug.assert;
 
 pub const ImageId = ymui.command.ImageId;
 pub const ENTRIES_MAX = 1024;
+/// The frames a decoded texture stays after its last draw. Then `begin_frame` frees it, and
+/// the next draw decodes it again from the kept encoded bytes. A frame is drawn only on a
+/// change, so 600 frames are at least 10 s of scroll or animation at 60 Hz: an image scrolled
+/// past and back keeps its texture, and the images of a session left behind go.
+pub const TEXTURE_IDLE_FRAMES: u64 = 600;
 const PNG_MAGIC = "\x89PNG\r\n\x1a\n";
 const JPEG_MAGIC = "\xff\xd8\xff";
 
@@ -52,6 +57,8 @@ const Ready = struct {
     bytes: u32,
     texture: ?Texture = null,
     used: u64 = 0,
+    /// The frame of the last use (`ImageStore.frame`).
+    used_frame: u64 = 0,
 };
 const Entry = union(enum) { ready: Ready, failed: Failure };
 const Decoded = union(enum) { ready: View, failed: Failure };
@@ -61,6 +68,8 @@ entries: std.MultiArrayList(Entry) = .empty,
 encoded: std.ArrayList(u8) = .empty,
 texture_bytes: u32 = 0,
 clock: u64 = 0,
+/// The frames started (`begin_frame`).
+frame: u64 = 0,
 
 pub fn init(limits: Limits) ImageStore {
     return .{ .limits = limits };
@@ -87,6 +96,24 @@ pub fn invalidate_native(store: *ImageStore, gpa: std.mem.Allocator) void {
         const ready = &data.ready;
         const texture = ready.texture orelse continue;
         if (texture != .native) continue;
+        release(gpa, texture);
+        ready.texture = null;
+        store.texture_bytes -= ready.bytes;
+    }
+}
+
+/// Starts a frame: frees the textures that no draw used in the last `TEXTURE_IDLE_FRAMES`
+/// frames. Ids and encoded data stay valid.
+pub fn begin_frame(store: *ImageStore, gpa: std.mem.Allocator) void {
+    store.frame += 1;
+    if (store.texture_bytes == 0) return;
+    const entries = store.entries.slice();
+    assert(entries.len <= ENTRIES_MAX);
+    for (entries.items(.tags), entries.items(.data)) |tag, *data| {
+        if (tag != .ready) continue;
+        const ready = &data.ready;
+        const texture = ready.texture orelse continue;
+        if (store.frame - ready.used_frame <= TEXTURE_IDLE_FRAMES) continue;
         release(gpa, texture);
         ready.texture = null;
         store.texture_bytes -= ready.bytes;
@@ -197,6 +224,7 @@ fn release(gpa: std.mem.Allocator, texture: Texture) void {
 fn touch(store: *ImageStore, ready: *Ready) void {
     store.clock += 1;
     ready.used = store.clock;
+    ready.used_frame = store.frame;
 }
 
 fn cache(store: *ImageStore, gpa: std.mem.Allocator, ready: *Ready, texture: Texture) void {
