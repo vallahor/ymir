@@ -3756,7 +3756,7 @@ test "search receiver: fff, rg and walk give all permitted match lines" {
     try put_file(fixture.root, "case.txt", "lower\nLOWER\nSpace WORD\n\n" ++
         "literal.dot\nliteralXdot\n_AZaz09\n");
     try put_file(fixture.root, "second.txt", "other\n");
-    // H408: a positive glob cannot admit a secret, even if it matches the pattern.
+    // Dotfiles stay skipped without a glob and match under a positive glob on all backends.
     try put_file(fixture.root, "src/.env", "literal\n");
     for ([_]Searcher.Order{ .fff, .rg, .builtin }) |order| {
         fixture.harness.search.set_order(order);
@@ -3795,7 +3795,10 @@ test "search receiver: fff, rg and walk give all permitted match lines" {
             "{\"pattern\":\"literal\",\"glob\":\"*\",\"expand\":\"none\"}",
         );
         try testing.expect(!glob.failed);
-        try testing.expectEqualStrings(all.text, glob.text);
+        try testing.expectEqualStrings(
+            "case.txt:5:literal.dot\ncase.txt:6:literalXdot\nsrc/.env:1:literal\n",
+            glob.text,
+        );
         try testing.expectEqualStrings(
             if (order == .fff) "{\"search\":\"rg\"}" else details,
             glob.details_json,

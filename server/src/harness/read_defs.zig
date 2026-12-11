@@ -1743,7 +1743,7 @@ fn missing_dirs(
     if (std.mem.eql(u8, real_dir, root)) return try arena.dupe([]const u8, &.{root});
     const inside = real_dir.len > root.len and std.mem.startsWith(u8, real_dir, root) and
         std.fs.path.isSep(real_dir[root.len]);
-    if (!inside) return try arena.dupe([]const u8, &.{real_dir});
+    if (!inside) return null;
     return try arena.dupe([]const u8, &.{ real_dir, root });
 }
 
