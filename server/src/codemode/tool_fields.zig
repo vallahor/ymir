@@ -61,6 +61,18 @@ pub const Intent = enum { msg, plan, claim };
 /// what they do (read{first=...} reads a whole page, an edit flag is not applied).
 const Refuses = enum { plan, read, edit };
 
+/// The tools that take fields their schema does not name. The schema is the model's request
+/// text and stays as it is; grep{} of a script sends these two on the native search route.
+const Unlisted = enum {
+    grep,
+
+    fn fields(tool: Unlisted) []const []const u8 {
+        return switch (tool) {
+            .grep => &.{ "ext", "depth" },
+        };
+    }
+};
+
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
     file,
@@ -186,7 +198,11 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
     const lenient = std.meta.stringToEnum(Refuses, name) == null;
-    try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
+    const unlisted: []const []const u8 = if (std.meta.stringToEnum(Unlisted, name)) |tool|
+        tool.fields()
+    else
+        &.{};
+    try check_fields(ev.arena, &fields, schema, unlisted, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
@@ -259,6 +275,7 @@ fn check_fields(
     arena: Allocator,
     fields: *Fields,
     schema: helpers.SchemaFields,
+    unlisted: []const []const u8,
     lenient: bool,
     problems: *std.ArrayList([]const u8),
     taken: *std.ArrayList([]const u8),
@@ -267,7 +284,7 @@ fn check_fields(
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     for (fields.items[0..fields.len]) |e| {
-        if (contains(schema.names, e.key)) continue;
+        if (contains(schema.names, e.key) or contains(unlisted, e.key)) continue;
         unknown[unknown_count] = e.key;
         unknown_count += 1;
     }

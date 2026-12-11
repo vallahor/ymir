@@ -1195,6 +1195,44 @@ fn resolve_backlog_project(
     return if (parsed.id.len > 0) parsed.id else project_root;
 }
 
+/// planner.db and the backlog project of a host that knows only its folders: the request rows
+/// of a lane that a workflow starts. `on_lane_merge_from_roots` reads the same project.
+pub const Ledger = struct {
+    planner_db: Db,
+    project: []const u8,
+
+    /// Null: there is no `state_root`, or planner.db does not open.
+    pub fn open(
+        arena: Allocator,
+        io: std.Io,
+        state_root: []const u8,
+        project_root: []const u8,
+    ) Allocator.Error!?Ledger {
+        if (state_root.len == 0) return null;
+        const joined = try std.fs.path.join(arena, &.{ state_root, "planner.db" });
+        var refusal: store.Refusal = .{};
+        var planner_db = store.open(
+            .planner,
+            try arena.dupeSentinel(u8, joined, 0),
+            .read_write,
+            &refusal,
+        ) catch |err| {
+            std.log.warn("commitments: planner.db open failed on lane start: {t}", .{err});
+            return null;
+        };
+        errdefer planner_db.close();
+        return .{
+            .planner_db = planner_db,
+            .project = try resolve_backlog_project(arena, io, project_root, ""),
+        };
+    }
+
+    pub fn close(ledger: *Ledger) void {
+        ledger.planner_db.close();
+        ledger.* = undefined;
+    }
+};
+
 /// Best-effort hook for lane cleanup sites: opens `planner.db` from `state_root` when present
 /// and reconciles commitments, parts, and request rows for merged lane `run_id`.
 pub fn on_lane_merge_from_roots(

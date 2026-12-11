@@ -28,6 +28,30 @@ fn segment_end(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// The extension of the file name of `path`, without the dot; "" for no extension and for a
+/// name that only starts or ends with a dot.
+pub fn extension_of(path: []const u8) []const u8 {
+    const base = if (std.mem.findScalarLast(u8, path, '/')) |idx| path[idx + 1 ..] else path;
+    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
+    if (dot == 0 or dot + 1 >= base.len) return "";
+    return base[dot + 1 ..];
+}
+
+/// `path` has one of the extensions of `list`: names split by commas, each with or without
+/// its dot, in any letter case.
+pub fn extension_matches(path: []const u8, list: []const u8) bool {
+    const file_ext = extension_of(path);
+    if (file_ext.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, list, ',');
+    while (parts.next()) |raw_part| {
+        var part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len > 0 and part[0] == '.') part = part[1..];
+        if (part.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(file_ext, part)) return true;
+    }
+    return false;
+}
+
 /// `*` is any text (also none); every other byte is itself. The classic one-backtrack loop:
 /// a later star replaces an earlier one, so the work is at most `pattern.len * text.len`.
 pub fn star_match(pattern: []const u8, text: []const u8) bool {
