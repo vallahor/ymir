@@ -3584,6 +3584,7 @@ pub const App = struct {
         app.panels.fit(sizes, frame_metrics.size.width);
         var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
         try ctx.set_title(app.window_title(&title_buffer));
+        if (ctx.copy_failed) |failure| app.toasts.push_copy_failed(failure, ctx.now_ms);
         try app.images.begin_frame(
             app.gpa,
             @intFromPtr(&app.view),

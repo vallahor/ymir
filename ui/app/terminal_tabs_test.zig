@@ -114,7 +114,7 @@ test "terminal: the edit menu copies the selection, selects all and pastes to th
     try testing.expect(screen.menu() == null);
 
     // The output is read-only: Cut stays shown, cannot be picked and leaves the clipboard.
-    screen.t.clipboard_set("ls -la\n");
+    try screen.t.clipboard_set("ls -la\n");
     try screen.right_click(point);
     try screen.pick("field_cut");
     try testing.expect(screen.menu() != null);

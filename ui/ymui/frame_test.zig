@@ -237,8 +237,8 @@ const ScaledRenderer = struct {
         return s.t.wait(timeout_ms, handles);
     }
 
-    pub fn clipboard_set(s: *ScaledRenderer, text: []const u8) void {
-        s.t.clipboard_set(text);
+    pub fn clipboard_set(s: *ScaledRenderer, text: []const u8) context.CopyError!void {
+        try s.t.clipboard_set(text);
     }
 
     pub fn title_set(s: *ScaledRenderer, text: []const u8) void {

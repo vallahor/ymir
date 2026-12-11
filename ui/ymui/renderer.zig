@@ -4,6 +4,8 @@
 //!
 //! Required: `metrics`, `measure_text`, `begin_frame`, `end_frame`, `events`, `wait`,
 //! `clipboard_set` and `title_set`. Optional: `support_*` bool constants (see `Support`).
+//! `clipboard_set` returns `context.CopyError!void`: a copy that does not go is an error, and
+//! the next build reads it as `Context.copy_failed`.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
@@ -132,7 +134,12 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         if (observed) renderer.zone_end(.app, start);
         const frame = try context.end_observed(ctx, if (observed) renderer else {});
         // The first build's copy and title stand: the second one has no input.
-        if (frame.extras.clipboard) |span| renderer.clipboard_set(frame.bytes(span));
+        if (frame.extras.clipboard) |span| {
+            renderer.clipboard_set(frame.bytes(span)) catch |err| {
+                log.warn("the copy did not reach the clipboard: {t}", .{err});
+                ctx.copy_failed_next = .of(err);
+            };
+        }
         if (frame.extras.title) |span| renderer.title_set(frame.bytes(span));
         if (ctx.redo and pass + 1 < passes_max) {
             events = &no_input;

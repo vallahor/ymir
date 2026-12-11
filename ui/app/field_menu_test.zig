@@ -150,9 +150,9 @@ test "field menu: Paste uses current clipboard bytes and replaces the selection"
     try screen.t.write_text("start ø");
     try screen.t.press_key(.left, .{ .shift = true });
     try screen.settle();
-    screen.t.clipboard_set("old");
+    try screen.t.clipboard_set("old");
     try screen.open();
-    screen.t.clipboard_set("new\nbytes");
+    try screen.t.clipboard_set("new\nbytes");
     try screen.pick("field_paste");
     try testing.expectEqualStrings("start new\nbytes", screen.app.composer.text());
     try screen.undo();
@@ -164,7 +164,7 @@ test "field menu: a large multiline paste uses the prompt chip" {
     try screen.init();
     defer screen.deinit();
     const lines: [@import("mention.zig").PASTE_LINES_MIN]u8 = @splat('\n');
-    screen.t.clipboard_set(&lines);
+    try screen.t.clipboard_set(&lines);
     try screen.open();
     try screen.pick("field_paste");
     const typed = screen.app.composer.text();

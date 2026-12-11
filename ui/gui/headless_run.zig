@@ -329,12 +329,10 @@ const Screen = struct {
         return .timeout;
     }
 
-    pub fn clipboard_set(screen: *Screen, text: []const u8) void {
+    pub fn clipboard_set(screen: *Screen, text: []const u8) ymui.CopyError!void {
+        if (text.len > CLIPBOARD_BYTES_MAX) return error.ClipboardTooLarge;
         screen.clipboard.clearRetainingCapacity();
-        const kept = text[0..@min(text.len, CLIPBOARD_BYTES_MAX)];
-        screen.clipboard.appendSlice(screen.gpa, kept) catch |err| switch (err) {
-            error.OutOfMemory => log.warn("no memory for a copy of {d} bytes", .{text.len}),
-        };
+        try screen.clipboard.appendSlice(screen.gpa, text);
     }
 
     pub fn title_set(screen: *Screen, text: []const u8) void {
@@ -3317,7 +3315,7 @@ const Runner = struct {
     }
 
     fn paste(runner: *Runner, pasted: []const u8) !void {
-        runner.screen.clipboard_set(pasted);
+        try runner.screen.clipboard_set(pasted);
         const span = try runner.screen.event_list.append_text(runner.gpa, pasted);
         try runner.push(.{ .paste = .{ .text = span } });
         try runner.settle();

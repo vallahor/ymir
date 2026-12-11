@@ -97,7 +97,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
         switch (route) {
             .native => try t.paste(example),
             .menu => {
-                t.clipboard_set(example);
+                try t.clipboard_set(example);
                 const point = try Testing.center_of(ctx, "prompt");
                 for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
                     try t.push(.{ .mouse = .{

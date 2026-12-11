@@ -46,7 +46,7 @@ test "ymui description_list: stack or align rows and copy only an opted-in value
         const stacked = ctx.box_of(ctx.find_tag("copy_beta").?).?;
         try std.testing.expect(stacked.x < horizontal.x);
         try std.testing.expect(stacked.y > horizontal.y);
-        view.clipboard_set("untouched");
+        try view.clipboard_set("untouched");
         try view.click_tag(ctx, "copy_beta");
         _ = try view.settle(ctx, Screen{ .stacked = true, .disabled = true });
         try std.testing.expectEqualStrings("untouched", view.clipboard_text());

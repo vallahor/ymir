@@ -8147,8 +8147,8 @@ const TimedTesting = struct {
     ) error{}!ymui.renderer.Wake {
         return t.inner.wait(handles, timeout_ms);
     }
-    pub fn clipboard_set(t: *TimedTesting, bytes: []const u8) void {
-        t.inner.clipboard_set(bytes);
+    pub fn clipboard_set(t: *TimedTesting, bytes: []const u8) ymui.CopyError!void {
+        try t.inner.clipboard_set(bytes);
     }
     pub fn title_set(t: *TimedTesting, title: []const u8) void {
         t.inner.title_set(title);
