@@ -6,6 +6,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const lib = @import("lib.zig");
 const meta = @import("meta.zig");
+const origin = @import("origin.zig");
 const call = @import("../regex/call.zig");
 const cm_regex = @import("support/regex.zig");
 
@@ -411,13 +412,16 @@ pub fn lib_lines(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     _ = f;
     const s = try as_text(ev, lib.arg(args, 0));
     if (s.kind != .string) {
-        return eval.throw(
+        const e = eval.throw(
             ev,
             try ev.arena.print(
                 "string.lines: a string is required, got {s}",
                 .{value.type_name(s)},
             ),
         );
+        // After the error: the note belongs to its message.
+        try origin.call_arg(ev, "string.lines", 0, s);
+        return e;
     }
     const it = try lib.builtin(ev, "?", lines_step);
     const vals = try ev.arena.alloc(Value, 2);

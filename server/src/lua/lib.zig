@@ -10,6 +10,7 @@ const close = @import("close.zig");
 const xpcall = @import("xpcall.zig");
 const json = @import("json.zig");
 const gc = @import("gc.zig");
+const origin = @import("origin.zig");
 const lib_table = @import("lib_table.zig");
 const lib_math = @import("lib_math.zig");
 
@@ -394,10 +395,15 @@ fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const t = arg(args, 0);
     switch (t.kind) {
-        .nil => return eval.throw_at_caller(
-            ev,
-            "ipairs got nil: the value or field to loop over is missing",
-        ),
+        .nil => {
+            const e = eval.throw_at_caller(
+                ev,
+                "ipairs got nil: the value or field to loop over is missing",
+            );
+            // After the error: the note belongs to its message.
+            try origin.call_arg(ev, "ipairs", 0, t);
+            return e;
+        },
         .string => return eval.throw_at_caller(
             ev,
             IPAIRS_TEXT_ERROR,

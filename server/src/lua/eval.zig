@@ -1791,7 +1791,13 @@ fn gfor_call(ev: *Eval, a: u32, nvars: u32, line: i32) Error!bool {
         call_args = t.args;
     }
     ev.lua_call = true;
-    const out = try call_function_named(ev, fid, call_args, "for iterator");
+    const out = call_function_named(ev, fid, call_args, "for iterator") catch |e| {
+        // pairs(nil) fails at the loop's first step: the note names the argument of pairs.
+        const over_nil = call_args.len > 0 and call_args[0].kind == .nil;
+        const by_next = ev.next_fn.kind == .function and ev.next_fn.u.func == fid;
+        if (e == error.LuaError and over_nil and by_next) try origin.call_arg(ev, "pairs", 0, NIL);
+        return e;
+    };
     const first = if (out.len > 0) out[0] else NIL;
     if (first.kind == .nil) return false;
     const after = regs_of(ev);

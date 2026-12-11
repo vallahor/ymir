@@ -771,6 +771,47 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
     }
 }
 
+test "codemode: a nil field of a helper result names the field and the fields it has" {
+    const Want = struct { use: []const u8, text: []const u8 };
+    // The fields of a structured read of lines.
+    const fields = "has fields path, first, last, lines, total";
+    const cases = [_]Want{
+        .{
+            .use = "for l in string.lines(r.content) do text(l) end",
+            .text = "string.lines: a string is required, got nil\n" ++
+                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "for _, l in ipairs(r.items) do text(l) end",
+            .text = "ipairs got nil: the value or field to loop over is missing\n" ++
+                "r.items is nil: r has no field 'items'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "for k in pairs(r.rows) do text(k) end",
+            .text = "r.rows is nil: r has no field 'rows'; r " ++ fields ++ "\n",
+        },
+        .{
+            .use = "text(\"first: \" .. r.content)",
+            .text = "attempt to concatenate a nil value (field 'content')\n" ++
+                "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
+        },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        const source = try std.mem.concat(testing.allocator, u8, &.{
+            "local r = read({path=\"a.txt\"}, {structured=true})\n",
+            c.use,
+        });
+        defer testing.allocator.free(source);
+        try r.go(source, r.opts());
+        if (!r.result.failed or std.mem.find(u8, r.result.text, c.text) == null) {
+            std.debug.print("code {s}\nwant {s}\ngot  {s}\n", .{ c.use, c.text, r.result.text });
+            return error.TestExpectedFieldNote;
+        }
+    }
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
