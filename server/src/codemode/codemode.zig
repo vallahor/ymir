@@ -8814,6 +8814,29 @@ fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     return false;
 }
 
+/// The fields for the native search, which has literal and no regex: regex=false is
+/// literal=true. The script's table does not change.
+fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!Value {
+    const regex = value.raw_get_str(&ev.o, fields, "regex");
+    if (regex.kind == .nil) return value.table_value(fields);
+    if (regex.kind != .bool) return eval.throw_at_caller(
+        ev,
+        try unified_grep.format_error(ev.arena, error.InvalidRequest, ""),
+    );
+    const kind = ev.o.tables.items(.meta)[@backingInt(fields)];
+    const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, fields, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, copy, "regex", NIL);
+    if (!value.truthy(regex)) try set_val(ev, copy, "literal", value.bool_value(true));
+    return value.table_value(copy);
+}
+
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
@@ -8836,7 +8859,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 if (grep_fn.kind == .function) {
                     var fwd: [3]Value = undefined;
                     var n: usize = 1;
-                    fwd[0] = fields_val;
+                    fwd[0] = try native_grep_fields(ev, fields_val.u.t);
                     for (args[1..@min(args.len, 3)]) |a| {
                         fwd[n] = a;
                         n += 1;

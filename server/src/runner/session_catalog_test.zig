@@ -1379,6 +1379,33 @@ test "codemode reference: the length of a plain whole read is the length of its 
     try reference_success(result, "whole length");
 }
 
+test "codemode reference: grep takes regex= with context and as data" {
+    var project: ReferenceProject = undefined;
+    try project.init(.auto);
+    defer project.deinit();
+    try project.write("a.txt", "alpha\nbeta\ngamma\n");
+    try project.start_with(.{ .outcome = .empty }, null, null);
+    defer project.session.deinit();
+    const code =
+        \\local lit = grep({pattern='al.ha', regex=false, path='.'}, {structured=true})
+        \\assert(lit.note == nil, tostring(lit.note))
+        \\assert(#(lit.items or {}) == 0, 'literal items ' .. #(lit.items or {}))
+        \\local re = grep({pattern='al.ha', regex=true, path='.'}, {structured=true})
+        \\assert(re.note == nil and #re.items == 1, tostring(re.note))
+        \\local near = tostring(grep{pattern='al.ha', regex=true, path='.', context=1})
+        \\assert(not near:find('ignored unknown field', 1, true), near)
+        \\assert(near:find('a.txt:1:alpha', 1, true), near)
+        \\local none = tostring(grep{pattern='al.ha', regex=false, path='.', context=1})
+        \\assert(not none:find('alpha', 1, true), none)
+        \\assert(not none:find('ignored unknown field', 1, true), none)
+        \\local ok, err = pcall(grep, {pattern='alpha', regex='no', path='.', context=1})
+        \\assert(not ok and tostring(err):find('regex', 1, true), tostring(err))
+        \\return 'grep regex'
+    ;
+    const result = try project.run("grep-regex", code, true);
+    try reference_success(result, "grep regex");
+}
+
 // reference: src/agent_core/codemode_navigation_test.odin:167
 test "codemode reference: missing read recovery and lock" {
     var project: ReferenceProject = undefined;
