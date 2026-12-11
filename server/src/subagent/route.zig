@@ -603,46 +603,28 @@ test "route: C9 of_not_ended and of_not_yours format exact text" {
     );
 }
 
-test "route: agent_read allowed for subagent/reviewer while agent_start is main-only" {
+test "route: agent_read allowed for every role while agent_start gates non-starters" {
     const testing = std.testing;
     // agent_read is read-only and allowed for every role.
     for (std.enums.values(Role)) |role| {
         try testing.expect(allowed(role, .agent_read));
         try testing.expectEqual(@as(?RouteRefusal, null), check(role, .agent_read));
     }
-    // agent_start (orchestrator/oracle/summarize) is main-only.
-    try testing.expect(allowed(.main, .agent_start));
-    try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .agent_start));
-    for ([_]Role{
-        .orchestrator,
-        .workflow,
-        .subagent,
-        .reviewer,
-        .specialist,
-        .consultant,
-        .oracle,
-    }) |role| {
+    // Starter roles pass TABLE for agent_start; non-starter roles hit start_refusal.
+    for ([_]Role{ .main, .orchestrator, .workflow }) |role| {
+        try testing.expect(allowed(role, .agent_start));
+        try testing.expectEqual(@as(?RouteRefusal, null), check(role, .agent_start));
+    }
+    for ([_]Role{ .subagent, .reviewer, .specialist }) |role| {
         try testing.expect(!allowed(role, .agent_start));
-        try testing.expect(check(role, .agent_start) != null);
+        try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(role, .agent_start));
     }
     try testing.expectEqual(
-        @as(?RouteRefusal, .not_in_role),
-        check(.orchestrator, .agent_start),
+        @as(?RouteRefusal, .consultant_starts_nothing),
+        check(.consultant, .agent_start),
     );
     try testing.expectEqual(
-        @as(?RouteRefusal, .subagent_starts_nothing),
-        check(.subagent, .agent_start),
+        @as(?RouteRefusal, .oracle_starts_nothing),
+        check(.oracle, .agent_start),
     );
-    try testing.expectEqual(
-        @as(?RouteRefusal, .subagent_starts_nothing),
-        check(.reviewer, .agent_start),
-    );
-    // Non-starter roles get msg/wait only (no subagent_manage, no subagent_inline, no workflow).
-    for ([_]Role{ .subagent, .reviewer, .specialist, .consultant, .oracle }) |role| {
-        try testing.expect(allowed(role, .msg));
-        try testing.expect(allowed(role, .wait));
-        try testing.expect(!allowed(role, .subagent_manage));
-        try testing.expect(!allowed(role, .subagent_inline));
-        try testing.expect(!allowed(role, .workflow));
-    }
 }

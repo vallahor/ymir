@@ -1603,10 +1603,17 @@ fn agent_call(
                 .integer => |n| n,
                 else => 0,
             } else 0;
+            const action_str = if (obj.get("action")) |v| switch (v) {
+                .string => |s| s,
+                else => "",
+            } else "";
+            const action = subagent_module.AgentAction.parse(action_str) catch null;
+            const is_subagent_start = action == .summarize or action == .orchestrator;
             if (step_num != 0 and
+                is_subagent_start and
                 route.allowed(coordination.coordinator.caller.role, .agent_start))
             {
-                coordination.use_plan(plan_num) catch |err| return failed(arena, "agent", err);
+                coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
             if (obj.swapRemove("plan")) {
                 forwarded = try std.json.Stringify.valueAlloc(
@@ -25388,7 +25395,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_empty.text,
     );
 
-    // Oracle gets msg/wait only among management verbs (section 6.2): subagent.handoff refused.
+    // Oracle succeeds on source session's run and refuses other session's run.
     var oracle_coord: Coordination = undefined;
     try oracle_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,
@@ -25397,18 +25404,27 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         .caller = .{ .id = "sup:s_ho", .session = "s_ora", .cwd = "", .role = .oracle },
     });
     defer oracle_coord.deinit();
-    const r_ora = try Coordination.helper_call(
+    const r_ora_ok = try Coordination.helper_call(
         &oracle_coord,
         arena,
         .subagent_handoff,
         "{\"id\":\"yw_h_child\"}",
         &stop,
     );
-    try testing.expect(r_ora.failed);
+    try testing.expect(!r_ora_ok.failed);
+    try testing.expectEqualStrings(r_child.text, r_ora_ok.text);
+
+    const r_ora_deny = try Coordination.helper_call(
+        &oracle_coord,
+        arena,
+        .subagent_handoff,
+        "{\"id\":\"yw_h_other\"}",
+        &stop,
+    );
+    try testing.expect(r_ora_deny.failed);
     try testing.expectEqualStrings(
-        "subagent management: not an oracle call. oracle uses: plan, agent.status, msg, " ++
-            "done, deliver, approval, decision, wait, handoff.",
-        r_ora.text,
+        "handoff: yw_h_other is not a run you own or command.",
+        r_ora_deny.text,
     );
 
     // Orchestrator succeeds on its own descendant and itself; refuses sibling subagent.
@@ -25443,7 +25459,7 @@ test "runner coordination: handoff{} enforces role, ownership, ancestor, args an
         r_orch_sib.text,
     );
 
-    // Subagent role is refused on read-only handoff packet build.
+    // Subagent and reviewer roles are refused with the pinned role text.
     var subagent_coord: Coordination = undefined;
     try subagent_coord.open(gpa, io, clock.clock(), .{
         .project_db = db_path,

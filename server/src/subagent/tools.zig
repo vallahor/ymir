@@ -957,43 +957,9 @@ fn agent_dispatch(
             if (coordinator.control.agent_status_fn) |status_fn| {
                 return status_fn(coordinator.control.context, arena, stripped);
             }
-            return coordinator.agent_status(arena);
+            return .{ .text = "agent.status: not available in this server yet", .failed = true };
         },
     };
-}
-
-/// Read-only list of the caller's child subagent runs for `agent{action="status"}`.
-fn agent_status(coordinator: *Coordinator, arena: Allocator) CallError!Result {
-    const runs = db_module.run_load_children(
-        coordinator.db,
-        arena,
-        coordinator.caller.id,
-    ) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .text = "agent.status: could not load runs", .failed = true },
-        };
-    const Row = struct {
-        id: []const u8,
-        name: []const u8,
-        role: []const u8,
-        state: []const u8,
-    };
-    const rows = try arena.alloc(Row, runs.len);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    for (runs, rows, 0..) |run, *row, i| {
-        row.* = .{
-            .id = run.id,
-            .name = run.name,
-            .role = @tagName(run.role),
-            .state = @tagName(run.state),
-        };
-        if (i > 0) try out.writer.writeByte('\n');
-        try out.writer.print("{s} · {t} · {t}", .{ run.id, run.role, run.state });
-    }
-    const text = if (runs.len == 0) "no subagents" else out.written();
-    const details_json = try std.json.Stringify.valueAlloc(arena, .{ .runs = rows }, .{});
-    return .{ .text = text, .details_json = details_json };
 }
 
 /// The removed budget key a consult call gives, in the order the reference checks them;

@@ -4787,8 +4787,7 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         try testing.expect(cat.find("wait") != null);
     }
 
-    // Subagent, reviewer, specialist, consultant and oracle are refused agent starts at runtime,
-    // while read-only agent.status succeeds.
+    // Subagent, reviewer and specialist are refused agent starts at runtime.
     for ([_]run_module.Role{ .subagent, .reviewer, .specialist }) |role| {
         var rig: Rig = undefined;
         try rig.init();
@@ -4805,12 +4804,9 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
             "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
             sum.text,
         );
-        const status = try rig.go("local rows, txt = agent.status{}; return txt");
-        try testing.expect(!status.failed);
-        try testing.expectEqualStrings("no subagents", status.text);
     }
 
-    // Consultant and oracle keep exact main refusal texts on agent.oracle and allow agent.status.
+    // Consultant and oracle keep exact main refusal texts on agent.oracle.
     {
         var rig: Rig = undefined;
         try rig.init();
@@ -4822,9 +4818,6 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
             "consult: a consultant asks no consultant (no recursion)",
             c_oracle.text,
         );
-        const c_status = try rig.go("local rows, txt = agent.status{}; return txt");
-        try testing.expect(!c_status.failed);
-        try testing.expectEqualStrings("no subagents", c_status.text);
 
         rig.coordinator.caller.role = .oracle;
         rig.coordinator.caller.id = "yw_oracle";
@@ -4833,12 +4826,10 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
             "consult: an oracle only answers the subagents' calls",
             o_oracle.text,
         );
-        const o_status = try rig.go("local rows, txt = agent.status{}; return txt");
-        try testing.expect(!o_status.failed);
-        try testing.expectEqualStrings("no subagents", o_status.text);
     }
 
-    // Orchestrator keeps main's refusal bytes on agent.summarize and agent.orchestrator.
+    // Orchestrator keeps main's refusal bytes on agent.summarize and agent.orchestrator,
+    // and standalone Coordinator without agent_status_fn refuses agent.status cleanly.
     var orch_rig: Rig = undefined;
     try orch_rig.init();
     defer orch_rig.deinit();
@@ -4858,7 +4849,9 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         "agent.orchestrator: only main starts an orchestrator",
         orch_nested.text,
     );
-    const orch_status = try orch_rig.go("local rows, txt = agent.status{}; return txt");
-    try testing.expect(!orch_status.failed);
-    try testing.expectEqualStrings("no subagents", orch_status.text);
+    const no_hook = try orch_rig.go("return select(2, pcall(agent.status, {}))");
+    try testing.expectEqualStrings(
+        "agent.status: not available in this server yet",
+        no_hook.text,
+    );
 }

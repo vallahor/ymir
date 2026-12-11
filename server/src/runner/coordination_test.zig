@@ -305,7 +305,7 @@ test "runner coordination: agent.oracle refuses consultant recursion and empty q
     try testing.expectEqualStrings("consult: the question is empty", missing.text);
 }
 
-test "route: helper_call admits subagent_wait for every role and gates management verbs" {
+test "route: helper_call admits wait, list, agent.status and pins use_plan failure" {
     const gpa = testing.allocator;
     const stop: std.atomic.Value(bool) = .init(false);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -344,31 +344,70 @@ test "route: helper_call admits subagent_wait for every role and gates managemen
         );
         try testing.expect(!listed.failed);
         try testing.expectEqualStrings("No subagents match.", listed.text);
+
+        // Production agent.status path via Coordination.open (native_agent_status).
+        const status = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"status\"}",
+            &stop,
+            null,
+        );
+        try testing.expect(!status.failed);
+        try testing.expectEqualStrings("No subagents match.", status.text);
     }
 
-    // agent_call enforces route admission before use_plan on non-main callers with step/plan.
+    // Main-role agent.summarize and agent.orchestrator with step= keep "subagent failed: <err>"
+    // when use_plan fails; a non-starter role hits route refusal before use_plan runs.
     {
         var clock: clock_module.FakeClock = .{};
         var coordination: Coordination = undefined;
         try coordination.open(gpa, testing.io, clock.clock(), .{
             .project_db = ":memory:",
             .planner_db = ":memory:",
-            .caller = .{ .id = "yw_sub", .session = "s_plan", .cwd = "/p", .role = .subagent },
+            .caller = .{ .id = "sup:s_plan", .session = "s_plan", .cwd = "/p", .role = .main },
         });
         defer coordination.deinit();
+        try coordination.planner_db.exec("DROP TABLE plan");
         const helpers = coordination.helpers();
-        const res = try helpers.call(
+
+        const sum_err = try helpers.call(
             helpers.context,
             arena,
             .agent,
-            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1,\"plan\":999}",
+            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
             &stop,
             null,
         );
-        try testing.expect(res.failed);
+        try testing.expect(sum_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", sum_err.text);
+
+        const orch_err = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"orchestrator\",\"goal\":\"g\",\"accept\":[\"a\"],\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(orch_err.failed);
+        try testing.expectEqualStrings("subagent failed: Sqlite", orch_err.text);
+
+        coordination.coordinator.caller.role = .subagent;
+        coordination.coordinator.caller.id = "yw_sub";
+        const sub_res = try helpers.call(
+            helpers.context,
+            arena,
+            .agent,
+            "{\"action\":\"summarize\",\"of\":\"session\",\"step\":1}",
+            &stop,
+            null,
+        );
+        try testing.expect(sub_res.failed);
         try testing.expectEqualStrings(
             "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
-            res.text,
+            sub_res.text,
         );
     }
 }
