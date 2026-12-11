@@ -88,6 +88,10 @@ pub const PaintStats = struct {
     scroll_copies: u32 = 0,
     repaint_pixels: u64 = 0,
     fallback: bool = false,
+    /// How the frame reached the output: a window present, or a flush to the offscreen surface.
+    output: Output = .none,
+
+    pub const Output = enum { none, present, flush };
 };
 
 /// The highest density of an offscreen target.
@@ -669,9 +673,11 @@ pub const Renderer = struct {
             r.presents += 1;
             r.last_present_ms = r.now_ms();
             r.expose_pending = false;
+            r.last_paint.output = .present;
         } else {
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
+            r.last_paint.output = .flush;
         }
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
