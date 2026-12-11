@@ -1593,7 +1593,10 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         const source = &clay_commands.internal_array.?[index];
         if (try view.draw_marker(ctx, source)) continue;
         if (try Canvas.draw_marker(ctx, source)) continue;
-        const item = convert(ctx, source) orelse continue;
+        var item = convert(ctx, source) orelse continue;
+        if (item.kind == .scissor_start and item.data == .none) {
+            clip_floating_root(ctx, clay_commands.internal_array.?[index + 1 .. length], &item.box);
+        }
         if (ctx.shadows and item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
         {
@@ -1901,6 +1904,32 @@ fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
             const target = ctx.box_of(id) orelse return null;
             return .{ .offset_y = target.y - box.y, .height = target.height, .center = .middle };
         },
+    }
+}
+
+/// Clay clips a floating root to the box of its clip element alone, which can reach past an
+/// outer viewport (a bar attached to a box that the timeline cuts would paint over the status
+/// bar). Cut the scissor to the clips around that element too, as `target_of` does for hits.
+/// `rest` holds the commands after the scissor; the first with user data is in the root.
+fn clip_floating_root(ctx: *const Context, rest: []const clay.RenderCommand, box: *Rect) void {
+    assert(!ctx.in_frame);
+    const inside: Id = for (rest) |*next| {
+        if (next.command_type == .scissor_end) return;
+        const index = decode(next.user_data);
+        if (index != .none) break ctx.data.items[@backingInt(index)].id;
+    } else return;
+    var current = inside;
+    for (0..ctx.options.depth_max) |_| {
+        const decl = ctx.ids.getPtr(current) orelse return;
+        current = decl.clip_parent;
+        if (current == .none) return;
+        const ancestor = ctx.ids.getPtr(current) orelse return;
+        if (!ancestor.clip_x and !ancestor.clip_y) continue;
+        const target = ctx.target_of(current) orelse return;
+        if (!std.meta.eql(target.box, box.*)) continue;
+        const visible = target.clip orelse return;
+        box.* = visible;
+        return;
     }
 }
 

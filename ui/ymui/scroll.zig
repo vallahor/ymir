@@ -334,14 +334,12 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             };
             if (ctx.match(event, target, @src()) != .yes) continue;
             const down, const right = wheel_axes(wheel);
-            const has_right = std.math.isFinite(right) and right != 0;
-            const has_down = std.math.isFinite(down) and down != 0;
-            if (ctx.wheel_claimed_by_child(
-                event,
-                id,
-                if (has_down) down else 0,
-                if (has_right) right else 0,
-            )) continue;
+            // Chain each axis on its own: the sideways drift of a swipe over an inner box that
+            // can still move sideways must not keep the vertical part from this list.
+            const has_right = std.math.isFinite(right) and right != 0 and
+                !ctx.wheel_claimed_by_child(event, id, 0, right);
+            const has_down = std.math.isFinite(down) and down != 0 and
+                !ctx.wheel_claimed_by_child(event, id, down, 0);
             const can_down = has_down and
                 ((down < 0 and moved > 0) or (down > 0 and moved < max_offset));
             if (!can_down and !has_right) continue;
