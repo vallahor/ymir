@@ -923,8 +923,9 @@ test "codemode: a failed structured call raises its tool error; a structured bas
         \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
-    // The script printed before the read missed: the result is no error.
-    try testing.expect(!r.result.failed);
+    // The script printed before the read missed, but the statement that uses the missed value
+    // did not run: the result is an error.
+    try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
     try testing.expectEqual(2, r.result.nested.len);
@@ -7857,6 +7858,14 @@ test "codemode: a read miss among reads that printed is no error result; its tex
     // A stop is not a read miss.
     try r.go("text(read{path='a'})\nread{path='missing', fail=true}\nerror('stop')", r.opts());
     try testing.expect(r.result.failed);
+    // A statement that uses the missed value did not run: the script did less than it says.
+    try r.go(
+        "text(read{path='a'})\nlocal m = read{path='missing', fail=true}\n" ++
+            "assert(m ~= nil)\ntext('checked')",
+        r.opts(),
+    );
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(catalog_module.Unflagged.none, r.result.unflagged);
 }
 
 test "codemode: a table that a failed read statement passed to a call is not read after it" {
