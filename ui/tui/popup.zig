@@ -675,10 +675,23 @@ pub const CommandPopup = struct {
         skill,
         /// A value after a command name, such as `/mode ask`.
         argument,
+        /// A path of `x-ymir/files/find`, after `@`.
+        file,
+        /// A definition of `x-ymir/symbols/find`, after `@path:`.
+        symbol,
     };
 
-    /// What the popup lists: the commands, or the values of `/mode`.
-    pub const Listing = enum(u8) { commands, mode_values };
+    /// What the popup lists: the commands, the values of `/mode`, or the paths and the
+    /// definitions that the host finds for an `@` mention.
+    pub const Listing = enum(u8) { commands, mode_values, files, symbols };
+
+    /// A find call the mention in the editor needs.
+    pub const Find = struct {
+        listing: Listing,
+        /// Before the `:` of `@path:sym`; empty for a files find.
+        path: []const u8,
+        query: []const u8,
+    };
 
     const MODE_VALUES = client_file.status.SETTINGS[client_file.status.MODE_SETTING].values;
     const MODE_ENTRIES: [MODE_VALUES.len]Entry = entries: {
@@ -714,9 +727,18 @@ pub const CommandPopup = struct {
     builtins: [COMMANDS_COUNT]Entry = undefined,
     builtin_count: u8 = 0,
     remote: std.ArrayList(Entry) = .empty,
+    /// The paths or definitions the last find reply gave; their text is in `found_arena`.
+    found_arena: std.heap.ArenaAllocator,
+    found: std.ArrayList(Entry) = .empty,
     matches: std.ArrayList(Match) = .empty,
     open: bool = false,
     listing: Listing = .commands,
+    /// Where the `@` of the mention starts in the editor text.
+    mention_start: u32 = 0,
+    /// The mention the last find call asked for; its listing is `asked_listing`.
+    asked_bytes: [QUERY_BYTES_MAX]u8 = undefined,
+    asked_len: u16 = 0,
+    asked_listing: Listing = .commands,
     dismissed: bool = false,
     selected: u32 = 0,
     scroll: u32 = 0,
@@ -724,7 +746,7 @@ pub const CommandPopup = struct {
     query_len: u16 = 0,
 
     pub fn init(gpa: Allocator) CommandPopup {
-        var popup: CommandPopup = .{ .arena = .init(gpa) };
+        var popup: CommandPopup = .{ .arena = .init(gpa), .found_arena = .init(gpa) };
         popup.set_served(.full);
         return popup;
     }
@@ -754,6 +776,8 @@ pub const CommandPopup = struct {
         const gpa = popup.arena.child_allocator;
         popup.matches.deinit(gpa);
         popup.remote.deinit(gpa);
+        popup.found.deinit(gpa);
+        popup.found_arena.deinit();
         popup.arena.deinit();
         popup.* = undefined;
     }
@@ -767,19 +791,89 @@ pub const CommandPopup = struct {
         popup.selected = 0;
         popup.scroll = 0;
         popup.query_len = 0;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        popup.asked_len = 0;
+        popup.asked_listing = .commands;
     }
 
     pub fn total_count(popup: *const CommandPopup) u32 {
         return switch (popup.listing) {
             .commands => @intCast(popup.builtin_count + popup.remote.items.len),
             .mode_values => MODE_ENTRIES.len,
+            .files, .symbols => @intCast(popup.found.items.len),
         };
     }
 
     pub fn entry_at(popup: *const CommandPopup, index: u32) *const Entry {
-        if (popup.listing == .mode_values) return &MODE_ENTRIES[index];
+        switch (popup.listing) {
+            .commands => {},
+            .mode_values => return &MODE_ENTRIES[index],
+            .files, .symbols => return &popup.found.items[index],
+        }
         if (index < popup.builtin_count) return &popup.builtins[index];
         return &popup.remote.items[index - popup.builtin_count];
+    }
+
+    /// The find call the mention in the editor needs: none when the last call asked for it.
+    pub fn find_wanted(popup: *const CommandPopup) ?Find {
+        if (!popup.open) return null;
+        switch (popup.listing) {
+            .commands, .mode_values => return null,
+            .files, .symbols => {},
+        }
+        const mention = popup.query();
+        const asked = popup.asked_bytes[0..popup.asked_len];
+        if (popup.asked_listing == popup.listing and std.mem.eql(u8, asked, mention)) return null;
+        if (popup.listing == .files) return .{ .listing = .files, .path = "", .query = mention };
+        // A query cut at `QUERY_BYTES_MAX` may lose its `:`.
+        const colon = std.mem.findScalar(u8, mention, ':') orelse return null;
+        return .{ .listing = .symbols, .path = mention[0..colon], .query = mention[colon + 1 ..] };
+    }
+
+    /// The find call for the mention in the editor went.
+    pub fn mark_asked(popup: *CommandPopup) void {
+        @memcpy(popup.asked_bytes[0..popup.query_len], popup.query());
+        popup.asked_len = popup.query_len;
+        popup.asked_listing = popup.listing;
+    }
+
+    /// The paths of a files find reply, best first.
+    pub fn set_found_files(
+        popup: *CommandPopup,
+        result: wire.FilesFindResult,
+    ) Allocator.Error!void {
+        const gpa = popup.arena.child_allocator;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        const a = popup.found_arena.allocator();
+        for (result.paths[0..@min(result.paths.len, ENTRIES_MAX)]) |path| {
+            try popup.found.append(gpa, .{
+                .name = try a.dupe(u8, path),
+                .description = "",
+                .source = .file,
+            });
+        }
+        if (popup.open) try popup.rebuild_matches(popup.query());
+    }
+
+    /// The definitions of a symbols find reply, best first, each as `path:name`.
+    pub fn set_found_symbols(
+        popup: *CommandPopup,
+        result: wire.SymbolsFindResult,
+    ) Allocator.Error!void {
+        const gpa = popup.arena.child_allocator;
+        popup.found.clearRetainingCapacity();
+        _ = popup.found_arena.reset(.retain_capacity);
+        const a = popup.found_arena.allocator();
+        for (result.symbols[0..@min(result.symbols.len, ENTRIES_MAX)]) |symbol| {
+            try popup.found.append(gpa, .{
+                .name = try a.print("{s}:{s}", .{ symbol.path, symbol.name }),
+                .description = "",
+                .source = .symbol,
+            });
+        }
+        if (popup.open) try popup.rebuild_matches(popup.query());
     }
 
     /// A built-in name, listed or not, or a listed server command or skill.
@@ -850,20 +944,34 @@ pub const CommandPopup = struct {
         return popup.query_bytes[0..popup.query_len];
     }
 
-    /// What the popup lists for `editor_text`: a command name, or `/mode ` and a word.
-    fn listing_of(editor_text: []const u8) ?struct { Listing, []const u8 } {
-        if (editor_text.len == 0 or editor_text[0] != '/') return null;
+    /// What the popup lists for `editor_text`: a command name, `/mode ` and a word, or the
+    /// `@` mention that ends the text. The third value is where the listed word starts.
+    fn listing_of(editor_text: []const u8) ?struct { Listing, []const u8, u32 } {
+        if (editor_text.len == 0) return null;
+        if (editor_text[0] != '/') {
+            const start: u32 = if (std.mem.findLastAny(u8, editor_text, " \t\r\n")) |space|
+                @intCast(space + 1)
+            else
+                0;
+            const word = editor_text[start..];
+            if (word.len == 0 or word[0] != '@') return null;
+            const listing: Listing = if (std.mem.findScalar(u8, word, ':') != null)
+                .symbols
+            else
+                .files;
+            return .{ listing, word[1..], start };
+        }
         const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
-            return .{ .commands, editor_text[1..] };
+            return .{ .commands, editor_text[1..], 0 };
         if (Command.parse(editor_text[0..end]) != .mode) return null;
         if (editor_text[end] != ' ') return null;
         const word = editor_text[end + 1 ..];
         if (std.mem.findAny(u8, word, " \t\r\n") != null) return null;
-        return .{ .mode_values, word };
+        return .{ .mode_values, word, @intCast(end + 1) };
     }
 
     pub fn sync_editor(popup: *CommandPopup, editor_text: []const u8) Allocator.Error!void {
-        const listing, const q = listing_of(editor_text) orelse {
+        const listing, const q, const start = listing_of(editor_text) orelse {
             popup.open = false;
             popup.dismissed = false;
             popup.query_len = 0;
@@ -881,6 +989,7 @@ pub const CommandPopup = struct {
             !std.mem.eql(u8, capped, popup.query());
         popup.open = true;
         popup.listing = listing;
+        popup.mention_start = start;
         if (changed) {
             @memcpy(popup.query_bytes[0..capped_len], capped);
             popup.query_len = capped_len;
@@ -966,10 +1075,15 @@ pub const CommandPopup = struct {
     /// ASCII case-insensitive fuzzy ranker over command name (preferred) and description.
     pub fn fuzzy_score(entry: *const Entry, q: []const u8) ?i32 {
         if (q.len == 0) return 0;
-        // A value matches by its start: `/mode a` lists `ask` and `auto`.
-        if (entry.source == .argument) {
-            const value = entry.name[std.mem.findScalar(u8, entry.name, ' ').? + 1 ..];
-            return if (starts_with_ascii_ci(value, q)) 0 else null;
+        switch (entry.source) {
+            .builtin, .server, .skill => {},
+            // A value matches by its start: `/mode a` lists `ask` and `auto`.
+            .argument => {
+                const value = entry.name[std.mem.findScalar(u8, entry.name, ' ').? + 1 ..];
+                return if (starts_with_ascii_ci(value, q)) 0 else null;
+            },
+            // The host found and ranked them for this query.
+            .file, .symbol => return 0,
         }
         const candidate = if (entry.name.len > 0 and entry.name[0] == '/')
             entry.name[1..]

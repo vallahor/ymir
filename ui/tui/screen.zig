@@ -1971,7 +1971,12 @@ fn layout_command_popup(
     const total = cmd.match_count();
     const dim_bg: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
     if (total == 0) {
-        try lines.put("  No matching commands", dim_bg, false);
+        const none: []const u8 = switch (cmd.listing) {
+            .commands, .mode_values => "  No matching commands",
+            .files => "  No matching files",
+            .symbols => "  No matching definitions",
+        };
+        try lines.put(none, dim_bg, false);
         try lines.fill_row(bg);
         return;
     }

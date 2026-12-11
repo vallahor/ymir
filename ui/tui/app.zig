@@ -24,12 +24,14 @@ const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "
 /// The session that the launch opens: until it loads, its failure ends the program.
 pub const StartState = enum { opening, open, failed };
 
-/// A call `open` starts and the frames do not wait for.
+/// A call the frames do not wait for: the ones `open` starts, and the finds of an `@` mention.
 const LoadStep = enum {
     subscribe,
     session_read,
     settings,
     commands,
+    files_find,
+    symbols_find,
 
     fn method(comptime step: LoadStep) wire.Method {
         return switch (step) {
@@ -37,9 +39,14 @@ const LoadStep = enum {
             .session_read => .@"session/read",
             .settings => .@"settings/read",
             .commands => .@"commands/list",
+            .files_find => .@"x-ymir/files/find",
+            .symbols_find => .@"x-ymir/symbols/find",
         };
     }
 };
+
+/// The longest item id of a `!` command that Esc can interrupt.
+const COMMAND_ITEM_BYTES_MAX = 128;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
 const TOOLS_MODE = status_file.setting_index("tools_mode").?;
@@ -247,8 +254,11 @@ tools_expanded: bool = false,
 thinking_shown: bool = false,
 /// The load of the session that the launch opened.
 start_state: StartState = .open,
-/// The ids of the `open` calls whose replies did not come yet.
+/// The ids of the calls whose replies did not come yet.
 loading: std.enums.EnumArray(LoadStep, ?i64) = .initFill(null),
+/// The item of the last `!` command: Esc interrupts it while it runs.
+command_item_bytes: [COMMAND_ITEM_BYTES_MAX]u8 = undefined,
+command_item_len: u8 = 0,
 /// The allocator of the open request copies.
 gpa: Allocator,
 requests: [OPEN_REQUESTS_MAX]OpenRequest = undefined,
@@ -528,6 +538,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.page_offset = 0;
         app.session_serial +%= 1;
         app.set_notice("");
+        app.command_item_len = 0;
         app.workflow_len = 0;
         app.workflow_session_len = 0;
         app.editor = .{};
@@ -632,8 +643,56 @@ fn poll_step(
         },
         .settings => app.take_settings(result.settings),
         .commands => try app.command_popup.set_remote(result),
+        .files_find => try app.command_popup.set_found_files(result),
+        .symbols_find => try app.command_popup.set_found_symbols(result),
     }
     return true;
+}
+
+/// Asks the host for the paths or definitions of the `@` mention that ends the prompt.
+fn find_mentions(app: *App, client: *Client) Error!void {
+    if (app.session_len == 0) return;
+    const find = app.command_popup.find_wanted() orelse return;
+    switch (find.listing) {
+        .commands, .mode_values => unreachable,
+        .files => {
+            if (!client.serves(.@"x-ymir/files/find")) return;
+            if (app.loading.get(.files_find)) |id| client.cancel_async_id(id);
+            app.loading.set(.files_find, try client.begin_async(
+                .files_find,
+                .@"x-ymir/files/find",
+                .{ .session = app.session(), .query = find.query },
+                .{},
+            ));
+        },
+        .symbols => {
+            if (!client.serves(.@"x-ymir/symbols/find")) return;
+            if (app.loading.get(.symbols_find)) |id| client.cancel_async_id(id);
+            app.loading.set(.symbols_find, try client.begin_async(
+                .symbols_find,
+                .@"x-ymir/symbols/find",
+                .{
+                    .session = app.session(),
+                    .path = if (find.path.len > 0) find.path else null,
+                    .query = find.query,
+                },
+                .{},
+            ));
+        },
+    }
+    app.command_popup.mark_asked();
+}
+
+/// The item of the last `!` command while it runs.
+fn running_command(app: *const App) ?[]const u8 {
+    const item = app.command_item_bytes[0..app.command_item_len];
+    if (item.len == 0) return null;
+    // Before its first event the command runs too.
+    const index = app.timeline.find(item) orelse return item;
+    return switch (app.timeline.row(index).state) {
+        .pending, .running => item,
+        .completed, .failed => null,
+    };
 }
 
 /// The session the launch opened loaded, or failed to: a failure ends the program.
@@ -1110,6 +1169,17 @@ fn typed_command(prompt: []const u8) ?Typed {
     return .{ .command = command, .argument = argument };
 }
 
+/// A `!cmd` (output in the context) or `!!cmd` (output out of it) prompt.
+const ShellCommand = struct { command: []const u8, exclude: bool };
+
+fn shell_command(prompt: []const u8) ?ShellCommand {
+    if (prompt.len == 0 or prompt[0] != '!') return null;
+    const exclude = prompt.len > 1 and prompt[1] == '!';
+    const command = std.mem.trim(u8, prompt[if (exclude) 2 else 1..], " \t\r\n");
+    if (command.len == 0) return null;
+    return .{ .command = command, .exclude = exclude };
+}
+
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
 fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!InputOutcome {
     const prompt = try app.pastes.expand(arena, app.editor.text());
@@ -1119,6 +1189,18 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     if (typed_command(trimmed)) |typed| {
         outcome = try app.run_command(client, arena, typed.command, typed.argument);
         if (outcome == .quit) return .quit;
+    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
+        if (app.session_len == 0) try app.create(client, arena);
+        const started = try client.call(arena, .@"command/exec", .{
+            .session = app.session(),
+            .command = shell.command,
+            .exclude = shell.exclude,
+        });
+        app.command_item_len = 0;
+        if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
+            @memcpy(app.command_item_bytes[0..started.item.len], started.item);
+            app.command_item_len = @intCast(started.item.len);
+        }
     } else if (std.mem.startsWith(u8, trimmed, "/skill:") and client.serves(.@"skills/set")) {
         const skill_name = std.mem.trim(u8, trimmed["/skill:".len..], " \t");
         if (skill_name.len > 0) {
@@ -1456,6 +1538,7 @@ pub fn input(
             {
                 try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
+                try app.find_mentions(client);
             }
             return .stay;
         },
@@ -1519,14 +1602,19 @@ pub fn input(
                 return .stay;
             },
             .tab => {
-                if (app.command_popup.selected_entry()) |entry| try app.complete_command(entry);
+                if (app.command_popup.selected_entry()) |entry| {
+                    try app.complete_command(arena, entry);
+                }
                 return .stay;
             },
             .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
+                    const source = entry.source;
                     const argument = entry_argument(entry);
-                    try app.complete_command(entry);
-                    // A command that needs its argument waits for it in the editor.
+                    try app.complete_command(arena, entry);
+                    // A mention stays in the prompt; a command that needs its argument waits
+                    // for it in the editor.
+                    if (source == .file or source == .symbol) return .stay;
                     if (argument == .required) return .stay;
                     return app.submit(client, arena, .steer);
                 }
@@ -1553,7 +1641,14 @@ pub fn input(
         return .stay;
     }
     if (key.code == .escape) {
-        if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        if (app.running_command()) |item| {
+            _ = try client.call(arena, .@"command/interrupt", .{
+                .session = app.session(),
+                .item = item,
+            });
+        } else if (app.busy) {
+            _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        }
         return .stay;
     }
     const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
@@ -1587,6 +1682,8 @@ pub fn input(
         else => {},
     }
     try app.command_popup.sync_editor(app.editor.text());
+    // Keys that follow in the same read change the mention again: ask after the last one.
+    if (batch == .last) try app.find_mentions(client);
     return .stay;
 }
 
@@ -1597,8 +1694,22 @@ fn entry_argument(entry: *const popup.CommandPopup.Entry) Command.Argument {
 }
 
 /// Puts the name of a popup entry in the editor. A command that takes text gets a space,
-/// and the popup lists its values.
-fn complete_command(app: *App, entry: *const popup.CommandPopup.Entry) Error!void {
+/// and the popup lists its values. A path or a definition takes the place of its mention.
+fn complete_command(
+    app: *App,
+    arena: Allocator,
+    entry: *const popup.CommandPopup.Entry,
+) Error!void {
+    switch (entry.source) {
+        .builtin, .server, .skill, .argument => {},
+        .file, .symbol => {
+            const before = app.editor.text()[0..app.command_popup.mention_start];
+            const mention = try std.mem.concat(arena, u8, &.{ before, "@", entry.name, " " });
+            if (!app.editor.replace(mention)) app.set_notice("The prompt is too long");
+            app.command_popup.close();
+            return app.command_popup.sync_editor(app.editor.text());
+        },
+    }
     const argument = entry_argument(entry);
     _ = app.editor.replace(entry.name);
     if (argument == .none) return app.command_popup.dismiss();

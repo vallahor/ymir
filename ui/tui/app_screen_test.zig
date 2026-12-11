@@ -3653,3 +3653,115 @@ test "tui slash: 80x24 /mode a lists ask and auto; Tab, Enter write the mode" {
     try expect_prompt(&rig, "");
     try rig.quit();
 }
+
+const MENTION_METHODS =
+    ",\"command/exec\",\"command/interrupt\",\"x-ymir/files/find\",\"x-ymir/symbols/find\"";
+const MENTION_FILES =
+    "{\"paths\":[\"ui/tui/main.zig\",\"ui/print_main.zig\"],\"backend\":\"builtin\"}";
+const MENTION_SYMBOLS =
+    "{\"symbols\":[{\"path\":\"ui/tui/main.zig\",\"name\":\"app_loop\",\"kind\":\"function\"," ++
+    "\"line\":438}],\"state\":\"ready\"}";
+/// The popup rows of `@main`: the paths of `x-ymir/files/find`, in its order.
+const MENTION_FILES_GRID =
+    "> ui/tui/main.zig\n" ++
+    "  ui/print_main.zig\n";
+const MENTION_SYMBOL_GRID = "> ui/tui/main.zig:app_loop\n";
+const MENTION_FORBIDDEN = "only the local owner runs commands";
+
+fn mention_event(
+    comptime seq: []const u8,
+    comptime kind: []const u8,
+    comptime data: []const u8,
+) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+        REQUEST_SESSION ++ "\",\"seq\":" ++ seq ++ ",\"type\":\"" ++ kind ++ "\",\"data\":" ++
+        data ++ "}}\n";
+}
+
+/// Answers the find calls of `method` until the one for `query` comes; returns its params.
+fn answer_find(
+    rig: *RequestRig,
+    method: wire.Method,
+    query: []const u8,
+    result: []const u8,
+) !std.json.ObjectMap {
+    const arena = rig.arena_state.allocator();
+    for (0..16) |_| {
+        const call = try request(rig.peer, arena, method);
+        try respond(rig.peer, call.id, result);
+        const params = call.params.object;
+        const asked = params.get("query") orelse continue;
+        if (std.mem.eql(u8, asked.string, query)) return params;
+    }
+    return error.FindNotSeen;
+}
+
+test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !! forbidden" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .methods = MENTION_METHODS });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // `@main` lists the paths of `x-ymir/files/find`; Enter puts the chosen one in the prompt.
+    try write_all(master, "@main");
+    const files = try answer_find(&rig, .@"x-ymir/files/find", "main", MENTION_FILES);
+    try testing.expectEqualStrings(REQUEST_SESSION, files.get("session").?.string);
+    try rig.wait_for("print_main.zig");
+    const first = vt_find_ascii(&rig.screen.terminal, "ui/tui/main.zig") orelse
+        return error.RowNotSeen;
+    try testing.expectEqualStrings(MENTION_FILES_GRID, try rig.card_rows(first.y, first.y + 1));
+    try write_all(master, "\r");
+    try expect_prompt(&rig, "@ui/tui/main.zig");
+    try rig.wait_gone("print_main.zig");
+
+    // `@path:sym` asks `x-ymir/symbols/find` in that path; Tab puts the symbol in the prompt.
+    try write_all(master, "\x15@ui/tui/main.zig:app_lo");
+    const symbols = try answer_find(&rig, .@"x-ymir/symbols/find", "app_lo", MENTION_SYMBOLS);
+    try testing.expectEqualStrings("ui/tui/main.zig", symbols.get("path").?.string);
+    try rig.wait_for("main.zig:app_loop");
+    try testing.expectEqualStrings(MENTION_SYMBOL_GRID, try row_of(&rig, "main.zig:app_loop"));
+    try write_all(master, "\t");
+    try expect_prompt(&rig, "@ui/tui/main.zig:app_loop");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+
+    // `!echo hi` runs through `command/exec` with its output in the context; it streams into a
+    // command card, and Esc sends `command/interrupt` for its item.
+    try write_all(master, "!echo hi\r");
+    const exec = try request(rig.peer, arena, .@"command/exec");
+    try testing.expectEqualStrings("echo hi", exec.params.object.get("command").?.string);
+    try testing.expectEqual(false, exec.params.object.get("exclude").?.bool);
+    try respond(rig.peer, exec.id, "{\"item\":\"c1\",\"seq\":3}");
+    try expect_prompt(&rig, "");
+    try send(rig.peer, mention_event("3", "item.started", "{\"id\":\"c1\",\"kind\":\"command\"," ++
+        "\"status\":\"running\",\"data\":{\"command\":\"echo hi\"}}"));
+    try send(rig.peer, mention_event("4", "item.delta", "{\"item\":\"c1\",\"field\":\"output\"," ++
+        "\"offset\":0,\"text\":\"hi from the shell\"}"));
+    try rig.wait_for("hi from the shell");
+    try testing.expect(vt_find_ascii(&rig.screen.terminal, "echo hi") != null);
+    try write_all(master, "\x1b");
+    const stop = try request(rig.peer, arena, .@"command/interrupt");
+    try testing.expectEqualStrings("c1", stop.params.object.get("item").?.string);
+    try respond(rig.peer, stop.id, "{\"seq\":5}");
+    try send(rig.peer, mention_event("5", "item.completed", "{\"id\":\"c1\"," ++
+        "\"kind\":\"command\"," ++
+        "\"status\":\"failed\",\"data\":{\"command\":\"echo hi\"," ++
+        "\"output\":\"hi from the shell\",\"exit\":130}}"));
+    try rig.wait_for("exit 130");
+
+    // `!!ls` keeps its output out of the context; a forbidden reply shows as a notice.
+    try write_all(master, "!!ls\r");
+    const hidden = try request(rig.peer, arena, .@"command/exec");
+    try testing.expectEqualStrings("ls", hidden.params.object.get("command").?.string);
+    try testing.expectEqual(true, hidden.params.object.get("exclude").?.bool);
+    try respond_error(rig.peer, hidden.id, "forbidden", MENTION_FORBIDDEN);
+    try rig.wait_for(MENTION_FORBIDDEN);
+    // The refused command stays in the prompt.
+    try expect_prompt(&rig, "!!ls");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
+    try rig.quit();
+}
