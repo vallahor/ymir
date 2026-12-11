@@ -48,6 +48,7 @@ const frame = @import("../wire/frame.zig");
 const wire_ids = @import("../wire/ids.zig");
 const protocol = @import("../wire/protocol.zig");
 const subagent_actor = @import("../subagent/actor.zig");
+const envelope = @import("../wire/envelope.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const Loop = @import("../loop/loop.zig");
@@ -5415,16 +5416,190 @@ const PinKv = struct {
     }
 };
 
-fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) !void {
+pub const DrainError = std.mem.Allocator.Error || codec.EncodeError;
+
+const DrainFailure = struct {
+    kind: errors.ErrorKind,
+    text: []const u8,
+};
+
+fn report_drain_error(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    err_name: []const u8,
+    failure: DrainFailure,
+    out: *std.Io.Writer,
+) DrainError!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    switch (try envelope.parse(line, arena_state.allocator())) {
+        .message => |message| switch (message.kind) {
+            .request => {
+                std.log.warn("runner: request {s} (id {s}) failed: {s}", .{
+                    message.method,
+                    message.id.json,
+                    err_name,
+                });
+                try event.write_error(out, message.id, errors.rpc_error(
+                    failure.kind,
+                    failure.text,
+                ));
+                try out.writeByte('\n');
+            },
+            .notification => std.log.warn("runner: notification {s} failed: {s}", .{
+                message.method,
+                err_name,
+            }),
+            .reply => std.log.warn("runner: reply (id {s}) failed: {s}", .{
+                if (message.id.json.len > 0) message.id.json else "null",
+                err_name,
+            }),
+        },
+        .failure => std.log.warn("runner: wire line failed: {s}", .{err_name}),
+    }
+}
+
+pub fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) DrainError!void {
     // Each `next` consumes bytes of the buffer, so its length bounds the passes.
     var pass: usize = 0;
     while (pass <= reader.buffer.len) : (pass += 1) {
         const next = reader.next();
         switch (next.status) {
             .more => return,
-            .line => runner.handle_line(next.line) catch |err| switch (err) {
-                error.OutOfMemory, error.WriteFailed => return err,
-                else => {},
+            .line => runner.handle_line(next.line) catch |err| {
+                // Explicit switch (no else) so every new handle_line error must be mapped.
+                const failure: DrainFailure = switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.WriteFailed => return error.WriteFailed,
+                    error.Store => .{
+                        .kind = .internal,
+                        .text = "session store write failed (Store)",
+                    },
+                    error.Sqlite => .{ .kind = .internal, .text = "database error (Sqlite)" },
+                    error.Busy => .{ .kind = .internal, .text = "database is busy (Busy)" },
+                    error.Locked => .{ .kind = .internal, .text = "database is locked (Locked)" },
+                    error.NoMemory => .{
+                        .kind = .internal,
+                        .text = "database out of memory (NoMemory)",
+                    },
+                    error.ReadOnly => .{
+                        .kind = .internal,
+                        .text = "database is read-only (ReadOnly)",
+                    },
+                    error.Interrupted => .{
+                        .kind = .internal,
+                        .text = "database operation interrupted (Interrupted)",
+                    },
+                    error.IoFailed => .{
+                        .kind = .internal,
+                        .text = "database I/O failed (IoFailed)",
+                    },
+                    error.Corrupt => .{
+                        .kind = .internal,
+                        .text = "database is corrupt (Corrupt)",
+                    },
+                    error.Full => .{
+                        .kind = .internal,
+                        .text = "database or disk is full (Full)",
+                    },
+                    error.CantOpen => .{
+                        .kind = .internal,
+                        .text = "database cannot be opened (CantOpen)",
+                    },
+                    error.Constraint => .{
+                        .kind = .internal,
+                        .text = "database constraint failed (Constraint)",
+                    },
+                    error.Mismatch => .{
+                        .kind = .internal,
+                        .text = "database type mismatch (Mismatch)",
+                    },
+                    error.Misuse => .{
+                        .kind = .internal,
+                        .text = "database misuse (Misuse)",
+                    },
+                    error.Range => .{
+                        .kind = .internal,
+                        .text = "database parameter out of range (Range)",
+                    },
+                    error.NotADatabase => .{
+                        .kind = .internal,
+                        .text = "file is not a database (NotADatabase)",
+                    },
+                    error.TooBig => .{
+                        .kind = .internal,
+                        .text = "database value too big (TooBig)",
+                    },
+                    error.Authorization => .{
+                        .kind = .internal,
+                        .text = "database authorization denied (Authorization)",
+                    },
+                    error.ExtraStatement => .{
+                        .kind = .internal,
+                        .text = "database extra SQL statement (ExtraStatement)",
+                    },
+                    error.VersionNewer => .{
+                        .kind = .internal,
+                        .text = "store schema is newer than this server (VersionNewer)",
+                    },
+                    error.VersionOlder => .{
+                        .kind = .internal,
+                        .text = "store schema is older than this server (VersionOlder)",
+                    },
+                    error.ObjectMismatch => .{
+                        .kind = .internal,
+                        .text = "store schema mismatch (ObjectMismatch)",
+                    },
+                    error.BadRow => .{
+                        .kind = .internal,
+                        .text = "store row is invalid (BadRow)",
+                    },
+                    error.CatalogFull => .{
+                        .kind = .internal,
+                        .text = "skill catalog is full (CatalogFull)",
+                    },
+                    error.TooDeep => .{
+                        .kind = .internal,
+                        .text = "response JSON exceeds maximum depth (TooDeep)",
+                    },
+                    error.NonFiniteFloat => .{
+                        .kind = .internal,
+                        .text = "response contains a non-finite float (NonFiniteFloat)",
+                    },
+                    error.PathTooLong => .{
+                        .kind = .invalid_params,
+                        .text = "path is too long (PathTooLong)",
+                    },
+                    error.TooManyComponents => .{
+                        .kind = .invalid_params,
+                        .text = "path has too many components (TooManyComponents)",
+                    },
+                    error.NotAbsolute => .{
+                        .kind = .invalid_params,
+                        .text = "path must be absolute (NotAbsolute)",
+                    },
+                    error.BadName => .{
+                        .kind = .invalid_params,
+                        .text = "path name is invalid (BadName)",
+                    },
+                    error.NoHome => .{
+                        .kind = .internal,
+                        .text = "home folder is not set (NoHome)",
+                    },
+                    error.NoLocalAppData => .{
+                        .kind = .internal,
+                        .text = "local app data folder is not set (NoLocalAppData)",
+                    },
+                    error.RealUserStateInTest => .{
+                        .kind = .internal,
+                        .text = "test attempted to use real user state (RealUserStateInTest)",
+                    },
+                    error.Canceled => .{
+                        .kind = .internal,
+                        .text = "request I/O was canceled (Canceled)",
+                    },
+                };
+                try report_drain_error(runner.gpa, next.line, @errorName(err), failure, out);
             },
             .too_long => {
                 try event.write_error(out, .{ .json = "null" }, errors.rpc_error(

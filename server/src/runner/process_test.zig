@@ -3,6 +3,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("process.zig");
+const Runner = @import("runner.zig");
+const FakeAgent = @import("agent.zig").FakeAgent;
+const envelope = @import("../wire/envelope.zig");
+const errors = @import("../wire/errors.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const safe_root = @import("safe_root");
@@ -1221,4 +1225,98 @@ test "runner process: --run query, lessons and db work without a host" {
     try driver.read("\"type\":\"turn.completed\"");
     try driver.expect_result(arena, "src/sample.zig|greet_runner");
     try driver.close();
+}
+
+test "runner process: drain replies with an error on failing requests and logs notifications" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1767323100000 };
+    var fake: FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_drain",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+
+    // Make session.db read-only so real write paths fail with Store and ReadOnly.
+    try runner.writer.db.exec("PRAGMA query_only = ON");
+    defer runner.writer.db.exec("PRAGMA query_only = OFF") catch |err| {
+        std.log.warn("test cleanup: query_only reset failed: {t}", .{err});
+    };
+
+    var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
+    defer reader.deinit(gpa);
+
+    const find_reply = struct {
+        fn call(alloc: std.mem.Allocator, raw: []const u8, id_json: []const u8) !?errors.RpcError {
+            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                const parsed = try envelope.parse(line, alloc);
+                if (parsed != .message) continue;
+                const msg = parsed.message;
+                if (msg.kind == .reply and std.mem.eql(u8, msg.id.json, id_json)) {
+                    return msg.@"error";
+                }
+            }
+            return null;
+        }
+    }.call;
+
+    // 1. Failing turn/start request (Store) gets a wire error reply with its integer id.
+    const turn_req =
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_drain\",\"input\":{\"text\":\"hello\"}}}\n";
+    _ = try reader.feed(gpa, turn_req);
+    try process.drain(&runner, &reader, &out.writer);
+
+    const turn_err = (try find_reply(arena, out.written(), "42")) orelse
+        return error.MissingTurnStartErrorReply;
+    try testing.expectEqual(@as(i64, errors.ErrorKind.internal.code()), turn_err.code);
+    try testing.expectEqual(errors.ErrorKind.internal, turn_err.data.?.kind);
+    try testing.expect(std.mem.find(u8, turn_err.message, "Store") != null);
+
+    // 2. Failing session/update request (ReadOnly) gets a wire error reply with its string id.
+    out.clearRetainingCapacity();
+    const update_req =
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"session/update\"," ++
+        "\"params\":{\"session\":\"s_drain\",\"title\":\"renamed\"}}\n";
+    _ = try reader.feed(gpa, update_req);
+    try process.drain(&runner, &reader, &out.writer);
+
+    const update_err = (try find_reply(arena, out.written(), "\"req-9\"")) orelse
+        return error.MissingUpdateErrorReply;
+    try testing.expectEqual(@as(i64, errors.ErrorKind.internal.code()), update_err.code);
+    try testing.expectEqual(errors.ErrorKind.internal, update_err.data.?.kind);
+    try testing.expect(std.mem.find(u8, update_err.message, "ReadOnly") != null);
+
+    // 3. Failing notification (no id) writes no wire error reply.
+    out.clearRetainingCapacity();
+    const note_line =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"host/subagent.updated\"," ++
+        "\"params\":{\"data\":{\"session\":\"yw_1\",\"state\":\"running\"}}}\n";
+    _ = try reader.feed(gpa, note_line);
+    try process.drain(&runner, &reader, &out.writer);
+
+    var note_lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    while (note_lines.next()) |line| {
+        const parsed = try envelope.parse(line, arena);
+        try testing.expect(parsed == .message);
+        try testing.expect(parsed.message.kind != .reply);
+    }
 }
