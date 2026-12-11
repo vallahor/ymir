@@ -159,7 +159,7 @@ fn open(
     const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, bytes, options);
     try app.load_current(arena, id, &snapshot, .existing);
     // The reset of main.zig `app_loop` after each frame.
-    _ = frame_arena.reset(.retain_capacity);
+    _ = frame_arena.reset(.{ .retain_with_limit = gui.memory_limits.FRAME_ARENA_KEPT_BYTES });
 }
 
 /// User prompts and long agent answers with paragraphs, a list and a code fence.

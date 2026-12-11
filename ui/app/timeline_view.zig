@@ -125,6 +125,13 @@ pub const CODE_PARTS_MAX: u32 = 64;
 /// The inline parts of one markdown line; the rest of the line is one plain part. A line is a
 /// whole paragraph, and a long answer has hundreds of code and bold spans in one.
 pub const INLINE_SPANS_MAX: u32 = 1024;
+/// The laid-out lines a session switch keeps for the next session; past it the switch frees
+/// them, so a large session left for a small one does not stay resident. A line is about
+/// 44 bytes: 16 Ki lines (about 700 KiB) hold a few hundred answers; a larger session grows
+/// the list again as it lays out.
+pub const VIEW_LINES_KEPT: u32 = 16 * 1024;
+/// The per-row entries (`rows`, `line_starts`) a session switch keeps for the next session.
+pub const VIEW_ROWS_KEPT: u32 = 1024;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
 /// Visible rows laid out above and below the viewport on a width change or scroll into stale rows.
@@ -1436,6 +1443,16 @@ pub const View = struct {
         view.older_retry_delay_ms = 0;
         view.older_retry_at_ms = null;
         view.older_retries = 0;
+    }
+
+    /// Frees the laid-out lines past what a session switch keeps. Call it after `reset`: the
+    /// lists are empty then.
+    pub fn release_lines(view: *View, gpa: Allocator) void {
+        assert(view.cached.items.len == 0);
+        assert(view.rows.items.len == 0);
+        if (view.cached.capacity > VIEW_LINES_KEPT) view.cached.clearAndFree(gpa);
+        if (view.rows.capacity > VIEW_ROWS_KEPT) view.rows.clearAndFree(gpa);
+        if (view.line_starts.capacity > VIEW_ROWS_KEPT) view.line_starts.clearAndFree(gpa);
     }
 
     /// Drops the cached lines: each row lays out again.

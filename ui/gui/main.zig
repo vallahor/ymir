@@ -969,7 +969,9 @@ fn app_loop(
         if (app.quit_dialog.phase == .pausing and
             app.quit_dialog.stop_settled(renderer.now_ms(), ymir_app.QuitDialog.QUIT_STOP_MAX_MS))
             break;
-        defer _ = arena_state.reset(.retain_capacity);
+        defer _ = arena_state.reset(.{
+            .retain_with_limit = gui.memory_limits.FRAME_ARENA_KEPT_BYTES,
+        });
         const arena = arena_state.allocator();
         if (renderer.take_picked_folder()) |path| {
             if (picking_plugin) {

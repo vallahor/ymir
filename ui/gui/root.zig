@@ -14,6 +14,7 @@ pub const window = @import("window.zig");
 pub const png = @import("png.zig");
 pub const frame_diff = @import("frame_diff.zig");
 pub const frame_stats = @import("frame_stats.zig");
+pub const memory_limits = @import("memory_limits.zig");
 pub const settings = @import("settings.zig");
 pub const headless = @import("headless.zig");
 pub const headless_agent = @import("headless_agent.zig");
