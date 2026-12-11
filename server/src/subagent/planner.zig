@@ -792,6 +792,58 @@ pub fn set_step(
     return .{ .ok = changed };
 }
 
+/// Closes step `step_n` of plan `plan_id` to terminal `state` (`.done` or `.skipped`), passing
+/// any criteria on `.done` and keeping the plan and step rows when the last step ends.
+/// Idempotent: returns `.ok` without writing when the plan or step is missing or already ended.
+pub fn close_step(
+    db: Db,
+    arena: std.mem.Allocator,
+    plan_id: i64,
+    step_n: u32,
+    state: StepState,
+    checker: []const u8,
+    note: []const u8,
+    now_ms: i64,
+) Error!Result(Changed) {
+    assert(ended(state));
+    if (plan_id == 0 or step_n == 0) return .{ .ok = .{ .state = state } };
+    const found = (try load(db, arena, plan_id)) orelse return .{ .ok = .{ .state = state } };
+    if (found.state != .open or step_n > found.steps.len) return .{ .ok = .{ .state = state } };
+    const step = found.steps[step_n - 1];
+    if (ended(step.state)) return .{ .ok = .{ .state = step.state } };
+    const checks = if (state == .done and step.criteria.len > 0) blk: {
+        const list = try arena.alloc(Check, step.criteria.len);
+        for (list, 1..) |*check, k| check.* = .{ .k = @intCast(k), .pass = true, .note = note };
+        break :blk list;
+    } else &.{};
+    return set_step(db, arena, plan_id, step_n, .{
+        .state = state,
+        .checks = checks,
+        .checker = checker,
+        .owner = true,
+        .keep_on_end = true,
+    }, now_ms);
+}
+
+/// Picks the open, unowned step number (1-based) in `plan` for a workflow stage with ordinal
+/// `stage_index` and `kind`; returns 0 when no open unowned step remains.
+pub fn pick_stage_step(plan: *const Plan, stage_index: u32, kind: TaskKind) u32 {
+    if (plan.state != .open) return 0;
+    if (stage_index >= 1 and stage_index <= plan.steps.len) {
+        const s = plan.steps[stage_index - 1];
+        if (!ended(s.state) and s.who.len == 0 and (s.kind == null or s.kind.? == kind)) {
+            return s.n;
+        }
+    }
+    for (plan.steps) |s| {
+        if (!ended(s.state) and s.who.len == 0 and s.kind == kind) return s.n;
+    }
+    for (plan.steps) |s| {
+        if (!ended(s.state) and s.who.len == 0) return s.n;
+    }
+    return 0;
+}
+
 /// A brief as a step keeps it: trimmed, at most BRIEF_LINES lines and BRIEF_BYTES_MAX bytes
 /// (cut at a character, then "…").
 pub fn clip_brief(arena: std.mem.Allocator, brief: []const u8) error{OutOfMemory}![]const u8 {

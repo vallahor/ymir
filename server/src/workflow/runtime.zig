@@ -10,13 +10,16 @@ const sqlite = @import("../store/sqlite.zig");
 const provider_types = @import("../providers/types.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
 const run_module = @import("../subagent/run.zig");
+const lua_ast = @import("../lua/ast.zig");
 const lua_engine = @import("../lua/engine.zig");
 const lua_eval = @import("../lua/eval.zig");
 const lua_host = @import("../lua/host.zig");
 const lua_json = @import("../lua/json.zig");
 const lua_lib = @import("../lua/lib.zig");
+const lua_parser = @import("../lua/parser.zig");
 const lua_value = @import("../lua/value.zig");
 const journal = @import("journal.zig");
+const planner_steps_max = @import("../subagent/planner.zig").PLAN_STEPS_MAX;
 
 const Eval = lua_eval.Eval;
 const Value = lua_value.Value;
@@ -38,6 +41,8 @@ pub const ChildSpec = struct {
     args_json: []const u8 = "",
     task: []const u8,
     kind: run_module.TaskKind = .code,
+    /// 1-based ordinal of this `subagent.start` stage in the workflow (0: unknown).
+    stage_index: u32 = 0,
     name: []const u8 = "",
     model: []const u8 = "",
     effort: ?provider_types.Effort = null,
@@ -158,6 +163,8 @@ pub const DeliverError = journal.Error || error{
 
 pub const InlineStage = struct {
     step_seq: u32,
+    /// 1-based ordinal of this `subagent.start` stage in the workflow (0: unknown).
+    stage_index: u32 = 0,
     step_key: []u8,
     verb: journal.Verb,
     kind: run_module.TaskKind,
@@ -352,6 +359,7 @@ const Runtime = struct {
     opts: Options,
     steps: []const journal.Step,
     cursor: usize = 0,
+    stage_index: u32 = 0,
     stop_checks: u64 = 0,
     budget_hit: bool = false,
     dry_matched: bool = false,
@@ -382,6 +390,7 @@ const Runtime = struct {
     fn make_stage(
         gpa: Allocator,
         step_seq: u32,
+        stage_index: u32,
         step_key: []const u8,
         verb: journal.Verb,
         kind: run_module.TaskKind,
@@ -399,6 +408,7 @@ const Runtime = struct {
         errdefer gpa.free(args_copy);
         return .{
             .step_seq = step_seq,
+            .stage_index = stage_index,
             .step_key = key_copy,
             .verb = verb,
             .kind = kind,
@@ -412,6 +422,7 @@ const Runtime = struct {
         rt: *Runtime,
         ev: *Eval,
         step_seq: u32,
+        stage_index: u32,
         step_key: []const u8,
         verb: journal.Verb,
         kind: run_module.TaskKind,
@@ -422,6 +433,7 @@ const Runtime = struct {
         const stage = try make_stage(
             rt.gpa,
             step_seq,
+            stage_index,
             step_key,
             verb,
             kind,
@@ -663,6 +675,9 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
             return lua_eval.throw(ev, msg);
         };
 
+    rt.stage_index += 1;
+    const stage_index = rt.stage_index;
+
     const step_safe = field_bool(ev, tbl, "safe_to_repeat");
     const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
     const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
@@ -744,6 +759,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         return rt.trigger_stage(
             ev,
             ref.n,
+            stage_index,
             req_id,
             .start,
             kind,
@@ -765,6 +781,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         .args_json = input_json,
         .task = task,
         .kind = kind,
+        .stage_index = stage_index,
         .name = field_str(ev, tbl, "name"),
         .model = field_str(ev, tbl, "model"),
         .worktree = field_bool(ev, tbl, "worktree"),
@@ -1566,4 +1583,83 @@ pub fn deliver_inline_stage(
     const state = (try journal.journal_state(db, ref)) orelse return error.NotFound;
     if (state != .running) return error.NotRunning;
     try journal.journal_end(db, ref, outcome, now_ms);
+}
+
+/// One statically declared `subagent.start{...}` stage in a workflow program.
+pub const StageSpec = struct { title: []const u8, kind: run_module.TaskKind };
+
+const StageField = enum { kind, name, task };
+
+/// Parses `code` and extracts up to `PLAN_STEPS_MAX` `subagent.start{...}` stages in source order.
+pub fn extract_stages(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error![]const StageSpec {
+    var parser: lua_parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (!try parser.parse(code, .{ .chunk = "=workflow" })) return &.{};
+    const ast = &parser.ast;
+    const kinds = ast.nodes.items(.kind);
+    var out: std.ArrayList(StageSpec) = .empty;
+    for (kinds, 0..) |nk, idx| {
+        if (nk != .call or out.items.len >= planner_steps_max) continue;
+        const call = ast.full(@intCast(idx));
+        const callee = ast.full(call.a);
+        if (callee.kind != .index or callee.v == 0) continue;
+        const base = ast.full(callee.a);
+        if (base.kind != .global or !std.mem.eql(u8, ast.name_text(base.name), "subagent") or
+            !std.mem.eql(u8, ast.str_text(@intCast(callee.v)), "start")) continue;
+        const args = ast.span_ids(call.list);
+        var kind: run_module.TaskKind = .code;
+        var name: []const u8 = "";
+        var task: []const u8 = "";
+        if (args.len == 1 and kinds[args[0]] == .table) {
+            const tbl = ast.full(args[0]);
+            for (ast.span_ids(tbl.list), ast.span_ids(tbl.list2)) |val_id, key_id| {
+                if (key_id == 0) continue;
+                const kn = ast.full(key_id);
+                if (kn.kind != .string) continue;
+                const field = std.meta.stringToEnum(StageField, ast.str_text(@intCast(kn.v))) orelse continue;
+                const text = stage_expr_str(ast, val_id, 0) orelse continue;
+                switch (field) {
+                    .kind => kind = run_module.TaskKind.parse(text) catch .code,
+                    .name => name = text,
+                    .task => task = text,
+                }
+            }
+        }
+        const pick = first_line_cap(name);
+        const title = if (pick.len > 0) pick else blk: {
+            const t = first_line_cap(task);
+            break :blk if (t.len > 0) t else @tagName(kind);
+        };
+        try out.append(arena, .{ .title = try arena.dupe(u8, title), .kind = kind });
+    }
+    return out.items;
+}
+
+fn stage_expr_str(ast: *const lua_ast.Ast, id: lua_ast.NodeId, depth: u8) ?[]const u8 {
+    if (id == 0 or depth >= 8) return null;
+    const node = ast.full(id);
+    return switch (node.kind) {
+        .string => ast.str_text(@intCast(node.v)),
+        .paren => stage_expr_str(ast, node.a, depth + 1),
+        .local => blk: {
+            const v = ast.vars.items[@intCast(node.v)];
+            break :blk if (v.flags.assigned or v.value == 0) null else stage_expr_str(ast, v.value, depth + 1);
+        },
+        .binary => switch (node.op) {
+            .@"or" => stage_expr_str(ast, node.a, depth + 1) orelse stage_expr_str(ast, node.b, depth + 1),
+            .concat => stage_expr_str(ast, node.a, depth + 1),
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn first_line_cap(raw: []const u8) []const u8 {
+    const nl = std.mem.indexOfAny(u8, raw, "\r\n") orelse raw.len;
+    const trimmed = std.mem.trim(u8, raw[0..nl], " \t");
+    if (trimmed.len <= 120) return trimmed;
+    var end: usize = 120;
+    while (end > 0 and (trimmed[end] & 0xc0) == 0x80) end -= 1;
+    return trimmed[0..end];
 }

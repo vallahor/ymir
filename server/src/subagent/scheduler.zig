@@ -85,6 +85,7 @@ inline_solo_actors: std.ArrayList(InlineSoloBinding) = .empty,
 pub const ActiveInlineStage = struct {
     workflow_id: []u8,
     stage: workflow_runtime.InlineStage,
+    plan_step: u32 = 0,
 
     pub fn deinit(self: *ActiveInlineStage, gpa: std.mem.Allocator) void {
         gpa.free(self.workflow_id);
@@ -1164,7 +1165,10 @@ pub fn start_workflow(
         },
         .created => |c| c.run,
     };
+    const created_plan = scheduler.create_workflow_plan(arena, &gated);
+    gated.plan = created_plan;
     const index = scheduler.admit_gated(gated) catch |err| {
+        if (created_plan != 0) scheduler.drop_workflow_plan(arena, created_plan);
         workflow_journal.delete_run_meta(scheduler.db, created_run) catch |del_err| {
             std.log.warn(
                 "subagents: workflow run meta cleanup for {s} failed: {t}",
@@ -1360,6 +1364,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             scheduler.end_event(index);
             scheduler.record_branch_end(index);
             scheduler.record_review_verdict(index);
+            scheduler.close_ended_plan_steps(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             try scheduler.tell(index);
@@ -2849,6 +2854,7 @@ fn clone_inline_stage(
     const args_json = try gpa.dupe(u8, stage.args_json);
     return .{
         .step_seq = stage.step_seq,
+        .stage_index = stage.stage_index,
         .step_key = step_key,
         .verb = stage.verb,
         .kind = stage.kind,
@@ -2886,10 +2892,18 @@ fn is_inline_solo_actor(
     return std.mem.eql(u8, solo, caller_id);
 }
 
+fn active_inline_plan_step(scheduler: *const Scheduler, workflow_id: []const u8) u32 {
+    for (scheduler.inline_stages.items) |*item| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) return item.plan_step;
+    }
+    return 0;
+}
+
 fn set_inline_stage(
     scheduler: *Scheduler,
     workflow_id: []const u8,
     stage: workflow_runtime.InlineStage,
+    plan_step: u32,
 ) error{OutOfMemory}!void {
     const gpa = scheduler.gpa;
     const cloned = try clone_inline_stage(gpa, stage);
@@ -2897,6 +2911,7 @@ fn set_inline_stage(
         if (std.mem.eql(u8, item.workflow_id, workflow_id)) {
             item.stage.deinit(gpa);
             item.stage = cloned;
+            item.plan_step = plan_step;
             return;
         }
     }
@@ -2907,7 +2922,126 @@ fn set_inline_stage(
     try scheduler.inline_stages.append(gpa, .{
         .workflow_id = owned_wf,
         .stage = owned_stage,
+        .plan_step = plan_step,
     });
+}
+
+fn open_planner_rw(arena: std.mem.Allocator, root: []const u8) ?Db {
+    if (root.len == 0) return null;
+    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch return null;
+    const path = arena.dupeSentinel(u8, file, 0) catch return null;
+    var refusal: store.Refusal = .{};
+    return store.open(.planner, path, .read_write, &refusal) catch |err| {
+        std.log.warn("subagents: planner.db did not open read-write: {t}", .{err});
+        return null;
+    };
+}
+
+fn workflow_session(scheduler: *Scheduler, arena: std.mem.Allocator, parent: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX))
+        return parent[actor_module.SESSION_PREFIX.len..];
+    if (scheduler.actor.find(parent)) |pi| {
+        const s = scheduler.actor.session_of(pi);
+        if (s.len > 0) return s;
+    }
+    if (parent.len == 0) return "";
+    return (db_module.run_session(scheduler.db, arena, parent) catch null) orelse "";
+}
+
+fn create_workflow_plan(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) i64 {
+    if (scheduler.options.state_root.len == 0 or run.workflow_code.len == 0) return 0;
+    const session = scheduler.workflow_session(arena, run.parent);
+    if (session.len == 0) return 0;
+    const stages = workflow_runtime.extract_stages(scheduler.gpa, arena, run.workflow_code) catch return 0;
+    if (stages.len == 0) return 0;
+    var pdb = open_planner_rw(arena, scheduler.options.state_root) orelse return 0;
+    defer pdb.close();
+    const steps = arena.alloc(planner.StepIn, stages.len) catch return 0;
+    for (stages, steps) |stage, *out| out.* = .{ .title = stage.title, .kind = stage.kind };
+    const title = if (run.workflow_name.len > 0) run.workflow_name else if (run.name.len > 0) run.name else "workflow";
+    const cwd = if (run.cwd.len > 0) run.cwd else scheduler.options.project_root;
+    const created = planner.create(pdb, cwd, session, title, "", steps, scheduler.clock.wall_ms()) catch |err| {
+        std.log.warn("subagents: workflow plan create for {s} failed: {t}", .{ run.id, err });
+        return 0;
+    };
+    return switch (created) {
+        .ok => |id| id,
+        .refused => 0,
+    };
+}
+
+fn drop_workflow_plan(scheduler: *Scheduler, arena: std.mem.Allocator, plan_id: i64) void {
+    var pdb = open_planner_rw(arena, scheduler.options.state_root) orelse return;
+    defer pdb.close();
+    _ = planner.drop(pdb, plan_id) catch |err| {
+        std.log.warn("subagents: workflow plan {d} cleanup failed: {t}", .{ plan_id, err });
+        return;
+    };
+}
+
+fn pick_workflow_stage_step(scheduler: *Scheduler, plan_id: i64, stage_index: u32, kind: run_module.TaskKind) u32 {
+    if (plan_id == 0 or scheduler.options.state_root.len == 0) return 0;
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    var pdb = open_planner_rw(scratch.allocator(), scheduler.options.state_root) orelse return 0;
+    defer pdb.close();
+    const loaded = (planner.load(pdb, scratch.allocator(), plan_id) catch return 0) orelse return 0;
+    return planner.pick_stage_step(&loaded, stage_index, kind);
+}
+
+fn close_workflow_step(
+    scheduler: *Scheduler,
+    plan_id: i64,
+    step_hint: u32,
+    kind: run_module.TaskKind,
+    state: planner.StepState,
+    checker: []const u8,
+    note: []const u8,
+    now_ms: i64,
+) void {
+    if (plan_id == 0 or scheduler.options.state_root.len == 0) return;
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var pdb = open_planner_rw(arena, scheduler.options.state_root) orelse return;
+    defer pdb.close();
+    const step_n = if (step_hint != 0) step_hint else blk: {
+        const loaded = (planner.load(pdb, arena, plan_id) catch return) orelse return;
+        break :blk planner.pick_stage_step(&loaded, 0, kind);
+    };
+    if (step_n == 0) return;
+    _ = planner.close_step(pdb, arena, plan_id, step_n, state, checker, note, now_ms) catch |err| {
+        std.log.warn("subagents: workflow step {d} of plan {d} failed: {t}", .{ step_n, plan_id, err });
+        return;
+    };
+}
+
+fn close_ended_plan_steps(scheduler: *Scheduler, index: u32) void {
+    if (scheduler.options.state_root.len == 0) return;
+    const run = scheduler.actor.get(index);
+    if (run.plan == 0) return;
+    const now_ms = scheduler.clock.wall_ms();
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var pdb = open_planner_rw(arena, scheduler.options.state_root) orelse return;
+    defer pdb.close();
+    if (run.role == .workflow) {
+        const loaded = (planner.load(pdb, arena, run.plan) catch return) orelse return;
+        if (loaded.state != .open) return;
+        for (loaded.steps) |step| {
+            if (planner.ended(step.state)) continue;
+            if (step.who.len > 0) if (scheduler.actor.find(step.who)) |oi|
+                if (scheduler.actor.get(oi).state.live()) continue;
+            _ = planner.close_step(pdb, arena, run.plan, step.n, .skipped, run.id, "workflow ended", now_ms) catch {};
+        }
+        return;
+    }
+    if (run.step == 0) return;
+    const parent_is_wf = if (scheduler.actor.find(run.parent)) |pi| scheduler.actor.get(pi).role == .workflow else false;
+    if (!parent_is_wf) return;
+    const st: planner.StepState = if (run.state == .done) .done else .skipped;
+    _ = planner.close_step(pdb, arena, run.plan, run.step, st, run.id, "workflow stage ended", now_ms) catch {};
 }
 
 fn clear_inline_stage(scheduler: *Scheduler, workflow_id: []const u8) void {
@@ -3028,6 +3162,8 @@ pub fn deliver_inline_stage(
     const seq = wf.inline_stage_seq orelse return error.NoOpenStage;
     const expected_verb = wf.inline_stage_verb orelse return error.NoOpenStage;
     if (verb != expected_verb) return error.VerbMismatch;
+    const wf_plan = wf.plan;
+    const plan_step = scheduler.active_inline_plan_step(workflow_id);
 
     try workflow_runtime.deliver_inline_stage(
         scheduler.db,
@@ -3044,6 +3180,17 @@ pub fn deliver_inline_stage(
     try wf_mut.set(scheduler.gpa, "inline_stage_key", "");
     scheduler.clear_inline_stage(workflow_id);
     try scheduler.persist(wf_idx);
+    if (wf_plan != 0) {
+        scheduler.close_workflow_step(
+            wf_plan,
+            plan_step,
+            expected_verb,
+            .done,
+            caller_id,
+            "deliver{} stage ended",
+            now_ms,
+        );
+    }
 
     try scheduler.send(.{ .@"resume" = .{ .run = wf_idx, .text = "" } });
 
@@ -3086,6 +3233,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     defer gpa.free(skills);
     const model = gpa.dupe(u8, scheduler.actor.get(index).model) catch return;
     defer gpa.free(model);
+    const plan_id = scheduler.actor.get(index).plan;
 
     const Ctx = struct {
         scheduler: *Scheduler,
@@ -3096,6 +3244,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         policy: []const u8,
         skills: []const u8,
         model: []const u8,
+        plan_id: i64,
 
         const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
@@ -3193,7 +3342,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
                 return .{ .ok = try arena.dupe(u8, spec.id) };
             }
-            // The request rows are in planner.db, which the scheduler does not hold open.
+            // The request and plan rows live in planner.db, which the scheduler opens on demand.
             var ledger: ?commitments.Ledger = null;
             defer if (ledger) |*open| open.close();
             if (try names_request(arena, spec.args_json)) {
@@ -3204,9 +3353,24 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     self.scheduler.options.project_root,
                 ) orelse return .{ .refused = REQUEST_NEEDS_PLANNER };
             }
+            var wf_planner: ?Db = null;
+            defer if (wf_planner) |*open| open.close();
+            if (ledger == null and self.plan_id != 0) {
+                wf_planner = open_planner_rw(arena, self.scheduler.options.state_root);
+            }
+            const planner_handle: ?Db = if (ledger) |open|
+                open.planner_db
+            else
+                wf_planner;
+            const stage_step: u32 = if (self.plan_id != 0) blk: {
+                const pdb = planner_handle orelse break :blk 0;
+                const loaded = (planner.load(pdb, arena, self.plan_id) catch break :blk 0) orelse
+                    break :blk 0;
+                break :blk planner.pick_stage_step(&loaded, spec.stage_index, spec.kind);
+            } else 0;
             var coord: Coordinator = .{
                 .db = self.scheduler.db,
-                .planner_db = if (ledger) |open| open.planner_db else self.scheduler.db,
+                .planner_db = planner_handle orelse self.scheduler.db,
                 .backlog_project = if (ledger) |open| open.project else "",
                 .root = self.scheduler.options.project_root,
                 .io = self.scheduler.options.io,
@@ -3223,10 +3387,16 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     .policy = self.policy,
                     .skills = self.skills,
                     .role = .workflow,
+                    .plan = if (stage_step != 0) self.plan_id else 0,
                 },
                 .seed = 0,
             };
-            const res = try coord.start_child_json(arena, spec.args_json, spec.request_id);
+            const res = try coord.start_child_json(
+                arena,
+                spec.args_json,
+                spec.request_id,
+                stage_step,
+            );
             if (res.failed) return .{ .refused = res.text };
             return .{ .ok = try arena.dupe(u8, spec.id) };
         }
@@ -3515,6 +3685,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .policy = policy,
         .skills = skills,
         .model = model,
+        .plan_id = plan_id,
     };
     var meta_arena: std.heap.ArenaAllocator = .init(gpa);
     defer meta_arena.deinit();
@@ -3594,7 +3765,12 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 scheduler.fail_inline_stage(index, owner, "inline_stage_key set failed", err);
                 return;
             };
-            scheduler.set_inline_stage(owner, st) catch |err| {
+            const plan_step = scheduler.pick_workflow_stage_step(
+                wf.plan,
+                st.stage_index,
+                st.kind,
+            );
+            scheduler.set_inline_stage(owner, st, plan_step) catch |err| {
                 scheduler.fail_inline_stage(index, owner, "inline stage store failed", err);
                 return;
             };
