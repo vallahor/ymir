@@ -6,6 +6,7 @@ const Button = @import("kit/button.zig");
 const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
 const event = @import("event.zig");
+const scroll = @import("scroll.zig");
 const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 const equal = std.testing.expectEqual;
@@ -358,4 +359,148 @@ test "ymui scroll_area: nested wheel chains to outer at top and bottom boundarie
     _ = try recorder.settle(ctx, &screen);
     try expect(screen.inner_y < inner_bottom);
     try equal(outer_after_down, screen.outer_y);
+}
+
+/// An inner box cut by the bottom edge of an outer viewport, with a status bar under it.
+const CutInner = struct {
+    inner_clip: ?metrics.Rect = null,
+
+    pub fn run(screen: *CutInner, ctx: *context.Context) context.Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .direction = .column,
+            .width = .grow,
+            .height = .grow,
+        });
+        _ = try area.begin(ctx, @src(), .{
+            .tag = "outer_area",
+            .height = .{ .fixed = 120 },
+            .content_size = .{ .width = 100, .height = 400 },
+        });
+        _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = 70 } });
+        ctx.close();
+        const inner = try area.begin(ctx, @src(), .{
+            .tag = "inner_area",
+            .horizontal_tag = "inner_horizontal",
+            .vertical_tag = "inner_vertical",
+            .width = .{ .fixed = 90 },
+            .height = .{ .fixed = 100 },
+            .content_size = .{ .width = 300, .height = 300 },
+        });
+        screen.inner_clip = inner.clip;
+        _ = try element.label(ctx, @src(), "Inner", .{});
+        area.end(ctx);
+        area.end(ctx);
+        _ = try element.box_begin(ctx, @src(), .{
+            .tag = "status_bar",
+            .width = .grow,
+            .height = .{ .fixed = 24 },
+            .fill = .surface,
+        });
+        ctx.close();
+        ctx.close();
+    }
+};
+
+fn cut(box: metrics.Rect, clip: metrics.Rect) metrics.Rect {
+    const right = @min(box.x + box.width, clip.x + clip.width);
+    const bottom = @min(box.y + box.height, clip.y + clip.height);
+    const x = @max(box.x, clip.x);
+    const y = @max(box.y, clip.y);
+    return .{ .x = x, .y = y, .width = @max(0, right - x), .height = @max(0, bottom - y) };
+}
+
+/// The painted part of the rectangle at `box`: the box cut by every scissor open around it.
+fn painted(ctx: *const context.Context, box: metrics.Rect) error{NotPainted}!metrics.Rect {
+    var stack: [32]metrics.Rect = undefined;
+    var depth: usize = 0;
+    for (ctx.commands.items) |cmd| switch (cmd.kind) {
+        .scissor_start => {
+            if (depth == stack.len) return error.NotPainted;
+            stack[depth] = if (depth > 0) cut(cmd.box, stack[depth - 1]) else cmd.box;
+            depth += 1;
+        },
+        .scissor_end => depth -|= 1,
+        .rectangle => {
+            if (!std.meta.eql(cmd.box, box)) continue;
+            return if (depth > 0) cut(box, stack[depth - 1]) else box;
+        },
+        else => {},
+    };
+    return error.NotPainted;
+}
+
+test "ymui scroll_area: tracks of a cut inner box stay beside content and inside the outer box" {
+    for ([_]f32{ 320, 1200 }) |width| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var recorder: Testing = .init(gpa, .pixels(.{ .width = width, .height = 200 }, 1));
+        defer recorder.deinit();
+        var screen: CutInner = .{};
+        _ = try recorder.settle(ctx, &screen);
+        const outer = ctx.box_of(ctx.find_tag("outer_area").?).?;
+        const status = ctx.box_of(ctx.find_tag("status_bar").?).?;
+        const content = screen.inner_clip.?;
+        const vertical = try painted(ctx, ctx.box_of(ctx.find_tag("inner_vertical").?).?);
+        try expect(vertical.width > 0 and vertical.height > 0);
+        try expect(vertical.x >= content.x + content.width);
+        try expect(vertical.y + vertical.height <= outer.y + outer.height);
+        try expect(vertical.y + vertical.height <= status.y);
+        const horizontal = try painted(ctx, ctx.box_of(ctx.find_tag("inner_horizontal").?).?);
+        try equal(@as(f32, 0), horizontal.height);
+    }
+}
+
+/// A scroll list whose second row is a two-axis scroll area.
+const ListWithArea = struct {
+    first: u32 = 0,
+    inner_y: f32 = 0,
+
+    pub fn run(screen: *ListWithArea, ctx: *context.Context) context.Error!void {
+        const window = try scroll.scroll_list_begin(ctx, @src(), 30, .{
+            .tag = "outer_list",
+            .rows = 3,
+            .row_height = 60,
+        });
+        screen.first = window.first;
+        var row = window.first;
+        while (row < window.end) : (row += 1) {
+            if (row == 1) {
+                const inner = try area.begin(ctx, @src(), .{
+                    .tag = "inner_area",
+                    .width = .{ .fixed = 160 },
+                    .height = .{ .fixed = 60 },
+                    .content_size = .{ .width = 400, .height = 200 },
+                });
+                screen.inner_y = inner.offset.y;
+                area.end(ctx);
+            } else {
+                _ = try element.box_begin(ctx, @src(), .{
+                    .key = .{ .number = row },
+                    .width = .{ .fixed = 160 },
+                    .height = .{ .fixed = 60 },
+                });
+                ctx.close();
+            }
+        }
+        scroll.scroll_list_end(ctx);
+    }
+};
+
+test "ymui scroll_area: a wheel with sideways drift at the inner bottom moves the outer list" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var recorder: Testing = .init(gpa, PIXELS);
+    defer recorder.deinit();
+    var screen: ListWithArea = .{};
+    _ = try recorder.settle(ctx, &screen);
+    const center = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    // A trackpad swipe down: mostly vertical, with a small sideways drift.
+    const swipe: event.Wheel = .{ .position = center, .delta = .{ .x = 0.1, .y = 3 } };
+    var steps: u32 = 0;
+    while (steps < 12 and screen.first == 0) : (steps += 1) {
+        try recorder.push(.{ .wheel = swipe });
+        _ = try recorder.settle(ctx, &screen);
+    }
+    try expect(screen.inner_y > 0);
+    try expect(screen.first > 0);
 }

@@ -416,13 +416,13 @@ const DOC_PREVIEW_BASELINE_S1 =
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x960
+    \\scissor_start 8,50 624x910
     \\rectangle 98,491.5 1x100.5 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x960
+    \\scissor_start 8,50 624x910
     \\rectangle 8,525 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 8,50 624x960
+    \\scissor_start 8,50 624x910
     \\rectangle 8,558.5 164x1 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
@@ -501,13 +501,13 @@ const DOC_PREVIEW_BASELINE_S2 =
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1920
+    \\scissor_start 16,100 1248x1820
     \\rectangle 130,983 2x201 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1920
+    \\scissor_start 16,100 1248x1820
     \\rectangle 16,1050 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
-    \\scissor_start 16,100 1248x1920
+    \\scissor_start 16,100 1248x1820
     \\rectangle 16,1117 216x2 color=border radius=none
     \\scissor_end 0,0 0x0
     \\
