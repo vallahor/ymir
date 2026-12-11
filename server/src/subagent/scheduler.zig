@@ -18,6 +18,7 @@ const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
 const limits_module = @import("limits.zig");
 const cleanup_module = @import("cleanup.zig");
+const commitments = @import("commitments.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const git_exec = @import("git_exec.zig");
@@ -3145,6 +3146,26 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return arena.dupe(u8, self.model);
         }
 
+        const REQUEST_NEEDS_PLANNER = "subagent start: request needs planner.db, which the " ++
+            "host of this workflow did not open; start the lane without request";
+
+        /// True when the start arguments of a child hold the `request` field.
+        fn names_request(
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) std.mem.Allocator.Error!bool {
+            const parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                input_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            return parsed == .object and parsed.object.contains("request");
+        }
+
         fn start_child(
             raw: *anyopaque,
             arena: std.mem.Allocator,
@@ -3172,9 +3193,21 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
                 return .{ .ok = try arena.dupe(u8, spec.id) };
             }
+            // The request rows are in planner.db, which the scheduler does not hold open.
+            var ledger: ?commitments.Ledger = null;
+            defer if (ledger) |*open| open.close();
+            if (try names_request(arena, spec.args_json)) {
+                ledger = try commitments.Ledger.open(
+                    arena,
+                    self.scheduler.options.io orelse std.Io.Threaded.global_single_threaded.io(),
+                    self.scheduler.options.state_root,
+                    self.scheduler.options.project_root,
+                ) orelse return .{ .refused = REQUEST_NEEDS_PLANNER };
+            }
             var coord: Coordinator = .{
                 .db = self.scheduler.db,
-                .planner_db = self.scheduler.db,
+                .planner_db = if (ledger) |open| open.planner_db else self.scheduler.db,
+                .backlog_project = if (ledger) |open| open.project else "",
                 .root = self.scheduler.options.project_root,
                 .io = self.scheduler.options.io,
                 .control = .{

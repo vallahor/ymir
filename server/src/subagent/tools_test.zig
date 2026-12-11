@@ -313,6 +313,51 @@ test "subagent start: request=N puts the request row in the lane and its merge c
     try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
 }
 
+test "subagent start: start_child_json links request=N and refuses a row that is not open" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.coordinator.backlog_project = "p1";
+    const arena = rig.arena.allocator();
+    const row = (try backlog.add(rig.planner_db, "p1", .{
+        .kind = .request,
+        .text = "Do the work",
+        .state = .queued,
+        .actor = .model,
+    }, 10)).ok;
+    const task = (try backlog.add(rig.planner_db, "p1", .{
+        .kind = .task,
+        .text = "Internal task",
+        .actor = .model,
+    }, 12)).ok;
+    const args = "{{\"task\":\"build it\",\"query_skip\":\"no files\",\"request\":{d}}}";
+
+    // A row that is no request and a missing row start no child, with the text of the verbs.
+    for ([_]i64{ task, 99 }) |bad| {
+        const refused = try rig.coordinator.start_child_json(
+            arena,
+            try arena.print(args, .{bad}),
+            "",
+        );
+        try testing.expect(refused.failed);
+        try testing.expectEqualStrings(try arena.print(
+            "subagent start: request {d} is not an open request row; " ++
+                "query{{from=\"requests\"}} lists the rows",
+            .{bad},
+        ), refused.text);
+    }
+    try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
+
+    const started = try rig.coordinator.start_child_json(arena, try arena.print(args, .{row}), "");
+    errdefer std.debug.print("{s}\n", .{started.text});
+    try testing.expect(!started.failed);
+    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
+    const run = rig.scheduler.actor.get(0);
+    const in_lane = try backlog.get(rig.planner_db, arena, "p1", row) orelse return error.NoRow;
+    try testing.expectEqual(backlog.State.in_lane, in_lane.state);
+    try testing.expectEqualStrings(run.id, in_lane.run);
+}
+
 test "subagent start: a name outside the standard form is normalized, not refused" {
     var rig: Rig = undefined;
     try rig.init();

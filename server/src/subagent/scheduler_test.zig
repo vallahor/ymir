@@ -11,6 +11,7 @@ const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const Status = @import("status.zig");
 const planner = @import("planner.zig");
+const backlog = @import("backlog.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
@@ -2516,6 +2517,118 @@ fn send_workflow_start(
     const raw = (try db_module.reply_take(db, arena, call_id)) orelse
         return error.TestUnexpectedResult;
     return try requests_module.parse_reply(arena, raw.text);
+}
+
+test "subagent start: a workflow child with request=N puts the request row in its lane" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const planner_path = try arena.printSentinel("{s}/planner.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+    const row = (try backlog.add(planner_db, "/p", .{
+        .kind = .request,
+        .text = "Do the work",
+        .state = .queued,
+        .actor = .model,
+    }, 10)).ok;
+    const code = "local a = subagent.start{{task=\"build it\", query_skip=\"workflow test\", " ++
+        "request={d}}}\nreturn a.run";
+
+    // The scheduler has the folder of planner.db: the child starts and the row names it.
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .state_root = root,
+        .project_root = "/p",
+    });
+    defer s.deinit();
+    const linked = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_wf_request",
+        "lane",
+        try arena.print(code, .{row}),
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_000,
+    );
+    try testing.expect(linked.ok);
+    try testing.expectEqual(2, s.actor.entries.items.len);
+    const child = s.actor.get(1);
+    try testing.expectEqualStrings("yw_wf_request", child.parent);
+    const in_lane = try backlog.get(planner_db, arena, "/p", row) orelse return error.NoRow;
+    try testing.expectEqual(backlog.State.in_lane, in_lane.state);
+    try testing.expectEqualStrings(child.id, in_lane.run);
+
+    // A row that is not open starts no child.
+    const not_open = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_wf_closed",
+        "lane-b",
+        try arena.print(code, .{row + 98}),
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_100,
+    );
+    try testing.expect(not_open.ok);
+    try testing.expectEqual(3, s.actor.entries.items.len);
+    try testing.expectEqualStrings("yw_wf_closed", s.actor.get(2).id);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(2).state);
+    errdefer std.debug.print("{s}\n", .{s.actor.get(2).@"error"});
+    try testing.expect(std.mem.find(u8, s.actor.get(2).@"error", try arena.print(
+        "subagent start: request {d} is not an open request row; " ++
+            "query{{from=\"requests\"}} lists the rows",
+        .{row + 98},
+    )) != null);
+}
+
+test "subagent start: a workflow child with request=N is refused on a host with no planner.db" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler();
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const reply = try send_workflow_start(
+        &s,
+        rig.t.db,
+        arena,
+        "sup:s1",
+        "yw_wf_bare",
+        "lane",
+        "local a = subagent.start{task=\"build it\", query_skip=\"workflow test\", request=1}\n" ++
+            "return a.run",
+        "",
+        .latest,
+        "1234567890abcdef",
+        1_000,
+    );
+    try testing.expect(reply.ok);
+    try testing.expectEqual(1, s.actor.entries.items.len);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(0).state);
+    errdefer std.debug.print("{s}\n", .{s.actor.get(0).@"error"});
+    try testing.expect(std.mem.find(
+        u8,
+        s.actor.get(0).@"error",
+        "subagent start: request needs planner.db, which the host of this workflow did not " ++
+            "open; start the lane without request",
+    ) != null);
 }
 
 test "subagents scheduler: workflow idempotency_key deduplicates live and done runs" {

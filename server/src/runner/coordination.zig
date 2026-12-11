@@ -1564,6 +1564,7 @@ fn subagent(
             }
         }
     }
+    coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .subagent, forwarded);
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
@@ -1627,6 +1628,7 @@ fn agent_call(
     const before = coordination.coordinator.stop;
     coordination.coordinator.stop = stop;
     defer coordination.coordinator.stop = before;
+    coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .agent, forwarded);
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
@@ -14506,6 +14508,91 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     defer stored.deinit(gpa);
     try testing.expectEqual(.xhigh, stored.thinking);
     try testing.expectEqual(.start_subagent, stored.thinking_from);
+}
+
+test "subagent start: request=N reads its row in the backlog project of the runner" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const project_db = try arena.printSentinel(
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    const planner_db = try arena.printSentinel(
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    // The runner's project is not the folder of the caller.
+    coordination.backlog_project = "p1";
+    const row = (try backlog.add(coordination.planner_db, "p1", .{
+        .kind = .request,
+        .text = "Do the work",
+        .state = .queued,
+        .actor = .model,
+    }, 10)).ok;
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    const started = try codemode.run(gpa, arena, tools_catalog, try arena.print(
+        "return subagent.code{{task='build it', accept={{'ok'}}, name='builder', " ++
+            "query_skip='no files', request={d}}}",
+        .{row},
+    ), .{ .stop = &stop, .coordination = coordination.helpers() });
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    errdefer std.debug.print("{s}\n", .{started.text});
+    try testing.expect(!started.failed);
+    try testing.expectEqual(1, host.scheduler.actor.entries.items.len);
+    const in_lane = try backlog.get(coordination.planner_db, arena, "p1", row) orelse
+        return error.NoRow;
+    try testing.expectEqual(backlog.State.in_lane, in_lane.state);
+    try testing.expectEqualStrings(host.scheduler.actor.get(0).id, in_lane.run);
 }
 
 test "runner coordination: subagent start and plan steps name only selected skills" {

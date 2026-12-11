@@ -1264,7 +1264,7 @@ pub fn start_child_json(
     for ([_][]const u8{
         "task",     "kind",  "name",       "step",  "of",       "model",  "effort",
         "worktree", "group", "query_skip", "query", "metadata", "policy", "agent",
-        "lessons",  "issue", "pr",         "fix",
+        "lessons",  "issue", "pr",         "fix",   "request",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
