@@ -1,25 +1,28 @@
 //! Build and restart ymir on REV (default `main`) on macOS, Linux and Windows:
-//!   `zig build restart [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR]`
-//!   `                  [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
+//!   `zig build restart [-Dui=tui|gui|both] [-Dbuild_only] [-Drebuild]`
+//!   `                  [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
 //!   `zig build stop [-Dstate=DIR]`
 //!
-//!   restart [--zig ZIG] [--out DIR] [--jobs N] [--state DIR]
-//!           [--build-only | --stop-only | --apply-out DIR --release NAME]
+//!   restart [--zig ZIG] [--ui tui|gui|both] [--out DIR] [--jobs N] [--state DIR]
+//!           [--build-only | --stop-only | --apply-out DIR --release NAME [--gui-release NAME]]
 //!           [--rebuild] [--launch-cwd DIR] [REV]
 //!
 //! Run it from any checkout or worktree of the repository. By default it resolves `main` (falling
-//! back to `HEAD` only when no `main` ref exists), reuses `DIR/release-SHA` when `ymir-server`
-//! (and `ymir-tui` + `ymir` on POSIX) are already present there (unless `--rebuild`), or builds
-//! REV in a temporary shared clone with ReleaseFast into `DIR/release-SHA.building` and renames it
-//! atomically to `DIR/release-SHA` (no GUI build; `../ymir-gui` has its own `zig build restart`).
+//! back to `HEAD` only when no `main` ref exists) and uses `--ui tui`.
+//! - `tui`: builds `ymir-server` + `ymir` (POSIX TUI) into `DIR/release-SHA` (`DIR/current`).
+//! - `gui`: builds `ymir-server` (`DIR/release-SHA`) and `ymir-gui` (`DIR/gui-release-SHA`,
+//!   `DIR/gui-current`) with `-Dui=gui` (no TUI compiled).
+//! - `both`: builds `ymir-server` + `ymir` (`DIR/release-SHA`) and `ymir-gui`
+//!   (`DIR/gui-release-SHA`, `DIR/gui-current`) with `-Dui=both`.
 //!
-//! With `--build-only`, it updates `DIR/current` and exits without touching any running host.
+//! With `--build-only`, it updates `DIR/current` (and `DIR/gui-current` for `gui`/`both`) and
+//! exits without touching any running host or GUI.
 //! With `--stop-only`, it cleanly stops the running host and connected clients for the state
 //! folder and exits.
-//! Without either flag, it hands off stop -> point `current` -> start host -> relaunch an
-//! installed `ymir-gui` if found beside the server or in `DIR/gui-current` to a detached
-//! `--apply-out` child of this same binary, so restarting from inside ymir survives the old host
-//! closing on macOS, Linux and Windows with no shell script.
+//! Without either flag, it hands off stop -> point pointers -> start host -> relaunch an installed
+//! `ymir-gui` if found beside the server or in `DIR/gui-current` to a detached `--apply-out` child
+//! of this same binary, so restarting from inside ymir survives the old host closing on macOS,
+//! Linux and Windows with no shell script.
 //! Exit 0 on success, 1 on failure, 2 on usage error.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -33,7 +36,7 @@ const discover = ymir_client.discover;
 const host_pipe = ymir_client.host_pipe;
 
 const USAGE =
-    "usage: restart [--zig ZIG] [--out DIR] [--jobs N] [--state DIR] " ++
+    "usage: restart [--zig ZIG] [--ui tui|gui|both] [--out DIR] [--jobs N] [--state DIR] " ++
     "[--build-only | --stop-only] [--rebuild] [REV]\n";
 const GIT_SECONDS_MAX = 600;
 const CURRENT = "current";
@@ -61,13 +64,17 @@ const Mode = enum {
     apply,
 };
 
+const UiMode = enum { tui, gui, both };
+
 const Options = struct {
     mode: Mode = .restart,
+    ui: UiMode = .tui,
     zig: []const u8 = "",
     out: []const u8 = "",
     jobs: u16 = 2,
     state: []const u8 = "",
     release_name: []const u8 = "",
+    gui_release_name: []const u8 = "",
     launch_cwd: []const u8 = "",
     rebuild: bool = false,
     rev: ?[]const u8 = null,
@@ -77,6 +84,7 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
     var o: Options = .{};
     const Flag = enum {
         @"--zig",
+        @"--ui",
         @"--out",
         @"--jobs",
         @"--state",
@@ -85,9 +93,11 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
         @"--rebuild",
         @"--apply-out",
         @"--release",
+        @"--gui-release",
         @"--launch-cwd",
     };
     var mode_set = false;
+    var ui_set = false;
     var i: usize = 1;
     while (i < args.len) {
         const arg = args[i];
@@ -116,17 +126,23 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
                 i += 1;
             },
             .@"--zig",
+            .@"--ui",
             .@"--out",
             .@"--jobs",
             .@"--state",
             .@"--apply-out",
             .@"--release",
+            .@"--gui-release",
             .@"--launch-cwd",
             => {
                 if (i + 1 >= args.len) return error.Usage;
                 const value = args[i + 1];
                 switch (flag) {
                     .@"--zig" => o.zig = value,
+                    .@"--ui" => {
+                        o.ui = std.meta.stringToEnum(UiMode, value) orelse return error.Usage;
+                        ui_set = true;
+                    },
                     .@"--out" => o.out = value,
                     .@"--jobs" => {
                         o.jobs = std.fmt.parseInt(u16, value, 10) catch return error.Usage;
@@ -140,6 +156,7 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
                         mode_set = true;
                     },
                     .@"--release" => o.release_name = value,
+                    .@"--gui-release" => o.gui_release_name = value,
                     .@"--launch-cwd" => o.launch_cwd = value,
                     .@"--build-only", .@"--stop-only", .@"--rebuild" => unreachable,
                 }
@@ -149,10 +166,12 @@ fn parse_options(args: []const []const u8) error{Usage}!Options {
     }
     switch (o.mode) {
         .restart, .build_only => {
-            if (o.zig.len == 0) return error.Usage;
+            if (o.zig.len == 0 or o.gui_release_name.len > 0) return error.Usage;
         },
         .stop_only => {
-            if (o.rev != null or o.rebuild) return error.Usage;
+            if (o.rev != null or o.rebuild or ui_set or o.gui_release_name.len > 0) {
+                return error.Usage;
+            }
         },
         .apply => {
             if (o.out.len == 0 or o.release_name.len == 0 or o.state.len == 0 or o.rev != null) {
@@ -271,22 +290,35 @@ fn run_build_and_maybe_restart(
 
     const release_name = try arena.print("release-{s}", .{sha});
     const release = try common.join(arena, &.{ out, release_name });
-    const have_release = !options.rebuild and release_complete(io, release);
-    if (have_release) {
-        try say(output, false, "reusing {s}", .{release});
-    } else {
-        try build_release(arena, io, output, environ, options, .{
+    const want_gui = options.ui != .tui;
+    const gui_release_name = if (want_gui) try arena.print("gui-release-{s}", .{sha}) else "";
+    const gui_release = if (want_gui) try common.join(arena, &.{ out, gui_release_name }) else "";
+
+    const have_release = !options.rebuild and release_complete(io, release, options.ui);
+    const have_gui = !want_gui or (!options.rebuild and gui_release_complete(io, gui_release));
+    if (have_release) try say(output, false, "reusing {s}", .{release});
+    if (want_gui and have_gui) try say(output, false, "reusing {s}", .{gui_release});
+    if (!have_release or !have_gui) {
+        try build_releases(arena, io, output, environ, options, .{
             .repo = repo,
             .commit = commit,
             .out = out,
             .release_name = release_name,
             .release = release,
+            .gui_release_name = gui_release_name,
+            .gui_release = gui_release,
+            .need_server = !have_release,
+            .need_gui = !have_gui,
         });
     }
 
     if (options.mode == .build_only) {
-        try point_current(arena, io, output, out, release_name);
+        try point_pointer(arena, io, output, out, CURRENT, release_name);
         try say(output, false, "current -> {s}/{s}", .{ out, release_name });
+        if (want_gui) {
+            try point_pointer(arena, io, output, out, GUI_CURRENT, gui_release_name);
+            try say(output, false, "gui-current -> {s}/{s}", .{ out, gui_release_name });
+        }
         return 0;
     }
 
@@ -294,6 +326,7 @@ fn run_build_and_maybe_restart(
     return launch_detached_apply(arena, io, output, environ, .{
         .out = out,
         .release_name = release_name,
+        .gui_release_name = gui_release_name,
         .state_dir = state_dir,
         .launch_cwd = repo,
     });
@@ -327,11 +360,15 @@ fn run_apply(
         ),
     }
 
-    // Point `current` after stopping old binaries so Windows does not reject replacing locked .exe
-    // files inside `OUT/current`.
-    try point_current(arena, io, output, options.out, options.release_name);
+    // Point `current` (and `gui-current`) after stopping old binaries so Windows does not reject
+    // replacing locked .exe files inside `OUT/current`.
+    try point_pointer(arena, io, output, options.out, CURRENT, options.release_name);
     const current_dir = try common.join(arena, &.{ options.out, CURRENT });
     try say(output, true, "current -> {s}/{s}", .{ options.out, options.release_name });
+    if (options.gui_release_name.len > 0) {
+        try point_pointer(arena, io, output, options.out, GUI_CURRENT, options.gui_release_name);
+        try say(output, true, "gui-current -> {s}/{s}", .{ options.out, options.gui_release_name });
+    }
 
     const server_bin = try common.join(arena, &.{ current_dir, SERVER_NAME });
     const cwd = Io.Dir.cwd();
@@ -383,6 +420,7 @@ fn run_apply(
 const ApplyArgs = struct {
     out: []const u8,
     release_name: []const u8,
+    gui_release_name: []const u8,
     state_dir: []const u8,
     launch_cwd: []const u8,
 };
@@ -396,7 +434,9 @@ fn launch_detached_apply(
 ) RestartError!u8 {
     const self_exe = std.process.executablePathAlloc(io, arena) catch |err|
         return fatal(output, "cannot locate restart binary: {t}", .{err});
-    const argv = [_][]const u8{
+    var argv_buf: [11][]const u8 = undefined;
+    var argc: usize = 0;
+    const base = [_][]const u8{
         self_exe,
         "--apply-out",
         apply.out,
@@ -407,8 +447,15 @@ fn launch_detached_apply(
         "--launch-cwd",
         apply.launch_cwd,
     };
+    @memcpy(argv_buf[0..base.len], &base);
+    argc = base.len;
+    if (apply.gui_release_name.len > 0) {
+        argv_buf[argc] = "--gui-release";
+        argv_buf[argc + 1] = apply.gui_release_name;
+        argc += 2;
+    }
     var child = std.process.spawn(io, .{
-        .argv = &argv,
+        .argv = argv_buf[0..argc],
         .environ_map = environ,
         .stdin = .ignore,
         .stdout = .pipe,
@@ -756,13 +803,20 @@ fn resolve_commit(
     );
 }
 
-fn release_complete(io: Io, release_dir: []const u8) bool {
+fn release_complete(io: Io, release_dir: []const u8, ui: UiMode) bool {
     var dir = Io.Dir.cwd().openDir(io, release_dir, .{}) catch return false;
     defer dir.close(io);
     dir.access(io, SERVER_NAME, .{}) catch return false;
-    if (builtin.os.tag != .windows) {
+    if (builtin.os.tag != .windows and ui != .gui) {
         dir.access(io, YMIR_NAME, .{}) catch return false;
     }
+    return true;
+}
+
+fn gui_release_complete(io: Io, release_dir: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(io, release_dir, .{}) catch return false;
+    defer dir.close(io);
+    dir.access(io, INSTALLED_GUI_NAME, .{}) catch return false;
     return true;
 }
 
@@ -788,9 +842,13 @@ const BuildPlaces = struct {
     out: []const u8,
     release_name: []const u8,
     release: []const u8,
+    gui_release_name: []const u8,
+    gui_release: []const u8,
+    need_server: bool,
+    need_gui: bool,
 };
 
-fn build_release(
+fn build_releases(
     arena: Allocator,
     io: Io,
     output: common.Output,
@@ -815,8 +873,19 @@ fn build_release(
         return fatal(output, "clone: {s}\n{s}", .{ failed.failure orelse "failed", failed.stderr });
     }
 
-    const staging_name = try arena.print("{s}.building", .{places.release_name});
-    const staging = try common.join(arena, &.{ places.out, staging_name });
+    const build_ui: UiMode = if (!places.need_gui)
+        if (options.ui == .gui) .gui else .tui
+    else if (!places.need_server)
+        .gui
+    else
+        options.ui;
+    const step_name: []const u8 = if (places.need_server) "install" else "gui";
+    const ui_flag = try arena.print("-Dui={s}", .{@tagName(build_ui)});
+    const staging_prefix_name = try arena.print(
+        "{s}.building",
+        .{if (places.need_server) places.release_name else places.gui_release_name},
+    );
+    const staging = try common.join(arena, &.{ places.out, staging_prefix_name });
     cwd.deleteTree(io, staging) catch |err|
         return fatal(output, "{s}: {t}", .{ staging, err });
     errdefer cwd.deleteTree(io, staging) catch |err| {
@@ -830,8 +899,8 @@ fn build_release(
     const builds = [_][]const []const u8{
         &.{ options.zig, "build", "--fetch" },
         &.{
-            options.zig, "build", "install", "-Doptimize=ReleaseFast",
-            "-p",        staging, jobs,
+            options.zig, "build", step_name, "-Doptimize=ReleaseFast",
+            ui_flag,     "-p",    staging,   jobs,
         },
     };
     for (builds) |argv| {
@@ -853,33 +922,81 @@ fn build_release(
         if (!exited_ok) return fatal(output, "zig build failed: {any}", .{term});
     }
 
-    // Place binaries and the fff library side by side in the release folder.
-    var stage_dir = cwd.openDir(io, staging, .{}) catch |err|
-        return fatal(output, "{s}: {t}", .{ staging, err });
-    defer stage_dir.close(io);
-    var bin_dir = stage_dir.openDir(io, "bin", .{ .iterate = true }) catch |err|
-        return fatal(output, "{s}/bin: {t}", .{ staging, err });
-    defer bin_dir.close(io);
-    var linked: u32 = 0;
-    var it = bin_dir.iterate();
-    const bin_err = "{s}/bin: {t}";
-    while (it.next(io) catch |err| return fatal(output, bin_err, .{ staging, err })) |entry| {
-        if (linked >= common.LIST_MAX) return fatal(output, "{s}/bin: too many files", .{staging});
-        if (entry.kind != .file) continue;
-        link_or_copy(io, bin_dir, stage_dir, entry.name) catch |err|
-            return fatal(output, "{s}/{s}: {t}", .{ staging, entry.name, err });
-        linked += 1;
+    if (places.need_gui) {
+        const gui_stage = if (places.need_server)
+            try common.join(arena, &.{
+                places.out,
+                try arena.print("{s}.building", .{places.gui_release_name}),
+            })
+        else
+            staging;
+        if (places.need_server) {
+            cwd.deleteTree(io, gui_stage) catch |err|
+                return fatal(output, "{s}: {t}", .{ gui_stage, err });
+            cwd.createDirPath(io, gui_stage) catch |err|
+                return fatal(output, "{s}: {t}", .{ gui_stage, err });
+        }
+        errdefer if (places.need_server) cwd.deleteTree(io, gui_stage) catch |err| {
+            std.log.warn("restart: {s} not removed: {t}", .{ gui_stage, err });
+        };
+
+        const src_bin_path = try common.join(arena, &.{ staging, "bin" });
+        var src_bin = cwd.openDir(io, src_bin_path, .{}) catch |err|
+            return fatal(output, "{s}: {t}", .{ src_bin_path, err });
+        defer src_bin.close(io);
+        var gui_dir = cwd.openDir(io, gui_stage, .{}) catch |err|
+            return fatal(output, "{s}: {t}", .{ gui_stage, err });
+        defer gui_dir.close(io);
+        link_or_copy(io, src_bin, gui_dir, INSTALLED_GUI_NAME) catch |err|
+            return fatal(output, "{s}/{s}: {t}", .{ gui_stage, INSTALLED_GUI_NAME, err });
+        if (!gui_release_complete(io, gui_stage)) {
+            return fatal(output, "{s}: missing {s}", .{ gui_stage, INSTALLED_GUI_NAME });
+        }
+        cwd.deleteTree(io, places.gui_release) catch |err|
+            return fatal(output, "{s}: {t}", .{ places.gui_release, err });
+        cwd.rename(gui_stage, cwd, places.gui_release, io) catch |err|
+            return fatal(output, "rename {s} -> {s}: {t}", .{ gui_stage, places.gui_release, err });
+        try say(output, false, "built {s}", .{places.gui_release});
     }
 
-    // Atomically publish the finished release folder.
-    var out_dir = cwd.openDir(io, places.out, .{}) catch |err|
-        return fatal(output, "{s}: {t}", .{ places.out, err });
-    defer out_dir.close(io);
-    out_dir.deleteTree(io, places.release_name) catch |err|
-        return fatal(output, "{s}: {t}", .{ places.release, err });
-    out_dir.rename(staging_name, out_dir, places.release_name, io) catch |err|
-        return fatal(output, "{s} -> {s}: {t}", .{ staging, places.release, err });
-    try say(output, false, "built {s} ({d} files)", .{ places.release, linked });
+    if (places.need_server) {
+        // Place server/TUI binaries and the fff library side by side in the release folder,
+        // keeping ymir-gui exclusively in gui-release-SHA so gui-current stays authoritative.
+        var stage_dir = cwd.openDir(io, staging, .{}) catch |err|
+            return fatal(output, "{s}: {t}", .{ staging, err });
+        defer stage_dir.close(io);
+        var bin_dir = stage_dir.openDir(io, "bin", .{ .iterate = true }) catch |err|
+            return fatal(output, "{s}/bin: {t}", .{ staging, err });
+        defer bin_dir.close(io);
+        var linked: u32 = 0;
+        var it = bin_dir.iterate();
+        const bin_err = "{s}/bin: {t}";
+        while (it.next(io) catch |err| return fatal(output, bin_err, .{ staging, err })) |entry| {
+            if (linked >= common.LIST_MAX) {
+                return fatal(output, "{s}/bin: too many files", .{staging});
+            }
+            if (entry.kind != .file) continue;
+            if (std.mem.eql(u8, entry.name, INSTALLED_GUI_NAME)) continue;
+            link_or_copy(io, bin_dir, stage_dir, entry.name) catch |err|
+                return fatal(output, "{s}/{s}: {t}", .{ staging, entry.name, err });
+            linked += 1;
+        }
+        bin_dir.deleteFile(io, INSTALLED_GUI_NAME) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return fatal(output, "{s}/bin/{s}: {t}", .{
+                staging, INSTALLED_GUI_NAME, err,
+            }),
+        };
+
+        if (!release_complete(io, staging, options.ui)) {
+            return fatal(output, "{s}: missing {s} or {s}", .{ staging, SERVER_NAME, YMIR_NAME });
+        }
+        cwd.deleteTree(io, places.release) catch |err|
+            return fatal(output, "{s}: {t}", .{ places.release, err });
+        cwd.rename(staging, cwd, places.release, io) catch |err|
+            return fatal(output, "rename {s} -> {s}: {t}", .{ staging, places.release, err });
+        try say(output, false, "built {s} ({d} files)", .{ places.release, linked });
+    }
 }
 
 const LinkError = Io.Dir.DeleteFileError || Io.Dir.HardLinkError || Io.Dir.CopyFileError;
@@ -897,29 +1014,30 @@ fn link_or_copy(io: Io, from: Io.Dir, to: Io.Dir, name: []const u8) LinkError!vo
     };
 }
 
-/// Points `OUT/current` at `OUT/release_name`: atomic symlink rename on POSIX, or folder copies on
-/// Windows where symlinks require extra privileges.
-fn point_current(
+/// Points `OUT/pointer_name` at `OUT/release_name`: atomic symlink rename on POSIX, or folder
+/// copies on Windows where symlinks require extra privileges.
+fn point_pointer(
     arena: Allocator,
     io: Io,
     output: common.Output,
     out: []const u8,
+    pointer_name: []const u8,
     release_name: []const u8,
 ) RestartError!void {
     var out_dir = Io.Dir.cwd().openDir(io, out, .{}) catch |err|
         return fatal(output, "{s}: {t}", .{ out, err });
     defer out_dir.close(io);
     if (builtin.os.tag == .windows) {
-        out_dir.deleteTree(io, CURRENT) catch |err|
-            return fatal(output, "{s}/{s}: {t}", .{ out, CURRENT, err });
-        out_dir.createDir(io, CURRENT, .default_dir) catch |err|
-            return fatal(output, "{s}/{s}: {t}", .{ out, CURRENT, err });
+        out_dir.deleteTree(io, pointer_name) catch |err|
+            return fatal(output, "{s}/{s}: {t}", .{ out, pointer_name, err });
+        out_dir.createDir(io, pointer_name, .default_dir) catch |err|
+            return fatal(output, "{s}/{s}: {t}", .{ out, pointer_name, err });
         var release_dir = out_dir.openDir(io, release_name, .{ .iterate = true }) catch |err|
             return fatal(output, "{s}/{s}: {t}", .{ out, release_name, err });
         defer release_dir.close(io);
-        var current_dir = out_dir.openDir(io, CURRENT, .{}) catch |err|
-            return fatal(output, "{s}/{s}: {t}", .{ out, CURRENT, err });
-        defer current_dir.close(io);
+        var target_dir = out_dir.openDir(io, pointer_name, .{}) catch |err|
+            return fatal(output, "{s}/{s}: {t}", .{ out, pointer_name, err });
+        defer target_dir.close(io);
         var copied: u32 = 0;
         var it = release_dir.iterate();
         while (it.next(io) catch |err|
@@ -929,21 +1047,21 @@ fn point_current(
                 return fatal(output, "{s}: too many files", .{release_name});
             }
             if (e.kind != .file) continue;
-            release_dir.copyFile(e.name, current_dir, e.name, io, .{}) catch |err|
-                return fatal(output, "{s}/{s}: {t}", .{ CURRENT, e.name, err });
+            release_dir.copyFile(e.name, target_dir, e.name, io, .{}) catch |err|
+                return fatal(output, "{s}/{s}: {t}", .{ pointer_name, e.name, err });
             copied += 1;
         }
         return;
     }
-    const next = try arena.print("{s}.next", .{CURRENT});
+    const next = try arena.print("{s}.next", .{pointer_name});
     out_dir.deleteFile(io, next) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return fatal(output, "{s}/{s}: {t}", .{ out, next, err }),
     };
     out_dir.symLink(io, release_name, next, .{ .is_directory = true }) catch |err|
         return fatal(output, "{s}/{s}: {t}", .{ out, next, err });
-    out_dir.rename(next, out_dir, CURRENT, io) catch |err|
-        return fatal(output, "{s}/{s}: {t}", .{ out, CURRENT, err });
+    out_dir.rename(next, out_dir, pointer_name, io) catch |err|
+        return fatal(output, "{s}/{s}: {t}", .{ out, pointer_name, err });
 }
 
 /// Windows: clear inheritability on this process's standard handles around spawning a detached GUI
@@ -1022,14 +1140,25 @@ test "restart: parse_options handles modes, flags and rejects invalid combinatio
     try testing.expectEqual(Mode.stop_only, stop_only.mode);
     try testing.expectEqualStrings("/tmp/st", stop_only.state);
 
+    const gui_opt = try parse_options(&.{
+        "restart", "--zig", "zig", "--ui", "gui", "--build-only",
+    });
+    try testing.expectEqual(Mode.build_only, gui_opt.mode);
+    try testing.expectEqual(UiMode.gui, gui_opt.ui);
+
+    const both_opt = try parse_options(&.{ "restart", "--zig", "zig", "--ui", "both" });
+    try testing.expectEqual(UiMode.both, both_opt.ui);
+
     const apply = try parse_options(&.{
-        "restart",   "--apply-out",  "/tmp/out",
-        "--release", "release-1234", "--state",
-        "/tmp/st",   "--launch-cwd", "/tmp/repo",
+        "restart",       "--apply-out",  "/tmp/out",
+        "--release",     "release-1234", "--gui-release",
+        "gui-release-1", "--state",      "/tmp/st",
+        "--launch-cwd",  "/tmp/repo",
     });
     try testing.expectEqual(Mode.apply, apply.mode);
     try testing.expectEqualStrings("/tmp/out", apply.out);
     try testing.expectEqualStrings("release-1234", apply.release_name);
+    try testing.expectEqualStrings("gui-release-1", apply.gui_release_name);
     try testing.expectEqualStrings("/tmp/st", apply.state);
     try testing.expectEqualStrings("/tmp/repo", apply.launch_cwd);
 
@@ -1047,9 +1176,18 @@ test "restart: parse_options handles modes, flags and rejects invalid combinatio
     try testing.expectError(error.Usage, parse_options(&.{
         "restart", "--stop-only", "--rebuild",
     }));
-    // Missing apply fields.
+    try testing.expectError(error.Usage, parse_options(&.{
+        "restart", "--stop-only", "--ui", "gui",
+    }));
+    // Missing apply fields or bad --ui.
     try testing.expectError(error.Usage, parse_options(&.{
         "restart", "--apply-out", "/tmp/out",
+    }));
+    try testing.expectError(error.Usage, parse_options(&.{
+        "restart", "--zig", "zig", "--ui", "other",
+    }));
+    try testing.expectError(error.Usage, parse_options(&.{
+        "restart", "--zig", "zig", "--gui-release", "gui-release-1",
     }));
     // Bad jobs, extra rev, unknown flag.
     try testing.expectError(error.Usage, parse_options(&.{
@@ -1063,7 +1201,7 @@ test "restart: parse_options handles modes, flags and rejects invalid combinatio
     }));
 }
 
-test "restart: release_complete checks ymir-server and POSIX TUI binaries" {
+test "restart: release_complete checks ymir-server, POSIX TUI, and GUI binaries" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1073,15 +1211,22 @@ test "restart: release_complete checks ymir-server and POSIX TUI binaries" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
 
-    try testing.expect(!release_complete(io, root));
+    try testing.expect(!release_complete(io, root, .tui));
+    try testing.expect(!release_complete(io, root, .gui));
+    try testing.expect(!gui_release_complete(io, root));
     try tmp.dir.writeFile(io, .{ .sub_path = SERVER_NAME, .data = "srv" });
+    try testing.expect(release_complete(io, root, .gui));
     if (builtin.os.tag == .windows) {
-        try testing.expect(release_complete(io, root));
+        try testing.expect(release_complete(io, root, .tui));
     } else {
-        try testing.expect(!release_complete(io, root));
+        try testing.expect(!release_complete(io, root, .tui));
+        try testing.expect(!release_complete(io, root, .both));
         try tmp.dir.writeFile(io, .{ .sub_path = YMIR_NAME, .data = "ymir" });
-        try testing.expect(release_complete(io, root));
+        try testing.expect(release_complete(io, root, .tui));
+        try testing.expect(release_complete(io, root, .both));
     }
+    try tmp.dir.writeFile(io, .{ .sub_path = INSTALLED_GUI_NAME, .data = "gui" });
+    try testing.expect(gui_release_complete(io, root));
 }
 
 test "restart: find_installed_gui locates ymir-gui beside server or in gui-current" {
@@ -1099,7 +1244,7 @@ test "restart: find_installed_gui locates ymir-gui beside server or in gui-curre
     const absent = try find_installed_gui(arena, io, out_dir, current_dir);
     try testing.expectEqual(@as(?[]const u8, null), absent);
 
-    // Installed by ../ymir-gui restart in gui-current.
+    // Installed by GUI restart in gui-current.
     const gui_cur_rel = GUI_CURRENT ++ "/" ++ INSTALLED_GUI_NAME;
     try tmp.dir.createDir(io, GUI_CURRENT, .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = gui_cur_rel, .data = "gui" });
@@ -1113,7 +1258,7 @@ test "restart: find_installed_gui locates ymir-gui beside server or in gui-curre
     try testing.expect(std.mem.endsWith(u8, from_current, CURRENT ++ "/" ++ INSTALLED_GUI_NAME));
 }
 
-test "restart: point_current atomically switches current between releases" {
+test "restart: point_pointer atomically switches current and gui-current between releases" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1127,6 +1272,8 @@ test "restart: point_current atomically switches current between releases" {
     try tmp.dir.writeFile(io, .{ .sub_path = "release-aaaa1111/marker", .data = "a" });
     try tmp.dir.createDir(io, "release-bbbb2222", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "release-bbbb2222/marker", .data = "b" });
+    try tmp.dir.createDir(io, "gui-release-aaaa1111", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "gui-release-aaaa1111/marker", .data = "ga" });
 
     var out_buf: [256]u8 = undefined;
     var err_buf: [256]u8 = undefined;
@@ -1134,13 +1281,17 @@ test "restart: point_current atomically switches current between releases" {
     var err_w = Io.Writer.fixed(&err_buf);
     const output: common.Output = .{ .out = &out_w, .err = &err_w };
 
-    try point_current(arena, io, output, root, "release-aaaa1111");
+    try point_pointer(arena, io, output, root, CURRENT, "release-aaaa1111");
     const first = try tmp.dir.readFileAlloc(io, "current/marker", arena, .limited(64));
     try testing.expectEqualStrings("a", first);
 
-    try point_current(arena, io, output, root, "release-bbbb2222");
+    try point_pointer(arena, io, output, root, CURRENT, "release-bbbb2222");
     const second = try tmp.dir.readFileAlloc(io, "current/marker", arena, .limited(64));
     try testing.expectEqualStrings("b", second);
+
+    try point_pointer(arena, io, output, root, GUI_CURRENT, "gui-release-aaaa1111");
+    const gui_first = try tmp.dir.readFileAlloc(io, "gui-current/marker", arena, .limited(64));
+    try testing.expectEqualStrings("ga", gui_first);
 }
 
 test "restart: stop_running_host reports not_running on an empty state folder" {
