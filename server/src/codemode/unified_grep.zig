@@ -729,8 +729,11 @@ fn walk_dir(
                 try child_dirs.append(arena, child_rel);
             } else if (entry.kind == .file) {
                 if (!matches_filters(child_rel, req.glob, req.ext)) continue;
-                const st = dir.statFile(ctx.io, entry.name, .{}) catch continue;
-                try child_files.append(arena, .{ .rel_path = child_rel, .size = st.size });
+                const file_size: u64 = if (req.resolve_mode() == .files)
+                    (dir.statFile(ctx.io, entry.name, .{}) catch continue).size
+                else
+                    0;
+                try child_files.append(arena, .{ .rel_path = child_rel, .size = file_size });
             }
         }
 
@@ -868,12 +871,94 @@ fn run_content_mode(
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
+        var entries_opt: ?[]const read_defs.Entry = null;
+        var defs_computed = false;
+
+        if (matcher.can_scan_file()) {
+            var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
+            var line_num: u32 = 1;
+            var counted_to: usize = 0;
+            while (scanner.next()) |hit| {
+                total_hits +|= 1;
+                const seen = try seen_paths.getOrPut(arena, cand.rel_path);
+                if (!seen.found_existing) {
+                    try unique.append(arena, cand.rel_path);
+                }
+
+                if (rows.items.len >= max_rows) {
+                    truncated = true;
+                    continue;
+                }
+
+                if (!defs_computed) {
+                    defs_computed = true;
+                    entries_opt = try extract_entries(file_arena, ctx.finder, cand.rel_path, bytes);
+                }
+
+                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
+                counted_to = hit.line_start;
+
+                var sym_name: ?[]const u8 = null;
+                var sym_kind: ?[]const u8 = null;
+                const entries = entries_opt orelse &.{};
+                if (read_defs.innermost(entries, line_num, false)) |enc| {
+                    sym_name = try arena.dupe(u8, enc.name);
+                    sym_kind = @tagName(enc.kind);
+                }
+                assert(hit.col >= 1);
+                const role = hit_role.of(
+                    cand.rel_path,
+                    hit.line_text,
+                    hit.col - 1,
+                    entries,
+                    sym_name orelse "",
+                    line_num,
+                );
+
+                const before = if (ctx_lines > 0)
+                    try collect_context_around(
+                        arena,
+                        bytes,
+                        hit.line_start,
+                        hit.raw_end,
+                        line_num,
+                        ctx_lines,
+                        true,
+                    )
+                else
+                    &[_]ContextLine{};
+                const after = if (ctx_lines > 0)
+                    try collect_context_around(
+                        arena,
+                        bytes,
+                        hit.line_start,
+                        hit.raw_end,
+                        line_num,
+                        ctx_lines,
+                        false,
+                    )
+                else
+                    &[_]ContextLine{};
+
+                try rows.append(arena, .{
+                    .path = cand.rel_path,
+                    .line = line_num,
+                    .col = hit.col,
+                    .text = try arena.dupe(u8, hit.line_text),
+                    .symbol = sym_name,
+                    .kind = sym_kind,
+                    .role = role,
+                    .before = before,
+                    .after = after,
+                });
+            }
+            continue;
+        }
+
         // A file with none of the literals has no matching line: skip the split and the lines.
         if (!matcher.may_match(bytes, ignore_case)) continue;
 
         const lines = try line_finder.split_lines(file_arena, bytes);
-        var entries_opt: ?[]const read_defs.Entry = null;
-        var defs_computed = false;
 
         for (lines, 0..) |line_text, idx| {
             const col_opt = try match_line(
@@ -990,20 +1075,25 @@ fn run_count_mode(
                 error.Canceled => return error.Canceled,
                 else => continue,
             } orelse continue;
-        // A file with none of the literals has no matching line: skip the split and the lines.
-        if (!matcher.may_match(bytes, ignore_case)) continue;
-
-        const lines = try line_finder.split_lines(file_arena, bytes);
         var file_hits: u32 = 0;
-        for (lines) |line_text| {
-            const col_opt = try match_line(
-                scratch_gpa,
-                line_text,
-                matcher,
-                ignore_case,
-                regex_cache,
-            );
-            if (col_opt != null) file_hits += 1;
+        if (matcher.can_scan_file()) {
+            var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
+            while (scanner.next() != null) file_hits += 1;
+        } else {
+            // A file with none of the literals has no matching line: skip the split and the lines.
+            if (!matcher.may_match(bytes, ignore_case)) continue;
+
+            const lines = try line_finder.split_lines(file_arena, bytes);
+            for (lines) |line_text| {
+                const col_opt = try match_line(
+                    scratch_gpa,
+                    line_text,
+                    matcher,
+                    ignore_case,
+                    regex_cache,
+                );
+                if (col_opt != null) file_hits += 1;
+            }
         }
         if (file_hits == 0) continue;
 
@@ -1070,6 +1160,22 @@ const Matcher = union(enum) {
     literals: []const []const u8,
     regex: []const u8,
 
+    /// True when the whole file can be scanned directly with `find_literal` and line-split only
+    /// around hits (non-empty literals with no `\r` or `\n` that could cross a line boundary).
+    fn can_scan_file(matcher: Matcher) bool {
+        switch (matcher) {
+            .literal => |literal| return single_line_literal(literal),
+            .literals => |literals| {
+                if (literals.len == 0 or literals.len > LITERALS_MAX) return false;
+                for (literals) |literal| {
+                    if (!single_line_literal(literal)) return false;
+                }
+                return true;
+            },
+            .regex => return false,
+        }
+    }
+
     /// False only when no line of `bytes` can match: none of the literals is in the bytes.
     fn may_match(matcher: Matcher, bytes: []const u8, ignore_case: bool) bool {
         switch (matcher) {
@@ -1085,8 +1191,88 @@ const Matcher = union(enum) {
     }
 };
 
-/// The matcher of `pattern`. A regex of literal alternatives (printable ASCII; `\` only before
-/// punctuation) matches as those literals: the same first column with no regex machine per line.
+fn single_line_literal(literal: []const u8) bool {
+    return literal.len > 0 and std.mem.findAny(u8, literal, "\r\n") == null;
+}
+
+const FileLiteralHit = struct {
+    line_start: usize,
+    raw_end: usize,
+    line_text: []const u8,
+    col: u32,
+};
+
+/// Whole-file literal scanner: searches `bytes` directly with `find_literal` and splits out only
+/// the line containing each match, advancing past the matched line so every matching line is
+/// emitted once at its leftmost matching column.
+const FileLiteralScanner = struct {
+    bytes: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    pos: usize = 0,
+    next_hits: [LITERALS_MAX]?usize = @splat(null),
+    initialized: bool = false,
+
+    fn init(bytes: []const u8, matcher: Matcher, ignore_case: bool) FileLiteralScanner {
+        assert(matcher.can_scan_file());
+        return .{ .bytes = bytes, .matcher = matcher, .ignore_case = ignore_case };
+    }
+
+    fn next(self: *FileLiteralScanner) ?FileLiteralHit {
+        if (self.pos > self.bytes.len) return null;
+        const hit_abs: usize = switch (self.matcher) {
+            .literal => |lit| blk: {
+                const rel = find_literal(self.bytes[self.pos..], lit, self.ignore_case) orelse
+                    return null;
+                break :blk self.pos + rel;
+            },
+            .literals => |lits| blk: {
+                if (!self.initialized) {
+                    self.initialized = true;
+                    for (lits, 0..) |lit, i| {
+                        self.next_hits[i] = find_literal(self.bytes, lit, self.ignore_case);
+                    }
+                }
+                var best: ?usize = null;
+                for (lits, 0..) |lit, i| {
+                    if (self.next_hits[i]) |cached| {
+                        if (cached < self.pos) {
+                            self.next_hits[i] = if (find_literal(
+                                self.bytes[self.pos..],
+                                lit,
+                                self.ignore_case,
+                            )) |rel| self.pos + rel else null;
+                        }
+                    }
+                    if (self.next_hits[i]) |at| {
+                        if (best == null or at < best.?) best = at;
+                    }
+                }
+                break :blk best orelse return null;
+            },
+            .regex => unreachable,
+        };
+        const line_start = if (std.mem.findScalarLast(u8, self.bytes[0..hit_abs], '\n')) |nl|
+            nl + 1
+        else
+            0;
+        const raw_end = if (std.mem.findScalar(u8, self.bytes[hit_abs..], '\n')) |rel|
+            hit_abs + rel
+        else
+            self.bytes.len;
+        const line_text = std.mem.trimEnd(u8, self.bytes[line_start..raw_end], "\r");
+        self.pos = if (raw_end < self.bytes.len) raw_end + 1 else self.bytes.len + 1;
+        return .{
+            .line_start = line_start,
+            .raw_end = raw_end,
+            .line_text = line_text,
+            .col = @intCast((hit_abs - line_start) + 1),
+        };
+    }
+};
+
+/// The matcher of `pattern`. A regex of literal alternatives (printable ASCII; `\` before
+/// punctuation or `t`) matches as those literals: the same first column without Pike VM per line.
 fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
     if (!use_regex) return .{ .literal = pattern };
     var alternatives: std.ArrayList([]const u8) = .empty;
@@ -1105,6 +1291,11 @@ fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.
             '\\' => {
                 if (index + 1 == pattern.len) return .{ .regex = pattern };
                 const next = pattern[index + 1];
+                if (next == 't') {
+                    try current.append(arena, '\t');
+                    index += 1;
+                    continue;
+                }
                 const punctuation = std.ascii.isPrint(next) and next != ' ' and
                     !std.ascii.isAlphanumeric(next);
                 if (!punctuation) return .{ .regex = pattern };
@@ -1123,10 +1314,28 @@ fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.
     return .{ .literals = alternatives.items };
 }
 
-/// The first byte of `literal` in `line_text`, ASCII letter case ignored or not.
-fn find_literal(line_text: []const u8, literal: []const u8, ignore_case: bool) ?usize {
-    if (ignore_case) return std.ascii.findIgnoreCase(line_text, literal);
-    return std.mem.find(u8, line_text, literal);
+/// The first byte of `literal` in `haystack`, ASCII letter case ignored or not.
+fn find_literal(haystack: []const u8, literal: []const u8, ignore_case: bool) ?usize {
+    if (!ignore_case) return std.mem.find(u8, haystack, literal);
+    if (literal.len == 0) return 0;
+    if (literal.len > haystack.len) return null;
+    const lo = std.ascii.toLower(literal[0]);
+    const hi = std.ascii.toUpper(literal[0]);
+    const limit = haystack.len - literal.len + 1;
+    var pos: usize = 0;
+    while (pos < limit) {
+        const rel = if (lo == hi)
+            std.mem.findScalar(u8, haystack[pos..limit], lo)
+        else
+            std.mem.findAny(u8, haystack[pos..limit], &.{ lo, hi });
+        const step = rel orelse return null;
+        const at = pos + step;
+        if (std.ascii.eqlIgnoreCase(haystack[at + 1 .. at + literal.len], literal[1..])) {
+            return at;
+        }
+        pos = at + 1;
+    }
+    return null;
 }
 
 fn match_line(
@@ -1233,6 +1442,61 @@ fn collect_context(
         };
     }
     return out;
+}
+
+/// Extracts up to `radius` context lines before `line_start` or after `raw_end` directly from
+/// `bytes`, matching `line_finder.split_lines` (trimming trailing `\r` and omitting an empty
+/// trailing slice after a final `\n`).
+fn collect_context_around(
+    arena: Allocator,
+    bytes: []const u8,
+    line_start: usize,
+    raw_end: usize,
+    line_num: u32,
+    radius: u32,
+    is_before: bool,
+) Allocator.Error![]const ContextLine {
+    if (radius == 0) return &.{};
+    if (is_before) {
+        var tmp: [CONTEXT_MAX]ContextLine = undefined;
+        var count: usize = 0;
+        var cur_start = line_start;
+        var cur_line = line_num;
+        while (count < radius and cur_start > 0 and cur_line > 1) {
+            const prev_nl = cur_start - 1;
+            const prev_start = if (std.mem.findScalarLast(u8, bytes[0..prev_nl], '\n')) |nl|
+                nl + 1
+            else
+                0;
+            cur_line -= 1;
+            const text = std.mem.trimEnd(u8, bytes[prev_start..prev_nl], "\r");
+            tmp[count] = .{ .line = cur_line, .text = try arena.dupe(u8, text) };
+            count += 1;
+            cur_start = prev_start;
+        }
+        if (count == 0) return &.{};
+        const out = try arena.alloc(ContextLine, count);
+        for (0..count) |i| out[i] = tmp[count - 1 - i];
+        return out;
+    }
+    var tmp: [CONTEXT_MAX]ContextLine = undefined;
+    var count: usize = 0;
+    var cur_end = raw_end;
+    var cur_line = line_num;
+    while (count < radius and cur_end < bytes.len and cur_end + 1 < bytes.len) {
+        const next_start = cur_end + 1;
+        const next_end = if (std.mem.findScalar(u8, bytes[next_start..], '\n')) |rel|
+            next_start + rel
+        else
+            bytes.len;
+        cur_line += 1;
+        const text = std.mem.trimEnd(u8, bytes[next_start..next_end], "\r");
+        tmp[count] = .{ .line = cur_line, .text = try arena.dupe(u8, text) };
+        count += 1;
+        cur_end = next_end;
+    }
+    if (count == 0) return &.{};
+    return try arena.dupe(ContextLine, tmp[0..count]);
 }
 
 fn clip_preview(text: []const u8) []const u8 {
@@ -1778,6 +2042,88 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
                     try match_line(testing.allocator, line, slow, ignore_case, &cache),
                     try match_line(testing.allocator, line, fast, ignore_case, &cache),
                 );
+            }
+        }
+    }
+}
+
+test "unified_grep: whole-file literal scan matches regex on CRLF, context, case, and alts" {
+    var fix: TestFixture = undefined;
+    try fix.init();
+    defer fix.deinit();
+
+    try fix.write("crlf.txt", "zero\r\nalpha beta\r\n\r\nALPHA gamma\r\nomega\r\n");
+    try fix.write("notrail.txt", "first\nfoo.bar and foo_bar\nlast line");
+    try fix.write("blank_end.txt", "head\nalpha\n\n");
+    try fix.write("edge.txt", "alpha at byte zero\nomega before alpha\ncol1\tcol2\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx = fix.ctx();
+
+    const tab_alt = try matcher_of(arena, "alpha|col1\\tcol2", true);
+    try testing.expectEqual(@as(usize, 2), tab_alt.literals.len);
+    try testing.expectEqualStrings("col1\tcol2", tab_alt.literals[1]);
+
+    const cases = [_]struct {
+        pattern: []const u8,
+        case: CaseMode,
+        context: u32,
+        count: bool,
+    }{
+        .{ .pattern = "alpha", .case = .sensitive, .context = 2, .count = false },
+        .{ .pattern = "alpha", .case = .insensitive, .context = 2, .count = false },
+        .{ .pattern = "alpha", .case = .smart, .context = 1, .count = false },
+        .{ .pattern = "ALPHA", .case = .smart, .context = 1, .count = false },
+        .{ .pattern = "foo\\.bar", .case = .sensitive, .context = 1, .count = false },
+        .{ .pattern = "alpha|omega", .case = .sensitive, .context = 1, .count = false },
+        .{ .pattern = "alpha|omega", .case = .insensitive, .context = 2, .count = false },
+        .{ .pattern = "alpha|omega", .case = .sensitive, .context = 0, .count = true },
+        .{ .pattern = "foo\\.bar|last", .case = .sensitive, .context = 2, .count = false },
+        .{ .pattern = "alpha|col1\\tcol2", .case = .sensitive, .context = 1, .count = false },
+        .{ .pattern = "col1\\tcol2|omega", .case = .sensitive, .context = 0, .count = true },
+    };
+
+    for (cases) |c| {
+        const fast_res = try execute(arena, &ctx, .{
+            .pattern = c.pattern,
+            .regex = true,
+            .case = c.case,
+            .context = c.context,
+            .count = c.count,
+        });
+        try testing.expect(fast_res.total > 0);
+        // Force the regex path with a non-capturing group `(?:...)` around the same pattern.
+        const forced_regex = try arena.print("(?:{s})", .{c.pattern});
+        const slow_res = try execute(arena, &ctx, .{
+            .pattern = forced_regex,
+            .regex = true,
+            .case = c.case,
+            .context = c.context,
+            .count = c.count,
+        });
+        try testing.expectEqual(slow_res.total, fast_res.total);
+        try testing.expectEqual(slow_res.unique_paths.len, fast_res.unique_paths.len);
+        if (c.count) {
+            try testing.expectEqualStrings(slow_res.text, fast_res.text);
+        } else {
+            try testing.expectEqual(slow_res.rows.content.len, fast_res.rows.content.len);
+            for (slow_res.rows.content, fast_res.rows.content) |s, f| {
+                try testing.expectEqualStrings(s.path, f.path);
+                try testing.expectEqual(s.line, f.line);
+                try testing.expectEqual(s.col, f.col);
+                try testing.expectEqualStrings(s.text, f.text);
+                try testing.expectEqual(s.before.len, f.before.len);
+                for (s.before, f.before) |sb, fb| {
+                    try testing.expectEqual(sb.line, fb.line);
+                    try testing.expectEqualStrings(sb.text, fb.text);
+                }
+                try testing.expectEqual(s.after.len, f.after.len);
+                for (s.after, f.after) |sa, fa| {
+                    try testing.expectEqual(sa.line, fa.line);
+                    try testing.expectEqualStrings(sa.text, fa.text);
+                }
             }
         }
     }

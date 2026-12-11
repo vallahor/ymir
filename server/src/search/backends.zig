@@ -209,6 +209,18 @@ pub fn note_change(searcher: *Searcher) void {
     searcher.changed.store(true, .release);
 }
 
+/// True when the fff index is already open, scanned, and clean (a query needs no scan wait).
+pub fn fff_ready(searcher: *Searcher) bool {
+    if (searcher.order.load(.acquire) != .fff) return false;
+    if (searcher.changed.load(.acquire)) return false;
+    searcher.mutex.lockUncancelable(searcher.io);
+    defer searcher.mutex.unlock(searcher.io);
+    return switch (searcher.fff_state) {
+        .open => |open| open.scanned,
+        .untried, .absent => false,
+    };
+}
+
 /// The files under `start` (an absolute folder) that `query` reads, at most `files_max`;
 /// null: the walk answers.
 pub fn files(

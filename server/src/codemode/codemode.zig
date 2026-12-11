@@ -287,6 +287,8 @@ pub const Explore = struct {
     done: std.atomic.Value(bool) = .init(false),
     /// The definitions; null: the line finder.
     finder: ?Finder = null,
+    /// The search backend (libfff_c / rg) shared with the harness; null: walk only.
+    searcher: ?*@import("../search/backends.zig") = null,
     /// The pieces on (`YMIR_EXPLORE`): without `first` no search gets the block.
     pieces: explore_module.Pieces = .full,
 };
@@ -3852,6 +3854,7 @@ fn explore_first(
         .io = io,
         .root = runner.options.root,
         .finder = state.finder,
+        .searcher = state.searcher,
     };
     runner.explore_block = try explore_module.first_block(
         runner.arena,
