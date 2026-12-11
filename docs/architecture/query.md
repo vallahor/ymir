@@ -99,6 +99,10 @@ Code: `server/src/scout/git_query.zig:GitTable`, columns in the `*_COLS` constan
 `rev`, `range`, `base`, `staged`, `path`, `paths`, `symbol`, `from_line`, `to_line` and `window` are in
 `server/src/scout/git_query.zig:QueryRequest`.
 
+`commits` reads the newest `window` commits: 50, or 200 when the query has a `where` and no `window`; 200 is the
+maximum. When the history has older commits, the summary line names the window:
+`summary: 0 commits rows of the newest 200 commits (older commits not read; window=200 is the maximum)`.
+
 | from | default columns | code |
 | --- | --- | --- |
 | `commits` | hash, short_hash, author, email, date, subject, files_count, insertions, deletions | `server/src/scout/git_query.zig:COMMITS_COLS` |

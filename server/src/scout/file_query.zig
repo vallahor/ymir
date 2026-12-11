@@ -136,7 +136,20 @@ pub const QueryRequest = struct {
 
 /// Where the rows of a table come from; the summary line names it. Only rows read from files
 /// name a file count; the jobs of the session name that scope.
-pub const RowSource = enum { files, not_files, harness_jobs };
+pub const RowSource = union(enum) {
+    files,
+    not_files,
+    harness_jobs,
+    /// The newest commits of a history that has older commits, which the query did not read.
+    commit_window: CommitWindow,
+};
+
+pub const CommitWindow = struct {
+    /// The commits that the query read.
+    read: u32,
+    /// The widest window that a query can ask for.
+    max: u32,
+};
 
 pub const PipelineSpec = struct {
     row_source: RowSource = .files,
@@ -2847,6 +2860,10 @@ pub fn render_toon_bounded(
         .not_files => {},
         .harness_jobs => w.writeAll(" of the jobs of this session") catch
             return error.OutOfMemory,
+        .commit_window => |window| w.print(
+            " of the newest {d} commits (older commits not read; window={d} is the maximum)",
+            .{ window.read, window.max },
+        ) catch return error.OutOfMemory,
     }
     if (truncated) w.writeAll(" (truncated)") catch return error.OutOfMemory;
     w.writeByte('\n') catch return error.OutOfMemory;

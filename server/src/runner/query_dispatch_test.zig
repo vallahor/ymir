@@ -1506,6 +1506,33 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
         mtime.text,
     );
 
+    // `name` on a table with `path`: the Next step filters and sorts on `path`.
+    const name = try fx.coord.query(arena, "{\"from\":\"files\",\"where\":{\"name\":\"app.zig\"}}");
+    try testing.expect(name.failed);
+    try testing.expectEqualStrings(
+        "Error: query: unknown column \"name\" in where on files; valid columns: path, lang, " ++
+            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, target\n" ++
+            "Next step: query{from=\"files\", where={path={contains=\"app.zig\"}}}",
+        name.text,
+    );
+    const name_op = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"name\":{\"contains\":\"app\"}},\"order\":[\"name\"]}",
+    );
+    try testing.expect(name_op.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        name_op.text,
+        "\nNext step: query{from=\"files\", where={path={contains=\"app\"}}, order={\"name\"}}",
+    ));
+    const name_order = try fx.coord.query(arena, "{\"from\":\"files\",\"order\":[\"-name\"]}");
+    try testing.expect(name_order.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        name_order.text,
+        "\nNext step: query{from=\"files\", order={\"-path\"}}",
+    ));
+
     // A close name replaces the wrong one in order and group.
     const order = try fx.coord.query(
         arena,

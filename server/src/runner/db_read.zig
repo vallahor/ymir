@@ -158,6 +158,10 @@ pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error
             "table_info) runs here; writes, ATTACH and other pragmas are refused",
         error.Interrupted => "the query was stopped; narrow it with a LIMIT or fewer rows",
         error.SchemaTooLarge => "too many tables or columns to list",
+        error.TooBig => std.fmt.comptimePrint("a value over {d} bytes, or a table over {d} " ++
+            "rows, is not read; octet_length(col) reads the size of a value", .{
+            VALUE_BYTES_MAX, SNAPSHOT_ROWS_MAX,
+        }),
         else => @errorName(err),
     };
     return .{ .text = try arena.print("{s}: {s}", .{ helper, why }), .failed = true };
@@ -2097,6 +2101,8 @@ fn column_names(
     return names.written();
 }
 
+/// ?7 is the value limit of the connection. A message over it fails the whole statement when
+/// SQLite reads it, so the statement reads only its size and gives a row that says so.
 const TRANSCRIPT_SQL =
     \\SELECT n, at, role, tool, text FROM (
     \\ SELECT m.n, m.at, json_extract(m.data,'$.role') AS role,
@@ -2104,14 +2110,18 @@ const TRANSCRIPT_SQL =
     \\   CASE WHEN c.type='object' AND json_extract(c.value,'$.type')='toolCall'
     \\   THEN json_extract(c.value,'$.name') END, ',')
     \\   FROM json_each(m.data,'$.content') c), '') AS tool,
-    \\ coalesce(CASE WHEN json_type(m.data,'$.content')='text'
+    \\ CASE WHEN m.bytes>?7
+    \\   THEN '(not read: '||m.bytes||' bytes, over the limit of '||?7||' bytes)'
+    \\ ELSE coalesce(CASE WHEN json_type(m.data,'$.content')='text'
     \\   THEN json_extract(m.data,'$.content') END, (SELECT group_concat(CASE c.type
     \\   WHEN 'text' THEN c.value WHEN 'object' THEN CASE json_extract(c.value,'$.type')
     \\     WHEN 'text' THEN json_extract(c.value,'$.text')
     \\     WHEN 'toolCall' THEN 'call '||json_extract(c.value,'$.name')||' '||
     \\       coalesce(json_extract(c.value,'$.arguments'), '') END END, char(10))
-    \\   FROM json_each(m.data,'$.content') c), '') AS text
-    \\ FROM main.agent_message m WHERE m.n>=?1 AND m.n<=?6
+    \\   FROM json_each(m.data,'$.content') c), '') END AS text
+    \\ FROM (SELECT n, at, octet_length(data) AS bytes,
+    \\   CASE WHEN octet_length(data)<=?7 THEN data END AS data
+    \\   FROM main.agent_message WHERE n>=?1 AND n<=?6) m
     \\) WHERE (?2='' OR role=?2) AND (?3='' OR instr(','||tool||',', ','||?3||',')>0)
     \\ AND (?4='' OR instr(text,?4)>0)
 ;
@@ -2155,7 +2165,7 @@ fn read_transcript(
     try connection.exec("BEGIN");
     try verify_session(place, connection, args.id);
     var result = if (!try ordinary_table(connection, "main", "agent_message"))
-        try transcript_result(arena, &.{}, false, false, session.cross_head, session.source)
+        try transcript_result(arena, &.{}, false, false, null, session.cross_head, session.source)
     else blk: {
         const through = if (std.mem.eql(u8, session.path, place.session)) options.through else null;
         break :blk try select_messages(
@@ -2229,6 +2239,7 @@ fn select_messages(
         else => unreachable,
     }
     try statement.bind_int(6, through);
+    try statement.bind_int(7, VALUE_BYTES_MAX);
     var items: std.ArrayList(Message) = .empty;
     var bytes: usize = 0;
     var more = limit < 0;
@@ -2250,7 +2261,9 @@ fn select_messages(
         });
     }
     if (last) std.mem.reverse(Message, items.items);
-    return transcript_result(arena, items.items, more, last, cross_head, source_info);
+    // A count over ROWS_MAX that cut the result: the text names the maximum.
+    const count_over: ?f64 = if (limit > ROWS_MAX and items.items.len == rows) limit else null;
+    return transcript_result(arena, items.items, more, last, count_over, cross_head, source_info);
 }
 
 fn utf8_prefix(text: []const u8, bytes: usize) []const u8 {
@@ -2274,6 +2287,8 @@ fn transcript_result(
     items: []const Message,
     more: bool,
     last: bool,
+    /// The asked count when it was over ROWS_MAX and cut the result.
+    count_over: ?f64,
     cross_head: []const u8,
     source_info: ?peer.Source,
 ) Error!Result {
@@ -2295,6 +2310,10 @@ fn transcript_result(
     }
     if (more and !last and items.len != 0) {
         try text.writer.print("\n… more (from={d})", .{items[items.len - 1].n +| 1});
+    }
+    if (count_over) |count| {
+        try text.writer.print("\n… {s}={d} is over the maximum of {d} rows; this call reads " ++
+            "at most {d}", .{ if (last) "last" else "limit", count, ROWS_MAX, ROWS_MAX });
     }
     return .{ .text = text.written(), .details_json = try std.json.Stringify.valueAlloc(arena, .{
         .items = items,
@@ -4309,4 +4328,5 @@ test "db read: session DB allows PRAGMA table_info and json_each on allowed tabl
 
 test {
     _ = @import("query_sql.zig");
+    _ = @import("db_read_test.zig");
 }
