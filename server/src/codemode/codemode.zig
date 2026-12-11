@@ -192,7 +192,7 @@ const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a subagent adds to the run's time.
 const UNTIMED = std.StaticStringMap(void).initComptime(
-    .{ .{"ask_user"}, .{"agent"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
+    .{ .{"ask_user"}, .{"consult"}, .{"subagent"}, .{"msg"}, .{"plan"}, .{"wait"} },
 );
 /// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
 /// the next script. Each wait gets at most what is left.
