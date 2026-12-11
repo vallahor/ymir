@@ -9,6 +9,7 @@ const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
 const codec = @import("../wire/codec.zig");
 const backlog = @import("backlog.zig");
+const git_exec = @import("git_exec.zig");
 
 pub const Db = sqlite.Db;
 pub const Error = store.OpenError || Allocator.Error || error{Mismatch};
@@ -149,6 +150,13 @@ pub const LaneMergeReport = struct {
     kept_open_commitments: []const i64 = &.{},
     closed_requests: []const i64 = &.{},
     kept_open_requests: []const i64 = &.{},
+};
+
+/// Result of verifying merged commitments, parts and request rows against green gate tags.
+pub const GreenGateReport = struct {
+    verified_parts: []const Part = &.{},
+    verified_commitments: []const i64 = &.{},
+    closed_requests: []const i64 = &.{},
 };
 
 /// Whether a commitment or part state is closed (`merged`, `verified` or `dropped`).
@@ -1331,6 +1339,411 @@ pub fn on_lane_start(
     return moved.toOwnedSlice(arena);
 }
 
+const GREEN_TAG_PREFIX = "green/";
+const GREEN_REF_PREFIX = "refs/tags/green/";
+const GREEN_TAG_FORMAT =
+    "--format=%(refname:short)%09%(objecttype)%09%(*objecttype)%09%(*objectname)%09%(objectname)";
+
+const GitObjectType = enum {
+    commit,
+    tag,
+};
+
+const GreenTag = struct {
+    tag: []const u8,
+    commit: []const u8,
+};
+
+const MergedPartCandidate = struct {
+    commitment: i64,
+    kind: PartKind,
+    commit: []const u8,
+    created: i64,
+};
+
+const MergedCommitmentCandidate = struct {
+    id: i64,
+    commit: []const u8,
+};
+
+const VerifiedPartPlan = struct {
+    candidate: MergedPartCandidate,
+    test_ref: []const u8,
+};
+
+const VerifiedCommitmentPlan = struct {
+    id: i64,
+    commit: []const u8,
+    test_ref: []const u8,
+};
+
+const GreenResolver = union(enum) {
+    specific: struct {
+        commit: []const u8,
+        test_ref: []const u8,
+    },
+    repo_tags,
+};
+
+fn is_valid_commit_arg(ref: []const u8) bool {
+    return ref.len > 0 and ref.len <= FIELD_BYTES_MAX and ref[0] != '-';
+}
+
+fn parse_green_tag_line(raw_line: []const u8) ?GreenTag {
+    const line = std.mem.trimEnd(u8, raw_line, "\r\n");
+    if (line.len == 0) return null;
+    var fields = std.mem.splitScalar(u8, line, '\t');
+    const tag = fields.next() orelse return null;
+    const obj_type_raw = fields.next() orelse return null;
+    const deref_type_raw = fields.next() orelse return null;
+    const deref_sha = fields.next() orelse return null;
+    const obj_sha = fields.next() orelse return null;
+
+    if (!std.mem.startsWith(u8, tag, GREEN_TAG_PREFIX)) return null;
+    if (tag.len > FIELD_BYTES_MAX) return null;
+    const suffix = tag[GREEN_TAG_PREFIX.len..];
+    if (suffix.len < 4) return null;
+    for (suffix) |c| {
+        if (!std.ascii.isHex(c)) return null;
+    }
+
+    const obj_type = std.meta.stringToEnum(GitObjectType, obj_type_raw) orelse return null;
+    const commit_sha: []const u8 = switch (obj_type) {
+        .commit => obj_sha,
+        .tag => blk: {
+            const deref_type = std.meta.stringToEnum(GitObjectType, deref_type_raw) orelse
+                return null;
+            if (deref_type != .commit) return null;
+            break :blk deref_sha;
+        },
+    };
+    if (commit_sha.len < suffix.len) return null;
+    if (!std.ascii.startsWithIgnoreCase(commit_sha, suffix)) return null;
+    return .{ .tag = tag, .commit = commit_sha };
+}
+
+fn has_any_green_tag(
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+) Allocator.Error!bool {
+    const out = (try git_exec.git(
+        arena,
+        io,
+        repo_root,
+        &.{ "for-each-ref", "--count=1", "--format=%(refname:short)", GREEN_REF_PREFIX },
+    )) orelse return false;
+    return std.mem.trim(u8, out, " \t\r\n").len > 0;
+}
+
+fn is_ancestor(
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    ancestor_commit: []const u8,
+    descendant_commit: []const u8,
+) Allocator.Error!bool {
+    if (!is_valid_commit_arg(ancestor_commit) or !is_valid_commit_arg(descendant_commit)) {
+        return false;
+    }
+    return (try git_exec.git(
+        arena,
+        io,
+        repo_root,
+        &.{ "merge-base", "--is-ancestor", ancestor_commit, descendant_commit },
+    )) != null;
+}
+
+fn find_green_tag_for_commit(
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    commit_c: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (!is_valid_commit_arg(commit_c)) return null;
+    const out = (try git_exec.git(arena, io, repo_root, &.{
+        "for-each-ref",
+        "--sort=-creatordate",
+        "--contains",
+        commit_c,
+        GREEN_TAG_FORMAT,
+        GREEN_REF_PREFIX,
+    })) orelse return null;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (parse_green_tag_line(line)) |parsed| return parsed.tag;
+    }
+    return null;
+}
+
+fn has_unverified_parts_db(db: Db, commitment_id: i64) Error!bool {
+    if (!try table_exists(db, "commitment_part")) return false;
+    var stmt = try db.prepare(
+        "SELECT 1 FROM commitment_part WHERE commitment = ?1 " ++
+            "AND state_tag IN ('open', 'owned', 'in_lane', 'merged') LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_int(1, commitment_id);
+    return try stmt.step();
+}
+
+fn resolve_green_test_ref(
+    cache: *std.StringHashMapUnmanaged(?[]const u8),
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    resolver: GreenResolver,
+    commit_c: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (cache.get(commit_c)) |cached| return cached;
+    const found: ?[]const u8 = switch (resolver) {
+        .specific => |spec| if (try is_ancestor(arena, io, repo_root, commit_c, spec.commit))
+            spec.test_ref
+        else
+            null,
+        .repo_tags => try find_green_tag_for_commit(arena, io, repo_root, commit_c),
+    };
+    try cache.put(arena, commit_c, found);
+    return found;
+}
+
+fn verify_merged_against_green(
+    db: Db,
+    planner_db: ?Db,
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    project: []const u8,
+    resolver: GreenResolver,
+    now_ms: i64,
+) CloseError!GreenGateReport {
+    if (repo_root.len == 0 or !try table_exists(db, "commitment")) return .{};
+
+    var part_candidates: std.ArrayList(MergedPartCandidate) = .empty;
+    if (try table_exists(db, "commitment_part")) {
+        var pstmt = try db.prepare(
+            "SELECT p.commitment, p.kind, p.\"commit\", p.created " ++
+                "FROM commitment_part p JOIN commitment c ON c.id = p.commitment " ++
+                "WHERE p.state_tag = 'merged' AND c.state_tag != 'dropped' " ++
+                "ORDER BY p.commitment ASC, p.kind ASC LIMIT ?1",
+        );
+        defer pstmt.finalize();
+        try pstmt.bind_int(1, LIST_MAX);
+        while (try pstmt.step()) {
+            const pk = std.meta.stringToEnum(PartKind, pstmt.column_text(1)) orelse
+                return error.Mismatch;
+            const sha = trim(pstmt.column_text(2));
+            if (sha.len == 0) continue;
+            try part_candidates.append(arena, .{
+                .commitment = pstmt.column_int(0),
+                .kind = pk,
+                .commit = try arena.dupe(u8, sha),
+                .created = pstmt.column_int(3),
+            });
+        }
+    }
+
+    var item_candidates: std.ArrayList(MergedCommitmentCandidate) = .empty;
+    {
+        var cstmt = try db.prepare(
+            "SELECT id, \"commit\" FROM commitment WHERE state_tag = 'merged' " ++
+                "ORDER BY id ASC LIMIT ?1",
+        );
+        defer cstmt.finalize();
+        try cstmt.bind_int(1, LIST_MAX);
+        while (try cstmt.step()) {
+            const sha = trim(cstmt.column_text(1));
+            if (sha.len == 0) continue;
+            try item_candidates.append(arena, .{
+                .id = cstmt.column_int(0),
+                .commit = try arena.dupe(u8, sha),
+            });
+        }
+    }
+
+    if (part_candidates.items.len == 0 and item_candidates.items.len == 0) return .{};
+
+    if (resolver == .repo_tags) {
+        if (!try has_any_green_tag(arena, io, repo_root)) return .{};
+    }
+
+    // Resolve git ancestry outside any SQLite write transaction.
+    var cache: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    var part_plans: std.ArrayList(VerifiedPartPlan) = .empty;
+    for (part_candidates.items) |cand| {
+        if (try resolve_green_test_ref(&cache, arena, io, repo_root, resolver, cand.commit)) |ref| {
+            try part_plans.append(arena, .{ .candidate = cand, .test_ref = ref });
+        }
+    }
+
+    var item_plans: std.ArrayList(VerifiedCommitmentPlan) = .empty;
+    for (item_candidates.items) |cand| {
+        if (try resolve_green_test_ref(&cache, arena, io, repo_root, resolver, cand.commit)) |ref| {
+            try item_plans.append(arena, .{ .id = cand.id, .commit = cand.commit, .test_ref = ref });
+        }
+    }
+
+    if (part_plans.items.len == 0 and item_plans.items.len == 0) return .{};
+
+    var verified_parts: std.ArrayList(Part) = .empty;
+    var verified_commitments: std.ArrayList(i64) = .empty;
+    var closed_requests: std.ArrayList(i64) = .empty;
+
+    {
+        try db.exec("BEGIN IMMEDIATE");
+        var committed = false;
+        defer if (!committed) {
+            db.exec("ROLLBACK") catch |err| {
+                std.log.warn("commitments: rollback failed in on_green_gate: {t}", .{err});
+            };
+        };
+
+        for (part_plans.items) |plan| {
+            const next: State = .{ .verified = .{
+                .commit = plan.candidate.commit,
+                .@"test" = plan.test_ref,
+            } };
+            const cols = state_cols(next);
+            var pupd = try db.prepare(
+                "UPDATE commitment_part SET state_tag = ?1, run = ?2, branch = ?3, " ++
+                    "\"commit\" = ?4, gate = ?5, test = ?6, reason = ?7, by_user = ?8, " ++
+                    "updated = ?9 WHERE commitment = ?10 AND kind = ?11 " ++
+                    "AND state_tag = 'merged' AND \"commit\" = ?12",
+            );
+            defer pupd.finalize();
+            try pupd.bind_text(1, cols.tag);
+            try pupd.bind_text(2, cols.run);
+            try pupd.bind_text(3, cols.branch);
+            try pupd.bind_text(4, cols.commit);
+            try pupd.bind_text(5, cols.gate);
+            try pupd.bind_text(6, cols.@"test");
+            try pupd.bind_text(7, cols.reason);
+            try pupd.bind_int(8, cols.by_user);
+            try pupd.bind_int(9, now_ms);
+            try pupd.bind_int(10, plan.candidate.commitment);
+            try pupd.bind_text(11, @tagName(plan.candidate.kind));
+            try pupd.bind_text(12, plan.candidate.commit);
+            _ = try pupd.step();
+            if (db.changes() > 0) {
+                try verified_parts.append(arena, .{
+                    .commitment = plan.candidate.commitment,
+                    .kind = plan.candidate.kind,
+                    .state = next,
+                    .created = plan.candidate.created,
+                    .updated = now_ms,
+                });
+            }
+        }
+
+        for (item_plans.items) |plan| {
+            if (try has_unverified_parts_db(db, plan.id)) continue;
+            const next: State = .{ .verified = .{
+                .commit = plan.commit,
+                .@"test" = plan.test_ref,
+            } };
+            const cols = state_cols(next);
+            var cupd = try db.prepare(
+                "UPDATE commitment SET state_tag = ?1, run = ?2, branch = ?3, " ++
+                    "\"commit\" = ?4, gate = ?5, test = ?6, reason = ?7, by_user = ?8, " ++
+                    "updated = ?9 WHERE id = ?10 AND state_tag = 'merged' AND \"commit\" = ?11",
+            );
+            defer cupd.finalize();
+            try cupd.bind_text(1, cols.tag);
+            try cupd.bind_text(2, cols.run);
+            try cupd.bind_text(3, cols.branch);
+            try cupd.bind_text(4, cols.commit);
+            try cupd.bind_text(5, cols.gate);
+            try cupd.bind_text(6, cols.@"test");
+            try cupd.bind_text(7, cols.reason);
+            try cupd.bind_int(8, cols.by_user);
+            try cupd.bind_int(9, now_ms);
+            try cupd.bind_int(10, plan.id);
+            try cupd.bind_text(11, plan.commit);
+            _ = try cupd.step();
+            if (db.changes() > 0) {
+                try append_unique_id(arena, &verified_commitments, plan.id);
+            }
+        }
+
+        try db.exec("COMMIT");
+        committed = true;
+    }
+
+    if (planner_db) |pdb| {
+        if (project.len > 0) {
+            for (verified_commitments.items) |cid| {
+                const item = (try get(db, arena, cid)) orelse continue;
+                switch (try close_request(pdb, arena, project, item, .user, null, now_ms)) {
+                    .closed => |closed| try append_unique_id(
+                        arena,
+                        &closed_requests,
+                        closed.request,
+                    ),
+                    .none, .refused => {},
+                }
+            }
+        }
+    }
+
+    return .{
+        .verified_parts = try verified_parts.toOwnedSlice(arena),
+        .verified_commitments = try verified_commitments.toOwnedSlice(arena),
+        .closed_requests = try closed_requests.toOwnedSlice(arena),
+    };
+}
+
+/// Moves each `merged{commit C}` commitment (and `merged{commit C}` part of a non-dropped
+/// commitment) whose `C` is an ancestor of (or equal to) `green_commit` S to
+/// `verified{commit C, test="green/S"}`, and closes the linked request row via `close_request`.
+pub fn on_green_gate(
+    db: Db,
+    planner_db: ?Db,
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    project: []const u8,
+    green_commit: []const u8,
+    now_ms: i64,
+) CloseError!GreenGateReport {
+    const clean_commit = trim(green_commit);
+    if (!is_valid_commit_arg(clean_commit)) return .{};
+    if (GREEN_TAG_PREFIX.len + clean_commit.len > FIELD_BYTES_MAX) return .{};
+    const test_ref = try arena.print("{s}{s}", .{ GREEN_TAG_PREFIX, clean_commit });
+    return verify_merged_against_green(
+        db,
+        planner_db,
+        arena,
+        io,
+        repo_root,
+        project,
+        .{ .specific = .{ .commit = clean_commit, .test_ref = test_ref } },
+        now_ms,
+    );
+}
+
+/// Reconciles `merged{commit C}` commitments and parts against local `green/<S>` git tags in
+/// `repo_root`. Returns immediately without invoking git when no merged rows exist.
+pub fn sync_green_gates(
+    db: Db,
+    planner_db: ?Db,
+    arena: Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    project: []const u8,
+    now_ms: i64,
+) CloseError!GreenGateReport {
+    return verify_merged_against_green(
+        db,
+        planner_db,
+        arena,
+        io,
+        repo_root,
+        project,
+        .repo_tags,
+        now_ms,
+    );
+}
+
 /// Request rows that are still open while the commitment that links them is merged,
 /// verified or dropped (excluding commitments that still have open parts).
 pub fn open_requests(
@@ -1662,4 +2075,108 @@ test "commitments store: on_lane_merge closes owned requests and keeps parted co
     const req_done = (try backlog.get(planner, arena, "p1", r_parted)).?;
     try testing.expectEqual(backlog.State.done, req_done.state);
     try testing.expectEqualStrings("sha_wiring", req_done.done_ref);
+}
+
+fn test_git(arena: Allocator, repo: []const u8, args: []const []const u8) ![]const u8 {
+    const out = (try git_exec.git(arena, testing.io, repo, args)) orelse return error.GitFailed;
+    return std.mem.trim(u8, out, " \t\r\n");
+}
+
+fn test_commit(
+    arena: Allocator,
+    dir: std.Io.Dir,
+    repo: []const u8,
+    name: []const u8,
+    data: []const u8,
+    msg: []const u8,
+) ![]const u8 {
+    try dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
+    _ = try test_git(arena, repo, &.{ "add", name });
+    _ = try test_git(arena, repo, &.{ "commit", "-m", msg });
+    return test_git(arena, repo, &.{ "rev-parse", "HEAD" });
+}
+
+test "commitments store: on_green_gate checks ancestry, parts guard and request close" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var repo_buf: [256]u8 = undefined;
+    const repo = try std.mem.print(&repo_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try test_git(arena, repo, &.{ "init", "-b", "main" });
+    _ = try test_git(arena, repo, &.{ "config", "user.email", "test@example.com" });
+    _ = try test_git(arena, repo, &.{ "config", "user.name", "Test User" });
+    _ = try test_git(arena, repo, &.{ "config", "commit.gpgsign", "false" });
+    _ = try test_git(arena, repo, &.{ "config", "tag.gpgsign", "false" });
+    _ = try test_git(arena, repo, &.{ "config", "core.hooksPath", "/dev/null" });
+    const sha_r = try test_commit(arena, tmp.dir, repo, "r.txt", "r\n", "root");
+    const sha_c = try test_commit(arena, tmp.dir, repo, "c.txt", "c\n", "commit C");
+    const sha_s = try test_commit(arena, tmp.dir, repo, "s.txt", "s\n", "commit S");
+    _ = try test_git(arena, repo, &.{ "checkout", "-b", "side", sha_r });
+    const sha_d = try test_commit(arena, tmp.dir, repo, "d.txt", "d\n", "commit D");
+    _ = try test_git(arena, repo, &.{ "checkout", "main" });
+
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer pdb.close();
+    try ensure(pdb);
+
+    var planner = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner.close();
+    try backlog.ensure(planner);
+
+    const req_c = (try backlog.add(planner, "p1", .{
+        .kind = .request,
+        .text = "Merged at C",
+        .actor = .user,
+    }, 10)).ok;
+    const cid_c = (try add(pdb, .{
+        .text = "Ancestor C",
+        .kind = .fix,
+        .source = .{ .user_message = req_c },
+    }, 11)).ok;
+    const cid_d = (try add(pdb, .{
+        .text = "Non-ancestor D",
+        .kind = .fix,
+        .source = .{ .decision = "d.md" },
+    }, 12)).ok;
+    const cid_mixed = (try add(pdb, .{
+        .text = "Mixed parts parent",
+        .kind = .feature,
+        .source = .{ .decision = "m.md" },
+        .parts = &.{ .code, .wiring },
+    }, 13)).ok;
+
+    _ = try set_state(pdb, arena, cid_c, .{ .merged = .{ .commit = sha_c } }, .user, null, 20);
+    _ = try set_state(pdb, arena, cid_d, .{ .merged = .{ .commit = sha_d } }, .user, null, 21);
+    _ = try set_part_state(pdb, cid_mixed, .code, .{ .merged = .{ .commit = sha_c } }, .user, null, 22);
+    _ = try set_part_state(pdb, cid_mixed, .wiring, .{ .merged = .{ .commit = sha_d } }, .user, null, 23);
+    _ = try set_state(pdb, arena, cid_mixed, .{ .merged = .{ .commit = sha_c } }, .user, null, 24);
+
+    const rep = try on_green_gate(pdb, planner, arena, testing.io, repo, "p1", sha_s, 30);
+    try testing.expectEqual(@as(usize, 1), rep.verified_parts.len);
+    try testing.expectEqual(cid_mixed, rep.verified_parts[0].commitment);
+    try testing.expectEqual(PartKind.code, rep.verified_parts[0].kind);
+    try testing.expectEqual(@as(usize, 1), rep.verified_commitments.len);
+    try testing.expectEqual(cid_c, rep.verified_commitments[0]);
+    try testing.expectEqual(@as(usize, 1), rep.closed_requests.len);
+    try testing.expectEqual(req_c, rep.closed_requests[0]);
+
+    const want_test = try arena.print("green/{s}", .{sha_s});
+    const got_c = (try get(pdb, arena, cid_c)).?;
+    try testing.expectEqual(StateTag.verified, std.meta.activeTag(got_c.state));
+    try testing.expectEqualStrings(sha_c, got_c.state.verified.commit);
+    try testing.expectEqualStrings(want_test, got_c.state.verified.@"test");
+
+    const got_d = (try get(pdb, arena, cid_d)).?;
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_d.state));
+
+    // Parent with unverified `wiring` part stays merged even though its own commit is ancestor C.
+    const got_mixed = (try get(pdb, arena, cid_mixed)).?;
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_mixed.state));
+    try testing.expectEqual(StateTag.verified, std.meta.activeTag(got_mixed.parts[0].state));
+    try testing.expectEqual(StateTag.merged, std.meta.activeTag(got_mixed.parts[1].state));
 }
