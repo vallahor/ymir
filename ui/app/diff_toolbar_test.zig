@@ -366,8 +366,8 @@ const ScaledTesting = struct {
     ) ymui.renderer.Wake {
         return s.inner.wait(timeout_ms, handles);
     }
-    pub fn clipboard_set(s: *ScaledTesting, text: []const u8) void {
-        s.inner.clipboard_set(text);
+    pub fn clipboard_set(s: *ScaledTesting, text: []const u8) ymui.CopyError!void {
+        try s.inner.clipboard_set(text);
     }
     pub fn title_set(s: *ScaledTesting, text: []const u8) void {
         s.inner.title_set(text);

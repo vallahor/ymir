@@ -1423,15 +1423,14 @@ pub const Renderer = struct {
     }
 
     /// A copy goes to the clipboard at once; a copy over CLIPBOARD_BYTES_MAX does not go.
-    pub fn clipboard_set(r: *Renderer, text: []const u8) void {
-        if (text.len > CLIPBOARD_BYTES_MAX) return;
-        const copy = r.gpa.dupeSentinel(u8, text, 0) catch {
-            log.warn("no memory for a copy of {d} bytes", .{text.len});
-            return;
-        };
+    pub fn clipboard_set(r: *Renderer, text: []const u8) ymui.CopyError!void {
+        if (text.len > CLIPBOARD_BYTES_MAX) return error.ClipboardTooLarge;
+        const copy = try r.gpa.dupeSentinel(u8, text, 0);
         defer r.gpa.free(copy);
-        if (!c.SDL_SetClipboardText(copy))
+        if (!c.SDL_SetClipboardText(copy)) {
             log.warn("SDL_SetClipboardText: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.ClipboardRefused;
+        }
     }
 
     pub fn title_set(r: *Renderer, text: []const u8) void {

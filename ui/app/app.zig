@@ -3584,6 +3584,7 @@ pub const App = struct {
         app.panels.fit(sizes, frame_metrics.size.width);
         var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
         try ctx.set_title(app.window_title(&title_buffer));
+        if (ctx.copy_failed) |failure| app.toasts.push_copy_failed(failure, ctx.now_ms);
         try app.images.begin_frame(
             app.gpa,
             @intFromPtr(&app.view),
@@ -4707,7 +4708,7 @@ pub const App = struct {
                 title_room,
                 &title_buf,
             );
-            const title_row = try bar.begin(
+            var title_row = try bar.begin(
                 ctx,
                 div().with_id(owner).tag("subagent_bar_title").w(.grow).px(.sm)
                     .overflow_x_hidden().gap(.sm).justify_center().items_center()
@@ -4727,10 +4728,49 @@ pub const App = struct {
                 now.line
             else
                 subagent_activity.subagent_footer_activity(snap, &act_buf);
-            if (live_act.len > 0) {
-                const fitted_w = ctx.text_size(.ui, fitted_title).width;
-                const act_room = @max(0, title_room - fitted_w - inset);
-                const act_width = @min(ctx.text_size(.small, live_act).width, act_room);
+            // The model, the state and the activity follow the title. The activity takes its
+            // room first; the model and the state take the room left. An activity that starts
+            // with the state ("Done · Issues") says it already.
+            const caption = snap.state.caption();
+            const act_shown = live_act.len > 0 and !std.mem.eql(u8, live_act, caption);
+            const after_title = @max(0, title_room - ctx.text_size(.ui, fitted_title).width - inset);
+            const act_width = if (act_shown)
+                @min(ctx.text_size(.small, live_act).width, after_title)
+            else
+                0;
+            var room = @max(0, after_title - act_width - (if (act_shown) inset else 0));
+            const state_said = act_shown and std.mem.startsWith(u8, live_act, caption);
+            const HeaderPart = struct {
+                tag: []const u8,
+                text: []const u8,
+                color: ymui.command.ColorToken,
+            };
+            const header_parts = [_]HeaderPart{
+                .{ .tag = "subagent_bar_model", .text = snap.model, .color = .muted },
+                .{
+                    .tag = "subagent_bar_state",
+                    .text = if (state_said) "" else caption,
+                    .color = snap.state.color(),
+                },
+            };
+            for (header_parts, 0..) |part, index| {
+                if (part.text.len == 0) continue;
+                var part_buf: [TITLE_BYTES_MAX]u8 = undefined;
+                const fitted = subagent_activity.subagent_chrome_fit(
+                    ctx,
+                    part.text,
+                    .small,
+                    room,
+                    &part_buf,
+                );
+                if (fitted.len == 0) continue;
+                try title_row.lower(ctx, div().key(index).tag(part.tag).child(
+                    kit.Label.new(fitted).text_role(.small).text_color(part.color)
+                        .whitespace_nowrap(),
+                ));
+                room = @max(0, room - ctx.text_size(.small, fitted).width - inset);
+            }
+            if (act_shown) {
                 try subagent_activity.subagent_center_label(
                     ctx,
                     .{ .width = act_width },

@@ -32,6 +32,53 @@ fn icons_in(ctx: *ymui.Context, tag: []const u8, out: []Icon) ![]Icon {
     return out[0..count];
 }
 
+/// Whether a text drawn inside the box of `tag` is `wanted`; its box when it is.
+fn text_in(ctx: *ymui.Context, tag: []const u8, wanted: []const u8) !?ymui.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    const box = ctx.box_of(id) orelse return error.TagNotFound;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text) continue;
+        if (!box.contains(c.box.center())) continue;
+        if (std.mem.eql(u8, ctx.event_text(c.kind.text.text), wanted)) return c.box;
+    }
+    return null;
+}
+
+test "subagent bar: the center header shows the subagent's model and state" {
+    const cases = [_]struct { state: []const u8, caption: []const u8 }{
+        .{ .state = "running", .caption = "Running" },
+        .{ .state = "done", .caption = "Done" },
+        .{ .state = "failed", .caption = "Failed" },
+    };
+    for (cases) |case| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        defer t.deinit();
+        try app.set_current("root");
+        try app.update_subagent(.{
+            .session = "w_1",
+            .name = "Reviewer",
+            .state = case.state,
+            .model = "anthropic/claude-sonnet-5-5",
+        });
+        app.open_subagent(0);
+        _ = try t.settle(ctx, &app);
+        const title = ctx.box_of(ctx.find_tag("subagent_bar_title") orelse
+            return error.TagNotFound) orelse return error.TagNotFound;
+        const model = try text_in(ctx, "subagent_bar", "anthropic/claude-sonnet-5-5") orelse
+            return error.ModelNotShown;
+        const state = try text_in(ctx, "subagent_bar", case.caption) orelse
+            return error.StateNotShown;
+        // Both sit in the title's row, after the title.
+        try T.expect(title.contains(model.center()));
+        try T.expect(title.contains(state.center()));
+        try T.expect(model.x < state.x);
+    }
+}
+
 test "subagent tab: the active command shows elapsed seconds and clears on completion" {
     var app: App = .init(gpa);
     defer app.deinit();

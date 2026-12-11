@@ -201,6 +201,27 @@ pub const Clipboard = union(enum) {
     }
 };
 
+/// What a renderer's `clipboard_set` returns when the copy does not reach the clipboard.
+pub const CopyError = error{ ClipboardTooLarge, OutOfMemory, ClipboardRefused };
+
+/// Why a copy did not reach the clipboard.
+pub const CopyFailure = enum(u8) {
+    /// Over the renderer's clipboard limit.
+    too_large,
+    /// No memory for the copy.
+    out_of_memory,
+    /// The system clipboard refused the text.
+    refused,
+
+    pub fn of(err: CopyError) CopyFailure {
+        return switch (err) {
+            error.ClipboardTooLarge => .too_large,
+            error.OutOfMemory => .out_of_memory,
+            error.ClipboardRefused => .refused,
+        };
+    }
+};
+
 pub const Input = struct {
     metrics: Metrics,
     events: *const EventList,
@@ -425,6 +446,11 @@ pub const Context = struct {
     reduce_motion: bool,
     shadows: bool = true,
     extras: command.Extras = .{},
+    /// The copy of the build before this one did not reach the clipboard: read in this build.
+    copy_failed: ?CopyFailure = null,
+    /// A failed copy of this build, set after it ends (`renderer.run_frame`): the next build
+    /// reads it as `copy_failed`.
+    copy_failed_next: ?CopyFailure = null,
     scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
     /// The element whose box the caret's box is relative to, until `end` places it in this
     /// frame's layout.
@@ -1434,6 +1460,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
+    ctx.copy_failed = ctx.copy_failed_next;
+    ctx.copy_failed_next = null;
     ctx.drag_id_count = 0;
     ctx.scroll_entry_count = 0;
     ctx.scroll_viewport = null;

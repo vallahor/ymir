@@ -186,7 +186,7 @@ test "sidebar Copy ID: a replacement at the old index cannot take a pending menu
     try screen.init(wide);
     defer screen.deinit();
     try open_copy_menu(&screen);
-    screen.t.clipboard_set("keep");
+    try screen.t.clipboard_set("keep");
     try screen.t.click_tag(screen.ctx, "session_copy_id");
     try screen.app.set_sessions(&.{ copy_sessions[0], sessions[1] });
     try screen.settle();
@@ -200,7 +200,7 @@ test "sidebar Copy ID: Escape and an outside press dismiss without copying" {
     var screen: Screen = undefined;
     try screen.init(wide);
     defer screen.deinit();
-    screen.t.clipboard_set("keep");
+    try screen.t.clipboard_set("keep");
     for ([_]bool{ false, true }) |outside| {
         try open_copy_menu(&screen);
         if (outside) {
@@ -421,6 +421,36 @@ test "app pointer: one click on a hover-only Copy icon copies once" {
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try click_held(&screen, "copy_fence");
     try testing.expectEqualStrings("zig build test", screen.t.clipboard_text());
+}
+
+test "app pointer: a Copy that the clipboard refuses shows a notice" {
+    var screen: Screen = undefined;
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    const toasts_file = @import("toasts.zig");
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const text = try label_box(&frame, "I run them:");
+    try screen.t.push(.{ .motion = .{ .position = text.center() } });
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    screen.t.clipboard_refuse = true;
+    try click_held(&screen, "copy_message");
+    try testing.expectEqualStrings("", screen.t.clipboard_text());
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqual(1, screen.app.toasts.count);
+    try testing.expectEqualStrings(toasts_file.COPY_REFUSED, screen.app.toasts.list[0].text());
+    // The notice is the toast card at the bottom right, as the other toasts.
+    const notice = try screen.box("toast");
+    try testing.expectEqual(1200 - 16, notice.x + notice.width);
+    try testing.expect(notice.y + notice.height <= 700 - 16);
+    // The next copy that goes shows no second notice.
+    screen.t.clipboard_refuse = false;
+    try click_held(&screen, "copy_message");
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqual(1, screen.app.toasts.count);
+    try testing.expectEqualStrings(
+        "I run them:\n```zig\nzig build test\n```\nDone.",
+        screen.t.clipboard_text(),
+    );
 }
 
 test "app pointer: the sideways wheel and Shift with the wheel move the selected row's code" {

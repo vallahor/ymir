@@ -1450,7 +1450,7 @@ const MeasureRenderer = struct {
         return .timeout;
     }
 
-    pub fn clipboard_set(_: *MeasureRenderer, _: []const u8) void {}
+    pub fn clipboard_set(_: *MeasureRenderer, _: []const u8) ymui.CopyError!void {}
     pub fn title_set(_: *MeasureRenderer, _: []const u8) void {}
 };
 

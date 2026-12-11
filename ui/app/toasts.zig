@@ -48,6 +48,10 @@ pub const DISK_LOW: u64 = 20 << 30;
 pub const DISK_OK: u64 = 22 << 30;
 /// The free space is measured again after this long.
 pub const DISK_CHECK_MS: u64 = 60_000;
+/// The notices of a copy that did not reach the clipboard.
+pub const COPY_TOO_LARGE = "Copy failed: the text is too large for the clipboard.";
+pub const COPY_NO_MEMORY = "Copy failed: no memory for the text.";
+pub const COPY_REFUSED = "Copy failed: the system clipboard refused the text.";
 /// The bytes of a size text ("1023.9 GB").
 const SIZE_BYTES_MAX = 32;
 
@@ -219,6 +223,15 @@ pub const Toasts = struct {
         @memcpy(toast.text_bytes[0..shown.len], shown);
         toasts.list[toasts.count] = toast;
         toasts.count += 1;
+    }
+
+    /// The notice of a copy that did not reach the clipboard (A7).
+    pub fn push_copy_failed(toasts: *Toasts, failure: ymui.CopyFailure, now_ms: u64) void {
+        toasts.push_error(switch (failure) {
+            .too_large => COPY_TOO_LARGE,
+            .out_of_memory => COPY_NO_MEMORY,
+            .refused => COPY_REFUSED,
+        }, now_ms);
     }
 
     /// An error toast that goes after `ERROR_MS` and appends to Recent errors history

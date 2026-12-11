@@ -18,24 +18,24 @@ text 83,55 14x14 role=ui color=muted "◉" icon=eye
 text 105,55 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 127,55 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,84 144x590
-rectangle 10,84 144x126 color=background radius=card
+rectangle 10,84 144x132 color=background radius=card
 text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,92 66x16
 text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 127,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-text 33,124 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,123 84x16
-text 58,123 80x16 role=medium color=text "Fix the p…"
+text 33,126 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,125 84x16
+text 58,125 80x16 role=medium color=text "Fix the p…"
 scissor_end 0,0 0x0
-rectangle 14,146 136x30 color=selection radius=round tag=session_1
-text 33,154 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,153 84x16
-text 58,153 80x16 role=medium color=strong "New sessi…"
+rectangle 14,150 136x30 color=selection radius=round tag=session_1
+text 33,158 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,157 84x16
+text 58,157 80x16 role=medium color=strong "New sessi…"
 scissor_end 0,0 0x0
-text 33,184 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,183 84x16
-text 58,183 80x16 role=medium color=text "Write the…"
+text 33,190 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,189 84x16
+text 58,189 80x16 role=medium color=text "Write the…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 13,689 14x14 role=ui color=muted "⚙" icon=oct_gear

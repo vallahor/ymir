@@ -195,7 +195,7 @@ pub fn Driver(comptime Inner: type) type {
         }
 
         /// Keeps the start of the last copy, up to `clipboard_bytes_max`.
-        pub fn clipboard_set(d: *D, text: []const u8) void {
+        pub fn clipboard_set(d: *D, text: []const u8) context.CopyError!void {
             const len = @min(text.len, clipboard_bytes_max);
             @memcpy(d.clipboard[0..len], text[0..len]);
             d.clipboard_len = @intCast(len);
@@ -251,6 +251,8 @@ pub const Testing = struct {
     frame_ms: u32 = 16,
     clipboard: [clipboard_bytes_max]u8 = undefined,
     clipboard_len: u32 = 0,
+    /// Set to true by tests of a copy that the system clipboard refuses.
+    clipboard_refuse: bool = false,
     /// What `title_inset` answers: the window buttons' width that a test sets.
     inset: f32 = 0,
     /// The window drag rectangles of the last frame.
@@ -352,8 +354,10 @@ pub const Testing = struct {
         return .timeout;
     }
 
-    /// Keeps the start of the last copy, up to `clipboard_bytes_max`.
-    pub fn clipboard_set(t: *Testing, text: []const u8) void {
+    /// Keeps the start of the last copy, up to `clipboard_bytes_max`; with `clipboard_refuse`
+    /// it refuses the copy as a system clipboard can.
+    pub fn clipboard_set(t: *Testing, text: []const u8) context.CopyError!void {
+        if (t.clipboard_refuse) return error.ClipboardRefused;
         const len = @min(text.len, clipboard_bytes_max);
         @memcpy(t.clipboard[0..len], text[0..len]);
         t.clipboard_len = @intCast(len);
