@@ -280,6 +280,10 @@ const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads i
     "Edit when you can name the place, the existing code it reuses and the done check. For a " ++
     "question, answer once each figure is confirmed by a read; cross-check counts that " ++
     "come from an index.";
+/// The budget line on the last result of step 1 of a turn with the default window and a 0k context.
+const FIRST_STEP_BUDGET =
+    "[ymir budget] step 1 of 256 in this turn, 0 min elapsed (no time limit), context " ++
+    "0k of 170k tokens before the next fold. Use the steps the task needs.";
 
 const guide_phase = @import("guide_phase.zig");
 const GUIDE_PREFIX = @import("guide.zig").PREFIX;
@@ -1596,7 +1600,7 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
         "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult ran " ++
-            "{\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            "{\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET ++
             "\nstart\ndelta donedone\nend donedone\ndone\n",
         out.written(),
     );
@@ -1633,28 +1637,41 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
 }
 
-test "agent step limit: the budget line shows at fixed steps with the minutes" {
+test "agent step limit: the budget line shows at fixed steps with the minutes and the context" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const minute = std.time.ns_per_min;
+    const context: Native.BudgetContext = .{ .tokens = 41_600, .threshold = 170_000 };
     try testing.expectEqualStrings(
-        "[ymir budget] step 64 of 256 in this turn, 3 min elapsed",
-        try Native.budget_line(arena, 64, 3 * minute + minute / 2),
+        "[ymir budget] step 1 of 256 in this turn, 0 min elapsed (no time limit), context " ++
+            "42k of 170k tokens before the next fold. Use the steps the task needs.",
+        try Native.budget_line(arena, 1, 0, context),
     );
     try testing.expectEqualStrings(
-        "[ymir budget] step 240 of 256 in this turn, 41 min elapsed. Commit your work and " ++
-            "write what is left.",
-        try Native.budget_line(arena, 240, 41 * minute),
+        "[ymir budget] step 64 of 256 in this turn, 3 min elapsed (no time limit), context " ++
+            "42k of 170k tokens before the next fold",
+        try Native.budget_line(arena, 64, 3 * minute + minute / 2, context),
+    );
+    try testing.expectEqualStrings(
+        "[ymir budget] step 240 of 256 in this turn, 41 min elapsed (no time limit), context " ++
+            "42k of 170k tokens before the next fold. Commit your work and write what is left.",
+        try Native.budget_line(arena, 240, 41 * minute, context),
+    );
+    // No fold is set: the line has no context figure.
+    try testing.expectEqualStrings(
+        "[ymir budget] step 64 of 256 in this turn, 0 min elapsed (no time limit)",
+        try Native.budget_line(arena, 64, 0, .{ .tokens = 41_600, .threshold = 0 }),
     );
     var shown: u32 = 0;
     for (0..Native.STEPS_MAX + 1) |step| {
-        if ((try Native.budget_line(arena, @intCast(step), 0)).len > 0) shown += 1;
+        if ((try Native.budget_line(arena, @intCast(step), 0, context)).len > 0) shown += 1;
     }
-    try testing.expectEqual(@as(u32, 8), shown);
-    try testing.expectEqualStrings("", try Native.budget_line(arena, 0, 0));
-    try testing.expectEqualStrings("", try Native.budget_line(arena, 216, 0));
-    try testing.expectEqualStrings("", try Native.budget_line(arena, 233, 0));
+    try testing.expectEqual(@as(u32, 9), shown);
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 0, 0, context));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 2, 0, context));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 216, 0, context));
+    try testing.expectEqualStrings("", try Native.budget_line(arena, 233, 0, context));
 }
 
 test "agent core: step limit: the last result shows the step budget at fixed steps" {
@@ -1680,22 +1697,41 @@ test "agent core: step limit: the last result shows the step budget at fixed ste
     const messages = h.native.history.items();
     try testing.expectEqual(@as(usize, 1 + 2 * Native.STEPS_MAX), messages.len);
     var shown: u32 = 0;
+    var tokens_before: u64 = 0;
     for (1..Native.STEPS_MAX + 1) |step| {
         const text = messages[2 * step].blocks[0].tool_result.parts[0].text;
         const line = std.mem.find(u8, text, "[ymir budget]") orelse continue;
         shown += 1;
-        var want_buffer: [160]u8 = undefined;
+        // The context figure grows with the history; the rest of the line is exact.
+        const budget = text[line..];
+        const head = "context ";
+        const figure_at = (std.mem.find(u8, budget, head) orelse
+            return error.TestUnexpectedResult) + head.len;
+        const figure_end = std.mem.findScalarPos(u8, budget, figure_at, 'k') orelse
+            return error.TestUnexpectedResult;
+        const tokens = try std.fmt.parseInt(u64, budget[figure_at..figure_end], 10);
+        try testing.expect(tokens >= tokens_before);
+        tokens_before = tokens;
+        const tail = if (step == 1)
+            ". Use the steps the task needs."
+        else if (step == 240)
+            ". Commit your work and write what is left."
+        else
+            "";
+        var want_buffer: [200]u8 = undefined;
         const want = try std.mem.print(
             &want_buffer,
-            "[ymir budget] step {d} of 256 in this turn, 0 min elapsed{s}",
-            .{ step, if (step == 240) ". Commit your work and write what is left." else "" },
+            "[ymir budget] step {d} of 256 in this turn, 0 min elapsed (no time limit), " ++
+                "context {d}k of 170k tokens before the next fold{s}",
+            .{ step, tokens, tail },
         );
-        try testing.expectEqualStrings(want, text[line..]);
-        const marked = step == 64 or step == 128 or step == 192 or step == 224 or
+        try testing.expectEqualStrings(want, budget);
+        const marked = step == 1 or step == 64 or step == 128 or step == 192 or step == 224 or
             step == 232 or step == 240 or step == 248 or step == 256;
         try testing.expect(marked);
     }
-    try testing.expectEqual(@as(u32, 8), shown);
+    try testing.expectEqual(@as(u32, 9), shown);
+    try testing.expect(tokens_before > 0);
     try h.finish();
 }
 
@@ -2122,7 +2158,7 @@ test "agent core: the tool's result details go out with its end" {
     try testing.expect(std.mem.find(
         u8,
         out.written(),
-        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET ++
             " details {\"engine\":\"native\",\"calls\":0}\n",
     ) != null);
     try h.finish();
@@ -2778,7 +2814,7 @@ test "agent core: a cancel in a mixed answer keeps one result per call in answer
         tools_module.INTERRUPTED,
         tools_module.INTERRUPTED,
         History.NOT_STARTED,
-        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE,
+        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET,
     };
     for (results, MIXED_CALLS, texts) |block, pair, text| {
         try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
@@ -2827,10 +2863,12 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try pull(&h.native, &out, true);
     try testing.expectEqualStrings(
         "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult Blocked: no " ++
-            "shell\n" ++ NO_CHANGE_GUIDE ++ " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            "shell\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET ++
+            " (error)\nstart\ndelta a\nend a\ndone\n" ++
             "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\n" ++
             "approval run bash?\n" ++
-            "result ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
+            "result ran {\"command\":\"ls\"}\n" ++ FIRST_STEP_BUDGET ++
+            "\nstart\ndelta b\nend b\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -3042,10 +3080,12 @@ test "agent core: a denied ask gives the gate's mode or rule text, else the defa
     }
     const asked = "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\napproval ls\n";
     try testing.expectEqualStrings(
-        asked ++ "result " ++ mode_text ++ "\n" ++ NO_CHANGE_GUIDE ++
+        asked ++ "result " ++ mode_text ++ "\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET ++
             " (error)\nstart\ndelta a\nend a\ndone\n" ++
-            asked ++ "result " ++ rule_text ++ " (error)\nstart\ndelta b\nend b\ndone\n" ++
-            asked ++ "result the user denied it (error)\nstart\ndelta c\nend c\ndone\n",
+            asked ++ "result " ++ rule_text ++ "\n" ++ FIRST_STEP_BUDGET ++
+            " (error)\nstart\ndelta b\nend b\ndone\n" ++
+            asked ++ "result the user denied it\n" ++ FIRST_STEP_BUDGET ++
+            " (error)\nstart\ndelta c\nend c\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("", t.runs.items);
@@ -3101,7 +3141,7 @@ test "agent core: a deny with a note gives the rule text with the note" {
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings(
         "Blocked: the user did not allow it (the project policy rule \"ask exec npm publish *\")" ++
-            ": use the staging registry\n" ++ NO_CHANGE_GUIDE,
+            ": use the staging registry\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET,
         results[0].tool_result.parts[0].text,
     );
     try testing.expect(results[0].tool_result.is_error);
@@ -3137,7 +3177,8 @@ test "agent core: a stop during an approval refuses the call with the mode text 
     try testing.expect(agent.next() == null);
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings(
-        "Blocked by ymir's ask mode (the user did not allow it).\n" ++ NO_CHANGE_GUIDE,
+        "Blocked by ymir's ask mode (the user did not allow it).\n" ++ NO_CHANGE_GUIDE ++
+            "\n" ++ FIRST_STEP_BUDGET,
         results[0].tool_result.parts[0].text,
     );
     try testing.expect(results[0].tool_result.is_error);
@@ -3320,7 +3361,8 @@ test "agent core: approval rejects stale nonces even with the same call id" {
     defer out.deinit();
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\nstart\ndelta a\nend a\ndone\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET ++
+            "\nstart\ndelta a\nend a\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -3486,7 +3528,7 @@ test "agent core: cancel interrupts bash and leaves the dependent bash unstarted
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings(tools_module.INTERRUPTED, results[0].tool_result.parts[0].text);
     try testing.expectEqualStrings(
-        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE,
+        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET,
         results[1].tool_result.parts[0].text,
     );
     try testing.expect(results[1].tool_result.is_error);
@@ -5126,7 +5168,10 @@ test "tool_renamed: a direct call by an old name runs nothing and names the new 
         try testing.expect(found);
         const refusal = "no tool " ++ pair[0] ++ ": it is " ++ pair[1] ++
             " now; call " ++ pair[1] ++ "{...} in codemode";
-        try testing.expectEqualStrings(refusal ++ "\n" ++ NO_CHANGE_GUIDE, result.parts[0].text);
+        try testing.expectEqualStrings(
+            refusal ++ "\n" ++ NO_CHANGE_GUIDE ++ "\n" ++ FIRST_STEP_BUDGET,
+            result.parts[0].text,
+        );
         try h.finish();
     }
 }
@@ -5782,10 +5827,14 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
     };
     try testing.expect(wire_result.get("details") == null);
     const expected = "stream proof";
+    const expected_wire = expected ++ "\n" ++ FIRST_STEP_BUDGET;
     switch (wire) {
-        .responses => try testing.expectEqualStrings(expected, wire_result.get("output").?.string),
+        .responses => try testing.expectEqualStrings(
+            expected_wire,
+            wire_result.get("output").?.string,
+        ),
         .anthropic => try testing.expectEqualStrings(
-            expected,
+            expected_wire,
             wire_result.get("content").?.array.items[0].object.get("text").?.string,
         ),
         .chat, .custom => unreachable,
@@ -5935,7 +5984,10 @@ test "agent core: a remapped codemode alias meets the final tool gate" {
     try testing.expect(result.get("is_error").?.bool);
     const content = result.get("content").?.array.items;
     try testing.expectEqual(1, content.len);
-    try testing.expectEqualStrings("Blocked: no read", content[0].object.get("text").?.string);
+    try testing.expectEqualStrings(
+        "Blocked: no read\n" ++ FIRST_STEP_BUDGET,
+        content[0].object.get("text").?.string,
+    );
 }
 
 test "agent core: codemode overlap off keeps execution after the answer" {
