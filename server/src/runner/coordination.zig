@@ -1,4 +1,4 @@
-//! The coordination tools of a runner process (start{}, start_subagent{}, plan{}, msg, wait,
+//! The coordination tools of a runner process (subagent.*{}, plan{}, msg, wait,
 //! query). A request to the host's scheduler goes as a request row in project.db; the host
 //! answers with a reply row and rings this runner's bell, so the call waits without a poll.
 //! `Coordination.catalog` puts the tools on top of the session's own catalog for codemode.
@@ -1146,23 +1146,6 @@ fn bad_args(
 }
 
 const ForwardArgs = union(enum) {
-    start: struct {
-        task: []const u8,
-        kind: ?[]const u8 = null,
-        agent: ?[]const u8 = null,
-        step: u32,
-        of: []const u8,
-        query_skip: ?[]const u8,
-        name: []const u8,
-        model: []const u8,
-        effort: ?std.json.Value,
-        policy: ?std.json.Value,
-        worktree: ?bool,
-        lessons: []const u8,
-        goal: []const u8 = "",
-        accept: ?std.json.Value = null,
-        checks: ?std.json.Value = null,
-    },
     plan_step: struct {
         step: u32,
         state: []const u8,
@@ -1175,13 +1158,6 @@ const ForwardArgs = union(enum) {
         skills: ?[]const []const u8,
     },
     plan_show: struct { plan: i64 },
-
-    fn name(args: ForwardArgs) Coordinator.Name {
-        return switch (args) {
-            .start => .subagent,
-            .plan_step, .plan_show => .plan,
-        };
-    }
 };
 
 /// A call of the coordinator; its text joins its details, the helper's result table.
@@ -1191,15 +1167,14 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
-        inline .start, .plan_step => |payload| try std.json.Stringify.valueAlloc(
+        .plan_step => |payload| try std.json.Stringify.valueAlloc(
             arena,
             payload,
             .{ .emit_null_optional_fields = false },
         ),
-        inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
+        .plan_show => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
-    if (args == .start) return coordination.coordinator.start_subagent(arena, json, .{});
-    return coordination.coordinator.call(arena, args.name(), json);
+    return coordination.coordinator.call(arena, .plan, json);
 }
 
 const ForwardDetails = union(enum) {
@@ -1411,47 +1386,6 @@ test "msg_send_each: in a script, msg send to an array sends once per id; a bad 
     try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
 }
 
-/// C6: a subagent, a reviewer or a specialist starts nothing; the route gives the text. A
-/// consultant and an oracle keep the start refusals of their own paths.
-fn subagent_start_refusal(
-    coordination: *Coordination,
-    arena: Allocator,
-    call: route.CoordCall,
-) Allocator.Error!?catalog_module.Result {
-    const role = coordination.coordinator.caller.role;
-    const refusal = route.check(role, call) orelse return null;
-    switch (refusal) {
-        .subagent_starts_nothing, .orchestrator_needs_workflow => {},
-        .not_in_role,
-        .removed,
-        .consultant_starts_nothing,
-        .oracle_starts_nothing,
-        .wrong_workflow_form,
-        .workflow_dry_run,
-        => return null,
-    }
-    const words = try route.text(arena, refusal, .{ .role = role, .call = call });
-    return .{ .text = words, .failed = true };
-}
-
-const StartArgs = struct {
-    task: ?[]const u8 = null,
-    kind: ?[]const u8 = null,
-    agent: []const u8 = "",
-    step: u32 = 0,
-    plan: i64 = 0,
-    of: []const u8 = "",
-    query_skip: ?[]const u8 = null,
-    name: []const u8 = "",
-    model: []const u8 = "",
-    effort: std.json.Value = .{ .number_string = "" },
-    policy: ?std.json.Value = null,
-    worktree: ?bool = null,
-    goal: []const u8 = "",
-    accept: ?std.json.Value = null,
-    checks: ?std.json.Value = null,
-};
-
 /// Use the model in force when the caller did not select one for the subagent.
 fn start_model(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
     const coordination: *const Coordination = @ptrCast(@alignCast(context));
@@ -1638,180 +1572,10 @@ fn agent_call(
     });
 }
 
-/// start{task, kind?, step?, of?, scout or query_skip, name?, ...}: starts a subagent run; a
-/// missing or unusable name is inferred (subagent/subagent_name.zig). details: {run, text}.
-fn start(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!catalog_module.Result {
-    const start_fields = @import("../codemode/start_fields.zig");
-    if (try start_fields.unknown(arena, .coordination, args_json)) |refusal| {
-        return .{ .text = refusal, .failed = true };
-    }
-    const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .subagent, err);
-    if (fields != .object) return bad_args(arena, .subagent, error.UnexpectedToken);
-    if (coordination.coordinator.caller.role == .consultant) return .{
-        .text = "subagent start: a consultant starts and commands no subagents",
-        .failed = true,
-    };
-    if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
-    const task_required: catalog_module.Result = .{
-        .text = "subagent.code: task is required: subagent.code{task=\"...\", query_skip=\"...\"}",
-        .failed = true,
-    };
-    // The task is checked before the field types, as the reference does.
-    if (!fields.object.contains("task")) return task_required;
-    const lessons = start_lessons(fields.object.get("lessons")) catch |err|
-        return lessons_refusal(arena, err);
-    const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch |err| return bad_args(arena, .subagent, err);
-    const task = args.task orelse return task_required;
-    if (args.step != 0)
-        coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
-    const result = try coordination.forward(arena, .{ .start = .{
-        .task = task,
-        .kind = args.kind,
-        .agent = if (args.agent.len > 0) args.agent else null,
-        .step = args.step,
-        .of = args.of,
-        .query_skip = args.query_skip,
-        .name = args.name,
-        .model = args.model,
-        .effort = if (args.effort == .number_string and args.effort.number_string.len == 0)
-            null
-        else
-            args.effort,
-        .policy = args.policy,
-        .worktree = args.worktree,
-        .lessons = lessons,
-        .goal = args.goal,
-        .accept = args.accept,
-        .checks = args.checks,
-    } });
-    if (result.failed) return result;
-    const started = try read_details(Started, arena, result.details_json) orelse return result;
-    return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
-}
-
-const LESSONS_ABOUT_BYTES_MAX = @import("../lessons/store.zig").ABOUT_MAX;
-const LessonsError = error{ EmptyLessonQuery, LessonQueryTooLong };
-
-fn start_lessons(value: ?std.json.Value) LessonsError![]const u8 {
-    const field = value orelse return "";
-    if (field != .string) return error.EmptyLessonQuery;
-    const view = std.unicode.Utf8View.init(field.string) catch return error.EmptyLessonQuery;
-    var iterator = view.iterator();
-    var first: ?usize = null;
-    var last: usize = 0;
-    while (iterator.i < field.string.len) {
-        const at = iterator.i;
-        const rune = iterator.nextCodepoint() orelse break;
-        switch (rune) {
-            0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a => {},
-            0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
-            else => {
-                if (first == null) first = at;
-                last = iterator.i;
-            },
-        }
-    }
-    const about = field.string[first orelse return error.EmptyLessonQuery .. last];
-    if (about.len > LESSONS_ABOUT_BYTES_MAX) return error.LessonQueryTooLong;
-    return about;
-}
-
-fn lessons_refusal(arena: Allocator, err: LessonsError) Allocator.Error!catalog_module.Result {
-    return .{ .failed = true, .text = switch (err) {
-        error.EmptyLessonQuery => "subagent: lessons must be a nonempty about-query string",
-        error.LessonQueryTooLong => try arena.print(
-            "subagent: lessons is at most {d} bytes",
-            .{LESSONS_ABOUT_BYTES_MAX},
-        ),
-    } };
-}
-
 const LESSONS_ONLY_ON_START: catalog_module.Result = .{
     .text = "subagent: lessons is only valid on start",
     .failed = true,
 };
-
-/// Validate the subagent tool's input before scheduling it through the shared start path.
-fn start_subagent(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!catalog_module.Result {
-    var args = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .subagent, err);
-    if (args != .object) return .{ .text = "subagent: the arguments are not JSON", .failed = true };
-    const object = &args.object;
-    if (object.get("effort")) |effort| {
-        if (effort != .string or @import("../agent/thinking.zig").Level.parse(effort.string) == null) {
-            return .{ .text = Coordinator.EFFORT_ERROR, .failed = true };
-        }
-    }
-    const lessons = start_lessons(object.get("lessons")) catch |err|
-        return lessons_refusal(arena, err);
-    if (object.get("metadata")) |metadata| {
-        if (metadata != .object) {
-            return .{ .text = "subagent: bad subagent metadata or JSON", .failed = true };
-        }
-    }
-    if (object.get("of")) |of| if (of == .object) {
-        if (of.object.get("id")) |id| if (id == .string) try object.put(arena, "of", id);
-    };
-    if (try start_subagent_type_error(arena, object)) |problem| {
-        return .{ .text = problem, .failed = true };
-    }
-    const plan_id: i64 = if (object.get("plan")) |plan_field| switch (plan_field) {
-        .integer => |id| id,
-        .string => |label| std.fmt.parseInt(i64, if (std.mem.startsWith(u8, label, "P"))
-            label[1..]
-        else
-            label, 10) catch return .{ .text = try arena.print(
-            "subagent: plan {s} names no single plan: pass its number (696 or \"P696\"); " ++
-                "plan{{}} shows it",
-            .{try link_module.quote_alloc(arena, if (label.len <= PLAN_LABEL_SHOWN_MAX)
-                label
-            else
-                try arena.print("{s}…", .{label[0..PLAN_LABEL_SHOWN_MAX]}))},
-        ), .failed = true },
-        else => 0,
-    } else 0;
-    const priority = if (object.get("priority")) |field| field.integer else 0;
-    const options: Coordinator.SubagentStartOptions = .{
-        .skills = object.get("skills") orelse .null,
-        .strategy = if (object.get("strategy")) |field|
-            std.meta.stringToEnum(run_module.Strategy, field.string) orelse .one_for_all
-        else
-            .one_for_all,
-        .restart = if (object.get("restart")) |field|
-            std.meta.stringToEnum(run_module.Restart, field.string) orelse .transient
-        else
-            .transient,
-        .priority = std.math.lossyCast(i32, priority),
-    };
-    if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
-    if (plan_id != 0 or object.contains("step")) {
-        coordination.use_plan(plan_id) catch |err| return failed(arena, "subagent", err);
-    }
-    var forwarded: std.json.ObjectMap = .empty;
-    for ([_][]const u8{
-        "task",     "kind",  "name",       "step",     "of",     "model", "effort",
-        "worktree", "group", "query_skip", "metadata", "policy", "agent", "request",
-    }) |key| {
-        if (object.get(key)) |field| try forwarded.put(arena, key, field);
-    }
-    coordination.coordinator.backlog_project = coordination.backlog_project;
-    if (lessons.len != 0) try forwarded.put(arena, "lessons", .{ .string = lessons });
-    if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
-    const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
-    return coordination.coordinator.start_subagent(arena, payload, options);
-}
 
 /// The names of a skills field that `skill_names_problem` took; the plan tool trims them.
 fn skill_list(arena: Allocator, skills: std.json.Value) Allocator.Error![]const []const u8 {
@@ -1836,60 +1600,6 @@ fn step_skills(
         .failed = true,
     } };
     return .{ .names = try skill_list(arena, given) };
-}
-
-/// Bytes of a plan label that a refusal shows at most; a longer label is cut there.
-const PLAN_LABEL_SHOWN_MAX = 60;
-
-/// The subagent argument reader reports the token's position in the compact tool arguments.
-fn start_subagent_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
-    const FieldType = enum { string, int, bool };
-    const types = std.StaticStringMap(FieldType).initComptime(.{
-        .{ "task", .string },  .{ "kind", .string },     .{ "name", .string },
-        .{ "model", .string }, .{ "of", .string },       .{ "agent", .string },
-        .{ "group", .string }, .{ "strategy", .string }, .{ "priority", .int },
-        .{ "step", .int },     .{ "restart", .string },  .{ "worktree", .bool },
-    });
-    var offset: usize = "{\"action\":\"start\"".len;
-    for (object.keys(), object.values()) |key, field| {
-        if (std.mem.eql(u8, key, "plan")) continue;
-        offset += (try std.json.Stringify.valueAlloc(arena, key, .{})).len + 2;
-        const encoded = try std.json.Stringify.valueAlloc(arena, field, .{});
-        const expected = types.get(key);
-        if (expected) |kind| if (field != @as(std.meta.Tag(std.json.Value), switch (kind) {
-            .string => .string,
-            .int => .integer,
-            .bool => .bool,
-        })) {
-            const token: struct { kind: []const u8, text: []const u8 } = switch (field) {
-                .object => .{ .kind = "Open_Brace", .text = "{" },
-                .array => |arr| if (arr.items.len == 0)
-                    .{ .kind = "Open_Brace", .text = "{" }
-                else
-                    .{ .kind = "Open_Bracket", .text = "[" },
-                .string => .{ .kind = "String", .text = encoded },
-                .bool => .{ .kind = if (field.bool) "True" else "False", .text = encoded },
-                .null => .{ .kind = "Null", .text = encoded },
-                else => .{ .kind = "Number", .text = encoded },
-            };
-            return try arena.print(
-                "subagent: a field has the wrong type (Unsupported_Type_Error{{id = {t}, " ++
-                    "token = Token{{pos = Pos{{offset = {d}, line = 1, column = {d}}}, " ++
-                    "kind = {s}, text = {s}}}, field = {s}}}): " ++
-                    "id, of, name, model and task take text; plan and step take numbers",
-                .{
-                    kind,
-                    offset,
-                    offset + 1,
-                    try link_module.quote_alloc(arena, token.kind),
-                    try link_module.quote_alloc(arena, token.text),
-                    try link_module.quote_alloc(arena, key),
-                },
-            );
-        };
-        offset += encoded.len;
-    }
-    return null;
 }
 
 const StepIn = struct {

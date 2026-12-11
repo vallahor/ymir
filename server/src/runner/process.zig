@@ -1407,6 +1407,7 @@ pub fn run(
             session_tools.harness.powershell_version(),
         ),
         .prompt_variant = prompt_variant,
+        .role = prompt_role,
         .oracle = prompt_role == .oracle,
         .parts = .{
             .cwd = launch,

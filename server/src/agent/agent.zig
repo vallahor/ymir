@@ -535,6 +535,8 @@ pub const Config = struct {
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
+    /// The agent's own role (`main`, `subagent`, `reviewer`, `oracle`, ...).
+    role: prompt.Role = .main,
     /// A copy of a busy main session that answers its subagents' calls for it.
     oracle: bool = false,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
@@ -3940,6 +3942,10 @@ fn prepare_finished_batch(
         .io = native.io,
         .cwd = native.config.parts.cwd,
         .tools = native.tools,
+        .subagent = switch (native.config.role) {
+            .main => false,
+            .orchestrator, .subagent, .reviewer, .eval, .summarize, .oracle => true,
+        },
         .answer = answer.items,
         .revert = offers_revert(guide_schemas),
         .results = texts,

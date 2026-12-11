@@ -1000,6 +1000,79 @@ test "guide phase reference: git phases" {
     try receiver.finish();
 }
 
+test "guide: subagent role suppresses delegate hint through agent turn" {
+    const PlanTools = struct {
+        const SCHEMAS = [_]types.ToolSchema{.{
+            .name = "codemode",
+            .description = "Run a Lua script.",
+            .schema = "{}",
+        }};
+        const NESTED = [_]tools_module.Nested{.{
+            .name = "plan",
+            .args_json = "{\"action\":\"create\",\"title\":\"x\",\"steps\":[{\"title\":\"a\"}]}",
+            .created_plan = 1,
+        }};
+        const VTABLE: tools_module.Tools.VTable = .{
+            .schemas = schemas,
+            .lane = lane,
+            .run = run,
+        };
+
+        fn tools(self: *@This()) tools_module.Tools {
+            return .{ .context = self, .vtable = &VTABLE };
+        }
+
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &SCHEMAS;
+        }
+
+        fn lane(_: *anyopaque, _: catalog.Kind) tools_module.Lane {
+            return .bash;
+        }
+
+        fn run(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            return .{ .text = "Plan P1 created.", .nested = &NESTED };
+        }
+    };
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{.{
+            .id = "c1",
+            .name = "codemode",
+            .args_json = "{\"code\":\"return plan{title='x', steps={'a'}}\"}",
+        }}),
+        .{ .script = .{ .text = "done" } },
+    };
+    const delegate_marker = "If you delegate steps of this plan:";
+    for (std.meta.tags(prompt.Role)) |role| {
+        var receiver: Harness = undefined;
+        try receiver.start(&replies, false);
+        defer receiver.close();
+        var plan_tools: PlanTools = .{};
+        receiver.native.config.role = role;
+        receiver.native.config.parts.cwd = "";
+        receiver.native.guide.pieces = GUIDE_PIECES;
+        receiver.native.tools = plan_tools.tools();
+        var output: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer output.deinit();
+        try receiver.native.agent().prompt(.{ .text = "go" });
+        try pull(&receiver.native, &output, null);
+        const result = try guide_result(&receiver.native, "c1");
+        const has_delegate = std.mem.find(u8, result.parts[0].text, delegate_marker) != null;
+        errdefer std.debug.print("role={t} result:\n{s}\n", .{ role, result.parts[0].text });
+        try testing.expectEqual(role == .main, has_delegate);
+        try receiver.finish();
+    }
+}
+
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
     block: bool = false,

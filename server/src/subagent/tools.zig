@@ -1,8 +1,8 @@
-//! The coordination tools (start, start_subagent, plan, close, review, msg, wait, query),
+//! The coordination tools (subagent, plan, close, review, msg, wait, query),
 //! bound into codemode through its catalog seam. `CoordCatalog` adds them to an inner
 //! catalog; a call runs when it starts and its result waits in a slot.
 //!
-//! `start{}`, `start_subagent{}` and `plan{}` steps take the same `policy` field: the policy
+//! `subagent.*{}` and `plan{}` steps take the same `policy` field: the policy
 //! text becomes the run's subagent-chain layer, joined to the caller's own chain, so a child
 //! is never wider than its parent.
 
@@ -125,23 +125,6 @@ pub const Name = enum {
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
 /// and lesson{}, stacks{}). The runner serves each with the code of its helper.
 pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, coord };
-
-const START_FIELDS = [_][]const u8{
-    "task",
-    "kind",
-    "name",
-    "step",
-    "of",
-    "policy",
-    "model",
-    "effort",
-    "worktree",
-    "group",
-    "query_skip",
-    "query",
-    "lessons",
-    "request",
-};
 
 const MSG_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\"" ++
