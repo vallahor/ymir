@@ -1,6 +1,7 @@
 //! Physical-pixel paint operations for one frame. The atlas must remain valid until replay ends.
 const std = @import("std");
-const Rgba = @import("ymui").command.Rgba;
+const ymui = @import("ymui");
+const Rgba = ymui.command.Rgba;
 const Rect = @import("paint.zig").PixelRect;
 const Area = @import("font.zig").Area;
 const ScrollCache = @import("scroll.zig").Cache;
@@ -9,7 +10,20 @@ const Shadow = @import("toast_shadow.zig").Shape;
 pub const OPS_MAX = 32 * 1024;
 const EMPTY: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
-const Primitive = union(enum) { fill, image: Area, shadow: Shadow };
+const Primitive = union(enum) { fill, image: Area, shadow: Shadow, source: Source };
+
+/// A decoded image of the image store, drawn whole into `target` under the clip of the hit.
+/// The store never replaces the pixels of an id, so the id is the content revision in the
+/// tile hash; a decode that fails later paints the fallback, which records other primitives.
+pub const Source = struct { id: ymui.command.ImageId, crop: ymui.metrics.Rect, target: Rect };
+
+/// Source images draw with their own pixels; the color only feeds the scroll cells.
+const SOURCE_RGBA: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+comptime {
+    // The tile hash reads the bytes of a source: it must have no padding.
+    std.debug.assert(@sizeOf(Source) == 36);
+}
 
 // A region scan needs only the ink column until it finds a hit.
 const Storage = struct {
@@ -69,6 +83,10 @@ pub const List = struct {
         list.append(target, rgba, .{ .shadow = shape });
     }
 
+    pub fn add_source(list: *List, source: Source) void {
+        list.append(source.target, SOURCE_RGBA, .{ .source = source });
+    }
+
     fn append(list: *List, target: Rect, rgba: Rgba, primitive: Primitive) void {
         if (list.overflow or rgba.a == 0) return;
         const ink = target.intersect(list.clip);
@@ -82,7 +100,7 @@ pub const List = struct {
         list.storage.rgba[i] = rgba;
         list.storage.clip[i] = list.clip;
         list.storage.primitive[i] = switch (primitive) {
-            .fill, .shadow => primitive,
+            .fill, .shadow, .source => primitive,
             .image => |source| .{ .image = crop(source, target, ink) },
         };
         list.op_count += 1;
@@ -102,15 +120,16 @@ pub const List = struct {
         std.debug.assert(!list.overflow);
         const s = list.storage;
         for (s.ink[0..list.op_count], 0..) |ink, i| {
-            if (s.primitive[i] == .shadow) {
-                // An analytic shadow is not an opaque base or a scrollable atlas mask.
+            if (s.primitive[i] == .shadow or s.primitive[i] == .source) {
+                // An analytic shadow or a source image is not an opaque base or a
+                // scrollable atlas mask.
                 cells.add_static(ink, s.rgba[i], false);
             } else if (i < first or i >= end) {
                 cells.add_static(ink, s.rgba[i], i < first and s.primitive[i] == .fill);
             } else switch (s.primitive[i]) {
                 .fill => cells.add_fill(ink, s.rgba[i]),
                 .image => |source| cells.add_image(ink, source, s.rgba[i]),
-                .shadow => unreachable,
+                .shadow, .source => unreachable,
             }
         }
     }
@@ -145,6 +164,7 @@ pub const List = struct {
                 .fill => {},
                 .image => |source| std.hash.autoHash(&hash, source),
                 .shadow => |shape| hash.update(std.mem.asBytes(&shape)),
+                .source => |source| hash.update(std.mem.asBytes(&source)),
             }
             grid.add(ink, hash.final());
         }
@@ -175,7 +195,7 @@ pub const Stats = struct {
     replay_images: u32 = 0,
 };
 
-/// Replay fills, images and analytic shadows. Stats accumulate across all regions of a frame.
+/// Replay fills, images, analytic shadows and source images. Stats accumulate across all regions of a frame.
 /// Each backend call receives the exact intersection; no renderer clip state is needed.
 pub fn replay(
     list: *const List,
@@ -201,6 +221,12 @@ pub fn replay(
                 if (@hasDecl(@TypeOf(backend.*), "shadow")) {
                     try backend.shadow(shape, hit, s.rgba[i]);
                     stats.replay_fills += 1;
+                } else unreachable;
+            },
+            .source => |source| {
+                if (@hasDecl(@TypeOf(backend.*), "replay_source")) {
+                    try backend.replay_source(source, hit);
+                    stats.replay_images += 1;
                 } else unreachable;
             },
         }

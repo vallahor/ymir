@@ -624,6 +624,7 @@ pub const Renderer = struct {
             .atlas = r.atlas_texture,
             .shadow_painter = &r.shadow_painter,
             .upload_buffer = r.upload_buffer,
+            .images = .{ .store = &r.images, .gpa = r.gpa },
         };
         r.last_paint = .{};
         const resources: paint.Resources = .{
@@ -633,13 +634,7 @@ pub const Renderer = struct {
             .images = .{ .store = &r.images, .gpa = r.gpa },
             .placed_runs = &r.placed_runs,
         };
-        const source_images = r.paint_mode == .cached and has_source_images(frame);
-        if (source_images) {
-            // Replay tracks atlas masks only. The next cached frame must redraw its target.
-            r.grid.invalidate();
-            r.last_paint.fallback = true;
-        }
-        const cached = if (r.paint_mode == .full or source_images) false else r.repaint(
+        const cached = if (r.paint_mode == .full) false else r.repaint(
             frame,
             &backend,
             resources,
@@ -1468,6 +1463,19 @@ const Recorder = struct {
     ) Recorder.Error!void {
         r.list.add_image(source, target, color);
     }
+    pub fn draw_source(
+        r: *Recorder,
+        images: paint.Images,
+        id: ImageStore.ImageId,
+        uv: ymui.metrics.Rect,
+        target: PixelRect,
+    ) Recorder.Error!bool {
+        const crop = source_crop(images, id, uv) orelse return false;
+        // Upload now: the replay only draws, and a failed decode paints the fallback here.
+        _ = r.backend.source_texture(images, id) orelse return false;
+        r.list.add_source(.{ .id = id, .crop = crop, .target = target });
+        return true;
+    }
     pub fn shadow(
         r: *Recorder,
         shape: ToastShape,
@@ -1494,6 +1502,8 @@ const Backend = struct {
     shadow_painter: ?*ShadowPainter = null,
     local_shadow: ShadowPainter = .{},
     calls: ?*frame_stats.Calls,
+    /// The store that a replayed source image draws from.
+    images: ?paint.Images = null,
 
     pub const Error = error{SdlFailed};
 
@@ -1595,14 +1605,32 @@ const Backend = struct {
         uv: ymui.metrics.Rect,
         target: PixelRect,
     ) Backend.Error!bool {
-        const info = images.store.info(id) orelse return false;
-        if (info == .failed) return false;
-        const crop = paint.source_rect(info.ready, uv) orelse return false;
-        const view = images.store.resolve(images.gpa, id) orelse return false;
-        const texture: *c.SDL_Texture = switch (view.texture) {
+        const crop = source_crop(images, id, uv) orelse return false;
+        const texture = b.source_texture(images, id) orelse return false;
+        try b.render_source(texture, crop, target);
+        return true;
+    }
+
+    /// Replay a recorded source image in `hit`: the whole image under the clip of the hit,
+    /// as the direct paint draws it under its scissor.
+    pub fn replay_source(b: *Backend, item: replay.Source, hit: PixelRect) Backend.Error!void {
+        const images = b.images.?;
+        const texture = b.source_texture(images, item.id) orelse {
+            log.warn("image {d} has no texture at replay", .{@backingInt(item.id)});
+            return error.SdlFailed;
+        };
+        try b.clip(hit);
+        try b.render_source(texture, item.crop, item.target);
+        try b.clip(null);
+    }
+
+    /// The device texture of a decoded image. The first use uploads its pixels.
+    fn source_texture(b: *Backend, images: paint.Images, id: ImageStore.ImageId) ?*c.SDL_Texture {
+        const view = images.store.resolve(images.gpa, id) orelse return null;
+        return switch (view.texture) {
             .native => |native| @ptrCast(@alignCast(native.handle)),
             .rgba => |pixels| blk: {
-                const texture = b.upload_source(view.dimensions, pixels) orelse return false;
+                const texture = b.upload_source(view.dimensions, pixels) orelse return null;
                 images.store.promote(images.gpa, id, .{
                     .handle = texture,
                     .destroy = destroy_source,
@@ -1610,11 +1638,18 @@ const Backend = struct {
                 break :blk texture;
             },
         };
+    }
+
+    fn render_source(
+        b: *Backend,
+        texture: *c.SDL_Texture,
+        crop: ymui.metrics.Rect,
+        target: PixelRect,
+    ) Backend.Error!void {
         const from: c.SDL_FRect = .{ .x = crop.x, .y = crop.y, .w = crop.width, .h = crop.height };
         if (!c.SDL_RenderTexture(b.renderer, texture, &from, &frect(target)))
             return sdl_error("SDL_RenderTexture image");
         if (b.calls) |calls| calls.texture += 1;
-        return true;
     }
 
     fn upload_source(b: *Backend, size: ImageStore.Dimensions, pixels: []const u8) ?*c.SDL_Texture {
@@ -1671,13 +1706,16 @@ const Backend = struct {
     }
 };
 
-fn has_source_images(frame: *const Frame) bool {
-    // Context bounds this list by commands_max.
-    for (frame.commands) |item| switch (item.kind) {
-        .image => |image| if (image.source != null) return true,
-        else => {},
+/// The crop of a ready image in its source pixels; null when the image cannot draw.
+fn source_crop(
+    images: paint.Images,
+    id: ImageStore.ImageId,
+    uv: ymui.metrics.Rect,
+) ?ymui.metrics.Rect {
+    return switch (images.store.info(id) orelse return null) {
+        .failed => null,
+        .ready => |dimensions| paint.source_rect(dimensions, uv),
     };
-    return false;
 }
 
 const Copy = struct { source: PixelRect };
