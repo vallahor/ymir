@@ -2610,6 +2610,7 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
     try put_text(ev, data, "source", source);
     try put(ev, data, "lenient", bool_value(arguments.lenient));
     const variants = try new_list(ev);
+    var types_table: ?TableId = null;
     for (arguments.variants, 1..) |variant, index| {
         const row = try new_table(ev);
         try put(ev, row, "fields", try text_list(ev, variant.fields));
@@ -2623,15 +2624,23 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
             if (variant.required == null) "; required: unknown" else "",
             if (arguments.lenient) "; unknown fields dropped with a note" else "",
         });
+        const has_types = variant.types.len == variant.fields.len and variant.types.len > 0;
+        if (has_types and types_table == null) types_table = try new_table(ev);
         for (variant.fields, 0..) |field, field_index| {
             if (field_index > 0) try report.appendSlice(ev.arena, ", ");
             try report.appendSlice(ev.arena, field);
             if (variant.required) |fields| {
                 if (!contains_text(fields, field)) try report.append(ev.arena, '?');
             }
+            if (has_types) {
+                const field_type = variant.types[field_index];
+                try report.print(ev.arena, ":{s}", .{field_type});
+                try put_text(ev, types_table.?, field, field_type);
+            }
         }
         try report.appendSlice(ev.arena, "}\n");
     }
+    if (types_table) |tt| try put(ev, data, "types", value.table_value(tt));
     try put(ev, data, "variants", value.table_value(variants));
 }
 

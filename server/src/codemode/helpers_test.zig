@@ -7188,3 +7188,80 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
         ctr.text,
     );
 }
+
+test "done: signature and contract document every field, red_green, returns, and 3 examples" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const opts: codemode.Options = .{ .stop = &stop, .io = testing.io };
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('done')",
+        opts,
+    );
+    try testing.expect(!sig.failed);
+    errdefer std.debug.print("signature('done'):\n{s}\n", .{sig.text});
+    for (helpers.SPECS.get(.done).fields.?) |field| {
+        try testing.expect(std.mem.find(u8, sig.text, field) != null);
+    }
+    for ([_][]const u8{
+        "red_green?:string[]",
+        "red_green_verify?:boolean",
+        "not_checked?:string[]",
+        "issues?:string[]",
+        "before the fix",
+        "sha",
+        "branch",
+        "no_changes",
+        "result:table}",
+        "code pass",
+        "fix pass",
+        "status=\"issues\"",
+        "not_checked={",
+        "red_green={",
+    }) |needle| {
+        try testing.expect(std.mem.find(u8, sig.text, needle) != null);
+    }
+
+    const ctr = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\local c = contract('done')
+        \\assert(type(c.args.types) == 'table', 'missing c.args.types')
+        \\assert(c.args.types.red_green ~= nil, 'missing red_green type')
+        \\assert(c.args.types.red_green_verify ~= nil, 'missing red_green_verify type')
+        \\assert(c.args.types.not_checked ~= nil, 'missing not_checked type')
+        \\assert(c.args.types.issues ~= nil, 'missing issues type')
+        \\assert(c.returns[1].unknown == nil, 'returns must not be unknown')
+        \\return c.text
+    ,
+        opts,
+    );
+    try testing.expect(!ctr.failed);
+    errdefer std.debug.print("contract('done'):\n{s}\n", .{ctr.text});
+    try testing.expect(std.mem.find(u8, ctr.text, "returns: unknown") == null);
+    for (helpers.SPECS.get(.done).fields.?) |field| {
+        try testing.expect(std.mem.find(u8, ctr.text, field) != null);
+    }
+    for ([_][]const u8{
+        "done returns data (always):",
+        "status, summary, checks, issues, not_checked, sha, branch, base, ahead, dirty, " ++
+            "no_changes, at, line, red_green, kind, result, summary_cut?",
+        "red_green?:string[]",
+        "red_green_verify?:boolean",
+        "not_checked?:string[]",
+        "issues?:string[]",
+        "before the fix",
+        "code pass",
+        "fix pass",
+        "status=\"issues\"",
+    }) |needle| {
+        try testing.expect(std.mem.find(u8, ctr.text, needle) != null);
+    }
+}
