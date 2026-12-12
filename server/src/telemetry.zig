@@ -214,6 +214,8 @@ pub const Call = struct {
     total_ns: u64 = 0,
     /// The answer is in the history.
     end_ns: u64 = 0,
+    /// Time spent joining a streamed codemode script in `settle_stream` (part of `post_ms`).
+    script_ns: u64 = 0,
     /// The queue time (`emit_ns`) at the send, at the stream's end and at the call's end.
     emit_at_send: u64 = 0,
     emit_at_end: u64 = 0,
@@ -446,12 +448,13 @@ pub fn write_call(
     });
     const stream_ms = call.stream_ms();
     try w.print("\"ttfb_ms\":{d:.1},\"ttft_ms\":{d:.1},\"first_delta_ms\":{d:.1}," ++
-        "\"stream_ms\":{d:.1},\"post_ms\":{d:.1},", .{
+        "\"stream_ms\":{d:.1},\"post_ms\":{d:.1},\"script_ms\":{d:.1},", .{
         seen_ms(call.first_frame_ns),
         seen_ms(call.first_block_ns),
         seen_ms(call.first_delta_ns),
         stream_ms,
         span_ms(call.stream_end_ns(), call.end_ns),
+        ns_ms(call.script_ns),
     });
     const after = span_ms(clock.prev_end_ns, call.build_ns);
     const tool: f64 = if (clock.prev_end_ns != null) ns_ms(clock.tool_ns) else -1;
@@ -632,6 +635,7 @@ test "telemetry: the first call of a run has no after, tool or emit-after time (
         "\"ttft_ms\":-1.0,",
         "\"stream_ms\":2.0,",
         "\"post_ms\":1.0,",
+        "\"script_ms\":0.0,",
         "\"after_ms\":-1.0,\"tool_ms\":-1.0,\"ymir_ms\":-1.0,",
         "\"emit_after_ms\":-1.0,",
         "\"outTokS\":10000.0,",
@@ -646,10 +650,14 @@ test "telemetry: the first call of a run has no after, tool or emit-after time (
     var next_clock = clock;
     next_clock.done(&call);
     next_clock.tool_ns = 4 * std.time.ns_per_ms;
-    const next: Call = .{ .build_ns = 25 * std.time.ns_per_ms };
+    const next: Call = .{
+        .build_ns = 25 * std.time.ns_per_ms,
+        .script_ns = 600_000,
+    };
     w = .fixed(&buffer);
     try write_call(&w, &next_clock, &next, .{ .ts_ms = 1, .model = "m", .session = "s" });
     try testing.expect(std.mem.find(u8, w.buffered(), "\"n\":1,") != null);
+    try testing.expect(std.mem.find(u8, w.buffered(), "\"script_ms\":0.6,") != null);
     try testing.expect(
         std.mem.find(u8, w.buffered(), "\"after_ms\":7.0,\"tool_ms\":4.0,\"ymir_ms\":3.0,") != null,
     );

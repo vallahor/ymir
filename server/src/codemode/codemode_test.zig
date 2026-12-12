@@ -2374,6 +2374,100 @@ test "codemode stream on: a script that does not name params still runs early wi
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
+test "codemode stream on: params inside a long-bracket string does not hold tests{} until join" {
+    const TestCatalog = struct {
+        started: std.Io.Event = .unset,
+        test_run_calls: std.atomic.Value(u32) = .init(0),
+        bash_calls: std.atomic.Value(u32) = .init(0),
+
+        const TOOLS = [_]Tool{
+            .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+            .{ .name = "test_run", .description = "", .schema_json = "{}", .effect = .process },
+        };
+
+        fn catalog(self: *@This()) catalog_module.Catalog {
+            return .{ .context = self, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+        }
+
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+
+        fn start(
+            context: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, name, "test_run")) {
+                _ = self.test_run_calls.fetchAdd(1, .release);
+                self.started.set(testing.io);
+                const is_parse = std.mem.find(u8, args_json, "\"action\":\"parse\"") != null;
+                return @fromBackingInt(if (is_parse) 2 else 1);
+            }
+            if (std.mem.eql(u8, name, "bash")) {
+                _ = self.bash_calls.fetchAdd(1, .release);
+                return @fromBackingInt(3);
+            }
+            return error.UnknownTool;
+        }
+
+        fn wait(
+            _: *anyopaque,
+            id: CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!Result {
+            return switch (@backingInt(id)) {
+                1 => .{
+                    .text = "{\"command\":\"./test.sh\",\"log\":\"run.log\",\"timeout\":60}",
+                    .details_json = "{\"n\":1}",
+                },
+                2 => .{
+                    .text = "{\"ok\":true,\"passed\":1,\"ran\":1,\"cached\":0,\"failed\":0," ++
+                        "\"exit_code\":0,\"text\":\"ok 1 passed\"}",
+                    .details_json = "{\"n\":1}",
+                },
+                3 => .{ .text = "ok", .details_json = "{\"exit\":0}" },
+                else => unreachable,
+            };
+        }
+    };
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var cat: TestCatalog = .{};
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = cat.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"local body = [=[json-rpc params payload]=]\\n" ++
+        "local r = tests{}\\nlocal n = 1\\nprint(r.text)\\n\"}";
+    // A statement is complete when the token after it arrives.
+    const first = std.mem.find(u8, args, "print").?;
+    stream_in_pieces(tools, "p_str", args[0..first]);
+    try cat.started.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(500) } },
+    );
+    try testing.expect(cat.test_run_calls.load(.acquire) >= 1);
+    stream_in_pieces(tools, "p_str", args[first..]);
+    const result = tools.run(
+        memory.allocator(),
+        .{ .id = "p_str", .name = "codemode", .args_json = args },
+        &stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok 1 passed", result.text);
+    try testing.expectEqual(@as(u32, 2), cat.test_run_calls.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), cat.bash_calls.load(.acquire));
+}
+
 // no reference test: cm_stream_test and cm_prefetch_test; no delayed observer
 test "codemode stream on: the calls that ran while the arguments streamed reach the observer at the call's end" {
     var r: Run = .init();
