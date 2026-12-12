@@ -46,9 +46,10 @@ pub const AllowEntry = struct {
 
 const FORBIDDEN_ALLOW: []const AllowEntry = @import("repo_lint_allow.zon");
 
-/// Folders where tracked `*.lua` files are permitted (user examples, VM parity/script tests, and
-/// test fixtures). Tracked `*.sh` files are forbidden everywhere.
+/// Folders where tracked `*.lua` files are permitted (project workflow blueprints, user examples,
+/// VM parity/script tests, and test fixtures). Tracked `*.sh` files are forbidden everywhere.
 const ALLOWED_LUA_PREFIXES = [_][]const u8{
+    ".ymir/workflows/",
     "examples/plugins/",
     "examples/workflows/",
     "server/tests/parity/",
@@ -724,6 +725,10 @@ test "repo_lint: tracked lua and sh paths outside the allowlist fail" {
     try std.testing.expectEqual(
         ScriptStatus.ok,
         check_script_path("server/src/runner/testdata/scout_query/acceptance.lua"),
+    );
+    try std.testing.expectEqual(
+        ScriptStatus.ok,
+        check_script_path(".ymir/workflows/code_review.lua"),
     );
     try std.testing.expectEqual(
         ScriptStatus.ok,
