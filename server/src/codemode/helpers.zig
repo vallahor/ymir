@@ -8350,7 +8350,12 @@ fn extract_git_op_input(
     const tbl = maybe_tbl orelse return in;
     in.dir = try git_op_str(ev, verb, tbl, "dir");
     in.paths = try git_op_str_list(ev, verb, tbl, "paths");
-    in.names = try git_op_str_list(ev, verb, tbl, "names");
+    const names_v = get(ev, tbl, "names");
+    if (names_v.kind == .bool) {
+        in.names_only = names_v.u.b;
+    } else {
+        in.names = try git_op_str_list(ev, verb, tbl, "names");
+    }
     in.base = try git_op_str(ev, verb, tbl, "base");
     in.rev = try git_op_str(ev, verb, tbl, "rev");
     in.revs = try git_op_str_list(ev, verb, tbl, "revs");
@@ -8374,6 +8379,7 @@ fn extract_git_op_input(
     in.action = try git_op_str(ev, verb, tbl, "action");
     in.staged = try git_op_bool(ev, verb, tbl, "staged");
     in.worktree = try git_op_bool(ev, verb, tbl, "worktree");
+    in.stat = try git_op_bool(ev, verb, tbl, "stat");
     in.hunks = try git_op_bool(ev, verb, tbl, "hunks");
     in.files = try git_op_bool(ev, verb, tbl, "files");
     in.short = try git_op_bool(ev, verb, tbl, "short");
@@ -8386,6 +8392,7 @@ fn extract_git_op_input(
     in.intent_to_add = try git_op_bool(ev, verb, tbl, "intent_to_add");
     in.amend = try git_op_bool(ev, verb, tbl, "amend");
     in.allow_empty = try git_op_bool(ev, verb, tbl, "allow_empty");
+    in.no_edit = try git_op_bool(ev, verb, tbl, "no_edit");
     in.no_commit = try git_op_bool(ev, verb, tbl, "no_commit");
     in.autostash = try git_op_bool(ev, verb, tbl, "autostash");
     in.create = try git_op_bool(ev, verb, tbl, "create");

@@ -143,13 +143,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}.\n" ++
         "Typed native verbs (all return {ok, exit, action, sha?, branch?, changed?, conflicts?, " ++
         "items?, stdout, stderr, text}; policy-gated, no shell):\n" ++
-        "  Read: git.status{}, git.diff{staged?, hunks?, base?, rev?, range?, paths?}, " ++
-        "git.log{limit?, files?, paths?}, git.show{spec?|rev?, path?, from?}, " ++
+        "  Read: git.status{}, git.diff{staged?, stat?, names?, hunks?, base?, rev?, " ++
+        "range?, paths?}, " ++
+        "git.log{limit?, files?, paths?}, git.show{spec?|rev?, path?, from?, stat?}, " ++
         "git.blame{path, from?, to?}, " ++
         "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?}, " ++
         "git.branches{all?, remotes?}, git.tags{pattern?, limit?}, git.stashes{limit?}.\n" ++
         "  Write: git.add{paths?|all?|update?}, " ++
-        "git.commit{message, all?, amend?, allow_empty?, paths?}, " ++
+        "git.commit{message?, all?, amend?, allow_empty?, no_edit?, paths?}, " ++
         "git.cherry_pick{rev?|revs?, mode?=\"pick\"|\"abort\"|\"continue\"|\"skip\", " ++
         "no_commit?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|\"squash\"|" ++
         "\"abort\"|\"continue\", message?}, " ++

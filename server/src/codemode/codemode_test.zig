@@ -8607,3 +8607,79 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     try r.go("while true then end", r.opts());
     try testing.expect(r.result.failed);
 }
+
+test "first-try: read expect=any and expect=fail work with whole, jsonl, lines, and tail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "alpha\nbeta\ngamma\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    };
+
+    // expect="any" in args[1] and args[0] across whole, jsonl, lines, and tail.
+    const any_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\local a = read({path="missing.txt", whole=true}, {expect="any"})
+        \\local b = read{path="missing.txt", whole=true, expect="any"}
+        \\local c = read({path="missing.txt", jsonl=true}, {structured=true, expect="any"})
+        \\local d = read({path="missing.txt", lines=true}, {expect="any"})
+        \\local e = read({path="missing.txt", tail=5}, {expect="any"})
+        \\assert(type(a) == "string" and a:find("file not found", 1, true) ~= nil, tostring(a))
+        \\assert(type(b) == "string" and b:find("file not found", 1, true) ~= nil, tostring(b))
+        \\assert(type(c) == "table" and c.ok == false)
+        \\assert(c.text:find("file not found", 1, true) ~= nil, tostring(c.text))
+        \\assert(type(d) == "string" and d:find("file not found", 1, true) ~= nil, tostring(d))
+        \\assert(type(e) == "string" and e:find("file not found", 1, true) ~= nil, tostring(e))
+        \\return "all-caught"
+    ,
+        opts,
+    );
+    errdefer std.debug.print("any_res: {s}\n", .{any_res.text});
+    try testing.expect(!any_res.failed);
+    try testing.expectEqualStrings("all-caught", any_res.text);
+
+    // expect="fail" on a succeeding unified read records an outcome miss.
+    const fail_res = try codemode.run(
+        gpa,
+        arena,
+        disk.catalog(),
+        \\read({path="note.txt", whole=true}, {expect="fail"})
+    ,
+        opts,
+    );
+    try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", fail_res.text);
+}
+
+test "first-try: structured run result r.stdout gives clear one-line error naming r.text" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.completion = "{\"exit\":0}";
+    try r.go(
+        \\local res = run({command="ok"}, {structured=true})
+        \\assert(res.ok == true and res.exit == 0)
+        \\assert(res:find("ok", 1, true) ~= nil)
+        \\assert(tostring(res) == res.text)
+        \\return res.stdout
+    , r.opts());
+    try testing.expect(r.result.failed);
+    const want_err = "run: structured result has no field 'stdout'; use r.text";
+    try testing.expect(std.mem.find(u8, r.result.text, want_err) != null);
+}

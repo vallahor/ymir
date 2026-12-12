@@ -7040,9 +7040,40 @@ fn bash_run(
             try value.raw_set_str(store, arena, out, "ok", value.bool_value(false));
             try value.raw_set_str(store, arena, out, "error", rendered);
         }
-        return helpers.text_result(ev, out);
+        return bash_result(ev, out);
     }
     return completed_bash(ev, out, metadata.u.t, ok, status_only);
+}
+
+/// Structured bash/run result: tostring and string methods work like `text_result`, and reading
+/// `r.stdout` gives a clear one-line error naming `r.text`.
+fn bash_result(ev: *Eval, out: TableId) LuaFailure!Value {
+    ev.o.tables.items(.meta)[@backingInt(out)] = .text;
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        mt,
+        "__index",
+        try lib.builtin(ev, "__index", bash_result_index),
+    );
+    ev.o.tables.items(.mt)[@backingInt(out)] = mt;
+    return value.table_value(out);
+}
+
+fn bash_result_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const BashMissingField = enum { stdout };
+    const k = lib.arg(args, 1);
+    if (k.kind == .string) {
+        const name = value.as_str(&ev.o, k);
+        if (std.meta.stringToEnum(BashMissingField, name)) |field| switch (field) {
+            .stdout => return eval.throw_at_caller(
+                ev,
+                "run: structured result has no field 'stdout'; use r.text",
+            ),
+        };
+    }
+    return lib.ret1(ev, value.raw_get(&ev.o, ev.string_lib, k));
 }
 
 const COMPLETION_BYTES_MAX = 16 * 1024;
@@ -7112,7 +7143,7 @@ fn completed_bash(
     try value.raw_set_str(store, arena, out, "ok", value.bool_value(ok));
     try value.raw_set_str(store, arena, out, "timed_out", value.bool_value(timed_out));
     try value.raw_set_str(store, arena, out, "metadata", value.table_value(metadata));
-    return helpers.text_result(ev, out);
+    return bash_result(ev, out);
 }
 
 /// A structured result: the details as a table, with `text`; its outcome fields (ok and the
@@ -8657,7 +8688,58 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         return eval.throw(ev, "read: tool is not available");
     }
 
-    const tbl = fields_val.u.t;
+    var fwd: [3]Value = undefined;
+    var fwd_n: usize = 0;
+    if (args.len > 0) {
+        fwd[0] = fields_val;
+        fwd_n = 1;
+        for (args[1..@min(args.len, 3)]) |a| {
+            fwd[fwd_n] = a;
+            fwd_n += 1;
+        }
+    }
+    const parsed = try call_fields(ev, "read", fwd[0..fwd_n], runner.helper_call);
+    const tbl = parsed.fields.u.t;
+    var form = parsed.form;
+    const enabled = runner.options.outcome.contains(.expect);
+    if (enabled) {
+        const field_expect = value.raw_get_str(&ev.o, tbl, "expect");
+        if (field_expect.kind == .string) {
+            var field_form: CallForm = .{};
+            try read_expect(ev, "read", field_expect, &field_form);
+            if (form.explicit and form.expect != field_form.expect) {
+                return eval.throw_at_caller(ev, try ev.arena.print(
+                    "read: expect=\"{s}\" in the argument table conflicts with expect=\"{s}\" " ++
+                        "in the result options table",
+                    .{ @tagName(field_form.expect), @tagName(form.expect) },
+                ));
+            }
+            form.expect = field_form.expect;
+            form.explicit = true;
+        }
+    }
+    const result = execute_unified_read(ev, runner, tbl);
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        if (form.structured) {
+            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_val(ev, err_tbl, "ok", value.bool_value(false));
+            try set_val(ev, err_tbl, "text", message);
+            try set_val(ev, err_tbl, "error", message);
+            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
+        }
+        return lib.ret1(ev, message);
+    };
+    if (runner.helper_depth == 0 and enabled) {
+        try entry_miss(ev, runner, "read", null, form, out);
+    }
+    return out;
+}
+
+fn execute_unified_read(ev: *Eval, runner: *Runner, tbl: TableId) LuaFailure![]const Value {
     var req: unified_read.ReadRequest = .{};
     const path_v = value.raw_get_str(&ev.o, tbl, "path");
     if (path_v.kind == .string) req.path = value.as_str(&ev.o, path_v);
