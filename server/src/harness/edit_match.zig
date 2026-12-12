@@ -759,6 +759,18 @@ pub fn pick_near(text: []const u8, old: []const u8, line: u64) ?usize {
     return best;
 }
 
+/// Replaces byte range `[start, end)` in `original` with `replacement`.
+pub fn splice(
+    arena: Allocator,
+    original: []const u8,
+    start: usize,
+    end: usize,
+    replacement: []const u8,
+) Allocator.Error![]const u8 {
+    assert(start <= end and end <= original.len);
+    return std.mem.concat(arena, u8, &.{ original[0..start], replacement, original[end..] });
+}
+
 /// An applied edit's span [start, end) in the original file and its size in the staged text.
 pub const Span = struct { start: usize, end: usize, size: usize };
 

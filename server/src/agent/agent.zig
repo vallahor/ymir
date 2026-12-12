@@ -752,7 +752,6 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
     native.guide.pieces = config.outcome;
     native.guide.git_env = config.git_env;
     native.guide.index_cache = config.index_cache;
-    native.guide.single_read_enabled = config.prompt_variant == .guide_single_read;
     native.totals.model = config.model;
     native.totals.provider = config.descriptor.id;
     native.totals.context_window = @intCast(config.window);

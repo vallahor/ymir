@@ -115,12 +115,19 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "edit",
         .kind = .builtin,
-        .summary = "Replace exact text or regex patterns safely inside project files.",
-        .signature = "edit{path, old, new} | edit{glob|paths|qid, find, with, expect?}",
-        .example = "edit{path=\"src/a.zig\", old=\"old\", new=\"new\"}",
-        .tags = &.{ "replace", "regex", "patch", "modify", "substitute", "rewrite", "sed" },
+        .summary = "Edit files by line range, insert before/after a line, or apply multi-file " ++
+            "regex patterns.",
+        .signature = "edit{path, lines={a,b}, replace=...} | " ++
+            "edit{path, line=N, before|after=...} | edit{path, edits={{...}}} | " ++
+            "edit{glob|paths|qid, find, with, expect?}",
+        .example = "edit{path=\"src/a.zig\", lines={10,12}, replace=\"const x = 2;\"}",
+        .tags = &.{
+            "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
+            "substitute", "rewrite", "sed",
+        },
         .args = &.{
-            "path", "old", "new", "edits", "glob", "paths", "qid", "find", "with", "steps",
+            "path", "lines", "line", "replace", "before", "after", "edits", "glob", "paths",
+            "qid",  "find",  "with", "steps",
         },
     },
     .{
