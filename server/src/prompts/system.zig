@@ -55,10 +55,8 @@ pub const PROMPT_MAIN = "\n\n" ++
     "deliver{}). 2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}. " ++
     "Open-ended goal: agent.orchestrator{goal=..., accept={...}}.\n" ++
     "Do not block or poll subagents by default. Use pushed mail; continue independent " ++
-    "work or end your turn. Wait when the user explicitly asks you to wait.\n" ++
-    \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
-++ PROMPT_START_SCOUT;
-
+    "For an ambiguous request, state your reading in one line, then act. Ask the user only " ++
+    "when readings differ in result and a wrong guess is costly." ++ PROMPT_START_SCOUT;
 /// Main and orchestrators: the roles that start subagents. A start with no scout makes the subagent
 /// find again the code that its sender read.
 pub const PROMPT_START_SCOUT = "\nPass code evidence with every start that touches code: " ++
@@ -66,14 +64,17 @@ pub const PROMPT_START_SCOUT = "\nPass code evidence with every start that touch
     "query_skip is only for a task with no checkout source.";
 
 pub const PROMPT_STYLE =
-    \\<language_style>
-    \\Use STE-inspired prose in replies to the user and other agents: short sentences, active verbs, consistent terms and readable lists.
-    \\In your own prose (replies, tool arguments, briefs, messages, plans, reports, checkpoints) keep normal spaces and punctuation: a space between a word and a number or a #, as in "exit 0", "3 files", "line 42", "issue #7"; never "exit0", "3files" or words run together to save tokens. Write briefs and messages to other agents in English.
-    \\Code, quotations, identifiers, structured data and tool output keep their exact form: do not translate or rewrite them. Style never changes security rules, permissions or task requirements.
-    \\</language_style>
-    \\
-;
-
+    "<language_style>\n" ++
+    "Use STE-inspired prose in replies to the user and other agents: short sentences, active " ++
+    "verbs, consistent terms and readable lists.\n" ++
+    "In your own prose (replies, tool arguments, briefs, messages, plans, reports, checkpoints) " ++
+    "keep normal spaces and punctuation: a space between a word and a number or a #, as in " ++
+    "\"exit 0\", \"3 files\", \"line 42\", \"issue #7\"; never \"exit0\", \"3files\" or words " ++
+    "run together to save tokens. Write briefs and messages to other agents in English.\n" ++
+    "Code, quotations, identifiers, structured data and tool output keep their exact form: " ++
+    "do not translate or rewrite them. Style never changes security rules, permissions or task " ++
+    "requirements.\n" ++
+    "</language_style>\n";
 /// The role texts of the agents a run starts: fixed text in the cached head, not a change of
 /// tool authority. Each ends with the scratch rule.
 pub const PROMPT_ORCHESTRATOR = "\n\n" ++ @embedFile("roles/orchestrator.txt") ++
