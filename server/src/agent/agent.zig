@@ -3747,7 +3747,7 @@ fn settle_batch_stream(native: *Native, slot: *Slot) void {
 const BatchEnd = struct { edited: bool, report_candidate: bool };
 
 /// Admit the calls, run their dependency lanes, then keep their results in answer order.
-fn batch_needs_guide_print(slots: []const Slot) bool {
+fn batch_needs_guide_print(slots: []const Slot, codemode_tracks_tree: bool) bool {
     const Direct = enum { codemode, read, grep, find, ls, edit, write };
     var has_codemode = false;
     for (slots) |slot| {
@@ -3755,7 +3755,8 @@ fn batch_needs_guide_print(slots: []const Slot) bool {
         const kind = std.meta.stringToEnum(Direct, slot.call.name) orelse return true;
         if (kind == .codemode) has_codemode = true;
     }
-    return slots.len > 1 and has_codemode;
+    if (!has_codemode) return false;
+    return slots.len > 1 or !codemode_tracks_tree;
 }
 
 fn run_batch(native: *Native) TurnError!BatchEnd {
@@ -3835,9 +3836,10 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const arena = slot.arena.allocator();
         slot.allowed = try native.admit_result(slot, native.gate.settle_bound(arena, pending));
     }
-    // Take or refresh the guide baseline only when a direct non-codemode call can mutate the
-    // tree via shell/plugin/MCP; codemode takes its own print lazily only when a shell runs.
-    if (batch_needs_guide_print(slots[0..count_calls])) {
+    // Take or refresh the guide baseline when a direct shell/plugin/MCP call runs, when a
+    // multi-call batch includes codemode, or when the tools backend does not report codemode
+    // tree prints lazily.
+    if (batch_needs_guide_print(slots[0..count_calls], native.tools.tracks_codemode_tree())) {
         try native.guide.ensure_print(native.io, native.config.parts.cwd);
     }
     // A long round keeps the cache warm; its pings end with the round, before its results.
@@ -7637,15 +7639,17 @@ test "agent: batch_needs_guide_print ensures print for multi-call batches with c
         }
     }.s;
     const single_cm = [_]Slot{make_slot("codemode")};
-    try testing.expect(!batch_needs_guide_print(&single_cm));
+    try testing.expect(!batch_needs_guide_print(&single_cm, true));
+    try testing.expect(batch_needs_guide_print(&single_cm, false));
     const single_read = [_]Slot{make_slot("read")};
-    try testing.expect(!batch_needs_guide_print(&single_read));
+    try testing.expect(!batch_needs_guide_print(&single_read, true));
+    try testing.expect(!batch_needs_guide_print(&single_read, false));
     const multi_read = [_]Slot{ make_slot("read"), make_slot("grep") };
-    try testing.expect(!batch_needs_guide_print(&multi_read));
+    try testing.expect(!batch_needs_guide_print(&multi_read, true));
     const cm_and_read = [_]Slot{ make_slot("codemode"), make_slot("read") };
-    try testing.expect(batch_needs_guide_print(&cm_and_read));
+    try testing.expect(batch_needs_guide_print(&cm_and_read, true));
     const two_cm = [_]Slot{ make_slot("codemode"), make_slot("codemode") };
-    try testing.expect(batch_needs_guide_print(&two_cm));
+    try testing.expect(batch_needs_guide_print(&two_cm, true));
     const direct_bash = [_]Slot{make_slot("bash")};
-    try testing.expect(batch_needs_guide_print(&direct_bash));
+    try testing.expect(batch_needs_guide_print(&direct_bash, true));
 }

@@ -788,6 +788,7 @@ const AgentTools = struct {
         .folded = folded,
         .request = request,
         .root_hint = root_hint,
+        .tracks_codemode_tree = tracks_codemode_tree,
     };
 
     fn init(
@@ -1146,6 +1147,11 @@ const AgentTools = struct {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
         return session.harness.root_hint(arena, command);
+    }
+
+    fn tracks_codemode_tree(context: *anyopaque) bool {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        return agent_tools.codemode.tools().tracks_codemode_tree();
     }
 };
 

@@ -87,8 +87,9 @@ pub const Result = struct {
     streamed: bool = false,
     /// A script's calls, in run order (in the same arena).
     nested: []const Nested = &.{},
-    /// A script ran a mutating native helper without a nested catalog record.
-    unrecorded_effect: bool = false,
+    /// Whether a script ran a mutating native helper without a nested catalog record
+    /// (null: unknown/synthetic).
+    unrecorded_effect: ?bool = null,
     /// Tree print before the script's first shell/MCP/git-write call, for guide baseline check.
     tree_before: ?@import("tree_print.zig").Print = null,
     /// Tree diff computed by the script across its shell/MCP/git-write calls, reused by guide.
@@ -144,6 +145,10 @@ pub const Tools = struct {
             arena: std.mem.Allocator,
             command: []const u8,
         ) error{OutOfMemory}![]const u8 = null,
+        /// True when codemode calls take and report their own before/after tree prints around
+        /// shell/MCP/git-write calls, so the agent may skip an eager pre-batch print for a
+        /// single codemode call. Null: not tracked (fail closed and take a batch baseline).
+        tracks_codemode_tree: ?*const fn (context: *anyopaque) bool = null,
     };
 
     pub fn schemas(tools: Tools) []const types.ToolSchema {
@@ -199,6 +204,11 @@ pub const Tools = struct {
     ) error{OutOfMemory}![]const u8 {
         const hint_fn = tools.vtable.root_hint orelse return "";
         return hint_fn(tools.context, arena, command);
+    }
+
+    pub fn tracks_codemode_tree(tools: Tools) bool {
+        const tracks_fn = tools.vtable.tracks_codemode_tree orelse return false;
+        return tracks_fn(tools.context);
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.
