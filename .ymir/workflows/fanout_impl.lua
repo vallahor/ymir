@@ -3,9 +3,14 @@ local slices = args.slices or {}
 if #slices == 0 then return { ok = false, error = "args.slices is required" } end
 local ids = {}
 for i, slice in ipairs(slices) do
-  local task = type(slice) == "table" and slice.task or tostring(slice)
-  local name = (type(slice) == "table" and slice.name) or ("slice-" .. i)
-  ids[#ids + 1] = subagent.code{ task = task, name = name }.run
+  local tbl = type(slice) == "table"
+  local task = tbl and slice.task or tostring(slice)
+  local name = (tbl and slice.name) or ("slice-" .. i)
+  local sq = (tbl and slice.query) or args.query
+  local skip = (tbl and slice.query_skip) or args.query_skip or "workflow blueprint"
+  ids[#ids + 1] = subagent.code{
+    task = task, name = name, query = sq, query_skip = not sq and skip or nil,
+  }.run
 end
 local done = wait{ runs = ids }.runs
 local failed = {}
@@ -19,7 +24,11 @@ if #failed > 0 then
 end
 local summary = "Review parallel slices: " .. table.concat(ids, ", ")
 local rev_task = args.review_task and (args.review_task .. "\n" .. summary) or summary
-local rev = subagent.review{ task = rev_task, of = ids[1], name = "fanin-review" }
+local q = args.query
+local qs = not q and (args.query_skip or "workflow blueprint") or nil
+local rev = subagent.review{
+  task = rev_task, of = ids[1], name = "fanin-review", query = q, query_skip = qs,
+}
 local rv = wait{ runs = { rev.run } }.runs[1]
 local ok = rv.verdict == "approve" or (rv.verdict == "" and rv.status == "pass")
 return { ok = ok, slices = ids, review_run = rev.run, verdict = rv.verdict }
