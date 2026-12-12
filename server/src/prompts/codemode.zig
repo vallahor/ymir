@@ -30,8 +30,8 @@ const HEAD_CALLS_PRE =
     "Calls: call built-ins directly as bare globals (read{}, ";
 const HEAD_CALLS_POST =
     "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
-    "mcp.<server>.<tool>{}). Pass {structured=true} as a second arg where a text-default " ++
-    "call returns tool-specific data, not a universal wrapper. Read: {path,first,last,total," ++
+    "mcp.<server>.<tool>{}). IMPORTANT: {structured=true} as a second arg returns " ++
+    "tool-specific fields, not a universal wrapper. Read: {path,first,last,total," ++
     "lines}; symbol/outline/region read: {path,items={{name,first,last,path?}}} (no " ++
     "top-level lines/text). A wrong field is named with the valid fields. help(\"topic\"), " ++
     "signature(name), contract(name): live search over built-ins, connected " ++
@@ -53,30 +53,56 @@ pub const ORDER = ". Script order: reads (query, read, grep, lsp, git, pr, issue
 const HEAD_FAILURES_TOP =
     "\n" ++
     "Failures: syntax errors run no code; pcall catches the error, not its effects; catch " ++
-    "independent read-only misses with pcall; never replay earlier writes. Plain run{} nonzero " ++
-    "exits raise; structured run{} nonzero exits return ok=false/exit without raising, but " ++
-    "admission/refusal still raises. check/tests/headless can return diagnostics/test failures " ++
-    "without raising: inspect results before dependent actions.\n" ++
-    "Output: intermediate results are not printed automatically; emit with text(v) or return " ++
-    "v. local ok, report, items = check{paths?={...}} returns 3 values (NOT a table): emit " ++
-    "report, not only ok. Keep failures, completeness flags and log paths. Process structured " ++
-    "data in Lua; a truncated preview is not complete JSON; never repeat effects to recover " ++
-    "output.\n\n";
+    "independent read-only misses with pcall. Plain run{} nonzero exits raise; structured " ++
+    "run{} nonzero exits return ok=false/exit without raising, but admission/refusal still " ++
+    "raises. check/tests/headless can return diagnostics/test failures without raising: " ++
+    "inspect results before dependent actions.\n" ++
+    "CRITICAL: never replay writes that already ran. MUST: after a stopped script, patch it " ++
+    "with resume{run=\"rN\", ...}; after a paused wait, send continue{run=\"rN\"} alone.\n" ++
+    "Output: IMPORTANT: nothing prints unless you text(...)/print(...) it or return it. " ++
+    "IMPORTANT: local ok, report, items = check{paths?={...}} returns 3 values, not a " ++
+    "table: emit report, not only ok. Keep failures, completeness flags and log paths. " ++
+    "Process structured data in Lua; a truncated preview is not complete JSON; never repeat " ++
+    "effects to recover output.\n\n";
+/// The mental model and the first-choice tool per intent (edit roles).
+const WHEN_RW =
+    "Rule: name the exact spot, write only what changes; the tool infers the rest.\n" ++
+    "When -> tool (why):\n" ++
+    WHEN_READS ++
+    "  change lines you read -> edit{path, lines={a,b}, replace=...} (no old text)\n" ++
+    "  one change in many files -> edit{glob, steps={...}, expect=N} (one pass per file)\n" ++
+    "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
+    "  a script stopped -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
+/// The same for read-only roles.
+const WHEN_RO =
+    "Rule: name the exact spot (path, lines, symbol, qid); the tool infers the rest.\n" ++
+    "When -> tool (why):\n" ++
+    WHEN_READS ++
+    "  history of a line or symbol -> query{from=\"blame\"|\"symbol_history\"|\"git_churn\"}\n" ++
+    "  verify a claim -> local ok, report = check{paths={p}}, or tests{names={...}}\n";
+const WHEN_READS =
+    "  you know the files -> read{paths={...}} whole, in one script (one round trip)\n" ++
+    "  you know a name -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
+    "  you know only text -> grep{pattern, body=true} (hits plus whole definitions)\n";
 const FILES_READ =
-    "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-    "tail?, match?, region?, symbol?, symbols?, outline?, paths?, qid?} (read{path} " ++
-    "reads the whole file up to 800 lines by default; use lines={a,b} only for large files; " ++
-    "unified options return a text-printable table)";
+    "  Files: MUST: put every read the next step needs in one script. read{path} returns the " ++
+    "whole file up to 800 lines; read{paths={...}|paths=r.qid} 400 lines per file; use " ++
+    "lines={a,b}|{{a,b},{c,d}} only past that. read{path, lines?, whole?, json?, jsonl?, " ++
+    "tail?, match?, region?, symbol?, symbols?, outline?, paths?, qid?}; a re-read of an " ++
+    "unchanged file returns \"unchanged since call N\" and only the new lines; unified " ++
+    "options return a text-printable table";
 const FILES_WRITE =
-    "; edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...} | " ++
-    "edit{path, edits={{lines={a,b}, replace=...}, {line=N, before|after=...}}} and " ++
-    "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
-    "write{path, content|append}. Positional edits use inclusive line numbers from read{}; " ++
-    "edits validates ordered edits before writing that file.\n";
+    ". MUST: after a read, edit by position: edit{path, lines={a,b}, replace=...} | " ++
+    "edit{path, line=N, before|after=...} | edit{path, edits={{lines={a,b}, replace=...}, " ++
+    "{line=N, before|after=...}}} (inclusive lines from read{}; shifts from earlier edits " ++
+    "are remapped; edits are validated before the file is written). Multi-file: " ++
+    "edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
+    "write{path, content|append}. CRITICAL: never edit by position lines you did not read " ++
+    "in this session.\n";
 const QUERY_LINE =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
-    "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: " ++
-    "where={col=val|{contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in=...}} " ++
+    "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
+    "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in|not_in|between|null|not=...}} " ++
     "(files: kind=\"dir\" lists folders; paths=d.qid lists their files). Tables: Repo/AST " ++
     "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
@@ -85,13 +111,8 @@ const QUERY_LINE =
     "plans, steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: " ++
     "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
 pub const HEAD_FAILURES =
-    HEAD_FAILURES_TOP ++
-    "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
-    FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
-pub const HEAD_FAILURES_RO =
-    HEAD_FAILURES_TOP ++
-    "Workflow: query{} / grep{} -> read{}.\n" ++
-    FILES_READ ++ ".\n" ++ QUERY_LINE;
+    HEAD_FAILURES_TOP ++ WHEN_RW ++ FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
+pub const HEAD_FAILURES_RO = HEAD_FAILURES_TOP ++ WHEN_RO ++ FILES_READ ++ ".\n" ++ QUERY_LINE;
 /// Appended to the Query line only when the agent can delegate (`subagent.code`).
 pub const SCOUT_CLONE_HANDOFF =
     "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
@@ -107,18 +128,20 @@ pub const TS_LINE =
     "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const SEARCH_PRE =
-    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, depth?, " ++
-    "context?, expand?, body?} -> {rows,paths,qid,total,text} (pipes to ";
+    "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
+    "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, context?, " ++
+    "expand?, body?} -> {rows,paths,qid,total,text} (pipes to ";
 const SEARCH_POST =
     " via paths=r.qid; omit pattern to list files). context=N adds N lines around each hit; " ++
     "expand=\"definition\" adds the signature of the definition a hit is in; body=true returns " ++
     "those definitions whole, in the same call. With context, expand or body the result is " ++
     "text (no qid).\n" ++
     "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
-    "blame={path,from?,to?}} -> text (e.g. git{staged=true,hunks=true}); typed verbs " ++
+    "blame={path,from?,to?},history={path,symbol,n?}} -> text (e.g. " ++
+    "git{staged=true,hunks=true}); 25 typed verbs " ++
     "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|tag|stash|" ++
     "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
-    "{ok,exit,text,...} (signature(\"git\")). " ++
+    "{ok,exit,action,sha?,branch?,changed?,conflicts?,text} (signature(\"git\")). " ++
     "pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks," ++
     "comments,comment,review_comments,reply,edit_comment,review; signature(\"pr.<verb>\")); " ++
     "issue{} / issue.<verb>{} (get,list,search,create,edit,close,reopen,comments,comment," ++
@@ -174,7 +197,8 @@ const SHELL_AND_LUA_PRE =
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
-    "({exists,kind,size,is_dir,is_file}), disk_free{path?}; " ++
+    "({exists,kind,size,is_dir,is_file}), disk{dir?, floor?} (raises below floor), " ++
+    "disk_free{path?}; " ++
     "sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
@@ -189,21 +213,28 @@ const BULK_LINE =
     "instead of dry=true.\n";
 const LUA_BLOCK =
     "\nLua:\n" ++
-    "  Strings & output: long brackets [=[a\\.b]=] (or [==[...]==]). text/print(a, b, ...) " ++
-    "take any types (no tostring); fmt(\"%s %v\", ...); text_result works with ..; re.* takes " ++
-    "regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns. No " ++
-    "io/os/require/setmetatable; use lines(s)/string.lines(s), json.encode, store/load.\n" ++
-    "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (auto-converts bool; " ++
-    "tostring for nil), nil, local a,b=f(); field inside call: text(f(x).text).\n";
+    "  Output: text(a, b, ...) and print(a, b, ...) take any types, joined by a space; a " ++
+    "list of like tables prints as a TOON table. .. joins numbers and booleans too: write " ++
+    "\"n=\" .. n, never tostring(n). Outside pcall a nil in .. gives [err#N] and a note.\n" ++
+    "  Strings: long brackets [=[a\\.b]=] (or [==[...]==]); fmt(\"%s %d %v\", ...); " ++
+    "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
+    "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
+    "  Lines: lines(path) iterates a file: for l, n in lines(\"run.log\") do; s:lines() or " ++
+    "string.lines(s) iterates a string, 1 value per line.\n" ++
+    "  Data: json.encode/decode, pick(r, fields, max?), store(key, v)/load(key) keep " ++
+    "values across scripts, outcome() describes the last finished call.\n" ++
+    "  Syntax: ipairs/pairs, #t, local a,b=f(); field inside call: text(f(x).text). No " ++
+    "io/os/require/setmetatable.\n";
 const HELPERS_RW =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, lines, stat, disk_free, remove, " ++
+    "issue, http, help, recipe, continue, resume, lsp, pick, lines(path), stat, disk, " ++
+    "disk_free, remove{caches?, dir?} (build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 const HELPERS_RO =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, lines, stat, disk_free, " ++
-    "check, search, stacks, wait_for, procs, changes, " ++
+    "issue, http, help, recipe, continue, resume, lsp, pick, lines(path), stat, disk, " ++
+    "disk_free, check, search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
     SEARCH_PRE ++ "read/edit" ++ SEARCH_POST ++ COMBOS_WRITE_1 ++ COMBOS_MID ++
@@ -230,13 +261,15 @@ pub const DELEGATE =
     DELEGATE_TOP ++
     "Multi-step/fan-out: workflow.start{name=\"<saved-or-native>\", args={...}} or " ++
     "workflow.start{code=[=[...]=], args={...}}.\n" ++
-    "Use pushed mail; wait only when blocked or asked; no polling.";
+    "CRITICAL: never poll subagents; their ends arrive as pushed mail. Wait only when " ++
+    "blocked or asked.";
 /// Orchestrator delegation block (`workflow.run{}`).
 pub const DELEGATE_ORCHESTRATOR =
     DELEGATE_TOP ++
     "Multi-step/fan-out: workflow.run{name=\"<saved-or-native>\", args={...}} or " ++
     "workflow.run{code=[=[...]=], args={...}}.\n" ++
-    "Use pushed mail; wait only when blocked or asked; no polling.";
+    "CRITICAL: never poll subagents; their ends arrive as pushed mail. Wait only when " ++
+    "blocked or asked.";
 /// Tail for main sessions (never `done{}`, never `msg{to?=parent}`, never `workflow.run`).
 pub const TAIL =
     "\n" ++
@@ -244,7 +277,7 @@ pub const TAIL =
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
     "specialist{name=} -> {run,role,text} (inline=true: checklist+schema); " ++
     "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
-    "workflow.start|resume|patch; inline=true stages end with " ++
+    "workflow.start|resume|patch; inline=true stages MUST end with " ++
     "deliver{status=\"pass\", summary=\"...\"} (verb optional when 1 stage is open; " ++
     "host fills checks, git, not_checked; signature(\"workflow\")).\n" ++
     "msg{to=\"<child_id>\",text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
@@ -328,7 +361,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
             "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
     },
-    .{ "read", "text(read{path=\"src/main.zig\", limit=80})" },
+    .{ "read", "text(read{path=\"src/main.zig\", lines={1,80}})" },
     .{
         "grep",
         "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",

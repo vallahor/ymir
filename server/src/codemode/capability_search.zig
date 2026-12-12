@@ -1239,7 +1239,7 @@ pub fn format_category_index(
     try out.appendSlice(
         gpa,
         "Next step: call help(\"<keyword>\") or help(\"<keyword>\", {kind=\"mcp\"}) " ++
-            "for signatures and snippets.",
+            "for signatures and snippets; contract(\"<name>\") gives the fields as data.",
     );
     return try out.toOwnedSlice(gpa);
 }

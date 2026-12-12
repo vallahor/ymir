@@ -1992,7 +1992,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         _ = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{read_b})}, false);
         const head = PREFIX ++
-            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+            "The last 2 scripts only read files. Put every read you can name in one script; " ++
+            "read{paths={...}} returns each file whole up to 400 lines:\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/a.zig\"}); text(read{path=\"src/b.zig\"})",
             fired,
@@ -2021,7 +2022,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{r2})}, false);
         const head = PREFIX ++
-            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+            "The last 2 scripts only read files. Put every read you can name in one script; " ++
+            "read{paths={...}} returns each file whole up to 400 lines:\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/agent/adapter.odin\", " ++
                 "lines={{1530, 1589}, {1589, 1602}}})",
@@ -2051,7 +2053,8 @@ test "guide single_read: fires once per session after two read-only scripts with
         _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{ r2, r3 })}, false);
         const head = PREFIX ++
-            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+            "The last 2 scripts only read files. Put every read you can name in one script; " ++
+            "read{paths={...}} returns each file whole up to 400 lines:\n";
         try testing.expectEqualStrings(
             head ++ "text(read{path=\"src/t.zig\", lines={{1, 20}, {40, 60}, {70, 90}}}); " ++
                 "text(read{path=\"src/u.zig\"})",

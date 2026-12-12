@@ -118,7 +118,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_FAILURES,
-            "Positional edits use inclusive line numbers from read{};",
+            "inclusive lines from read{};",
             "Build old from the exact file bytes (including tabs and spaces), " ++
                 "with enough unchanged context to match once.",
         );
@@ -140,11 +140,13 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 &out,
                 arena,
                 HEAD_SEARCH,
-                "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-                    "depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
+                "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
+                    "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, " ++
+                    "context?, expand?, body?} -> {rows,paths,qid,total,text}",
                 "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
-                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
-                    "literal?, limit?, depth?, context?, expand?, body?} -> " ++
+                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, ext?, " ++
+                    "regex?, literal?, case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, " ++
+                    "limit?, depth?, context?, expand?, body?} -> " ++
                     "{rows,paths,qid,total,text}",
             ),
             .shell_pairs => try append_variant(
@@ -172,11 +174,13 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 &out,
                 arena,
                 HEAD_SEARCH_RO,
-                "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-                    "depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
+                "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
+                    "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, " ++
+                    "context?, expand?, body?} -> {rows,paths,qid,total,text}",
                 "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
-                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
-                    "literal?, limit?, depth?, context?, expand?, body?} -> " ++
+                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, ext?, " ++
+                    "regex?, literal?, case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, " ++
+                    "limit?, depth?, context?, expand?, body?} -> " ++
                     "{rows,paths,qid,total,text}",
             ),
             .shell_pairs => try append_variant(
@@ -239,7 +243,9 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
     if (options.outcome.contains(.expect)) try out.appendSlice(arena, "\n" ++ EXPECT);
-    if (editable and options.outcome.contains(.revert)) try out.appendSlice(arena, "\n" ++ REVERT);
+    if (editable and outcome_pieces.revert_on(options.outcome)) {
+        try out.appendSlice(arena, "\n" ++ REVERT);
+    }
     // With the guide on, it provides the template after an edit instead.
     if (options.outcome.contains(.tpl) and !options.outcome.contains(.guide)) {
         try out.appendSlice(arena, "\n" ++ TPL);
@@ -526,11 +532,19 @@ test "codemode description: outcome pieces toggle revert, template, and guide pr
             .pass = true,
             .dedupe = true,
             .@"resume" = true,
-            .composite = true,
         }),
     });
     try testing.expectEqualStrings(base, unchanged);
 
+    // Composite turns on REVERT for editable forms, and leaves read-only forms without it.
+    const comp = try build(arena, .{ .form = .main, .outcome = .initOne(.composite) });
+    try testing.expect(std.mem.find(u8, comp, REVERT) != null);
+    const comp_ro = try build(arena, .{
+        .form = .subagent,
+        .can_edit = false,
+        .outcome = .initOne(.composite),
+    });
+    try testing.expect(std.mem.find(u8, comp_ro, REVERT) == null);
     const all = try build(arena, .{
         .form = .subagent,
         .report = true,
@@ -648,8 +662,9 @@ test "codemode description: Combos read example shows several files and ranges i
     try testing.expect(std.mem.find(
         u8,
         HEAD_FAILURES,
-        "read{path} reads the whole file up to 800 lines by default; " ++
-            "use lines={a,b} only for large files",
+        "read{path} returns the whole file up to 800 lines; " ++
+            "read{paths={...}|paths=r.qid} 400 lines per file; " ++
+            "use lines={a,b}|{{a,b},{c,d}} only past that",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -713,16 +728,15 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(
         u8,
         main_text,
-        "where={col=val|{contains|icontains|like|",
+        "where={col=val|{ne|contains|icontains|like|",
     ) != null);
     try testing.expect(std.mem.find(u8, main_text, "kind=\"dir\"") != null);
     try testing.expect(std.mem.find(u8, main_text, "-> {rows,paths,qid,total,text}") != null);
     try testing.expect(std.mem.find(u8, main_text, "stat{path=") != null);
     try testing.expect(std.mem.find(u8, main_text, "disk_free{path?}") != null);
-    try testing.expect(std.mem.find(u8, main_text, "text/print(a, b, ...)") != null);
-    try testing.expect(std.mem.find(u8, main_text, "auto-converts bool") != null);
-    try testing.expect(std.mem.find(u8, ro_sub, "remove,") == null);
-    try testing.expect(std.mem.find(u8, main_text, "remove,") != null);
+    try testing.expect(std.mem.find(u8, main_text, "text(a, b, ...) and print(a, b, ...)") != null);
+    try testing.expect(std.mem.find(u8, ro_sub, "remove{") == null);
+    try testing.expect(std.mem.find(u8, main_text, "remove{caches?, dir?}") != null);
 }
 
 test "codemode description: deliver{} line shows inline stage form in main TAIL only" {
@@ -730,7 +744,7 @@ test "codemode description: deliver{} line shows inline stage form in main TAIL 
     defer state.deinit();
     const arena = state.allocator();
 
-    const want = "inline=true stages end with deliver{status=\"pass\", summary=\"...\"} " ++
+    const want = "inline=true stages MUST end with deliver{status=\"pass\", summary=\"...\"} " ++
         "(verb optional when 1 stage is open; host fills checks, git, not_checked; " ++
         "signature(\"workflow\")).";
     try testing.expect(std.mem.find(u8, TAIL, want) != null);
@@ -741,4 +755,34 @@ test "codemode description: deliver{} line shows inline stage form in main TAIL 
     const sub_text = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, main_text, want) != null);
     try testing.expect(std.mem.find(u8, sub_text, want) == null);
+}
+
+test "codemode description: marker budget and zero frequency markers on check/tests" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const cases = [_]Options{
+        .{ .form = .main },
+        .{ .form = .main, .subagent_available = false },
+        .{ .form = .orchestrator },
+        .{ .form = .orchestrator, .subagent_available = false },
+        .{ .form = .subagent, .report = true },
+        .{ .form = .subagent, .report = false },
+        .{ .form = .subagent, .report = true, .can_edit = false },
+        .{ .form = .oracle },
+    };
+    for (cases) |opts| {
+        const desc = try build(arena, opts);
+        try testing.expect(std.mem.count(u8, desc, "MUST") <= 4);
+        var it = std.mem.splitScalar(u8, desc, '\n');
+        while (it.next()) |line| {
+            const has_marker = std.mem.find(u8, line, "MUST") != null or
+                std.mem.find(u8, line, "CRITICAL") != null;
+            if (has_marker) {
+                try testing.expect(std.mem.find(u8, line, "check{") == null);
+                try testing.expect(std.mem.find(u8, line, "tests{") == null);
+            }
+        }
+    }
 }

@@ -78,7 +78,8 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "definition it is in, so there are no offsets to work out. It only reads. Limit: the " ++
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.",
-    .single_read = "The last 2 scripts only read files. Put the reads you can name in one script:",
+    .single_read = "The last 2 scripts only read files. Put every read you can name in one " ++
+        "script; read{paths={...}} returns each file whole up to 400 lines:",
     .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
         "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
         "without a " ++

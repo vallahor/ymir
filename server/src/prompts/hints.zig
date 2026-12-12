@@ -53,7 +53,7 @@ pub const codemode = struct {
             "No owner field: use who where supported. Entries do not close steps; the host " ++
             "closes a step from the child's typed done{} result.",
         .text_result_lines = "a text result's .lines is the string method (for l in r:lines() " ++
-            "do); line data takes a plain structured read: read({path=..., offset=N, limit=M}, " ++
+            "do); line data takes a plain structured read: read({path=..., lines={a,b}}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).",
         .syntax_slash_comment = "Error: Lua syntax error (// comment).\n" ++
             "Next step: replace // with -- for line comments in Lua.",
@@ -113,8 +113,9 @@ pub const codemode = struct {
             "tests{...} returns one table with ok, text, failures and leaks.",
         .string_lines_single_value = "string.lines(s) gives one value per line: for l in " ++
             "string.lines(s) do ... end (count lines with your own n = n + 1).",
-        .concat_boolean = "a boolean cannot join text: tostring(v) does; a call that returns " ++
-            "ok first (local ok, out = check{...}, pcall) gives the text second.",
+        .concat_boolean = "a boolean joins text with .. (\"ok=\" .. ok); this error means " ++
+            "a nil: a call that returns ok first (local ok, out = check{...}) gives the " ++
+            "text second.",
     });
     pub const SPLIT_HINT =
         "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++

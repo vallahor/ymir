@@ -1,37 +1,53 @@
 //! Static system prompt prose, embedded role texts, and context-fold prompt prose.
 //! Pure data with zero runtime dependencies.
 
-pub const PROMPT_HEAD =
+// The head pieces. PROMPT_HEAD (main, orchestrator) is the same text as before the split.
+const GLOSSARY_TOP =
     "Ymir Glossary:\n" ++
     "- script (codemode): bounded Lua 5.4 composing bare globals; independent calls in one " ++
-    "script already run in parallel, effects run in order.\n" ++
+    "script already run in parallel, effects run in order.\n";
+const QID_DELEGATE =
     "- qid: handle from query{}/grep{} piped into read{paths=r.qid}, edit{paths=r.qid}, " ++
     "query{from=r.qid}, or subagent handoff query={{clone=r.qid}}.\n" ++
-    "- lane (subagent.*): isolated delegated run; completions arrive as pushed mail.\n" ++
+    "- lane (subagent.*): isolated delegated run; completions arrive as pushed mail.\n";
+const QID_EDIT =
+    "- qid: handle from query{}/grep{} piped into read{paths=r.qid}, edit{paths=r.qid}, " ++
+    "or query{from=r.qid}.\n";
+const QID_READ =
+    "- qid: handle from query{}/grep{} piped into read{paths=r.qid} or query{from=r.qid}.\n";
+const GLOSSARY_MID =
     "- check{} vs run{}: check{} runs fast compile/type checks; run{} runs builds, tests, or " ++
     "project scripts.\n" ++
     "- help(\"...\") & recipe: help(\"topic\") searches built-ins, mcp.<server>.<tool>{}, " ++
     "and recipes; recipe saves/runs reusable scripts.\n" ++
-    "- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n" ++
-    "- claim{}: reserves files before editing to prevent lane conflicts.\n\n" ++
-    "Routing:\n" ++
+    "- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n";
+const CLAIM = "- claim{}: reserves files before editing to prevent lane conflicts.\n";
+const ROUTING_READ =
+    "\nRouting:\n" ++
     "- When reading, searching, or inspecting AST/symbols/JSON -> use read{}, grep{}, " ++
-    "query{}, or lsp{} (not cat/rg/find/jq in run{}).\n" ++
+    "query{}, or lsp{} (not cat/rg/find/jq in run{}).\n";
+const ROUTING_EDIT =
     "- When editing or creating files -> use edit{} (single or multi-file via " ++
-    "glob/paths/qid) or write{} (not sed/awk).\n" ++
+    "glob/paths/qid) or write{} (not sed/awk).\n";
+const ROUTING_REST =
     "- When using Git or GitHub issues/PRs -> use git{} / git.<verb>{}, pr{}, or issue{} " ++
     "(not git/gh in run{}).\n" ++
     "- When calling external tools or vault HTTP -> use mcp.<server>.<tool>{} or http{}; " ++
     "call help(\"topic\") when unsure.\n" ++
     "- When running builds, tests, or project scripts -> use run{cmd=...} or " ++
     "run{argv={...}}.\n\n" ++
-    "Guardrails:\n" ++
+    "Guardrails:\n";
+const GUARD_EDIT =
     "- Read before editing; keep diffs surgical with no speculative code or test-only hooks; " ++
     "leave unrelated dirty files untouched.\n" ++
     "- Check edited code before builds/tests. Iterate with check{}; run targeted tests once " ++
     "after the last edit (full suite at integration); report only checks actually run and " ++
     "state what was not checked. Do not undo a working fix to watch its test fail; if proof " ++
-    "is needed, run the new test before the fix.\n" ++
+    "is needed, run the new test before the fix.\n";
+const GUARD_READ =
+    "- Leave project files unchanged; report only checks actually run and state what was " ++
+    "not checked.\n";
+const GUARD_COMMON =
     "- Minimize round trips, not tokens: each extra call costs seconds and sends the whole " ++
     "context again. Read a file or definition the task needs whole, with the definitions and " ++
     "callers you will need next, in one script; a larger read beats another round trip. " ++
@@ -42,13 +58,30 @@ pub const PROMPT_HEAD =
     "- Never fabricate results, bypass checks, or run destructive git/fs ops without explicit " ++
     "approval.\n" ++
     "- Never leak secrets, personal handles, emails, or local home paths in code, tests, or " ++
-    "fixtures.\n" ++
+    "fixtures.\n";
+const RESOLVE =
     "- Resolve safe reversible choices yourself; escalate only genuine ambiguities or " ++
-    "blockers. Delegate independent work with a complete brief and evidence; do not duplicate " ++
-    "child work; review its diff. Use pushed mail, never poll; avoid routine progress/ACKs; " ++
+    "blockers. ";
+const DELEGATE_RULE = "Delegate independent work with a complete brief and evidence; do not " ++
+    "duplicate child work; review its diff. ";
+const MAIL_RULE = "Use pushed mail, never poll; avoid routine progress/ACKs; " ++
     "use call/reply for blocking questions and \"[ymir finding] \" for actionable findings; " ++
-    "current user corrections and Stop/steer/cancel take precedence.\n" ++
+    "current user corrections and Stop/steer/cancel take precedence.\n";
+const GUARD_STYLE =
     "- Be concise in the user's language; write spaced prose in replies, briefs, and reports.";
+
+/// Main and orchestrators: edit and delegate.
+pub const PROMPT_HEAD = GLOSSARY_TOP ++ QID_DELEGATE ++ GLOSSARY_MID ++ CLAIM ++
+    ROUTING_READ ++ ROUTING_EDIT ++ ROUTING_REST ++ GUARD_EDIT ++ GUARD_COMMON ++
+    RESOLVE ++ DELEGATE_RULE ++ MAIL_RULE ++ GUARD_STYLE;
+/// Subagents: edit, no delegation.
+pub const PROMPT_HEAD_EDIT = GLOSSARY_TOP ++ QID_EDIT ++ GLOSSARY_MID ++ CLAIM ++
+    ROUTING_READ ++ ROUTING_EDIT ++ ROUTING_REST ++ GUARD_EDIT ++ GUARD_COMMON ++
+    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
+/// Reviewer, eval, oracle, summarize: no edit, no claim, no delegation.
+pub const PROMPT_HEAD_READ = GLOSSARY_TOP ++ QID_READ ++ GLOSSARY_MID ++
+    ROUTING_READ ++ ROUTING_REST ++ GUARD_READ ++ GUARD_COMMON ++
+    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 
 pub const PROMPT_MAIN = "\n\n" ++
     "Role: main. Stay available to the user. One slice: subagent.<verb>{} (or inline=true + " ++
@@ -99,7 +132,7 @@ pub const PROMPT_GUIDE = "\nBefore the first edit, write one line `Done when: <c
 /// common head, before the role text.
 pub const OUTCOME_TPL = "One call: verify, and in the same script read the failing lines if " ++
     "it fails: local r=tests{...}; if not r.ok then <read the failure ranges with " ++
-    "offset/limit> end";
+    "lines={a,b}> end";
 
 /// System prompt for context-fold summarization requests.
 pub const SUMMARY_SYSTEM =

@@ -229,11 +229,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ok:boolean, text:string}: free GiB on the volume of dir (default project root) and " ++
         "bounded .zig-cache size when present; reads stay inside the ls read scope of dir. " ++
         "With floor=N, raises when free disk is below N GiB." },
-    .{ "remove", "remove{caches?:string[], dir?:string} -> {removed:string[], " ++
-        "free_gib?:integer, job?:string, state?:string, ok?:boolean, text:string}: removes " ++
-        "only the fixed build cache folders (.zig-cache, zig-out, zig-pkg; default " ++
-        ".zig-cache and zig-out) under the project root or a git worktree listed by git " ++
-        "worktree list. Refuses links (lstat) and checks bash policy on the equivalent rm -rf." },
+    .{ "remove", "remove{caches?={\".zig-cache\",\"zig-out\"}, dir?} -> result: deletes " ++
+        "build cache folders only (.zig-cache, zig-out, zig-pkg); never other files." },
     .{ "headless", "headless{scripts?:string[], seconds?:integer} -> tests{} fields plus " ++
         "results:{script, ok, step, line, expected, got, screenshot}[]." },
     .{ "steps", "steps{filters?:string[], check?:boolean, fmt?:boolean, tests?:boolean, " ++
@@ -483,9 +480,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
         "{run:string, text:string}: patches a failed or paused workflow's Lua code and " ++
         "resumes it from its journal." },
-    .{ "text", "text(v) -> nothing: adds v to the script's output (a string as it is; a table as " ++
-        "JSON, an array of like objects as a TOON table, or its text when it has one). One " ++
-        "call per value: text(a); text(b), or text(a..b)." },
+    .{ "text", "text(a, b, ...) -> nothing: adds the values to the script's output, joined " ++
+        "by a space (a string as it is; a number or boolean as text; a table as JSON, an " ++
+        "array of like objects as a TOON table, or its text when it has one)." },
     .{ "print", "print(...) -> nothing: like text, the values joined by a space." },
     .{ "console.log", "console.log(...) -> nothing: like print (console.info, warn, error and debug too)." },
     .{ "store", "store(key:string, value) -> nothing: keeps value (any JSON value) under key for " ++
@@ -493,9 +490,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "load", "load(key:string) -> the value store(key, value) kept, or nil. Not Lua's load: there " ++
         "is no code loading." },
     .{ "outcome", "outcome() -> {ms, exit?, killed?, ...} | nil: the facts of the last finished call." },
-    .{ "lines", "lines(path:string) -> iterator of line:string, n:integer: for l, n in lines(path) " ++
-        "do ... end over a file of any size (a text with newlines: its lines). Not " ++
-        "string.lines." },
+    .{ "lines", "lines(path) -> iterator: for l, n in lines(path) do gives each line of a " ++
+        "file and its number. For a string use s:lines() or string.lines(s)." },
     .{ "string.lines", "string.lines(s:string) -> iterator of one line each (s:lines() too): for l in " ++
         "string.lines(s) do ... end. An iterator, not a table: no [1] and no #." },
     .{ "string.trim", "string.trim(s:string) -> s without spaces at both ends (s:trim() too)." },
@@ -516,9 +512,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "under the list policy; raises where statvfs is not available." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
-    .{ "read", "read{path?:string, lines?:boolean|{a,b}|{{a,b},...}, offset?:integer, " ++
-        "limit?:integer, whole?:boolean, json?:boolean, jsonl?:boolean, tail?:integer|boolean, " ++
-        "match?:string, match_regex?:boolean, max_bytes?:integer, " ++
+    .{ "read", "read{paths={...}} reads every file in one call (400 lines each); " ++
+        "read{path} whole up to 800 lines. read{path?:string, lines?:boolean|{a,b}|{{a,b},...}, " ++
+        "offset?:integer, limit?:integer, whole?:boolean, json?:boolean, jsonl?:boolean, " ++
+        "tail?:integer|boolean, match?:string, match_regex?:boolean, max_bytes?:integer, " ++
         "region?:integer|{line:integer, context?:integer}, symbol?:string, " ++
         "symbols?:string[], outline?:boolean, kinds?:string[], body?:boolean, " ++
         "skeleton?:boolean, callees?:boolean, callers?:boolean, full?:boolean, " ++
@@ -526,10 +523,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{path, first, last, total, lines} | {path, items}) or text-printable table " ++
         "{mode, entries, paths, content?, lines?, data?, json?, rows?, truncated, text} " ++
         "(unified options). Bare read{path} reads whole file up to 800 lines." },
-    .{ "edit", "edit{path:string, lines:{a,b}, replace:string, dry?:boolean} | " ++
-        "edit{path:string, line:integer, last?:integer, before|after|replace:string, " ++
-        "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string} | " ++
-        "{line:integer, before|after|replace:string}, ...}, dry?:boolean} | " ++
+    .{ "edit", "edit{path, lines={a,b}, replace=...} after a read; line=N with before|after " ++
+        "inserts; edits={...} applies several in order. edit{path:string, lines:{a,b}, " ++
+        "replace:string, dry?:boolean} | edit{path:string, line:integer, last?:integer, " ++
+        "before|after|replace:string, dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, " ++
+        "replace:string} | {line:integer, before|after|replace:string}, ...}, dry?:boolean} | " ++
         "edit{glob|paths|qid, find:string, with:string, mode?:string, regex?:boolean, " ++
         "kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
         "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, mode?:string, " ++
@@ -559,10 +557,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "saved recipe with args." },
     .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
         "(must be the sole statement in the script)." },
-    .{ "resume", "resume{run:string, edit?:integer, lines?:{a,b}, line?:integer, " ++
-        "last?:integer, replace?:string, before?:string, after?:string} | " ++
-        "resume{run:string, code:string} -> patches a failed kept script and resumes it " ++
-        "(must be the sole statement in the script)." },
+    .{ "resume", "resume{run:string, edit?, lines?|line?, replace?|before?|after?} -> " ++
+        "result: patches a failed kept script and runs it on; writes that already ran are " ++
+        "not run again." },
     .{ "mark", "mark{paths?:string[]} -> mark_id:string: snapshots file hashes for revert()." },
     .{ "revert", "revert(mark_id:string) | revert{mark_id, always?:boolean} -> {reverted, " ++
         "text}: restores files changed since mark_id in reverse order." },

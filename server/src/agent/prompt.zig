@@ -25,6 +25,8 @@ const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const PROMPT_HEAD = prompts.PROMPT_HEAD;
+pub const PROMPT_HEAD_EDIT = prompts.PROMPT_HEAD_EDIT;
+pub const PROMPT_HEAD_READ = prompts.PROMPT_HEAD_READ;
 pub const PROMPT_MAIN = prompts.PROMPT_MAIN;
 pub const PROMPT_START_SCOUT = prompts.PROMPT_START_SCOUT;
 pub const PROMPT_STYLE = prompts.PROMPT_STYLE;
@@ -64,6 +66,13 @@ pub const Role = enum {
             .reviewer, .eval, .summarize, .oracle => false,
         };
     }
+    /// Whether this role starts subagents and workflows.
+    pub fn can_delegate(role: Role) bool {
+        return switch (role) {
+            .main, .orchestrator => true,
+            .subagent, .reviewer, .eval, .summarize, .oracle => false,
+        };
+    }
 };
 
 /// The outcome line of a head: the guide's, the template's when the guide is off, or none.
@@ -84,16 +93,22 @@ fn role_text(comptime role: Role) []const u8 {
 const CHECK_EDIT_OLD = "Check edited code before builds/tests.";
 const CHECK_EDIT_NEW = "Check edited code in the call that edits it, before builds/tests.";
 
-const PROMPT_HEAD_CHECK_IN_EDIT = changed: {
+fn with_check_in_edit(comptime head: []const u8) []const u8 {
     @setEvalBranchQuota(50_000);
-    assert(std.mem.count(u8, PROMPT_HEAD, CHECK_EDIT_OLD) == 1);
-    const first = std.mem.find(u8, PROMPT_HEAD, CHECK_EDIT_OLD).?;
-    break :changed PROMPT_HEAD[0..first] ++
-        CHECK_EDIT_NEW ++
-        PROMPT_HEAD[first + CHECK_EDIT_OLD.len ..];
-};
+    comptime assert(std.mem.count(u8, head, CHECK_EDIT_OLD) == 1);
+    const first = comptime std.mem.find(u8, head, CHECK_EDIT_OLD).?;
+    return head[0..first] ++ CHECK_EDIT_NEW ++ head[first + CHECK_EDIT_OLD.len ..];
+}
+const PROMPT_HEAD_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD);
+const PROMPT_HEAD_EDIT_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD_EDIT);
 
-fn prompt_head_for(comptime check_in_edit_call: bool) []const u8 {
+/// The common head for the role's capabilities: read-only roles get no edit, claim or
+/// delegation text; subagents get no delegation text.
+fn prompt_head_for(comptime role: Role, comptime check_in_edit_call: bool) []const u8 {
+    if (!role.can_edit()) return PROMPT_HEAD_READ;
+    if (!role.can_delegate()) {
+        return if (check_in_edit_call) PROMPT_HEAD_EDIT_CHECK_IN_EDIT else PROMPT_HEAD_EDIT;
+    }
     return if (check_in_edit_call) PROMPT_HEAD_CHECK_IN_EDIT else PROMPT_HEAD;
 }
 
@@ -103,8 +118,8 @@ fn head_text(
     comptime check_in_edit_call: bool,
 ) []const u8 {
     const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
-    const guide = if (line == .guide) PROMPT_GUIDE else "";
-    return prompt_head_for(check_in_edit_call) ++
+    const guide = if (line == .guide and role.can_edit()) PROMPT_GUIDE else "";
+    return prompt_head_for(role, check_in_edit_call) ++
         tpl ++
         role_text(role) ++
         guide ++
@@ -615,18 +630,49 @@ test "agent prompt: outcome pieces toggle template and guide lines" {
     try testing.expect(tpl_pos < subagent_pos);
     try testing.expect(std.mem.find(u8, tpl_only, PROMPT_GUIDE) == null);
 
-    const guide_only = head_of(.oracle, .initOne(.guide));
-    const oracle_pos = std.mem.find(u8, guide_only, PROMPT_ORACLE) orelse
+    const oracle_guide = head_of(.oracle, .initOne(.guide));
+    try testing.expect(std.mem.find(u8, oracle_guide, PROMPT_ORACLE) != null);
+    try testing.expect(std.mem.find(u8, oracle_guide, PROMPT_GUIDE) == null);
+    try testing.expect(std.mem.find(u8, oracle_guide, OUTCOME_TPL) == null);
+
+    const guide_only = head_of(.subagent, .initOne(.guide));
+    const sub_pos = std.mem.find(u8, guide_only, PROMPT_SUBAGENT) orelse
         return error.TestExpectedSubstring;
     const guide_pos = std.mem.find(u8, guide_only, PROMPT_GUIDE) orelse
         return error.TestExpectedSubstring;
-    try testing.expect(oracle_pos < guide_pos);
+    try testing.expect(sub_pos < guide_pos);
     try testing.expect(std.mem.find(u8, guide_only, OUTCOME_TPL) == null);
 
     const both = head_of(.subagent, .init(.{ .tpl = true, .guide = true }));
-    try testing.expectEqualStrings(head_of(.subagent, .initOne(.guide)), both);
+    try testing.expectEqualStrings(guide_only, both);
     try testing.expect(std.mem.find(u8, both, OUTCOME_TPL) == null);
     try testing.expect(std.mem.find(u8, both, PROMPT_GUIDE) != null);
+}
+
+test "agent prompt: read-only heads carry no edit, claim or delegation text" {
+    const ro_roles = [_]Role{ .reviewer, .eval, .oracle, .summarize };
+    const forbidden = [_][]const u8{
+        "claim{}",
+        "When editing or creating files",
+        "Read before editing",
+        "Delegate independent work",
+        "Done when:",
+        "edit{paths=r.qid}",
+    };
+    for (ro_roles) |role| {
+        const head = head_of(role, .initOne(.guide));
+        for (forbidden) |needle| {
+            try testing.expect(std.mem.find(u8, head, needle) == null);
+        }
+    }
+    const sub = head_of(.subagent, .initOne(.guide));
+    try testing.expect(std.mem.find(u8, sub, "claim{}") != null);
+    try testing.expect(std.mem.find(u8, sub, "Done when:") != null);
+    try testing.expect(std.mem.find(u8, sub, "Delegate independent work") == null);
+    try testing.expect(std.mem.find(u8, sub, "lane (subagent.*)") == null);
+    try testing.expect(
+        std.mem.find(u8, PROMPT_HEAD, "blockers. Delegate independent work") != null,
+    );
 }
 
 test "agent prompt: scratch rule is present only for spawned roles" {

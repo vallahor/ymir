@@ -1081,7 +1081,7 @@ test "codemode hint: .lines of a text result" {
         "bad argument #1 to 'lines' (string.lines: a string is required)",
         &.{},
         "a text result's .lines is the string method (for l in r:lines() do); line data takes a " ++
-            "plain structured read: read({path=..., offset=N, limit=M}, " ++
+            "plain structured read: read({path=..., lines={a,b}}, " ++
             "{structured=true}).lines (with symbol= its items give first and last).",
     );
 }
