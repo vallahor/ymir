@@ -1468,10 +1468,13 @@ test "codemode static check: lane1 region table, grep/read parity, and revived a
             arena,
             &parser,
             "wait{id='w1'} wait{run='w1'} " ++
-                "tests{filter='a'} tests{only='a'} tests{run='a'} tests{filters={'a'}, timeout=60} " ++
+                "tests{filter='a'} tests{only='a'} tests{run='a'} " ++
+                "tests{filters={'a'}, timeout=60} " ++
                 "headless{timeout=30} gate{timeout=30} " ++
-                "db{query='SELECT 1'} db{q='SELECT 1', db='state', params={1}} db{path='a.db', sql='SELECT 1'} " ++
-                "query{table='files', filter={lang='zig'}, fields={'path'}, sort='path', max=10, skip=0} " ++
+                "db{query='SELECT 1'} db{q='SELECT 1', db='state', params={1}} " ++
+                "db{path='a.db', sql='SELECT 1'} " ++
+                "query{table='files', filter={lang='zig'}, fields={'path'}, " ++
+                "sort='path', max=10, skip=0} " ++
                 "query{table='files', cols={'path'}, order_by='path', take=5} " ++
                 "query{table='files', columns={'path'}} " ++
                 "git{cwd='.', limit=5, ref='HEAD'} git{n=5} " ++

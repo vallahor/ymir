@@ -47,3 +47,25 @@ test "git ops: an alias stands for a field that the verb has, and is no field it
     try testing.expect(std.meta.stringToEnum(ops.RebaseMode, @tagName(Alias.abort)) != null);
     try testing.expect(std.meta.stringToEnum(ops.RebaseMode, @tagName(Alias.skip)) != null);
 }
+
+test "git ops: extended Alias maps cwd, path, ff_only, skip, and ref/rev on rebase/restore" {
+    for (std.enums.values(ops.Verb)) |verb| {
+        const t = Alias.cwd.target(verb) orelse return error.TestExpectedEqual;
+        try testing.expectEqual(Alias.Field.dir, t.field());
+    }
+    for ([_]ops.Verb{ .status, .diff, .log, .add, .commit, .stash, .restore, .reset, .rm }) |v| {
+        const t = Alias.path.target(v) orelse return error.TestExpectedEqual;
+        try testing.expectEqual(Alias.Field.paths, t.field());
+    }
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.path.target(.show));
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.path.target(.blame));
+    try testing.expectEqual(Alias.Target.mode, Alias.ff_only.target(.merge).?);
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.ff_only.target(.pull));
+    try testing.expectEqual(Alias.Target.mode, Alias.skip.target(.cherry_pick).?);
+    try testing.expectEqual(Alias.Target.mode, Alias.skip.target(.rebase).?);
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.skip.target(.merge));
+    try testing.expectEqual(Alias.Field.onto, Alias.ref.target(.rebase).?.field());
+    try testing.expectEqual(Alias.Field.onto, Alias.rev.target(.rebase).?.field());
+    try testing.expectEqual(Alias.Field.source, Alias.ref.target(.restore).?.field());
+    try testing.expectEqual(Alias.Field.source, Alias.rev.target(.restore).?.field());
+}

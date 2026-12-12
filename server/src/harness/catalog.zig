@@ -235,7 +235,8 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "\"outline\":{\"type\":\"boolean\"}," ++
             "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"function, ...\"}," ++
             "\"region\":{\"type\":[\"integer\",\"object\"]," ++
-            "\"properties\":{\"line\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"}}," ++
+            "\"properties\":{\"line\":{\"type\":\"integer\"}," ++
+            "\"context\":{\"type\":\"integer\"}}," ++
             "\"required\":[\"line\"]," ++
             "\"description\":\"line N or {line, context?}: the definition holding it\"}," ++
             "\"skeleton\":{\"type\":\"boolean\"},\"callees\":{\"type\":\"boolean\"}," ++

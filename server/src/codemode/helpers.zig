@@ -4624,7 +4624,10 @@ const ParsedStepsEnv = struct {
 
 fn parse_steps_dir(c: Call, list_t: TableId) LuaFailure!?[]const u8 {
     const ev = c.ev;
-    const dir_v = either(either(get(ev, list_t, "dir"), get(ev, list_t, "cwd")), get(ev, list_t, "path"));
+    const dir_v = either(
+        either(get(ev, list_t, "dir"), get(ev, list_t, "cwd")),
+        get(ev, list_t, "path"),
+    );
     if (dir_v.kind == .nil) return null;
     if (dir_v.kind != .string) return c.fail("steps: dir must be a string");
     const dir_str = value.as_str(&ev.o, dir_v);

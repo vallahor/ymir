@@ -1391,7 +1391,7 @@ test "S7 C8: native subagent kind=integrate starts without of= and preserves kin
     }
 }
 
-test "subagent: SUBAGENT_FIELDS and COMMON_PROPS include query, request, strategy and summarize accepts scope" {
+test "subagent: fields include query, request, strategy and summarize takes scope" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1413,8 +1413,12 @@ test "subagent: SUBAGENT_FIELDS and COMMON_PROPS include query, request, strateg
     switch (try decode_agent_summarize(arena, "{\"scope\":\"session\",\"audience\":\"user\"}")) {
         .ok => |dec| {
             try testing.expectEqual(SubagentRole.reviewer, dec.role);
-            try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"scope\":\"session\"") != null);
-            try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"audience\":\"user\"") != null);
+            try testing.expect(
+                std.mem.indexOf(u8, dec.payload_json, "\"scope\":\"session\"") != null,
+            );
+            try testing.expect(
+                std.mem.indexOf(u8, dec.payload_json, "\"audience\":\"user\"") != null,
+            );
         },
         .refused, .inline_stage => return error.TestExpectedEqual,
     }

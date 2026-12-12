@@ -97,7 +97,9 @@ pub const PrVerb = enum {
             },
             .close => &.{ "number", "pr", "repo" },
             .reopen => &.{ "number", "pr", "repo" },
-            .merge => &.{ "number", "pr", "method", "commit_title", "commit_message", "sha", "repo" },
+            .merge => &.{
+                "number", "pr", "method", "commit_title", "commit_message", "sha", "repo",
+            },
             .diff => &.{ "number", "pr", "repo" },
             .files => &.{ "number", "pr", "limit", "repo" },
             .checks => &.{ "number", "pr", "ref", "limit", "repo" },
@@ -149,7 +151,8 @@ pub const IssueVerb = enum {
             .search => &.{ "query", "state", "limit", "repo" },
             .create => &.{ "title", "body", "labels", "assignees", "repo" },
             .edit => &.{
-                "number", "issue", "title", "body", "state", "state_reason", "labels", "assignees", "repo",
+                "number", "issue",     "title", "body", "state", "state_reason",
+                "labels", "assignees", "repo",
             },
             .close => &.{ "number", "issue", "state_reason", "repo" },
             .reopen => &.{ "number", "issue", "repo" },
@@ -859,7 +862,14 @@ fn dispatch_issue(
         },
         .edit => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
+            const num_spec = try parse_item_number_arg(
+                ev,
+                cmd,
+                tbl,
+                "issue",
+                .issue,
+                verb.example(),
+            );
             const title = try opt_string(ev, cmd, tbl, "title");
             const body = try opt_string(ev, cmd, tbl, "body");
             const state = try opt_patch_state(ev, cmd, tbl);
@@ -887,7 +897,14 @@ fn dispatch_issue(
         },
         .close => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
+            const num_spec = try parse_item_number_arg(
+                ev,
+                cmd,
+                tbl,
+                "issue",
+                .issue,
+                verb.example(),
+            );
             const state_reason = try opt_state_reason(ev, cmd, tbl);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .close_issue = .{
@@ -905,7 +922,14 @@ fn dispatch_issue(
         },
         .reopen => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
+            const num_spec = try parse_item_number_arg(
+                ev,
+                cmd,
+                tbl,
+                "issue",
+                .issue,
+                verb.example(),
+            );
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .reopen_issue = .{
                 .number = num_spec.number,
@@ -921,7 +945,14 @@ fn dispatch_issue(
         },
         .comments => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
+            const num_spec = try parse_item_number_arg(
+                ev,
+                cmd,
+                tbl,
+                "issue",
+                .issue,
+                verb.example(),
+            );
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .list_issue_comments = .{
@@ -945,7 +976,14 @@ fn dispatch_issue(
         },
         .comment => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
+            const num_spec = try parse_item_number_arg(
+                ev,
+                cmd,
+                tbl,
+                "issue",
+                .issue,
+                verb.example(),
+            );
             const body = try req_string(ev, cmd, tbl, "body", verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .comment_issue = .{
@@ -2580,22 +2618,27 @@ test "forge helpers: pr and issue aliases work across all item-targeted verbs" {
                 .status = 200,
                 .body = PR_88_JSON,
             } },
-            .{ .method = .GET, .url_suffix = "/repos/acme/widget/pulls/88/files?per_page=30", .response = .{
-                .status = 200,
-                .body = "[]",
-            } },
-            .{ .method = .GET, .url_suffix = "/repos/acme/widget/commits/0123456789abcdef0123456789abcdef01234567/check-runs?per_page=30", .response = .{
-                .status = 200,
-                .body = "{\"total_count\":0,\"check_runs\":[]}",
-            } },
-            .{ .method = .POST, .url_suffix = "/repos/acme/widget/issues/88/comments", .response = .{
-                .status = 201,
-                .body = COMMENT_JSON,
-            } },
-            .{ .method = .POST, .url_suffix = "/repos/acme/widget/issues/42/comments", .response = .{
-                .status = 201,
-                .body = COMMENT_JSON,
-            } },
+            .{
+                .method = .GET,
+                .url_suffix = "/repos/acme/widget/pulls/88/files?per_page=30",
+                .response = .{ .status = 200, .body = "[]" },
+            },
+            .{
+                .method = .GET,
+                .url_suffix = "/repos/acme/widget/commits/" ++
+                    "0123456789abcdef0123456789abcdef01234567/check-runs?per_page=30",
+                .response = .{ .status = 200, .body = "{\"total_count\":0,\"check_runs\":[]}" },
+            },
+            .{
+                .method = .POST,
+                .url_suffix = "/repos/acme/widget/issues/88/comments",
+                .response = .{ .status = 201, .body = COMMENT_JSON },
+            },
+            .{
+                .method = .POST,
+                .url_suffix = "/repos/acme/widget/issues/42/comments",
+                .response = .{ .status = 201, .body = COMMENT_JSON },
+            },
             .{ .method = .PATCH, .url_suffix = "/repos/acme/widget/issues/42", .response = .{
                 .status = 200,
                 .body = ISSUE_42_JSON,

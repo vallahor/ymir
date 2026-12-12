@@ -8990,7 +8990,7 @@ test "codemode grep: literal on unified route, max->limit on native route, and e
     try expect_has(exp_res.text, "grep-expect-ok");
 }
 
-test "codemode edit: unified edit distinguishes string expect from numeric count and accepts always" {
+test "codemode edit: unified edit separates string expect from count and takes always" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -9028,7 +9028,7 @@ test "codemode edit: unified edit distinguishes string expect from numeric count
     try expect_has(fail_res.text, "fail-ok");
 }
 
-test "codemode expect and validation: http, recipe, and namespaces honor expect/always and reject bad keys" {
+test "codemode expect: http, recipe, and namespaces honor expect/always and check keys" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -9042,7 +9042,7 @@ test "codemode expect and validation: http, recipe, and namespaces honor expect/
     try testing.expect(!http_res.is_error);
     try expect_has(http_res.text, "http-ok");
 
-    // V-12 / D-03: recipe.run accepts `inputs` alias, rejects unknown keys, and honors expect="any".
+    // V-12 / D-03: recipe.run takes `inputs`, rejects unknown keys, and honors expect="any".
     const recipe_res = try tree.run(
         \\local saved = recipe.save{
         \\  name="greet",
@@ -9060,7 +9060,7 @@ test "codemode expect and validation: http, recipe, and namespaces honor expect/
     try testing.expect(!recipe_res.is_error);
     try expect_has(recipe_res.text, "recipe-ok");
 
-    // D-03: subagent.*, agent.*, workflow.* honor expect="any" without throwing unknown field expect/always.
+    // D-03: subagent.*, agent.*, workflow.* honor expect="any" and always=true.
     const ns_res = try tree.run(
         \\local e1 = subagent.code{task="x", expect="any", always=true}
         \\assert(tostring(e1):find("unknown field expect", 1, true) == nil, tostring(e1))
