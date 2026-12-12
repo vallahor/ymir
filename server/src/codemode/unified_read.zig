@@ -13,6 +13,7 @@ const confine = @import("../search/confine.zig");
 const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const model_text = @import("../harness/model_text.zig");
 const read_defs = @import("../harness/read_defs.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
@@ -34,12 +35,21 @@ pub const BATCH_FILES_MAX: usize = 64;
 pub const DEFAULT_OUTPUT_BYTES: usize = 24 * 1024;
 /// Maximum lines returned by a single `tail` call.
 pub const TAIL_LINES_MAX: u32 = 2000;
+/// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
+pub const RANGES_MAX: usize = 64;
+
+/// Inclusive 1-based line range (`lines={a,b}` or `lines={{a,b},{c,d}}`).
+pub const LineRange = struct {
+    first: u32,
+    last: u32,
+};
 
 /// Closed mode enum for unified `read{}`.
 pub const ReadMode = enum {
     slice,
     whole,
     lines,
+    ranges,
     json,
     jsonl,
     outline,
@@ -84,6 +94,7 @@ pub const ReadRequest = struct {
     limit: ?u32 = null,
     whole: bool = false,
     lines: bool = false,
+    ranges: []const LineRange = &.{},
     json: bool = false,
     jsonl: bool = false,
     outline: bool = false,
@@ -113,12 +124,18 @@ pub const ReadRequest = struct {
         if (self.region) |reg| if (reg.line == 0) return error.InvalidCombination;
         if (self.match != null and self.tail == null) return error.InvalidCombination;
         if (self.match_regex and self.match == null) return error.InvalidCombination;
+        if (self.ranges.len > RANGES_MAX) return error.InvalidCombination;
+        for (self.ranges) |r| {
+            if (r.first == 0 or r.last == 0 or r.first > r.last) return error.InvalidCombination;
+        }
 
         const has_symbol = (self.symbol != null and self.symbol.?.len > 0) or
             self.symbols.len > 0;
+        const has_ranges = self.ranges.len > 0;
         const mode_flags: u8 =
             @as(u8, @intFromBool(self.whole)) +
             @as(u8, @intFromBool(self.lines)) +
+            @as(u8, @intFromBool(has_ranges)) +
             @as(u8, @intFromBool(self.json)) +
             @as(u8, @intFromBool(self.jsonl)) +
             @as(u8, @intFromBool(self.outline)) +
@@ -130,7 +147,7 @@ pub const ReadRequest = struct {
         const has_window = self.offset != null or self.limit != null;
 
         if (has_paths or has_qid) {
-            if (self.whole or self.lines or self.json or self.jsonl or has_symbol or
+            if (self.whole or self.lines or has_ranges or self.json or self.jsonl or has_symbol or
                 self.region != null or self.tail != null)
             {
                 return error.InvalidCombination;
@@ -144,6 +161,10 @@ pub const ReadRequest = struct {
             return .whole;
         }
         if (self.lines) return .lines;
+        if (has_ranges) {
+            if (has_window) return error.InvalidCombination;
+            return .ranges;
+        }
         if (self.json) {
             if (has_window) return error.InvalidCombination;
             return .json;
@@ -280,7 +301,7 @@ pub fn format_error(
         error.InvalidJson => std.fmt.allocPrint(
             arena,
             "Error: invalid JSON in {s}\n" ++
-                "Next step: read{{path=\"{s}\", offset=1, limit=50}} to inspect raw lines.",
+                "Next step: read{{path=\"{s}\", limit=50}} to inspect raw lines.",
             .{ target, target },
         ),
         error.SymbolNotFound => std.fmt.allocPrint(
@@ -330,6 +351,7 @@ pub fn execute(
         .slice => run_slice(arena, loaded, req, budget),
         .whole => run_whole(arena, loaded, budget),
         .lines => run_lines(arena, loaded, req, budget),
+        .ranges => run_ranges(arena, loaded, req.ranges, budget),
         .json => run_json(arena, loaded, budget),
         .jsonl => run_jsonl(arena, loaded, req, budget),
         .outline => run_outline(arena, ctx, loaded, budget),
@@ -577,6 +599,80 @@ fn run_lines(
         .payload = .{ .lines = slice },
     };
     return .{ .mode = .lines, .entries = entries, .truncated = truncated, .text = text };
+}
+
+fn run_ranges(
+    arena: Allocator,
+    loaded: LoadedFile,
+    ranges: []const LineRange,
+    budget: usize,
+) Allocator.Error!ReadResult {
+    const total: u32 = @intCast(loaded.lines.len);
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var used: usize = 0;
+    var truncated = false;
+    var next_line: u32 = 0;
+    var next_end: u32 = 0;
+
+    const entries = try arena.alloc(ReadEntry, ranges.len);
+    const rendered = try arena.alloc(model_text.ReadRange, ranges.len);
+    for (ranges, 0..) |r, idx| {
+        const first: u32 = if (total == 0 or r.first > total) 0 else r.first;
+        const target_last: u32 = if (first == 0) 0 else @min(total, r.last);
+        var actual_last: u32 = 0;
+        var range_trunc = false;
+        var count: usize = 0;
+        if (first > 0 and !truncated) {
+            var ln = first;
+            while (ln <= target_last) : (ln += 1) {
+                const row_bytes = 12 + loaded.lines[ln - 1].len;
+                if ((used > 0 or count > 0) and used + row_bytes > cap) {
+                    truncated = true;
+                    range_trunc = true;
+                    next_line = ln;
+                    next_end = target_last;
+                    break;
+                }
+                used += row_bytes;
+                actual_last = ln;
+                count += 1;
+            }
+        } else if (first > 0 and truncated) {
+            range_trunc = true;
+        }
+        const slice: []const []const u8 = if (count == 0)
+            &.{}
+        else
+            loaded.lines[first - 1 .. first - 1 + count];
+        const entry_first: u32 = if (count == 0) 0 else first;
+        entries[idx] = .{
+            .path = loaded.display_path,
+            .first = entry_first,
+            .last = actual_last,
+            .total = total,
+            .truncated = range_trunc,
+            .payload = .{ .lines = slice },
+        };
+        rendered[idx] = .{ .first = entry_first, .lines = slice };
+    }
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    model_text.read_ranges(&out.writer, loaded.display_path, total, rendered) catch {
+        return error.OutOfMemory;
+    };
+    if (truncated and next_line > 0) {
+        out.writer.print(
+            "[truncated]\nNext step: read{{path=\"{s}\", lines={{{d}, {d}}}}} to continue.\n",
+            .{ loaded.display_path, next_line, next_end },
+        ) catch return error.OutOfMemory;
+    }
+    return .{
+        .mode = .ranges,
+        .entries = entries,
+        .truncated = truncated,
+        .text = out.written(),
+    };
 }
 
 fn run_json(

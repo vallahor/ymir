@@ -117,6 +117,44 @@ pub fn read_as(
     }
 }
 
+/// One inclusive slice of lines rendered by `read_ranges`.
+pub const ReadRange = struct {
+    first: u32,
+    lines: []const []const u8,
+};
+
+/// Multi-range read in fx2: `path`, `lines: A-B, C-D of T`, then one `text[N\t]{line\ttext:raw}`
+/// table with every shown line numbered. Single range matches `read` byte for byte.
+pub fn read_ranges(
+    w: *Writer,
+    path: []const u8,
+    total: u32,
+    ranges: []const ReadRange,
+) Writer.Error!void {
+    try w.writeAll("path: ");
+    if (needs_quotes(path)) try key(w, path) else try w.writeAll(path);
+    var shown_total: usize = 0;
+    for (ranges) |r| shown_total += r.lines.len;
+    if (shown_total == 0) return w.print("\nlines: none of {d}\n", .{total});
+    try w.writeAll("\nlines: ");
+    var wrote_range = false;
+    for (ranges) |r| {
+        if (r.lines.len == 0) continue;
+        if (wrote_range) try w.writeAll(", ");
+        const last = r.first + @as(u32, @intCast(r.lines.len)) - 1;
+        try w.print("{d}-{d}", .{ r.first, last });
+        wrote_range = true;
+    }
+    try w.print(" of {d}\ntext[{d}\t]{{line\ttext:raw}}:\n", .{ total, shown_total });
+    for (ranges) |r| {
+        for (r.lines, 0..) |line, index| {
+            try w.print("  {d}\t", .{r.first + index});
+            try w.writeAll(line);
+            try w.writeByte('\n');
+        }
+    }
+}
+
 pub const Hit = struct {
     path: []const u8,
     line: u32,

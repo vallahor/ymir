@@ -247,12 +247,14 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "write",
-        .description = "Write a whole file (its folders are made).",
-        .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
-        ,
+        .description = "Write a whole file, or append at EOF with append= (folders are made).",
+        .schema_json = "{\"type\":\"object\",\"properties\":{" ++
+            "\"path\":{\"type\":\"string\"}," ++
+            "\"content\":{\"type\":\"string\"}," ++
+            "\"append\":{\"type\":\"string\"}" ++
+            "},\"required\":[\"path\"]}",
         .effect = .write,
-        .fields = &.{ "path", "content" },
+        .fields = &.{ "path", "content", "append" },
     },
     .{
         .name = "edit",

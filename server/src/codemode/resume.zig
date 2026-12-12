@@ -11,11 +11,13 @@ const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
+const Lexer = @import("../lua/lexer.zig");
 const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
 const eval = @import("../lua/eval.zig");
 const value = @import("../lua/value.zig");
 const Effect = @import("catalog.zig").Effect;
+const harness_catalog = @import("../harness/catalog.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 
@@ -34,7 +36,8 @@ pub const EXAMPLE_MAX: usize = 600;
 pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as " ++
     "the only statement";
 pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
-    "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or " ++
+    "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; " ++
+    "resume{run=\"rN\", edit=K, old=..., new=...} patches edit item K; or " ++
     "resume{run=\"rN\", old=[[...]], new=[[...]]} in place of code (no replace)";
 pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
     "only statement";
@@ -71,6 +74,8 @@ const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d
     "{s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
 const PATCH_LINE = "For a long s{d}, old=[[...]], new=[[...]] in place of code patches " ++
     "its text (it must match once from s{d} on), so s{d} is not sent again.";
+const EDIT_PATCH_LINE = "To fix edit {d} directly: resume{{run=\"r{d}\", edit={d}, " ++
+    "old=..., new=...}} (omit old or new to keep it).";
 const ELSE_LINE = "If {s}, send a whole script{s}.";
 const END_LINE = "A script that only reads keeps the run; one with effects drops it.";
 
@@ -262,6 +267,8 @@ pub const ResumeMode = enum {
     replace,
     /// Patch text from the failed statement on with `old`/`new`.
     patch,
+    /// Patch the K-th edit item of the failed edit call directly.
+    patch_edit,
     /// Re-execute the kept waiting statement verbatim with preserved locals.
     continue_wait,
 };
@@ -272,8 +279,12 @@ pub const Args = struct {
     call: CallKind = .resume_call,
     code: []const u8 = "",
     replace: []const u8 = "",
+    /// 1-based edit item index when mode == .patch_edit.
+    edit_index: u32 = 0,
     /// old and new in place of code.
     patch: bool = false,
+    has_old: bool = false,
+    has_new: bool = false,
     old: []const u8 = "",
     new: []const u8 = "",
 };
@@ -332,11 +343,12 @@ const CALLS = std.StaticStringMap(CallKind).initComptime(.{
     .{ "continue", .continue_call },
 });
 
-const Field = enum { run, code, replace, old, new };
+const Field = enum { run, code, replace, edit, old, new };
 const FIELDS = std.StaticStringMap(Field).initComptime(.{
     .{ "run", .run },
     .{ "code", .code },
     .{ "replace", .replace },
+    .{ "edit", .edit },
     .{ "old", .old },
     .{ "new", .new },
 });
@@ -446,10 +458,19 @@ fn args_of(
     var run: []const u8 = "";
     var args: Args = .{ .id = 0, .call = call_kind };
     var has_code = false;
-    var has_new = false;
+    var has_edit = false;
     for (keys, values) |key, item| {
-        if (key == 0 or kinds[key] != .string or kinds[item] != .string) return .usage;
+        if (key == 0 or kinds[key] != .string) return .usage;
         const field = FIELDS.get(tree.str_text(@intCast(tree.get(key, .v)))) orelse return .usage;
+        if (field == .edit) {
+            if (kinds[item] != .int) return .usage;
+            const iv: i64 = @bitCast(tree.get(item, .v));
+            if (iv < 1 or iv > std.math.maxInt(u32)) return .usage;
+            args.edit_index = @intCast(iv);
+            has_edit = true;
+            continue;
+        }
+        if (kinds[item] != .string) return .usage;
         const text = try arena.dupe(u8, tree.str_text(@intCast(tree.get(item, .v))));
         switch (field) {
             .run => run = text,
@@ -458,34 +479,46 @@ fn args_of(
                 has_code = true;
             },
             .replace => args.replace = text,
+            .edit => unreachable,
             .old => {
                 args.old = text;
+                args.has_old = true;
                 args.patch = true;
             },
             .new => {
                 args.new = text;
-                has_new = true;
+                args.has_new = true;
             },
         }
     }
     args.id = parse_run_id(run) orelse return .usage;
     switch (call_kind) {
         .continue_call => {
-            if (has_code or args.patch or has_new or args.replace.len > 0) return .usage;
+            if (has_code or has_edit or args.has_old or args.has_new or args.replace.len > 0) {
+                return .usage;
+            }
             args.mode = .continue_wait;
             return .{ .args = args };
         },
         .resume_call => {
+            if (has_edit) {
+                if (has_code or args.replace.len > 0) return .usage;
+                if (!args.has_old and !args.has_new) return .usage;
+                if (args.has_old and args.old.len == 0) return .usage;
+                args.patch = false;
+                args.mode = .patch_edit;
+                return .{ .args = args };
+            }
             if (!has_code and !args.patch) {
-                if (has_new or args.replace.len > 0) return .usage;
+                if (args.has_new or args.replace.len > 0) return .usage;
                 args.mode = .continue_wait;
                 return .{ .args = args };
             }
             if (has_code and args.patch) return .usage;
-            if (args.patch and (!has_new or args.replace.len > 0 or args.old.len == 0)) {
+            if (args.patch and (!args.has_new or args.replace.len > 0 or args.old.len == 0)) {
                 return .usage;
             }
-            if (!args.patch and has_new) return .usage;
+            if (!args.patch and args.has_new) return .usage;
             args.mode = if (args.patch) .patch else .replace;
             return .{ .args = args };
         },
@@ -573,7 +606,13 @@ pub fn prepare(
             b = r[1];
         }
         from = @min(a, k.point);
-        if (args.patch) {
+        if (args.mode == .patch_edit) {
+            from = k.point;
+            switch (try patch_edit_source(arena, memory, old, spans[k.point], k.id, args)) {
+                .source => |s| source = s,
+                .refused => |why| return .{ .refused = why },
+            }
+        } else if (args.patch) {
             // One text patch of the stopped statement and the rest: a long statement is not sent
             // again.
             from = k.point;
@@ -724,6 +763,8 @@ pub const Stop = struct {
     point: u32,
     insert: bool,
     kind: KeepKind = .failed,
+    /// 1-based failed edit item index when the failed statement was an edit{} call.
+    failed_edit: ?u32 = null,
 };
 
 /// The resume line of a kept run, with an example call.
@@ -784,15 +825,27 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
         ) else ", then the run ends";
         try w.print(arena, REPLACE_LINE, .{ id, a, id, a, then, done, a });
         try w.append(arena, ' ');
-        try w.print(arena, PATCH_LINE, .{ a, a, a });
-        try w.append(arena, ' ');
-        try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
-        try w.print(arena, " {s}", .{END_LINE});
-        try w.print(
-            arena,
-            "\nresume{{run=\"r{d}\", old=[[<the wrong part of s{d}>]], new=[[<its fix>]]}}",
-            .{ id, a },
-        );
+        if (stop.failed_edit) |edit_k| {
+            try w.print(arena, EDIT_PATCH_LINE, .{ edit_k, id, edit_k });
+            try w.append(arena, ' ');
+            try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
+            try w.print(arena, " {s}", .{END_LINE});
+            try w.print(
+                arena,
+                "\nresume{{run=\"r{d}\", edit={d}, old=[[<fixed old>]], new=[[<fixed new>]]}}",
+                .{ id, edit_k },
+            );
+        } else {
+            try w.print(arena, PATCH_LINE, .{ a, a, a });
+            try w.append(arena, ' ');
+            try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
+            try w.print(arena, " {s}", .{END_LINE});
+            try w.print(
+                arena,
+                "\nresume{{run=\"r{d}\", old=[[<the wrong part of s{d}>]], new=[[<its fix>]]}}",
+                .{ id, a },
+            );
+        }
     }
     return w.items;
 }
@@ -823,6 +876,347 @@ fn level(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
         if (std.mem.find(u8, text, closer) == null and !std.mem.endsWith(u8, text, end)) break;
     }
     return equals.items;
+}
+
+/// Formats `text` as a Lua string literal that decodes to the exact bytes without bracket clashes.
+fn format_lua_literal(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const needs_quoted = std.mem.findAny(u8, text, "\r\x00") != null;
+    if (!needs_quoted) {
+        const eq = try level(arena, text);
+        const lead = if (text.len > 0 and text[0] == '\n') "\n" else "";
+        return arena.print("[{s}[{s}{s}]{s}]", .{ eq, lead, text, eq });
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '"');
+    for (text) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            0 => try out.appendSlice(arena, "\\000"),
+            else => try out.append(arena, c),
+        }
+    }
+    try out.append(arena, '"');
+    return out.items;
+}
+
+const EditPatchResult = union(enum) {
+    source: []const u8,
+    refused: []const u8,
+};
+
+const ByteSpan = struct { start: usize, end: usize };
+
+fn find_matching_brace(tokens: []const Lexer.Token, open_idx: usize) ?usize {
+    assert(tokens[open_idx].kind == Lexer.ch('{'));
+    var depth: u32 = 0;
+    var i = open_idx;
+    while (i < tokens.len) : (i += 1) {
+        if (tokens[i].kind == Lexer.ch('{')) {
+            depth += 1;
+        } else if (tokens[i].kind == Lexer.ch('}')) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+fn find_edit_table(
+    src: []const u8,
+    tokens: []const Lexer.Token,
+) ?struct { open: usize, close: usize } {
+    var i: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        if (tokens[i].kind != .name) continue;
+        if (harness_catalog.kind_of(src[tokens[i].start..tokens[i].end]) != .edit) continue;
+        if (i > 0) {
+            const prev = tokens[i - 1].kind;
+            if (prev == Lexer.ch('.') or prev == Lexer.ch(':')) continue;
+        }
+        var open: ?usize = null;
+        if (i + 1 < tokens.len and tokens[i + 1].kind == Lexer.ch('{')) {
+            open = i + 1;
+        } else if (i + 2 < tokens.len and tokens[i + 1].kind == Lexer.ch('(') and
+            tokens[i + 2].kind == Lexer.ch('{'))
+        {
+            open = i + 2;
+        }
+        if (open) |op| {
+            const cl = find_matching_brace(tokens, op) orelse return null;
+            return .{ .open = op, .close = cl };
+        }
+    }
+    return null;
+}
+
+fn find_table_field_value_tokens(
+    src: []const u8,
+    tokens: []const Lexer.Token,
+    open: usize,
+    close: usize,
+    field_name: []const u8,
+) ?struct { first: usize, last: usize } {
+    var depth: u32 = 0;
+    var i = open + 1;
+    while (i < close) : (i += 1) {
+        const k = tokens[i].kind;
+        if (k == Lexer.ch('{') or k == Lexer.ch('(') or k == Lexer.ch('[')) {
+            depth += 1;
+            continue;
+        }
+        if (k == Lexer.ch('}') or k == Lexer.ch(')') or k == Lexer.ch(']')) {
+            depth -|= 1;
+            continue;
+        }
+        if (depth != 0) continue;
+        if (k == .name and std.mem.eql(u8, src[tokens[i].start..tokens[i].end], field_name) and
+            i + 2 < close and tokens[i + 1].kind == Lexer.ch('='))
+        {
+            const val_first = i + 2;
+            var j = val_first;
+            var vdepth: u32 = 0;
+            while (j < close) : (j += 1) {
+                const tk = tokens[j].kind;
+                if (tk == Lexer.ch('{') or tk == Lexer.ch('(') or tk == Lexer.ch('[')) {
+                    vdepth += 1;
+                } else if (tk == Lexer.ch('}') or tk == Lexer.ch(')') or tk == Lexer.ch(']')) {
+                    if (vdepth == 0) break;
+                    vdepth -= 1;
+                } else if (vdepth == 0 and (tk == Lexer.ch(',') or tk == Lexer.ch(';'))) {
+                    break;
+                }
+            }
+            if (j > val_first) return .{ .first = val_first, .last = j - 1 };
+            return null;
+        }
+    }
+    return null;
+}
+
+fn tokenize_stmt(arena: Allocator, stmt_src: []const u8) Allocator.Error!?[]const Lexer.Token {
+    var tmp_ast: Ast = .{ .source = stmt_src };
+    tmp_ast.name_table = try arena.alloc(u32, 64);
+    @memset(tmp_ast.name_table, 0);
+    try tmp_ast.names.append(arena, .{ .text = "", .hash = 0 });
+    try tmp_ast.strs.append(arena, .{ .offset = 0, .len = 0, .decoded = false });
+    var lx: Lexer = undefined;
+    lx.init(stmt_src, &tmp_ast, arena, "");
+    var tokens: std.ArrayList(Lexer.Token) = .empty;
+    while (true) {
+        const tok = lx.scan() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseFailed => return null,
+        };
+        if (tok.kind == .eos) break;
+        try tokens.append(arena, tok);
+    }
+    return tokens.items;
+}
+
+/// Extracts the 1-based failed edit item index from an edit tool error and its statement source.
+pub fn failed_edit_index(
+    arena: Allocator,
+    failed_tool: []const u8,
+    err_text: []const u8,
+    stmt_src: []const u8,
+) Allocator.Error!?u32 {
+    if (harness_catalog.kind_of(failed_tool) != .edit) return null;
+    const prefix = "invalid edit arguments: ";
+    const trimmed = if (std.mem.startsWith(u8, err_text, prefix))
+        err_text[prefix.len..]
+    else
+        err_text;
+    if (std.mem.startsWith(u8, trimmed, "edit ")) {
+        const rest = trimmed["edit ".len..];
+        var digits_end: usize = 0;
+        while (digits_end < rest.len and rest[digits_end] >= '0' and rest[digits_end] <= '9') {
+            digits_end += 1;
+        }
+        if (digits_end > 0 and digits_end < rest.len and
+            (rest[digits_end] == ':' or rest[digits_end] == ' '))
+        {
+            const k = std.fmt.parseInt(u32, rest[0..digits_end], 10) catch return null;
+            if (k >= 1) return k;
+        }
+    }
+    // Single-edit call (no `edits=` field): item 1 failed.
+    const tokens = (try tokenize_stmt(arena, stmt_src)) orelse return null;
+    const edit_tbl = find_edit_table(stmt_src, tokens) orelse return null;
+    if (find_table_field_value_tokens(stmt_src, tokens, edit_tbl.open, edit_tbl.close, "edits") !=
+        null)
+    {
+        return null;
+    }
+    return 1;
+}
+
+fn patch_edit_source(
+    arena: Allocator,
+    memory: Allocator,
+    old: []const u8,
+    span: ast_module.TopSpan,
+    run_id: u32,
+    args: Args,
+) Allocator.Error!EditPatchResult {
+    const stmt_src = old[span.start..span.end];
+    const tokens = (try tokenize_stmt(arena, stmt_src)) orelse return .{
+        .refused = try arena.print(
+            "resume: could not inspect failed edit statement; run r{d} is kept",
+            .{run_id},
+        ),
+    };
+    const edit_tbl = find_edit_table(stmt_src, tokens) orelse return .{
+        .refused = try arena.print(
+            "resume: failed statement has no edit{{...}} call to patch; run r{d} is kept",
+            .{run_id},
+        ),
+    };
+
+    var target_open = edit_tbl.open;
+    var target_close = edit_tbl.close;
+    if (find_table_field_value_tokens(
+        stmt_src,
+        tokens,
+        edit_tbl.open,
+        edit_tbl.close,
+        "edits",
+    )) |edits_val| {
+        if (tokens[edits_val.first].kind != Lexer.ch('{')) return .{
+            .refused = try arena.print(
+                "resume: edits field is not a table literal; run r{d} is kept",
+                .{run_id},
+            ),
+        };
+        const edits_open = edits_val.first;
+        const edits_close = find_matching_brace(tokens, edits_open) orelse return .{
+            .refused = try arena.print(
+                "resume: malformed edits table; run r{d} is kept",
+                .{run_id},
+            ),
+        };
+        var item_count: u32 = 0;
+        var found_open: ?usize = null;
+        var found_close: ?usize = null;
+        var i = edits_open + 1;
+        while (i < edits_close) {
+            if (tokens[i].kind == Lexer.ch(',') or tokens[i].kind == Lexer.ch(';')) {
+                i += 1;
+                continue;
+            }
+            item_count += 1;
+            const item_start = i;
+            var d: u32 = 0;
+            while (i < edits_close) : (i += 1) {
+                const tk = tokens[i].kind;
+                if (tk == Lexer.ch('{') or tk == Lexer.ch('(') or tk == Lexer.ch('[')) {
+                    d += 1;
+                } else if (tk == Lexer.ch('}') or tk == Lexer.ch(')') or tk == Lexer.ch(']')) {
+                    if (d == 0) break;
+                    d -= 1;
+                } else if (d == 0 and (tk == Lexer.ch(',') or tk == Lexer.ch(';'))) {
+                    break;
+                }
+            }
+            const item_end = i - 1;
+            if (item_count == args.edit_index) {
+                if (tokens[item_start].kind != Lexer.ch('{') or
+                    tokens[item_end].kind != Lexer.ch('}'))
+                {
+                    return .{
+                        .refused = try arena.print(
+                            "resume: edit={d} is not a table literal; run r{d} is kept",
+                            .{ args.edit_index, run_id },
+                        ),
+                    };
+                }
+                found_open = item_start;
+                found_close = item_end;
+            }
+        }
+        if (found_open == null) return .{
+            .refused = try arena.print(
+                "resume: edit={d} is out of range (the failed edit has {d} items); " ++
+                    "run r{d} is kept",
+                .{ args.edit_index, item_count, run_id },
+            ),
+        };
+        target_open = found_open.?;
+        target_close = found_close.?;
+    } else if (args.edit_index != 1) {
+        return .{
+            .refused = try arena.print(
+                "resume: edit={d} is out of range (the failed edit has 1 item); run r{d} is kept",
+                .{ args.edit_index, run_id },
+            ),
+        };
+    }
+
+    const Patch = struct { span: ByteSpan, text: []const u8 };
+    var patches: [2]Patch = undefined;
+    var patch_len: usize = 0;
+    if (args.has_old) {
+        const val_toks = find_table_field_value_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "old",
+        ) orelse return .{
+            .refused = try arena.print(
+                "resume: edit={d} has no old field to patch; run r{d} is kept",
+                .{ args.edit_index, run_id },
+            ),
+        };
+        patches[patch_len] = .{
+            .span = .{
+                .start = span.start + tokens[val_toks.first].start,
+                .end = span.start + tokens[val_toks.last].end,
+            },
+            .text = try format_lua_literal(arena, args.old),
+        };
+        patch_len += 1;
+    }
+    if (args.has_new) {
+        const val_toks = find_table_field_value_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "new",
+        ) orelse return .{
+            .refused = try arena.print(
+                "resume: edit={d} has no new field to patch; run r{d} is kept",
+                .{ args.edit_index, run_id },
+            ),
+        };
+        patches[patch_len] = .{
+            .span = .{
+                .start = span.start + tokens[val_toks.first].start,
+                .end = span.start + tokens[val_toks.last].end,
+            },
+            .text = try format_lua_literal(arena, args.new),
+        };
+        patch_len += 1;
+    }
+    if (patch_len == 2 and patches[0].span.start > patches[1].span.start) {
+        const tmp = patches[0];
+        patches[0] = patches[1];
+        patches[1] = tmp;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    for (patches[0..patch_len]) |p| {
+        assert(p.span.start >= cursor and p.span.end <= old.len);
+        try out.appendSlice(memory, old[cursor..p.span.start]);
+        try out.appendSlice(memory, p.text);
+        cursor = p.span.end;
+    }
+    try out.appendSlice(memory, old[cursor..]);
+    return .{ .source = out.items };
 }
 
 test {

@@ -953,7 +953,7 @@ test "codemode description examples: each published chain runs on the real tools
             .want = &.{"haiku 12.5|2 lines|vN 1|haiku     12.5"},
         },
         .{
-            .desc = "read{path=\"src/a.c\",offset=10,limit=31}",
+            .desc = "read{path=\"src/a.c\",lines={10,40}}",
             .want = &.{"\n  10\tline 10\n"},
         },
         .{
