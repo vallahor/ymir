@@ -10010,7 +10010,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
         "call that verifies and reads a failure in the same script:\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r); text(read{path=\"src/a.go\", " ++
-        "offset=<first failing line - 5>, limit=11}) end\n" ++
+        "lines={<first failing line - 5>, <first failing line + 5>}}) end\n" ++
         "Why one call: each extra round trip re-reads the whole context. Safe: the edits are " ++
         "already applied; reads run first; effects run in script order and do not run after a " ++
         "failure; a failure the script does not read stops what comes after it.";

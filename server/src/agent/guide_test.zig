@@ -1111,9 +1111,9 @@ test "guide: failed check that stopped a kept run keeps the line's head; the res
         std.mem.find(u8, texts[0], "the failed check at s2 stopped it before s3") != null,
     );
     try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m " ++
-        "= mark{}\nedit{path=\"src/a.zig\", old=[=[const b = x;]=], new=[=[<the " ++
+        "= mark{}\nedit{path=\"src/a.zig\", lines={2, 2}, replace=[=[<the " ++
         "fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
+        "text(read{path=\"src/a.zig\", lines={1, 11}}); revert(m); return " ++
         "end\nend]]}"));
 }
 
@@ -1568,7 +1568,7 @@ test "guide: the line after a change holds the filled one-call template; guide o
         line,
         "\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}" ++
             "\nif not r.ok then text(r); text(read{path=\"a.txt\", " ++
-            "offset=<first failing line - 5>, limit=11}) end\n",
+            "lines={<first failing line - 5>, <first failing line + 5>}}) end\n",
     ));
     try testing.expect(has(line, phase_module.WHY ++ ".") and !has(line, phase_module.WHY_EXPECT));
     const full: outcome_pieces.Pieces = .initMany(&.{ .guide, .expect, .composite });
@@ -1609,9 +1609,9 @@ test "guide: C1 at a failed compile check, once per check; the same place again 
     var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 3) });
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
-        "edit{path=p, old=[=[x := old_name(1)]=], new=[=[<the fix>]=]}\n" ++
+        "edit{path=p, lines={3, 3}, replace=[=[<the fix>]=]}\n" ++
         "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(read{path=p, offset=1, limit=11}); revert(m) return end\n" ++
+        "text(read{path=p, lines={1, 11}}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
     // C1 shown for this check; a check gets no C4.
@@ -1633,7 +1633,7 @@ test "guide: C1 at a failed compile check, once per check; the same place again 
     try testing.expectEqual(0, off.phase.shown.items.len);
 }
 
-test "guide: C1 fills one edits entry with near= per failing line of the file the check names" {
+test "guide: C1 fills one positional edits entry per failing line of the file the check names" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1659,10 +1659,10 @@ test "guide: C1 fills one edits entry with near= per failing line of the file th
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
         "edit{path=p, edits={\n" ++
-        "  {old=[=[x := old_name(1)]=], new=[=[<the fix>]=], near=3},\n" ++
-        "  {old=[=[z := 3]=], new=[=[<the fix>]=], near=9}}}\n" ++
+        "  {lines={3, 3}, replace=[=[<the fix>]=]},\n" ++
+        "  {lines={9, 9}, replace=[=[<the fix>]=]}}}\n" ++
         "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(read{path=p, offset=1, limit=14}); revert(m) return end\n" ++
+        "text(read{path=p, lines={1, 14}}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
     try testing.expectEqualStrings("src/a.odin:3\nsrc/a.odin:9", guide.phase.fail_locs);
@@ -1772,8 +1772,8 @@ test "guide: C9 when every changed file is a test file and no tests ran; once; w
     var line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
     try testing.expectEqualStrings("Changed since the last verification: src/a_test.odin. " ++
         GC_C9 ++ "\ntests{packages={\"src\"}, names={\"<the new test>\"}, expect=\"fail\"}\n" ++
-        "edit{path=\"<the file with the bug>\", old=[=[<the buggy lines>]=], " ++
-        "new=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}, names={\"<the new test>\"}})" ++
+        "edit{path=\"<the file with the bug>\", lines={<first>, <last>}, " ++
+        "replace=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}, names={\"<the new test>\"}})" ++
         GC_WHY, line);
     line = try gc_batch(&guide, arena, context, &.{GC_EDIT_TEST});
     try testing.expect(has(line, "Next, one call that verifies") and !has(line, GC_C9));
@@ -1846,10 +1846,10 @@ test "guide: C1 in a kept run's resume line; the guide line is its head alone; r
         try testing.expect(has(texts[0], "resume: run r2 kept (the failed check at s2 stopped " ++
             "it before s3). If the fix changes only the lines the check names:"));
         try testing.expect(has(texts[0], "\nresume{run=\"r2\", code=[[do\nlocal m = mark{}\n" ++
-            "edit{path=\"src/a.odin\", old=[=[x := old_name(1)]=], " ++
-            "new=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
-            "if not ok then text(rep); text(read{path=\"src/a.odin\", offset=1, " ++
-            "limit=11}); revert(m); return end\nend]]}\nnot_run[2]"));
+            "edit{path=\"src/a.odin\", lines={3, 3}, " ++
+            "replace=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
+            "if not ok then text(rep); text(read{path=\"src/a.odin\", lines={1, " ++
+            "11}}); revert(m); return end\nend]]}\nnot_run[2]"));
         try testing.expect(!has(texts[0], "Repeat s2"));
     }
 }
@@ -1899,7 +1899,7 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
     var line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ (comptime composite_module.TEXT.get(.c2)) ++
-        "\ntext(read{path=\"src/a_test.odin\", offset=7, limit=11})\n" ++
+        "\ntext(read{path=\"src/a_test.odin\", lines={7, 17}})\n" ++
         "text(read{path=\"src/a.odin\", symbol=\"old_" ++
         "name\"})\ntext(grep{pattern=[=[<the asserted name>]=], path=\"src\", context=3})" ++
         GC_WHY, line);
@@ -1911,10 +1911,10 @@ test "guide: C2 at a failed test; C4 when the same test fails again after a fix 
     x = try gc_run(arena, "test_x", 7, true);
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, x[0], x[1], x[2] });
     try testing.expectEqualStrings("The verification failed at src/a.odin:7 after the edits of " ++
-        "src/a.odin. " ++ GC_C4 ++ "\nlocal p, old = \"src/a.odin\", " ++
-        "[=[<the lines to replace>]=]\nfor i, new in ipairs{[=[<fix A>]=], [=[<fix B>]=]} do\n" ++
+        "src/a.odin. " ++ GC_C4 ++ "\nlocal p, span = \"src/a.odin\", " ++
+        "{<first>, <last>}\nfor i, fix in ipairs{[=[<fix A>]=], [=[<fix B>]=]} do\n" ++
         "  local m = mark{}\n  " ++
-        "edit{path=p, old=old, new=new}\n  local r = tests{packages={\"src\"}, " ++
+        "edit{path=p, lines=span, replace=fix}\n  local r = tests{packages={\"src\"}, " ++
         "names={\"test_x\"}}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
         "revert(m)\nend", line);
     // C4 shown for this file, C2 for this test: the loose line.

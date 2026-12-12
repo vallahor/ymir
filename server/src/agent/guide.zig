@@ -1930,7 +1930,7 @@ test "guide parity replay: a scratch write does not hide the sibling test" {
             "one call that verifies and reads a failure in the same script:\n" ++
             "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
             "if not r.ok then text(r); text(read{path=\"src/testkit/testkit.odin\", " ++
-            "offset=<first failing line - 5>, limit=11}) end\n" ++
+            "lines={<first failing line - 5>, <first failing line + 5>}}) end\n" ++
             phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".\n" ++
             "[ymir guide] If you will change adapter.odin: its tests are in " ++
             "src/agent/adapter_test.odin. One call reads them with your next reads; " ++

@@ -209,11 +209,12 @@ fn edit_span(args: Args) ?LineSpan {
 }
 
 fn append_edit_item(arena: Allocator, use: *Use, item: Args) Allocator.Error!void {
-    const old = item.string("old") orelse "";
+    const old = item.string("old") orelse item.string("find") orelse "";
     const new = item.string("new") orelse
         item.string("replace") orelse
         item.string("before") orelse
         item.string("after") orelse
+        item.string("with") orelse
         "";
     const span = edit_span(item);
     if (old.len > 0 or new.len > 0) {
@@ -292,4 +293,26 @@ test "fold snapshot checks secrets before extracting text" {
     const key = try path(arena, cwd, "key.txt");
     try testing.expectEqualStrings(safe, (try load(io, arena, plain.full, access)).?);
     try testing.expectEqual(null, try load(io, arena, key.full, access));
+}
+
+test "fold file edit tracks find and with arguments" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const call: Block = .{ .tool_call = .{
+        .id = "bulk",
+        .name = "edit",
+        .args_json = "{\"path\":\"src/a.zig\",\"find\":\"old_name\",\"with\":\"new_name\"}",
+    } };
+    const ok: Block = .{ .tool_result = .{ .call_id = "bulk", .parts = &.{} } };
+    const messages: []const Message = &.{
+        .{ .role = .assistant, .blocks = &.{call} },
+        .{ .role = .user, .blocks = &.{ok} },
+    };
+    const found = try uses(memory.allocator(), messages, .regions);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(1, found[0].olds.items.len);
+    try testing.expectEqual(1, found[0].news.items.len);
+    try testing.expectEqualStrings("old_name", found[0].olds.items[0]);
+    try testing.expectEqualStrings("new_name", found[0].news.items[0]);
 }

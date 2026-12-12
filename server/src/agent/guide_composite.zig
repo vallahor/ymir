@@ -26,12 +26,8 @@ const prompts = @import("../prompts/guides.zig");
 pub const Composite = prompts.Composite;
 pub const TEXT = prompts.COMPOSITE_TEXT;
 
-/// Bytes of a source line filled in as old at most.
-pub const LINE_BYTES_MAX = 160;
 /// The lines C1's read shows around one failing line (5 before, 5 after).
 pub const C1_READ = 11;
-/// The bytes of a source file C1 reads its lines from at most.
-const FILE_BYTES_MAX = 4 * 1024 * 1024;
 /// The resume line of a kept run that a failed check stopped.
 pub const RESUME_MARK = prompts.RESUME_MARK;
 
@@ -44,7 +40,7 @@ pub const Options = struct {
     revert: bool = false,
     /// The codemode takes expect=: the C9 snippet uses it.
     expect: bool = true,
-    /// The edit takes near=LINE: C1 gives one edits entry per failing line, each with near=.
+    /// Kept for caller compatibility; positional lines={N, N} disambiguates repeated lines.
     near: bool = false,
     /// The open steps of the session's plan that edit code: C7 waits for the last one to end.
     edit_steps: u32 = 0,
@@ -106,41 +102,6 @@ fn fail_file(state: *const State) Loc {
     return loc;
 }
 
-/// The source line at path:line as it is on disk, or empty: too long, blank, missing, or with
-/// the long-bracket end.
-fn line_at(
-    arena: Allocator,
-    options: Options,
-    path: []const u8,
-    number: u64,
-) error{OutOfMemory}![]const u8 {
-    if (path.len == 0 or number == 0) return "";
-    const full = if (options.cwd.len == 0 or std.mem.startsWith(u8, path, "/"))
-        path
-    else
-        try std.fs.path.join(arena, &.{ options.cwd, path });
-    const data = std.Io.Dir.cwd().readFileAlloc(
-        options.io,
-        full,
-        arena,
-        .limited(FILE_BYTES_MAX),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return "",
-    };
-    var lines = std.mem.splitScalar(u8, data, '\n');
-    var at: u64 = 0;
-    while (lines.next()) |raw| {
-        at += 1;
-        if (at < number) continue;
-        const text = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.trim(u8, text, " \t").len == 0 or text.len > LINE_BYTES_MAX or
-            std.mem.find(u8, text, "]=]") != null) return "";
-        return text;
-    }
-    return "";
-}
-
 /// The tests to run after a check: the done call when it is a tests{} call, else the last
 /// tests{} of the session, else the placeholder.
 fn named(state: *const State) []const u8 {
@@ -149,15 +110,13 @@ fn named(state: *const State) []const u8 {
     return state.tests_default();
 }
 
-const Fill = struct { path: []const u8, edit: []const u8, offset: []const u8, limit: u64 };
+const Fill = struct { path: []const u8, edit: []const u8, read_lines: []const u8 };
 
-/// C1's values: the file, the edit's fields (one old, or one edits entry per failing line;
-/// with near= when that piece is on, else a repeated line is left out), the read's offset and
-/// limit past the last failing line.
-fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfMemory}!Fill {
+/// C1's values: the file, the positional edit fields (one lines={N, N} or one edits entry per
+/// distinct failing line), and the read's lines={start, end} span past the last failing line.
+fn c1_fill(state: *const State, arena: Allocator) error{OutOfMemory}!Fill {
     const found = fail_file(state);
     const path = if (found.path.len > 0) found.path else "<the failing file>";
-    var olds: [phase_module.LOCS_LINES_MAX][]const u8 = undefined;
     var ats: [phase_module.LOCS_LINES_MAX]u64 = undefined;
     var count: usize = 0;
     var rest = std.mem.splitScalar(u8, if (state.fail_locs.len > 0)
@@ -165,39 +124,33 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
     else
         state.fail_loc, '\n');
     while (rest.next()) |loc_text| {
-        if (count == olds.len) break;
+        if (count == ats.len) break;
         const loc = split_loc(loc_text);
         if (!std.mem.eql(u8, loc.path, path) or loc.line == 0) continue;
-        const old = try line_at(arena, options, path, loc.line);
-        if (old.len == 0) continue;
-        var repeated = false;
-        for (olds[0..count]) |seen| repeated = repeated or std.mem.eql(u8, seen, old);
-        if (repeated and !options.near) continue;
-        olds[count] = old;
+        var seen = false;
+        for (ats[0..count]) |line| seen = seen or line == loc.line;
+        if (seen) continue;
         ats[count] = loc.line;
         count += 1;
     }
-    assert(count <= olds.len);
     assert(count <= ats.len);
     var edit: Writer.Allocating = .init(arena);
     const w = &edit.writer;
     switch (count) {
         0 => w.writeAll(
-            "old=[=[<the lines to fix>]=], new=[=[<the fix>]=]",
+            "lines={<first>, <last>}, replace=[=[<the fix>]=]",
         ) catch return error.OutOfMemory,
         1 => w.print(
-            "old=[=[{s}]=], new=[=[<the fix>]=]",
-            .{olds[0]},
+            "lines={{{d}, {d}}}, replace=[=[<the fix>]=]",
+            .{ ats[0], ats[0] },
         ) catch return error.OutOfMemory,
         else => {
             w.writeAll("edits={") catch return error.OutOfMemory;
-            for (olds[0..count], 0..) |old, index| {
+            for (ats[0..count], 0..) |line, index| {
                 w.print(
-                    "\n  {{old=[=[{s}]=], new=[=[<the fix>]=]",
-                    .{old},
+                    "\n  {{lines={{{d}, {d}}}, replace=[=[<the fix>]=]",
+                    .{ line, line },
                 ) catch return error.OutOfMemory;
-                if (options.near) w.print(", near={d}", .{ats[index]}) catch
-                    return error.OutOfMemory;
                 w.writeAll(if (index + 1 < count) "}," else "}}") catch return error.OutOfMemory;
             }
         },
@@ -209,16 +162,18 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         last = std.mem.max(u64, ats[0..count]);
     }
     assert(first <= last);
-    const start = if (first > 5) first - 5 else 1;
-    const offset = if (first > 0) try arena.print("{d}", .{start}) else "<first failing line - 5>";
-    const limit: u64 = if (first > 0) @max(last - start + 6, C1_READ) else C1_READ;
-    return .{ .path = path, .edit = edit.written(), .offset = offset, .limit = limit };
+    const read_lines = if (first > 0) blk: {
+        const start = if (first > 5) first - 5 else 1;
+        const end_line = @max(last + 5, start + C1_READ - 1);
+        break :blk try arena.print("{{{d}, {d}}}", .{ start, end_line });
+    } else "{<first failing line - 5>, <first failing line + 5>}";
+    return .{ .path = path, .edit = edit.written(), .read_lines = read_lines };
 }
 
 fn c1(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]const u8 {
     if (!options.revert) return "";
     if (!try once(state, try arena.print("C1 {s}", .{state.verify_call}))) return "";
-    const fill = try c1_fill(state, arena, options);
+    const fill = try c1_fill(state, arena);
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
     write_c1(w, state, fill) catch return error.OutOfMemory;
@@ -229,12 +184,11 @@ fn write_c1(w: *Writer, state: *const State, fill: Fill) Writer.Error!void {
     try w.print("{s}\nlocal p = ", .{TEXT.get(.c1)});
     try quote(w, fill.path);
     try w.print("\nlocal m = mark{{}}\nedit{{path=p, {s}}}\nlocal ok, rep = {s}\nif not " ++
-        "ok then text(rep); text(read{{path=p, offset={s}, limit={d}}}); revert(m) " ++
+        "ok then text(rep); text(read{{path=p, lines={s}}}); revert(m) " ++
         "return end\nlocal r = {s}\nif not r.ok then text(r) end", .{
         fill.edit,
         state.verify_call,
-        fill.offset,
-        fill.limit,
+        fill.read_lines,
         named(state),
     });
 }
@@ -275,13 +229,13 @@ fn c2(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 fn write_c2(
     w: *Writer,
     path: []const u8,
-    offset: i64,
+    start: i64,
     code: []const u8,
     symbol: []const u8,
 ) Writer.Error!void {
     try w.print("{s}\ntext(read{{path=", .{TEXT.get(.c2)});
     try quote(w, path);
-    try w.print(", offset={d}, limit=11}})\ntext(read{{path=", .{offset});
+    try w.print(", lines={{{d}, {d}}}}})\ntext(read{{path=", .{ start, start + 10 });
     try quote(w, code);
     try w.writeAll(", symbol=");
     try quote(w, symbol);
@@ -304,10 +258,10 @@ fn c4(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 }
 
 fn write_c4(w: *Writer, path: []const u8, verify_call: []const u8) Writer.Error!void {
-    try w.print("{s}\nlocal p, old = ", .{TEXT.get(.c4)});
+    try w.print("{s}\nlocal p, span = ", .{TEXT.get(.c4)});
     try quote(w, path);
-    try w.print(", [=[<the lines to replace>]=]\nfor i, new in ipairs{{[=[<fix A>]=], [=[<fix " ++
-        "B>]=]}} do\n  local m = mark{{}}\n  edit{{path=p, old=old, new=new}}\n " ++
+    try w.print(", {{<first>, <last>}}\nfor i, fix in ipairs{{[=[<fix A>]=], [=[<fix " ++
+        "B>]=]}} do\n  local m = mark{{}}\n  edit{{path=p, lines=span, replace=fix}}\n " ++
         " local r = {s}\n  if r.ok then text(\"kept fix \" .. i) break end\n  text(r); " ++
         "revert(m)\nend", .{verify_call});
 }
@@ -360,8 +314,8 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     } else return "";
     const key = try std.mem.join(arena, " ", state.changed.items);
     if (!try once(state, try arena.print("C9 {s}", .{key}))) return "";
-    return arena.print("{s}\n{s}\nedit{{path=\"<the file with the bug>\", old=[=[<the " ++
-        "buggy lines>]=], new=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
+    return arena.print("{s}\n{s}\nedit{{path=\"<the file with the bug>\", lines={{<first>, " ++
+        "<last>}}, replace=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
 }
 
 /// tests{packages={<the changed files' folders>}<rest>}.
@@ -409,7 +363,7 @@ pub fn c1_resume(
     while (index > 0) {
         index -= 1;
         if (std.mem.find(u8, texts[index], RESUME_MARK) == null) continue;
-        const fill = try c1_fill(state, arena, options);
+        const fill = try c1_fill(state, arena);
         var code: Writer.Allocating = .init(arena);
         write_resume_code(&code.writer, state, fill) catch return error.OutOfMemory;
         const out = try resume_check_text(arena, texts[index], code.written()) orelse return false;
@@ -428,14 +382,14 @@ fn write_resume_code(w: *Writer, state: *const State, fill: Fill) Writer.Error!v
         .{ fill.edit, state.verify_call },
     );
     try quote(w, fill.path);
-    try w.print(", offset={s}, limit={d}}}); revert(m); return end", .{ fill.offset, fill.limit });
+    try w.print(", lines={s}}}); revert(m); return end", .{fill.read_lines});
 }
 
 /// The resume line in the check form, after a failed compile check stopped a kept run.
 pub const RESUME_CHECK = "resume: run r{d} kept (the failed check at s{d} stopped it before " ++
     "s{d}). If the fix changes only the lines the check names: one call resume{{run=\"r{d}\", " ++
     "code=[[...]]}} runs the fix and the same check, then {s} with the kept locals; {s}. Each " ++
-    "old below is one of those lines as it is in the file now, and the same check names " ++
+    "lines={{N, N}} below names one of those failing lines, and the same check names " ++
     "any line still left, so no read or search comes first. If the check fails again, the " ++
     "code prints the report and those lines, undoes the fix and ends: {s} do not run. If the " ++
     "fix needs another change, send a whole script{s}.";
@@ -606,32 +560,28 @@ fn changed_state(arena: Allocator, paths: []const []const u8) !State {
     return state;
 }
 
-// no reference test: `git grep -n 'near=' a0301b53d -- src/agent_core/guide_test.odin`
-// finds only the test at line 535, which has no repeated line text at two failing lines.
-test "guide composite: C1 near gives each edits entry near=LINE and keeps a repeated line" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "src");
-    try tmp.dir.writeFile(
-        testing.io,
-        .{ .sub_path = "src/a.zig", .data = "const a = 1;\nconst b = x;\nconst b = x;\n" },
-    );
+test "guide composite: C1 positional lines disambiguate repeated lines and deduplicate same line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var state = try changed_state(arena, &.{"src/a.zig"});
     defer state.deinit();
-    try state.set(&state.fail_locs, "src/a.zig:2\nsrc/a.zig:3");
-    const near = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd, .near = true });
-    try testing.expectEqualStrings("edits={\n  {old=[=[const b = x;]=], new=[=[<the " ++
-        "fix>]=], near=2},\n  {old=[=[const b = x;]=], new=[=[<the fix>]=], " ++
-        "near=3}}", near.edit);
-    // Without near the repeated line is left out: one old.
-    const plain = try c1_fill(&state, arena, .{ .io = testing.io, .cwd = cwd });
+    try state.set(&state.fail_locs, "src/a.zig:2\nsrc/a.zig:3\nsrc/a.zig:2");
+    const fill = try c1_fill(&state, arena);
+    try testing.expectEqualStrings("edits={\n  {lines={2, 2}, replace=[=[<the " ++
+        "fix>]=]},\n  {lines={3, 3}, replace=[=[<the fix>]=]}}", fill.edit);
+    try testing.expectEqualStrings("{1, 11}", fill.read_lines);
+    // Single failing line uses lines={N, N} directly.
+    try state.set(&state.fail_locs, "src/a.zig:2");
+    const single = try c1_fill(&state, arena);
+    try testing.expectEqualStrings("lines={2, 2}, replace=[=[<the fix>]=]", single.edit);
+    // Unknown line falls back to placeholders.
+    try state.set(&state.fail_locs, "");
+    const empty = try c1_fill(&state, arena);
+    try testing.expectEqualStrings("lines={<first>, <last>}, replace=[=[<the fix>]=]", empty.edit);
     try testing.expectEqualStrings(
-        "old=[=[const b = x;]=], new=[=[<the fix>]=]",
-        plain.edit,
+        "{<first failing line - 5>, <first failing line + 5>}",
+        empty.read_lines,
     );
 }
 
@@ -676,10 +626,10 @@ test "guide composite: C1 fills the failing lines of a failed check, once, and n
     const options: Options = .{ .io = testing.io, .cwd = cwd, .revert = true };
     const text = try composite(&state, arena, options);
     try testing.expectEqualStrings(comptime TEXT.get(.c1) ++ "\nlocal p = \"src/a.zig\"\nlocal " ++
-        "m = mark{}\nedit{path=p, edits={\n  {old=[=[const b = x;]=], " ++
-        "new=[=[<the fix>]=]},\n  {old=[=[const c = y;]=], new=[=[<the " ++
+        "m = mark{}\nedit{path=p, edits={\n  {lines={2, 2}, " ++
+        "replace=[=[<the fix>]=]},\n  {lines={3, 3}, replace=[=[<the " ++
         "fix>]=]}}}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
-        "text(read{path=p, offset=1, limit=11}); revert(m) return end\nlocal r = " ++
+        "text(read{path=p, lines={1, 11}}); revert(m) return end\nlocal r = " ++
         "steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r) end", text);
     try testing.expectEqualStrings(
         "The verification failed at src/a.zig:2 after the edits of src/a.zig. " ++
@@ -739,8 +689,8 @@ test "guide composite: C9 sees a new test fail, fixes and sees it pass" {
     defer tests_only.deinit();
     try tests_only.set(&tests_only.done_call, "tests{packages={\"src\"}}");
     try testing.expectEqualStrings(comptime TEXT.get(.c9) ++ "\ntests{packages={\"src\"}, " ++
-        "expect=\"fail\"}\nedit{path=\"<the file with the bug>\", old=[=[<the buggy " ++
-        "lines>]=], new=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}})", try composite(
+        "expect=\"fail\"}\nedit{path=\"<the file with the bug>\", lines={<first>, " ++
+        "<last>}, replace=[=[<the fix>]=]}\ntext(tests{packages={\"src\"}})", try composite(
         &tests_only,
         arena,
         .{ .io = testing.io },
@@ -752,7 +702,7 @@ test "guide composite: C9 sees a new test fail, fixes and sees it pass" {
     bare.declared = true;
     try testing.expectEqualStrings(comptime TEXT.get(.c9) ++ "\ntests{packages={\"tests\"}, " ++
         "names={\"<the new test>\"}, expect=\"fail\"}\nedit{path=\"<the file with the " ++
-        "bug>\", old=[=[<the buggy lines>]=], new=[=[<the fix>]=]}\ntext(tests{package" ++
+        "bug>\", lines={<first>, <last>}, replace=[=[<the fix>]=]}\ntext(tests{package" ++
         "s={\"tests\"}, names={\"<the new test>\"}})", try composite(
         &bare,
         arena,
@@ -767,8 +717,8 @@ const STOP = "head\nresume: run r1 kept (s2's outcome stopped it before s3). If 
 const RESUME_LINE = "resume: run r1 kept (the failed check at s2 stopped it before s3). If the " ++
     "fix changes only the lines the check names: one call resume{run=\"r1\", code=[[...]]} " ++
     "runs the fix and the same check, then s3 with the kept locals; s1-s2 do not run again " ++
-    "and their effects stay. Each old below is one of those lines as it is in the file " ++
-    "now, and the same check names any line still left, so no read or search comes first. If " ++
+    "and their effects stay. Each lines={N, N} below names one of those failing lines, " ++
+    "and the same check names any line still left, so no read or search comes first. If " ++
     "the check fails again, the code prints the report and those lines, undoes the fix and " ++
     "ends: s3 do not run. If the fix needs another change, send a whole script that does not " ++
     "repeat s1-s2.";
@@ -821,10 +771,85 @@ test "guide composite: a failed check that stopped a kept run gets C1 in its res
     try testing.expect(try c1_resume(&state, arena, options, &texts));
     try testing.expectEqualStrings("other", texts[0]);
     try testing.expectEqualStrings("head\n" ++ RESUME_LINE ++ "\nresume{run=\"r1\", " ++
-        "code=[[do\nlocal m = mark{}\nedit{path=\"src/a.zig\", old=[=[const b = x;" ++
-        "]=], new=[=[<the fix>]=]}\nlocal ok, rep = check{}\nif not ok then text(rep); " ++
-        "text(read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return " ++
+        "code=[[do\nlocal m = mark{}\nedit{path=\"src/a.zig\", lines={2, 2}, " ++
+        "replace=[=[<the fix>]=]}\nlocal ok, rep = check{}\nif not ok then text(rep); " ++
+        "text(read{path=\"src/a.zig\", lines={1, 11}}); revert(m); return " ++
         "end\nend]]}\ntail", texts[1]);
     // C1 is shown for this check now.
     try testing.expectEqualStrings("", try composite(&state, arena, options));
+}
+
+test "guide composite: C1, C2, C4, C9, and c1_resume emit no stale edit or read fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: Options = .{ .io = testing.io, .revert = true, .near = true };
+    const stale = [_][]const u8{ "old=", "new=", "near=", "offset=", "limit=" };
+
+    // C1 (multiple failing lines).
+    var s1 = try changed_state(arena, &.{"src/a.zig"});
+    defer s1.deinit();
+    try s1.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .compile = true,
+        .key = "check {}",
+        .call = "check{}",
+        .loc = "src/a.zig:2",
+        .locs = "src/a.zig:2\nsrc/a.zig:9",
+    });
+    const out_c1 = try composite(&s1, arena, options);
+    try testing.expect(out_c1.len > 0);
+
+    // c1_resume (single failing line).
+    var s1r = try changed_state(arena, &.{"src/a.zig"});
+    defer s1r.deinit();
+    try s1r.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .compile = true,
+        .key = "check {}",
+        .call = "check{}",
+        .loc = "src/a.zig:4",
+    });
+    var texts = [_][]const u8{STOP};
+    try testing.expect(try c1_resume(&s1r, arena, options, &texts));
+
+    // C2 (failed test with frame outside test file).
+    var s2 = try changed_state(arena, &.{"src/a.zig"});
+    defer s2.deinit();
+    try s2.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .key = "tests",
+        .call = "tests{packages={\"src\"}}",
+        .loc = "src/a.zig:3",
+        .report = "{\"failures\":[{\"pkg\":\"src\",\"name\":\"t\",\"path\":\"src/a_test.zig\"," ++
+            "\"line\":12,\"frames\":[{\"path\":\"src/a.zig\",\"symbol\":\"foo\"}]}]}",
+    });
+    const out_c2 = try composite(&s2, arena, options);
+    try testing.expect(out_c2.len > 0);
+
+    // C4 (same test fails again at another line).
+    try s2.step(arena, .{ .kind = .mutation, .path = "src/a.zig" });
+    try s2.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .key = "tests",
+        .call = "tests{packages={\"src\"}}",
+        .loc = "src/a.zig:7",
+    });
+    const out_c4 = try composite(&s2, arena, options);
+    try testing.expect(out_c4.len > 0);
+
+    // C9 (only test file changed).
+    var s9 = try changed_state(arena, &.{"src/a_test.zig"});
+    defer s9.deinit();
+    s9.declared = true;
+    const out_c9 = try composite(&s9, arena, options);
+    try testing.expect(out_c9.len > 0);
+
+    for ([_][]const u8{ out_c1, texts[0], out_c2, out_c4, out_c9 }) |snippet| {
+        for (stale) |bad| try testing.expect(std.mem.find(u8, snippet, bad) == null);
+    }
 }
