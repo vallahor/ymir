@@ -178,44 +178,44 @@ nts; use expect=N justified by scope, not copied from total, instead of dry=true
 ings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.* takes regex 
 (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; fmt is string.format. No io/os/
 require/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax: ipairs/pairs, for
- l in string.lines(s) do (1 val), #t, .. (tostring for bool/nil), 
-nil, local a,b=f(); field inside call: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): qu
-ery, grep, read, edit, write, run, git, pr, issue, http, help, recipe, continue, lsp, pick, chec
-k, claim, search, stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsol
-ate edits in subagent.code{} (managed worktree; no manual git worktree add).\nGitHub auto-hydrat
-ion: subagent.fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate i
-ssue/PR details, checks, and comments automatically.\nHandoff: local r=query{from=\"symbols\",pa
-th=\"src\",where={name=\"send\"}}; text(subagent.code{task=[=[<goal, scope, check, report>]=],na
-me=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\nNo qid: name the target files i
-n the task; query_skip=\"<why>\" only without checkout source. Use pushed mail; wait only when b
-locked or asked; no polling.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,
-brief=?}; plan{}. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{nam
-e=} -> {run,role,text} (inline=true: checklist+schema); subagent.list|status|msg|cancel|wait|han
-doff|cleanup.\nworkflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: delive
-r{} ends each stage (signature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={
-{cmd,exit}|{n,pass}}}: ends your work. deliver{verb,status,summary,checks?,result?}: ends inline
- stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Read
-s: query{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, 
-decisions, ask_user; checkpoint/rewind act after script.\nOutcomes: every call and helper takes 
-expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, 
-check's ok) stops the run before the next call with effects; reads still run. A read that raises
- stops only the calls with effects after it and the statements that use its value: the other rea
-ds still run. Any other uncaught error stops the whole script. Give a read that can miss expect=
-\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with alway
-s=true runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{
-"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in lon
-g brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]}
-,"strict":false},{"type":"function","name":"check","description":"Check edited code before build
-s/tests: compiler/type/lint diagnostics, no tests. paths selects files/folders; empty checks cha
-nges since the last commit.","parameters":{"type":"object","properties":{"paths":{"type":"array"
-,"items":{"type":"string"},"description":"files/folders; empty = uncommitted changes"}}},"strict
-":false},{"type":"function","name":"lsp","description":"Navigate before reading or editing: defi
-nition (docs, body at path:line), references (callers, uses), hover (types, docs), symbols (outl
-ine of path, or query search).","parameters":{"type":"object","required":["action"],"properties"
-:{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},
-"path":{"type":"string"},"line":{"type":"integer","description":"1-based (default: symbol's line
-)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol
-"},"query":{"type":"string","description":"symbols: project search"},"server":{"type":"string","
-description":"when a result asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls"
-:true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_request","reasoning":{"sum
-mary":"auto"}}
+ l in string.lines(s) do (1 val), #t, .. (tostring for bool/nil), nil, local a,b=f(); field insi
+de call: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): query, grep, read, edit, write, 
+run, git, pr, issue, http, help, recipe, continue, lsp, pick, check, claim, search, stacks, wait
+_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsolate edits in subagent.code{} (
+managed worktree; no manual git worktree add).\nGitHub auto-hydration: subagent.fix{issue=\"#N\"
+}, subagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and c
+omments automatically.\nHandoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\
+"}}; text(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2-5 words>\",accept={\"<
+check>\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; query_skip=\"<why>
+\" only without checkout source. Use pushed mail; wait only when blocked or asked; no polling.\n
+Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. subagent.cod
+e|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline
+=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\nworkflow.start 
+(main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each stage (signature
+(\"workflow\")).\nMUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blo
+cked\"; host fills checks, red_green, git, not_checked). deliver{verb,status,summary,checks?,res
+ult?}: ends inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wai
+t{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}
+, agent.status{}, decisions, ask_user; checkpoint/rewind act after script.\nOutcomes: every call
+ and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not re
+ad (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. 
+A read that raises stops only the calls with effects after it and the statements that use its va
+lue: the other reads still run. Any other uncaught error stops the whole script. Give a read tha
+t can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value.
+ A call with always=true runs even after a stop (a restore).","parameters":{"type":"object","pro
+perties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and mult
+i-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"r
+equired":["code"]},"strict":false},{"type":"function","name":"check","description":"Check edited
+ code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects files/folders
+; empty checks changes since the last commit.","parameters":{"type":"object","properties":{"path
+s":{"type":"array","items":{"type":"string"},"description":"files/folders; empty = uncommitted c
+hanges"}}},"strict":false},{"type":"function","name":"lsp","description":"Navigate before readin
+g or editing: definition (docs, body at path:line), references (callers, uses), hover (types, do
+cs), symbols (outline of path, or query search).","parameters":{"type":"object","required":["act
+ion"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols
+","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","description":"1-based (defa
+ult: symbol's line)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-bas
+ed, without symbol"},"query":{"type":"string","description":"symbols: project search"},"server":
+{"type":"string","description":"when a result asks"}}},"strict":false}],"tool_choice":"auto","pa
+rallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_request"
+,"reasoning":{"summary":"auto"}}
