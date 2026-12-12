@@ -86,7 +86,8 @@ pub const REQUEST_FIELDS = [_][]const u8{
 
 comptime {
     for (REQUEST_FIELDS) |name| assert(@hasField(RequestField, name));
-    assert(REQUEST_FIELDS.len + 2 == @typeInfo(RequestField).@"enum".field_names.len);
+    // RequestField adds `literal` (alias for `regex=false`) plus call options `expect`/`always`.
+    assert(REQUEST_FIELDS.len + 3 == @typeInfo(RequestField).@"enum".field_names.len);
 }
 
 const RequestField = enum {
@@ -96,6 +97,7 @@ const RequestField = enum {
     glob,
     ext,
     regex,
+    literal,
     case,
     count,
     depth,
@@ -261,6 +263,8 @@ pub fn parse_request_json(arena: Allocator, raw_json: []const u8) GrepError!Grep
 pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepRequest {
     if (val != .object) return error.InvalidRequest;
     var req: GrepRequest = .{};
+    var saw_regex = false;
+    var saw_literal: ?bool = null;
     var it = val.object.iterator();
     while (it.next()) |entry| {
         const field = std.meta.stringToEnum(RequestField, entry.key_ptr.*) orelse {
@@ -299,6 +303,11 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
             .regex => {
                 if (v != .bool) return error.InvalidRequest;
                 req.regex = v.bool;
+                saw_regex = true;
+            },
+            .literal => {
+                if (v != .bool) return error.InvalidRequest;
+                saw_literal = v.bool;
             },
             .case => {
                 if (v != .string) return error.InvalidEnum;
@@ -319,6 +328,10 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
             },
             .expect, .always => {},
         }
+    }
+    if (saw_literal) |lit| {
+        if (saw_regex and req.regex == lit) return error.InvalidRequest;
+        req.regex = !lit;
     }
     if (req.patterns.len > 0) {
         if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;

@@ -583,24 +583,38 @@ test "start scout: a task that names checkout files gets their recipe; its query
     };
     rig.coordinator.scout = .{ .scout = &scout, .gate = .none };
 
-    // A free-text skip on a task that names checkout files: refused with the scout to send.
-    const refused = try rig.go(
-        "local ok, why = pcall(subagent.code, " ++
-            "{task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', accept={'ok'}, " ++
-            "name='fixer', query_skip='known target'}); assert(not ok); return why",
+    // A free-text skip on a task that names checkout files: accepted, query_skip ignored,
+    // query derived from the named files, and noted in one line of the start text.
+    const ignored = try rig.go(
+        "return subagent.code{task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', accept={'ok'}, " ++
+            "name='fixer', query_skip='known target'}.text",
     );
+    try testing.expect(!ignored.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        ignored.text,
+        "\nQuery derived from the files the task names (query_skip ignored).",
+    ) != null);
     try testing.expectEqualStrings(
-        "subagent: query_skip refused: the task names checkout source " ++
-            "(paths={\"src/a.zig\",\"src/b.zig\"}). Send query={{clone=\"<qid>\"}}, " ++
-            "or start with neither field to read these files",
-        refused.text,
+        "[{\"recipe\":{\"paths\":[\"src/a.zig\",\"src/b.zig\"]," ++
+            "\"queries\":[{\"id\":\"named\",\"op\":\"symbols\"}]}}]",
+        rig.scheduler.actor.get(0).scout_seed,
     );
     const one = try rig.go(
-        "local ok, why = pcall(subagent.code, {task='Fix ./src/a.zig.', accept={'ok'}, " ++
-            "name='fixer', query_skip='known target'}); assert(not ok); return why",
+        "return subagent.code{task='Fix ./src/a.zig.', accept={'ok'}, " ++
+            "name='fixer', query_skip='known target'}.text",
     );
-    try testing.expect(std.mem.find(u8, one.text, "(path=\"src/a.zig\"). Send") != null);
-    try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
+    try testing.expect(!one.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        one.text,
+        "\nQuery derived from the files the task names (query_skip ignored).",
+    ) != null);
+    try testing.expectEqualStrings(
+        "[{\"recipe\":{\"paths\":[\"src/a.zig\"]," ++
+            "\"queries\":[{\"id\":\"named\",\"op\":\"symbols\"}]}}]",
+        rig.scheduler.actor.get(1).scout_seed,
+    );
 
     // A skip on a task that names no checkout file passes: a missing file, prose with a
     // slash or a dot, an absolute path and a path above the checkout are not names.
@@ -610,7 +624,7 @@ test "start scout: a task that names checkout files gets their recipe; its query
     );
     try testing.expect(!skipped.failed);
     try testing.expect(std.mem.find(u8, skipped.text, "Query skipped:") != null);
-    try testing.expectEqualStrings("", rig.scheduler.actor.get(0).scout_seed);
+    try testing.expectEqualStrings("", rig.scheduler.actor.get(2).scout_seed);
 
     // No scout and no skip: the start derives the recipe from the names.
     const derived = try rig.go(
@@ -625,7 +639,7 @@ test "start scout: a task that names checkout files gets their recipe; its query
     try testing.expectEqualStrings(
         "[{\"recipe\":{\"paths\":[\"src/a.zig\"]," ++
             "\"queries\":[{\"id\":\"named\",\"op\":\"symbols\"}]}}]",
-        rig.scheduler.actor.get(1).scout_seed,
+        rig.scheduler.actor.get(3).scout_seed,
     );
 
     // No scout, no skip and no name: the start is refused with typed no_scout (C24).
@@ -655,7 +669,7 @@ test "start scout: a task that names checkout files gets their recipe; its query
     );
     try testing.expect(!denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "src/a.zig") == null);
-    try testing.expectEqual(3, rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(5, rig.scheduler.actor.entries.items.len);
 }
 
 // reference: src/agent_core/subagent_scout_test.odin:20
@@ -3344,20 +3358,28 @@ test "reviewer start: query_skip accepted with named files and scout resolves ag
         .task = "implement",
     }, "s1", null);
 
-    // Control: non-review start still refuses query_skip when task names checkout source.
-    const subagent_refused = try rig.go(
+    // Control: non-review start ignores query_skip when task names checkout source and derives.
+    const subagent_derived = try rig.go(
         "return subagent.code{task='Fix src/caller_only.zig', accept={'ok'}, name='fix', " ++
-            "query_skip='skip'}",
+            "query_skip='skip'}.text",
     );
-    try testing.expect(subagent_refused.failed);
-    try testing.expect(std.mem.find(u8, subagent_refused.text, "query_skip refused") != null);
+    try testing.expect(!subagent_derived.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        subagent_derived.text,
+        "\nQuery derived from the files the task names (query_skip ignored).",
+    ) != null);
+    try testing.expect(
+        std.mem.find(u8, rig.scheduler.actor.get(0).scout_seed, "src/caller_only.zig") != null,
+    );
 
-    // (b1) review start accepts query_skip even when the task names files.
+    // (b1) review start accepts query_skip even when the task names files (does not derive).
     const rev_skip = try rig.go(
         "return subagent.review{task='Review src/lane_only.zig and src/caller_only.zig'," ++
             " name='rev skip', of='yw_lane', query_skip='handoff has diff'}",
     );
     try testing.expect(!rev_skip.failed);
+    try testing.expectEqualStrings("", rig.scheduler.actor.get(1).scout_seed);
 
     // (b2) review start without scout or query_skip resolves named files against X's read root.
     const rev_derived = try rig.go(
@@ -3365,7 +3387,7 @@ test "reviewer start: query_skip accepted with named files and scout resolves ag
             " of='yw_lane'}",
     );
     try testing.expect(!rev_derived.failed);
-    const derived_run = rig.scheduler.actor.get(1);
+    const derived_run = rig.scheduler.actor.get(2);
     try testing.expect(std.mem.find(u8, derived_run.scout_seed, "src/lane_only.zig") != null);
 
     // (b3) review start for of=X does not resolve caller-only files that are absent in X's tree.
@@ -4981,4 +5003,42 @@ test "coord catalog: listing matches main while route enforces role matrix at ca
         "agent.status: not available in this server yet",
         no_hook.text,
     );
+}
+
+test "first-try: query_skip with task naming checkout files ignores skip and derives query" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    try rig.tmp.dir.createDirPath(io, "src");
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" });
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "src/b.zig", .data = "pub fn b() void {}\n" });
+    var scout_store: @import("../scout/store.zig") = .init(testing.allocator, "aa".*);
+    defer scout_store.deinit();
+    scout_store.root = try arena.print(".zig-cache/tmp/{s}", .{&rig.tmp.sub_path});
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = io,
+        .tree = undefined,
+        .finder = undefined,
+        .store = &scout_store,
+        .session = "s1",
+    };
+    rig.coordinator.scout = .{ .scout = &scout, .gate = .none };
+
+    const res = try rig.go(
+        "return subagent.code{task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', accept={'ok'}, " ++
+            "name='fixer', query_skip='known target'}.text",
+    );
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        res.text,
+        "\nQuery derived from the files the task names (query_skip ignored).",
+    ) != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    const seed = rig.scheduler.actor.get(0).scout_seed;
+    try testing.expect(std.mem.find(u8, seed, "src/a.zig") != null);
+    try testing.expect(std.mem.find(u8, seed, "src/b.zig") != null);
 }

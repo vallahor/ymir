@@ -28,6 +28,7 @@ const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
+const query_sql = @import("../runner/query_sql.zig");
 const os_tag = @import("builtin").os.tag;
 
 const Eval = eval.Eval;
@@ -147,6 +148,9 @@ pub const Spec = struct {
     /// Named fields the helper also takes that its usage, its refusals and its contract do
     /// not name: those texts keep the reference bytes (msg's `place`, docs/subagents.md "Inbox").
     hidden: []const []const u8 = &.{},
+    /// Accepted alias keys for this helper, kept in sync across `is_alias`, `static_check`,
+    /// and `check_named` while staying out of the canonical `fields` list.
+    aliases: []const []const u8 = &.{},
 };
 
 const SUBAGENT_FILTER_FIELDS = [_][]const u8{
@@ -222,11 +226,13 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .tests = .{
         .fields = &.{ "packages", "names", "seconds" },
+        .aliases = &.{ "filter", "only", "run", "filters", "timeout" },
         .usage = "tests{packages?, names?, seconds?}",
         .returns = "{ok, passed, failed, failures, leaks, log, text, ...}",
     },
     .gate = .{
         .fields = &.{ "seconds", "wait", "job" },
+        .aliases = &.{"timeout"},
         .usage = "gate{seconds?, wait?, job?}",
         .returns = "{ok, job, state, failed?, not_run, steps, text}",
     },
@@ -251,16 +257,19 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "idle_seconds",
             "max_seconds",
         },
+        .aliases = &.{ "cmd", "timeout", "pattern" },
         .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}",
         .returns = "{found, line?, reason, seconds, tail, text}",
     },
     .procs = .{
         .fields = &.{ "match", "regex" },
+        .aliases = &.{"pattern"},
         .usage = "procs{match=\"X\"}",
         .returns = "{items={{pid, ppid, etime, rss_kb, command}}, text}",
     },
     .disk = .{
         .fields = &.{ "dir", "floor" },
+        .aliases = &.{"path"},
         .usage = "disk{dir?, floor?}",
         .returns = "{free_gib, cache_kib?, ok, text}",
     },
@@ -271,6 +280,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .headless = .{
         .fields = &.{ "scripts", "seconds" },
+        .aliases = &.{"timeout"},
         .usage = "headless{scripts?, seconds?}",
         .returns = "{ok, results, failures, log, text, ...}",
     },
@@ -281,6 +291,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .git = .{
         .fields = &GIT_FIELDS,
+        .aliases = &.{ "cwd", "limit", "ref", "n" },
         .usage = "git" ++
             "{base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", " ++
             "blame={path,from?,to?}}",
@@ -307,6 +318,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "full",
             "items",
         },
+        .aliases = &.{"n"},
         .usage = "lessons{about?, file?, symbol?, topic?, limit?}",
         .returns = "the lessons as text",
     },
@@ -336,6 +348,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .wait = .{
         .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg" },
+        .aliases = &.{ "id", "run" },
         .usage = "wait{mail=true, seconds?, call?}",
         .returns = "mail text, or nil and the text after the time",
     },
@@ -357,21 +370,25 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .subagent_status = .{
         .fields = &.{ "id", "activity", "brief", "minutes" },
+        .aliases = &.{"run"},
         .usage = "subagent.status{id?, activity?, brief?, minutes?}",
         .returns = "status, activity or brief data and text",
     },
     .subagent_cancel = .{
         .fields = &.{ "id", "force", "reason" },
+        .aliases = &.{"run"},
         .usage = "subagent.cancel{id, force?, reason?}",
         .returns = "{text}",
     },
     .subagent_wait = .{
         .fields = &.{ "ids", "mail", "seconds" },
+        .aliases = &.{ "id", "run", "timeout" },
         .usage = SUBAGENT_WAIT_USAGE,
         .returns = "the subagent status for each id, and an optional notice field",
     },
     .subagent_handoff = .{
         .fields = &.{ "id", "model", "effort", "limit", "give", "restart", "text", "name" },
+        .aliases = &.{"run"},
         .usage = "subagent.handoff{id, model?, effort?, limit?, give?, restart?, text?}",
         .returns = "{run, text} or {text}",
     },
@@ -407,6 +424,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "callee",     "tail",     "to",       "pipe",      "on",
             "keep",
         },
+        .aliases = @typeInfo(query_sql.TopAlias).@"enum".field_names,
         .usage = "query{from|continue|recall|queries, db?, path?, where?, " ++
             "select?, agg?, group?, limit?}",
         .returns = "{rows, count, more, qid, text}",
@@ -421,11 +439,13 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
         .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
+        .aliases = &.{ "query", "q", "db", "params", "path" },
         .usage = "db{name?, sql}",
         .returns = "{rows, columns, text}",
     },
     .transcript = .{
         .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
+        .aliases = &.{ "tail", "match", "pattern", "run" },
         .usage = "transcript{id}",
         .returns = "{messages, text}",
     },
@@ -636,19 +656,26 @@ pub fn is_field(helper: Helper, key: []const u8) bool {
 }
 
 /// The keys of git{} that `git_aliases` reads: an alias, or a field that an alias replaces.
-const GitAlias = enum { cwd, show, limit, log };
+const GitAlias = enum { cwd, show, limit, log, ref, n };
 
-/// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
-/// git, and limit= is its log=.
+/// Comptime map of every helper's declared `Spec.aliases`, keeping `is_alias`, `static_check`,
+/// and `check_named` automatically in sync.
+const ALIAS_SETS = blk: {
+    @setEvalBranchQuota(20_000);
+    var sets = std.EnumArray(Helper, std.StaticStringMap(void)).initUndefined();
+    for (std.enums.values(Helper)) |helper| {
+        const aliases = SPECS.get(helper).aliases;
+        var pairs: [aliases.len]struct { []const u8 } = undefined;
+        for (aliases, 0..) |alias, i| pairs[i] = .{alias};
+        sets.set(helper, .initComptime(pairs));
+    }
+    const final = sets;
+    break :blk final;
+};
+
+/// A key the helper takes as an alias for one of its fields when that field is not given.
 pub fn is_alias(helper: Helper, key: []const u8) bool {
-    return switch (helper) {
-        .git => switch (std.meta.stringToEnum(GitAlias, key) orelse return false) {
-            .cwd, .limit => true,
-            // A field of git: its value is read as another field, or limit= replaces it.
-            .show, .log => false,
-        },
-        else => false,
-    };
+    return ALIAS_SETS.get(helper).has(key);
 }
 
 /// The fields of a helper as text, "path, lines".
@@ -1021,6 +1048,21 @@ fn lua_workflow_action(
         .patch => "workflow.patch",
     };
     const tbl = try lib.check_table(ev, args, 0, fn_name);
+    const allowed: []const []const u8 = switch (action) {
+        .run, .start => &.{
+            "code", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+        },
+        .@"resume" => &.{ "ref", "run", "id" },
+        .patch => &.{ "run", "ref", "id", "code" },
+    };
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, tbl, allowed, &problems);
+    if (problems.items.len > 0) {
+        return eval.throw(
+            ev,
+            try tool_fields.refusal(ev.arena, fn_name, problems.items, allowed),
+        );
+    }
     const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
     const act_val = try value.str_copy(&ev.o, ev.arena, @tagName(action));
     try value.raw_set_str(&ev.o, ev.arena, req_tbl, "action", act_val);
@@ -1040,6 +1082,7 @@ fn lua_workflow_action(
         return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
     }
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
+    if (decoded.kind == .table) return lib.ret1(ev, text_result(ev, decoded.u.t));
     return lib.ret1(ev, decoded);
 }
 
@@ -1132,7 +1175,7 @@ fn check_named_form(
                 if (std.mem.eql(u8, k, field)) break :named true;
             }
             break :named false;
-        } else is_field(helper, k);
+        } else is_field(helper, k) or is_alias(helper, k);
         if (known) continue;
         if (unknown_count == FIELDS_MAX) return fail_at(
             ev,
@@ -1334,15 +1377,26 @@ fn one_coordination_field(ev: *Eval, key: []const u8, field: Value) LuaFailure!V
 
 pub fn subagent_wait_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!Value {
     if (!is_table(ev, given)) return eval.throw(ev, SUBAGENT_WAIT_USAGE);
-    const named_ids = get(ev, given.u.t, "ids");
+    const plural_ids = get(ev, given.u.t, "ids");
+    if (value.truthy(plural_ids) and !is_table(ev, plural_ids)) {
+        return eval.throw(ev, SUBAGENT_WAIT_USAGE);
+    }
+    var single_id = get(ev, given.u.t, "id");
+    if (!value.truthy(single_id)) single_id = get(ev, given.u.t, "run");
+    const named_ids = if (value.truthy(plural_ids)) plural_ids else single_id;
     const ids = either(named_ids, given);
-    if (!is_table(ev, ids)) return eval.throw(ev, SUBAGENT_WAIT_USAGE);
     const fields = try new_table(ev);
     const list = try new_list(ev);
-    const length: usize = @intCast(value.raw_len(&ev.o, ids.u.t));
-    for (1..length + 1) |index| {
-        const i: i64 = @intCast(index);
-        try set_at(ev, list, i, at(ev, ids.u.t, i));
+    if (is_table(ev, ids)) {
+        const length: usize = @intCast(value.raw_len(&ev.o, ids.u.t));
+        for (1..length + 1) |index| {
+            const i: i64 = @intCast(index);
+            try set_at(ev, list, i, at(ev, ids.u.t, i));
+        }
+    } else if (value.truthy(single_id)) {
+        try set_at(ev, list, 1, single_id);
+    } else {
+        return eval.throw(ev, SUBAGENT_WAIT_USAGE);
     }
     try put(ev, fields, "ids", value.table_value(list));
     if (value.truthy(named_ids)) {
@@ -1450,6 +1504,13 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     if (helper == .db) try db_aliases(ev, copy);
+    if (helper == .subagent_status or helper == .subagent_cancel or helper == .subagent_handoff) {
+        const run_alias = get(ev, copy, "run");
+        if (run_alias.kind != .nil) {
+            if (get(ev, copy, "id").kind == .nil) try put(ev, copy, "id", run_alias);
+            try put(ev, copy, "run", NIL);
+        }
+    }
     const input = value.table_value(copy);
     if (helper == .subagent_cancel) return value.table_value((try check_named_form(
         ev,
@@ -1463,7 +1524,11 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
             .custom_fields = true,
         },
     )).table);
-    if (helper == .wait and value.truthy(get(ev, copy, "ids"))) {
+    if (helper == .wait and
+        (value.truthy(get(ev, copy, "ids")) or
+            value.truthy(get(ev, copy, "id")) or
+            value.truthy(get(ev, copy, "run"))))
+    {
         if (!value.truthy(get(ev, copy, "mail")))
             return subagent_wait_fields(ev, input, NIL);
     }
@@ -1475,6 +1540,19 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
 /// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
 /// error that `limit + 1` gives. A false field is no value.
 fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
+    const aliases = [_]struct { field: []const u8, names: []const []const u8 }{
+        .{ .field = "id", .names = &.{"run"} },
+        .{ .field = "last", .names = &.{"tail"} },
+        .{ .field = "grep", .names = &.{ "match", "pattern" } },
+    };
+    for (aliases) |alias| {
+        for (alias.names) |name| {
+            const given = get(ev, t, name);
+            if (given.kind == .nil) continue;
+            if (get(ev, t, alias.field).kind == .nil) try put(ev, t, alias.field, given);
+            try put(ev, t, name, NIL);
+        }
+    }
     for ([_][]const u8{ "last", "limit", "from", "role", "tool", "grep" }) |key| {
         if (!value.truthy(get(ev, t, key))) try put(ev, t, key, NIL);
     }
@@ -1499,7 +1577,7 @@ fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
     }
     const aliases = [_]struct { field: []const u8, names: []const []const u8 }{
         .{ .field = "sql", .names = &.{ "query", "q" } },
-        .{ .field = "name", .names = &.{"db"} },
+        .{ .field = "name", .names = &.{ "db", "path" } },
         .{ .field = "args", .names = &.{"params"} },
     };
     for (aliases) |alias| {
@@ -2283,6 +2361,17 @@ fn schema_type(arena: Allocator, schema: Schema, depth: u8, report: *Report) All
         return;
     }
     const kind = schema_get(schema, "type");
+    if (kind == .array) {
+        var wrote: usize = 0;
+        for (kind.array.items) |item| {
+            if (item != .string) continue;
+            if (wrote > 0) try report.append(arena, '|');
+            try report.appendSlice(arena, item.string);
+            wrote += 1;
+        }
+        if (wrote == 0) try report.appendSlice(arena, "unknown");
+        return;
+    }
     if (kind != .string) return report.appendSlice(arena, "unknown");
     const compound = std.StaticStringMap(enum { array, object }).initComptime(.{
         .{ "array", .array }, .{ "object", .object },
@@ -2875,7 +2964,7 @@ fn lua_headless(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
 }
 
 /// The additional names for the test name filter.
-const FilterAlias = enum { filter, only, run };
+const FilterAlias = enum { filter, only, run, filters };
 
 fn lua_runner(
     ev: *Eval,
@@ -2899,7 +2988,7 @@ fn lua_runner(
         const fields = try new_table(ev);
         var filter = get(ev, a.u.t, "names");
         if (kind == .tests and filter.kind == .nil) {
-            for ([_][]const u8{ "filter", "only", "run" }) |alias| {
+            for ([_][]const u8{ "filter", "only", "run", "filters" }) |alias| {
                 filter = get(ev, a.u.t, alias);
                 if (filter.kind != .nil) break;
             }
@@ -2920,7 +3009,7 @@ fn lua_runner(
         const list = get(ev, checked, list_key);
         try strings_into(ev, &items, if (list.kind == .nil) a else list);
         try strings_into(ev, &names, get(ev, checked, "names"));
-        seconds = get(ev, checked, "seconds");
+        seconds = either(get(ev, checked, "seconds"), get(ev, checked, "timeout"));
     } else if (value.truthy(a)) {
         return eval.throw(ev, try ev.arena.print(
             "attempt to index a {s} value (local 'a')",
@@ -3676,7 +3765,7 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const given = lib.arg(args, 0);
     const t = if (given.kind == .nil) try new_table(ev) else try c.named(given);
     // A false seconds or wait is no value, as `a.seconds or 600` takes it.
-    const seconds = truthy_or_nil(get(ev, t, "seconds"));
+    const seconds = truthy_or_nil(either(get(ev, t, "seconds"), get(ev, t, "timeout")));
     const wait = either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS));
     const runners_args = try new_table(ev);
     try put_text(ev, runners_args, "action", "runners");
@@ -4350,6 +4439,7 @@ const STEPS_PLAN_MARK = "@@ymir-steps-plan";
 
 const StepsField = enum {
     seconds,
+    timeout,
     check,
     fmt,
     tests,
@@ -4358,6 +4448,8 @@ const StepsField = enum {
     packages,
     base,
     dir,
+    cwd,
+    path,
     env,
     keep_going,
     wait,
@@ -4532,7 +4624,10 @@ const ParsedStepsEnv = struct {
 
 fn parse_steps_dir(c: Call, list_t: TableId) LuaFailure!?[]const u8 {
     const ev = c.ev;
-    const dir_v = get(ev, list_t, "dir");
+    const dir_v = either(
+        either(get(ev, list_t, "dir"), get(ev, list_t, "cwd")),
+        get(ev, list_t, "path"),
+    );
     if (dir_v.kind == .nil) return null;
     if (dir_v.kind != .string) return c.fail("steps: dir must be a string");
     const dir_str = value.as_str(&ev.o, dir_v);
@@ -5247,7 +5342,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
     c.context.checks = try c.context.checks.reread(arena);
     const io = c.context.checks.io;
     const root = c.context.root;
-    const default_seconds = get(ev, list_t, "seconds");
+    const default_seconds = either(get(ev, list_t, "seconds"), get(ev, list_t, "timeout"));
 
     const check_v = get(ev, list_t, "check");
     const want_check = check_v.kind == .nil or value.truthy(check_v);
@@ -5757,13 +5852,13 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             if (field != .job and field != .wait) return c.fail("steps: job takes only wait");
         } else if (has_positional) {
             switch (field) {
-                .seconds, .dir, .env, .keep_going, .wait => {},
+                .seconds, .timeout, .dir, .cwd, .path, .env, .keep_going, .wait => {},
                 else => return c.failf("steps: unknown field {s}; {s}", .{ k, usage }),
             }
         } else {
             switch (field) {
                 .check, .fmt, .tests, .filters, .names, .packages, .base => has_lane_field = true,
-                .seconds, .dir, .env, .keep_going, .wait, .job => {},
+                .seconds, .timeout, .dir, .cwd, .path, .env, .keep_going, .wait, .job => {},
             }
         }
     }
@@ -5781,7 +5876,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const path_env = effective_path_env(c, parsed_env.path_override);
     const keep_going = value.truthy(get(ev, list.u.t, "keep_going"));
     const wait_v = truthy_or_nil(get(ev, list.u.t, "wait"));
-    const default_seconds = get(ev, list.u.t, "seconds");
+    const default_seconds = either(get(ev, list.u.t, "seconds"), get(ev, list.u.t, "timeout"));
     var plan: std.ArrayList(Step) = .empty;
     const count = value.raw_len(&ev.o, list.u.t);
     var i: i64 = 1;
@@ -5929,7 +6024,10 @@ fn wait_loop(
 fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(lib.arg(args, 0));
-    const seconds_value = either(get(ev, t, "seconds"), value.int_value(120));
+    const seconds_value = either(
+        either(get(ev, t, "seconds"), get(ev, t, "timeout")),
+        value.int_value(120),
+    );
     const every_value = either(get(ev, t, "every"), value.int_value(2));
     const seconds = whole_seconds(seconds_value);
     const every: f64 = switch (every_value.kind) {
@@ -5941,9 +6039,9 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         "wait_for: seconds is a whole count (120), every a positive finite number (2)",
     );
     const path = get(ev, t, "path");
-    const command = get(ev, t, "command");
+    const command = either(get(ev, t, "command"), get(ev, t, "cmd"));
     const pid = get(ev, t, "pid");
-    const pattern = get(ev, t, "match");
+    const pattern = either(get(ev, t, "match"), get(ev, t, "pattern"));
     if (get(ev, t, "job").kind != .nil) return wait_job(c, t, seconds.?, every);
     for ([_][]const u8{ "fail", "progress", "idle_seconds", "max_seconds" }) |field| {
         if (get(ev, t, field).kind != .nil) return c.fail(
@@ -6449,7 +6547,7 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     var regex = false;
     if (given.kind != .nil) {
         const t = try c.named(given);
-        pattern = get(ev, t, "match");
+        pattern = either(get(ev, t, "match"), get(ev, t, "pattern"));
         regex = value.truthy(get(ev, t, "regex"));
     }
     const pattern_text = try tostring(ev, pattern);
@@ -6536,7 +6634,7 @@ fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     var floor_bytes_opt: ?u64 = null;
     if (given.kind != .nil) {
         const t = try c.named(given);
-        const dir_v = get(ev, t, "dir");
+        const dir_v = either(get(ev, t, "dir"), get(ev, t, "path"));
         if (dir_v.kind != .nil) {
             if (dir_v.kind != .string) return c.fail("disk: dir must be a string");
             dir_str = value.as_str(&ev.o, dir_v);
@@ -6643,9 +6741,13 @@ fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u
     const usage = facts.usage();
     const optional = facts.path_optional();
     const given = lib.arg(args, 0);
+    const accepted: []const []const u8 = if (facts == .disk_free)
+        &.{ "path", "dir" }
+    else
+        &FACTS_FIELDS;
     if (given.kind == .table) {
         var problems: std.ArrayList([]const u8) = .empty;
-        try tool_fields.unknown_fields(ev, given.u.t, &FACTS_FIELDS, &problems);
+        try tool_fields.unknown_fields(ev, given.u.t, accepted, &problems);
         if (problems.items.len > 0) {
             if (!optional and get(ev, given.u.t, "path").kind == .nil) {
                 try problems.append(ev.arena, "path is required");
@@ -6658,7 +6760,10 @@ fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u
     }
     const path_value = switch (given.kind) {
         .string => given,
-        .table => get(ev, given.u.t, "path"),
+        .table => if (facts == .disk_free)
+            either(get(ev, given.u.t, "path"), get(ev, given.u.t, "dir"))
+        else
+            get(ev, given.u.t, "path"),
         .nil => NIL,
         else => return eval.throw(ev, try ev.arena.print("usage: {s}", .{usage})),
     };
@@ -7143,15 +7248,19 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
     const show = get(ev, t, "show");
     const log = get(ev, t, "log");
-    const limit_as_log = get(ev, t, "limit").kind != .nil and
+    const limit_val = get(ev, t, "limit");
+    const n_val = get(ev, t, "n");
+    const limit_as_log = limit_val.kind != .nil and (log.kind == .nil or log.kind == .bool);
+    const n_as_log = !limit_as_log and n_val.kind != .nil and
         (log.kind == .nil or log.kind == .bool);
     const cwd_as_dir = get(ev, t, "cwd").kind != .nil and get(ev, t, "dir").kind == .nil;
-    const show_as_rev = show.kind == .string and std.mem.findScalar(
+    const ref_as_rev = get(ev, t, "ref").kind != .nil and get(ev, t, "rev").kind == .nil;
+    const show_as_rev = !ref_as_rev and show.kind == .string and std.mem.findScalar(
         u8,
         value.as_str(&ev.o, show),
         ':',
     ) == null and get(ev, t, "rev").kind == .nil;
-    if (!cwd_as_dir and !show_as_rev and !limit_as_log) return t;
+    if (!cwd_as_dir and !ref_as_rev and !show_as_rev and !limit_as_log and !n_as_log) return t;
     const copy = try new_table(ev);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
@@ -7164,14 +7273,20 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
             const field = std.meta.stringToEnum(GitAlias, name);
             if (field) |known| switch (known) {
                 // The count takes the place of a log that is a flag.
-                .log => if (limit_as_log) continue,
+                .log => if (limit_as_log or n_as_log) continue,
                 .cwd => if (cwd_as_dir) {
                     k = try value.str_copy(&ev.o, ev.arena, "dir");
+                },
+                .ref => if (ref_as_rev) {
+                    k = try value.str_copy(&ev.o, ev.arena, "rev");
                 },
                 .show => if (show_as_rev) {
                     k = try value.str_copy(&ev.o, ev.arena, "rev");
                 },
                 .limit => if (limit_as_log) {
+                    k = try value.str_copy(&ev.o, ev.arena, "log");
+                },
+                .n => if (n_as_log) {
                     k = try value.str_copy(&ev.o, ev.arena, "log");
                 },
             };
@@ -8350,7 +8465,12 @@ fn extract_git_op_input(
     const tbl = maybe_tbl orelse return in;
     in.dir = try git_op_str(ev, verb, tbl, "dir");
     in.paths = try git_op_str_list(ev, verb, tbl, "paths");
-    in.names = try git_op_str_list(ev, verb, tbl, "names");
+    const names_v = get(ev, tbl, "names");
+    if (names_v.kind == .bool) {
+        in.names_only = names_v.u.b;
+    } else {
+        in.names = try git_op_str_list(ev, verb, tbl, "names");
+    }
     in.base = try git_op_str(ev, verb, tbl, "base");
     in.rev = try git_op_str(ev, verb, tbl, "rev");
     in.revs = try git_op_str_list(ev, verb, tbl, "revs");
@@ -8374,6 +8494,7 @@ fn extract_git_op_input(
     in.action = try git_op_str(ev, verb, tbl, "action");
     in.staged = try git_op_bool(ev, verb, tbl, "staged");
     in.worktree = try git_op_bool(ev, verb, tbl, "worktree");
+    in.stat = try git_op_bool(ev, verb, tbl, "stat");
     in.hunks = try git_op_bool(ev, verb, tbl, "hunks");
     in.files = try git_op_bool(ev, verb, tbl, "files");
     in.short = try git_op_bool(ev, verb, tbl, "short");
@@ -8386,6 +8507,7 @@ fn extract_git_op_input(
     in.intent_to_add = try git_op_bool(ev, verb, tbl, "intent_to_add");
     in.amend = try git_op_bool(ev, verb, tbl, "amend");
     in.allow_empty = try git_op_bool(ev, verb, tbl, "allow_empty");
+    in.no_edit = try git_op_bool(ev, verb, tbl, "no_edit");
     in.no_commit = try git_op_bool(ev, verb, tbl, "no_commit");
     in.autostash = try git_op_bool(ev, verb, tbl, "autostash");
     in.create = try git_op_bool(ev, verb, tbl, "create");
@@ -9391,7 +9513,7 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
             else => try put(ev, out, "since", since),
         }
         try put(ev, out, "topic", get(ev, t, "topic"));
-        try put(ev, out, "limit", get(ev, t, "limit"));
+        try put(ev, out, "limit", either(get(ev, t, "limit"), get(ev, t, "n")));
     }
     const answer = try data_answer(c, .lesson_store, out);
     if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, data_field(ev, answer, "items"));

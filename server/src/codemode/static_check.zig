@@ -481,7 +481,7 @@ fn helper_problem(
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (helpers.is_field(helper, field.key) or helpers.is_alias(helper, field.key)) continue;
-        if (helpers.is_coordination(helper) and tool_fields.is_option(field.key)) continue;
+        if (tool_fields.is_option(field.key)) continue;
         const fix = if (tool_fields.typo_of(field.key, valid, &.{}, true).len > 0) "" else for (
             HELPER_MEANT,
         ) |m| {
@@ -615,30 +615,44 @@ fn tool_problems(
     }
     var types: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
-        const want = schema_type(schema, field.key) orelse
+        const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
+        if (schema_type(schema, field.key) orelse
             (if (is_run_alias)
                 if (std.meta.stringToEnum(RunField, field.key)) |rf| rf.schema_kind() else null
             else
-                null) orelse
-            continue;
-        const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
-        if (!wrong_type(want, got)) continue;
-        const article = switch (want) {
-            .integer, .array, .object => "an",
-            .string, .number, .boolean => "a",
-        };
-        try types.append(arena, try arena.print(
-            "{s}{s}{s}: {s} must be {s} {s}, not a {s}",
-            .{
-                prefix,
-                call_prefix,
-                display_name,
-                field.key,
-                article,
-                @tagName(want),
-                @tagName(got),
-            },
-        ));
+                null)) |want|
+        {
+            if (!wrong_type(want, got)) continue;
+            const article = switch (want) {
+                .integer, .array, .object => "an",
+                .string, .number, .boolean => "a",
+            };
+            try types.append(arena, try arena.print(
+                "{s}{s}{s}: {s} must be {s} {s}, not a {s}",
+                .{
+                    prefix,
+                    call_prefix,
+                    display_name,
+                    field.key,
+                    article,
+                    @tagName(want),
+                    @tagName(got),
+                },
+            ));
+        } else if (schema_type_union(schema, field.key)) |allowed| {
+            if (!wrong_type_union(allowed, got)) continue;
+            try types.append(arena, try arena.print(
+                "{s}{s}{s}: {s} must be {s}, not a {s}",
+                .{
+                    prefix,
+                    call_prefix,
+                    display_name,
+                    field.key,
+                    try format_type_union(arena, allowed),
+                    @tagName(got),
+                },
+            ));
+        }
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
     try problems.appendSlice(arena, types.items);
@@ -652,7 +666,6 @@ const BareReadField = enum {
     tail,
     paths,
     qid,
-    batch,
     match,
     match_regex,
     max_bytes,
@@ -674,6 +687,7 @@ const BareEditField = enum {
 };
 const BareGrepField = enum {
     regex,
+    literal,
     glob,
     limit,
     max,
@@ -682,16 +696,18 @@ const BareGrepField = enum {
     count,
     depth,
     context,
-    kind,
+    expand,
+    body,
     path,
     pattern,
+    patterns,
 };
 
 /// Returns the legacy required field satisfied by a bare unified target field, if any.
 fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
     return switch (bare) {
         .read => if (std.meta.stringToEnum(BareReadField, key)) |rf| switch (rf) {
-            .paths, .qid, .batch => "path",
+            .paths, .qid => "path",
             else => null,
         } else null,
         .edit => if (std.meta.stringToEnum(BareEditField, key)) |ef| switch (ef) {
@@ -736,6 +752,40 @@ fn schema_type(schema: helpers.SchemaFields, k: []const u8) ?SchemaType {
     return std.meta.stringToEnum(SchemaType, t.string);
 }
 
+const SchemaTypeSet = std.EnumSet(SchemaType);
+
+/// When a property has `"type": ["integer", "object"]`, returns the non-empty set of allowed types.
+fn schema_type_union(schema: helpers.SchemaFields, k: []const u8) ?SchemaTypeSet {
+    const property = schema.properties.get(k) orelse return null;
+    if (property != .object) return null;
+    const t = property.object.get("type") orelse return null;
+    if (t != .array) return null;
+    var set: SchemaTypeSet = .empty;
+    for (t.array.items) |item| {
+        if (item != .string) continue;
+        if (std.meta.stringToEnum(SchemaType, item.string)) |st| set.insert(st);
+    }
+    return if (set.count() > 0) set else null;
+}
+
+fn wrong_type_union(allowed: SchemaTypeSet, got: LiteralType) bool {
+    var it = allowed.iterator();
+    while (it.next()) |want| {
+        if (!wrong_type(want, got)) return false;
+    }
+    return true;
+}
+
+fn format_type_union(arena: Allocator, allowed: SchemaTypeSet) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = allowed.iterator();
+    while (it.next()) |want| {
+        if (out.items.len > 0) try out.appendSlice(arena, " or ");
+        try out.appendSlice(arena, @tagName(want));
+    }
+    return out.items;
+}
+
 /// A literal of type `got` cannot be a value of the schema type `want`. A number may be a
 /// string field (the call sends its text), and a string a number field (a tool reads "12").
 fn wrong_type(want: SchemaType, got: LiteralType) bool {
@@ -749,44 +799,11 @@ fn wrong_type(want: SchemaType, got: LiteralType) bool {
 const ForgeGlobal = enum { pr, issue };
 
 fn pr_allowed_fields(verb: forge_helpers.PrVerb) []const []const u8 {
-    return switch (verb) {
-        .get => &.{ "number", "pr", "repo" },
-        .list => &.{ "state", "limit", "page", "repo" },
-        .search => &.{ "query", "state", "limit", "repo" },
-        .create => &.{ "title", "head", "base", "body", "draft", "repo" },
-        .edit => &.{
-            "number", "title", "body", "base", "state", "maintainer_can_modify", "repo",
-        },
-        .close => &.{ "number", "repo" },
-        .reopen => &.{ "number", "repo" },
-        .merge => &.{ "number", "method", "commit_title", "commit_message", "sha", "repo" },
-        .diff => &.{ "number", "repo" },
-        .files => &.{ "number", "limit", "repo" },
-        .checks => &.{ "number", "ref", "limit", "repo" },
-        .comments => &.{ "number", "limit", "repo" },
-        .comment => &.{ "number", "body", "repo" },
-        .review_comments => &.{ "number", "limit", "repo" },
-        .reply => &.{ "number", "comment_id", "body", "repo" },
-        .edit_comment => &.{ "comment_id", "body", "review", "repo" },
-        .review => &.{ "number", "event", "body", "comments", "repo" },
-    };
+    return verb.allowed_fields();
 }
 
 fn issue_allowed_fields(verb: forge_helpers.IssueVerb) []const []const u8 {
-    return switch (verb) {
-        .get => &.{ "number", "issue", "repo" },
-        .list => &.{ "state", "labels", "limit", "page", "repo" },
-        .search => &.{ "query", "state", "limit", "repo" },
-        .create => &.{ "title", "body", "labels", "assignees", "repo" },
-        .edit => &.{
-            "number", "title", "body", "state", "state_reason", "labels", "assignees", "repo",
-        },
-        .close => &.{ "number", "state_reason", "repo" },
-        .reopen => &.{ "number", "repo" },
-        .comments => &.{ "number", "limit", "repo" },
-        .comment => &.{ "number", "body", "repo" },
-        .edit_comment => &.{ "comment_id", "body", "repo" },
-    };
+    return verb.allowed_fields();
 }
 
 const PR_DIRECT_UNION_FIELDS = [_][]const u8{
@@ -928,6 +945,7 @@ fn check_forge_fields(
 ) Allocator.Error!void {
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
+        if (tool_fields.is_option(field.key)) continue;
         if (!contains(allowed, field.key)) try unknown.append(arena, field.key);
     }
     if (unknown.items.len == 0) return;
@@ -1342,7 +1360,7 @@ test "codemode static check: pr and issue direct and sub-verb calls" {
     );
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: pr.reply: unknown field extra; " ++
-            "fields: number, comment_id, body, repo",
+            "fields: number, pr, comment_id, body, repo",
         (try check_source(
             arena,
             &parser,
@@ -1374,6 +1392,97 @@ test "codemode static check: pr and issue direct and sub-verb calls" {
             "local pr = { approve = function(t) return t end } pr.approve{bogus=1} " ++
                 "local issue = function(t) return t end issue{bogus=1} " ++
                 "pcall(function() pr.bogus{x=1} end)",
+        ),
+    );
+}
+
+test "codemode static check: lane1 region table, grep/read parity, and revived aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    const harness_tools = @import("../harness/catalog.zig").TOOLS;
+    var real_tools: [harness_tools.len]Tool = undefined;
+    for (harness_tools, 0..) |ht, i| {
+        real_tools[i] = .{
+            .name = ht.name,
+            .description = ht.description,
+            .schema_json = ht.schema_json,
+            .effect = switch (ht.effect) {
+                .read => .read,
+                .write => .write,
+                .process => .process,
+                .agents => .agents,
+            },
+            .strict = true,
+        };
+    }
+    // D-01: read{region={line=N, context?}} and region=N both pass; region=true fails.
+    try testing.expect(try parser.parse(
+        "read{path='a.zig', region=12} " ++
+            "read{path='a.zig', region={line=12}} " ++
+            "read{path='a.zig', region={line=12, context=4}}",
+        .{},
+    ));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &real_tools));
+
+    try testing.expect(try parser.parse("read{path='a.zig', region=true}", .{}));
+    const bad_region = (try check(arena, &parser.ast, &real_tools)).?;
+    try testing.expect(std.mem.indexOf(u8, bad_region, "region must be") != null);
+
+    // L-05 / L-04: patterns/expand/body/literal pass against real catalog schemas.
+    try testing.expect(try parser.parse(
+        "grep{patterns={'a', 'b'}, literal=true} " ++
+            "grep{pattern='x', expand='definition', body=true}",
+        .{},
+    ));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &real_tools));
+    // Confirm phantom fields are not in BareReadField / BareGrepField.
+    try testing.expect(std.meta.stringToEnum(BareReadField, "batch") == null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "kind") == null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "patterns") != null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "expand") != null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "body") != null);
+    try testing.expect(std.meta.stringToEnum(BareGrepField, "literal") != null);
+
+    // D-03 / V-04: pr/issue aliases and expect/always options pass static_check.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "pr.diff{pr=42, expect='any', always=true} " ++
+                "pr.checks{pr=42} " ++
+                "issue.comment{issue=7, body='ok', expect='any'} " ++
+                "procs{match='zig', always=true}",
+        ),
+    );
+
+    // V-01..V-10: all revived runtime aliases pass static_check.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "wait{id='w1'} wait{run='w1'} " ++
+                "tests{filter='a'} tests{only='a'} tests{run='a'} " ++
+                "tests{filters={'a'}, timeout=60} " ++
+                "headless{timeout=30} gate{timeout=30} " ++
+                "db{query='SELECT 1'} db{q='SELECT 1', db='state', params={1}} " ++
+                "db{path='a.db', sql='SELECT 1'} " ++
+                "query{table='files', filter={lang='zig'}, fields={'path'}, " ++
+                "sort='path', max=10, skip=0} " ++
+                "query{table='files', cols={'path'}, order_by='path', take=5} " ++
+                "query{table='files', columns={'path'}} " ++
+                "git{cwd='.', limit=5, ref='HEAD'} git{n=5} " ++
+                "transcript{run='w1', tail=10, match='err'} transcript{id='w1', pattern='err'} " ++
+                "wait_for{cmd='echo ok', pattern='ok', timeout=5} " ++
+                "procs{pattern='zig'} " ++
+                "lessons{about='x', n=5} " ++
+                "disk{path='.'}",
         ),
     );
 }

@@ -7188,3 +7188,131 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
         ctr.text,
     );
 }
+
+test "first-try: git verb fields commit no_edit, diff names=true and stat, show stat" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "repo");
+    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
+
+    const init_cmd =
+        "git -C repo init -q -b main && " ++
+        "git -C repo config user.name test && " ++
+        "git -C repo config user.email test@example.org && " ++
+        "printf 'line1\\nline2\\n' > repo/a.txt && " ++
+        "git -C repo add a.txt && git -C repo commit -q -m 'initial commit' && " ++
+        "git -C repo checkout -q -b side && " ++
+        "printf 'side1\\nline2\\n' > repo/a.txt && " ++
+        "git -C repo add a.txt && git -C repo commit -q -m 'side change' && " ++
+        "git -C repo checkout -q main && " ++
+        "printf 'main1\\nline2\\n' > repo/a.txt && " ++
+        "git -C repo add a.txt && git -C repo commit -q -m 'main change'";
+    const init = try private_shell(arena, base_dir, init_cmd);
+    try testing.expect(!init.failed);
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/a.txt",
+        .data = "main1\nline2\nextra\n",
+    });
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
+    const opts = try git_options(arena, repo, &stop);
+
+    const script =
+        \\-- git.diff{stat=true}
+        \\local ds = git.diff{stat=true}
+        \\assert(ds.ok and ds.files == 1 and ds.add == 1, ds.text)
+        \\assert(ds.text:find("a.txt", 1, true) ~= nil, ds.text)
+        \\-- git.diff{names=true}
+        \\local dn = git.diff{names=true}
+        \\assert(dn.ok and dn.files == 1, dn.text)
+        \\assert(dn.text == "a.txt", "expected name-only 'a.txt', got: " .. dn.text)
+        \\-- git.show{rev="HEAD", stat=true}
+        \\local sh = git.show{rev="HEAD", stat=true}
+        \\assert(sh.ok and sh.text:find("main change", 1, true) ~= nil, sh.text)
+        \\assert(sh.text:find("a.txt", 1, true) ~= nil, sh.text)
+        \\assert(sh.text:find("@@ ", 1, true) == nil, "stat should omit hunks: " .. sh.text)
+        \\-- restore dirty file, create merge conflict, resolve, and commit with no_edit=true
+        \\assert(git.restore{paths={"a.txt"}}.ok)
+        \\local m = git.merge{ref="side", expect="any"}
+        \\assert(not m.ok)
+        \\return "pre-merge-ok"
+    ;
+    const res1 = try codemode.run(testing.allocator, arena, fake.catalog(), script, opts);
+    errdefer std.debug.print("res1: {s}\n", .{res1.text});
+    try testing.expect(!res1.failed);
+    try testing.expectEqualStrings("pre-merge-ok", res1.text);
+
+    // Resolve conflict and finish merge commit with git.commit{no_edit=true}.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "merged\nline2\n" });
+    const commit_script =
+        \\assert(git.add{paths={"a.txt"}}.ok)
+        \\local c = git.commit{no_edit=true}
+        \\assert(c.ok and c.sha and #c.sha >= 7, c.text)
+        \\local lg = git.log{limit=1}
+        \\assert(lg.ok and lg.commits[1].subject:find("Merge", 1, true) ~= nil, lg.text)
+        \\return "commit-no-edit-ok"
+    ;
+    const res2 = try codemode.run(testing.allocator, arena, fake.catalog(), commit_script, opts);
+    errdefer std.debug.print("res2: {s}\n", .{res2.text});
+    try testing.expect(!res2.failed);
+    try testing.expectEqualStrings("commit-no-edit-ok", res2.text);
+}
+
+test "codemode git: lane1 aliases cwd, path, ref, n, ff_only and disk_free dir work end to end" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "repo");
+    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
+
+    const init_cmd =
+        "git -C repo init -q -b main && " ++
+        "git -C repo config user.name test && " ++
+        "git -C repo config user.email test@example.org && " ++
+        "printf 'base\\n' > repo/a.txt && " ++
+        "git -C repo add a.txt && git -C repo commit -q -m 'init'";
+    const init = try private_shell(arena, base_dir, init_cmd);
+    try testing.expect(!init.failed);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "changed\n" });
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
+    const opts = try git_options(arena, repo, &stop);
+    const script =
+        \\-- git{} aliases: ref and n
+        \\local g1 = git{ref="HEAD"}
+        \\assert(g1:find("init", 1, true) ~= nil, g1)
+        \\local g2 = git{n=1}
+        \\assert(g2:find("init", 1, true) ~= nil, g2)
+        \\-- git.<verb> aliases: cwd->dir, path->paths (single string), ref->source on restore
+        \\local st = git.status{cwd="."}
+        \\assert(st.ok and #st.items == 1)
+        \\local df = git.diff{path="a.txt", stat=true}
+        \\assert(df.ok and df.stdout:find("a.txt", 1, true) ~= nil, df.text)
+        \\local rs = git.restore{ref="HEAD", path="a.txt"}
+        \\assert(rs.ok, rs.text)
+        \\assert(git.status{}.clean)
+        \\-- git.merge ff_only=true -> mode="ff_only"
+        \\local mg = git.merge{ref="HEAD", ff_only=true}
+        \\assert(mg.ok, mg.text)
+        \\-- disk_free accepts dir= alias and disk accepts path= alias
+        \\local dfree = disk_free{dir="."}
+        \\assert(dfree.free_bytes > 0)
+        \\return "aliases-e2e-ok"
+    ;
+    const res = try codemode.run(testing.allocator, arena, fake.catalog(), script, opts);
+    errdefer std.debug.print("res: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("aliases-e2e-ok", res.text);
+}

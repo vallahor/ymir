@@ -234,7 +234,11 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
             "\"outline\":{\"type\":\"boolean\"}," ++
             "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"function, ...\"}," ++
-            "\"region\":{\"type\":\"integer\",\"description\":\"line N: the definition holding it\"}," ++
+            "\"region\":{\"type\":[\"integer\",\"object\"]," ++
+            "\"properties\":{\"line\":{\"type\":\"integer\"}," ++
+            "\"context\":{\"type\":\"integer\"}}," ++
+            "\"required\":[\"line\"]," ++
+            "\"description\":\"line N or {line, context?}: the definition holding it\"}," ++
             "\"skeleton\":{\"type\":\"boolean\"},\"callees\":{\"type\":\"boolean\"}," ++
             "\"full\":{\"type\":\"boolean\",\"description\":\"a file over 32 KB: lines, not outline\"}," ++
             "\"callers\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",

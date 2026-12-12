@@ -85,6 +85,19 @@ pub const ReadError = Allocator.Error || error{
     IoError,
 };
 
+/// The canonical named fields accepted by unified `read{}` (excluding call options).
+pub const REQUEST_FIELDS = [_][]const u8{
+    "path",   "paths", "qid",   "offset",      "limit",     "whole",
+    "lines",  "json",  "jsonl", "outline",     "symbol",    "symbols",
+    "region", "tail",  "match", "match_regex", "max_bytes",
+};
+
+comptime {
+    for (REQUEST_FIELDS) |name| assert(@hasField(ReadRequest, name));
+    // ReadRequest also holds `ranges`, populated from `lines={...}`.
+    assert(REQUEST_FIELDS.len + 1 == @typeInfo(ReadRequest).@"struct".field_names.len);
+}
+
 /// Typed request for unified & batch `read{}`.
 pub const ReadRequest = struct {
     path: ?[]const u8 = null,
