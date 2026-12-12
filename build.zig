@@ -386,6 +386,14 @@ pub fn build(b: *std.Build) void {
     bench_arm.has_side_effects = true;
     b.step("bench_arm", "Make a bench arm dir (DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
+    // `zig build bench_orchestration -- plan|score|compare ...`: orchestration fine-tuning
+    // benchmark harness (A0-A4, T1-T4).
+    const bench_orchestration = b.addRunArtifact(tool_exe(b, "orchestration_bench"));
+    bench_orchestration.setCwd(b.path("."));
+    bench_orchestration.addPassthruArgs();
+    bench_orchestration.has_side_effects = true;
+    b.step("bench_orchestration", "Run the orchestration fine-tuning benchmark harness")
+        .dependOn(&bench_orchestration.step);
     // `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]`: the codemode chunks
     // on this build's server and on the BASE_BIN evaluator, timed per process.
     const codemode_bench = b.addRunArtifact(tool_exe(b, "codemode_bench"));
@@ -2159,7 +2167,14 @@ const TOOL_ROOTS = [_][]const u8{
     "verify_table",
     "merge_plan",
     "branch_ledger",
+    "orchestration_bench",
 };
+
+const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
+    .{ "hostlink_probe", {} },
+    .{ "branch_ledger", {} },
+    .{ "orchestration_bench", {} },
+});
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     const module = b.createModule(.{
@@ -2169,8 +2184,8 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     });
     module.addImport("safe_root", create_host_shared(b).safe_root);
     if (b.graph.host.result.os.tag != .windows) module.link_libc = true;
-    // The host link probe and branch ledger read project.db with the server's SQLite module.
-    if (std.mem.eql(u8, name, "hostlink_probe") or std.mem.eql(u8, name, "branch_ledger")) {
+    // Tools that read project.db share the server's SQLite module.
+    if (SQLITE_TOOLS.has(name)) {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,
