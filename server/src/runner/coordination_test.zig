@@ -1443,7 +1443,7 @@ test "deliver parity: codemode.run delivers without verb end-to-end through coor
     try testing.expectEqualStrings("code|zig build check -Dui=none|coded via lua", lua_res.text);
 }
 
-test "deliver parity: multiple open inline workflows match by verb and refuse invalid or ambiguous" {
+test "deliver parity: multiple open inline workflows route by verb and refuse invalid" {
     // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1495,7 +1495,8 @@ test "deliver parity: multiple open inline workflows match by verb and refuse in
     const wf_a_args = try std.json.Stringify.valueAlloc(arena, .{
         .action = "run",
         .@"inline" = true,
-        .code = "local s = subagent.start{kind=\"code\", task=\"code A\"}\nreturn \"A:\" .. s.summary",
+        .code = "local s = subagent.start{kind=\"code\", task=\"code A\"}\n" ++
+            "return \"A:\" .. s.summary",
     }, .{});
     const wf_a = try call_with_host(&host, &main_coord, arena, .workflow, wf_a_args);
     try testing.expect(!wf_a.failed);
@@ -1599,9 +1600,11 @@ test "deliver parity: multiple open inline workflows match by verb and refuse in
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"which one\"}",
     );
     try testing.expect(dup_verb.failed);
-    try testing.expect(
-        std.mem.find(u8, dup_verb.text, "2 open inline workflow stages match verb \"code\"") != null,
-    );
+    try testing.expect(std.mem.find(
+        u8,
+        dup_verb.text,
+        "2 open inline workflow stages match verb \"code\"",
+    ) != null);
 }
 
 test "deliver parity: host-enriched typed result fields win over conflicting raw args.result" {
@@ -1655,7 +1658,8 @@ test "deliver parity: host-enriched typed result fields win over conflicting raw
     const wf_code =
         "local s = subagent.start{kind=\"code\", task=\"implement\"}\n" ++
         "local r = subagent.start{kind=\"review\", task=\"review\"}\n" ++
-        "local commit_ok = (s.commit == s.sha and s.commit ~= \"0000000fake\") and \"ok\" or s.commit\n" ++
+        "local commit_ok = (s.commit == s.sha and s.commit ~= \"0000000fake\")" ++
+        " and \"ok\" or s.commit\n" ++
         "local file_ok = (s.files[1] ~= \"bogus.zig\") and \"ok\" or s.files[1]\n" ++
         "return commit_ok .. \"|\" .. file_ok .. \"|\" .. s.tests[1].name .. \"|\" .. " ++
         "s.custom_tag .. \"|\" .. r.verdict .. \"|\" .. r.review_tag";
