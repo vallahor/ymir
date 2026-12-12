@@ -221,6 +221,7 @@ pub fn parse(ev: *Eval, fields: TableId, text: []const u8) Failure!Parsed {
     try parse_group(ev, args, rows.items[first..], single, items);
     const result = try table(ev, false);
     try put(ev, result, "items", value.table_value(items));
+    try put(ev, result, "rows", value.table_value(items));
     try put(ev, result, "truncated", value.bool_value(truncated));
     try put(ev, result, "total", total);
     if (!truncated) try put(ev, result, "paths", value.table_value(try unique_paths(ev, items)));

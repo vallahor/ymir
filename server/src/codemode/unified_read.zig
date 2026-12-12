@@ -89,6 +89,7 @@ pub const ReadHistory = struct {
     const FileRecord = struct {
         valid: bool = false,
         has_edit_state: bool = false,
+        has_edit_digest: bool = false,
         ever_shown: bool = false,
         sha256: [32]u8 = undefined,
         size: usize = 0,
@@ -101,6 +102,7 @@ pub const ReadHistory = struct {
         shown: std.ArrayList(LineRange) = .empty,
         view_shown: std.ArrayList(LineRange) = .empty,
         edit_hunks: std.ArrayList(LineHunk) = .empty,
+        written_ranges: std.ArrayList(LineRange) = .empty,
     };
 
     pub fn deinit(self: *ReadHistory, gpa: Allocator) void {
@@ -110,6 +112,7 @@ pub const ReadHistory = struct {
             entry.value_ptr.shown.deinit(gpa);
             entry.value_ptr.view_shown.deinit(gpa);
             entry.value_ptr.edit_hunks.deinit(gpa);
+            entry.value_ptr.written_ranges.deinit(gpa);
         }
         self.files.deinit(gpa);
         self.* = .{};
@@ -135,6 +138,7 @@ pub const ReadHistory = struct {
             rec.shown.clearRetainingCapacity();
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
+            rec.written_ranges.clearRetainingCapacity();
         }
     }
 
@@ -146,6 +150,7 @@ pub const ReadHistory = struct {
             rec.shown.clearRetainingCapacity();
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
+            rec.written_ranges.clearRetainingCapacity();
         }
     }
 
@@ -221,13 +226,14 @@ pub const ReadHistory = struct {
                 rec.shown.clearRetainingCapacity();
                 rec.view_shown.clearRetainingCapacity();
                 rec.edit_hunks.clearRetainingCapacity();
+                rec.written_ranges.clearRetainingCapacity();
                 rec.has_edit_state = false;
+                rec.has_edit_digest = false;
                 rec.valid = true;
                 rec.sha256 = digest;
                 rec.size = bytes.len;
                 rec.mtime_ns = mtime_ns;
             }
-            rec.ever_shown = true;
             rec.total_lines = total_lines;
             rec.call_num = call_num;
             for (ranges) |r| {
@@ -274,18 +280,82 @@ pub const ReadHistory = struct {
             try rec.view_shown.appendSlice(gpa, rec.shown.items);
             rec.shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
+            rec.written_ranges.clearRetainingCapacity();
             rec.valid = false;
             rec.has_edit_state = true;
         }
         try rec.edit_hunks.appendSlice(gpa, hunks);
+        try update_written_ranges(gpa, &rec.written_ranges, hunks);
+        rec.has_edit_digest = true;
         rec.edit_sha256 = sha256_bytes(new_bytes);
         rec.edit_size = new_bytes.len;
         rec.edit_mtime_ns = new_mtime_ns;
     }
 
+    fn update_written_ranges(
+        gpa: Allocator,
+        ranges: *std.ArrayList(LineRange),
+        hunks: []const LineHunk,
+    ) Allocator.Error!void {
+        for (hunks) |h| {
+            var write_idx: usize = 0;
+            for (ranges.items) |orig| {
+                var r = orig;
+                if (h.old_count == 0) {
+                    if (h.old_start <= r.first) {
+                        r.first += h.new_count;
+                        r.last += h.new_count;
+                    } else if (h.old_start <= r.last + 1) {
+                        r.last += h.new_count;
+                    }
+                    ranges.items[write_idx] = r;
+                    write_idx += 1;
+                } else {
+                    const h_end = h.old_start + h.old_count - 1;
+                    const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
+                    if (h_end < r.first) {
+                        r.first = @intCast(@as(i64, r.first) + delta);
+                        r.last = @intCast(@as(i64, r.last) + delta);
+                        ranges.items[write_idx] = r;
+                        write_idx += 1;
+                    } else if (h.old_start > r.last) {
+                        ranges.items[write_idx] = r;
+                        write_idx += 1;
+                    } else if (h.new_count == 0) {
+                        if (h.old_start <= r.first and h_end >= r.last) {
+                            continue;
+                        } else if (h.old_start <= r.first) {
+                            r.first = h.old_start;
+                            r.last = @intCast(@as(i64, r.last) + delta);
+                        } else if (h_end >= r.last) {
+                            r.last = h.old_start - 1;
+                        } else {
+                            r.last = @intCast(@as(i64, r.last) + delta);
+                        }
+                        ranges.items[write_idx] = r;
+                        write_idx += 1;
+                    } else {
+                        r.first = @min(r.first, h.old_start);
+                        r.last = @intCast(@as(i64, @max(r.last, h_end)) + delta);
+                        ranges.items[write_idx] = r;
+                        write_idx += 1;
+                    }
+                }
+            }
+            ranges.shrinkRetainingCapacity(write_idx);
+            if (h.new_count > 0) {
+                try ranges.append(gpa, .{
+                    .first = h.old_start,
+                    .last = h.old_start + h.new_count - 1,
+                });
+            }
+        }
+        coalesce_ranges(ranges);
+    }
+
     /// Resolves `first..last` against the current file on disk, mapping untouched ranges from
-    /// earlier read views through tool-applied `edit_hunks` and refusing touched or externally
-    /// modified files.
+    /// earlier read views through tool-applied `edit_hunks`, allowing immediate follow-up edits
+    /// on newly written lines, and refusing externally modified files.
     pub fn resolve_edit_range(
         self: *ReadHistory,
         canonical_path: []const u8,
@@ -309,12 +379,20 @@ pub const ReadHistory = struct {
             }
             return .not_shown;
         }
-        if (rec.has_edit_state and rec.view_shown.items.len > 0) {
+        if (rec.has_edit_state and
+            (rec.view_shown.items.len > 0 or rec.written_ranges.items.len > 0))
+        {
             if (!edit_matches(rec, bytes, mtime_ns)) {
                 rec.has_edit_state = false;
                 rec.view_shown.clearRetainingCapacity();
                 rec.edit_hunks.clearRetainingCapacity();
+                rec.written_ranges.clearRetainingCapacity();
                 return .changed;
+            }
+            for (rec.written_ranges.items) |r| {
+                if (r.first <= first and last <= r.last) {
+                    return .{ .exact = .{ .first = first, .last = last } };
+                }
             }
             var covered = false;
             for (rec.view_shown.items) |r| {
@@ -353,7 +431,14 @@ pub const ReadHistory = struct {
                 .mapped = .{ .first = cur_first, .last = cur_last },
             } };
         }
-        return if (rec.ever_shown) .changed else .not_shown;
+        if (!rec.ever_shown) return .not_shown;
+        const expected_size = if (rec.has_edit_digest) rec.edit_size else rec.size;
+        const expected_sha = if (rec.has_edit_digest) rec.edit_sha256 else rec.sha256;
+        if (bytes.len == expected_size) {
+            const digest = sha256_bytes(bytes);
+            if (std.mem.eql(u8, &expected_sha, &digest)) return .not_shown;
+        }
+        return .changed;
     }
 
     fn record_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
@@ -2293,4 +2378,60 @@ test "unified_read: unconfined reads, missing file Next step, and invalid combin
     try testing.expectEqual(@as(usize, 2), r_bout.entries.len);
     try testing.expectEqual(@as(usize, 2), r_bout.entries[0].payload.outline.len);
     try testing.expectEqual(@as(usize, 1), r_bout.entries[1].payload.outline.len);
+}
+
+test "unified_read: ReadHistory untouched invalidation, written_ranges, and external change" {
+    const gpa = testing.allocator;
+    var hist: ReadHistory = .{};
+    defer hist.deinit(gpa);
+
+    const v1 = "l1\nl2\nl3\nl4\nl5\nl6\n";
+    try hist.record_shown(gpa, "/ws/a.zig", v1, 100, 6, 1, &.{.{ .first = 1, .last = 6 }});
+
+    // invalidate_all on an untouched file on disk must never falsely report .changed.
+    hist.invalidate_all();
+    try testing.expectEqual(
+        EditRangeResolution.not_shown,
+        hist.resolve_edit_range("/ws/a.zig", v1, 100, 2, 3),
+    );
+    // Real external disk change after invalidation must still report .changed.
+    const v_ext = "l1\nEXT\nl3\nl4\nl5\nl6\n";
+    try testing.expectEqual(
+        EditRangeResolution.changed,
+        hist.resolve_edit_range("/ws/a.zig", v_ext, 101, 2, 3),
+    );
+
+    // Re-read and apply a tool edit replacing lines 2-3 (2 lines) with 4 lines (2-5).
+    try hist.record_shown(gpa, "/ws/a.zig", v1, 100, 6, 2, &.{.{ .first = 1, .last = 6 }});
+    const v2 = "l1\nn1\nn2\nn3\nn4\nl4\nl5\nl6\n";
+    try hist.record_tool_edit(
+        gpa,
+        "/ws/a.zig",
+        v2,
+        102,
+        &.{.{ .old_start = 2, .old_count = 2, .new_count = 4 }},
+    );
+    // Immediate follow-up edit inside newly written lines 2-5 resolves as exact.
+    try testing.expectEqual(
+        EditRangeResolution{ .exact = .{ .first = 3, .last = 4 } },
+        hist.resolve_edit_range("/ws/a.zig", v2, 102, 3, 4),
+    );
+    // Untouched range below the edit still maps through edit_hunks.
+    try testing.expectEqual(
+        EditRangeResolution{ .mapped = .{
+            .orig = .{ .first = 5, .last = 6 },
+            .mapped = .{ .first = 7, .last = 8 },
+        } },
+        hist.resolve_edit_range("/ws/a.zig", v2, 102, 5, 6),
+    );
+    // Range straddling the edit boundary into untouched lines still returns .touched.
+    try testing.expectEqual(
+        EditRangeResolution.touched,
+        hist.resolve_edit_range("/ws/a.zig", v2, 102, 3, 6),
+    );
+    // External disk change after tool edit still returns .changed.
+    try testing.expectEqual(
+        EditRangeResolution.changed,
+        hist.resolve_edit_range("/ws/a.zig", v_ext, 103, 3, 4),
+    );
 }

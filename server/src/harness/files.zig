@@ -1514,14 +1514,8 @@ fn edit_item_problem(
             "pass exactly one of replace=, before=, or after=";
     }
     if (has_replace and one.string("replace") == null) return "replace must be a string";
-    if (has_before) {
-        const s = one.string("before") orelse return "before must be a string";
-        if (s.len == 0) return "before must not be empty";
-    }
-    if (has_after) {
-        const s = one.string("after") orelse return "after must be a string";
-        if (s.len == 0) return "after must not be empty";
-    }
+    if (has_before and one.string("before") == null) return "before must be a string";
+    if (has_after and one.string("after") == null) return "after must be a string";
     return null;
 }
 
@@ -1998,7 +1992,7 @@ fn apply_position_edits(
                         old_count = 0;
                         start = first_b.start;
                         end = first_b.start;
-                        repl = if (p.text[p.text.len - 1] == '\n')
+                        repl = if (p.text.len > 0 and p.text[p.text.len - 1] == '\n')
                             p.text
                         else
                             try std.mem.concat(arena, u8, &.{ p.text, "\n" });
@@ -2009,7 +2003,7 @@ fn apply_position_edits(
                         if (last_b.has_nl) {
                             start = last_b.end_with_nl;
                             end = last_b.end_with_nl;
-                            repl = if (p.text[p.text.len - 1] == '\n')
+                            repl = if (p.text.len > 0 and p.text[p.text.len - 1] == '\n')
                                 p.text
                             else
                                 try std.mem.concat(arena, u8, &.{ p.text, "\n" });
@@ -2018,7 +2012,7 @@ fn apply_position_edits(
                             end = original.len;
                             repl = try std.mem.concat(arena, u8, &.{ "\n", p.text });
                         }
-                        new_count = count_lines_written(p.text);
+                        new_count = if (p.text.len == 0) 1 else count_lines_written(p.text);
                     },
                 }
                 try splices.append(arena, .{

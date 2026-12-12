@@ -10061,6 +10061,7 @@ fn count_new_lines_str(text: []const u8) u32 {
 
 fn format_pos_refusal(
     arena: Allocator,
+    runner: *Runner,
     reason: []const u8,
     raw_path: []const u8,
     id: unified_read.FileIdentity,
@@ -10075,21 +10076,48 @@ fn format_pos_refusal(
     w.print("{s}\n", .{reason}) catch return error.OutOfMemory;
     const clamped_first: u32 = if (total == 0) 0 else @min(req_first, total);
     const clamped_last: u32 = if (total == 0) 0 else @min(@max(req_last, clamped_first), total);
+    var truncated = false;
     if (clamped_first > 0 and clamped_last >= clamped_first) {
         const cap_last = @min(clamped_last, clamped_first + 39);
+        truncated = cap_last < clamped_last;
         const slice = id.lines[clamped_first - 1 .. cap_last];
         const model_text_mod = @import("../harness/model_text.zig");
         model_text_mod.read(w, id.display_path, clamped_first, total, slice) catch
             return error.OutOfMemory;
+        if (runner.options.session_store) |store| {
+            if (runner.options.store_allocator) |store_gpa| {
+                if (runner.options.io) |io| {
+                    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+                    store.mutex.lockUncancelable(io);
+                    defer store.mutex.unlock(io);
+                    try store.read_history.record_shown(
+                        store_gpa,
+                        id.canonical_path,
+                        id.bytes,
+                        id.mtime_ns,
+                        total,
+                        call_num,
+                        &.{.{ .first = clamped_first, .last = cap_last }},
+                    );
+                }
+            }
+        }
     }
     const quoted = try format_lua_quoted(arena, op_text);
     const retry_a = if (clamped_first > 0) clamped_first else 1;
     const retry_b = if (clamped_last >= retry_a) clamped_last else retry_a;
-    w.print(
-        "Retry: text(read{{path=\"{s}\", lines={{{d}, {d}}}}}); " ++
-            "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
-        .{ raw_path, retry_a, retry_b, raw_path, retry_a, retry_b, op_name, quoted },
-    ) catch return error.OutOfMemory;
+    if (clamped_first > 0 and !truncated) {
+        w.print(
+            "Retry: edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
+            .{ raw_path, retry_a, retry_b, op_name, quoted },
+        ) catch return error.OutOfMemory;
+    } else {
+        w.print(
+            "Retry: text(read{{path=\"{s}\", lines={{{d}, {d}}}}}); " ++
+                "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
+            .{ raw_path, retry_a, retry_b, raw_path, retry_a, retry_b, op_name, quoted },
+        ) catch return error.OutOfMemory;
+    }
     return out.written();
 }
 
@@ -10334,6 +10362,7 @@ fn prepare_single_file_edit(
                     ev,
                     try format_pos_refusal(
                         ev.arena,
+                        runner,
                         try std.fmt.allocPrint(
                             ev.arena,
                             "edit: lines {d}-{d} of {s} were modified by an earlier edit",
@@ -10353,6 +10382,7 @@ fn prepare_single_file_edit(
                     ev,
                     try format_pos_refusal(
                         ev.arena,
+                        runner,
                         try std.fmt.allocPrint(
                             ev.arena,
                             "edit: {s} changed since last read",
@@ -10385,6 +10415,7 @@ fn prepare_single_file_edit(
                 ev,
                 try format_pos_refusal(
                     ev.arena,
+                    runner,
                     reason,
                     raw_path,
                     id,
@@ -10407,13 +10438,13 @@ fn prepare_single_file_edit(
             try hunks.append(scratch, .{
                 .old_start = eff_first,
                 .old_count = 0,
-                .new_count = new_cnt,
+                .new_count = if (op_text.len == 0) 1 else new_cnt,
             });
         } else {
             try hunks.append(scratch, .{
                 .old_start = eff_last + 1,
                 .old_count = 0,
-                .new_count = new_cnt,
+                .new_count = if (op_text.len == 0) 1 else new_cnt,
             });
         }
     }
@@ -10701,11 +10732,54 @@ fn execute_unified_edit(
     if (outcome.failed) {
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
-    invalidate_all_reads(runner);
+    try invalidate_unified_edit_reads(runner, scratch_arena.allocator(), outcome.details_json);
     const details_str = try value.str_copy(&ev.o, ev.arena, outcome.details_json);
     const result = try json.decode(ev, details_str);
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
+}
+
+fn invalidate_unified_edit_reads(
+    runner: *Runner,
+    scratch: Allocator,
+    details_json: []const u8,
+) Allocator.Error!void {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        scratch,
+        details_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            invalidate_all_reads(runner);
+            return;
+        },
+    };
+    if (parsed != .object) {
+        invalidate_all_reads(runner);
+        return;
+    }
+    if (parsed.object.get("written")) |written| {
+        if (written == .bool and !written.bool) return;
+    }
+    const paths_val = parsed.object.get("changed_paths") orelse {
+        invalidate_all_reads(runner);
+        return;
+    };
+    if (paths_val != .array) {
+        invalidate_all_reads(runner);
+        return;
+    }
+    for (paths_val.array.items) |item| {
+        if (item != .string) {
+            invalidate_all_reads(runner);
+            return;
+        }
+    }
+    for (paths_val.array.items) |item| {
+        try invalidate_read_path(runner, item.string);
+    }
 }
 
 /// The fields a field error of grep{} names: the request's fields, then the two of the native

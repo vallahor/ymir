@@ -4284,3 +4284,60 @@ test "harness files: worktree lane refuses edit and write outside worktree, main
     try testing.expect(!main_edit.failed);
     try testing.expectEqualStrings("main\n", try tmp.dir.readFile(io, "outside/ext.txt", &buf));
 }
+
+test "harness edit: empty before and after insert a single blank line cleanly" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: Context = .{ .io = io, .root = root, .home = root };
+    var buf: [256]u8 = undefined;
+
+    // 1. before="" inserts 1 blank line before the target line.
+    try tmp.dir.writeFile(io, .{ .sub_path = "blank.txt", .data = "one\ntwo\nthree\n" });
+    const r_bef = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"blank.txt\",\"line\":2,\"before\":\"\"}"),
+        false,
+    );
+    try testing.expect(!r_bef.failed);
+    try testing.expect(std.mem.find(u8, r_bef.text, "before line 2 -> 2-2 (1)") != null);
+    try testing.expectEqualStrings(
+        "one\n\ntwo\nthree\n",
+        try tmp.dir.readFile(io, "blank.txt", &buf),
+    );
+
+    // 2. after="" on a line with trailing newline inserts 1 blank line after it.
+    const r_aft = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"blank.txt\",\"line\":3,\"after\":\"\"}"),
+        false,
+    );
+    try testing.expect(!r_aft.failed);
+    try testing.expect(std.mem.find(u8, r_aft.text, "after line 3 -> 4-4 (1)") != null);
+    try testing.expectEqualStrings(
+        "one\n\ntwo\n\nthree\n",
+        try tmp.dir.readFile(io, "blank.txt", &buf),
+    );
+
+    // 3. after="" on final line without trailing newline inserts 1 blank line cleanly.
+    try tmp.dir.writeFile(io, .{ .sub_path = "nonl.txt", .data = "alpha\nbeta" });
+    const r_nonl = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"nonl.txt\",\"line\":2,\"after\":\"\"}"),
+        false,
+    );
+    try testing.expect(!r_nonl.failed);
+    try testing.expect(std.mem.find(u8, r_nonl.text, "after line 2 -> 3-3 (1)") != null);
+    try testing.expectEqualStrings(
+        "alpha\nbeta\n",
+        try tmp.dir.readFile(io, "nonl.txt", &buf),
+    );
+}

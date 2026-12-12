@@ -9147,11 +9147,13 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try expect_has(s2.text, "lines 7-8 are now 9-10");
     try expect_has(s2.text, "lines 9-10 (2) -> 9-9 (1)");
 
-    // Script 3: cross-script overlap touching lines 2-3 -> refused with current text and numbers!
-    const s3 = try tree.run("edit{path='map.txt', lines={3, 4}, replace='NOPE'}");
+    // Script 3: cross-script range straddling edited and untouched lines -> refused with
+    // current text and direct Retry: edit{...} (no redundant read{} prefix when not truncated).
+    const s3 = try tree.run("edit{path='map.txt', lines={4, 7}, replace='NOPE'}");
     try testing.expect(s3.is_error);
-    try expect_has(s3.text, "  3\tb2\n");
-    try expect_has(s3.text, "read{path=\"map.txt\"");
+    try expect_has(s3.text, "  4\tb3\n");
+    try expect_has(s3.text, "Retry: edit{path=\"map.txt\", lines={4, 7}");
+    try testing.expect(std.mem.find(u8, s3.text, "text(read{") == null);
 
     // Script 4: outside shell change invalidates line map -> refused with current text!
     const sh = try tree.run(
@@ -9161,7 +9163,8 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     const s4 = try tree.run("edit{path='map.txt', lines={9, 10}, replace='NOPE'}");
     try testing.expect(s4.is_error);
     try expect_has(s4.text, "  9\tX9\n");
-    try expect_has(s4.text, "read{path=\"map.txt\"");
+    try expect_has(s4.text, "Retry: edit{path=\"map.txt\", lines={9, 10}");
+    try testing.expect(std.mem.find(u8, s4.text, "text(read{") == null);
 }
 
 test "codemode resume: positional edit works inside resumed script" {
@@ -9537,4 +9540,61 @@ test "codemode edit: grep shown lines and unshown notice behave per FT-2/FT-3" {
     );
     try testing.expect(!e_sym.is_error);
     try testing.expect(std.mem.find(u8, e_sym.text, "not previously read") == null);
+}
+
+test "codemode edit and grep: scoped read invalidation, refusal retry, and grep rows alias" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    // 1. Unified edit on a.txt must not invalidate untouched b.txt in read_history.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "old_a\nkeep_a\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "line1\nline2\nline3\n" });
+    const rd_both = try tree.run(
+        "text(read{path='a.txt', lines={1, 2}}); text(read{path='b.txt', lines={1, 3}})",
+    );
+    try testing.expect(!rd_both.is_error);
+    const ed_a = try tree.run("text(edit{path='a.txt', find='old_a', with='new_a'})");
+    try testing.expect(!ed_a.is_error);
+    const ed_b = try tree.run("text(edit{path='b.txt', line=2, replace='LINE2'})");
+    try testing.expect(!ed_b.is_error);
+    try testing.expect(std.mem.find(u8, ed_b.text, "changed since last read") == null);
+    // Modified a.txt was invalidated and changed on disk -> positional edit refuses with changed.
+    const ed_a_stale = try tree.run("edit{path='a.txt', line=1, replace='STALE'}");
+    try testing.expect(ed_a_stale.is_error);
+    try expect_has(ed_a_stale.text, "changed since last read");
+    // 2. format_pos_refusal recorded the shown lines of a.txt -> immediate retry succeeds
+    // without a dummy read{}!
+    try expect_has(ed_a_stale.text, "Retry: edit{path=\"a.txt\", lines={1, 1}");
+    try testing.expect(std.mem.find(u8, ed_a_stale.text, "text(read{") == null);
+    const ed_a_retry = try tree.run("text(edit{path='a.txt', line=1, replace='FRESH'})");
+    try testing.expect(!ed_a_retry.is_error);
+
+    // 3. Immediate follow-up edit on newly written lines succeeds without .touched refusal.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "follow.txt",
+        .data = "f1\nf2\nf3\nf4\nf5\n",
+    });
+    _ = try tree.run("text(read{path='follow.txt', lines={1, 5}})");
+    const f_ed1 = try tree.run(
+        "text(edit{path='follow.txt', lines={2, 3}, replace='w1\\nw2\\nw3\\nw4'})",
+    );
+    try testing.expect(!f_ed1.is_error);
+    const f_ed2 = try tree.run(
+        "text(edit{path='follow.txt', lines={3, 4}, replace='W2_FIX\\nW3_FIX'})",
+    );
+    try testing.expect(!f_ed2.is_error);
+    const f_chk = try tree.run("text(read{path='follow.txt', whole=true})");
+    try testing.expectEqualStrings("f1\nw1\nW2_FIX\nW3_FIX\nw4\nf4\nf5\n", f_chk.text);
+
+    // 4. grep({...}, {structured=true}) exposes .rows equal to .items on native grep route.
+    const gr = try tree.run(
+        \\local g = grep({pattern='W2_FIX', path='follow.txt', context=1}, {structured=true})
+        \\assert(g.rows == g.items, 'rows must alias items')
+        \\assert(#g.rows == 1 and g.rows[1].line == 3, 'expected 1 match at line 3')
+        \\text('ok')
+    );
+    try testing.expect(!gr.is_error);
+    try testing.expectEqualStrings("ok", gr.text);
 }
