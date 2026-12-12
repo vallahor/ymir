@@ -2306,5 +2306,7 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     const override_row = try workflow_run_of(arena, host.db, r_override.details_json);
     try testing.expectEqual(run_module.Role.workflow, override_row.role);
     try testing.expectEqual(@as(?run_module.NativeWorkflow, null), override_row.native_workflow);
-    try testing.expect(std.mem.find(u8, override_row.workflow_code, "custom project plain") != null);
+    try testing.expect(
+        std.mem.find(u8, override_row.workflow_code, "custom project plain") != null,
+    );
 }

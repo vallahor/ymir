@@ -1689,7 +1689,11 @@ fn subagent(
                                 var wf_payload: std.json.ObjectMap = .empty;
                                 try wf_payload.put(arena, "action", .{ .string = "start" });
                                 switch (res.ref) {
-                                    .file => |p| try wf_payload.put(arena, "path", .{ .string = p }),
+                                    .file => |p| try wf_payload.put(
+                                        arena,
+                                        "path",
+                                        .{ .string = p },
+                                    ),
                                     .baked, .named => try wf_payload.put(
                                         arena,
                                         "name",

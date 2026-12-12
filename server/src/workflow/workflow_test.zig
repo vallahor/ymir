@@ -5678,7 +5678,7 @@ test "native workflow scheduler: send_steer delivers level 1 to child and level 
     try testing.expect(std.mem.find(u8, stmt2.column_text(0), "[ymir focus]") != null);
 }
 
-test "native workflow scheduler: S4 fallback commit_wip guards and base_branch/handoff propagation" {
+test "native workflow scheduler: S4 fallback commit_wip guards and handoff propagation" {
     const gpa = testing.allocator;
     const io = testing.io;
     const two_routes = "\"route_table\":{\"exec\":[\"openai/gpt-5.4@medium\"," ++
