@@ -710,7 +710,11 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, oracle_text, "Refactor:") == null);
     try testing.expect(std.mem.find(u8, oracle_text, "Explore+edit+check:") == null);
     // Query filter ops, dirs->files pipe, grep total, and native facts helpers are documented.
-    try testing.expect(std.mem.find(u8, main_text, "where={col=val|{contains|icontains|like|") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main_text,
+        "where={col=val|{contains|icontains|like|",
+    ) != null);
     try testing.expect(std.mem.find(u8, main_text, "kind=\"dir\"") != null);
     try testing.expect(std.mem.find(u8, main_text, "-> {rows,paths,qid,total,text}") != null);
     try testing.expect(std.mem.find(u8, main_text, "stat{path=") != null);

@@ -81,9 +81,9 @@ const QUERY_LINE =
     "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
-    "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, plans, " ++
-    "steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: continue=r.qid, " ++
-    "from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
+    "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, " ++
+    "plans, steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: " ++
+    "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
@@ -174,7 +174,8 @@ const SHELL_AND_LUA_PRE =
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
-    "({exists,kind,size,is_dir,is_file}), disk_free{path?}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
+    "({exists,kind,size,is_dir,is_file}), disk_free{path?}; " ++
+    "sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
