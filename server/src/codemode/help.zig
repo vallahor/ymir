@@ -102,6 +102,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
         "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
         "starts nothing." },
+    .{ "agent.summarize", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+        "read-only summarize subagent on a cheap model." },
     .{ "agent.orchestrator", "agent.orchestrator{goal:string, accept:string[], " ++
         "limits?:string, query?:table | query_skip?:string} -> {run:string, text:string}: " ++
         "main only; starts an orchestrator that owns the goal." },

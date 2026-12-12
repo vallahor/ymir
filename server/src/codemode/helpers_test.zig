@@ -6506,6 +6506,7 @@ test "help: dotted SIGNATURES resolve via signature() and WORKFLOW_GUIDE documen
     const stop: std.atomic.Value(bool) = .init(false);
 
     const dotted_keys = [_][]const u8{
+        "agent.summarize",
         "agent.orchestrator",
         "agent.oracle",
         "agent.status",
