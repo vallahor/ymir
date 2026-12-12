@@ -8513,3 +8513,224 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     try r.go("while true then end", r.opts());
     try testing.expect(r.result.failed);
 }
+
+test "codemode read: lines ranges accept single and multiple ranges and keep offset/limit" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "lines.txt",
+        .data = "one\ntwo\nthree\nfour\nfive\nsix\n",
+    });
+
+    const single_want =
+        "path: lines.txt\nlines: 2-4 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  2\ttwo\n  3\tthree\n  4\tfour\n";
+    try tree.expect_text(single_want, "text(read{path='lines.txt', lines={2, 4}})");
+    try tree.expect_text(
+        "lines.txt|2|4|6|3|two|four",
+        "local r=read{path='lines.txt', lines={2, 4}}; " ++
+            "text(r.path..'|'..r.first..'|'..r.last..'|'..r.total..'|'.." ++
+            "#r.lines..'|'..r.lines[1]..'|'..r.lines[3])",
+    );
+
+    const multi_want =
+        "path: lines.txt\nlines: 1-2, 5-6 of 6\ntext[4\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\ttwo\n  5\tfive\n  6\tsix\n";
+    try tree.expect_text(multi_want, "text(read{path='lines.txt', lines={{1, 2}, {5, 6}}})");
+    try tree.expect_text(
+        "lines.txt|6|2|1|2|5|6|one|six",
+        "local r=read{path='lines.txt', lines={{1, 2}, {5, 6}}}; " ++
+            "local e1, e2 = r.entries[1], r.entries[2]; " ++
+            "text(r.path..'|'..r.total..'|'..#r.entries..'|'..e1.first..'|'..e1.last.." ++
+            "'|'..e2.first..'|'..e2.last..'|'..e1.lines[1]..'|'..e2.lines[2])",
+    );
+
+    // Clamp at EOF and past EOF
+    try tree.expect_text(
+        "path: lines.txt\nlines: 5-6 of 6\ntext[2\t]{line\ttext:raw}:\n  5\tfive\n  6\tsix\n",
+        "text(read{path='lines.txt', lines={5, 20}})",
+    );
+    try tree.expect_text(
+        "path: lines.txt\nlines: none of 6\n",
+        "text(read{path='lines.txt', lines={10, 20}})",
+    );
+
+    // Existing lines=true and offset/limit still work
+    try tree.expect_text(
+        "6|one|six",
+        "local r=read{path='lines.txt', lines=true}; " ++
+            "text(#r.lines..'|'..r.lines[1]..'|'..r.lines[6])",
+    );
+    try tree.expect_text(single_want, "text(read{path='lines.txt', offset=2, limit=3})");
+
+    // Invalid ranges fail cleanly
+    for ([_][]const u8{
+        "read{path='lines.txt', lines={}}",
+        "read{path='lines.txt', lines={0, 2}}",
+        "read{path='lines.txt', lines={5, 2}}",
+        "read{path='lines.txt', lines={2}}",
+        "read{path='lines.txt', lines={{1, 2}, {4, 3}}}",
+        "read{path='lines.txt', lines={1, 2}, offset=1}",
+        "read{path='lines.txt', lines={1, 2}, limit=3}",
+    }) |bad| {
+        const res = try tree.run(bad);
+        try testing.expect(res.is_error);
+    }
+}
+
+test "codemode grep: patterns groups hits by pattern and shares path, glob, and context" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "a.txt",
+        .data = "head line\nalpha x\nmid line\nbeta y\ntail line\n",
+    });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "b.zig",
+        .data = "alpha z\ngamma w\n",
+    });
+
+    // Multi-pattern sharing path and glob, grouped by pattern, including 0-hit pattern
+    const res = try tree.run(
+        "text(grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'})",
+    );
+    try testing.expect(!res.is_error);
+    const alpha_pos = std.mem.find(u8, res.text, "summary: 2 occurrences of alpha in 2 files");
+    const beta_pos = std.mem.find(u8, res.text, "summary: 1 occurrence of beta in 1 file");
+    const omega_pos = std.mem.find(u8, res.text, "summary: 0 occurrences of omega in 0 files");
+    try testing.expect(alpha_pos != null);
+    try testing.expect(beta_pos != null);
+    try testing.expect(omega_pos != null);
+    try testing.expect(alpha_pos.? < beta_pos.?);
+    try testing.expect(beta_pos.? < omega_pos.?);
+    try testing.expect(std.mem.find(u8, res.text, "b.zig") == null);
+
+    // Structured groups, combined paths, and qid pipe into read
+    try tree.expect_text(
+        "3|alpha|2|beta|1|omega|0|3",
+        "local r=grep{patterns={'alpha', 'beta', 'omega'}, path='.', glob='*.txt'}; " ++
+            "text(#r.groups..'|'..r.groups[1].pattern..'|'..r.groups[1].total..'|'.." ++
+            "r.groups[2].pattern..'|'..r.groups[2].total..'|'.." ++
+            "r.groups[3].pattern..'|'..r.groups[3].total..'|'..r.total)",
+    );
+
+    // Shared context=1 renders surrounding lines grouped by pattern
+    const ctx_res = try tree.run(
+        "text(grep{patterns={'alpha', 'beta'}, path='a.txt', context=1})",
+    );
+    try testing.expect(!ctx_res.is_error);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "head line") != null);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "mid line") != null);
+    try testing.expect(std.mem.find(u8, ctx_res.text, "tail line") != null);
+
+    // Invalid combinations reject cleanly
+    for ([_][]const u8{
+        "grep{patterns={}, path='.'}",
+        "grep{patterns={''}, path='.'}",
+        "grep{patterns={123}, path='.'}",
+        "grep{pattern='alpha', patterns={'beta'}, path='.'}",
+    }) |bad| {
+        const fail = try tree.run(bad);
+        try testing.expect(fail.is_error);
+    }
+}
+
+test "codemode write: append adds to EOF and creates a missing file" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "first\n" });
+
+    // Append to existing file
+    const r1 = try tree.run("text(write{path='notes.txt', append='second\\n'})");
+    try testing.expect(!r1.is_error);
+    try testing.expect(std.mem.find(u8, r1.text, "Appended notes.txt") != null);
+    try tree.expect_text("first\nsecond\n", "text(read{path='notes.txt', whole=true})");
+
+    // Append creates missing file (and parent folders)
+    const r2 = try tree.run("text(write{path='sub/new.txt', append='hello\\n'})");
+    try testing.expect(!r2.is_error);
+    try testing.expect(std.mem.find(u8, r2.text, "Created sub/new.txt") != null);
+    try tree.expect_text("hello\n", "text(read{path='sub/new.txt', whole=true})");
+
+    // Structured write with append produces patch and revert works
+    const r3 = try tree.run(
+        "local w=write({path='notes.txt', append='third\\n'},{structured=true}); " ++
+            "w:revert(); text(read{path='notes.txt', whole=true})",
+    );
+    try testing.expect(!r3.is_error);
+    try testing.expect(std.mem.startsWith(u8, r3.text, "first\nsecond\n"));
+
+    // Invalid combinations fail cleanly
+    for ([_][]const u8{
+        "write{path='notes.txt'}",
+        "write{path='notes.txt', content='a', append='b'}",
+        "write{path='notes.txt', append=123}",
+    }) |bad| {
+        const fail = try tree.run(bad);
+        try testing.expect(fail.is_error);
+    }
+}
+
+test "codemode resume: edit=K patches the K-th edit item directly and hint shows this form" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "code.txt",
+        .data = "alpha = 1\nbeta = 2\ngamma = 3\n",
+    });
+
+    // Pad the trailing comment past RESUME_MIN_REST so the failed edit run is kept.
+    const xs: [1060]u8 = @splat('x');
+    const pad = " -- " ++ xs ++ "\n";
+    const batch_script =
+        "local tag = 'kept'\n" ++
+        "edit{path='code.txt', edits={\n" ++
+        "  {old=[=[alpha = 1]=], new=[=[alpha = 10]=]},\n" ++
+        "  {old=[=[beta = 999]=], new=[=[beta = 20]=]},\n" ++
+        "}}\n" ++
+        "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
+        pad;
+
+    const failed = try tree.run(batch_script);
+    try testing.expect(failed.is_error);
+    try expect_has(
+        failed.text,
+        "resume{run=\"r1\", edit=2, old=[[<fixed old>]], new=[[<fixed new>]]}",
+    );
+
+    // Out-of-range edit=K is refused and keeps the run.
+    const oob = try tree.run("resume{run=\"r1\", edit=5, old=\"beta = 2\"}");
+    try testing.expect(oob.is_error);
+    try expect_has(oob.text, "edit=5");
+
+    // Patch edit 2 with new containing ]=] (no Lua long-bracket collision).
+    const resumed = try tree.run(
+        "resume{run=\"r1\", edit=2, old=\"beta = 2\", new=\"beta = 20 -- ]=] ok\"}",
+    );
+    try testing.expect(!resumed.is_error);
+    try expect_has(resumed.text, "kept|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 3\n");
+
+    // Patching only old keeps the original new intact, and single-edit call hints edit=1.
+    const single_script =
+        "local tag = 'one'\n" ++
+        "edit{path='code.txt', old=[=[gamma = 999]=], new=[=[gamma = 30]=]}\n" ++
+        "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
+        pad;
+    const failed2 = try tree.run(single_script);
+    try testing.expect(failed2.is_error);
+    try expect_has(
+        failed2.text,
+        "resume{run=\"r2\", edit=1, old=[[<fixed old>]], new=[[<fixed new>]]}",
+    );
+    const resumed2 = try tree.run("resume{run=\"r2\", edit=1, old=\"gamma = 3\"}");
+    try testing.expect(!resumed2.is_error);
+    try expect_has(resumed2.text, "one|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 30\n");
+}

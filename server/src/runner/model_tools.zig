@@ -97,8 +97,8 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
         .name = "write",
         .description = "Create or overwrite a file with the whole content.",
         .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
-            "ing\"},\"content\":{\"type\":\"string\"}},\"required\":[\"pa" ++
-            "th\",\"content\"]}",
+            "ing\"},\"content\":{\"type\":\"string\"},\"append\":{\"type\"" ++
+            ":\"string\"}},\"required\":[\"path\"]}",
     },
     // The default outcome pieces have near and staged.
     .edit = EDIT[1][1],

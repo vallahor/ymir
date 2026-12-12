@@ -34,6 +34,8 @@ pub const DEFAULT_MAX_CONTENT: u32 = 100;
 pub const DEFAULT_MAX_FILES: u32 = 250;
 /// Maximum context lines before/after each content hit.
 pub const CONTEXT_MAX: u32 = 10;
+/// Maximum patterns in a single `grep{patterns={...}}` call.
+pub const PATTERNS_MAX: usize = 32;
 /// Maximum file size scanned during content grep (4 MiB).
 pub const FILE_BYTES_MAX: usize = 4 << 20;
 /// Maximum bytes probed for binary NUL detection.
@@ -78,8 +80,8 @@ pub const CaseMode = enum {
 /// The fields of a grep{} request in the order an error lists them: the names of `RequestField`
 /// without the call options.
 pub const REQUEST_FIELDS = [_][]const u8{
-    "pattern", "path",  "glob", "ext",   "regex",   "case",
-    "count",   "depth", "max",  "limit", "context",
+    "pattern", "patterns", "path",  "glob", "ext",   "regex",
+    "case",    "count",    "depth", "max",  "limit", "context",
 };
 
 comptime {
@@ -89,6 +91,7 @@ comptime {
 
 const RequestField = enum {
     pattern,
+    patterns,
     path,
     glob,
     ext,
@@ -117,6 +120,7 @@ pub const GrepError = Allocator.Error || error{
 /// Typed request for unified `grep{}` (content search, file finding and listing).
 pub const GrepRequest = struct {
     pattern: ?[]const u8 = null,
+    patterns: []const []const u8 = &.{},
     path: []const u8 = "",
     glob: ?[]const u8 = null,
     ext: ?[]const u8 = null,
@@ -129,6 +133,7 @@ pub const GrepRequest = struct {
 
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
+        if (self.patterns.len > 0) return if (self.count) .count else .content;
         const pat = self.pattern orelse return .files;
         if (pat.len == 0) return .files;
         return if (self.count) .count else .content;
@@ -197,6 +202,16 @@ pub const Rows = union(GrepMode) {
     }
 };
 
+/// One pattern's slice inside a multi-pattern `grep{patterns={...}}` result.
+pub const PatternGroup = struct {
+    pattern: []const u8,
+    rows: Rows,
+    unique_paths: []const []const u8,
+    total: u32,
+    truncated: bool,
+    text: []const u8,
+};
+
 /// Structured result of a unified `grep{}` call.
 pub const GrepResult = struct {
     mode: GrepMode,
@@ -205,6 +220,7 @@ pub const GrepResult = struct {
     total: u32,
     truncated: bool,
     text: []const u8,
+    groups: []const PatternGroup = &.{},
 
     /// Registers `unique_paths` and summary text into `VirtualHandleStore` as `qid`.
     pub fn register_handle(
@@ -238,11 +254,11 @@ pub fn parse_request_json(arena: Allocator, raw_json: []const u8) GrepError!Grep
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidRequest,
     };
-    return parse_request_value(parsed);
+    return parse_request_value(arena, parsed);
 }
 
 /// Parses a `GrepRequest` from a decoded `std.json.Value` object.
-pub fn parse_request_value(val: JsonValue) GrepError!GrepRequest {
+pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepRequest {
     if (val != .object) return error.InvalidRequest;
     var req: GrepRequest = .{};
     var it = val.object.iterator();
@@ -256,6 +272,17 @@ pub fn parse_request_value(val: JsonValue) GrepError!GrepRequest {
             .pattern => {
                 if (v != .string) return error.InvalidRequest;
                 req.pattern = v.string;
+            },
+            .patterns => {
+                if (v != .array) return error.InvalidRequest;
+                const items = v.array.items;
+                if (items.len == 0 or items.len > PATTERNS_MAX) return error.InvalidRequest;
+                const list = try arena.alloc([]const u8, items.len);
+                for (items, 0..) |item, idx| {
+                    if (item != .string or item.string.len == 0) return error.InvalidRequest;
+                    list[idx] = item.string;
+                }
+                req.patterns = list;
             },
             .path => {
                 if (v != .string) return error.InvalidRequest;
@@ -292,6 +319,9 @@ pub fn parse_request_value(val: JsonValue) GrepError!GrepRequest {
             },
             .expect, .always => {},
         }
+    }
+    if (req.patterns.len > 0) {
+        if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;
     }
     return req;
 }
@@ -364,6 +394,11 @@ pub fn execute(
     assert(ctx.root_path.len > 0);
     try check_limits(ctx);
 
+    if (req.patterns.len > 0) {
+        if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;
+        if (req.patterns.len > PATTERNS_MAX) return error.InvalidRequest;
+        for (req.patterns) |p| if (p.len == 0) return error.InvalidRequest;
+    }
     const mode = req.resolve_mode();
     if (req.count and mode == .files) return error.InvalidRequest;
 
@@ -388,9 +423,16 @@ pub fn execute(
     const scratch_gpa = ctx.scratch_gpa orelse arena;
     var regex_cache: regex.Cache = .empty;
     defer regex_cache.deinit(scratch_gpa);
-    const ignore_case = if (req.pattern) |pat| resolve_ignore_case(req.case, pat) else false;
-    if (mode != .files and req.regex) {
-        try validate_regex(scratch_gpa, req.pattern.?, ignore_case, &regex_cache);
+    if (req.patterns.len > 0) {
+        if (req.regex) {
+            for (req.patterns) |pat| {
+                const ic = resolve_ignore_case(req.case, pat);
+                try validate_regex(scratch_gpa, pat, ic, &regex_cache);
+            }
+        }
+    } else if (mode != .files and req.regex) {
+        const ic = resolve_ignore_case(req.case, req.pattern.?);
+        try validate_regex(scratch_gpa, req.pattern.?, ic, &regex_cache);
     }
 
     const candidates = switch (opened) {
@@ -415,6 +457,22 @@ pub fn execute(
         },
     };
 
+    if (req.patterns.len > 0) {
+        return run_multi_pattern(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            candidates,
+            req,
+            mode,
+            &regex_cache,
+            max_rows,
+            out_budget,
+        );
+    }
+
+    const ignore_case = if (req.pattern) |pat| resolve_ignore_case(req.case, pat) else false;
     return switch (mode) {
         .files => try run_files_mode(arena, candidates, max_rows, out_budget),
         .content => try run_content_mode(
@@ -442,6 +500,126 @@ pub fn execute(
             max_rows,
             out_budget,
         ),
+    };
+}
+
+fn run_multi_pattern(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    req: GrepRequest,
+    mode: GrepMode,
+    regex_cache: *regex.Cache,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    assert(req.patterns.len > 0);
+    assert(mode == .content or mode == .count);
+    const groups = try arena.alloc(PatternGroup, req.patterns.len);
+    var combined_content: std.ArrayList(ContentRow) = .empty;
+    var combined_count: std.ArrayList(CountRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    var out_text: std.ArrayList(u8) = .empty;
+    var total_hits: u32 = 0;
+    var any_truncated = false;
+    const per_budget = @max(out_budget / req.patterns.len, 512);
+
+    for (req.patterns, 0..) |pat, idx| {
+        const ic = resolve_ignore_case(req.case, pat);
+        var sub_req = req;
+        sub_req.pattern = pat;
+        sub_req.patterns = &.{};
+        const matcher = try matcher_of(arena, pat, req.regex);
+        const sub = switch (mode) {
+            .content => try run_content_mode(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                sub_req,
+                matcher,
+                ic,
+                regex_cache,
+                max_rows,
+                per_budget,
+            ),
+            .count => try run_count_mode(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                matcher,
+                ic,
+                regex_cache,
+                max_rows,
+                per_budget,
+            ),
+            .files => unreachable,
+        };
+        const group_text = if (sub.total == 0)
+            try std.fmt.allocPrint(
+                arena,
+                "summary: 0 occurrences of {s} in 0 files\nshown: none\n",
+                .{pat},
+            )
+        else if (mode == .count)
+            try std.fmt.allocPrint(
+                arena,
+                "summary: {d} {s} of {s} in {d} {s}\n{s}",
+                .{
+                    sub.total,
+                    if (sub.total == 1) "occurrence" else "occurrences",
+                    pat,
+                    sub.unique_paths.len,
+                    if (sub.unique_paths.len == 1) "file" else "files",
+                    sub.text,
+                },
+            )
+        else
+            sub.text;
+
+        groups[idx] = .{
+            .pattern = pat,
+            .rows = sub.rows,
+            .unique_paths = sub.unique_paths,
+            .total = sub.total,
+            .truncated = sub.truncated,
+            .text = group_text,
+        };
+        if (idx > 0) try out_text.append(arena, '\n');
+        try out_text.appendSlice(arena, group_text);
+        total_hits +|= sub.total;
+        if (sub.truncated) any_truncated = true;
+
+        for (sub.unique_paths) |p| {
+            const seen = try seen_paths.getOrPut(arena, p);
+            if (!seen.found_existing) try unique.append(arena, p);
+        }
+        switch (sub.rows) {
+            .content => |items| try combined_content.appendSlice(arena, items),
+            .count => |items| try combined_count.appendSlice(arena, items),
+            .files => unreachable,
+        }
+    }
+
+    const rows: Rows = switch (mode) {
+        .content => .{ .content = combined_content.items },
+        .count => .{ .count = combined_count.items },
+        .files => unreachable,
+    };
+    return .{
+        .mode = mode,
+        .rows = rows,
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = any_truncated,
+        .text = out_text.items,
+        .groups = groups,
     };
 }
 
@@ -1033,6 +1211,7 @@ fn run_content_mode(
         rows.items,
         total_hits,
         unique.items.len,
+        ctx_lines,
         out_budget,
         &truncated,
     );
@@ -1545,10 +1724,14 @@ fn format_content_text(
     rows: []const ContentRow,
     total: u32,
     files: usize,
+    ctx_lines: u32,
     budget: usize,
     truncated: *bool,
 ) Allocator.Error![]const u8 {
     if (rows.len == 0) return "No matches.";
+    if (ctx_lines > 0) {
+        return format_context_text(arena, pattern, rows, total, files, budget, truncated);
+    }
     const soft_cap = budget -| HEADER_RESERVE;
     const hits = try arena.alloc(model_text.Hit, rows.len);
     var shown: usize = 0;
@@ -1578,6 +1761,76 @@ fn format_content_text(
     model_text.grep(&out.writer, pattern, total, files, hits[0..shown], shown) catch
         return error.OutOfMemory;
     return out.written();
+}
+
+fn format_context_text(
+    arena: Allocator,
+    pattern: []const u8,
+    rows: []const ContentRow,
+    total: u32,
+    files: usize,
+    budget: usize,
+    truncated: *bool,
+) Allocator.Error![]const u8 {
+    const soft_cap = budget -| HEADER_RESERVE;
+    var body: std.ArrayList(u8) = .empty;
+    var shown: usize = 0;
+    var last_path: []const u8 = "";
+    var last_line: u32 = 0;
+    for (rows) |row| {
+        var hunk: std.ArrayList(u8) = .empty;
+        const new_file = !std.mem.eql(u8, last_path, row.path);
+        if (new_file) {
+            try hunk.print(arena, "{s}:\n", .{row.path});
+            last_line = 0;
+        }
+        const first_line = if (row.before.len > 0) row.before[0].line else row.line;
+        if (!new_file and last_line > 0 and first_line > last_line + 1) {
+            try hunk.appendSlice(arena, "--\n");
+        }
+        for (row.before) |ctx| {
+            if (ctx.line <= last_line) continue;
+            try hunk.print(arena, "  {d}-{s}\n", .{ ctx.line, clip_preview(ctx.text) });
+            last_line = ctx.line;
+        }
+        if (row.line > last_line) {
+            try hunk.print(arena, "  {d}:{s}\n", .{ row.line, clip_preview(row.text) });
+            last_line = row.line;
+        }
+        for (row.after) |ctx| {
+            if (ctx.line <= last_line) continue;
+            try hunk.print(arena, "  {d}-{s}\n", .{ ctx.line, clip_preview(ctx.text) });
+            last_line = ctx.line;
+        }
+        if (shown > 0 and body.items.len + hunk.items.len > soft_cap) break;
+        try body.appendSlice(arena, hunk.items);
+        last_path = row.path;
+        shown += 1;
+    }
+    if (shown < total) truncated.* = true;
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        arena,
+        "summary: {d} {s} of {s} in {d} {s}\n",
+        .{
+            total,
+            if (total == 1) "occurrence" else "occurrences",
+            pattern,
+            files,
+            if (files == 1) "file" else "files",
+        },
+    );
+    if (shown >= total) {
+        try out.appendSlice(arena, "shown: all\n");
+    } else {
+        try out.print(
+            arena,
+            "shown: {d} of {d} matches (limit={d} shows all)\n",
+            .{ shown, total, total },
+        );
+    }
+    try out.appendSlice(arena, body.items);
+    return out.items;
 }
 
 fn format_count_text(

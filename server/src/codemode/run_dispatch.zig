@@ -356,7 +356,7 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
     switch (path) {
         .read_file => |r| try w.print("read{{path={f}}}", .{std.json.fmt(r.path, .{})}),
         .read_head => |r| try w.print(
-            "read{{path={f}, offset=1, limit={d}}}",
+            "read{{path={f}, limit={d}}}",
             .{ std.json.fmt(r.path, .{}), r.lines orelse 10 },
         ),
         .read_tail => |r| try w.print(
@@ -1069,7 +1069,7 @@ test "run_dispatch: file read fast paths (cat, head, tail, wc -l)" {
     try testing.expectEqualStrings("src/a.zig", head_n.native.read_head.path);
     try testing.expectEqual(@as(?u32, 25), head_n.native.read_head.lines);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use read{path=\"src/a.zig\", offset=1, limit=25}",
+        "hint: ran natively; next time use read{path=\"src/a.zig\", limit=25}",
         try format_native_hint(arena, head_n.native),
     );
 

@@ -3990,20 +3990,20 @@ test "prompt variant: exact_anchor changes only the old sentence" {
 test "prompt variant: scout_at_search changes only the search line" {
     try expect_prompt_variant(
         "\"scout_at_search\"",
-        "  Search: grep{pattern?, path?, glob?, regex?, limit?, context?, expand?, body?} -> " ++
-            "{rows,paths,qid,text}",
+        "  Search: grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, expand?, " ++
+            "body?} -> {rows,paths,qid,text}",
         "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-            "goes to query{}): grep{pattern?, path?, glob?, regex?, limit?, context?, " ++
-            "expand?, body?} -> {rows,paths,qid,text}",
+            "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, limit?, " ++
+            "context?, expand?, body?} -> {rows,paths,qid,text}",
     );
 }
 
 test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
     try expect_prompt_variant(
         "\"shell_pairs\"",
-        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
-        "  cat/sed/head -> read{path=\"src/a.c\",offset=10,limit=31}; " ++
+        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
             "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
             "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
             "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
