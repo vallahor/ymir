@@ -18,6 +18,10 @@ pub const Kind = enum {
     search,
     /// A read-only call with one read op directly after another read-only call with one read op.
     single_read,
+    /// A second sliced read (offset/limit or lines=) on the same <= 800-line file in one session.
+    sliced_read,
+    /// A single-file edit{path, find=...} whose matched lines were already shown by read{}.
+    old_text_edit,
     /// A subagent start with query_skip while a session scout id covers its task: the clone.
     clone,
     /// A read of a source file before the first edit whose sibling test file is not read: name it.
@@ -80,6 +84,10 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "and the result says so.",
     .single_read = "The last 2 scripts only read files. Put every read you can name in one " ++
         "script; read{paths={...}} returns each file whole up to 400 lines:",
+    .sliced_read = "These reads cut one file into parts. read{path} returns it whole up to " ++
+        "800 lines in one call; a re-read of an unchanged file returns only the new lines.",
+    .old_text_edit = "read{} already showed these lines: edit{path, lines={a,b}, " ++
+        "replace=...} names them by number, so no old text is typed or matched.",
     .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
         "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
         "without a " ++

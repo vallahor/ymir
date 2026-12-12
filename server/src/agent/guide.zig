@@ -77,6 +77,10 @@ prev_reads: std.ArrayList(ReadSpec) = .empty,
 /// The background jobs this session started, up to JOBS_MAX: a look that sees one end is the
 /// verification of its command.
 jobs: std.ArrayList(Job) = .empty,
+/// Paths that already had a sliced read (offset/limit or lines=) with total <= 800 lines.
+sliced_reads: std.ArrayList([]u8) = .empty,
+/// Line ranges shown by read{} calls in this session (for old_text_edit).
+read_ranges: std.ArrayList(ReadRange) = .empty,
 
 /// A background job of the session: its number (b1: 1) and its command.
 const Job = struct {
@@ -99,6 +103,16 @@ const ReadSpec = struct {
     fn deinit(spec: ReadSpec, gpa: Allocator) void {
         gpa.free(spec.path);
         gpa.free(spec.symbol);
+    }
+};
+const ReadRange = struct {
+    path: []u8,
+    first: u32,
+    last: u32,
+    whole: bool = false,
+
+    fn deinit(range: ReadRange, gpa: Allocator) void {
+        gpa.free(range.path);
     }
 };
 
@@ -131,6 +145,8 @@ pub const TERM_MIN = 3;
 pub const SEARCH_HITS_MIN = 3;
 /// Tests: a longer test file is read as its outline.
 pub const TEST_LINES_MAX = 400;
+/// Sliced read: files up to this many lines fit in one bare read{path} call.
+pub const SLICED_READ_LINES_MAX: u32 = 800;
 /// The most calls of one batch, test files remembered and edit{find=...} files remembered.
 pub const CALLS_MAX = 256;
 pub const TRACKED_MAX = 256;
@@ -223,6 +239,9 @@ pub fn deinit(guide: *Guide) void {
     guide.jobs.deinit(gpa);
     for (guide.prev_reads.items) |spec| spec.deinit(gpa);
     guide.prev_reads.deinit(gpa);
+    free_list(gpa, &guide.sliced_reads);
+    for (guide.read_ranges.items) |range| range.deinit(gpa);
+    guide.read_ranges.deinit(gpa);
     guide.route.deinit(gpa);
     guide.phase.deinit();
     guide.* = undefined;
@@ -236,7 +255,7 @@ fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
 
 pub fn pick(guide: *Guide, kind: Kind) bool {
     const limit: u8 = switch (kind) {
-        .search, .single_read, .clone, .tests => 1,
+        .search, .single_read, .sliced_read, .old_text_edit, .clone, .tests => 1,
         else => GUIDE_HINT_MAX,
     };
     if (guide.fired.get(kind) >= limit) return false;
@@ -523,12 +542,14 @@ fn lines(
     explored: bool,
 ) error{OutOfMemory}!Lines {
     const line = try guide.hint(arena, context, ran, explored);
+    const edits_hint = try guide.hint_edits(arena, context, ran, explored);
+    const old_text = try guide.hint_old_text_edit(arena, context, ran, explored);
     return .{
         .hint = if (line.len > 0) try arena.print(
             "{s}{s}",
             .{ PREFIX, line },
         ) else "",
-        .edits = try guide.hint_edits(arena, context, ran, explored),
+        .edits = try join(arena, edits_hint, old_text),
     };
 }
 
@@ -543,7 +564,10 @@ pub fn hint(
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
     guide.last_route_kind = null;
-    for (calls) |call| try guide.track(context, call);
+    var sliced_hit = false;
+    for (calls) |call| {
+        if (try guide.track(context, call)) sliced_hit = true;
+    }
     const route = try route_module.evaluate(guide, arena, context, calls);
     if (route.len > 0) {
         guide.clear_prev_reads();
@@ -641,6 +665,7 @@ pub fn hint(
 
     const search = try guide.hint_search(arena, context, calls, explored);
     if (search.len > 0 and guide.pick(.search)) return search;
+    if (sliced_hit and guide.pick(.sliced_read)) return TEXT.get(.sliced_read);
     if (combined_reads.len > 0 and guide.single_read_enabled and guide.pick(.single_read)) {
         return format_text(arena, "{s}\n{s}", .{ TEXT.get(.single_read), combined_reads });
     }
@@ -649,33 +674,215 @@ pub fn hint(
     return "";
 }
 
-/// State from one call: a scout result's id and scope, a test file read.
-fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
-    const tool = tool_of(call) orelse return;
+/// State from one call: a scout result's id and scope, a test file read, read ranges, and
+/// sliced reads on files <= SLICED_READ_LINES_MAX lines. Returns true if this call is a 2nd+
+/// sliced read on the same <= SLICED_READ_LINES_MAX-line file.
+fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!bool {
+    if (call.refused) return false;
+    const tool = tool_of(call) orelse return false;
     if (tool == .read) {
+        if (call.failed) return false;
         var scratch: [8192]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const args = parse(fixed.allocator(), call.args) orelse return;
+        const args = parse(fixed.allocator(), call.args) orelse return false;
         const path = relative(text_of(args, "path"), context.cwd);
-        if (!test_file(path)) return;
-        for (guide.tests_read.items) |known| if (eql(known, path)) return;
-        if (guide.tests_read.items.len >= TRACKED_MAX) return;
-        const copy = try guide.gpa.dupe(u8, path);
-        errdefer guide.gpa.free(copy);
-        try guide.tests_read.append(guide.gpa, copy);
-        return;
+        if (path.len == 0) return false;
+        if (test_file(path)) try guide.remember_test_file(path);
+        const total = read_total_lines(call.text);
+        try guide.record_read_ranges(path, args, call.text, total);
+        const is_sliced = array_of(args, "lines").len > 0 or
+            int_of(args, "offset") != null or int_of(args, "limit") != null;
+        if (is_sliced and total != null and total.? <= SLICED_READ_LINES_MAX) {
+            for (guide.sliced_reads.items) |known| {
+                if (eql(known, path)) return true;
+            }
+            if (guide.sliced_reads.items.len < TRACKED_MAX) {
+                const copy = try guide.gpa.dupe(u8, path);
+                errdefer guide.gpa.free(copy);
+                try guide.sliced_reads.append(guide.gpa, copy);
+            }
+        }
+        return false;
     }
-    if (tool != .query) return;
+    if (tool != .query) return false;
     guide.scouted = true;
-    const at = std.mem.find(u8, call.text, "Evidence s") orelse return;
+    const at = std.mem.find(u8, call.text, "Evidence s") orelse return false;
     const rest = call.text[at + "Evidence ".len ..];
-    const space = std.mem.findScalar(u8, rest, ' ') orelse return;
-    const scope_at = std.mem.find(u8, rest, "(scope: ") orelse return;
-    if (space == 0) return;
+    const space = std.mem.findScalar(u8, rest, ' ') orelse return false;
+    const scope_at = std.mem.find(u8, rest, "(scope: ") orelse return false;
+    if (space == 0) return false;
     const scope = rest[scope_at + "(scope: ".len ..];
-    const end = std.mem.findAny(u8, scope, ";)") orelse return;
+    const end = std.mem.findAny(u8, scope, ";)") orelse return false;
     try guide.set(&guide.scout_id, rest[0..space]);
     try guide.set(&guide.scope, scope[0..end]);
+    return false;
+}
+
+fn remember_test_file(guide: *Guide, path: []const u8) error{OutOfMemory}!void {
+    for (guide.tests_read.items) |known| if (eql(known, path)) return;
+    if (guide.tests_read.items.len >= TRACKED_MAX) return;
+    const copy = try guide.gpa.dupe(u8, path);
+    errdefer guide.gpa.free(copy);
+    try guide.tests_read.append(guide.gpa, copy);
+}
+
+fn add_read_range(
+    guide: *Guide,
+    path: []const u8,
+    first: u32,
+    last: u32,
+    whole: bool,
+) error{OutOfMemory}!void {
+    if (first == 0 or last < first or guide.read_ranges.items.len >= TRACKED_MAX) return;
+    const copy = try guide.gpa.dupe(u8, path);
+    errdefer guide.gpa.free(copy);
+    try guide.read_ranges.append(guide.gpa, .{
+        .path = copy,
+        .first = first,
+        .last = last,
+        .whole = whole,
+    });
+}
+
+fn record_read_ranges(
+    guide: *Guide,
+    path: []const u8,
+    args: Value,
+    text: []const u8,
+    total: ?u32,
+) error{OutOfMemory}!void {
+    if (try guide.record_ranges_from_text(path, text, total)) return;
+    const arr = array_of(args, "lines");
+    if (arr.len > 0) {
+        if (arr.len == 2) {
+            if (json_u32(arr[0])) |a| {
+                if (json_u32(arr[1])) |b| {
+                    if (b >= a) {
+                        try guide.add_read_range(path, a, b, false);
+                        return;
+                    }
+                }
+            }
+        }
+        var added = false;
+        for (arr) |item| {
+            if (item != .array or item.array.items.len != 2) continue;
+            const a = json_u32(item.array.items[0]) orelse continue;
+            const b = json_u32(item.array.items[1]) orelse continue;
+            if (b < a) continue;
+            try guide.add_read_range(path, a, b, false);
+            added = true;
+        }
+        if (added) return;
+    }
+    const off = int_of(args, "offset");
+    const lim = int_of(args, "limit");
+    if (off != null or lim != null) {
+        const first = off orelse 1;
+        const last = if (lim) |l| first +| l -| 1 else (total orelse std.math.maxInt(u32));
+        try guide.add_read_range(path, first, last, false);
+        return;
+    }
+    if (text_of(args, "symbol").len > 0 or bool_of(args, "outline")) return;
+    try guide.add_read_range(path, 1, total orelse std.math.maxInt(u32), true);
+}
+
+fn record_ranges_from_text(
+    guide: *Guide,
+    path: []const u8,
+    text: []const u8,
+    total: ?u32,
+) error{OutOfMemory}!bool {
+    const header = lines_header(text) orelse return false;
+    const body = if (std.mem.find(u8, header, " of ")) |at| header[0..at] else header;
+    var added = false;
+    var parts = std.mem.splitScalar(u8, body, ',');
+    while (parts.next()) |raw| {
+        const part = std.mem.trim(u8, raw, " \t");
+        const dash = std.mem.findScalar(u8, part, '-') orelse continue;
+        const a = std.fmt.parseInt(u32, part[0..dash], 10) catch continue;
+        const b = std.fmt.parseInt(u32, part[dash + 1 ..], 10) catch continue;
+        if (a == 0 or b < a) continue;
+        const whole = a == 1 and total != null and b >= total.?;
+        try guide.add_read_range(path, a, b, whole);
+        added = true;
+    }
+    return added;
+}
+
+fn lines_header(text: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var seen: usize = 0;
+    while (it.next()) |line| : (seen += 1) {
+        if (seen >= 4) break;
+        if (std.mem.startsWith(u8, line, "lines: ")) return line["lines: ".len..];
+    }
+    return null;
+}
+
+fn read_total_lines(text: []const u8) ?u32 {
+    if (lines_header(text)) |header| {
+        if (std.mem.find(u8, header, " of ")) |at| {
+            const tail = std.mem.trim(u8, header[at + " of ".len ..], " \t\r");
+            var end: usize = 0;
+            while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+            if (end > 0) return std.fmt.parseInt(u32, tail[0..end], 10) catch null;
+        }
+    }
+    if (std.mem.find(u8, text, "\"total\":")) |at| {
+        const tail = std.mem.trimStart(u8, text[at + "\"total\":".len ..], " \t");
+        var end: usize = 0;
+        while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+        if (end > 0) return std.fmt.parseInt(u32, tail[0..end], 10) catch null;
+    }
+    return null;
+}
+
+fn edit_matched_line(text: []const u8) ?u32 {
+    const marker = "(line ";
+    const at = std.mem.find(u8, text, marker) orelse return null;
+    const tail = text[at + marker.len ..];
+    var end: usize = 0;
+    while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+    if (end == 0) return null;
+    return std.fmt.parseInt(u32, tail[0..end], 10) catch null;
+}
+
+fn read_covers(guide: *const Guide, path: []const u8, line_num: ?u32) bool {
+    for (guide.read_ranges.items) |range| {
+        if (!eql(range.path, path)) continue;
+        if (line_num) |n| {
+            if (range.first <= n and n <= range.last) return true;
+        } else if (range.whole) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hint_old_text_edit(
+    guide: *Guide,
+    arena: Allocator,
+    context: Context,
+    calls: []const Call,
+    explored: bool,
+) error{OutOfMemory}![]const u8 {
+    if (guide.failed or explored or guide.fired.get(.old_text_edit) >= 1) return "";
+    for (calls) |call| {
+        if (call.refused or call.failed or tool_of(call) != .edit) continue;
+        const args = parse(arena, call.args) orelse continue;
+        const path = relative(text_of(args, "path"), context.cwd);
+        if (path.len == 0) continue;
+        if (text_of(args, "glob").len > 0 or
+            array_of(args, "paths").len > 0 or
+            text_of(args, "qid").len > 0) continue;
+        if (text_of(args, "find").len == 0) continue;
+        if (!guide.read_covers(path, edit_matched_line(call.text))) continue;
+        if (guide.pick(.old_text_edit)) {
+            return arena.print("{s}{s}", .{ PREFIX, TEXT.get(.old_text_edit) });
+        }
+    }
+    return "";
 }
 
 /// Search: the batch's literal greps (at most 2) whose hits need reading, when the batch
@@ -848,17 +1055,21 @@ pub fn hint_edits(
             const list = array_of(args, "edits");
             if (list.len > 0) {
                 for (list) |item| {
+                    const old_s = text_of(item, "old");
+                    const new_s = text_of(item, "new");
                     try edits.append(arena, .{
                         .path = path,
-                        .old = text_of(item, "old"),
-                        .new = text_of(item, "new"),
+                        .old = if (old_s.len > 0) old_s else text_of(item, "find"),
+                        .new = if (new_s.len > 0) new_s else text_of(item, "with"),
                     });
                 }
             } else {
+                const old_s = text_of(args, "old");
+                const new_s = text_of(args, "new");
                 try edits.append(arena, .{
                     .path = path,
-                    .old = text_of(args, "old"),
-                    .new = text_of(args, "new"),
+                    .old = if (old_s.len > 0) old_s else text_of(args, "find"),
+                    .new = if (new_s.len > 0) new_s else text_of(args, "with"),
                 });
             }
         }
@@ -1974,7 +2185,7 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
     other.args = "{\"pattern\":\"retry\",\"expand\":\"definition\"}";
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{other}, false));
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, true));
-    try guide.track(ctx, .{ .name = "query" });
+    _ = try guide.track(ctx, .{ .name = "query" });
     try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, false));
 }
 

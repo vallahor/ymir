@@ -2063,6 +2063,126 @@ test "guide single_read: fires once per session after two read-only scripts with
     }
 }
 
+test "guide sliced_read: fires once per session on 2nd sliced read of <=800-line file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{ .io = testing.io };
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const small_1: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/small.zig\",\"offset\":1,\"limit\":80}",
+        .text = "path: src/small.zig\nlines: 1-80 of 300\n",
+    };
+    const large_1: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/large.zig\",\"lines\":[1,100]}",
+        .text = "path: src/large.zig\nlines: 1-100 of 950\n",
+    };
+    const large_2: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/large.zig\",\"lines\":[101,200]}",
+        .text = "path: src/large.zig\nlines: 101-200 of 950\n",
+    };
+    const small_2: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/small.zig\",\"lines\":[81,160]}",
+        .text = "path: src/small.zig\nlines: 81-160 of 300\n",
+    };
+    const small_3: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/small.zig\",\"lines\":[161,240]}",
+        .text = "path: src/small.zig\nlines: 161-240 of 300\n",
+    };
+
+    const want = TEXT.get(.sliced_read);
+    const r1 = try guide.turn(arena, context, &.{script_of(&.{small_1})}, false);
+    try testing.expect(std.mem.find(u8, r1, want) == null);
+    // Files over 800 lines never trigger sliced_read.
+    const r_l1 = try guide.turn(arena, context, &.{script_of(&.{large_1})}, false);
+    try testing.expect(std.mem.find(u8, r_l1, want) == null);
+    const r_l2 = try guide.turn(arena, context, &.{script_of(&.{large_2})}, false);
+    try testing.expect(std.mem.find(u8, r_l2, want) == null);
+    // Second sliced read on the same <=800-line file fires.
+    const fired = try guide.turn(arena, context, &.{script_of(&.{small_2})}, false);
+    try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), fired);
+    // At most once per session.
+    const third = try guide.turn(arena, context, &.{script_of(&.{small_3})}, false);
+    try testing.expect(std.mem.find(u8, third, want) == null);
+}
+
+test "guide old_text_edit: fires once per session on single-file find edit inside read range" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{ .io = testing.io };
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const want = TEXT.get(.old_text_edit);
+    // Never-read file does not fire.
+    const unread_edit: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/unread.zig\",\"find\":\"a\",\"with\":\"b\"}",
+        .text = "1 replacements in 1 files\nsrc/unread.zig: 1 (line 5: b)",
+    };
+    const out0 = try guide.turn(arena, context, &.{script_of(&.{unread_edit})}, false);
+    try testing.expect(std.mem.find(u8, out0, want) == null);
+
+    // Read lines 10-30 of src/a.zig.
+    const read_a: Call = .{
+        .name = "read",
+        .args = "{\"path\":\"src/a.zig\",\"lines\":[10,30]}",
+        .text = "path: src/a.zig\nlines: 10-30 of 100\n",
+    };
+    _ = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
+
+    // Edit outside the read range (line 50) does not fire.
+    const outside_edit: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.zig\",\"find\":\"x\",\"with\":\"y\"}",
+        .text = "1 replacements in 1 files\nsrc/a.zig: 1 (line 50: y)",
+    };
+    const out1 = try guide.turn(arena, context, &.{script_of(&.{outside_edit})}, false);
+    try testing.expect(std.mem.find(u8, out1, want) == null);
+
+    // Positional edit inside range does not fire.
+    const pos_edit: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.zig\",\"lines\":[15,16],\"replace\":\"z\"}",
+        .text = "edited src/a.zig",
+    };
+    const out2 = try guide.turn(arena, context, &.{script_of(&.{pos_edit})}, false);
+    try testing.expect(std.mem.find(u8, out2, want) == null);
+
+    // Multi-file glob edit does not fire.
+    const glob_edit: Call = .{
+        .name = "edit",
+        .args = "{\"glob\":\"src/*.zig\",\"path\":\"src/a.zig\",\"find\":\"x\",\"with\":\"y\"}",
+        .text = "1 replacements in 1 files\nsrc/a.zig: 1 (line 20: y)",
+    };
+    const out3 = try guide.turn(arena, context, &.{script_of(&.{glob_edit})}, false);
+    try testing.expect(std.mem.find(u8, out3, want) == null);
+
+    // Single-file find edit inside read range (line 20) fires.
+    const inside_edit: Call = .{
+        .name = "edit",
+        .args = "{\"path\":\"src/a.zig\",\"find\":\"x\",\"with\":\"y\"}",
+        .text = "1 replacements in 1 files\nsrc/a.zig: 1 (line 20: y)",
+    };
+    const fired = try guide.turn(arena, context, &.{script_of(&.{inside_edit})}, false);
+    const want_line = try arena.print("{s}{s}", .{ PREFIX, want });
+    try testing.expect(std.mem.find(u8, fired, want_line) != null);
+
+    // At most once per session.
+    const second = try guide.turn(arena, context, &.{script_of(&.{inside_edit})}, false);
+    try testing.expect(std.mem.find(u8, second, want) == null);
+}
+
 test "guide TR-7: read-only or outside-cwd bash after another writer gives no changed line" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

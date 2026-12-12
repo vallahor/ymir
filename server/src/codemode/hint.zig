@@ -1368,8 +1368,8 @@ test "codemode hint: a boolean joined to text" {
         "local ok = check{paths={'a'}}\ntext('x: ' .. ok)",
         "[string \"codemode\"]:2: attempt to concatenate a boolean value (local 'ok')",
         &.{},
-        "a boolean cannot join text: tostring(v) does; a call that returns ok first (local ok, " ++
-            "out = check{...}, pcall) gives the text second.",
+        "a boolean joins text with .. (\"ok=\" .. ok); this error means a nil: a call that " ++
+            "returns ok first (local ok, out = check{...}) gives the text second.",
     );
 }
 
