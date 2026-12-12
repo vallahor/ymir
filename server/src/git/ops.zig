@@ -107,18 +107,19 @@ pub const Verb = enum {
                 "staged",
                 "paths",
                 "names",
+                "stat",
                 "hunks",
                 "context",
             },
             .log => &.{ "dir", "base", "rev", "range", "paths", "limit", "files" },
-            .show => &.{ "dir", "spec", "rev", "path", "from" },
+            .show => &.{ "dir", "spec", "rev", "path", "from", "stat" },
             .blame => &.{ "dir", "path", "from", "to", "rev" },
             .rev_parse => &.{ "dir", "ref", "short", "verify", "abbrev_ref", "top_level" },
             .branches => &.{ "dir", "all", "remotes", "limit" },
             .tags => &.{ "dir", "pattern", "limit" },
             .stashes => &.{ "dir", "limit" },
             .add => &.{ "dir", "paths", "all", "update", "intent_to_add" },
-            .commit => &.{ "dir", "message", "all", "amend", "allow_empty", "paths" },
+            .commit => &.{ "dir", "message", "all", "amend", "allow_empty", "no_edit", "paths" },
             .cherry_pick => &.{ "dir", "rev", "revs", "mode", "no_commit" },
             .merge => &.{ "dir", "ref", "mode", "message" },
             .rebase => &.{ "dir", "onto", "mode", "autostash" },
@@ -160,14 +161,14 @@ pub const Verb = enum {
                 " branch, head, upstream, ahead, behind, clean," ++
                 " items={{code, path}}, stdout, stderr, text}",
             .diff => "git.diff{dir?, base?, rev?, range?, staged?, paths?," ++
-                " names?, hunks?, context?} -> {ok, exit, action," ++
+                " names?, stat?, hunks?, context?} -> {ok, exit, action," ++
                 " files, add, del, items, hunks?, stdout, stderr," ++
                 " text}",
             .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
                 " files?} -> {ok, exit, action, commits={{hash," ++
                 " subject, files?}}, more, stdout, stderr, text}",
             .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?," ++
-                " from?} -> {ok, exit, action, rev?, path?, stdout," ++
+                " from?, stat?} -> {ok, exit, action, rev?, path?, stdout," ++
                 " stderr, text}",
             .blame => "git.blame{dir?, path, from?, to?, rev?} -> {ok," ++
                 " exit, action, path, items={{line, last, commit," ++
@@ -188,8 +189,8 @@ pub const Verb = enum {
             .add => "git.add{dir?, paths?, all?, update?, intent_to_add?} " ++
                 "-> {ok, exit, action, changed, stdout, stderr," ++
                 " text}",
-            .commit => "git.commit{dir?, message, all?, amend?, allow_empty?," ++
-                " paths?} -> {ok, exit, action, sha, branch, changed," ++
+            .commit => "git.commit{dir?, message?, all?, amend?, allow_empty?," ++
+                " no_edit?, paths?} -> {ok, exit, action, sha, branch, changed," ++
                 " stdout, stderr, text}",
             .cherry_pick => "git.cherry_pick{dir?, rev?|revs?, mode?=\"pick\"|" ++
                 "\"abort\"|\"continue\"|\"skip\", no_commit?} -> " ++
@@ -756,6 +757,8 @@ pub const Input = struct {
     // Flags
     staged: bool = false,
     worktree: bool = false,
+    stat: bool = false,
+    names_only: bool = false,
     hunks: bool = false,
     files: bool = false,
     short: bool = false,
@@ -768,6 +771,7 @@ pub const Input = struct {
     intent_to_add: bool = false,
     amend: bool = false,
     allow_empty: bool = false,
+    no_edit: bool = false,
     no_commit: bool = false,
     autostash: bool = false,
     create: bool = false,
@@ -978,6 +982,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     return .{ .err = w };
             }
             const ctx: i64 = std.math.clamp(in.context orelse 3, 0, 20);
+            const names_only = in.names_only and !in.hunks;
             if (in.rev.len > 0) {
                 try argv.appendSlice(arena, &.{
                     "show",
@@ -985,7 +990,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     "--no-color",
                     "--no-ext-diff",
                     "--no-textconv",
-                    "--numstat",
+                    if (names_only) "--name-only" else "--numstat",
                 });
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
@@ -1000,7 +1005,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     "--no-textconv",
                 });
                 if (in.staged) try argv.append(arena, "--cached");
-                try argv.append(arena, "--numstat");
+                try argv.append(arena, if (names_only) "--name-only" else "--numstat");
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
                     try arena.print("-U{d}", .{ctx}),
@@ -1085,6 +1090,9 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
+            });
+            if (in.stat) try argv.append(arena, "--stat");
+            try argv.appendSlice(arena, &.{
                 target_spec,
                 "--",
             });
@@ -1260,9 +1268,9 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
         },
 
         .commit => {
-            if (in.message.len == 0 and !in.amend) {
+            if (in.message.len == 0 and !in.amend and !in.no_edit) {
                 return .{ .err = "Error: git.commit: message is required (unless " ++
-                    "amend=true).\nNext step: git.commit{message=\"Add " ++
+                    "amend=true or no_edit=true).\nNext step: git.commit{message=\"Add " ++
                     "feature\"}" };
             }
             if (std.mem.findScalar(u8, in.message, 0) != null) {
@@ -1275,7 +1283,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.allow_empty) try argv.append(arena, "--allow-empty");
             if (in.message.len > 0) {
                 try argv.appendSlice(arena, &.{ "-m", in.message });
-            } else if (in.amend) {
+            } else if (in.amend or in.no_edit) {
                 try argv.append(arena, "--no-edit");
             }
             if (in.paths.len > 0) {
@@ -2093,7 +2101,7 @@ fn populate_success(
 ) Allocator.Error!void {
     switch (plan.verb) {
         .status => try parse_status(arena, res),
-        .diff => try parse_diff(arena, in.hunks, res),
+        .diff => try parse_diff(arena, in.hunks, in.names_only and !in.hunks, res),
         .log => try parse_log(arena, plan.limit, res),
         .show => try parse_show(arena, plan.from_line, in, res),
         .blame => try parse_blame(arena, in.path, res),
@@ -2289,7 +2297,28 @@ fn parse_status(arena: Allocator, res: *OpResult) Allocator.Error!void {
     res.text = buf.items;
 }
 
-fn parse_diff(arena: Allocator, with_hunks: bool, res: *OpResult) Allocator.Error!void {
+fn parse_diff(
+    arena: Allocator,
+    with_hunks: bool,
+    names_only: bool,
+    res: *OpResult,
+) Allocator.Error!void {
+    if (names_only) {
+        var items: std.ArrayList(DiffItem) = .empty;
+        var buf: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+        while (lines.next()) |raw| {
+            const path = std.mem.trimEnd(u8, raw, "\r");
+            if (path.len == 0) continue;
+            if (items.items.len > 0) try buf.append(arena, '\n');
+            try buf.appendSlice(arena, path);
+            try items.append(arena, .{ .path = path });
+        }
+        res.files_count = @intCast(items.items.len);
+        res.items = .{ .diff = items.items };
+        res.text = buf.items;
+        return;
+    }
     var ns = res.stdout;
     var patch: []const u8 = "";
     if (with_hunks) {

@@ -32,16 +32,16 @@ pub const Context = struct {
     parent_checkout: ?[]const u8 = null,
 };
 
-/// Whether `query_skip` is refused when the task names files in the read root.
+/// Whether `query_skip` derives from named files in the read root or skips them.
 pub const SkipPolicy = enum {
-    refuse_named_source,
+    derive_named_source,
     allow_named_source,
 };
 
 pub const Options = struct {
     /// Override the checkout root used to resolve named paths; null: sender's checkout.
     root: ?[]const u8 = null,
-    skip_policy: SkipPolicy = .refuse_named_source,
+    skip_policy: SkipPolicy = .derive_named_source,
     /// When set, a missing scout/query_skip with no named paths returns the typed
     /// `input_check.InputRefusal.no_scout` refusal for this verb.
     verb: ?input_check.StartVerb = null,
@@ -107,16 +107,12 @@ pub fn prepare_with(
         if (!has_query_clones) {
             switch (options.skip_policy) {
                 .allow_named_source => return .{ .text = "" },
-                .refuse_named_source => {
+                .derive_named_source => {
                     const named = try named_paths(arena, context, task, options.root);
-                    // The task names source the receiver can read: a reason does not replace it.
-                    if (named.len != 0) return refusal(try arena.print(
-                        "query_skip refused: the task names checkout source ({s}). " ++
-                            "Send query={{{{clone=\"<qid>\"}}}}, " ++
-                            "or start with neither field to read these files",
-                        .{try scope_field(arena, named)},
-                    ));
-                    return .{ .text = "" };
+                    if (named.len == 0) return .{ .text = "" };
+                    // The task names checkout source: ignore query_skip and derive the query.
+                    const nr = try named_recipe(arena, named);
+                    try combined_items.appendSlice(arena, nr.array.items);
                 },
             }
         }
@@ -127,7 +123,7 @@ pub fn prepare_with(
             return refusal("scout must contain 1..4 scoped objects");
         }
         try combined_items.appendSlice(arena, sv.array.items);
-    } else if (!has_query_clones) {
+    } else if (!has_query_clones and combined_items.items.len == 0) {
         const named = try named_paths(arena, context, task, options.root);
         if (named.len != 0) {
             const nr = try named_recipe(arena, named);

@@ -1530,7 +1530,14 @@ fn start_with_options(
         // The run row is the record of the first start: a repeat starts nothing.
         if (try db_module.run_get(coordinator.db, arena, request_run)) |first| {
             // The row keeps no name source: a repeat gives no rename line.
-            return started_result(arena, &first, false, args, null);
+            return started_result(
+                arena,
+                &first,
+                false,
+                args,
+                null,
+                query_note_of(args, first.scout_seed),
+            );
         }
     }
     try coordinator.may_call(arena, .start);
@@ -1692,7 +1699,7 @@ fn start_with_options(
                 .skip_policy = if (is_review or hydrated_target != null)
                     .allow_named_source
                 else
-                    .refuse_named_source,
+                    .derive_named_source,
                 .verb = start_verb,
                 .query = args.query,
             },
@@ -1900,7 +1907,22 @@ fn start_with_options(
     } else null;
     var effective_args = args;
     effective_args.query_skip = effective_query_skip;
-    return started_result(arena, &run, named.source == .fallback, effective_args, hydrated_meta);
+    return started_result(
+        arena,
+        &run,
+        named.source == .fallback,
+        effective_args,
+        hydrated_meta,
+        query_note_of(effective_args, scout_text),
+    );
+}
+
+const QueryNote = enum { explicit, skipped, derived, derived_over_skip };
+
+fn query_note_of(args: StartArgs, scout_seed: []const u8) QueryNote {
+    if (args.query != null) return .explicit;
+    if (args.query_skip != null) return if (scout_seed.len > 0) .derived_over_skip else .skipped;
+    return .derived;
 }
 
 const HydratedMeta = struct {
@@ -2813,19 +2835,23 @@ fn started_result(
     unnamed: bool,
     args: StartArgs,
     hydrated_meta: ?HydratedMeta,
+    query_note: QueryNote,
 ) Allocator.Error!Result {
     const id = run.id;
     const tree = if (run.worktree)
         try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
     else
         try arena.print("in {s}, with no worktree of its own", .{run.cwd});
-    const note = if (args.query_skip) |reason|
-        try arena.print(" Query skipped: {s}.", .{try link.quote_alloc(arena, reason)})
-    else if (args.query == null)
+    const note = switch (query_note) {
+        .explicit => "",
+        .skipped => try arena.print(
+            " Query skipped: {s}.",
+            .{try link.quote_alloc(arena, args.query_skip.?)},
+        ),
         // A start with neither field passes only with a recipe from its task's names.
-        " Query derived from the files the task names."
-    else
-        "";
+        .derived => " Query derived from the files the task names.",
+        .derived_over_skip => "\nQuery derived from the files the task names (query_skip ignored).",
+    };
     // A fallback name: one later call renames the subagent.
     const rename = if (unnamed)
         try arena.print(

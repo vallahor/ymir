@@ -337,9 +337,10 @@ pub fn ensure_print(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemor
     }
 }
 
-/// A new user request: its first changed or failed line holds the why paragraph again.
+/// A new user request: clears any prior turn's "Done when:" call and resets the why flag.
 pub fn request(guide: *Guide) void {
     guide.phase.why_sent = false;
+    guide.phase.clear_done();
 }
 
 /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
@@ -386,10 +387,14 @@ pub fn turn(
                 p.git
             else
                 true;
-            if (try shell_change_diff(&ops, arena, in_git, res.diff)) {
-                state.reset_baseline();
-                guide.mutated = false;
-                guide.failed = false;
+            switch (try shell_change_diff(&ops, arena, in_git, res.diff)) {
+                .unchanged => {},
+                .head_moved => {
+                    state.reset_baseline();
+                    guide.mutated = false;
+                    guide.failed = false;
+                },
+                .changed => try guide.set(&state.last_line, ""),
             }
             if (res.after) |after| {
                 guide.print = after;
@@ -408,10 +413,14 @@ pub fn turn(
                 if (context.cwd.len > 0) {
                     const work_tree = guide.tree(context.io, context.cwd);
                     const res = try work_tree.diff_print(guide.gpa, before);
-                    if (try shell_change_diff(&ops, arena, before.git, res.diff)) {
-                        state.reset_baseline();
-                        guide.mutated = false;
-                        guide.failed = false;
+                    switch (try shell_change_diff(&ops, arena, before.git, res.diff)) {
+                        .unchanged => {},
+                        .head_moved => {
+                            state.reset_baseline();
+                            guide.mutated = false;
+                            guide.failed = false;
+                        },
+                        .changed => try guide.set(&state.last_line, ""),
                     }
                     guide.print = res.print;
                     guide.print_stale = false;
@@ -427,7 +436,11 @@ pub fn turn(
     state.declared = declared(context);
     state.expect = guide.pieces.contains(.expect);
     state.batch_edit = false;
-    for (ops.items) |op| state.batch_edit = state.batch_edit or op.kind == .mutation;
+    var has_phase_op = false;
+    for (ops.items) |op| {
+        state.batch_edit = state.batch_edit or op.kind == .mutation;
+        if (op.kind != .other) has_phase_op = true;
+    }
     for (ops.items) |op| try state.step(arena, op);
     if (!state.mutated) state.phase = .explore;
     if (state.mutated) guide.mutated = true;
@@ -484,11 +497,22 @@ pub fn turn(
             .{ PREFIX, try state.line(arena, composite) },
         );
     }
-    // The line the last result ended with is still in the context: not again.
-    if (eql(line, state.last_line)) return join(arena, tests_line, pair.edits);
-    try guide.set(&state.last_line, line);
+    // A pure read-only batch does not repeat a `.changed` reminder already emitted.
+    if (state.phase == .changed and !has_phase_op and state.changed_notified) {
+        return join(arena, tests_line, pair.edits);
+    }
+    // The line the last result ended with is still in the context: not again (compare without WHY).
+    const dedup = line_without_why(line);
+    if (eql(dedup, state.last_line)) return join(arena, tests_line, pair.edits);
+    try guide.set(&state.last_line, dedup);
+    if (state.phase == .changed) state.changed_notified = true;
     if (std.mem.find(u8, line, phase_module.WHY) != null) state.why_sent = true;
     return join(arena, try join(arena, line, tests_line), pair.edits);
+}
+
+fn line_without_why(line: []const u8) []const u8 {
+    if (std.mem.find(u8, line, "\n" ++ phase_module.WHY)) |idx| return line[0..idx];
+    return line;
 }
 
 /// The hint text of one batch, without the phase line: its hint line and the Edits line,
@@ -512,16 +536,17 @@ pub fn hints(
     return join(arena, pair.hint, pair.edits);
 }
 
+const ShellChange = enum { unchanged, head_moved, changed };
+
 /// A file change no edit explains. In git it is a change a command made: after the last
 /// call that may make one. Outside git a build's outputs change the files too: before the
-/// first such call, so a run that passes still verifies. Returns true when a git operation
-/// moved HEAD and the verification baseline should reset.
+/// first such call, so a run that passes still verifies.
 fn shell_change_diff(
     ops: *std.ArrayList(phase_module.Op),
     arena: Allocator,
     in_git: bool,
     tree_diff: tree_print.Tree.Diff,
-) error{OutOfMemory}!bool {
+) error{OutOfMemory}!ShellChange {
     var mutated = false;
     var first_shell: ?usize = null;
     var last_shell: ?usize = null;
@@ -531,13 +556,13 @@ fn shell_change_diff(
         if (first_shell == null) first_shell = index;
         last_shell = index;
     }
-    const last = last_shell orelse return false;
+    const last = last_shell orelse return .unchanged;
     switch (tree_diff) {
-        .unchanged => return false,
-        .head_moved => return true,
+        .unchanged => return .unchanged,
+        .head_moved => return .head_moved,
         .changed => {},
     }
-    if (mutated) return false;
+    if (mutated) return .unchanged;
     const at = if (ops.items[last].gate and !ops.items[last].failed)
         last
     else if (in_git)
@@ -545,7 +570,7 @@ fn shell_change_diff(
     else
         first_shell.?;
     try ops.insert(arena, at, .{ .kind = .mutation });
-    return false;
+    return .changed;
 }
 
 const Lines = struct { hint: []const u8, edits: []const u8 };

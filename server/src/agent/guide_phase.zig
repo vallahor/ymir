@@ -140,8 +140,10 @@ pub const State = struct {
     last_path: []u8 = &.{},
     /// A pass covered every change: the next change starts a new list.
     all_verified: bool = false,
-    /// The line the last batch got: the same line is not sent again.
+    /// The line the last batch got (without the why paragraph): the same line is not sent again.
     last_line: []u8 = &.{},
+    /// The `.changed` phase line was already emitted for the current tree state.
+    changed_notified: bool = false,
     /// A line of this request already held the why paragraph: later lines leave it out.
     why_sent: bool = false,
     /// The composites' inputs: the last operation's signal, the last verification as Lua, the
@@ -208,8 +210,18 @@ pub const State = struct {
         state.all_verified = false;
         state.mutated = false;
         state.fixed = false;
+        state.changed_notified = false;
         state.phase = .explore;
         state.signal = .none;
+    }
+
+    /// Clears the stored "Done when:" call at the start of a new user request.
+    pub fn clear_done(state: *State) void {
+        const gpa = state.gpa;
+        for ([_]*[]u8{ &state.done_call, &state.done_key }) |slot| {
+            gpa.free(slot.*);
+            slot.* = &.{};
+        }
     }
 
     /// Keeps the last "Done when: <call>" of the answer's texts.
@@ -239,6 +251,7 @@ pub const State = struct {
                     state.all_verified = false;
                 }
                 state.mutated = true;
+                state.changed_notified = false;
                 state.phase = .changed;
                 if (state.fail_key.len > 0) state.fixed = true;
                 try state.set(&state.last_path, op.path);
@@ -295,6 +308,7 @@ pub const State = struct {
                     state.phase = .checked;
                 } else if (cleared) {
                     // A compile check passes again: back to the edits.
+                    state.changed_notified = false;
                     state.phase = .changed;
                 }
             },

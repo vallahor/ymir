@@ -3274,3 +3274,74 @@ test "guide: rejects null tree_before precomputed and handles stale or null prin
     try testing.expectEqual(p4.hash, g3.print.?.hash);
     try testing.expect(!g3.print_stale);
 }
+
+test "first-try: shell tree change emits once, not on read-only scripts or with stale done_call" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "init" });
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    try guide.begin(io, cwd);
+
+    // Earlier unrelated turn sets a Done when command.
+    const read_call = [_]Call{.{ .name = "read", .args = "{\"path\":\"a.txt\"}" }};
+    const read_script = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"read{}\"}",
+        .nested = &read_call,
+    }};
+    _ = try guide.turn(arena, .{
+        .io = io,
+        .cwd = cwd,
+        .answer = &.{"Done when: `zig build test_tools -Dfilter=\"verify table\"`"},
+    }, &read_script, false);
+
+    // New user request starts: stale done_call must not carry over.
+    guide.request();
+    const ctx: Context = .{ .io = io, .cwd = cwd };
+
+    // A run{} tree change such as `git merge --abort` changes the tree without moving HEAD.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "changed\n" });
+    const shell_abort = [_]Call{.{ .name = "bash", .args = "{\"command\":\"git merge --abort\"}" }};
+    const changed_msg = "Changed since the last verification: files a command changed";
+    const first = try guide.turn(arena, ctx, &shell_abort, false);
+    try testing.expect(std.mem.find(u8, first, changed_msg) != null);
+    try testing.expect(std.mem.find(u8, first, "verify table") == null);
+
+    // Later read-only scripts must NOT repeat the stale [ymir guide] note.
+    const ro1 = try guide.turn(arena, ctx, &read_script, false);
+    try testing.expectEqualStrings("", ro1);
+    const grep_call = [_]Call{.{
+        .name = "grep",
+        .args = "{\"pattern\":\"one\",\"path\":\"a.txt\"}",
+    }};
+    const ro_grep = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"grep{}\"}",
+        .nested = &grep_call,
+    }};
+    const ro2 = try guide.turn(arena, ctx, &ro_grep, false);
+    try testing.expectEqualStrings("", ro2);
+
+    // Even after another user request, a pure read-only script must NOT repeat it.
+    guide.request();
+    const ro3 = try guide.turn(arena, ctx, &read_script, false);
+    try testing.expectEqualStrings("", ro3);
+
+    // A second real tree change emits once, and subsequent read-only script stays quiet.
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "changed-again\n" });
+    const shell_two = [_]Call{.{ .name = "bash", .args = "{\"command\":\"touch c.txt\"}" }};
+    const second = try guide.turn(arena, ctx, &shell_two, false);
+    try testing.expect(std.mem.find(u8, second, changed_msg) != null);
+    const ro4 = try guide.turn(arena, ctx, &read_script, false);
+    try testing.expectEqualStrings("", ro4);
+}
