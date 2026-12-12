@@ -144,6 +144,15 @@ pub const Site = struct {
     a: NodeId,
 };
 
+/// Maximum soft-concat diagnostics retained per run.
+pub const SOFT_CONCAT_NOTES_MAX: usize = 16;
+
+/// One soft-concat (`.. nil` outside pcall) diagnostic recorded on `Eval`.
+pub const SoftConcatNote = struct {
+    num: u32,
+    line: i32,
+    message: []const u8,
+};
 /// The parts the runtime has so far (no host, futures or tool state).
 pub const Eval = struct {
     /// The run allocator (engine.zig: the arena behind the memory guard).
@@ -202,8 +211,12 @@ pub const Eval = struct {
     notes: bool = false,
     /// The note of the last type error outside pcall.
     note: origin.Note = .{},
-    /// A table whose reads the embedder watches (codemode: the result of a failed helper):
-    /// an index of it calls `on_watch` with the key. none: no watch.
+    /// Number of soft-concat (`.. nil` outside pcall) substitutions in this run (1-based).
+    soft_concat_count: u32 = 0,
+    /// Bounded diagnostic notes for soft-concat substitutions.
+    soft_concat_notes: std.ArrayList(SoftConcatNote) = .empty,
+    /// Optional embedder hook called for each soft-concat substitution.
+    on_soft_concat: ?*const fn (ev: *Eval, note: SoftConcatNote) Error!void = null,
     watch: TableId = .none,
     on_watch: ?*const fn (ev: *Eval, key: Value) void = null,
     /// s[k] for a string while the string library is its __index: called when the library has
@@ -1045,6 +1058,7 @@ fn compare_meta(ev: *Eval, a: Value, b: Value, le: bool, id: NodeId) Error!Value
 const Part = struct {
     str: ?value.Str = null,
     text: []const u8 = "",
+    taint_err: u16 = 0,
 
     fn len(p: Part) usize {
         return if (p.str) |s| s.n else p.text.len;
@@ -1055,19 +1069,65 @@ const Part = struct {
     }
 };
 
-/// A string or number, a text result's text; null: no text.
+/// A string, boolean, number, or text result's text; null: no text.
 fn concat_text(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error!?Part {
     switch (v.kind) {
-        .string => return .{ .str = value.str_of(v) },
+        .string => return .{ .str = value.str_of(v), .taint_err = v.taint_err },
+        .bool => return .{ .text = if (v.u.b) "true" else "false" },
         .int => return .{ .text = value.int_text(buf, v.u.i) },
         .float => return .{ .text = value.fmt_float(buf, v.u.f) },
         .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) {
             const s = try meta.tostring_value(ev, v);
-            return .{ .str = value.str_of(s) };
+            return .{ .str = value.str_of(s), .taint_err = s.taint_err };
         },
         else => {},
     }
     return null;
+}
+
+/// Join two resolved concat parts into the byte store, propagating any taint marker.
+fn concat_parts(ev: *Eval, x: Part, y: Part) Value {
+    const taint_err: u16 = if (x.taint_err != 0) x.taint_err else y.taint_err;
+    const n = x.len() + y.len();
+    const o = &ev.o;
+    // a text past the byte store's size gives "" (the codemode surface defines it so)
+    if (o.bytes.items.len + n > std.math.maxInt(u32)) {
+        return value.tainted_str_value(.empty, taint_err);
+    }
+    o.ensure_bytes(ev.arena, n) catch return value.tainted_str_value(.empty, taint_err);
+    // Resolved after the growth: the store may have moved.
+    const at: u32 = @intCast(o.bytes.items.len);
+    const xs = x.bytes(o);
+    const ys = y.bytes(o);
+    o.bytes.appendSliceAssumeCapacity(xs);
+    o.bytes.appendSliceAssumeCapacity(ys);
+    return value.tainted_str_value(.{ .id = @fromBackingInt(at), .n = @intCast(n) }, taint_err);
+}
+
+/// Record one soft-concat diagnostic for a nil operand outside pcall and return its `[err#N]` part.
+fn soft_concat_part(ev: *Eval, id: NodeId, is_rhs: bool, buf: *[24]u8) Error!Part {
+    ev.soft_concat_count += 1;
+    const num = ev.soft_concat_count;
+    const c = ev.cur();
+    const line = c.nodes.items(.line)[id];
+    const cn = if (is_rhs) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
+    const info = try var_info(ev, cn);
+    const msg = try ev.arena.print(
+        "soft-concat [err#{d}] at line {d}: attempted to concatenate nil{s}",
+        .{ num, line, info },
+    );
+    const note: SoftConcatNote = .{
+        .num = num,
+        .line = line,
+        .message = msg,
+    };
+    if (ev.soft_concat_notes.items.len < SOFT_CONCAT_NOTES_MAX) {
+        try ev.soft_concat_notes.append(ev.arena, note);
+    }
+    if (ev.on_soft_concat) |cb| try cb(ev, note);
+    const marker = std.fmt.bufPrint(buf, "[err#{d}]", .{num}) catch "[err#?]";
+    const taint: u16 = @intCast(@min(num, std.math.maxInt(u16)));
+    return .{ .text = marker, .taint_err = taint };
 }
 
 /// a .. b. The two texts go to the byte store at once.
@@ -1076,27 +1136,28 @@ fn concat(ev: *Eval, a: Value, b: Value, id: NodeId) Error!Value {
     var buf_b: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const x = try concat_text(ev, a, &buf_a);
     const y = try concat_text(ev, b, &buf_b);
-    if (x == null or y == null) return concat_meta(ev, a, b, x != null, id);
-    const n = x.?.len() + y.?.len();
-    const o = &ev.o;
-    // a text past the byte store's size gives "" (the codemode surface defines it so)
-    if (o.bytes.items.len + n > std.math.maxInt(u32)) return value.str_value(.empty);
-    o.ensure_bytes(ev.arena, n) catch return value.str_value(.empty);
-    // Resolved after the growth: the store may have moved.
-    const at: u32 = @intCast(o.bytes.items.len);
-    const xs = x.?.bytes(o);
-    const ys = y.?.bytes(o);
-    o.bytes.appendSliceAssumeCapacity(xs);
-    o.bytes.appendSliceAssumeCapacity(ys);
-    return value.str_value(.{ .id = @fromBackingInt(at), .n = @intCast(n) });
+    if (x == null or y == null) return concat_meta(ev, a, b, x, y, id);
+    return concat_parts(ev, x.?, y.?);
 }
 
-/// A `..` operand with no text: __concat, else the error.
-fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value {
+/// A `..` operand with no text: __concat, else soft-concat for nil outside pcall, else error.
+fn concat_meta(ev: *Eval, a: Value, b: Value, x: ?Part, y: ?Part, id: NodeId) Error!Value {
     @branchHint(.cold);
     const h = meta.bin_mm(ev, .concat, a, b);
     if (h.kind != .nil) return meta.mm_call1(ev, h, &.{ a, b });
+    if (ev.protected == 0 and
+        (x != null or a.kind == .nil) and
+        (y != null or b.kind == .nil) and
+        (a.kind == .nil or b.kind == .nil))
+    {
+        var soft_a: [24]u8 = undefined;
+        var soft_b: [24]u8 = undefined;
+        const left = x orelse try soft_concat_part(ev, id, false, &soft_a);
+        const right = y orelse try soft_concat_part(ev, id, true, &soft_b);
+        return concat_parts(ev, left, right);
+    }
     const c = ev.cur();
+    const xok = x != null;
     const culprit = if (xok) b else a;
     const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(
@@ -1107,6 +1168,49 @@ fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value
         "attempt to concatenate a {s} value{s}",
         .{ value.type_name(culprit), try var_info(ev, cn) },
     );
+}
+
+/// Recursively inspects a Lua value (strings and nested tables, bounded depth) for any
+/// string tainted by a soft-concat (`[err#N]`). Returns the first non-zero error number found.
+pub fn find_taint(o: *const value.Objects, v: Value, depth: u8) u16 {
+    if (depth > 16) return 0;
+    switch (v.kind) {
+        .string => return v.taint_err,
+        .table => {
+            const ti = @backingInt(v.u.t);
+            const s = o.tables.slice();
+            for (s.items(.arr)[ti].items) |item| {
+                const err_n = find_taint(o, item, depth + 1);
+                if (err_n != 0) return err_n;
+            }
+            const keys = s.items(.keys)[ti].items;
+            const vals = s.items(.vals)[ti].items;
+            for (keys, vals) |k, val| {
+                const ke = find_taint(o, k, depth + 1);
+                if (ke != 0) return ke;
+                const ve = find_taint(o, val, depth + 1);
+                if (ve != 0) return ve;
+            }
+            return 0;
+        },
+        else => return 0,
+    }
+}
+
+/// Refuses an effectful call if any Lua argument (including nested table keys/values)
+/// contains a string tainted by a soft-concat (`[err#N]`).
+pub fn check_tainted_args(ev: *Eval, args: []const Value) Error!void {
+    if (ev.soft_concat_count == 0) return;
+    for (args) |a| {
+        const err_n = find_taint(&ev.o, a, 0);
+        if (err_n != 0) {
+            return throw(ev, try ev.arena.print(
+                "refused: argument contains tainted soft-concat value ([err#{d}]); " ++
+                    "fix the nil concatenation before running side effects",
+                .{err_n},
+            ));
+        }
+    }
 }
 
 /// A unary operator's value; id is the unary node.

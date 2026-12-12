@@ -690,10 +690,12 @@ const Runner = struct {
     /// The mail texts the script's waits took, at most MAIL_KEPT_MAX: what the output does not
     /// show joins the result, so a script that drops a wait's result loses no message.
     mail: std.ArrayList([]const u8) = .empty,
+    /// Soft-concat (`.. nil` outside pcall) footer notes collected during this run.
+    soft_concat_notes: std.ArrayList([]const u8) = .empty,
+    soft_concat_count: u32 = 0,
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
-    /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
     /// delayed by a wait loop.
@@ -2775,9 +2777,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     try entry_helpers(ev);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
+    ev.on_soft_concat = record_soft_concat;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
-    // io and os: each effect is a tool call after its capability check (support/io.zig).
-    try io_lib.setup(ev);
     try os_lib.setup(ev);
     // Seed package.loaded with the installed tables, including io and os.
     try lua_load.setup_files(ev);
@@ -3759,12 +3760,22 @@ fn call_fields(
     return .{ .fields = fields, .form = form };
 }
 
+fn record_soft_concat(ev: *Eval, note: eval.SoftConcatNote) LuaFailure!void {
+    const runner = runner_of(ev);
+    runner.soft_concat_count = note.num;
+    if (runner.soft_concat_notes.items.len < eval.SOFT_CONCAT_NOTES_MAX) {
+        const copy = try runner.arena.dupe(u8, note.message);
+        try runner.soft_concat_notes.append(runner.arena, copy);
+    }
+}
+
 fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const index: usize = @intCast(
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
     );
     const tool = runner.tools[index];
+    if (tool.effect != .read) try eval.check_tainted_args(ev, args);
     const given = lib.arg(args, 0);
     const read = try call_fields(ev, tool.name, args, runner.helper_call);
     const fields = read.fields;
@@ -5624,6 +5635,7 @@ fn call_agent_start(ev: *Eval, payload: []const u8) LuaFailure![]const Value {
 }
 
 fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, "agent.summarize: give a table of arguments");
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
@@ -5638,6 +5650,7 @@ fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]c
 }
 
 fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const given = lib.arg(args, 0);
     if (given.kind != .table) {
         return eval.throw(ev, "agent.orchestrator: give a table of arguments");
@@ -5652,6 +5665,7 @@ fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure!
 }
 
 fn lua_agent_oracle(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
     const read = try call_fields(ev, "consult", args, false);
     const fields = read.fields;
@@ -5741,6 +5755,7 @@ fn lua_agent_status(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: subagent_module.Verb = @fromBackingInt(@intCast(vals[0].u.i));
     const given = lib.arg(args, 0);
@@ -5782,8 +5797,26 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const helper: helpers.Helper = @fromBackingInt(
-        @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
+        @as(@typeInfo(helpers.Helper).@"enum".tag_type, @intCast(
+            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
+        )),
     );
+    const is_read_helper = switch (helper) {
+        .wait,
+        .query,
+        .changes,
+        .me,
+        .parent,
+        .siblings,
+        .db,
+        .transcript,
+        .subagent_list,
+        .subagent_status,
+        .subagent_wait,
+        => true,
+        else => false,
+    };
+    if (!is_read_helper) try eval.check_tainted_args(ev, args);
     const name = @tagName(helper);
     if (helper == .plan or helper == .msg) {
         const first = lib.arg(args, 0);
@@ -8057,6 +8090,18 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
+    if (runner.soft_concat_notes.items.len > 0) {
+        var footer: std.ArrayList(u8) = .empty;
+        for (runner.soft_concat_notes.items, 0..) |note, i| {
+            if (i > 0) try footer.append(arena, '\n');
+            try footer.appendSlice(arena, note);
+        }
+        if (runner.soft_concat_count > runner.soft_concat_notes.items.len) {
+            const extra = runner.soft_concat_count - runner.soft_concat_notes.items.len;
+            try footer.print(arena, "\n... and {d} more soft-concat nil values", .{extra});
+        }
+        try part(&w, arena, "", footer.items);
+    }
     var line: u32 = 0;
     var open: u32 = 0;
     var ending: Trace.Ending = .{ .why = why_not_run(engine_end) };
@@ -10570,6 +10615,7 @@ fn append_edit_notes(
 }
 
 fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const fields = lib.arg(args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
     const runner = runner_of(ev);
@@ -11229,6 +11275,7 @@ fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Er
 }
 
 fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
     var cmd_opt: ?[]const u8 = null;
@@ -11863,6 +11910,7 @@ fn lua_credential_bindings(
 }
 
 fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
     const gpa = runner.gpa orelse ev.arena;
     const given = lib.arg(args, 0);

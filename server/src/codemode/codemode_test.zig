@@ -792,8 +792,8 @@ test "codemode: a nil field of a helper result names the field and the fields it
             .text = "r.rows is nil: r has no field 'rows'; r " ++ fields ++ "\n",
         },
         .{
-            .use = "text(\"first: \" .. r.content)",
-            .text = "attempt to concatenate a nil value (field 'content')\n" ++
+            .use = "local _ = #r.content",
+            .text = "attempt to get length of a nil value (field 'content')\n" ++
                 "r.content is nil: r has no field 'content'; r " ++ fields ++ "\n",
         },
     };
@@ -8605,18 +8605,26 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "replace // with --") != null);
 
-    // Concat of nil stays a runtime error with its field hint.
+    // Concat of nil outside pcall uses soft-concat [err#1] with a footer diagnostic;
+    // inside pcall it still raises the standard Lua error.
     try r.go(
         \\local res = read({path="a.txt"}, {structured=true})
         \\text("first: " .. res.content)
+        \\local ok, err = pcall(function() return "first: " .. res.content end)
+        \\text(ok, err)
     , r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expect(
-        std.mem.find(u8, r.result.text, "attempt to concatenate a nil value (field 'content')") !=
-            null,
-    );
-    try testing.expect(std.mem.find(u8, r.result.text, "res has no field 'content'") != null);
-
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "first: [err#1]") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "soft-concat [err#1] at line 2: attempted to concatenate nil (field 'content')",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "attempt to concatenate a nil value (field 'content')",
+    ) != null);
     // = in a condition stays a syntax error with its hint.
     try r.go("if a = 1 then end", r.opts());
     try testing.expect(r.result.failed);
@@ -9597,4 +9605,82 @@ test "codemode edit and grep: scoped read invalidation, refusal retry, and grep 
     );
     try testing.expect(!gr.is_error);
     try testing.expectEqualStrings("ok", gr.text);
+}
+
+test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, and taint guard" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "taint.txt", .data = "hello\nworld\n" });
+
+    // 1. Multi-arg text(...) formats any type cleanly and joins with spaces.
+    const r_multi = try tree.run("text('a', 42, true)");
+    try testing.expect(!r_multi.is_error);
+    try testing.expectEqualStrings("a 42 true", r_multi.text);
+
+    // 2. bool auto-converts in .. without error or taint.
+    const r_bool = try tree.run("text('flag=' .. true .. ',' .. false)");
+    try testing.expect(!r_bool.is_error);
+    try testing.expectEqualStrings("flag=true,false", r_bool.text);
+
+    // 3. .. nil outside pcall emits [err#1] + footer with line, does NOT abort script,
+    //    and preserves Lua error inside pcall.
+    const r_soft = try tree.run(
+        \\local missing = nil
+        \\local s = "val=" .. missing
+        \\text(s)
+        \\local ok, err = pcall(function() return "val=" .. nil end)
+        \\text("pcall", ok, err)
+        \\text("after")
+    );
+    try testing.expect(!r_soft.is_error);
+    try testing.expect(std.mem.find(u8, r_soft.text, "val=[err#1]") != null);
+    try testing.expect(std.mem.find(u8, r_soft.text, "pcall false ") != null);
+    try testing.expect(
+        std.mem.find(u8, r_soft.text, "attempt to concatenate a nil value") != null,
+    );
+    try testing.expect(std.mem.find(u8, r_soft.text, "after") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r_soft.text,
+        "soft-concat [err#1] at line 2: attempted to concatenate nil (local 'missing')",
+    ) != null);
+
+    // 4. Taint propagation through .. refuses write{} and edit{} while allowing text().
+    const r_write = try tree.run(
+        \\local s = "x" .. nil
+        \\local s2 = s .. "y"
+        \\text(s2)
+        \\write{path="taint.txt", content=s2}
+    );
+    try testing.expect(r_write.is_error);
+    try testing.expect(std.mem.find(u8, r_write.text, "x[err#1]y") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        r_write.text,
+        "refused: argument contains tainted soft-concat value ([err#1])",
+    ) != null);
+    var file_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "hello\nworld\n",
+        try tree.tmp.dir.readFile(io, "taint.txt", &file_buf),
+    );
+
+    const r_edit = try tree.run(
+        \\local _ = read{path="taint.txt", lines={1, 2}}
+        \\local s = "x" .. nil
+        \\local s2 = s .. "y"
+        \\edit{path="taint.txt", lines={1, 1}, replace=s2}
+    );
+    try testing.expect(r_edit.is_error);
+    try testing.expect(std.mem.find(
+        u8,
+        r_edit.text,
+        "refused: argument contains tainted soft-concat value ([err#1])",
+    ) != null);
+    try testing.expectEqualStrings(
+        "hello\nworld\n",
+        try tree.tmp.dir.readFile(io, "taint.txt", &file_buf),
+    );
 }

@@ -2094,20 +2094,39 @@ fn apply_position_edits(
         }
     }
 
-    // Apply descending (from end of file to start) via edit_match.splice.
-    var content = original;
-    var rev = splices.items.len;
-    while (rev > 0) {
-        rev -= 1;
-        const s = splices.items[rev];
-        content = try edit_match.splice(arena, content, s.start, s.end, s.replacement);
+    // Compute exact final length over the sorted, disjoint splices before allocating.
+    var final_len: usize = original.len;
+    for (splices.items) |s| {
+        final_len -= s.end - s.start;
+        final_len = std.math.add(usize, final_len, s.replacement.len) catch return fail(
+            arena,
+            "the edited {s} would be larger than {d} MiB",
+            .{ shown_path, FILE_BYTES_MAX >> 20 },
+        );
     }
-
-    if (content.len > FILE_BYTES_MAX) return fail(
+    if (final_len > FILE_BYTES_MAX) return fail(
         arena,
         "the edited {s} would be larger than {d} MiB",
         .{ shown_path, FILE_BYTES_MAX >> 20 },
     );
+
+    // Single O(N) forward pass to assemble the edited content.
+    const out_buf = try arena.alloc(u8, final_len);
+    var cursor: usize = 0;
+    var out_pos: usize = 0;
+    for (splices.items) |s| {
+        const keep = original[cursor..s.start];
+        @memcpy(out_buf[out_pos..][0..keep.len], keep);
+        out_pos += keep.len;
+        @memcpy(out_buf[out_pos..][0..s.replacement.len], s.replacement);
+        out_pos += s.replacement.len;
+        cursor = s.end;
+    }
+    const tail = original[cursor..];
+    @memcpy(out_buf[out_pos..][0..tail.len], tail);
+    out_pos += tail.len;
+    std.debug.assert(out_pos == final_len);
+    const content: []const u8 = out_buf;
     active.target.write_atomic(context.io, content) catch |err|
         return file_error(arena, shown_path, err);
     if (context.write_observer) |observer| observer.record(full, content);

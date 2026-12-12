@@ -217,11 +217,10 @@ fn lib_log(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return &.{};
 }
 
-/// The first value shown.
+/// The values shown and joined by spaces, out as one text line.
 fn lib_text(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-    try host.out(ev, .text, try host.show(ev, arg(args, 0), &buf));
+    try show_line(ev, args, .text);
     return &.{};
 }
 

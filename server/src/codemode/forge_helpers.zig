@@ -366,11 +366,15 @@ fn lua_pr_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const host = host_of(ev, f);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: PrVerb = @fromBackingInt(@intCast(vals[0].u.i));
+    const is_write = switch (verb) {
+        .get, .list, .search, .diff, .files, .checks, .comments, .review_comments => false,
+        .create, .edit, .close, .reopen, .merge, .comment, .reply, .edit_comment, .review => true,
+    };
+    if (is_write) try eval.check_tainted_args(ev, args);
     const cmd = try ev.arena.print("pr.{s}", .{verb.name()});
     const tbl = try expect_optional_table(ev, cmd, lib.arg(args, 0), verb.example());
     return dispatch_pr(ev, host, verb, tbl);
 }
-
 fn lua_issue_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const host = host_of(ev, f);
     const given = lib.arg(args, 1);
@@ -396,11 +400,15 @@ fn lua_issue_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     const host = host_of(ev, f);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: IssueVerb = @fromBackingInt(@intCast(vals[0].u.i));
+    const is_write = switch (verb) {
+        .get, .list, .search, .comments => false,
+        .create, .edit, .close, .reopen, .comment, .edit_comment => true,
+    };
+    if (is_write) try eval.check_tainted_args(ev, args);
     const cmd = try ev.arena.print("issue.{s}", .{verb.name()});
     const tbl = try expect_optional_table(ev, cmd, lib.arg(args, 0), verb.example());
     return dispatch_issue(ev, host, verb, tbl);
 }
-
 fn dispatch_pr(
     ev: *Eval,
     host: *ForgeHost,

@@ -1036,6 +1036,7 @@ fn lua_workflow_action(
     f: FuncId,
     action: WorkflowAction,
 ) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const context: *Context = @ptrCast(@alignCast(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
     ));
@@ -8284,6 +8285,7 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
 
     var effect_idx: ?u32 = null;
     if (plan.mutating) {
+        try eval.check_tainted_args(ev, args);
         const full_name = try ev.arena.print("git.{s}", .{verb.name()});
         effect_idx = try codemode.before_git_effect(ev, full_name);
     }

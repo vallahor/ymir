@@ -4341,3 +4341,41 @@ test "harness edit: empty before and after insert a single blank line cleanly" {
         try tmp.dir.readFile(io, "nonl.txt", &buf),
     );
 }
+
+test "harness edit: multi-hunk position edits apply deletes, inserts, and replacements in O(N)" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: Context = .{ .io = io, .root = root, .home = root };
+    var buf: [512]u8 = undefined;
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "multi.txt",
+        .data = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n",
+    });
+
+    // Disjoint edits across start, middle, and end given out of order:
+    // - replace line 1 (start)
+    // - delete lines 3-4 (middle delete)
+    // - insert before line 6 (middle insert)
+    // - replace line 8 (end)
+    const args_json =
+        \\{"path":"multi.txt","edits":[
+        \\  {"lines":[8,8],"replace":"L8_END\nL9_ADDED"},
+        \\  {"lines":[3,4],"replace":""},
+        \\  {"line":6,"before":"BEFORE_6"},
+        \\  {"lines":[1,1],"replace":"L1_START"}
+        \\]}
+    ;
+    const res = try edit(arena, &ctx, Args.parse(arena, args_json), false);
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings(
+        "L1_START\nL2\nL5\nBEFORE_6\nL6\nL7\nL8_END\nL9_ADDED\n",
+        try tmp.dir.readFile(io, "multi.txt", &buf),
+    );
+}

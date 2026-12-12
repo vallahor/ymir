@@ -50,6 +50,7 @@ pub const Payload = extern union {
 
 pub const Value = extern struct {
     kind: Kind,
+    taint_err: u16 = 0, // non-zero: soft-concat [err#N] taint marker for string values
     n: u32 = 0, // a string's length
     u: Payload = .{ .i = 0 },
 };
@@ -321,6 +322,9 @@ pub inline fn func_value(f: FuncId) Value {
 /// The string value of a string already in the byte store.
 pub inline fn str_value(s: Str) Value {
     return .{ .kind = .string, .n = s.n, .u = .{ .s = s.id } };
+}
+pub inline fn tainted_str_value(s: Str, err_num: u16) Value {
+    return .{ .kind = .string, .taint_err = err_num, .n = s.n, .u = .{ .s = s.id } };
 }
 pub inline fn str_of(v: Value) Str {
     assert(v.kind == .string);
