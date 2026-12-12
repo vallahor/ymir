@@ -284,6 +284,10 @@ fn folded(context: *anyopaque) void {
     tool.invalidate_tests();
 }
 
+/// Rolls back `read{}` dedup entries recorded during the latest call after output truncation/spill.
+pub fn invalidate_latest_read_dedup(tool: *AgentTool) void {
+    tool.session_store.invalidate_latest_read_dedup(tool.io);
+}
 fn tracks_codemode_tree(context: *anyopaque) bool {
     const tool: *const AgentTool = @ptrCast(@alignCast(context));
     const workspace = tool.workspace orelse return false;
@@ -919,6 +923,7 @@ fn result_with_details(
     ms: i64,
 ) Allocator.Error!agent_tools.Result {
     const shown = try tool.capped(arena, id, result.text);
+    if (!shown.complete) tool.invalidate_latest_read_dedup();
     const text = shown.text;
     const base = result.details_json;
     const details = if (base.len >= 2 and base[base.len - 1] == '}') try arena.print(

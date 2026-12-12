@@ -3397,6 +3397,35 @@ test "codemode: bad escapes, a raw line break in a quoted string and slipped lon
     );
 }
 
+test "codemode: early-closed long strings auto-repair cleanly on whole and streamed runs" {
+    var r: Run = .init();
+    defer r.deinit();
+    const nested = "local s = [=[ outer [=[ inner ]=] tail ]=]\nreturn s";
+    try r.go(nested, r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(
+        "(repaired the long string delimiters: line 1: [=[...]=] upgraded to [==[...]==] " ++
+            "(closed early at line 1))\n outer [=[ inner ]=] tail ",
+        r.result.text,
+    );
+    // Streamed run stops before effects on early-closed long string and flags repairs_streamed.
+    const streamed_nested = "text([=[ outer [=[ inner ]=] tail ]=])\n";
+    var pieces: Pieces = .{ .text = streamed_nested, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(
+        testing.allocator,
+        r.arena.allocator(),
+        r.fake.catalog(),
+        pieces.source(),
+        r.opts(),
+        null,
+        &s,
+    );
+    try testing.expect(
+        try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), streamed_nested),
+    );
+}
+
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();
@@ -9013,6 +9042,125 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     // Fold clears shown history; next read returns full lines again.
     tree.session.codemode.session_store.on_fold(io);
     try tree.expect_text(want_after_shell, "text(read{path='re.txt', lines={1, 3}})");
+}
+
+test "codemode read: sparse grep does not punch holes in read and truncated dedup rolls back" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "sparse.zig",
+        .data = "pub fn head() void {\n    const mark_a = 1;\n    const mid = 2;\n" ++
+            "    const mark_b = 3;\n}\n",
+    });
+
+    // 1. Sparse grep matches lines 2 and 4; subsequent read{lines={1,5}} must stay contiguous
+    //    and NOT drop lines 2 and 4 from the middle of the block.
+    const g = try tree.run("text(grep{pattern='mark_', path='sparse.zig'})");
+    try testing.expect(!g.is_error);
+    const r_full = try tree.run("text(read{path='sparse.zig', lines={1, 5}})");
+    try testing.expect(!r_full.is_error);
+    try testing.expect(std.mem.find(u8, r_full.text, "unchanged since call") == null);
+    try expect_has(r_full.text, "  1\tpub fn head() void {\n");
+    try expect_has(r_full.text, "  2\t    const mark_a = 1;\n");
+    try expect_has(r_full.text, "  4\t    const mark_b = 3;\n");
+
+    // 2. whole=true after a prior read (and after another whole=true) always returns full content.
+    const w1 = try tree.run("text(read{path='sparse.zig', whole=true})");
+    try testing.expect(!w1.is_error);
+    try testing.expect(std.mem.find(u8, w1.text, "unchanged since call") == null);
+    try expect_has(w1.text, "pub fn head() void {");
+
+    const w2 = try tree.run("text(read{path='sparse.zig', whole=true})");
+    try testing.expect(!w2.is_error);
+    try testing.expect(std.mem.find(u8, w2.text, "unchanged since call") == null);
+    try expect_has(w2.text, "pub fn head() void {");
+
+    // 3. Simulated MCP spill / output truncation rolls back the latest call's dedup so a
+    //    subsequent read returns the file cleanly instead of hiding it behind "unchanged".
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "spilled.zig",
+        .data = "alpha\nbeta\ngamma\n",
+    });
+    const r_spilled = try tree.run("text(read{path='spilled.zig', lines={1, 3}})");
+    try testing.expect(!r_spilled.is_error);
+    tree.session.codemode.invalidate_latest_read_dedup();
+    const r_retry = try tree.run("text(read{path='spilled.zig', lines={1, 3}})");
+    try testing.expect(!r_retry.is_error);
+    try testing.expect(std.mem.find(u8, r_retry.text, "unchanged since call") == null);
+    try expect_has(r_retry.text, "  1\talpha\n");
+    try expect_has(r_retry.text, "  3\tgamma\n");
+}
+test "codemode grep: context=0, max=N, expect=any return table with rows, paths, qid, text" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "alpha.zig",
+        .data = "const needle_one = 1;\nconst other = 2;\nconst needle_two = 3;\n",
+    });
+
+    // 1. context=0 stays on unified grep and returns a table with .rows/.paths/.qid/.text.
+    const r_ctx0 = try tree.run(
+        \\local g = grep{pattern="needle_", path="alpha.zig", context=0, limit=10}
+        \\assert(type(g) == "table", "expected table, got " .. type(g))
+        \\assert(#g.rows == 2, "expected 2 rows, got " .. #g.rows)
+        \\assert(#g.paths == 1 and type(g.qid) == "string" and type(g.text) == "string")
+        \\text("ctx0_ok:" .. #g.rows)
+    );
+    try testing.expect(!r_ctx0.is_error);
+    try expect_has(r_ctx0.text, "ctx0_ok:2");
+
+    // 2. max=1 stays on unified grep and caps rows while returning the table shape.
+    const r_max = try tree.run(
+        \\local g = grep{pattern="needle_", path="alpha.zig", max=1}
+        \\assert(type(g) == "table", "expected table, got " .. type(g))
+        \\assert(#g.rows == 1, "expected 1 row, got " .. #g.rows)
+        \\text("max_ok:" .. #g.rows)
+    );
+    try testing.expect(!r_max.is_error);
+    try expect_has(r_max.text, "max_ok:1");
+
+    // 3. expect="any" stays on unified grep and returns the table shape.
+    const r_exp = try tree.run(
+        \\local g = grep{pattern="needle_", path="alpha.zig", expect="any"}
+        \\assert(type(g) == "table", "expected table, got " .. type(g))
+        \\assert(#g.rows == 2, "expected 2 rows, got " .. #g.rows)
+        \\text("exp_ok:" .. #g.rows)
+    );
+    try testing.expect(!r_exp.is_error);
+    try expect_has(r_exp.text, "exp_ok:2");
+
+    // 4. Standalone read{path=..., match=...} without tail filters matching lines cleanly,
+    //    and conflicting read options name the exact conflict.
+    const r_match = try tree.run(
+        \\text(read{path="alpha.zig", match="needle_"})
+    );
+    try testing.expect(!r_match.is_error);
+    try expect_has(r_match.text, "1\tconst needle_one = 1;\n");
+    try expect_has(r_match.text, "3\tconst needle_two = 3;\n");
+    try testing.expect(std.mem.find(u8, r_match.text, "other") == null);
+
+    const r_bad = try tree.run(
+        \\local r = read({path="alpha.zig", lines={1, 2}, whole=true}, {expect="any"})
+        \\text(r)
+    );
+    try expect_has(r_bad.text, "whole");
+    try expect_has(r_bad.text, "lines={...}");
+
+    // 5. Two overlapping edits on the same file give the combine-edits tip.
+    const r_read = try tree.run("text(read{path='alpha.zig', lines={1, 3}})");
+    try testing.expect(!r_read.is_error);
+    const r_e1 = try tree.run("edit{path='alpha.zig', line=1, replace='const needle_one = 10;'}");
+    try testing.expect(!r_e1.is_error);
+    const r_e2 = try tree.run(
+        "edit{path='alpha.zig', lines={1, 2}, replace='const x = 1;\\nconst y = 2;'}",
+    );
+    try testing.expect(r_e2.is_error);
+    try expect_has(r_e2.text, "were modified by an earlier edit");
+    try expect_has(r_e2.text, "combine multiple edits to the same file");
 }
 
 test "codemode read: default read returns whole file up to cap and cut line names one-call rest" {

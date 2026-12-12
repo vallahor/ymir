@@ -16,6 +16,8 @@ pub const codemode = struct {
         syntax_python_def,
         syntax_import,
         syntax_arrow,
+        syntax_lua_keyword_in,
+        syntax_lua_keyword_not,
         method_args_expected,
         multiline_string_open,
         invalid_long_string_delim,
@@ -66,6 +68,10 @@ pub const codemode = struct {
             "(query{}, read{}, stat{}, disk_free{}) directly.",
         .syntax_arrow = "Error: Lua syntax error (arrow function =>).\n" ++
             "Next step: write function(x) return ... end in Lua.",
+        .syntax_lua_keyword_in = "in is a Lua reserved keyword and cannot be an unquoted " ++
+            "table key: use one_of={...} or quote it as [\"in\"]={...}.",
+        .syntax_lua_keyword_not = "not is a Lua reserved keyword and cannot be an unquoted " ++
+            "table key: quote it as [\"not\"]={...}.",
         .method_args_expected = "a method takes its call: s:trim(), not " ++
             "s:trim (s.trim is the function, to test that it exists).",
         .multiline_string_open = "a multi-line string opens with two " ++
@@ -165,6 +171,8 @@ pub const codemode = struct {
         "(or one local per line).";
     pub const EXTRA_CLOSE_PAREN_FMT =
         "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).";
+    pub const EXTRA_CLOSE_BRACE_FMT =
+        "line {d} has {d} '}}' more than '{{': remove the extra '}}' (each table closes once).";
     pub const SCRIPT_NOT_SHELL_FMT =
         "{s} is a script call, not a shell command: write it in Lua ({s}{{...}}).";
     pub const REDIRECT_OUTPUT_FMT =
@@ -184,6 +192,9 @@ pub const codemode = struct {
     pub const LONG_UNFINISHED_FMT =
         "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
         "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).";
+    pub const SYNTAX_LUA_KEYWORD_KEY_FMT =
+        "{s} is a Lua reserved keyword and cannot be an unquoted table key: " ++
+        "quote it as [\"{s}\"]=....";
 
     /// What used the time of a run that timed out.
     pub const TimeoutKind = enum {
@@ -243,7 +254,8 @@ pub const codemode = struct {
             "see contract(\"query\")",
         .invalid_order = "Error: invalid order field or syntax in query{}.\n" ++
             "Next step: query{from=\"runs\", order=\"-created\", limit=10} -- " ++
-            "use \"field\", \"-field\", or \"field desc\"; see contract(\"query\")",
+            "use order=\"field\", order=\"-field\", or order={\"-field\"}; " ++
+            "see contract(\"query\")",
         .unknown_entity = "Error: unknown query entity.\n" ++
             "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")",
         .unknown_operator = "Error: unknown query operator (valid: eq, ne, gt, lt, ge, le, " ++

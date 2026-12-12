@@ -45,7 +45,19 @@ pub const AGY_LUA_HINT =
     "\nhint: `code` is Lua 5.4, not Python: local r = read{path=\"a.zig\"}; " ++
     "text(r). Long strings: [=[...]=]; no import, def, f-strings or print(default_api...).";
 
+const SYNTAX_ERROR_HEADER = "[syntax error: no code ran]";
 const SYNTAX_ERROR_MARKER = "syntax error: no code ran";
+
+/// Appends `AGY_LUA_HINT` only on genuine Lua syntax errors (header at byte 0) that do not
+/// already carry a specific `hint:` from `slip.zig` or `hint.zig`.
+fn should_append_lua_hint(is_error: bool, text: []const u8) bool {
+    if (!is_error) return false;
+    const is_syntax_header = std.mem.startsWith(u8, text, SYNTAX_ERROR_HEADER) or
+        std.mem.startsWith(u8, text, SYNTAX_ERROR_MARKER);
+    if (!is_syntax_header) return false;
+    if (std.mem.find(u8, text, "\nhint: ") != null) return false;
+    return true;
+}
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLIENTS: usize = 64;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
@@ -138,6 +150,8 @@ pub const Config = struct {
         text: []const u8,
         is_error: bool,
     ) void = null,
+    /// Optional hook invoked when `apply_response_cap_and_envelope` truncates/spills a response.
+    on_truncated: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Optional mid-turn envelope appended to `tools/call` responses (e.g. `[ymir mail]`).
     post_call_envelope: ?*const fn (
         ctx: ?*anyopaque,
@@ -915,8 +929,7 @@ fn handle_codemode_call(
         switch (filter) {
             .inline_python => {},
             .lua_hint => {
-                const has_syntax = std.mem.indexOf(u8, final_text, SYNTAX_ERROR_MARKER) != null;
-                if (result.is_error and has_syntax) {
+                if (should_append_lua_hint(result.is_error, final_text)) {
                     final_text = try std.fmt.allocPrint(
                         arena,
                         "{s}{s}",
@@ -926,7 +939,6 @@ fn handle_codemode_call(
             },
         }
     }
-
     const envelope = if (self.config.post_call_envelope) |cb|
         try cb(self.config.ctx, arena)
     else
@@ -993,10 +1005,11 @@ fn apply_response_cap_and_envelope(
         return std.fmt.allocPrint(arena, "{s}{s}", .{ body, envelope });
     }
 
+    if (self.config.on_truncated) |cb| cb(self.config.ctx);
+
     const env_limit = @min(cap / 2, MAX_PIGGYBACK_ENVELOPE_BYTES);
     const env_slice = utf8_prefix(envelope, env_limit);
     const spill_path = self.write_spill_file(arena, body);
-
     // Measure worst-case notice length first (using body.len digits for kept and remaining).
     const max_notice = try format_spill_notice(arena, body.len, body.len, spill_path);
     const max_overhead = max_notice.len + env_slice.len;
@@ -1992,8 +2005,31 @@ test "backend_mcp: call_filters refuse inline_python and append lua_hint on synt
     try std.testing.expect(std.mem.endsWith(u8, syn_text, AGY_LUA_HINT));
     try std.testing.expectEqual(@as(usize, 2), ctx.recorded_results.items.len);
     try std.testing.expect(std.mem.endsWith(u8, ctx.recorded_results.items[1].text, AGY_LUA_HINT));
-}
 
+    // Direct unit checks for should_append_lua_hint:
+    // 1. Runtime query error whose earlier output quotes "syntax error: no code ran" gets NO hint.
+    try std.testing.expect(!should_append_lua_hint(
+        true,
+        "transcript line: [syntax error: no code ran]\n" ++
+            "Error: query: unknown operator 'gte' on 'n'; did you mean 'gt'?",
+    ));
+    // 2. Real syntax error that already carries a specific Lua hint gets NO duplicate AGY_LUA_HINT.
+    try std.testing.expect(!should_append_lua_hint(
+        true,
+        "[syntax error: no code ran]\n[string \"codemode\"]:1: unexpected symbol near 'in'\n" ++
+            "hint: in is a Lua reserved keyword and cannot be an unquoted table key",
+    ));
+    // 3. Real syntax error with no specific hint DOES get AGY_LUA_HINT.
+    try std.testing.expect(should_append_lua_hint(
+        true,
+        "[syntax error: no code ran]\n[string \"codemode\"]:1: unexpected symbol near '@'",
+    ));
+    // 4. Non-error result never gets AGY_LUA_HINT.
+    try std.testing.expect(!should_append_lua_hint(
+        false,
+        "[syntax error: no code ran]\n[string \"codemode\"]:1: unexpected symbol near '@'",
+    ));
+}
 // no reference test: rg -l agy_mcp at a0301b53d returned no files
 test "backend_mcp: end-to-end --mcp-stdio relay, exit codes, and no-op call overhead" {
     if (IS_WINDOWS) return;

@@ -830,6 +830,14 @@ pub const SessionStore = struct {
         store.read_history.reset_on_fold();
     }
 
+    /// Rolls back `read{}` dedup entries recorded during the latest call (used when that call's
+    /// output was truncated or spilled so a subsequent `read{}` does not hide unseen lines).
+    pub fn invalidate_latest_read_dedup(store: *SessionStore, io: std.Io) void {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        store.read_history.invalidate_dedup_call(store.read_history.call_seq);
+    }
+
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
         var entries = store.values.iterator();
         while (entries.next()) |entry| {
@@ -1003,22 +1011,27 @@ pub fn run(
         kept,
     );
     const message = parser.err().message;
-    if (std.mem.find(u8, message, "unfinished long string") != null) {
-        // A long string closed with a slip runs as meant, with a note.
-        if (try repair.long_closers(gpa, arena, source)) |fixed| {
-            const fixed_source = try keep_text(kept, fixed.source);
-            var again: Parser = undefined;
-            again.init(parse_gpa);
-            defer if (kept == null) again.deinit();
-            const parsed = try again.parse(fixed_source, .{});
-            assert(parsed);
-            var result = try run_parsed(gpa, arena, catalog, fixed_source, &again, options, kept);
-            result.text = try arena.print(
-                "(repaired the long string closers: {s})\n{s}",
-                .{ fixed.note, result.text },
-            );
-            return result;
-        }
+    const repaired_long: ?struct { fixed: repair.Repaired, label: []const u8 } =
+        if (std.mem.find(u8, message, "unfinished long string") != null) blk: {
+            const fx = try repair.long_closers(gpa, arena, source) orelse break :blk null;
+            break :blk .{ .fixed = fx, .label = "long string closers" };
+        } else blk: {
+            const fx = try repair.long_early_close(gpa, arena, source) orelse break :blk null;
+            break :blk .{ .fixed = fx, .label = "long string delimiters" };
+        };
+    if (repaired_long) |rep| {
+        const fixed_source = try keep_text(kept, rep.fixed.source);
+        var again: Parser = undefined;
+        again.init(parse_gpa);
+        defer if (kept == null) again.deinit();
+        const parsed = try again.parse(fixed_source, .{});
+        assert(parsed);
+        var result = try run_parsed(gpa, arena, catalog, fixed_source, &again, options, kept);
+        result.text = try arena.print(
+            "(repaired the {s}: {s})\n{s}",
+            .{ rep.label, rep.fixed.note, result.text },
+        );
+        return result;
     }
     const body = if (message.len > 0) message else "the script does not parse";
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), &options);
@@ -1759,9 +1772,9 @@ pub fn repairs_streamed(
     if (s.end.statements > 0 or !s.end.syntax_error) return false;
     if (code.len > SOURCE_MAX) return false;
     if ((try repair.escapes(arena, code)).ptr != code.ptr) return true;
-    return try repair.long_closers(gpa, arena, code) != null;
+    if (try repair.long_closers(gpa, arena, code) != null) return true;
+    return try repair.long_early_close(gpa, arena, code) != null;
 }
-
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.
 fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
     const runner = runner_of(ev);
@@ -9054,6 +9067,7 @@ fn flush_shown_map(
     runner: *Runner,
     scratch: Allocator,
     map: *ShownFileMap,
+    scope: unified_read.ShownScope,
 ) Allocator.Error!void {
     const store = runner.options.session_store orelse return;
     const store_gpa = runner.options.store_allocator orelse return;
@@ -9083,7 +9097,7 @@ fn flush_shown_map(
         if (valid.items.len == 0) continue;
         store.mutex.lockUncancelable(io);
         defer store.mutex.unlock(io);
-        try store.read_history.record_shown(
+        try store.read_history.record_shown_scoped(
             store_gpa,
             id.canonical_path,
             id.bytes,
@@ -9091,6 +9105,7 @@ fn flush_shown_map(
             total,
             call_num,
             valid.items,
+            scope,
         );
     }
 }
@@ -9187,9 +9202,8 @@ fn record_shown_from_text(
     default_path: []const u8,
     text: []const u8,
     allow_plain_grep: bool,
+    scope: unified_read.ShownScope,
 ) Allocator.Error!void {
-    if (runner.options.session_store == null or runner.options.root.len == 0 or
-        runner.options.io == null) return;
     const ParseMode = enum { none, fx2_grep, body };
     var mode: ParseMode = .none;
     var cur_path: []const u8 = "";
@@ -9235,7 +9249,7 @@ fn record_shown_from_text(
             }
         }
     }
-    try flush_shown_map(runner, scratch, &map);
+    try flush_shown_map(runner, scratch, &map, scope);
 }
 
 fn record_shown_from_structured_table(
@@ -9244,9 +9258,8 @@ fn record_shown_from_structured_table(
     scratch: Allocator,
     default_path: []const u8,
     tbl: TableId,
+    scope: unified_read.ShownScope,
 ) Allocator.Error!void {
-    if (runner.options.session_store == null or runner.options.root.len == 0 or
-        runner.options.io == null) return;
     var map: ShownFileMap = .empty;
     const top_path_v = value.raw_get_str(&ev.o, tbl, "path");
     const top_path = if (top_path_v.kind == .string)
@@ -9315,7 +9328,7 @@ fn record_shown_from_structured_table(
             }
         }
     }
-    try flush_shown_map(runner, scratch, &map);
+    try flush_shown_map(runner, scratch, &map, scope);
 }
 
 fn record_delegated_read_text(
@@ -9352,7 +9365,7 @@ fn record_delegated_read_text(
         );
         return;
     }
-    try record_shown_from_text(runner, arena, raw_path, text, false);
+    try record_shown_from_text(runner, arena, raw_path, text, false, .read_and_edit);
 }
 
 fn record_unified_read_entries(
@@ -9558,6 +9571,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                                 raw_p,
                                 value.as_str(&ev.o, out_vals[0]),
                                 false,
+                                .read_and_edit,
                             );
                         }
                     } else if (out_vals[0].kind == .table) {
@@ -9567,6 +9581,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                             ev.arena,
                             raw_p,
                             out_vals[0].u.t,
+                            .read_and_edit,
                         );
                     }
                 }
@@ -9769,7 +9784,7 @@ fn execute_unified_read(
                     const target = req.path orelse req.qid orelse "";
                     return eval.throw_at_caller(
                         ev,
-                        try unified_read.format_error(ev.arena, err, target),
+                        try unified_read.format_request_error(ev.arena, err, req, target),
                     );
                 },
             };
@@ -9829,7 +9844,12 @@ fn execute_unified_read(
             {
                 return eval.throw_at_caller(
                     ev,
-                    try unified_read.format_error(ev.arena, error.InvalidCombination, p),
+                    try unified_read.format_request_error(
+                        ev.arena,
+                        error.InvalidCombination,
+                        req,
+                        p,
+                    ),
                 );
             }
             const file_lines = try @import("../scout/line_finder.zig").split_lines(
@@ -10413,8 +10433,11 @@ fn prepare_single_file_edit(
                         runner,
                         try std.fmt.allocPrint(
                             ev.arena,
-                            "edit: lines {d}-{d} of {s} were modified by an earlier edit",
-                            .{ first, last, id.display_path },
+                            "edit: lines {d}-{d} of {s} were modified by an earlier edit; " ++
+                                "combine multiple edits to the same file in one " ++
+                                "edit{{path=\"{s}\", edits={{{{...}},{{...}}}}}} call, " ++
+                                "or re-read the file before a follow-up edit",
+                            .{ first, last, id.display_path, raw_path },
                         ),
                         raw_path,
                         id,
@@ -10834,25 +10857,27 @@ fn invalidate_unified_edit_reads(
 /// The fields a field error of grep{} names: the request's fields, then the two of the native
 /// search.
 const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "body" };
-/// The fields grep{} takes: the named ones and the old names of the native search.
-const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "literal", "ignoreCase", "in", "list" };
+/// The fields grep{} takes: the named ones, old native names, and call options.
+const GREP_ACCEPTED = GREP_FIELDS ++
+    [_][]const u8{ "literal", "ignoreCase", "in", "list", "expect", "always" };
 
-/// The fields that put a grep{} on the native search route.
+/// Truly native-only grep options (excluding `context` which only routes native when > 0).
 const NATIVE_GREP_KEYS = [_][]const u8{
-    "expand", "body", "context", "ignoreCase", "in", "list", "max", "expect", "always",
+    "expand", "body", "ignoreCase", "in", "list",
 };
 
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     for (NATIVE_GREP_KEYS) |k| {
         if (value.raw_get_str(&ev.o, tbl, k).kind != .nil) return true;
     }
+    const ctx_v = value.raw_get_str(&ev.o, tbl, "context");
+    if (ctx_v.kind == .int and ctx_v.u.i > 0) return true;
     return false;
 }
 
 /// The request fields that the native search takes under another name, in another place or
 /// not at all.
 const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth", "max" };
-
 /// The fields for the native search. It has literal and ignoreCase, not regex and case:
 /// regex=false is literal=true, and case gives ignoreCase. It takes ext, depth and a true
 /// count as they are. The values are checked as on the other route. The script's table does
@@ -11002,6 +11027,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                                     def_p,
                                     value.as_str(&ev.o, out[0]),
                                     true,
+                                    .edit_only,
                                 );
                             } else if (out[0].kind == .table) {
                                 try record_shown_from_structured_table(
@@ -11010,6 +11036,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                                     g_scratch.allocator(),
                                     def_p,
                                     out[0].u.t,
+                                    .edit_only,
                                 );
                             }
                         }
@@ -11140,6 +11167,7 @@ fn execute_unified_grep(
                 req.path,
                 res.text,
                 false,
+                .edit_only,
             );
         }
         const store = runner.handle_store();

@@ -98,7 +98,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "query",
         .kind = .builtin,
         .summary = "Query files, symbols, AST, git, configs, logs, and sqlite tables; " ++
-            "where ops: {contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in=...}; " ++
+            "where ops: {contains|icontains|like|prefix|suffix|gt|gte|lt|lte|" ++
+            "one_of|[\"in\"]|not_in|[\"not\"]=...}; order=\"col\"|\"-col\"|{\"-col\"}; " ++
             "files supports kind=\"dir\" and paths=d.qid.",
         .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?}",
         .example = "local r = query{from=\"files\", where={path={contains=\"bench\"}}}",

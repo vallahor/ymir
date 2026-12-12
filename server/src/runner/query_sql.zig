@@ -63,7 +63,9 @@ const SqlWhereOp = enum {
     gt,
     lt,
     ge,
+    gte,
     le,
+    lte,
     like,
     in,
     one_of,
@@ -85,8 +87,8 @@ const SqlWhereOp = enum {
             .ne => .ne,
             .gt => .gt,
             .lt => .lt,
-            .ge => .ge,
-            .le => .le,
+            .ge, .gte => .ge,
+            .le, .lte => .le,
             .like => .like,
             .in, .one_of, .any_of => .in,
             .not_in => .not_in,
@@ -105,7 +107,6 @@ const SqlWhereOp = enum {
         return @tagName(op.to_operator());
     }
 };
-
 const SQL_WHERE_OP_NAMES = blk: {
     const fields = @typeInfo(SqlWhereOp).@"enum".field_names;
     var arr: [fields.len][]const u8 = undefined;
@@ -1189,11 +1190,14 @@ const SqlBuilder = struct {
             ));
     }
 
+    const NameListField = enum { select, group, order };
+
     fn parse_name_list(
         b: *SqlBuilder,
         value: Value,
-        field_name: []const u8,
+        field: NameListField,
     ) BuildError![]const []const u8 {
+        const field_name = @tagName(field);
         var list: std.ArrayList([]const u8) = .empty;
         switch (value) {
             .string => |s| {
@@ -1220,10 +1224,14 @@ const SqlBuilder = struct {
                     try list.append(b.arena, item.string);
                 }
             },
-            else => return b.invalid(try b.arena.print(
-                "query: {s} must be a column name or list of column names",
-                .{field_name},
-            )),
+            else => return b.invalid(switch (field) {
+                .order => "query: order must be a column name or list of column names; " ++
+                    "use order=\"-id\" or order={\"-id\"}",
+                .select, .group => try b.arena.print(
+                    "query: {s} must be a column name or list of column names",
+                    .{field_name},
+                ),
+            }),
         }
         return list.toOwnedSlice(b.arena);
     }
@@ -1649,7 +1657,7 @@ const SqlBuilder = struct {
 
         var group_cols: []const []const u8 = &.{};
         if (obj.get("group")) |gv| {
-            group_cols = try b.parse_name_list(gv, "group");
+            group_cols = try b.parse_name_list(gv, .group);
         }
 
         if (obj.get("agg")) |av| {
@@ -1702,7 +1710,7 @@ const SqlBuilder = struct {
             }
             sel_cols = group_cols;
         } else if (obj.get("select")) |sv| {
-            sel_cols = try b.parse_name_list(sv, "select");
+            sel_cols = try b.parse_name_list(sv, .select);
         } else {
             sel_cols = try b.base_column_names();
         }
@@ -1815,7 +1823,7 @@ const SqlBuilder = struct {
             try b.emit_having(&tail.writer, hv.object);
         }
         if (obj.get("order")) |ov| {
-            const ord_cols = try b.parse_name_list(ov, "order");
+            const ord_cols = try b.parse_name_list(ov, .order);
             var ord_buf: Writer.Allocating = .init(b.arena);
             var ord_emitted: usize = 0;
             for (ord_cols) |raw_ord| {
@@ -3055,6 +3063,48 @@ test "query_sql: extract_sql_handle_paths normalizes checkout db and rejects ses
         "{}",
     );
     try testing.expect(!x_proj.cloneable);
+}
+
+test "query_sql: gte, lte, one_of, any_of normalize cleanly and detect conflicting aliases" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw_json =
+        \\{"from":"messages","where":{"n":{"gte":47395,"lte":47410},"kind":{"one_of":["a","b"]}}}
+    ;
+    const parsed = try std.json.parseFromSliceLeaky(Value, arena, raw_json, .{});
+    const norm = try normalize_query_object(arena, parsed.object, "messages", true);
+    switch (norm) {
+        .ok => |obj| {
+            const where_obj = obj.get("where").?.object;
+            const n_obj = where_obj.get("n").?.object;
+            try testing.expectEqual(@as(i64, 47395), n_obj.get("ge").?.integer);
+            try testing.expectEqual(@as(i64, 47410), n_obj.get("le").?.integer);
+            const kind_obj = where_obj.get("kind").?.object;
+            try testing.expectEqual(@as(usize, 2), kind_obj.get("in").?.array.items.len);
+        },
+        .err => |msg| {
+            std.debug.print("unexpected error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // Conflicting ge + gte alias is refused cleanly.
+    const dup_json = "{\"from\":\"messages\",\"where\":{\"n\":{\"ge\":1,\"gte\":2}}}";
+    const dup_parsed = try std.json.parseFromSliceLeaky(Value, arena, dup_json, .{});
+    const dup_norm = try normalize_query_object(arena, dup_parsed.object, "messages", true);
+    switch (dup_norm) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |msg| try testing.expect(std.mem.find(u8, msg, "duplicate operator 'ge'") != null),
+    }
+
+    // Direct SqlWhereOp parity check for gte, lte, one_of, any_of.
+    try testing.expectEqual(Query.Operator.ge, SqlWhereOp.gte.to_operator());
+    try testing.expectEqual(Query.Operator.le, SqlWhereOp.lte.to_operator());
+    try testing.expectEqual(Query.Operator.in, SqlWhereOp.one_of.to_operator());
+    try testing.expectEqual(Query.Operator.in, SqlWhereOp.any_of.to_operator());
 }
 
 test {

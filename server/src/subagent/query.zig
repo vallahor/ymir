@@ -825,6 +825,56 @@ pub const Operator = enum {
     not,
 };
 
+/// Closed set of accepted `where`/`having` operator keys including advertised aliases.
+const InputOperator = enum {
+    ne,
+    gt,
+    lt,
+    ge,
+    gte,
+    le,
+    lte,
+    like,
+    in,
+    one_of,
+    any_of,
+    not_in,
+    null,
+    contains,
+    icontains,
+    prefix,
+    suffix,
+    between,
+    any,
+    not,
+
+    fn canonical(self: InputOperator) Operator {
+        return switch (self) {
+            .ne => .ne,
+            .gt => .gt,
+            .lt => .lt,
+            .ge, .gte => .ge,
+            .le, .lte => .le,
+            .like => .like,
+            .in, .one_of, .any_of => .in,
+            .not_in => .not_in,
+            .null => .null,
+            .contains => .contains,
+            .icontains => .icontains,
+            .prefix => .prefix,
+            .suffix => .suffix,
+            .between => .between,
+            .any => .any,
+            .not => .not,
+        };
+    }
+};
+
+fn parse_operator(key: []const u8) ?Operator {
+    const input = std.meta.stringToEnum(InputOperator, key) orelse return null;
+    return input.canonical();
+}
+
 pub const AggFunc = enum {
     count,
     sum,
@@ -1394,7 +1444,7 @@ fn field_condition(
         .{name},
     ));
     for (try sorted_keys(builder, input.object)) |key| {
-        const op = std.meta.stringToEnum(Operator, key) orelse return builder.invalid(
+        const op = parse_operator(key) orelse return builder.invalid(
             try arena.print("query: unknown operator {s} on {t}.{t}; operators: " ++
                 OPERATORS ++ " (or a value for equality)", .{ key, ref.owner, ref.column.name }),
         );
@@ -1604,7 +1654,10 @@ const NameList = struct {
     names: [FIELDS_MAX][]const u8 = undefined,
     len: u32 = 0,
 
-    fn parse(list: *NameList, builder: *Builder, value: Value, what: []const u8) BuildError!void {
+    const FieldKind = enum { group, select, order };
+
+    fn parse(list: *NameList, builder: *Builder, value: Value, kind: FieldKind) BuildError!void {
+        const what = @tagName(kind);
         switch (value) {
             .string => |name| {
                 list.names[0] = name;
@@ -1624,10 +1677,14 @@ const NameList = struct {
                 }
                 list.len = @intCast(items.items.len);
             },
-            else => return builder.invalid(try builder.arena.print(
-                "query: {s} is a field name or a list of them",
-                .{what},
-            )),
+            else => return builder.invalid(switch (kind) {
+                .order => "query: order is a field name or a list of them; " ++
+                    "use order=\"-id\" or order={\"-id\"}",
+                .group, .select => try builder.arena.print(
+                    "query: {s} is a field name or a list of them",
+                    .{what},
+                ),
+            }),
         }
     }
 };
@@ -1874,7 +1931,7 @@ fn having_condition(
         return builder.invalid("query: having operator table cannot be empty");
     }
     for (try sorted_keys(builder, input.object)) |key| {
-        const op = std.meta.stringToEnum(Operator, key) orelse {
+        const op = parse_operator(key) orelse {
             return builder.invalid(try arena.print(
                 "query: unknown having operator '{s}'",
                 .{key},
@@ -1952,7 +2009,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     const arena = builder.arena;
     const entity = entities.get(builder.from);
     var group: NameList = .{};
-    if (args.group) |value| try group.parse(builder, value, "group");
+    if (args.group) |value| try group.parse(builder, value, .group);
     const count = if (args.count) |value| switch (value) {
         .bool => value.bool,
         else => return builder.invalid("query: count is true or false"),
@@ -2006,7 +2063,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         );
         selection = group;
     } else if (args.select) |value| {
-        try selection.parse(builder, value, "select");
+        try selection.parse(builder, value, .select);
     } else {
         for (entity.shown, 0..) |field, index| selection.names[index] = @tagName(field);
         selection.len = @intCast(entity.shown.len);
@@ -2170,7 +2227,7 @@ fn ordering(
 ) BuildError!void {
     var names: NameList = .{};
     if (order) |value| {
-        try names.parse(builder, value, "order");
+        try names.parse(builder, value, .order);
     } else if (aggregate) {
         if (group.len == 0) return;
         if (builder.aggs.items.len > 0 and find_agg(builder, "count") == null) {
@@ -5349,4 +5406,48 @@ test "query runs: select and where project role, kind, strategy, workflow_id, tu
     try testing.expect(std.mem.find(u8, rev_res.details_json, "\"turns\":4") != null);
     try testing.expect(std.mem.find(u8, rev_res.details_json, "\"retries\":0") != null);
     try testing.expect(std.mem.find(u8, rev_res.details_json, "yw_child1") == null);
+}
+
+test "subagent query: gte, lte, one_of, any_of aliases and order table error format" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const caller: Caller = .{ .id = "s1", .session = "s1", .cwd = "/p" };
+    const place = fixture.place(caller);
+
+    // gte / lte / one_of / any_of compile cleanly to canonical SQL operators.
+    const b_ops = try build_text(
+        arena,
+        "{\"from\":\"messages\",\"where\":{\"n\":{\"gte\":47395,\"lte\":47410}," ++
+            "\"role\":{\"one_of\":[\"user\",\"assistant\"]}}}",
+        MAIN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings("", b_ops.problem);
+    try testing.expect(std.mem.find(u8, b_ops.sql, ">= ?") != null);
+    try testing.expect(std.mem.find(u8, b_ops.sql, "<= ?") != null);
+    try testing.expect(std.mem.find(u8, b_ops.sql, "IN (?, ?)") != null);
+
+    const b_any_of = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"state\":{\"any_of\":[\"running\",\"failed\"]}}}",
+        MAIN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings("", b_any_of.problem);
+    try testing.expect(std.mem.find(u8, b_any_of.sql, "IN (?, ?)") != null);
+
+    // Table value for order shows accepted order="-id" / order={"-id"} syntax.
+    const r_ord = try run(place, arena, try parse_args(
+        arena,
+        "{\"from\":\"runs\",\"order\":{\"desc\":\"id\"}}",
+    ));
+    try testing.expect(r_ord.failed);
+    try testing.expect(
+        std.mem.find(u8, r_ord.text, "use order=\"-id\" or order={\"-id\"}") != null,
+    );
 }

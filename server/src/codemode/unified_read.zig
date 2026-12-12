@@ -80,11 +80,24 @@ pub const UnchangedInfo = struct {
     shown: []const LineRange,
 };
 
-/// Session-scoped record of file lines already shown to the model and their exact file identity.
-/// Shared by re-read deduplication and line-range edit guards.
+/// Closed set controlling whether recorded shown lines participate in `read{}` deduplication.
+pub const ShownScope = enum {
+    /// Recorded by `read{}` (or edit-map): authorizes positional edits and enables `read{}` dedup.
+    read_and_edit,
+    /// Recorded by `grep{}`: authorizes positional edits without causing `read{}` to omit lines.
+    edit_only,
+};
+
+/// Session-scoped history of shown file lines for re-read deduplication and line-range edit guards.
 pub const ReadHistory = struct {
     call_seq: u32 = 0,
     files: std.StringHashMapUnmanaged(FileRecord) = .empty,
+
+    const DedupRange = struct {
+        first: u32,
+        last: u32,
+        call_num: u32,
+    };
 
     const FileRecord = struct {
         valid: bool = false,
@@ -99,7 +112,13 @@ pub const ReadHistory = struct {
         edit_mtime_ns: ?i96 = null,
         total_lines: u32 = 0,
         call_num: u32 = 0,
+        dedup_call_num: u32 = 0,
+        /// Edit-authorized lines (populated by both `read{}` and `grep{}`).
         shown: std.ArrayList(LineRange) = .empty,
+        /// Coalesced lines eligible for `read{}` unchanged-dedup (populated by `read{}` only).
+        dedup_shown: std.ArrayList(LineRange) = .empty,
+        /// Per-call `read{}` ranges backing `dedup_shown` so truncated calls can be rolled back.
+        dedup_entries: std.ArrayList(DedupRange) = .empty,
         view_shown: std.ArrayList(LineRange) = .empty,
         edit_hunks: std.ArrayList(LineHunk) = .empty,
         written_ranges: std.ArrayList(LineRange) = .empty,
@@ -110,6 +129,8 @@ pub const ReadHistory = struct {
         while (it.next()) |entry| {
             gpa.free(entry.key_ptr.*);
             entry.value_ptr.shown.deinit(gpa);
+            entry.value_ptr.dedup_shown.deinit(gpa);
+            entry.value_ptr.dedup_entries.deinit(gpa);
             entry.value_ptr.view_shown.deinit(gpa);
             entry.value_ptr.edit_hunks.deinit(gpa);
             entry.value_ptr.written_ranges.deinit(gpa);
@@ -135,7 +156,10 @@ pub const ReadHistory = struct {
         while (it.next()) |rec| {
             rec.valid = false;
             rec.has_edit_state = false;
+            rec.dedup_call_num = 0;
             rec.shown.clearRetainingCapacity();
+            rec.dedup_shown.clearRetainingCapacity();
+            rec.dedup_entries.clearRetainingCapacity();
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
@@ -147,15 +171,44 @@ pub const ReadHistory = struct {
         if (self.files.getPtr(canonical_path)) |rec| {
             rec.valid = false;
             rec.has_edit_state = false;
+            rec.dedup_call_num = 0;
             rec.shown.clearRetainingCapacity();
+            rec.dedup_shown.clearRetainingCapacity();
+            rec.dedup_entries.clearRetainingCapacity();
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
         }
     }
 
-    /// Returns the unchanged shown summary when `bytes` and `mtime_ns` match the stored file;
-    /// invalidates the stored entry and returns null if the file changed.
+    /// Removes `read{}` dedup entries recorded during `call_num` (used when a call's output was
+    /// truncated or spilled so a subsequent `read{}` does not hide lines the model never saw).
+    pub fn invalidate_dedup_call(self: *ReadHistory, call_num: u32) void {
+        if (call_num == 0) return;
+        var it = self.files.valueIterator();
+        while (it.next()) |rec| {
+            if (rec.dedup_entries.items.len == 0) continue;
+            var write_idx: usize = 0;
+            var max_call: u32 = 0;
+            for (rec.dedup_entries.items) |entry| {
+                if (entry.call_num == call_num) continue;
+                rec.dedup_entries.items[write_idx] = entry;
+                write_idx += 1;
+                if (entry.call_num > max_call) max_call = entry.call_num;
+            }
+            if (write_idx == rec.dedup_entries.items.len) continue;
+            rec.dedup_entries.shrinkRetainingCapacity(write_idx);
+            rec.dedup_shown.clearRetainingCapacity();
+            for (rec.dedup_entries.items) |entry| {
+                rec.dedup_shown.appendAssumeCapacity(.{ .first = entry.first, .last = entry.last });
+            }
+            coalesce_ranges(&rec.dedup_shown);
+            rec.dedup_call_num = max_call;
+        }
+    }
+
+    /// Returns the unchanged `read{}` dedup summary when `bytes` and `mtime_ns` match the stored
+    /// file; invalidates the stored entry and returns null if the file changed.
     pub fn check_unchanged(
         self: *ReadHistory,
         canonical_path: []const u8,
@@ -163,16 +216,17 @@ pub const ReadHistory = struct {
         mtime_ns: ?i96,
     ) ?UnchangedInfo {
         const rec = self.files.getPtr(canonical_path) orelse return null;
-        if (!rec.valid or rec.shown.items.len == 0) return null;
+        if (!rec.valid or rec.dedup_shown.items.len == 0) return null;
         if (!record_matches(rec, bytes, mtime_ns)) {
             rec.valid = false;
+            rec.dedup_call_num = 0;
             rec.shown.clearRetainingCapacity();
+            rec.dedup_shown.clearRetainingCapacity();
+            rec.dedup_entries.clearRetainingCapacity();
             return null;
         }
-        return .{ .call_num = rec.call_num, .shown = rec.shown.items };
+        return .{ .call_num = rec.dedup_call_num, .shown = rec.dedup_shown.items };
     }
-
-    /// True when `canonical_path` already has active shown or edit-mapped history.
     pub fn has_file_state(self: *const ReadHistory, canonical_path: []const u8) bool {
         const rec = self.files.getPtr(canonical_path) orelse return false;
         return rec.valid or rec.has_edit_state;
@@ -191,7 +245,10 @@ pub const ReadHistory = struct {
         if (!rec.valid or rec.shown.items.len == 0) return .not_shown;
         if (!record_matches(rec, bytes, mtime_ns)) {
             rec.valid = false;
+            rec.dedup_call_num = 0;
             rec.shown.clearRetainingCapacity();
+            rec.dedup_shown.clearRetainingCapacity();
+            rec.dedup_entries.clearRetainingCapacity();
             return .changed;
         }
         for (rec.shown.items) |r| {
@@ -200,7 +257,8 @@ pub const ReadHistory = struct {
         return .not_shown;
     }
 
-    /// Records newly shown line ranges for `canonical_path` at `call_num`.
+    /// Records newly shown line ranges for `canonical_path` at `call_num` (both read dedup and
+    /// edit authorization).
     pub fn record_shown(
         self: *ReadHistory,
         gpa: Allocator,
@@ -210,6 +268,30 @@ pub const ReadHistory = struct {
         total_lines: u32,
         call_num: u32,
         ranges: []const LineRange,
+    ) Allocator.Error!void {
+        return self.record_shown_scoped(
+            gpa,
+            canonical_path,
+            bytes,
+            mtime_ns,
+            total_lines,
+            call_num,
+            ranges,
+            .read_and_edit,
+        );
+    }
+
+    /// Records newly shown line ranges for `canonical_path` at `call_num` with explicit `scope`.
+    pub fn record_shown_scoped(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        total_lines: u32,
+        call_num: u32,
+        ranges: []const LineRange,
+        scope: ShownScope,
     ) Allocator.Error!void {
         var valid_count: usize = 0;
         for (ranges) |r| {
@@ -224,6 +306,9 @@ pub const ReadHistory = struct {
                 (rec.mtime_ns == null or mtime_ns == null or rec.mtime_ns.? == mtime_ns.?);
             if (!same) {
                 rec.shown.clearRetainingCapacity();
+                rec.dedup_shown.clearRetainingCapacity();
+                rec.dedup_entries.clearRetainingCapacity();
+                rec.dedup_call_num = 0;
                 rec.view_shown.clearRetainingCapacity();
                 rec.edit_hunks.clearRetainingCapacity();
                 rec.written_ranges.clearRetainingCapacity();
@@ -240,6 +325,25 @@ pub const ReadHistory = struct {
                 if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
             }
             coalesce_ranges(&rec.shown);
+            if (scope == .read_and_edit) {
+                for (ranges) |r| {
+                    if (r.first > 0 and r.last >= r.first) {
+                        try rec.dedup_entries.append(gpa, .{
+                            .first = r.first,
+                            .last = r.last,
+                            .call_num = call_num,
+                        });
+                    }
+                }
+                try rec.dedup_shown.ensureTotalCapacity(gpa, rec.dedup_entries.items.len);
+                for (ranges) |r| {
+                    if (r.first > 0 and r.last >= r.first) {
+                        rec.dedup_shown.appendAssumeCapacity(r);
+                    }
+                }
+                coalesce_ranges(&rec.dedup_shown);
+                rec.dedup_call_num = call_num;
+            }
             return;
         }
 
@@ -253,12 +357,35 @@ pub const ReadHistory = struct {
             .mtime_ns = mtime_ns,
             .total_lines = total_lines,
             .call_num = call_num,
+            .dedup_call_num = if (scope == .read_and_edit) call_num else 0,
         };
-        errdefer rec.shown.deinit(gpa);
+        errdefer {
+            rec.shown.deinit(gpa);
+            rec.dedup_shown.deinit(gpa);
+            rec.dedup_entries.deinit(gpa);
+        }
         for (ranges) |r| {
             if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
         }
         coalesce_ranges(&rec.shown);
+        if (scope == .read_and_edit) {
+            for (ranges) |r| {
+                if (r.first > 0 and r.last >= r.first) {
+                    try rec.dedup_entries.append(gpa, .{
+                        .first = r.first,
+                        .last = r.last,
+                        .call_num = call_num,
+                    });
+                }
+            }
+            try rec.dedup_shown.ensureTotalCapacity(gpa, rec.dedup_entries.items.len);
+            for (ranges) |r| {
+                if (r.first > 0 and r.last >= r.first) {
+                    rec.dedup_shown.appendAssumeCapacity(r);
+                }
+            }
+            coalesce_ranges(&rec.dedup_shown);
+        }
         try self.files.put(gpa, key, rec);
     }
 
@@ -279,6 +406,9 @@ pub const ReadHistory = struct {
             rec.view_shown.clearRetainingCapacity();
             try rec.view_shown.appendSlice(gpa, rec.shown.items);
             rec.shown.clearRetainingCapacity();
+            rec.dedup_shown.clearRetainingCapacity();
+            rec.dedup_entries.clearRetainingCapacity();
+            rec.dedup_call_num = 0;
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
             rec.valid = false;
@@ -711,8 +841,8 @@ pub const ReadMode = enum {
     symbol,
     region,
     tail,
+    match,
     batch,
-
     /// Parses a closed `ReadMode` from text, rejecting unknown values.
     pub fn parse(raw: []const u8) error{InvalidEnum}!ReadMode {
         return std.meta.stringToEnum(ReadMode, raw) orelse error.InvalidEnum;
@@ -774,8 +904,26 @@ pub const ReadRequest = struct {
     match_regex: bool = false,
     max_bytes: ?usize = null,
 
-    /// Validates option combinations and resolves the closed `ReadMode`.
-    pub fn resolve_mode(self: ReadRequest) ReadError!ReadMode {
+    /// Closed-set description of why a `ReadRequest` option combination is invalid.
+    pub const CombinationError = union(enum) {
+        multiple_targets,
+        zero_offset,
+        zero_limit,
+        invalid_tail: u32,
+        zero_region_line,
+        match_regex_without_match,
+        too_many_ranges: usize,
+        invalid_line_range: LineRange,
+        conflicting_modes: struct { first: []const u8, second: []const u8 },
+        batch_with_mode: []const u8,
+        batch_outline_with_window,
+        mode_with_window: []const u8,
+        match_with_mode: []const u8,
+    };
+
+    /// Returns the specific `CombinationError` for an invalid option combination, or null if valid
+    /// (excluding missing target, which is `error.MissingTarget`).
+    pub fn validate_combination(self: ReadRequest) ?CombinationError {
         const has_path = if (self.path) |p| p.len > 0 else false;
         const has_paths = self.paths.len > 0;
         const has_qid = if (self.qid) |q| q.len > 0 else false;
@@ -783,81 +931,94 @@ pub const ReadRequest = struct {
             @as(u8, @intFromBool(has_path)) +
             @as(u8, @intFromBool(has_paths)) +
             @as(u8, @intFromBool(has_qid));
-        if (targets == 0) return error.MissingTarget;
-        if (targets > 1) return error.InvalidCombination;
+        if (targets > 1) return .multiple_targets;
 
-        if (self.offset) |off| if (off == 0) return error.InvalidCombination;
-        if (self.limit) |lim| if (lim == 0) return error.InvalidCombination;
-        if (self.tail) |n| if (n == 0 or n > TAIL_LINES_MAX) return error.InvalidCombination;
-        if (self.region) |reg| if (reg.line == 0) return error.InvalidCombination;
-        if (self.match != null and self.tail == null) return error.InvalidCombination;
-        if (self.match_regex and self.match == null) return error.InvalidCombination;
-        if (self.ranges.len > RANGES_MAX) return error.InvalidCombination;
+        if (self.offset) |off| if (off == 0) return .zero_offset;
+        if (self.limit) |lim| if (lim == 0) return .zero_limit;
+        if (self.tail) |n| if (n == 0 or n > TAIL_LINES_MAX) return .{ .invalid_tail = n };
+        if (self.region) |reg| if (reg.line == 0) return .zero_region_line;
+        if (self.match_regex and self.match == null) return .match_regex_without_match;
+        if (self.ranges.len > RANGES_MAX) return .{ .too_many_ranges = self.ranges.len };
         for (self.ranges) |r| {
-            if (r.first == 0 or r.last == 0 or r.first > r.last) return error.InvalidCombination;
+            if (r.first == 0 or r.last == 0 or r.first > r.last) {
+                return .{ .invalid_line_range = r };
+            }
         }
 
         const has_symbol = (self.symbol != null and self.symbol.?.len > 0) or
             self.symbols.len > 0;
         const has_ranges = self.ranges.len > 0;
-        const mode_flags: u8 =
-            @as(u8, @intFromBool(self.whole)) +
-            @as(u8, @intFromBool(self.lines)) +
-            @as(u8, @intFromBool(has_ranges)) +
-            @as(u8, @intFromBool(self.json)) +
-            @as(u8, @intFromBool(self.jsonl)) +
-            @as(u8, @intFromBool(self.outline)) +
-            @as(u8, @intFromBool(has_symbol)) +
-            @as(u8, @intFromBool(self.region != null)) +
-            @as(u8, @intFromBool(self.tail != null));
-        if (mode_flags > 1) return error.InvalidCombination;
+        const active_modes = [_]struct { active: bool, name: []const u8 }{
+            .{ .active = self.whole, .name = "whole" },
+            .{ .active = self.lines, .name = "lines=true" },
+            .{ .active = has_ranges, .name = "lines={...}" },
+            .{ .active = self.json, .name = "json" },
+            .{ .active = self.jsonl, .name = "jsonl" },
+            .{ .active = self.outline, .name = "outline" },
+            .{ .active = has_symbol, .name = "symbol" },
+            .{ .active = self.region != null, .name = "region" },
+            .{ .active = self.tail != null, .name = "tail" },
+        };
+        var first_mode: ?[]const u8 = null;
+        for (active_modes) |m| {
+            if (!m.active) continue;
+            if (first_mode) |prev| {
+                return .{ .conflicting_modes = .{ .first = prev, .second = m.name } };
+            }
+            first_mode = m.name;
+        }
 
         const has_window = self.offset != null or self.limit != null;
 
         if (has_paths or has_qid) {
-            if (self.whole or self.lines or has_ranges or self.json or self.jsonl or has_symbol or
-                self.region != null or self.tail != null)
-            {
-                return error.InvalidCombination;
+            if (first_mode) |mode_name| {
+                if (!self.outline) return .{ .batch_with_mode = mode_name };
             }
-            if (self.outline and has_window) return error.InvalidCombination;
-            return .batch;
+            if (self.match != null) return .{ .batch_with_mode = "match" };
+            if (self.outline and has_window) return .batch_outline_with_window;
+            return null;
         }
 
-        if (self.whole) {
-            if (has_window) return error.InvalidCombination;
-            return .whole;
+        if (self.match != null) {
+            if (first_mode) |mode_name| {
+                if (self.tail == null) return .{ .match_with_mode = mode_name };
+            }
         }
+
+        if (has_window) {
+            if (self.whole) return .{ .mode_with_window = "whole" };
+            if (has_ranges) return .{ .mode_with_window = "lines={...}" };
+            if (self.json) return .{ .mode_with_window = "json" };
+            if (self.outline) return .{ .mode_with_window = "outline" };
+            if (has_symbol) return .{ .mode_with_window = "symbol" };
+            if (self.region != null) return .{ .mode_with_window = "region" };
+            if (self.tail != null) return .{ .mode_with_window = "tail" };
+        }
+        return null;
+    }
+
+    /// Validates option combinations and resolves the closed `ReadMode`.
+    pub fn resolve_mode(self: ReadRequest) ReadError!ReadMode {
+        const has_path = if (self.path) |p| p.len > 0 else false;
+        const has_paths = self.paths.len > 0;
+        const has_qid = if (self.qid) |q| q.len > 0 else false;
+        if (!has_path and !has_paths and !has_qid) return error.MissingTarget;
+        if (self.validate_combination() != null) return error.InvalidCombination;
+
+        if (has_paths or has_qid) return .batch;
+        if (self.whole) return .whole;
         if (self.lines) return .lines;
-        if (has_ranges) {
-            if (has_window) return error.InvalidCombination;
-            return .ranges;
-        }
-        if (self.json) {
-            if (has_window) return error.InvalidCombination;
-            return .json;
-        }
+        if (self.ranges.len > 0) return .ranges;
+        if (self.json) return .json;
         if (self.jsonl) return .jsonl;
-        if (self.outline) {
-            if (has_window) return error.InvalidCombination;
-            return .outline;
-        }
-        if (has_symbol) {
-            if (has_window) return error.InvalidCombination;
-            return .symbol;
-        }
-        if (self.region != null) {
-            if (has_window) return error.InvalidCombination;
-            return .region;
-        }
-        if (self.tail != null) {
-            if (has_window) return error.InvalidCombination;
-            return .tail;
-        }
+        if (self.outline) return .outline;
+        if ((self.symbol != null and self.symbol.?.len > 0) or self.symbols.len > 0) return .symbol;
+        if (self.region != null) return .region;
+        if (self.tail != null) return .tail;
+        if (self.match != null) return .match;
         return .slice;
     }
 };
-
 /// Runtime context for executing a unified `read{}` call.
 pub const ReadContext = struct {
     io: Io,
@@ -906,6 +1067,109 @@ pub const ReadResult = struct {
 };
 
 /// Formats an actionable `Error:` / `Next step:` message without leaking absolute root paths.
+pub fn format_request_error(
+    arena: Allocator,
+    err: ReadError,
+    req: ReadRequest,
+    target: []const u8,
+) Allocator.Error![]const u8 {
+    if (err == error.InvalidCombination) {
+        if (req.validate_combination()) |detail| {
+            return format_combination_error(arena, detail);
+        }
+    }
+    return format_error(arena, err, target);
+}
+
+fn format_combination_error(
+    arena: Allocator,
+    detail: ReadRequest.CombinationError,
+) Allocator.Error![]const u8 {
+    return switch (detail) {
+        .multiple_targets => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: pass only one of path=, paths=, or qid=.\n" ++
+                "Next step: choose a single target (path=\"...\", paths={{...}}, or qid=r.qid).",
+            .{},
+        ),
+        .zero_offset => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: offset must be >= 1 (1-based line number).\n" ++
+                "Next step: pass offset=1 or lines={{1, 100}}.",
+            .{},
+        ),
+        .zero_limit => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: limit must be >= 1.\n" ++
+                "Next step: pass a positive limit=N.",
+            .{},
+        ),
+        .invalid_tail => |n| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: tail={d} must be between 1 and {d}.\n" ++
+                "Next step: pass tail=50 (or omit tail= and use match=\"...\" to filter lines).",
+            .{ n, TAIL_LINES_MAX },
+        ),
+        .zero_region_line => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: region.line must be >= 1.\n" ++
+                "Next step: pass a 1-based line number in region={{line=N}}.",
+            .{},
+        ),
+        .match_regex_without_match => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: match_regex=true requires match=\"...\".\n" ++
+                "Next step: pass match=\"pattern\" alongside match_regex=true.",
+            .{},
+        ),
+        .too_many_ranges => |n| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: {d} line ranges exceed maximum {d}.\n" ++
+                "Next step: combine adjacent ranges or split into two read{{}} calls.",
+            .{ n, RANGES_MAX },
+        ),
+        .invalid_line_range => |r| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read option: invalid line range {{{d}, {d}}} " ++
+                "(must be 1-based with start <= end).\n" ++
+                "Next step: pass lines={{{d}, {d}}} with start >= 1 and start <= end.",
+            .{ r.first, r.last, @max(r.first, 1), @max(r.last, @max(r.first, 1)) },
+        ),
+        .conflicting_modes => |pair| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: {s} cannot be combined with {s}.\n" ++
+                "Next step: drop one of {s} or {s} (use one read mode per call).",
+            .{ pair.first, pair.second, pair.first, pair.second },
+        ),
+        .batch_with_mode => |mode_name| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: paths/qid batch read cannot be combined " ++
+                "with {s}.\nNext step: use paths/qid with optional limit= or outline=true, " ++
+                "or pass a single path= for {s}.",
+            .{ mode_name, mode_name },
+        ),
+        .batch_outline_with_window => std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: batch outline=true cannot be combined with " ++
+                "offset/limit.\nNext step: remove offset/limit when using outline=true.",
+            .{},
+        ),
+        .mode_with_window => |mode_name| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: {s} cannot be combined with offset/limit.\n" ++
+                "Next step: remove offset/limit or switch to a plain slice/match read.",
+            .{mode_name},
+        ),
+        .match_with_mode => |mode_name| std.fmt.allocPrint(
+            arena,
+            "Error: incompatible read options: match=\"...\" cannot be combined with {s}.\n" ++
+                "Next step: use read{{path=\"...\", match=\"...\"}} (optionally with tail=N, " ++
+                "offset=N, limit=N, or match_regex=true).",
+            .{mode_name},
+        ),
+    };
+}
+
 pub fn format_error(
     arena: Allocator,
     err: ReadError,
@@ -922,7 +1186,7 @@ pub fn format_error(
             arena,
             "Error: incompatible read options combined.\n" ++
                 "Next step: choose one mode (offset/limit, whole, lines, json, jsonl, " ++
-                "outline, symbol, region, or tail).",
+                "outline, symbol, region, tail, or match).",
             .{},
         ),
         error.InvalidEnum => std.fmt.allocPrint(
@@ -1026,6 +1290,7 @@ pub fn execute(
         .symbol => run_symbol(arena, ctx, loaded, req, budget),
         .region => run_region(arena, ctx, loaded, req.region.?, budget),
         .tail => run_tail(arena, loaded, req, budget),
+        .match => run_match(arena, loaded, req, budget),
         .batch => unreachable,
     };
 }
@@ -1794,6 +2059,93 @@ fn run_tail(
     return .{ .mode = .tail, .entries = entries, .truncated = truncated, .text = text };
 }
 
+fn run_match(
+    arena: Allocator,
+    loaded: LoadedFile,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
+    const pat = req.match.?;
+    const total: u32 = @intCast(loaded.lines.len);
+
+    var regex_cache: regex.Cache = .empty;
+    defer regex_cache.deinit(arena);
+    if (req.match_regex) {
+        var offsets: std.ArrayList(i64) = .empty;
+        defer offsets.deinit(arena);
+        _ = regex.exec_cached(
+            arena,
+            "",
+            pat,
+            "",
+            0,
+            1,
+            &offsets,
+            false,
+            regex.INTS_MAX,
+            -1,
+            &regex_cache,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRegex,
+        };
+    }
+
+    const start_line: u32 = req.offset orelse 1;
+    const max_matches: u32 = req.limit orelse DEFAULT_SLICE_LINES;
+    var truncated = false;
+    var out: std.ArrayList(u8) = .empty;
+    const reserve: usize = 160;
+    const cap = budget -| reserve;
+    var first: u32 = 0;
+    var last: u32 = 0;
+    var shown: u32 = 0;
+
+    if (start_line <= total) {
+        for (loaded.lines[start_line - 1 ..], start_line..) |line_text, ln_usize| {
+            const ok = try tail_line_matches(arena, line_text, pat, req.match_regex, &regex_cache);
+            if (!ok) continue;
+            if (shown >= max_matches) {
+                truncated = true;
+                break;
+            }
+            const line_num: u32 = @intCast(ln_usize);
+            const formatted = try std.fmt.allocPrint(
+                arena,
+                "{d}\t{s}\n",
+                .{ line_num, line_text },
+            );
+            if (shown > 0 and out.items.len + formatted.len > cap) {
+                truncated = true;
+                break;
+            }
+            try out.appendSlice(arena, formatted);
+            if (first == 0) first = line_num;
+            last = line_num;
+            shown += 1;
+        }
+    }
+
+    const text = try render_single_header(
+        arena,
+        loaded.display_path,
+        first,
+        last,
+        total,
+        out.items,
+        truncated,
+    );
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = loaded.display_path,
+        .first = first,
+        .last = last,
+        .total = total,
+        .truncated = truncated,
+        .payload = .{ .text = out.items },
+    };
+    return .{ .mode = .match, .entries = entries, .truncated = truncated, .text = text };
+}
 fn tail_line_matches(
     arena: Allocator,
     line_text: []const u8,
@@ -2324,9 +2676,17 @@ test "unified_read: unconfined reads, missing file Next step, and invalid combin
         error.InvalidCombination,
         (ReadRequest{ .path = "inside.txt", .whole = true, .json = true }).resolve_mode(),
     );
+    try testing.expectEqual(
+        ReadMode.match,
+        try (ReadRequest{ .path = "inside.txt", .match = "err" }).resolve_mode(),
+    );
     try testing.expectError(
         error.InvalidCombination,
-        (ReadRequest{ .path = "inside.txt", .match = "err" }).resolve_mode(),
+        (ReadRequest{ .path = "inside.txt", .match_regex = true }).resolve_mode(),
+    );
+    try testing.expectError(
+        error.InvalidCombination,
+        (ReadRequest{ .path = "inside.txt", .whole = true, .match = "err" }).resolve_mode(),
     );
     try testing.expectError(
         error.InvalidCombination,
@@ -2434,4 +2794,113 @@ test "unified_read: ReadHistory untouched invalidation, written_ranges, and exte
         EditRangeResolution.changed,
         hist.resolve_edit_range("/ws/a.zig", v_ext, 103, 3, 4),
     );
+}
+
+test "unified_read: edit_only grep scope does not dedup read and invalidate_dedup_call rolls back" {
+    const gpa = testing.allocator;
+    var hist: ReadHistory = .{};
+    defer hist.deinit(gpa);
+
+    const v1 = "l1\nl2\nl3\nl4\nl5\nl6\n";
+    // Sparse grep hits record edit authorization without polluting read dedup.
+    try hist.record_shown_scoped(
+        gpa,
+        "/ws/a.zig",
+        v1,
+        100,
+        6,
+        1,
+        &.{ .{ .first = 2, .last = 2 }, .{ .first = 5, .last = 5 } },
+        .edit_only,
+    );
+    try testing.expect(hist.check_unchanged("/ws/a.zig", v1, 100) == null);
+    try testing.expectEqual(
+        RangeStatus.ok,
+        hist.has_shown_range("/ws/a.zig", v1, 100, 2, 2),
+    );
+
+    // Call 2 reads lines 1-3 (kept); call 3 reads lines 4-6 (later truncated/spilled).
+    try hist.record_shown(gpa, "/ws/a.zig", v1, 100, 6, 2, &.{.{ .first = 1, .last = 3 }});
+    try hist.record_shown(gpa, "/ws/a.zig", v1, 100, 6, 3, &.{.{ .first = 4, .last = 6 }});
+    try hist.record_shown(gpa, "/ws/b.zig", v1, 100, 6, 3, &.{.{ .first = 1, .last = 6 }});
+
+    // Rolling back call 3 preserves call 2 on a.zig and clears b.zig dedup completely.
+    hist.invalidate_dedup_call(3);
+    const info_a = hist.check_unchanged("/ws/a.zig", v1, 100).?;
+    try testing.expectEqual(@as(u32, 2), info_a.call_num);
+    try testing.expectEqual(@as(usize, 1), info_a.shown.len);
+    try testing.expectEqual(@as(u32, 1), info_a.shown[0].first);
+    try testing.expectEqual(@as(u32, 3), info_a.shown[0].last);
+    try testing.expect(hist.check_unchanged("/ws/b.zig", v1, 100) == null);
+}
+
+test "unified_read: standalone match without tail and specific InvalidCombination errors" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws(
+        "build.log",
+        "info: start\nFAIL: test_a\nok: test_b\nerror: bad token\nFAIL: test_c\n",
+    );
+    const c = fx.ctx();
+
+    // 1. Standalone literal match without tail filters matching lines across the file.
+    const r_lit = try execute(arena, &c, .{ .path = "build.log", .match = "FAIL" });
+    try testing.expectEqual(ReadMode.match, r_lit.mode);
+    try testing.expect(!r_lit.truncated);
+    try testing.expect(std.mem.find(u8, r_lit.text, "2\tFAIL: test_a\n") != null);
+    try testing.expect(std.mem.find(u8, r_lit.text, "5\tFAIL: test_c\n") != null);
+    try testing.expect(std.mem.find(u8, r_lit.text, "ok: test_b") == null);
+
+    // 2. Standalone regex match with offset + limit.
+    const r_re = try execute(arena, &c, .{
+        .path = "build.log",
+        .match = "FAIL|error:",
+        .match_regex = true,
+        .offset = 3,
+        .limit = 1,
+    });
+    try testing.expectEqual(ReadMode.match, r_re.mode);
+    try testing.expect(r_re.truncated);
+    try testing.expect(std.mem.find(u8, r_re.text, "4\terror: bad token\n") != null);
+    try testing.expect(std.mem.find(u8, r_re.text, "5\tFAIL: test_c\n") == null);
+
+    // 3. Specific InvalidCombination error messages name the exact conflicting options.
+    const e_modes = try format_request_error(
+        arena,
+        error.InvalidCombination,
+        .{ .path = "build.log", .whole = true, .ranges = &.{.{ .first = 1, .last = 2 }} },
+        "build.log",
+    );
+    try testing.expect(std.mem.find(u8, e_modes, "whole") != null);
+    try testing.expect(std.mem.find(u8, e_modes, "lines={...}") != null);
+
+    const e_batch = try format_request_error(
+        arena,
+        error.InvalidCombination,
+        .{ .paths = &.{"build.log"}, .ranges = &.{.{ .first = 1, .last = 2 }} },
+        "",
+    );
+    try testing.expect(std.mem.find(u8, e_batch, "paths/qid") != null);
+    try testing.expect(std.mem.find(u8, e_batch, "lines={...}") != null);
+
+    const e_regex = try format_request_error(
+        arena,
+        error.InvalidCombination,
+        .{ .path = "build.log", .match_regex = true },
+        "build.log",
+    );
+    try testing.expect(std.mem.find(u8, e_regex, "match_regex=true requires match=") != null);
+
+    const e_range = try format_request_error(
+        arena,
+        error.InvalidCombination,
+        .{ .path = "build.log", .ranges = &.{.{ .first = 10, .last = 5 }} },
+        "build.log",
+    );
+    try testing.expect(std.mem.find(u8, e_range, "{10, 5}") != null);
 }

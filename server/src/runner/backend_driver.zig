@@ -2340,19 +2340,23 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
         .current_call_id = current_call_id_cb,
         .run_codemode = run_codemode_cb,
         .on_result = on_mcp_result_cb,
+        .on_truncated = on_mcp_truncated_cb,
         .post_call_envelope = post_call_envelope_cb,
         .resolve_max_response_bytes = if (self.desc.mcp_max_response_bytes > 0)
             resolve_max_response_bytes_cb
         else
             null,
-        .spill_dir = self.spill_dir_buf.items,
     };
+}
+
+fn on_mcp_truncated_cb(ctx: ?*anyopaque) void {
+    const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
+    if (self.config.codemode_tool) |tool| tool.invalidate_latest_read_dedup();
 }
 
 fn current_call_id_cb(ctx: ?*anyopaque, buf: []u8) []const u8 {
     const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
     self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
     if (!self.initialized) return "";
     const active = self.session.active_codemode_call_id();
     const n = @min(active.len, buf.len);

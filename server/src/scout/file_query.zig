@@ -49,10 +49,11 @@ pub const WhereOp = enum {
     starts_with,
     ends_with,
     gt,
+    ge,
     gte,
     lt,
+    le,
     lte,
-
     pub const ALL_NAMES: []const []const u8 = enum_names(WhereOp);
 };
 
@@ -2412,12 +2413,12 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             break :blk std.mem.endsWith(u8, s, val.string);
         },
         .gt => (compare_cell_json(cell, val) orelse return false) == .gt,
-        .gte => blk: {
+        .ge, .gte => blk: {
             const ord = compare_cell_json(cell, val) orelse break :blk false;
             break :blk ord == .gt or ord == .eq;
         },
         .lt => (compare_cell_json(cell, val) orelse return false) == .lt,
-        .lte => blk: {
+        .le, .lte => blk: {
             const ord = compare_cell_json(cell, val) orelse break :blk false;
             break :blk ord == .lt or ord == .eq;
         },
@@ -3180,4 +3181,21 @@ test "file_query: trim_toon_to_budget separates note onto fresh line for single-
     try std.testing.expect(
         std.mem.find(u8, res.text, "\nshown: trimmed to 100B inline budget") != null,
     );
+}
+
+test "file_query: ge, gte, le, lte, one_of, any_of operator parity" {
+    const cell: CellValue = .{ .int = 10 };
+    try std.testing.expect(eval_op(cell, .ge, .{ .integer = 10 }));
+    try std.testing.expect(eval_op(cell, .gte, .{ .integer = 10 }));
+    try std.testing.expect(!eval_op(cell, .ge, .{ .integer = 11 }));
+    try std.testing.expect(eval_op(cell, .le, .{ .integer = 10 }));
+    try std.testing.expect(eval_op(cell, .lte, .{ .integer = 10 }));
+    try std.testing.expect(!eval_op(cell, .le, .{ .integer = 9 }));
+
+    var arr: std.json.Array = .init(std.testing.allocator);
+    defer arr.deinit();
+    try arr.append(.{ .integer = 5 });
+    try arr.append(.{ .integer = 10 });
+    try std.testing.expect(eval_op(cell, .one_of, .{ .array = arr }));
+    try std.testing.expect(eval_op(cell, .any_of, .{ .array = arr }));
 }

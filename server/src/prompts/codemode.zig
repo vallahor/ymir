@@ -102,8 +102,9 @@ const FILES_WRITE =
 const QUERY_LINE =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
-    "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in|not_in|between|null|not=...}} " ++
-    "(files: kind=\"dir\" lists folders; paths=d.qid lists their files). Tables: Repo/AST " ++
+    "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|" ++
+    "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; paths=d.qid lists their files). " ++
+    "Tables: Repo/AST " ++
     "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
@@ -191,8 +192,9 @@ const COMBOS_WRITE_2 =
     "after=\"^[#]include \",last=true}}})\n";
 const SHELL_AND_LUA_PRE =
     "Repo state: text(git{})\n\n" ++
-    "Shell to codemode (run{} stays for builds and project scripts; " ++
-    "inline interpreter one-liners are blocked in run{}, use Lua):\n" ++
+    "Shell to codemode (run{} stays for builds and project scripts; MUST: use Lua 5.4 + " ++
+    "codemode for text, JSON, and data work -- never run inline python, node, ruby, perl, " ++
+    "or any other non-Lua interpreter in run{}, blocked):\n" ++
     "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
@@ -228,7 +230,8 @@ const LUA_BLOCK =
 const HELPERS_RW =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
     "issue, http, help, recipe, continue, resume, lsp, pick, lines(path), stat, disk, " ++
-    "disk_free, remove{caches?, dir?} (build cache folders only, never other files), " ++
+    "disk_free, remove{caches?={\".zig-cache\",\"zig-out\"}, dir?} " ++
+    "(build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 const HELPERS_RO =

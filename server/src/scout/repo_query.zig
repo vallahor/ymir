@@ -41,7 +41,9 @@ pub const WhereOp = enum {
     gt,
     lt,
     ge,
+    gte,
     le,
+    lte,
     like,
     in,
     one_of,
@@ -2505,11 +2507,11 @@ fn eval_op(
         .ne => !cell_equals_json(cell, arg),
         .gt => (compare_cell_json(cell, arg) orelse return false) == .gt,
         .lt => (compare_cell_json(cell, arg) orelse return false) == .lt,
-        .ge => blk: {
+        .ge, .gte => blk: {
             const ord = compare_cell_json(cell, arg) orelse break :blk false;
             break :blk ord == .gt or ord == .eq;
         },
-        .le => blk: {
+        .le, .lte => blk: {
             const ord = compare_cell_json(cell, arg) orelse break :blk false;
             break :blk ord == .lt or ord == .eq;
         },

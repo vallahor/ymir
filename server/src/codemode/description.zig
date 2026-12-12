@@ -611,17 +611,25 @@ test "codemode description: inline interpreter clause, accept field, and catalog
 
     const main = try build(arena, .{ .form = .main });
     try testing.expect(
-        std.mem.find(u8, main, "inline interpreter one-liners are blocked in run{}") != null,
+        std.mem.find(
+            u8,
+            main,
+            "MUST: use Lua 5.4 + codemode for text, JSON, and data work -- never run inline " ++
+                "python, node, ruby, perl, or any other non-Lua interpreter in run{}, blocked",
+        ) != null,
     );
-    try testing.expect(std.mem.find(u8, main, "accept={\"<check>\"}") != null);
     try testing.expect(std.mem.find(u8, main, DELEGATE) != null);
     try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
 
     const ps = try build(arena, .{ .form = .main, .powershell = true });
     try testing.expect(
-        std.mem.find(u8, ps, "inline interpreter one-liners are blocked in run{}") != null,
+        std.mem.find(
+            u8,
+            ps,
+            "MUST: use Lua 5.4 + codemode for text, JSON, and data work -- never run inline " ++
+                "python, node, ruby, perl, or any other non-Lua interpreter in run{}, blocked",
+        ) != null,
     );
-
     // Subagents, oracles, and main runs without subagent in catalog omit delegation docs.
     for ([_]Options{
         .{ .form = .subagent },
@@ -736,7 +744,9 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "disk_free{path?}") != null);
     try testing.expect(std.mem.find(u8, main_text, "text(a, b, ...) and print(a, b, ...)") != null);
     try testing.expect(std.mem.find(u8, ro_sub, "remove{") == null);
-    try testing.expect(std.mem.find(u8, main_text, "remove{caches?, dir?}") != null);
+    try testing.expect(
+        std.mem.find(u8, main_text, "remove{caches?={\".zig-cache\",\"zig-out\"}, dir?}") != null,
+    );
 }
 
 test "codemode description: deliver{} line shows inline stage form in main TAIL only" {
@@ -774,13 +784,12 @@ test "codemode description: marker budget and zero frequency markers on check/te
     };
     for (cases) |opts| {
         const desc = try build(arena, opts);
-        try testing.expect(std.mem.count(u8, desc, "MUST") <= 4);
+        try testing.expect(std.mem.count(u8, desc, "MUST") <= 5);
         var it = std.mem.splitScalar(u8, desc, '\n');
         while (it.next()) |line| {
             const has_marker = std.mem.find(u8, line, "MUST") != null or
                 std.mem.find(u8, line, "CRITICAL") != null;
             if (has_marker) {
-                try testing.expect(std.mem.find(u8, line, "check{") == null);
                 try testing.expect(std.mem.find(u8, line, "tests{") == null);
             }
         }

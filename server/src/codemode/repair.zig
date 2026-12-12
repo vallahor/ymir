@@ -5,10 +5,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const Lexer = @import("../lua/lexer.zig");
 const Parser = @import("../lua/parser.zig");
 const hint = @import("hint.zig");
-
-/// The escapes of a Lua short string after a backslash; `x` needs two hex digits and `u` a `{`.
 const VALID_ESCAPES = "abfnrtvz\\\"'\n\r0123456789";
 
 /// `code` with its short strings repaired; `code` itself when nothing changes. A backslash
@@ -150,6 +149,232 @@ fn parse_of(gpa: Allocator, source: []const u8) Allocator.Error!Parse {
         "unfinished long string",
     ) != null) return .unfinished_long;
     return .other;
+}
+
+/// Maximum candidate closers tested per early-closed long string.
+const EARLY_CLOSERS_MAX: u32 = 16;
+
+const EarlyParse = union(enum) {
+    ok,
+    unfinished_long,
+    syntax: Lexer.Token,
+    other,
+};
+
+fn early_parse_of(gpa: Allocator, source: []const u8) Allocator.Error!EarlyParse {
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (try parser.parse(source, .{})) return .ok;
+    const failure = parser.err();
+    if (failure.kind != .syntax) return .other;
+    if (std.mem.find(u8, failure.message, "unfinished long string") != null) {
+        return .unfinished_long;
+    }
+    const at = parser.error_token() orelse return .other;
+    if (at.end > source.len) return .other;
+    return .{ .syntax = at };
+}
+
+fn closer_of_bracket(kind: Lexer.Tk) Lexer.Tk {
+    if (kind == Lexer.ch('{')) return Lexer.ch('}');
+    if (kind == Lexer.ch('(')) return Lexer.ch(')');
+    return Lexer.ch(']');
+}
+
+/// Scans tokens before `at_start` and returns the last long string of level >= 1 (`[=[`, `[==[`,
+/// ...), or null if none exists or an unmatched closing bracket occurred before `at_start`.
+fn last_long_string_before(
+    gpa: Allocator,
+    scratch: Allocator,
+    src: []const u8,
+    at_start: usize,
+) Allocator.Error!?Lexer.Token {
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    try parser.lex_only(src);
+    var open: std.ArrayList(Lexer.Tk) = .empty;
+    var nested_long: ?Lexer.Token = null;
+    var last_long: ?Lexer.Token = null;
+    while (true) {
+        const t = parser.lx.scan() catch |e| switch (e) {
+            error.ParseFailed => break,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (t.kind == .eos or t.start >= at_start) break;
+        if (t.kind == Lexer.ch('{') or t.kind == Lexer.ch('(') or t.kind == Lexer.ch('[')) {
+            try open.append(scratch, t.kind);
+        } else if (t.kind == Lexer.ch('}') or t.kind == Lexer.ch(')') or t.kind == Lexer.ch(']')) {
+            if (open.items.len == 0 or
+                closer_of_bracket(open.items[open.items.len - 1]) != t.kind)
+            {
+                return null;
+            }
+            _ = open.pop();
+        } else if (t.kind == .string and t.start + 3 < src.len and
+            src[t.start] == '[' and src[t.start + 1] == '=')
+        {
+            if (nested_long == null) {
+                if (long_level(src, t.start)) |lvl| {
+                    const dlen = lvl + 2;
+                    if (t.end >= t.start + 2 * dlen and t.end <= src.len) {
+                        const op = src[t.start .. t.start + dlen];
+                        const body = src[t.start + dlen .. t.end - dlen];
+                        if (std.mem.find(u8, body, op) != null) nested_long = t;
+                    }
+                }
+            }
+            last_long = t;
+        }
+    }
+    return nested_long orelse last_long;
+}
+
+/// Returns the `=` signs of the lowest long string level >= `min` whose closer does not occur in
+/// `body`.
+fn safe_long_eq(arena: Allocator, body: []const u8, min: usize) Allocator.Error![]const u8 {
+    var level = min;
+    while (level + 2 <= body.len) : (level += 1) {
+        const closer = try arena.alloc(u8, level + 2);
+        @memset(closer, '=');
+        closer[0] = ']';
+        closer[closer.len - 1] = ']';
+        if (std.mem.find(u8, body, closer) == null) break;
+    }
+    return hint.equals(arena, level);
+}
+
+fn count_non_overlapping(haystack: []const u8, needle: []const u8) usize {
+    assert(needle.len > 0);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (std.mem.find(u8, haystack[i..], needle)) |at| {
+        count += 1;
+        i += at + needle.len;
+    }
+    return count;
+}
+
+/// Repairs early-closed long strings (`[=[ ... ]=] ... ]=]`, `[==[ ... ]==] ... ]==]`) whose own
+/// text contains their closer, upgrading the outer delimiters to the next safe level if and only
+/// if there is a unique unambiguous closer that makes the whole source parse cleanly.
+/// Level 0 (`[[...]]`) is left to `slip.zig` hints because `]]` collides with index brackets.
+pub fn long_early_close(
+    gpa: Allocator,
+    arena: Allocator,
+    code: []const u8,
+) Allocator.Error!?Repaired {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    const EarlyAttempt = struct {
+        source: []const u8,
+        note: []const u8,
+        depth: u32,
+        min_err_start: usize,
+    };
+
+    var stack: std.ArrayList(EarlyAttempt) = .empty;
+    try stack.append(scratch, .{ .source = code, .note = "", .depth = 0, .min_err_start = 0 });
+    var found: ?EarlyAttempt = null;
+    var parses: u32 = 0;
+
+    while (stack.items.len > 0) {
+        const at = stack.pop().?;
+        if (parses == LONG_PARSES_MAX) return null;
+        parses += 1;
+        const err_tok = switch (try early_parse_of(gpa, at.source)) {
+            .ok => {
+                if (found != null) return null;
+                found = at;
+                continue;
+            },
+            .unfinished_long, .other => continue,
+            .syntax => |tok| tok,
+        };
+        if (at.depth >= LONG_REPAIRS_MAX) continue;
+        if (at.depth > 0 and err_tok.start < at.min_err_start) continue;
+
+        const s = at.source;
+        const l = try last_long_string_before(gpa, scratch, s, err_tok.start) orelse continue;
+        const level = long_level(s, l.start) orelse continue;
+        if (level == 0) continue;
+        const delim_len = level + 2;
+        if (l.end < l.start + 2 * delim_len or l.end > s.len) continue;
+
+        const opener = s[l.start .. l.start + delim_len];
+        const close = s[l.end - delim_len .. l.end];
+        const l_body = s[l.start + delim_len .. l.end - delim_len];
+        const nested_openers = count_non_overlapping(l_body, opener);
+        const has_nested = nested_openers > 0;
+        var open_count: usize = nested_openers;
+
+        var from: usize = l.end;
+        var tried: u32 = 0;
+        while (from < s.len and tried < EARLY_CLOSERS_MAX) {
+            const next_close_rel = std.mem.find(u8, s[from..], close) orelse break;
+            const next_open_rel = std.mem.find(u8, s[from..], opener);
+            if (next_open_rel != null and next_open_rel.? < next_close_rel) {
+                if (!has_nested) break;
+                open_count += 1;
+                from += next_open_rel.? + opener.len;
+                continue;
+            }
+            const pos = from + next_close_rel;
+            const end = pos + close.len;
+            from = end;
+
+            if (has_nested and open_count > 1) {
+                open_count -= 1;
+                continue;
+            }
+            if (has_nested and open_count == 1) {
+                open_count = 0;
+            }
+            tried += 1;
+            if (err_tok.start > pos) continue;
+
+            const body = s[l.start + delim_len .. pos];
+            const up = try safe_long_eq(scratch, body, level + 1);
+            const upgraded = try scratch.print("[{s}[{s}]{s}]", .{ up, body, up });
+            const repaired = try std.mem.concat(
+                scratch,
+                u8,
+                &.{ s[0..l.start], upgraded, s[end..] },
+            );
+            const step = try scratch.print(
+                "line {d}: {s}...{s} upgraded to [{s}[...]{s}] (closed early at line {d})",
+                .{
+                    hint.line_at(s, l.start),
+                    opener,
+                    close,
+                    up,
+                    up,
+                    hint.line_at(s, l.end - delim_len),
+                },
+            );
+            const note = if (at.note.len == 0) step else try std.mem.concat(
+                scratch,
+                u8,
+                &.{ at.note, "; ", step },
+            );
+            try stack.append(scratch, .{
+                .source = repaired,
+                .note = note,
+                .depth = at.depth + 1,
+                .min_err_start = l.start + upgraded.len,
+            });
+        }
+    }
+
+    const fix = found orelse return null;
+    if (fix.depth == 0) return null;
+    return .{
+        .source = try arena.dupe(u8, fix.source),
+        .note = try arena.dupe(u8, fix.note),
+    };
 }
 
 /// The level of the long bracket `[=*[` at `i`, or null.
@@ -350,4 +575,102 @@ test "codemode repair: valid escapes, long strings, comments and an unfinished s
         const repaired = try escapes(arena, code);
         try testing.expectEqual(code.ptr, repaired.ptr);
     }
+}
+
+test "codemode repair: early-closed long strings upgrade cleanly when unambiguous" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Nested [=[...]=] inside [=[...]=] upgrades to [==[...]==].
+    const nested1 = (try long_early_close(
+        testing.allocator,
+        arena,
+        "local s = [=[ outer [=[ inner ]=] tail ]=]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "local s = [==[ outer [=[ inner ]=] tail ]==]\nreturn s",
+        nested1.source,
+    );
+    try testing.expect(std.mem.find(u8, nested1.note, "[==[...]==]") != null);
+
+    // 2. Nested [==[...]==] inside [==[...]==] upgrades to [===[...]===].
+    const nested2 = (try long_early_close(
+        testing.allocator,
+        arena,
+        "local s = [==[ outer [==[ inner ]==] tail ]==]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "local s = [===[ outer [==[ inner ]==] tail ]===]\nreturn s",
+        nested2.source,
+    );
+    try testing.expect(std.mem.find(u8, nested2.note, "[===[...]===]") != null);
+
+    // 3. Multiple nested [=[...]=] blocks inside one outer [=[...]=].
+    const multi_nested = (try long_early_close(
+        testing.allocator,
+        arena,
+        "local s = [=[ a [=[ b ]=] c [=[ d ]=] e ]=]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "local s = [==[ a [=[ b ]=] c [=[ d ]=] e ]==]\nreturn s",
+        multi_nested.source,
+    );
+
+    // 4. Bare ]=] inside [=[...]=] (no inner opener) upgrades to [==[...]==].
+    const bare = (try long_early_close(
+        testing.allocator,
+        arena,
+        "local s = [=[ text with ]=] inside ]=]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "local s = [==[ text with ]=] inside ]==]\nreturn s",
+        bare.source,
+    );
+
+    // 5. Outer [=[ holding both ]=] and ]==] skips to [===[...]===].
+    const skip_lvl = (try long_early_close(
+        testing.allocator,
+        arena,
+        "edit{replace=[=[ text ]=] with [==[ inner ]==] end ]=]}",
+    )).?;
+    try testing.expectEqualStrings(
+        "edit{replace=[===[ text ]=] with [==[ inner ]==] end ]===]}",
+        skip_lvl.source,
+    );
+    const skip_nested = (try long_early_close(
+        testing.allocator,
+        arena,
+        "local s = [=[ [=[ a ]=] and [==[ b ]==] end ]=]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "local s = [===[ [=[ a ]=] and [==[ b ]==] end ]===]\nreturn s",
+        skip_nested.source,
+    );
+}
+
+test "codemode repair: early-closed long string refuses when ambiguous, separate, or invalid" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 1. Ambiguous: two different closers both make the whole source parse cleanly.
+    const ambig = "local s = [=[ a ]=] + ]=]\nlocal x = 1 -- ]=]\n";
+    try testing.expect(try long_early_close(testing.allocator, arena, ambig) == null);
+    // 2. Separate statements: must NOT swallow the next statement's [=[...]=].
+    const separate = "local a = [=[ foo ]=] bad_tok\nlocal b = [=[ bar ]=]\n";
+    try testing.expect(try long_early_close(testing.allocator, arena, separate) == null);
+
+    // 3. Still fails to parse after upgrading (unrelated syntax error).
+    const broken = "local s = [=[ a ]=] b ]=]\nreturn s(\n";
+    try testing.expect(try long_early_close(testing.allocator, arena, broken) == null);
+
+    // 4. Already valid source returns null.
+    try testing.expect(
+        try long_early_close(testing.allocator, arena, "local s = [=[ ok ]=]") == null,
+    );
+    // 5. Level 0 ([[...]]) stays unhandled by repair (left to slip.zig hint).
+    try testing.expect(
+        try long_early_close(testing.allocator, arena, "text(run({command=[[cd\n]]'path]]}))") ==
+            null,
+    );
 }

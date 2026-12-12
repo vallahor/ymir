@@ -101,6 +101,16 @@ pub fn hint_for(
             if (has(trimmed, "=>")) {
                 return prompts.STATIC.get(.syntax_arrow);
             }
+            if (lua_keyword_table_key(named.text, msg)) |kw| {
+                return switch (kw) {
+                    .in => prompts.STATIC.get(.syntax_lua_keyword_in),
+                    .not => prompts.STATIC.get(.syntax_lua_keyword_not),
+                    else => try arena.print(
+                        prompts.SYNTAX_LUA_KEYWORD_KEY_FMT,
+                        .{ @tagName(kw), @tagName(kw) },
+                    ),
+                };
+            }
         }
     }
     if (has(msg, "function arguments expected")) return prompts.STATIC.get(.method_args_expected);
@@ -150,6 +160,16 @@ pub fn hint_for(
                 }
                 i = @max(i + 1, e);
             }
+        }
+    }
+    // edit{path=t, after=[=[...]=], }}: an extra closing brace '}' after a trailing comma or table
+    if (has(msg, "near ','") or has(msg, "near '}'")) {
+        if (syntax_line(code, msg)) |named| {
+            const extra = extra_close_braces(code);
+            if (extra > 0) return arena.print(
+                prompts.EXTRA_CLOSE_BRACE_FMT,
+                .{ named.n, extra },
+            );
         }
     }
     // a long string closed early: its text held the closing bracket of its own level
@@ -211,7 +231,6 @@ pub fn hint_for(
         }
     }
     // store(k, {1, 2, a = 3}), json.encode(t): JSON holds a list or named keys, and a list has no
-    // holes
     if (has(msg, "object keys must be strings")) {
         return prompts.STATIC.get(.json_object_keys);
     }
@@ -443,6 +462,80 @@ fn quoted_after(msg: []const u8, marker: []const u8) ?[]const u8 {
     const end = std.mem.findScalar(u8, rest, '\'') orelse return null;
     if (end == 0) return null;
     return rest[0..end];
+}
+
+/// Closed set of Lua 5.4 reserved keywords that cannot be used as unquoted table keys.
+const LuaKeyword = enum {
+    @"and",
+    @"break",
+    do,
+    @"else",
+    elseif,
+    end,
+    false,
+    @"for",
+    function,
+    goto,
+    @"if",
+    in,
+    local,
+    nil,
+    not,
+    @"or",
+    repeat,
+    @"return",
+    then,
+    true,
+    until,
+    @"while",
+};
+
+fn is_ident_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Detects an unquoted Lua reserved keyword used as a table key (`{in={...}}`, `{not=...}`,
+/// `, end = 1`) on `line` when the parser reported a syntax error near that keyword or `=`.
+fn lua_keyword_table_key(line: []const u8, msg: []const u8) ?LuaKeyword {
+    const near = quoted_after(msg, "near '") orelse return null;
+    const near_kw = std.meta.stringToEnum(LuaKeyword, near);
+    const near_eq = near.len == 1 and near[0] == '=';
+    if (near_kw == null and !near_eq) return null;
+
+    var i: usize = 0;
+    while (i < line.len) {
+        const skipped = lua_skip(line, i);
+        if (skipped > i) {
+            i = skipped;
+            continue;
+        }
+        const at_delim = i == 0 or line[i] == '{' or line[i] == ',' or line[i] == ';';
+        if (!at_delim) {
+            i += 1;
+            continue;
+        }
+        var j: usize = if (i == 0 and line[0] != '{' and line[0] != ',' and line[0] != ';')
+            0
+        else
+            i + 1;
+        while (j < line.len and (line[j] == ' ' or line[j] == '\t')) j += 1;
+        const word_start = j;
+        while (j < line.len and is_ident_byte(line[j])) j += 1;
+        if (j > word_start) {
+            const word = line[word_start..j];
+            if (std.meta.stringToEnum(LuaKeyword, word)) |kw| {
+                var k = j;
+                while (k < line.len and (line[k] == ' ' or line[k] == '\t')) k += 1;
+                if (k < line.len and line[k] == '=' and
+                    (k + 1 >= line.len or line[k + 1] != '='))
+                {
+                    if (near_eq or near_kw == kw) return kw;
+                }
+            }
+        }
+        i = @max(i + 1, j);
+    }
+    return null;
 }
 
 pub fn equals(arena: Allocator, n: usize) Allocator.Error![]const u8 {
@@ -1757,10 +1850,47 @@ fn ymir_unknown_entity_field(msg: []const u8) ?YmirEntityField {
     return .{ .col = col, .entity = entity };
 }
 
+/// Counts unmatched closing braces `}` outside Lua strings and comments; 0 when balanced or open.
+fn extra_close_braces(code: []const u8) usize {
+    var opens: usize = 0;
+    var closes: usize = 0;
+    var i: usize = 0;
+    while (i < code.len) {
+        const skipped = lua_skip(code, i);
+        if (skipped > i) {
+            i = skipped;
+            continue;
+        }
+        if (code[i] == '{') {
+            opens += 1;
+        } else if (code[i] == '}') {
+            closes += 1;
+        }
+        i += 1;
+    }
+    return if (closes > opens) closes - opens else 0;
+}
+
 fn has_query_prefix(msg: []const u8) bool {
-    return has(msg, "query:") or has(msg, "file_query:") or
-        has(msg, "git_query:") or has(msg, "obs_query:") or
-        has(msg, "dep_graph:");
+    var rest = std.mem.trimStart(u8, msg, " \t\r\n");
+    if (std.mem.startsWith(u8, rest, "[")) {
+        if (std.mem.find(u8, rest, "]:")) |close| {
+            const after = rest[close + 2 ..];
+            var i: usize = 0;
+            while (i < after.len and std.ascii.isDigit(after[i])) i += 1;
+            if (i > 0 and i < after.len and after[i] == ':') {
+                rest = std.mem.trimStart(u8, after[i + 1 ..], " \t");
+            }
+        }
+    }
+    if (std.mem.startsWith(u8, rest, "Error:")) {
+        rest = std.mem.trimStart(u8, rest["Error:".len..], " \t");
+    }
+    return std.mem.startsWith(u8, rest, "query:") or
+        std.mem.startsWith(u8, rest, "file_query:") or
+        std.mem.startsWith(u8, rest, "git_query:") or
+        std.mem.startsWith(u8, rest, "obs_query:") or
+        std.mem.startsWith(u8, rest, "dep_graph:");
 }
 
 fn is_ast_query_error(msg: []const u8) bool {
@@ -1957,10 +2087,12 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
     }
 
     // 4. Invalid order field or syntax.
-    if (has(msg, "invalid order") or has(msg, "order must be") or has(msg, "unknown order")) {
+    if (has(msg, "invalid order") or has(msg, "order must be") or has(msg, "unknown order") or
+        has(msg, "order is a field name") or has(msg, "order is empty") or
+        has(msg, "order is a list"))
+    {
         return prompts.QUERY_STATIC.get(.invalid_order);
     }
-
     // 5. Unknown column or all selected fields unknown.
     if (entity_field != null or has(msg, "query: unknown column") or
         has(msg, "all selected fields are unknown"))
@@ -2383,4 +2515,98 @@ test "codemode hint: syntax Error/Next step guidance and stat/disk_free typo hin
         "[string \"codemode\"]:1: attempt to call a nil value (global 'diskfree')",
     );
     try testing.expect(std.mem.find(u8, df_typo, "closest: disk_free") != null);
+}
+
+test "codemode hint: Lua reserved keywords as unquoted table keys get dedicated hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // {in={...}} even when the script also contains \" or \n (must NOT fall through to [=[...]=]).
+    const in_hint = try hint(
+        arena,
+        "local q = query{from=\"runs\", where={state={in={\"a\",\"b\"}}}}\nlocal s = \"x\\ny\"",
+        "[string \"codemode\"]:1: unexpected symbol near 'in'",
+    );
+    try testing.expect(std.mem.find(u8, in_hint, "[\"in\"]={...}") != null);
+    try testing.expect(std.mem.find(u8, in_hint, "one_of={...}") != null);
+    try testing.expect(std.mem.find(u8, in_hint, "long brackets") == null);
+
+    // {not={...}} triggers unexpected symbol near '=' in Lua 5.4.
+    const not_hint = try hint(
+        arena,
+        "local q = query{from=\"runs\", where={not={state=\"failed\"}}}",
+        "[string \"codemode\"]:1: unexpected symbol near '='",
+    );
+    try testing.expect(std.mem.find(u8, not_hint, "[\"not\"]={...}") != null);
+
+    // Other Lua reserved keyword table keys (e.g. {end=1}).
+    const end_hint = try hint(
+        arena,
+        "local t = {end = 1}",
+        "[string \"codemode\"]:1: unexpected symbol near 'end'",
+    );
+    try testing.expect(std.mem.find(u8, end_hint, "[\"end\"]=") != null);
+
+    // Multi-line table with unquoted keyword key.
+    const ml_hint = try hint(
+        arena,
+        "local q = query{\n  where = {\n    in = {\"a\"},\n  }\n}",
+        "[string \"codemode\"]:3: unexpected symbol near 'in'",
+    );
+    try testing.expect(std.mem.find(u8, ml_hint, "[\"in\"]={...}") != null);
+
+    // Non-table-key local multi-assign still keeps its own hint.
+    const local_hint = try hint(
+        arena,
+        "local a = 1, b = 2",
+        "[string \"codemode\"]:1: unexpected symbol near '='",
+    );
+    try testing.expect(std.mem.find(u8, local_hint, "reserved keyword") == null);
+
+    // Order syntax error from subagent/query.zig routes to invalid_order hint.
+    const ord_hint = try hint(
+        arena,
+        "query{from=\"messages\", order={desc=\"id\"}}",
+        "query: order is a field name or a list of them; use order=\"-id\" or order={\"-id\"}",
+    );
+    try testing.expect(std.mem.find(u8, ord_hint, "order=\"-field\"") != null);
+}
+
+test "codemode hint: has_query_prefix ignores query: in body and extra close brace gets hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Item 11: done{} error mentioning "query:" in its body must NOT receive a query{} hint.
+    try testing.expect(!has_query_prefix("done: summary mentions query: runs"));
+    try testing.expect(!has_query_prefix("[string \"codemode\"]:4: done: bad (see query: foo)"));
+    try testing.expect(has_query_prefix("query: unknown field foo"));
+    try testing.expect(
+        has_query_prefix("[string \"codemode\"]:2: Error: query: unknown field foo"),
+    );
+    try testing.expect(has_query_prefix("Error: file_query: missing path"));
+    const done_hint = try hint(
+        arena,
+        "done{status=\"pass\", summary=\"checked query: runs\"}",
+        "[string \"codemode\"]:1: done: missing required checks field (note: query: ok)",
+    );
+    try testing.expect(std.mem.find(u8, done_hint, "query{from=\"files\"") == null);
+
+    // Item 14: extra closing brace '}' after trailing comma in table gets dedicated hint.
+    const brace_hint = try hint(
+        arena,
+        "edit{path=t, line=108, after=[=[const x = {1};]=], }}",
+        "[string \"codemode\"]:1: syntax error near ','",
+    );
+    try testing.expect(std.mem.find(u8, brace_hint, "1 '}' more than '{'") != null);
+    try testing.expect(std.mem.find(u8, brace_hint, "remove the extra '}'") != null);
+
+    // Balanced braces with near ',' do NOT trigger extra close brace hint.
+    const balanced_hint = try hint(
+        arena,
+        "local x = {a = 1, , b = 2}",
+        "[string \"codemode\"]:1: unexpected symbol near ','",
+    );
+    try testing.expect(std.mem.find(u8, balanced_hint, "more than '{'") == null);
 }
