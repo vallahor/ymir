@@ -9511,7 +9511,8 @@ fn extract_filter_names(arena: Allocator, cmd: []const u8) Allocator.Error![]con
             }
         }
         var end = start;
-        while (end < cmd.len and cmd[end] != ' ' and cmd[end] != '\t' and cmd[end] != '\n') end += 1;
+        while (end < cmd.len and cmd[end] != ' ' and
+            cmd[end] != '\t' and cmd[end] != '\n') end += 1;
         if (end > start) try out.append(arena, cmd[start..end]);
         i = end;
     }
@@ -9571,7 +9572,12 @@ fn record_bash_verification(
     if (known.kind == .tests) {
         const output = if (detail.spill) |file| blk: {
             const io = runner.options.io orelse break :blk result.text;
-            break :blk std.Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(4 << 20)) catch result.text;
+            break :blk std.Io.Dir.cwd().readFileAlloc(
+                io,
+                file,
+                arena,
+                .limited(4 << 20),
+            ) catch result.text;
         } else result.text;
         const fmt_name: []const u8 = if (known.format) |f| @tagName(f) else "lines";
         const parsed_report = try lua_parsers.parse(arena, cfg.parsers, fmt_name, output, .{

@@ -764,7 +764,7 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     try testing.expectEqual(planner.StepState.skipped, br_plan.steps[1].state);
 }
 
-test "done auto-fill: minimal done{status, summary} fills checks, red_green, git, not_checked; explicit overrides" {
+test "done auto-fill: minimal done fills checks, red_green, git, not_checked" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -874,7 +874,12 @@ test "done auto-fill: minimal done{status, summary} fills checks, red_green, git
     );
     errdefer std.debug.print("auto-fill done failed: {s}\n", .{ok_res.text});
     try testing.expect(!ok_res.failed);
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, ok_res.details_json, .{});
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        ok_res.details_json,
+        .{},
+    );
     const obj = parsed.object;
     try testing.expectEqual(@as(usize, 2), obj.get("checks").?.array.items.len);
     try testing.expectEqual(@as(usize, 1), obj.get("red_green").?.array.items.len);
@@ -900,7 +905,12 @@ test "done auto-fill: minimal done{status, summary} fills checks, red_green, git
             "\"checks\":[{\"cmd\":\"custom check\",\"exit\":0}],\"not_checked\":[\"manual gap\"]}",
     );
     try testing.expect(!override_res.failed);
-    const ov = (try std.json.parseFromSliceLeaky(std.json.Value, arena, override_res.details_json, .{})).object;
+    const ov = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        override_res.details_json,
+        .{},
+    )).object;
     try testing.expectEqual(@as(usize, 1), ov.get("checks").?.array.items.len);
     try testing.expectEqualStrings(
         "custom check",

@@ -530,7 +530,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "\"pass\"|\"issues\"|\"blocked\"",
                 "string",
                 "string (alias for summary)",
-                "\"from_run\"|({cmd:string, exit:integer}|{n:integer, pass:boolean, note?:string})[]|table",
+                "\"from_run\"|({cmd:string, exit:integer}|" ++
+                    "{n:integer, pass:boolean, note?:string})[]|table",
                 "string[]",
                 "string[]",
                 "string[]|{name:string, package?:string}[]",
@@ -546,7 +547,8 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "\"approve\"|\"changes\"|\"pass\"|\"fail\"",
                 "string[]",
                 "string[]",
-                "{text:string, verdict:\"pass\"|\"fail\", evidence:{cmd:string}|{path:string, line:integer}}[]",
+                "{text:string, verdict:\"pass\"|\"fail\", " ++
+                    "evidence:{cmd:string}|{path:string, line:integer}}[]",
                 "{criterion:integer|string, hint:string}[]",
                 "string",
                 "{item:string, evidence:string}[]",
@@ -963,7 +965,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "done",
-        "[{\"mode\":\"data\",\"optional\":[\"summary_cut\"],\"required\":[\"status\",\"summary\"," ++
+        "[{\"mode\":\"data\",\"optional\":[\"summary_cut\"]," ++
+            "\"required\":[\"status\",\"summary\"," ++
             "\"checks\",\"issues\",\"not_checked\",\"sha\",\"branch\",\"base\",\"ahead\"," ++
             "\"dirty\",\"no_changes\",\"at\",\"line\",\"red_green\",\"kind\",\"result\"]," ++
             "\"shape\":\"table\",\"when\":\"always\",\"note\":" ++
@@ -975,7 +978,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
             "  -- fix pass: done{status=\\\"pass\\\", summary=\\\"fixed off-by-one\\\", " ++
             "cause=\\\"loop ended at len-1\\\", red_green={\\\"parse handles empty\\\"}, " ++
             "checks=\\\"from_run\\\"}\\n" ++
-            "  -- issues: done{status=\\\"issues\\\", summary=\\\"server fixed; gui unchecked\\\", " ++
+            "  -- issues: done{status=\\\"issues\\\", " ++
+            "summary=\\\"server fixed; gui unchecked\\\", " ++
             "issues={\\\"gui test not run\\\"}, not_checked={\\\"zig build gui_test\\\"}}\"}]",
     },
     .{

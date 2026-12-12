@@ -6106,7 +6106,8 @@ fn validate_and_build_report(
             const no_check_detail = if (accept_items.len > 0)
                 try arena.print(
                     "this run changed files and has no recorded check; run run{{cmd={s}}} " ++
-                        "(or steps{{}} / tests{{}}) first, or report status=\"issues\" with not_checked",
+                        "(or steps{{}} / tests{{}}) first, or report status=\"issues\" with " ++
+                        "not_checked",
                     .{try link_module.quote_alloc(arena, accept_items[0])},
                 )
             else
@@ -6933,7 +6934,8 @@ fn build_typed_result(
             .not_checked = not_checked,
             .cause = try clip(arena, blk_cause: {
                 const raw = std.mem.trim(u8, args.cause, " \t\r\n");
-                break :blk_cause if (raw.len > 0) raw else if (verb == .report) call_values.summary else "";
+                if (raw.len > 0) break :blk_cause raw;
+                break :blk_cause if (verb == .report) call_values.summary else "";
             }),
         } },
         .investigate => blk: {
@@ -6941,7 +6943,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6950,7 +6959,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         try arena.print("{s} Form: {s}", .{ why, form }),
                 },
@@ -6959,7 +6975,8 @@ fn build_typed_result(
                 .findings = findings,
                 .answer = try clip(arena, blk_ans: {
                     const raw = std.mem.trim(u8, args.answer, " \t\r\n");
-                    break :blk_ans if (raw.len > 0) raw else if (verb == .report) call_values.summary else "";
+                    if (raw.len > 0) break :blk_ans raw;
+                    break :blk_ans if (verb == .report) call_values.summary else "";
                 }),
                 .open_questions = open_q,
             } };
@@ -6969,7 +6986,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6982,7 +7006,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         try arena.print("{s} Form: {s}", .{ why, form }),
                 },
@@ -7018,7 +7049,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7027,7 +7065,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7049,7 +7094,14 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text_for(arena, verb, .bad_value, detail, kind, call_values)
+                            try result_module.refusal_text_for(
+                                arena,
+                                verb,
+                                .bad_value,
+                                detail,
+                                kind,
+                                call_values,
+                            )
                         else
                             try arena.print(
                                 "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
@@ -7086,7 +7138,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7095,7 +7154,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7110,7 +7176,14 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text_for(arena, verb, .bad_value, detail, kind, call_values)
+                            try result_module.refusal_text_for(
+                                arena,
+                                verb,
+                                .bad_value,
+                                detail,
+                                kind,
+                                call_values,
+                            )
                         else
                             try arena.print(
                                 "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
@@ -7135,7 +7208,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7144,7 +7224,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7157,7 +7244,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7166,7 +7260,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -15349,8 +15450,11 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
     try testing.expect(!report.is_error);
-    const want = try arena.print("issues · {s} · 2 checks, 1 failed · uncommitted · red_green: " ++
-        "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run", .{history.head});
+    const want = try arena.print(
+        "issues · {s} · 2 checks, 1 failed · uncommitted · red_green: " ++
+            "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run",
+        .{history.head},
+    );
     try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
     const after_trees = (try git_exec.git(arena, io, tree, &wt_list)) orelse
@@ -26187,9 +26291,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try testing.expect(std.mem.startsWith(u8, r_miss.text, "done{}: missing required field: "));
         try testing.expect(std.mem.find(u8, r_miss.text, "Form: done{") != null);
         try testing.expect(std.mem.find(u8, r_miss.text, "deliver{") == null);
-        try testing.expect(
-            std.mem.find(u8, r_miss.text, "checks={{cmd=\"zig build check exit 0\", exit=0}}") != null,
-        );
+        try testing.expect(std.mem.find(
+            u8,
+            r_miss.text,
+            "checks={{cmd=\"zig build check exit 0\", exit=0}}",
+        ) != null);
     }
     {
         var coord: Coordination = undefined;
@@ -26246,7 +26352,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try testing.expect(
             std.mem.startsWith(u8, r_nc.text, "done{}: pass needs at least one passing check: "),
         );
-        try testing.expect(std.mem.find(u8, r_nc.text, "Form: done{status=\"pass\", summary=\"edited\"") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            r_nc.text,
+            "Form: done{status=\"pass\", summary=\"edited\"",
+        ) != null);
         try testing.expect(std.mem.find(u8, r_nc.text, "deliver{") == null);
     }
     // 2. Summarize pass refusal ends with Form: done{...} keeping summary.
@@ -26278,7 +26388,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_sum.failed);
         try testing.expect(std.mem.startsWith(u8, r_sum.text, "done{}: invalid result value: "));
-        try testing.expect(std.mem.find(u8, r_sum.text, "Form: done{status=\"pass\", summary=\"ok\"") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            r_sum.text,
+            "Form: done{status=\"pass\", summary=\"ok\"",
+        ) != null);
         try testing.expect(std.mem.find(u8, r_sum.text, "deliver{") == null);
     }
     // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with deliver{} Form.
@@ -26309,9 +26423,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_del.failed);
         try testing.expect(std.mem.startsWith(u8, r_del.text, "done{}: missing required field: "));
-        try testing.expect(
-            std.mem.find(u8, r_del.text, "Form: deliver{verb=\"investigate\", status=\"pass\", summary=\"done\"") != null,
-        );
+        try testing.expect(std.mem.find(
+            u8,
+            r_del.text,
+            "Form: deliver{verb=\"investigate\", status=\"pass\", summary=\"done\"",
+        ) != null);
     }
 }
 
@@ -26392,9 +26508,21 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
 
     // 1. All statuses (pass, issues, blocked) refused while 2 children live, naming both IDs.
     for ([_]struct { args: []const u8, status: []const u8, summary: []const u8 }{
-        .{ .args = "{\"status\":\"pass\",\"summary\":\"all good\"}", .status = "pass", .summary = "all good" },
-        .{ .args = "{\"status\":\"issues\",\"summary\":\"partial\"}", .status = "issues", .summary = "partial" },
-        .{ .args = "{\"status\":\"blocked\",\"summary\":\"stuck\"}", .status = "blocked", .summary = "stuck" },
+        .{
+            .args = "{\"status\":\"pass\",\"summary\":\"all good\"}",
+            .status = "pass",
+            .summary = "all good",
+        },
+        .{
+            .args = "{\"status\":\"issues\",\"summary\":\"partial\"}",
+            .status = "issues",
+            .summary = "partial",
+        },
+        .{
+            .args = "{\"status\":\"blocked\",\"summary\":\"stuck\"}",
+            .status = "blocked",
+            .summary = "stuck",
+        },
     }) |case| {
         const res = try Coordination.helper_call(&coord, arena, .done, case.args, &stop);
         try testing.expect(res.failed);

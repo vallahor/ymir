@@ -736,7 +736,7 @@ test "codemode description: inline interpreter clause, accept field, and catalog
     }
 }
 
-test "codemode description: done{} line shows minimal MUST form on one line in main and subagent forms" {
+test "codemode description: done{} line shows minimal MUST form in main and subagent" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();

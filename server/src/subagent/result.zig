@@ -566,7 +566,12 @@ pub fn deliver_hint(kind: TaskKind) []const u8 {
 const HINT_SUMMARY_MAX: usize = 120;
 const HINT_CHECKS_MAX: usize = 3;
 
-fn append_lua_quoted(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8, max_len: usize) Allocator.Error!void {
+fn append_lua_quoted(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    text: []const u8,
+    max_len: usize,
+) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const clipped = if (trimmed.len > max_len) blk: {
         var end = max_len;
@@ -578,7 +583,11 @@ fn append_lua_quoted(out: *std.ArrayList(u8), allocator: Allocator, text: []cons
     try out.appendSlice(allocator, quoted);
 }
 
-fn append_checks_hint(out: *std.ArrayList(u8), allocator: Allocator, checks: []const Check) Allocator.Error!void {
+fn append_checks_hint(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    checks: []const Check,
+) Allocator.Error!void {
     try out.appendSlice(allocator, ", checks={");
     const shown = @min(checks.len, HINT_CHECKS_MAX);
     for (checks[0..shown], 0..) |c, i| {
@@ -625,20 +634,24 @@ pub fn call_hint(
                 .fix => try out.appendSlice(allocator, ", cause=\"...\", red_green={\"<test>\"}"),
                 .investigate => try out.appendSlice(
                     allocator,
-                    ", answer=\"...\", findings={{path=\"...\", line=1, claim=\"...\", evidence=\"...\"}}",
+                    ", answer=\"...\", findings={{path=\"...\", line=1, " ++
+                        "claim=\"...\", evidence=\"...\"}}",
                 ),
                 .design => try out.appendSlice(
                     allocator,
-                    ", doc_path=\"docs/x.md\", slices={{title=\"...\", accept=\"...\", files={\"...\"}}}",
+                    ", doc_path=\"docs/x.md\", slices={{title=\"...\", " ++
+                        "accept=\"...\", files={\"...\"}}}",
                 ),
                 .review => try out.appendSlice(allocator, ", verdict=\"approve\"|\"changes\""),
                 .eval => try out.appendSlice(
                     allocator,
-                    ", verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}",
+                    ", verdict=\"pass\"|\"fail\", criteria={{text=\"...\", " ++
+                        "verdict=\"pass\", evidence={cmd=\"...\"}}}",
                 ),
                 .summarize => try out.appendSlice(
                     allocator,
-                    ", doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, decisions_needed={}, next={}, cursor=\"...\"",
+                    ", doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, " ++
+                        "blockers={}, decisions_needed={}, next={}, cursor=\"...\"",
                 ),
             }
             if (values.checks.len > 0) {
@@ -660,11 +673,13 @@ pub fn call_hint(
                 ),
                 .investigate => try out.appendSlice(
                     allocator,
-                    ", result={answer=\"...\", findings={{path=\"...\", line=1, claim=\"...\", evidence=\"...\"}}}",
+                    ", result={answer=\"...\", findings={{path=\"...\", line=1, " ++
+                        "claim=\"...\", evidence=\"...\"}}}",
                 ),
                 .design => try out.appendSlice(
                     allocator,
-                    ", result={doc_path=\"docs/x.md\", slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}",
+                    ", result={doc_path=\"docs/x.md\", slices={{title=\"...\", " ++
+                        "accept=\"...\", files={\"...\"}}}}",
                 ),
                 .review => try out.appendSlice(
                     allocator,
@@ -672,11 +687,13 @@ pub fn call_hint(
                 ),
                 .eval => try out.appendSlice(
                     allocator,
-                    ", result={verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+                    ", result={verdict=\"pass\"|\"fail\", criteria={{text=\"...\", " ++
+                        "verdict=\"pass\", evidence={cmd=\"...\"}}}}",
                 ),
                 .summarize => try out.appendSlice(
                     allocator,
-                    ", result={doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, decisions_needed={}, next={}, cursor=\"...\"}",
+                    ", result={doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, " ++
+                        "blockers={}, decisions_needed={}, next={}, cursor=\"...\"}",
                 ),
             }
             if (values.checks.len > 0) {

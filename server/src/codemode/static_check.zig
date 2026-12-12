@@ -35,7 +35,12 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
-    .{ .helper = .done, .field = "result", .fix = "pass task-kind fields directly on done{} (cause, red_green, answer, doc_path, verdict) or put details in summary" },
+    .{
+        .helper = .done,
+        .field = "result",
+        .fix = "pass task-kind fields directly on done{} " ++
+            "(cause, red_green, answer, doc_path, verdict) or put details in summary",
+    },
     .{ .helper = .done, .field = "root_cause", .fix = "cause (for fix) or summary" },
     .{ .helper = .done, .field = "reason", .fix = "summary" },
     .{ .helper = .done, .field = "message", .fix = "summary" },
@@ -525,7 +530,8 @@ fn helper_problem(
             ));
         } else if (helper == .done) {
             try meant.append(arena, try arena.print(
-                "unknown field {s} (put content in summary or a task-kind field: cause, answer, doc_path, verdict)",
+                "unknown field {s} (put content in summary or a task-kind field: " ++
+                    "cause, answer, doc_path, verdict)",
                 .{key},
             ));
         } else {

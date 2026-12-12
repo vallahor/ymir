@@ -179,7 +179,9 @@ fn runner_has_name_filter(runner: *const checks.Runner) bool {
         }
     }
     for (runner.env) |pair| {
-        if (std.mem.find(u8, pair.value, "{name}") != null or std.mem.find(u8, pair.value, "{names}") != null) {
+        if (std.mem.find(u8, pair.value, "{name}") != null or
+            std.mem.find(u8, pair.value, "{names}") != null)
+        {
             return true;
         }
     }
@@ -203,8 +205,9 @@ pub fn build_command(
     test_name: red_green.Named,
 ) Allocator.Error!BuiltCommand {
     const has_filter = runner_has_name_filter(runner);
-    const use_default_args = !test_name.explicit_package and has_filter and ((runner.args.len > 0 and (runner.dirs.len == 0 or red_green.whole(test_name))) or
-        !runner_has_args(runner));
+    const use_default_args = !test_name.explicit_package and has_filter and
+        ((runner.args.len > 0 and (runner.dirs.len == 0 or red_green.whole(test_name))) or
+            !runner_has_args(runner));
     if (use_default_args) {
         return .{
             .command = try checks.words(arena, runner, &.{}, &.{test_name.@"test"}),
@@ -228,7 +231,10 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     if (runner.timeout_s > 0) timeout = @min(timeout, runner.timeout_s);
     const test_name = input.test_name;
     const built = try build_command(arena, runner, test_name);
-    const command = try arena.print("(cd -- {s} && {s})", .{ try checks.shell_quote(arena, dir), built.command });
+    const command = try arena.print(
+        "(cd -- {s} && {s})",
+        .{ try checks.shell_quote(arena, dir), built.command },
+    );
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command, .timeout = timeout }, .{});
     switch (runtime.gate.check(.{ .id = "red-green", .name = "bash", .args = args, .stop = input.stop })) {
         .allow => {},
@@ -297,16 +303,20 @@ fn first_text(text: []const u8) []const u8 {
     return first[0..end];
 }
 
-test "red_green_run: builds zig test command from checks config without treating test name as step" {
+test "red_green_run: builds zig test command from checks config" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Reads the actual repo .ymir/checks.json and verifies a named zig test runs test_server -Dui=none.
+    // Reads the repo .ymir/checks.json and checks a named zig test uses test_server -Dui=none.
     const loaded = try checks.load(arena, testing.io, &.{".ymir/checks.json"});
     const repo_runner = loaded.config.runner("tests") orelse return error.MissingTestsRunner;
-    const bare = switch (try red_green.names(arena, .{ .string = "done: signature and contract" }, 8)) {
+    const bare = switch (try red_green.names(
+        arena,
+        .{ .string = "done: signature and contract" },
+        8,
+    )) {
         .tests => |t| t[0],
         .why => return error.BadName,
     };
@@ -318,7 +328,11 @@ test "red_green_run: builds zig test command from checks config without treating
     );
 
     // A Zig test name containing a dot still uses runner.args instead of splitting as a step name.
-    const dotted = switch (try red_green.names(arena, .{ .string = "red_green.zig: parses named" }, 8)) {
+    const dotted = switch (try red_green.names(
+        arena,
+        .{ .string = "red_green.zig: parses named" },
+        8,
+    )) {
         .tests => |t| t[0],
         .why => return error.BadName,
     };

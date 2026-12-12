@@ -10671,7 +10671,8 @@ test "runner process: done{} in subagent codemode checks result and sends status
     // A status word agents write (OK) is a pass; a text check with an exit is a check, one that
     // did not run is a note. The pass goes to the host as a report request.
     const CODE_HINT_EMPTY = "done{status=\"pass\", summary=\"x\", checks={{cmd=\"...\", exit=0}}}";
-    const CODE_HINT_FAIL = "done{status=\"pass\", summary=\"...\", checks={{cmd=\"make test\", exit=2}}}";
+    const CODE_HINT_FAIL = "done{status=\"pass\", summary=\"...\", " ++
+        "checks={{cmd=\"make test\", exit=2}}}";
     try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is " ++
         "not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
         "|[string \"codemode\"]:2: done{}: pass needs at least one passing check: this run " ++

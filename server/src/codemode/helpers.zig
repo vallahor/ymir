@@ -1306,7 +1306,11 @@ fn fail_at(
 }
 
 const DONE_UNKNOWN_WHERE = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "result", "pass task-kind fields directly on done{} (cause, red_green, answer, doc_path, verdict) or put details in summary" },
+    .{
+        "result",
+        "pass task-kind fields directly on done{} " ++
+            "(cause, red_green, answer, doc_path, verdict) or put details in summary",
+    },
     .{ "root_cause", "put in cause (for fix) or summary" },
     .{ "reason", "put in summary" },
     .{ "message", "put in summary" },

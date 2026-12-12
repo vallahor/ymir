@@ -588,7 +588,7 @@ test "red green: recorded_checks keeps latest executions and excludes non-test s
     try testing.expect(r2.matches_ran("zig build test -Dfilter=one", 0));
 }
 
-test "red green: bare Zig test name recorded via tests{names=...} red then green verifies in history" {
+test "red green: bare Zig test name recorded red then green verifies in history" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -622,7 +622,7 @@ test "red green: bare Zig test name recorded via tests{names=...} red then green
     try testing.expectEqual(std.meta.Tag(History).verified, std.meta.activeTag(h));
 }
 
-test "red green: inferred_tests finds verified red->green pairs and derive_not_checked finds uncovered accept checks" {
+test "red green: inferred_tests and derive_not_checked cover red->green and accept" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

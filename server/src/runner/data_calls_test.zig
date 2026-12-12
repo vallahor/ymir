@@ -214,7 +214,8 @@ test "quote refusal: report quotes the status and the check command" {
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1.5}}}))",
             .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
                 "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\": exit 1.5 is not a whole " ++
-                "number.. Form: done{status=\"pass\", summary=\"s\", checks={{cmd=\"...\", exit=0}}}",
+                "number.. Form: done{status=\"pass\", summary=\"s\", " ++
+                "checks={{cmd=\"...\", exit=0}}}",
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
@@ -222,7 +223,8 @@ test "quote refusal: report quotes the status and the check command" {
             .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
                 "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" has no exit: give the exit " ++
                 "status you read, as {cmd=\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\", " ++
-                "exit=0}.. Form: done{status=\"pass\", summary=\"s\", checks={{cmd=\"...\", exit=0}}}",
+                "exit=0}.. Form: done{status=\"pass\", summary=\"s\", " ++
+                "checks={{cmd=\"...\", exit=0}}}",
         },
     });
 }
