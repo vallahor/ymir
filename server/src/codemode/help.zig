@@ -50,7 +50,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts a reviewer subagent for `of`." },
+        "{run:string, role:string, text}: starts a reviewer subagent for finished child `of` " ++
+        "(never self)." },
     .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
         "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
         "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
@@ -133,9 +134,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "findings?:{path:string, line:integer, claim:string, evidence:string}[], " ++
         "open_questions?:string[], doc_path?:string (design), slices?:{title:string, " ++
         "accept:string, files:string[]}[], decisions_needed?:string[], " ++
-        "verdict?:\"approve\"|\"changes\"|\"pass\"|\"fail\", blockers?:string[], " ++
-        "notes?:string[], criteria?:{text:string, verdict:\"pass\"|\"fail\", " ++
-        "evidence:{cmd:string}|{path:string, line:integer}}[], " ++
+        "verdict?:\"approve\"|\"changes\"|\"pass\"|\"fail\", " ++
+        "blockers?:{path:string, line:integer, why:string}[], " ++
+        "notes?:{text:string, owner:string}[], " ++
+        "criteria?:{text:string, verdict:\"pass\"|\"fail\"|\"unverified\", " ++
+        "evidence?:{cmd:string, exit?:integer, log?:string}|{path:string, line:integer}}[], " ++
         "rework?:{criterion:integer|string, hint:string}[], doing?:string, " ++
         "done_since?:{item:string, evidence:string}[], next?:string[], cursor?:string} -> " ++
         "{status:string, summary:string, summary_cut?:boolean, checks:{cmd, exit, origin}[], " ++
@@ -149,6 +152,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "  -- fix pass: done{status=\"pass\", summary=\"fixed off-by-one\", " ++
         "cause=\"loop ended at len-1\", red_green={\"parse handles empty\"}, " ++
         "checks=\"from_run\"}\n" ++
+        "  -- review: done{status=\"pass\", verdict=\"changes\", summary=\"1 blocker\", " ++
+        "blockers={{path=\"src/a.zig\", line=12, why=\"null deref\"}}, " ++
+        "notes={{text=\"clean split\", owner=\"reviewer\"}}}\n" ++
+        "  -- eval: done{status=\"pass\", verdict=\"pass\", summary=\"verified\", " ++
+        "criteria={{text=\"checks pass\", verdict=\"pass\", " ++
+        "evidence={cmd=\"zig build check\"}}}}\n" ++
         "  -- issues: done{status=\"issues\", summary=\"server fixed; gui unchecked\", " ++
         "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
     .{ "deliver", "deliver{verb?:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
@@ -755,10 +764,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "{title:string, accept:string, files:string[]}[]",
                 "string[]",
                 "\"approve\"|\"changes\"|\"pass\"|\"fail\"",
-                "string[]",
-                "string[]",
-                "{text:string, verdict:\"pass\"|\"fail\", " ++
-                    "evidence:{cmd:string}|{path:string, line:integer}}[]",
+                "{path:string, line:integer, why:string}[]",
+                "{text:string, owner:string}[]",
+                "{text:string, verdict:\"pass\"|\"fail\"|\"unverified\", " ++
+                    "evidence?:{cmd:string, exit?:integer, log?:string}|" ++
+                    "{path:string, line:integer}}[]",
                 "{criterion:integer|string, hint:string}[]",
                 "string",
                 "{item:string, evidence:string}[]",

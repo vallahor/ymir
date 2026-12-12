@@ -670,3 +670,53 @@ test "contract parity 7: zero stale removed-syntax hints in helpers, hints, and 
     try testing.expect(std.mem.find(u8, h_str, "replace=[=[...]=]") != null);
     try testing.expect(std.mem.find(u8, sc_stat, "names=true") == null);
 }
+
+test "contract parity 8: done help matches validator and help(subagent) omits subagent{}" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const full = try FullCatalog.init(arena);
+
+    const sig = help.SIGNATURES.get("done") orelse return error.TestExpectedEqual;
+    try testing.expect(
+        std.mem.indexOf(u8, sig, "blockers?:{path:string, line:integer, why:string}[]") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, sig, "notes?:{text:string, owner:string}[]") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, sig, "verdict:\"pass\"|\"fail\"|\"unverified\"") != null,
+    );
+
+    const args = help.ARGUMENTS.get("done") orelse return error.TestExpectedEqual;
+    const v = args.variants[0];
+    var found_blockers = false;
+    var found_notes = false;
+    for (v.fields, v.types) |field, ty| {
+        if (std.mem.eql(u8, field, "blockers")) {
+            try testing.expectEqualStrings("{path:string, line:integer, why:string}[]", ty);
+            found_blockers = true;
+        }
+        if (std.mem.eql(u8, field, "notes")) {
+            try testing.expectEqualStrings("{text:string, owner:string}[]", ty);
+            found_notes = true;
+        }
+    }
+    try testing.expect(found_blockers and found_notes);
+
+    // End-to-end help("subagent") with full catalog must never emit dead `ex: subagent{}`.
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try codemode.run(
+        gpa,
+        arena,
+        full.catalog(),
+        "text(help(\"subagent\"))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.code{}") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.fix{}") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "subagent.review{") != null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "ex: subagent{}") == null);
+    try testing.expect(std.mem.indexOf(u8, res.text, "ex:  subagent{}") == null);
+}

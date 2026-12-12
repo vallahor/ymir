@@ -84,6 +84,14 @@ pub const SearchError = Allocator.Error || error{
     TooManyCapabilities,
 };
 
+/// Returns true when `name` is already documented as a built-in capability entry.
+pub fn has_builtin(name: []const u8) bool {
+    for (BUILTIN_CAPABILITIES) |entry| {
+        if (entry.kind == .builtin and std.mem.eql(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
 /// Canonical built-in capability catalog with zero `tools.` prefixes in snippets.
 pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
@@ -299,12 +307,14 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "subagent",
         .kind = .builtin,
-        .summary = "Start and manage isolated subagent lanes (code, fix, investigate, " ++
-            "design, docs, review, eval, summarize, specialist; list/status/wait/handoff/cleanup).",
-        .signature = "subagent.<verb>{task, accept?, query|query_skip, ...} | " ++
-            "subagent.list|status|msg|cancel|wait|handoff|cleanup{}",
-        .example = "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}, " ++
-            "query_skip=\"scoped\"}; text(s.text)",
+        .summary = "Start and manage isolated subagent lanes via subagent.<verb>{} " ++
+            "(code, fix, investigate, design, docs, review, eval, summarize, specialist; " ++
+            "status, list, msg, cancel, wait, handoff, cleanup). Use verb subcalls only.",
+        .signature = "subagent.code{} | subagent.fix{} | " ++
+            "subagent.review{of=\"<child_id>\", task=...} | subagent.status{} | " ++
+            "subagent.list{} | subagent.wait{ids}",
+        .example = "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}}; " ++
+            "text(s.text)",
         .tags = &.{ "subagent", "delegate", "lane", "worktree", "review", "parallel" },
         .args = &.{ "task", "accept", "of", "query", "query_skip", "id", "ids", "name" },
     },
@@ -342,10 +352,15 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "done",
         .kind = .builtin,
         .summary = "End work with a typed completion report and verification checks.",
-        .signature = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?}",
+        .signature = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, " ++
+            "verdict?, blockers?, notes?, criteria?, rework?}",
         .example = "done{status=\"pass\", summary=\"verified\", checks=\"from_run\"}",
         .tags = &.{ "done", "finish", "complete", "report", "status" },
-        .args = &.{ "status", "summary", "checks", "issues", "not_checked", "red_green" },
+        .args = &.{
+            "status",    "summary", "checks",   "issues", "not_checked",
+            "red_green", "verdict", "blockers", "notes",  "criteria",
+            "rework",
+        },
     },
     .{
         .name = "deliver",
@@ -1540,4 +1555,20 @@ test "capability_search: built-in pr, issue, subagent.fix, glossary, rules" {
             try testing.expect(std.mem.indexOf(u8, out, rule) != null);
         }
     }
+}
+
+test "capability_search: help(subagent) points to verb subcalls and never ex: subagent{}" {
+    const gpa = testing.allocator;
+    const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "subagent", .{ .limit = 3 });
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "subagent.code{}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "subagent.fix{}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "subagent.review{") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "subagent.status{}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "subagent.list{}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "ex: subagent{}") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "ex:  subagent{}") == null);
+    try testing.expect(has_builtin("subagent"));
+    try testing.expect(has_builtin("workflow"));
+    try testing.expect(!has_builtin("nonexistent_custom_plugin"));
 }

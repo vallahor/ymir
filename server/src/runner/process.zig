@@ -1839,6 +1839,7 @@ pub fn run(
         // The codemode description of this agent's form (docs 03b section 1).
         try session_catalog.describe(.{
             .form = prompt_role.form(),
+            .can_edit = prompt_role.can_edit(),
             .variant = prompt_variant,
             .report = if (subagent_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),

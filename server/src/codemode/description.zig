@@ -20,23 +20,30 @@ pub const PREFERENCE_TAIL = prompts.PREFERENCE_TAIL;
 pub const BASH_PREFERENCE = prompts.BASH_PREFERENCE;
 
 const HEAD_CALLS = prompts.HEAD_CALLS;
+const HEAD_CALLS_RO = prompts.HEAD_CALLS_RO;
 pub const ORDER_FROM = prompts.ORDER_FROM;
 pub const ORDER = prompts.ORDER;
 const HEAD_FAILURES = prompts.HEAD_FAILURES;
+const HEAD_FAILURES_RO = prompts.HEAD_FAILURES_RO;
 pub const SCOUT_CLONE_HANDOFF = prompts.SCOUT_CLONE_HANDOFF;
 pub const LSP_LINE = prompts.LSP_LINE;
 pub const TS_LINE = prompts.TS_LINE;
 const HEAD_SEARCH = prompts.HEAD_SEARCH;
+const HEAD_SEARCH_RO = prompts.HEAD_SEARCH_RO;
 pub const DESC_HEAD = prompts.DESC_HEAD;
 pub const DELEGATE = prompts.DELEGATE;
+pub const DELEGATE_ORCHESTRATOR = prompts.DELEGATE_ORCHESTRATOR;
 pub const TAIL = prompts.TAIL;
+pub const MAIN_RESTRICTED_TAIL = prompts.MAIN_RESTRICTED_TAIL;
+pub const ORCHESTRATOR_TAIL = prompts.ORCHESTRATOR_TAIL;
 pub const SUBAGENT_TAIL = prompts.SUBAGENT_TAIL;
+pub const SUBAGENT_TAIL_REPORT = prompts.SUBAGENT_TAIL_REPORT;
+pub const ORACLE_TAIL = prompts.ORACLE_TAIL;
 pub const REPORT_HELPER = prompts.REPORT_HELPER;
 pub const PROJECT_HEAD = prompts.PROJECT_HEAD;
 pub const EXPECT = prompts.EXPECT;
 const REVERT = prompts.REVERT;
 const TPL = prompts.TPL;
-
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
     main,
@@ -76,17 +83,24 @@ pub const Options = struct {
     subagent_available: ?bool = null,
     /// Whether the active tool catalog exposes `commitment`. Null follows `form.plans()`.
     commitment_available: ?bool = null,
+    /// Whether the role/catalog can edit or write files. `form == .oracle` implies read-only.
+    can_edit: bool = true,
 
     pub fn can_delegate(options: Options) bool {
         return options.subagent_available orelse options.form.plans();
     }
+
+    pub fn allows_edit(options: Options) bool {
+        return options.can_edit and options.form != .oracle;
+    }
 };
 
 /// The codemode description, in `arena`. The order of the pieces: the preference head, the head
-/// (its LSP and tree-sitter lines when the project has them), the report helper, the delegate
-/// lines, the tail, the project lines, and the outcome lines.
+/// (its LSP and tree-sitter lines when the project has them), the delegate lines (when eligible),
+/// the role tail, the project lines, and the outcome lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .subagent);
+    const editable = options.allows_edit();
     var out: std.ArrayList(u8) = .empty;
     if (options.preferred) {
         const head = if (options.variant == .batch_reads)
@@ -97,9 +111,9 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         if (!options.tools_only) try out.appendSlice(arena, DIRECT_CLAUSE);
         try out.appendSlice(arena, PREFERENCE_TAIL ++ "\n");
     }
-    try out.appendSlice(arena, HEAD_CALLS);
+    try out.appendSlice(arena, if (editable) HEAD_CALLS else HEAD_CALLS_RO);
     try out.appendSlice(arena, if (options.outcome.contains(.order)) ORDER else ORDER_FROM);
-    if (options.variant == .exact_anchor) {
+    if (editable and options.variant == .exact_anchor) {
         try append_variant(
             &out,
             arena,
@@ -108,47 +122,81 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             "Build old from the exact file bytes (including tabs and spaces), " ++
                 "with enough unchanged context to match once.",
         );
-    } else try out.appendSlice(arena, HEAD_FAILURES);
+    } else try out.appendSlice(arena, if (editable) HEAD_FAILURES else HEAD_FAILURES_RO);
     if (options.can_delegate()) try out.appendSlice(arena, SCOUT_CLONE_HANDOFF);
     try out.appendSlice(arena, ".\n");
     if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
-    switch (options.variant) {
-        .ready_edit => try append_variant(
-            &out,
-            arena,
-            HEAD_SEARCH,
-            "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; ",
-            "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
-        ),
-        .scout_at_search => try append_variant(
-            &out,
-            arena,
-            HEAD_SEARCH,
-            "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-                "context?, expand?, body?} -> {rows,paths,qid,text}",
-            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-                "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, literal?, " ++
-                "limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
-        ),
-        .shell_pairs => try append_variant(
-            &out,
-            arena,
-            HEAD_SEARCH,
-            "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
-                "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
-            "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
-                "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-                "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
-                "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
-        ),
-        .reference,
-        .batch_reads,
-        .exact_anchor,
-        .check_in_edit_call,
-        .guide_single_read,
-        .shell_result,
-        => try out.appendSlice(arena, HEAD_SEARCH),
+    if (editable) {
+        switch (options.variant) {
+            .ready_edit => try append_variant(
+                &out,
+                arena,
+                HEAD_SEARCH,
+                "Edit and check: local p=\"src/a.c\"; ",
+                "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
+            ),
+            .scout_at_search => try append_variant(
+                &out,
+                arena,
+                HEAD_SEARCH,
+                "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
+                    "context?, expand?, body?} -> {rows,paths,qid,text}",
+                "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
+                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
+                    "literal?, limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
+            ),
+            .shell_pairs => try append_variant(
+                &out,
+                arena,
+                HEAD_SEARCH,
+                "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
+                    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
+                "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
+                    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+                    "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
+                    "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
+            ),
+            .reference,
+            .batch_reads,
+            .exact_anchor,
+            .check_in_edit_call,
+            .guide_single_read,
+            .shell_result,
+            => try out.appendSlice(arena, HEAD_SEARCH),
+        }
+    } else {
+        switch (options.variant) {
+            .scout_at_search => try append_variant(
+                &out,
+                arena,
+                HEAD_SEARCH_RO,
+                "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
+                    "context?, expand?, body?} -> {rows,paths,qid,text}",
+                "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
+                    "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
+                    "literal?, limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
+            ),
+            .shell_pairs => try append_variant(
+                &out,
+                arena,
+                HEAD_SEARCH_RO,
+                "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
+                    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
+                "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
+                    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+                    "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
+                    "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
+            ),
+            .reference,
+            .batch_reads,
+            .ready_edit,
+            .exact_anchor,
+            .check_in_edit_call,
+            .guide_single_read,
+            .shell_result,
+            => try out.appendSlice(arena, HEAD_SEARCH_RO),
+        }
     }
     if (options.powershell) {
         // Only rewrite built-in examples, not project-supplied text.
@@ -158,26 +206,44 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         }) |pair| rendered = try std.mem.replaceOwned(u8, arena, rendered, pair[0], pair[1]);
         out = .fromOwnedSlice(rendered);
     }
-    if (options.report) try out.appendSlice(arena, REPORT_HELPER);
-    if (options.can_delegate()) {
-        try out.appendSlice(arena, DELEGATE);
-        try out.appendSlice(arena, TAIL);
-    } else {
-        try out.appendSlice(arena, SUBAGENT_TAIL);
+    switch (options.form) {
+        .main => {
+            if (options.can_delegate()) {
+                try out.appendSlice(arena, DELEGATE);
+                try out.appendSlice(arena, TAIL);
+            } else {
+                try out.appendSlice(arena, MAIN_RESTRICTED_TAIL);
+            }
+        },
+        .orchestrator => {
+            if (options.can_delegate()) {
+                try out.appendSlice(arena, DELEGATE_ORCHESTRATOR);
+                try out.appendSlice(arena, ORCHESTRATOR_TAIL);
+            } else {
+                try out.appendSlice(arena, SUBAGENT_TAIL_REPORT);
+            }
+        },
+        .subagent => {
+            if (options.report) {
+                try out.appendSlice(arena, SUBAGENT_TAIL_REPORT);
+            } else {
+                try out.appendSlice(arena, SUBAGENT_TAIL);
+            }
+        },
+        .oracle => try out.appendSlice(arena, ORACLE_TAIL),
     }
     if (options.project_lines.len > 0) {
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
     if (options.outcome.contains(.expect)) try out.appendSlice(arena, "\n" ++ EXPECT);
-    if (options.outcome.contains(.revert)) try out.appendSlice(arena, "\n" ++ REVERT);
+    if (editable and options.outcome.contains(.revert)) try out.appendSlice(arena, "\n" ++ REVERT);
     // With the guide on, it provides the template after an edit instead.
     if (options.outcome.contains(.tpl) and !options.outcome.contains(.guide)) {
         try out.appendSlice(arena, "\n" ++ TPL);
     }
     return out.items;
 }
-
 /// Fix the replacement span at build time; a missing or repeated anchor is an error.
 fn append_variant(
     out: *std.ArrayList(u8),
@@ -267,12 +333,13 @@ test "reference: codemode payload failure contract" {
             "but admission/refusal still raises",
         "check/tests/headless can return diagnostics/test failures without " ++
             "raising: inspect results before dependent actions",
-        "check returns ok, report, items: emit report, not only ok",
+        "local ok, report, items = check{paths?={...}} returns 3 values (NOT a table): " ++
+            "emit report, not only ok",
         "Positional edits use inclusive line numbers from read{};",
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
         "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-            "tail?, match?, region?, symbol?, symbols?, outline?, full?, paths?, qid?}",
+            "tail?, match?, region?, symbol?, symbols?, outline?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
         "write{path, content|append}",
         "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, expand?, " ++
@@ -292,28 +359,33 @@ test "reference: codemode payload failure contract" {
             "ics\", path?, symbol?, line?, column?, query?}",
         "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
             "lesson{topic, title?, symptom, cause, fix, cites?}",
-        "long brackets, as in [=[a\\.b]=]",
+        "long brackets [=[a\\.b]=]",
+        "print(a, b, ...) takes any types (no tostring)",
+        "fmt(\"%s %v\", ...)",
+        "text_result works with ..",
         "git{staged=true,hunks=true}",
         "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|" ++
             "tag|stash|merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv",
         "pr{} / pr.<verb>{}",
         "issue{} / issue.<verb>{}",
-        "text containing ]=] needs [==[...]==]",
+        "[==[...]==]",
         "text(pick(r,{\"path\",\"line\"}))",
         "edits validates ordered edits before writing that file",
         "dry=true",
         "expect=N justified by scope, not copied from total",
         "\nHelpers (",
     }) |contract| try reference_contains_text(head, contract);
+    try testing.expect(std.mem.find(u8, head, "full?") == null);
     for ([_][]const u8{
         "plan{step",
         "subagent.code",
-        "done{status",
+        "deliver{status=",
         "msg{to",
         "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup",
         "wait{mail=true}",
     }) |form| try reference_contains_text(TAIL, form);
-    try testing.expect(std.mem.find(u8, DELEGATE, "subagent.fix{issue=\"#N\"}") != null);
+    try reference_contains_text(ORCHESTRATOR_TAIL, "done{status");
+    try reference_contains_text(SUBAGENT_TAIL_REPORT, "done{status");
     try testing.expect(std.mem.find(u8, DELEGATE, "subagent.code{fix=\"#N\"}") != null);
     for ([_][]const u8{
         "tools.",
@@ -339,7 +411,6 @@ test "codemode description: role forms gate delegation and report helper" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-
     const main = try build(arena, .{
         .form = .main,
         .project_lines = &PROJECT_LINES,
@@ -350,12 +421,14 @@ test "codemode description: role forms gate delegation and report helper" {
         .project_lines = &PROJECT_LINES,
         .tree_sitter = true,
     });
-    try testing.expectEqualStrings(main, orch);
+    try testing.expect(!std.mem.eql(u8, main, orch));
     try testing.expect(std.mem.find(u8, main, DELEGATE) != null);
     try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
     try testing.expect(std.mem.find(u8, main, REPORT_HELPER) == null);
     try testing.expect(std.mem.find(u8, main, PROJECT_HEAD) != null);
     for (PROJECT_LINES) |line| try testing.expect(std.mem.find(u8, main, line) != null);
+    try testing.expect(std.mem.find(u8, orch, DELEGATE_ORCHESTRATOR) != null);
+    try testing.expect(std.mem.find(u8, orch, REPORT_HELPER) != null);
 
     const subagent_report = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, subagent_report, DELEGATE) == null);
@@ -364,7 +437,7 @@ test "codemode description: role forms gate delegation and report helper" {
 
     const subagent_plain = try build(arena, .{ .form = .subagent });
     const oracle = try build(arena, .{ .form = .oracle });
-    try testing.expectEqualStrings(subagent_plain, oracle);
+    try testing.expect(!std.mem.eql(u8, subagent_plain, oracle));
     try testing.expect(std.mem.find(u8, oracle, DELEGATE) == null);
     try testing.expect(std.mem.find(u8, oracle, REPORT_HELPER) == null);
 }
@@ -546,7 +619,11 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "subagent.list") == null);
         try testing.expect(std.mem.find(u8, text, "workflow.start") == null);
         try testing.expect(std.mem.find(u8, text, "commitment") == null);
-        try testing.expect(std.mem.find(u8, text, "done{status=") != null);
+        if (opts.report) {
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "done{"));
+        } else {
+            try testing.expect(std.mem.find(u8, text, "done{") == null);
+        }
         try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
 }
@@ -556,6 +633,7 @@ test "codemode description: Combos read example shows several files and ranges i
         u8,
         HEAD_SEARCH,
         "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+            "text(read{paths={\"src/a.c\",\"src/b.c\"}}); huge (>800 lines): " ++
             "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})",
     ) != null);
     try testing.expect(std.mem.find(
@@ -564,6 +642,7 @@ test "codemode description: Combos read example shows several files and ranges i
         "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...}",
     ) != null);
     try testing.expect(std.mem.find(u8, HEAD_FAILURES, "edit{path, old") == null);
+    try testing.expect(std.mem.find(u8, HEAD_FAILURES, "full?") == null);
     try testing.expect(std.mem.find(
         u8,
         HEAD_FAILURES,
@@ -583,36 +662,64 @@ test "codemode description: Combos read example shows several files and ranges i
     ) != null);
 }
 
-test "codemode description: done{} line shows minimal MUST form in main and subagent" {
+test "codemode description: strict role and capability segmentation (decision 391)" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
 
-    const want = "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
-        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
-    const want_report = "Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
-        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
-    try testing.expect(std.mem.find(u8, TAIL, want) != null);
-    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) != null);
-    try testing.expect(std.mem.find(u8, REPORT_HELPER, want_report) != null);
-    try testing.expect(std.mem.findScalar(u8, REPORT_HELPER, '\n') == null);
-
+    // main: never done{}, never msg{to?=parent}, never workflow.run; has workflow.start & deliver.
     const main_text = try build(arena, .{ .form = .main });
+    try testing.expect(std.mem.find(u8, main_text, "done{") == null);
+    try testing.expect(std.mem.find(u8, main_text, "msg{to?=parent}") == null);
+    try testing.expect(std.mem.find(u8, main_text, "workflow.run") == null);
+    try testing.expect(std.mem.find(u8, main_text, "workflow.start") != null);
+    try testing.expect(std.mem.find(u8, main_text, "deliver{status=\"pass\"") != null);
+    try testing.expect(std.mem.find(u8, main_text, "full?") == null);
+
+    // orchestrator: workflow.run, msg{to?=parent}, done{} once; omits workflow.start/deliver.
+    const orch_text = try build(arena, .{ .form = .orchestrator });
+    try testing.expect(std.mem.find(u8, orch_text, "workflow.run") != null);
+    try testing.expect(std.mem.find(u8, orch_text, "msg{to?=parent") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, orch_text, "done{"));
+    try testing.expect(std.mem.find(u8, orch_text, "workflow.start") == null);
+    try testing.expect(std.mem.find(u8, orch_text, "deliver{") == null);
+
+    // subagent with report=true: mentions done{ exactly once (no duplicate REPORT_HELPER).
     const sub_text = try build(arena, .{ .form = .subagent, .report = true });
-    try testing.expect(std.mem.find(u8, main_text, want) != null);
-    try testing.expect(std.mem.find(u8, sub_text, want) != null);
-    try testing.expect(std.mem.find(u8, sub_text, want_report) != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, sub_text, "done{"));
+    try testing.expect(std.mem.find(u8, sub_text, REPORT_HELPER) != null);
+    try testing.expect(std.mem.find(u8, sub_text, "deliver{") == null);
+
+    // subagent with can_edit=false: omits edit{}, write{}, claim{}, and Refactor:.
+    const ro_sub = try build(arena, .{ .form = .subagent, .report = true, .can_edit = false });
+    try testing.expect(std.mem.find(u8, ro_sub, "edit{") == null);
+    try testing.expect(std.mem.find(u8, ro_sub, "write{") == null);
+    try testing.expect(std.mem.find(u8, ro_sub, "claim{") == null);
+    try testing.expect(std.mem.find(u8, ro_sub, "Refactor:") == null);
+    try testing.expect(std.mem.find(u8, ro_sub, "Explore+edit+check:") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ro_sub, "done{"));
+
+    // oracle: implies read-only; omits done{}, edit{}, write{}, claim{}, and Refactor:.
+    const oracle_text = try build(arena, .{ .form = .oracle });
+    try testing.expect(std.mem.find(u8, oracle_text, "done{") == null);
+    try testing.expect(std.mem.find(u8, oracle_text, "edit{") == null);
+    try testing.expect(std.mem.find(u8, oracle_text, "write{") == null);
+    try testing.expect(std.mem.find(u8, oracle_text, "claim{") == null);
+    try testing.expect(std.mem.find(u8, oracle_text, "Refactor:") == null);
+    try testing.expect(std.mem.find(u8, oracle_text, "Explore+edit+check:") == null);
 }
 
-test "codemode description: deliver{} line shows minimal MUST form in main TAIL" {
+test "codemode description: deliver{} line shows inline stage form in main TAIL only" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
 
-    const want = "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
-        "(verb optional when 1 stage is open; host fills checks, git, not_checked).";
+    const want = "inline=true stages end with deliver{status=\"pass\", summary=\"...\"} " ++
+        "(verb optional when 1 stage is open; host fills checks, git, not_checked; " ++
+        "signature(\"workflow\")).";
     try testing.expect(std.mem.find(u8, TAIL, want) != null);
     try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) == null);
+    try testing.expect(std.mem.find(u8, ORCHESTRATOR_TAIL, want) == null);
 
     const main_text = try build(arena, .{ .form = .main });
     const sub_text = try build(arena, .{ .form = .subagent, .report = true });

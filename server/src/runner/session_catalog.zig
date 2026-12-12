@@ -582,6 +582,12 @@ pub const SessionCatalog = struct {
         full.powershell = session.harness.powershell_version() != null;
         full.lsp = session.covers(.lsp);
         full.tree_sitter = session.covers(.tree_sitter);
+        if (full.form == .oracle or
+            (session.codemode.catalog.find("edit") == null and
+                session.codemode.catalog.find("write") == null))
+        {
+            full.can_edit = false;
+        }
         if (session.codemode.coordination != null) {
             if (full.subagent_available == null) {
                 full.subagent_available = full.form.plans() and

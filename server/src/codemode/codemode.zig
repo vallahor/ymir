@@ -12300,8 +12300,22 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         codemode,
         reload_settings,
         ask_user,
+        subagent,
+        agent,
+        workflow,
+        plan,
+        done,
+        deliver,
+        msg,
+        changes,
+        claim,
+        decisions,
+        commitment,
+        checkpoint,
+        rewind,
     };
-    return std.meta.stringToEnum(BuiltinName, name) != null;
+    return std.meta.stringToEnum(BuiltinName, name) != null or
+        capability_search.has_builtin(name);
 }
 
 fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {

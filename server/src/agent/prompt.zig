@@ -57,6 +57,13 @@ pub const Role = enum {
             .oracle => .oracle,
         };
     }
+    /// Whether this role can edit or write files.
+    pub fn can_edit(role: Role) bool {
+        return switch (role) {
+            .main, .orchestrator, .subagent => true,
+            .reviewer, .eval, .summarize, .oracle => false,
+        };
+    }
 };
 
 /// The outcome line of a head: the guide's, the template's when the guide is off, or none.
@@ -864,7 +871,10 @@ test "orch-verbs eval: eval role prompt text is pinned" {
         "criterion.\n" ++
         "Use pushed mail; wait only when the user explicitly asks you to wait or when blocked " ++
         "with no useful work, not in polling or wait loops. Every answer re-reads your whole " ++
-        "context, so put all the independent reads you need next in one answer." ++
+        "context, so put all the independent reads you need next in one answer.\n" ++
+        "End work with done{status=\"pass\"|\"issues\"|\"blocked\", verdict=\"pass\"|\"fail\", " ++
+        "summary=\"...\", criteria={{text=\"...\", verdict=\"pass\"|\"fail\"|\"unverified\", " ++
+        "evidence={cmd=\"...\"}|{path=\"...\", line=1}}}, rework={{criterion=1, hint=\"...\"}}}." ++
         PROMPT_SCRATCH;
     try testing.expectEqualStrings(want_role, PROMPT_EVAL);
     const head = head_of(role, .empty);

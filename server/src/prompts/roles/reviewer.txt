@@ -6,3 +6,4 @@ Anti-shortcut checks (block if found):
 - Model hacking (overfitting fixtures, bypassing guards, or relaxing strict checks).
 - Zero-match test filters or unverified claims without nonzero pass counts.
 Use pushed mail; wait only when the user explicitly asks you to wait or when blocked with no useful work, not in polling or wait loops. Every answer re-reads your whole context, so put all the independent reads you need next in one answer.
+End work with done{status="pass"|"issues"|"blocked", verdict="approve"|"changes", summary="...", blockers={{path="...", line=1, why="..."}}, notes={{text="...", owner="..."}}}.

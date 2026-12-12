@@ -3968,7 +3968,7 @@ test "prompt variant: batch_reads changes only the preference sentence" {
 test "prompt variant: ready_edit changes only the edit example" {
     try expect_prompt_variant(
         "\"ready_edit\"",
-        "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; ",
+        "Edit and check: local p=\"src/a.c\"; ",
         "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
     );
 }
@@ -4081,12 +4081,15 @@ test "session catalog: codemode descriptions gate delegation and report helper b
 
     const main = try described_codemode(arena, .{ .form = .main, .tree_sitter = true });
     const orch = try described_codemode(arena, .{ .form = .orchestrator, .tree_sitter = true });
-    try testing.expectEqualStrings(main, orch);
+    try testing.expect(!std.mem.eql(u8, main, orch));
     try testing.expect(std.mem.find(u8, main, description.DELEGATE) != null);
     try testing.expect(std.mem.find(u8, main, description.REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, main, "done{") == null);
     try testing.expect(std.mem.find(u8, main, description.TS_LINE) != null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
+    try testing.expect(std.mem.find(u8, orch, description.DELEGATE_ORCHESTRATOR) != null);
+    try testing.expect(std.mem.find(u8, orch, description.REPORT_HELPER) != null);
 
     const subagent = try described_codemode(
         arena,
@@ -4094,20 +4097,28 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     );
     const reviewer = try described_codemode(
         arena,
-        .{ .form = prompt.Role.reviewer.form(), .tree_sitter = true, .report = true },
+        .{
+            .form = prompt.Role.reviewer.form(),
+            .tree_sitter = true,
+            .report = true,
+            .can_edit = prompt.Role.reviewer.can_edit(),
+        },
     );
-    try testing.expectEqualStrings(subagent, reviewer);
+    try testing.expect(!std.mem.eql(u8, subagent, reviewer));
     try testing.expect(std.mem.find(u8, subagent, description.DELEGATE) == null);
     try testing.expect(std.mem.find(u8, subagent, description.REPORT_HELPER) != null);
+    try testing.expect(std.mem.find(u8, reviewer, "edit{") == null);
+    try testing.expect(std.mem.find(u8, reviewer, description.REPORT_HELPER) != null);
 
     const subagent_plain = try described_codemode(
         arena,
         .{ .form = .subagent, .tree_sitter = true },
     );
     const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
-    try testing.expectEqualStrings(subagent_plain, oracle);
+    try testing.expect(!std.mem.eql(u8, subagent_plain, oracle));
     try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);
     try testing.expect(std.mem.find(u8, oracle, description.REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, oracle, "edit{") == null);
 }
 
 test "session catalog: preference off leaves bash unchanged and drops codemode's first line" {

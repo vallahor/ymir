@@ -122,8 +122,8 @@ pub const SINGLE_SCHEMA =
 
 pub const SUBAGENT_TOOL: Tool = .{
     .name = "subagent",
-    .description = "Start a subagent run with an explicit role " ++
-        "(subagent, reviewer, or specialist).",
+    .description = "Start a subagent run (in codemode use subagent.code{}, .fix{}, " ++
+        ".review{of=...}, .status{}, .list{}; never subagent{}).",
     .schema_json = SINGLE_SCHEMA,
     .effect = .agents,
     .fields = &SUBAGENT_FIELDS,
