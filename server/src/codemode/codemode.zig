@@ -2723,9 +2723,9 @@ fn setup(ev: *Eval) LuaFailure!void {
         }
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
-    try entry_helpers(ev);
     try setup_subagent(ev, wait_any, subagent_list);
     try setup_agent(ev);
+    try entry_helpers(ev);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -3174,7 +3174,7 @@ fn entry_helpers(ev: *Eval) LuaFailure!void {
         }
     }
     if (enabled) {
-        const Extra = enum { mark, revert };
+        const Extra = enum { mark, revert, http, pr, issue, recipe };
         for (std.enums.values(Extra)) |extra| try bind_entry(ev, @tagName(extra));
     }
 }
@@ -3188,10 +3188,52 @@ fn wrap_entry(ev: *Eval, name: []const u8, target: Value) LuaFailure!Value {
     return f;
 }
 
+fn wrap_table_call_entry(ev: *Eval, name: []const u8, target: Value) LuaFailure!Value {
+    const f = try lib.builtin(ev, name, lua_table_call_entry);
+    const vals = try ev.arena.alloc(Value, 2);
+    vals[0] = try value.str_copy(&ev.o, ev.arena, name);
+    vals[1] = target;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    return f;
+}
+
+fn lua_table_call_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const name = value.as_str(&ev.o, vals[0]);
+    const inner = vals[1].u.func;
+    const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
+    const top = runner.helper_depth == 0;
+    var form: CallForm = .{};
+    const enabled = runner.options.outcome.contains(.expect);
+    var given = args;
+    if (enabled and args.len > 1) {
+        const stripped = try entry_expect(ev, name, null, args[1..], &form);
+        if (stripped.ptr != args[1..].ptr) {
+            const rebuilt = try ev.arena.alloc(Value, 1 + stripped.len);
+            rebuilt[0] = args[0];
+            @memcpy(rebuilt[1..], stripped);
+            given = rebuilt;
+        }
+    }
+    runner.helper_depth += 1;
+    const result = call(ev, given, inner);
+    runner.helper_depth -= 1;
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        return lib.ret1(ev, message);
+    };
+    if (top and enabled) try entry_miss(ev, runner, name, null, form, out);
+    return out;
+}
+
 fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
     const global = value.raw_get_str(&ev.o, ev.globals, name);
-    if (global.kind == .table and std.mem.eql(u8, name, "git")) {
-        // Wrap the callable git table's underlying __call target AND every git.<verb> method.
+    if (global.kind == .table) {
+        // Wrap a callable namespace table's __call target AND every `<ns>.<verb>` method.
         const mt = ev.o.tables.items(.mt)[@backingInt(global.u.t)];
         if (mt != .none) {
             const call_fn = value.raw_get_str(&ev.o, mt, "__call");
@@ -3200,6 +3242,9 @@ fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
                 const call_vals = ev.o.natives.items(.vals)[idx];
                 if (call_vals.len > 0 and call_vals[0].kind == .function) {
                     call_vals[0] = try wrap_entry(ev, name, call_vals[0]);
+                } else {
+                    const wrapped_call = try wrap_table_call_entry(ev, name, call_fn);
+                    try value.raw_set_str(&ev.o, ev.arena, mt, "__call", wrapped_call);
                 }
             }
         }
@@ -3209,7 +3254,7 @@ fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
             key = next.k;
             if (next.k.kind != .string or next.v.kind != .function) continue;
             const verb_name = value.as_str(&ev.o, next.k);
-            const full = try ev.arena.print("git.{s}", .{verb_name});
+            const full = try ev.arena.print("{s}.{s}", .{ name, verb_name });
             const wrapped = try wrap_entry(ev, full, next.v);
             try value.raw_set(&ev.o, ev.arena, global.u.t, next.k, wrapped);
         }
@@ -3239,8 +3284,13 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (runner.trace) |*t| index = try t.entry_start(runner.arena, at_of(ev), helper.?);
     }
     // Every helper's own calls are inner: only an edit, write, bash or MCP call of a helper
-    // gets a row, without a label, and its failure is no expected fail.
-    if (runner.trace) |*t| t.inner += 1;
+    // gets a row, without a label, and its failure is no expected fail. Namespace verbs
+    // wrapped only for expect/always (helper == null) keep t.inner unchanged so their own
+    // coordination/tool call still records its trace row.
+    const mark_inner = helper != null;
+    if (mark_inner) {
+        if (runner.trace) |*t| t.inner += 1;
+    }
     const runs_runner = if (helper) |h| switch (h) {
         .tests, .headless => true,
         else => false,
@@ -3250,7 +3300,9 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const result = call(ev, given, inner);
     runner.helper_depth -= 1;
     if (runs_runner) runner.runner_depth -= 1;
-    if (runner.trace) |*t| t.inner -= 1;
+    if (mark_inner) {
+        if (runner.trace) |*t| t.inner -= 1;
+    }
     if (traced) {
         if (runner.trace) |*t| {
             if (index) |i| {
@@ -8666,6 +8718,7 @@ fn has_unified_read_options(ev: *Eval, tbl: TableId) bool {
         const v = value.raw_get_str(&ev.o, tbl, k);
         if (v.kind != .nil and !(v.kind == .bool and !v.u.b)) return true;
     }
+    if (value.raw_get_str(&ev.o, tbl, "region").kind == .table) return true;
     return false;
 }
 
@@ -8754,6 +8807,12 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 }
 
 fn execute_unified_read(ev: *Eval, runner: *Runner, tbl: TableId) LuaFailure![]const Value {
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, tbl, &unified_read.REQUEST_FIELDS, &problems);
+    if (problems.items.len > 0) return eval.throw_at_caller(
+        ev,
+        try tool_fields.refusal(ev.arena, "read", problems.items, &unified_read.REQUEST_FIELDS),
+    );
     var req: unified_read.ReadRequest = .{};
     const path_v = value.raw_get_str(&ev.o, tbl, "path");
     if (path_v.kind == .string) req.path = value.as_str(&ev.o, path_v);
@@ -8798,14 +8857,31 @@ fn execute_unified_read(ev: *Eval, runner: *Runner, tbl: TableId) LuaFailure![]c
     if (reg_v.kind == .int and reg_v.u.i > 0) {
         req.region = .{ .line = @intCast(reg_v.u.i) };
     } else if (reg_v.kind == .table) {
+        const RegionKey = enum { line, context };
+        var rkey = NIL;
+        while (value.table_next(&ev.o, reg_v.u.t, rkey)) |entry| {
+            if (entry.k.kind == .nil) break;
+            rkey = entry.k;
+            if (entry.k.kind != .string or
+                std.meta.stringToEnum(RegionKey, value.as_str(&ev.o, entry.k)) == null)
+            {
+                return eval.throw_at_caller(
+                    ev,
+                    "read: region table takes only line and optional context",
+                );
+            }
+        }
         const line_v = value.raw_get_str(&ev.o, reg_v.u.t, "line");
         if (line_v.kind != .int or line_v.u.i <= 0) {
             return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
         }
         const ctx_v = value.raw_get_str(&ev.o, reg_v.u.t, "context");
+        if (ctx_v.kind != .nil and (ctx_v.kind != .int or ctx_v.u.i < 0)) {
+            return eval.throw_at_caller(ev, "read: region.context must be a non-negative integer");
+        }
         req.region = .{
             .line = @intCast(line_v.u.i),
-            .context = if (ctx_v.kind == .int and ctx_v.u.i >= 0) @intCast(ctx_v.u.i) else 0,
+            .context = if (ctx_v.kind == .int) @intCast(ctx_v.u.i) else 0,
         };
     }
 
@@ -9153,6 +9229,38 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             }
         }
     }
+    var form: CallForm = .{};
+    const enabled = runner.options.outcome.contains(.expect);
+    const given = if (enabled) try entry_expect(ev, "edit", null, args, &form) else args;
+    const opts_arg = lib.arg(args, 1);
+    const structured = opts_arg.kind == .table and
+        value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"));
+    const result = execute_unified_edit(ev, runner, lib.arg(given, 0));
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        if (structured) {
+            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_val(ev, err_tbl, "ok", value.bool_value(false));
+            try set_val(ev, err_tbl, "text", message);
+            try set_val(ev, err_tbl, "error", message);
+            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
+        }
+        return lib.ret1(ev, message);
+    };
+    if (runner.helper_depth == 0 and enabled) {
+        try entry_miss(ev, runner, "edit", null, form, out);
+    }
+    return out;
+}
+
+fn execute_unified_edit(
+    ev: *Eval,
+    runner: *Runner,
+    fields: Value,
+) LuaFailure![]const Value {
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -9181,7 +9289,7 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
 /// search.
 const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "body" };
 /// The fields grep{} takes: the named ones and the old names of the native search.
-const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "ignoreCase", "in", "list" };
+const GREP_ACCEPTED = GREP_FIELDS ++ [_][]const u8{ "literal", "ignoreCase", "in", "list" };
 
 /// The fields that put a grep{} on the native search route.
 const NATIVE_GREP_KEYS = [_][]const u8{
@@ -9197,7 +9305,7 @@ fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
 
 /// The request fields that the native search takes under another name, in another place or
 /// not at all.
-const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth" };
+const NATIVE_GREP_CHANGED = [_][]const u8{ "regex", "case", "count", "ext", "depth", "max" };
 
 /// The fields for the native search. It has literal and ignoreCase, not regex and case:
 /// regex=false is literal=true, and case gives ignoreCase. It takes ext, depth and a true
@@ -9230,8 +9338,13 @@ fn native_grep_fields(ev: *Eval, fields: TableId) LuaFailure!NativeGrep {
         key = next.k;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    for ([_][]const u8{ "regex", "case" }) |name| {
+    for ([_][]const u8{ "regex", "case", "max" }) |name| {
         try value.raw_set_str(&ev.o, ev.arena, copy, name, NIL);
+    }
+    if (value.raw_get_str(&ev.o, fields, "max").kind != .nil and
+        value.raw_get_str(&ev.o, copy, "limit").kind == .nil)
+    {
+        try set_val(ev, copy, "limit", value.raw_get_str(&ev.o, fields, "max"));
     }
     if (!request.count) try value.raw_set_str(&ev.o, ev.arena, copy, "count", NIL);
     if (!request.regex) try set_val(ev, copy, "literal", value.bool_value(true));
@@ -9337,6 +9450,48 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         }
     }
 
+    var form: CallForm = .{};
+    const enabled = runner.options.outcome.contains(.expect);
+    var grep_args: [3]Value = undefined;
+    grep_args[0] = fields_val;
+    var grep_n: usize = 1;
+    for (args[1..@min(args.len, 3)]) |a| {
+        grep_args[grep_n] = a;
+        grep_n += 1;
+    }
+    const given_grep = if (enabled)
+        try entry_expect(ev, "grep", null, grep_args[0..grep_n], &form)
+    else
+        grep_args[0..grep_n];
+    const opts_arg = lib.arg(args, 1);
+    const structured = opts_arg.kind == .table and
+        value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"));
+    const result = execute_unified_grep(ev, runner, given_grep[0]);
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        if (structured) {
+            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_val(ev, err_tbl, "ok", value.bool_value(false));
+            try set_val(ev, err_tbl, "text", message);
+            try set_val(ev, err_tbl, "error", message);
+            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
+        }
+        return lib.ret1(ev, message);
+    };
+    if (runner.helper_depth == 0 and enabled) {
+        try entry_miss(ev, runner, "grep", null, form, out);
+    }
+    return out;
+}
+
+fn execute_unified_grep(
+    ev: *Eval,
+    runner: *Runner,
+    fields_val: Value,
+) LuaFailure![]const Value {
     var problems: std.ArrayList([]const u8) = .empty;
     try tool_fields.unknown_fields(ev, fields_val.u.t, &GREP_ACCEPTED, &problems);
     if (problems.items.len > 0) return eval.throw(
@@ -9617,20 +9772,42 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                         .{},
                     );
                     if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+                    const started_ms = runner.clock.mark();
                     if (try execute_native_fast_path(ev, runner, fast)) |body| {
+                        const elapsed_ms: i64 = @intCast(runner.clock.since(started_ms));
                         const hint = try run_dispatch.format_native_hint(ev.arena, fast);
                         const full = if (body.len > 0)
                             try ev.arena.print("{s}\n{s}", .{ body, hint })
                         else
                             hint;
+                        const opts_arg = lib.arg(args, 1);
+                        const is_structured = (opts_arg.kind == .table and
+                            value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"))) or
+                            (tbl_opt != null and
+                                value.truthy(value.raw_get_str(&ev.o, tbl_opt.?, "structured")));
+                        if (!is_structured) {
+                            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, full));
+                        }
+                        const line_count: i64 = if (full.len == 0)
+                            0
+                        else
+                            @intCast(
+                                std.mem.count(u8, full, "\n") +
+                                    @intFromBool(full[full.len - 1] != '\n'),
+                            );
+                        const tail = if (full.len <= 4096) full else full[full.len - 4096 ..];
                         const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                        try set_str(ev, out, "text", full);
                         try set_val(ev, out, "ok", value.bool_value(true));
                         try set_val(ev, out, "exit", value.int_value(0));
+                        try set_val(ev, out, "ms", value.int_value(elapsed_ms));
+                        try set_val(ev, out, "timed_out", value.bool_value(false));
+                        try set_val(ev, out, "lines", value.int_value(line_count));
+                        try set_val(ev, out, "bytes", value.int_value(@intCast(full.len)));
+                        try set_str(ev, out, "tail", tail);
                         try set_val(ev, out, "native", value.bool_value(true));
                         try set_str(ev, out, "hint", hint);
-                        try set_str(ev, out, "stdout", body);
-                        try set_str(ev, out, "text", full);
-                        return lib.ret1(ev, helpers.text_result(ev, out));
+                        return lib.ret1(ev, try bash_result(ev, out));
                     }
                 }
             },
@@ -10018,6 +10195,28 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
         );
     }
     const tbl = given.u.t;
+    const HTTP_FIELDS = [_][]const u8{
+        "method",
+        "url",
+        "headers",
+        "query",
+        "body",
+        "body_kind",
+        "json",
+        "credential_bindings",
+        "credentials",
+        "auth",
+        "timeout_ms",
+        "max_response_bytes",
+    };
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, tbl, &HTTP_FIELDS, &problems);
+    if (problems.items.len > 0) {
+        return eval.throw_at_caller(
+            ev,
+            try tool_fields.refusal(ev.arena, "http", problems.items, &HTTP_FIELDS),
+        );
+    }
     const method_v = value.raw_get_str(&ev.o, tbl, "method");
     const url_v = value.raw_get_str(&ev.o, tbl, "url");
     if (url_v.kind != .string) {
@@ -10876,12 +11075,31 @@ fn lua_recipe_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const 
     if (given.kind != .table) {
         return eval.throw_at_caller(ev, "recipe.run: pass recipe.run{name=\"...\", args?={...}}");
     }
+    const RECIPE_RUN_FIELDS = [_][]const u8{ "name", "args", "inputs" };
+    var problems: std.ArrayList([]const u8) = .empty;
+    try tool_fields.unknown_fields(ev, given.u.t, &RECIPE_RUN_FIELDS, &problems);
+    if (problems.items.len > 0) {
+        return eval.throw_at_caller(
+            ev,
+            try tool_fields.refusal(
+                ev.arena,
+                "recipe.run",
+                problems.items,
+                &.{ "name", "args" },
+            ),
+        );
+    }
     const name_v = value.raw_get_str(&ev.o, given.u.t, "name");
     if (name_v.kind != .string) {
         return eval.throw_at_caller(ev, "recipe.run: missing required string `name`");
     }
     const name = value.as_str(&ev.o, name_v);
-    const args_v = value.raw_get_str(&ev.o, given.u.t, "args");
+    const raw_args = value.raw_get_str(&ev.o, given.u.t, "args");
+    const raw_inputs = value.raw_get_str(&ev.o, given.u.t, "inputs");
+    if (raw_args.kind != .nil and raw_inputs.kind != .nil) {
+        return eval.throw_at_caller(ev, "recipe.run: pass either `args` or `inputs`, not both");
+    }
+    const args_v = if (raw_args.kind != .nil) raw_args else raw_inputs;
     if (args_v.kind != .nil and args_v.kind != .table) {
         return eval.throw_at_caller(ev, "recipe.run: `args` must be a table");
     }

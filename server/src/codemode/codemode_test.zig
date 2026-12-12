@@ -6817,15 +6817,24 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
 
-    // 1. Native fast-path: `cat note.txt` runs natively with zero bash tool calls + 1-line hint.
+    // 1. Native fast-path: `cat note.txt` runs natively with zero bash tool calls + unified shape.
     const native_res = try codemode.run(
         gpa,
         arena,
         disk.catalog(),
-        \\local r = run{cmd="cat note.txt"}
-        \\assert(r.ok and r.native == true)
+        \\local plain = run{cmd="cat note.txt"}
+        \\assert(type(plain) == "string")
+        \\assert(plain:find("alpha", 1, true))
+        \\assert(plain:find("hint: ran natively; next time use", 1, true))
+        \\local r = run({cmd="cat note.txt"}, {structured=true})
+        \\assert(r.ok == true and r.exit == 0 and r.native == true)
+        \\assert(r.timed_out == false and type(r.ms) == "number")
+        \\assert(r.lines >= 1 and r.bytes == #r.text)
+        \\assert(r.tail:find("alpha", 1, true))
         \\assert(r.hint:find("hint: ran natively; next time use", 1, true))
-        \\assert(r.stdout:find("alpha", 1, true))
+        \\assert(r.text:find("alpha", 1, true))
+        \\local ok_stdout, err_stdout = pcall(function() return r.stdout end)
+        \\assert(not ok_stdout and err_stdout:find("no field 'stdout'; use r.text", 1, true))
         \\return r.hint
     ,
         .{ .stop = &stop, .io = io, .root = root },
@@ -8903,4 +8912,165 @@ test "first-try: structured run result r.stdout gives clear one-line error namin
     try testing.expect(r.result.failed);
     const want_err = "run: structured result has no field 'stdout'; use r.text";
     try testing.expect(std.mem.find(u8, r.result.text, want_err) != null);
+}
+
+test "codemode read: region table routes to unified read and rejects unknown fields" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "sample.zig",
+        .data = "const a = 1;\nconst b = 2;\nfn greet() void {\n    _ = a + b;\n}\n",
+    });
+
+    const ok_res = try tree.run(
+        \\local r = read{path="sample.zig", region={line=4, context=1}}
+        \\assert(r.text:find("fn greet", 1, true) ~= nil, r.text)
+        \\return "region-ok"
+    );
+    try testing.expect(!ok_res.is_error);
+    try expect_has(ok_res.text, "region-ok");
+
+    // Unknown field on unified read is rejected.
+    const bad_field = try tree.run(
+        \\local err = read{path="sample.zig", whole=true, bogus_opt=1, expect="any"}
+        \\return tostring(err)
+    );
+    try testing.expect(!bad_field.is_error);
+    try expect_has(bad_field.text, "unknown field bogus_opt");
+
+    // Unknown key inside region table is rejected.
+    const bad_reg = try tree.run(
+        \\local err = read{path="sample.zig", region={line=2, bogus=1}, expect="any"}
+        \\return tostring(err)
+    );
+    try testing.expect(!bad_reg.is_error);
+    try expect_has(bad_reg.text, "region table takes only line and optional context");
+}
+
+test "codemode grep: literal on unified route, max->limit on native route, and expect on patterns" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dots.txt",
+        .data = "a.b\naXb\nc.d\n",
+    });
+
+    // V-14: literal=true matches literal "a.b" only, not "aXb", on both pattern and patterns.
+    const lit_res = try tree.run(
+        \\local r1 = grep{pattern="a.b", literal=true, path="dots.txt"}
+        \\assert(#r1.rows == 1 and r1.rows[1].text == "a.b", r1.text)
+        \\local r2 = grep{patterns={"a.b", "c.d"}, literal=true, path="dots.txt"}
+        \\assert(#r2.rows == 2, r2.text)
+        \\return "literal-ok"
+    );
+    try testing.expect(!lit_res.is_error);
+    try expect_has(lit_res.text, "literal-ok");
+
+    // V-03: max=1 on native route translates to limit=1 without "(ignored unknown field max)".
+    const max_res = try tree.run(
+        \\local r = grep{pattern="a", path="dots.txt", max=1, context=0}
+        \\local s = tostring(r)
+        \\assert(s:find("ignored unknown field max", 1, true) == nil, s)
+        \\return "max-ok"
+    );
+    try testing.expect(!max_res.is_error);
+    try expect_has(max_res.text, "max-ok");
+
+    // D-03: unified grep (missing path / patterns) honors expect="any" and always=true.
+    const exp_res = try tree.run(
+        \\local err = grep{path="no_such_dir", expect="any", always=true}
+        \\assert(tostring(err):find("path not found", 1, true) ~= nil, tostring(err))
+        \\return "grep-expect-ok"
+    );
+    try testing.expect(!exp_res.is_error);
+    try expect_has(exp_res.text, "grep-expect-ok");
+}
+
+test "codemode edit: unified edit distinguishes string expect from numeric count and accepts always" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "e.txt",
+        .data = "foo one\nfoo two\n",
+    });
+
+    // Numeric expect=2 + always=true works cleanly.
+    const ok_res = try tree.run(
+        \\local r = edit{glob="e.txt", find="foo", with="bar", expect=2, always=true}
+        \\assert(r.ok and r.files_changed == 1)
+        \\return "count-ok"
+    );
+    try testing.expect(!ok_res.is_error);
+    try expect_has(ok_res.text, "count-ok");
+
+    // String expect="any" catches a failing unified edit (no match) instead of throwing.
+    const any_res = try tree.run(
+        \\local err = edit{glob="e.txt", find="missing_token", with="x", expect="any"}
+        \\assert(tostring(err):find("0", 1, true) ~= nil or #tostring(err) > 0)
+        \\return "any-ok"
+    );
+    try testing.expect(!any_res.is_error);
+    try expect_has(any_res.text, "any-ok");
+
+    // Numeric expect=99 combined with result option {expect="fail"} passes cleanly.
+    const fail_res = try tree.run(
+        \\local err = edit({glob="e.txt", find="bar", with="baz", expect=99}, {expect="fail"})
+        \\assert(#tostring(err) > 0)
+        \\return "fail-ok"
+    );
+    try testing.expect(!fail_res.is_error);
+    try expect_has(fail_res.text, "fail-ok");
+}
+
+test "codemode expect and validation: http, recipe, and namespaces honor expect/always and reject bad keys" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    // D-02 / D-03: http rejects unknown key `vault_secret` and honors expect="any" + always=true.
+    const http_res = try tree.run(
+        \\local err = http{url="https://example.com", vault_secret="tok", expect="any", always=true}
+        \\assert(tostring(err):find("unknown field vault_secret", 1, true) ~= nil, tostring(err))
+        \\return "http-ok"
+    );
+    try testing.expect(!http_res.is_error);
+    try expect_has(http_res.text, "http-ok");
+
+    // V-12 / D-03: recipe.run accepts `inputs` alias, rejects unknown keys, and honors expect="any".
+    const recipe_res = try tree.run(
+        \\local saved = recipe.save{
+        \\  name="greet",
+        \\  description="say hi",
+        \\  inputs={{name="who", type="string", required=true}},
+        \\  body="return 'hi ' .. args.who",
+        \\  expect="ok",
+        \\}
+        \\local ran = recipe.run{name="greet", inputs={who="world"}, always=true}
+        \\assert(tostring(ran):find("hi world", 1, true) ~= nil, tostring(ran))
+        \\local bad = recipe.run{name="greet", bogus=1, expect="any"}
+        \\assert(tostring(bad):find("unknown field bogus", 1, true) ~= nil, tostring(bad))
+        \\return "recipe-ok"
+    );
+    try testing.expect(!recipe_res.is_error);
+    try expect_has(recipe_res.text, "recipe-ok");
+
+    // D-03: subagent.*, agent.*, workflow.* honor expect="any" without throwing unknown field expect/always.
+    const ns_res = try tree.run(
+        \\local e1 = subagent.code{task="x", expect="any", always=true}
+        \\assert(tostring(e1):find("unknown field expect", 1, true) == nil, tostring(e1))
+        \\assert(tostring(e1):find("unknown field always", 1, true) == nil, tostring(e1))
+        \\local e2 = agent.summarize{scope="bad", expect="any", always=true}
+        \\assert(tostring(e2):find("unknown field expect", 1, true) == nil, tostring(e2))
+        \\local e3 = workflow.resume{run="w_none", expect="any", always=true}
+        \\assert(tostring(e3):find("unknown field expect", 1, true) == nil, tostring(e3))
+        \\return "ns-expect-ok"
+    );
+    try testing.expect(!ns_res.is_error);
+    try expect_has(ns_res.text, "ns-expect-ok");
 }

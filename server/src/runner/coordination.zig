@@ -12738,7 +12738,7 @@ pub fn workflow_call(
             return .{ .text = receipt, .details_json = details };
         },
         .@"resume" => {
-            const ref_val = obj.get("ref") orelse return .{
+            const ref_val = obj.get("ref") orelse obj.get("run") orelse obj.get("id") orelse return .{
                 .text = "workflow.resume: ref is required",
                 .failed = true,
             };
@@ -12778,7 +12778,7 @@ pub fn workflow_call(
             return .{ .text = receipt, .details_json = details };
         },
         .patch => {
-            const run_val = obj.get("run") orelse return .{
+            const run_val = obj.get("run") orelse obj.get("ref") orelse obj.get("id") orelse return .{
                 .text = "workflow.patch: run is required",
                 .failed = true,
             };
