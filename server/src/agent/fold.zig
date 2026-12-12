@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const files = @import("../harness/files.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const prompts = @import("../prompts/system.zig");
 const Allocator = std.mem.Allocator;
 
 const Message = types.Message;
@@ -22,45 +23,9 @@ pub const SUMMARY_RESULT_MAX: usize = 2_000;
 /// Shared byte cap for rendered compaction notes and backend handoffs.
 pub const NOTE_MAX_BYTES: usize = 96 * 1024;
 const TRUNC_MARKER = "\n[... truncated ...]\n";
-pub const SUMMARY_SYSTEM =
-    "You summarize a coding agent's conversation for the agent that continues it.";
-
-pub const NOTE_PREFIX =
-    "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
-    "Finished work and checks that passed stand: do not redo or rerun them unless you edit a " ++
-    "file they cover. " ++
-    "Continue the current task.\n\n";
-
-pub const SUMMARY_PROMPT =
-    "Write a handoff note for the agent that continues this work once the conversation " ++
-    "above leaves its context. That agent sees only this note and the newest messages, " ++
-    "and it has the same tools.\n" ++
-    "\n" ++
-    "Use these sections in this order; leave out one that would be empty:\n" ++
-    "\n" ++
-    "## Goal\n" ++
-    "What the user wants, in their words, and the current task.\n" ++
-    "## Constraints\n" ++
-    "Rules, corrections and preferences of the user that still hold.\n" ++
-    "## Done\n" ++
-    "Finished work: edits and decisions.\n" ++
-    "## Checks\n" ++
-    "One line per check or test run: the command, its result with counts, and \"stale\" " ++
-    "if a file it covers was edited after it. Then the checks the task still needs.\n" ++
-    "## In progress\n" ++
-    "What was under way when the conversation stopped, and the exact next step. Name a " ++
-    "check as the next step only if it has not passed at the current state.\n" ++
-    "## Open problems\n" ++
-    "Failures not solved yet, with the exact error text.\n" ++
-    "## Files\n" ++
-    "At most 15 files that matter, with line ranges when known.\n" ++
-    "## Facts to keep\n" ++
-    "Names, ids, commands, results and decisions the next agent would otherwise have to " ++
-    "find again.\n" ++
-    "\n" ++
-    "Write short bullets. Copy paths, identifiers, commands and error messages exactly. " ++
-    "Record the state of the work (uncommitted, committed, pushed, merged). Do not " ++
-    "describe this note or how it was made.";
+pub const SUMMARY_SYSTEM = prompts.SUMMARY_SYSTEM;
+pub const NOTE_PREFIX = prompts.NOTE_PREFIX;
+pub const SUMMARY_PROMPT = prompts.SUMMARY_PROMPT;
 
 const KEEP_TOKENS = 15_000;
 const RESERVE_TOKENS_MIN = 16_000;
@@ -95,11 +60,7 @@ pub fn notice_line(
     if (current <= notice_at or current > threshold) return "";
     const remaining = threshold - current;
     const rounded = @max(@divFloor(remaining + 500, 1000), 1) * 1000;
-    return arena.print(
-        "[ymir] The context folds in about {d} tokens. " ++
-            "Write down now the paths, lines and decisions you still need.",
-        .{rounded},
-    );
+    return arena.print(prompts.FOLD_NOTICE_FMT, .{rounded});
 }
 
 const RATIO_ESTIMATE_MIN = 20_000;

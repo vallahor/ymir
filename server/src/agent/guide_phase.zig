@@ -12,52 +12,19 @@ const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const helpers = @import("../codemode/helpers.zig");
 const shell_words = @import("../platform/shell_words.zig");
+const prompts = @import("../prompts/guides.zig");
 
-pub const Phase = enum {
-    none,
-    /// No change yet.
-    explore,
-    /// A change after the last verification.
-    changed,
-    /// A verification failed after a change.
-    failed,
-    /// The same verification failed again after a fix, at the same first error location.
-    hard,
-    /// A verification passed after the last change; it is not the done call.
-    checked,
-    /// The done call, or a declared check that covers the changed files, passed after the last
-    /// change.
-    done,
-};
-
-/// The head of each phase's line; `line` fills in the session's values.
-pub const TEXT = std.enums.EnumArray(Phase, []const u8).init(.{
-    .none = "",
-    .explore = "No change yet. Next: the remaining reads in one call. Edit when you can name " ++
-        "the place, the existing code it reuses and the done check. For a question, answer " ++
-        "once each figure is confirmed by a read; cross-check counts that come from an index.",
-    .changed = "Changed since the last verification: ",
-    .failed = "The verification failed",
-    .hard = "Hard step: state the cause you now believe and the observation that would refute " ++
-        "it, before the next edit.",
-    .checked = "A verification passed after the last edit",
-    .done = "Done: ",
-});
-pub const WHY = "Why one call: each extra round trip re-reads the whole context. Safe: the " ++
-    "edits are already applied; reads run first; effects run in script order and do not run " ++
-    "after a failure";
-/// The why line's clause of the `expect` outcome piece.
-pub const WHY_EXPECT = "; a failure the script does not read stops what comes after it";
-pub const DONE_MARK = "Done when:";
+pub const Phase = prompts.Phase;
+pub const TEXT = prompts.PHASE_TEXT;
+pub const WHY = prompts.WHY;
+pub const WHY_EXPECT = prompts.WHY_EXPECT;
+pub const DONE_MARK = prompts.DONE_MARK;
 /// The changed files a line names; past it, a count.
 pub const FILES_SHOWN = 3;
 /// The changed files remembered.
 pub const CHANGED_MAX = 256;
-/// The start of the source block a failed verification may carry: its paths are no failures.
-pub const CONTEXT_HEAD = "Source at the failures:";
-/// The changed line when every changed file is a doc: no tests cover a doc.
-pub const DOCS_ONLY = "Every changed file is a doc: no tests to run. If the request names a " ++
-    "check for them, run it once; else answer.";
+pub const CONTEXT_HEAD = prompts.CONTEXT_HEAD;
+pub const DOCS_ONLY = prompts.DOCS_ONLY;
 
 pub const OpKind = enum { other, mutation, verify };
 

@@ -148,6 +148,8 @@ pub const agent = struct {
     pub const file_undo = @import("agent/file_undo.zig");
     pub const snapshot_store = @import("agent/snapshot_store.zig");
 };
+/// Pure-data model-facing prompts, descriptions, and guide prose.
+pub const prompts = @import("prompts/root.zig");
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
 /// The language servers behind `lsp{}`: framing, the table's servers, their processes, the client.
@@ -394,6 +396,7 @@ test {
     _ = @import("agent/read_image.zig");
     _ = @import("agent/keeper.zig");
     _ = @import("agent/agent_test.zig");
+    _ = prompts;
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/reload_slot.zig");
     _ = @import("runner/symbols.zig");

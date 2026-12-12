@@ -21,39 +21,10 @@ const phase_module = @import("guide_phase.zig");
 const State = phase_module.State;
 const quote = phase_module.quote;
 const test_file = @import("guide.zig").test_file;
+const prompts = @import("../prompts/guides.zig");
 
-pub const Composite = enum {
-    /// A compile check failed.
-    c1,
-    /// A test failed with a frame outside the test file.
-    c2,
-    /// A test failed again after a fix, in the same file at another line.
-    c4,
-    /// A compile check passed after a change.
-    c7,
-    /// Every changed file is a test file and no tests ran.
-    c9,
-};
-
-/// Each composite's introduction; its snippet follows on the next line.
-pub const TEXT = std.enums.EnumArray(Composite, []const u8).init(.{
-    .c1 = "If the fix is clear from the check output: one call with the fix, the same check, " ++
-        "then the tests. On a failed check the script prints the report, reads the failing " ++
-        "lines, then revert(m) undoes the fix, so the next call starts from the file as it is " ++
-        "now.",
-    .c2 = "If this output does not show the cause: one call reads the failing assertion, the " ++
-        "code under test (the first frame outside the test file) and the places that set the " ++
-        "asserted value. Reads change nothing; the fix comes in the next call.",
-    .c4 = "If you have candidate fixes for the same lines: one call tries each with the test " ++
-        "that failed and keeps the first that passes; revert(m) puts the file back after a " ++
-        "failed try, so if none passes, the file is as it is now.",
-    .c7 = "The check passed after the last edit, so it does not run again. One call: the tests " ++
-        "the request names, then the packages of the changed files only after those pass. " ++
-        "After the last pass, answer.",
-    .c9 = "If the new test reproduces a bug that is not fixed yet: one call sees it fail, " ++
-        "applies the fix and sees it pass. With expect=\"fail\", a pass before the fix stops " ++
-        "the script before the edit.",
-});
+pub const Composite = prompts.Composite;
+pub const TEXT = prompts.COMPOSITE_TEXT;
 
 /// Bytes of a source line filled in as old at most.
 pub const LINE_BYTES_MAX = 160;
@@ -62,7 +33,7 @@ pub const C1_READ = 11;
 /// The bytes of a source file C1 reads its lines from at most.
 const FILE_BYTES_MAX = 4 * 1024 * 1024;
 /// The resume line of a kept run that a failed check stopped.
-pub const RESUME_MARK = "resume: run r";
+pub const RESUME_MARK = prompts.RESUME_MARK;
 
 /// What the composites read of the session.
 pub const Options = struct {

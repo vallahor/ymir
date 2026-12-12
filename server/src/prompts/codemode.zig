@@ -1,0 +1,354 @@
+//! Static codemode tool description prose, examples, and help/workflow guides.
+//! Pure data with zero runtime dependencies.
+
+const std = @import("std");
+
+/// The preference head, first when the setting `codemode_preferred` is on (or absent).
+const PREFERENCE_START = "Prefer codemode over ";
+const PREFERENCE_END = " and single calls for 2+ reads, searches " ++
+    "or lsp calls, loops, output filtering and any ;, && or | chain. ";
+const BATCH_START =
+    "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
+    "including follow-ups you can select in Lua; prefer it to ";
+const BATCH_END = " for loops, output filtering and any ;, && or | chain. ";
+pub const PREFERENCE_HEAD = PREFERENCE_START ++ "bash" ++ PREFERENCE_END;
+pub const PREFERENCE_BATCH = BATCH_START ++ "bash" ++ BATCH_END;
+pub const PREFERENCE_POWERSHELL = PREFERENCE_START ++ "powershell" ++ PREFERENCE_END;
+pub const PREFERENCE_BATCH_POWERSHELL = BATCH_START ++ "powershell" ++ BATCH_END;
+/// Left out of the preference head when codemode is the only tool sent.
+pub const DIRECT_CLAUSE = "Direct calls stay for one isolated operation or a project script; ";
+pub const PREFERENCE_TAIL = "ymir_* tools run only in codemode.";
+/// The end of bash's description while the preference is on, after a space: the choice is made
+/// where bash is picked.
+pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed, cat, ls or git " ++
+    "(;, &&, |) belong in codemode.";
+
+/// The head up to the call-order clause.
+pub const HEAD_CALLS =
+    "Bounded Lua 5.4 over Ymir bare globals. Native permissions and validation still apply; " ++
+    "this is not a transaction and completed effects are not rolled back.\n" ++
+    "Calls: call built-ins directly as bare globals (read{}, edit{}, write{}, grep{}, " ++
+    "query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "mcp.<server>.<tool>{}). Pass {structured=true} as a second arg where a text-default " ++
+    "call returns tool-specific data, not a universal wrapper. Read: {path,first,last,total," ++
+    "lines}; symbol/outline/region read: {path,items={{name,first,last,path?}}} (no " ++
+    "top-level lines/text). A wrong field is named with the valid fields. help(\"topic\"), " ++
+    "signature(name), contract(name): live search over built-ins, connected " ++
+    "mcp.<server>.<tool>{}, recipes, glossary, and rules.\n" ++
+    "  tests{packages?, names?, seconds?} -> r; text(r.text) prints the counts, each failure " ++
+    "with its code, leaks and cache notes. Fields (r.ok, r.passed, r.ran, r.cached, r.failed, " ++
+    "r.failures, r.leaks, r.log) are for decisions in the script.\n" ++
+    "  Call globals directly";
+/// The call-order clause of the head without the `order` piece.
+pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
+    "only when the code uses it.";
+/// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
+pub const ORDER = ". Script order: reads (query, read, grep, lsp, git, pr, issue, db) " ++
+    "may start early; edits, run, checks, tests, http and MCP wait and stop after an error.";
+
+/// The head from the failures paragraph to the exploration lines.
+pub const HEAD_FAILURES =
+    "\n" ++
+    "Failures: syntax errors run no code; pcall catches the error, not its effects; catch " ++
+    "independent read-only misses with pcall; never replay earlier writes. Plain run{} nonzero " ++
+    "exits raise; structured run{} nonzero exits return ok=false/exit without raising, but " ++
+    "admission/refusal still raises. check/tests/headless can return diagnostics/test failures " ++
+    "without raising: inspect results before dependent actions.\n" ++
+    "Output: intermediate results are not printed automatically; emit with text(v) or return " ++
+    "v. check returns ok, report, items: emit report, not only ok. Keep failures, " ++
+    "completeness flags and log paths. Process structured data in Lua; a truncated preview " ++
+    "is not complete JSON; never repeat effects to recover output.\n\n" ++
+    "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
+    "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
+    "tail?, match?, region?, symbol?, symbols?, outline?, full?, paths?, qid?} (read{path} " ++
+    "reads the whole file up to 800 lines by default; use lines={a,b} only for large files; " ++
+    "unified options return a text-printable table); " ++
+    "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...} | " ++
+    "edit{path, edits={{lines={a,b}, replace=...}, {line=N, before|after=...}}} and " ++
+    "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
+    "write{path, content|append}. Positional edits use inclusive line numbers from read{}; " ++
+    "edits validates ordered edits before writing that file.\n" ++
+    "  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?, format?} " ++
+    "-> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, " ++
+    "comments, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, " ++
+    "jsonl, sections, zon, toml, csv, env), Graph (imports, callers), Git (commits, diff, " ++
+    "hunks, blame, status, branches, git_coupled, git_churn, symbol_history), Obs (logs, " ++
+    "procs, diagnostics), Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
+    "entries, lessons, settings), SQLite (db=). Pipe/page: continue=r.qid, from=r.qid, " ++
+    "to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
+/// Appended to the Query line only when the agent can delegate (`subagent.code`).
+pub const SCOUT_CLONE_HANDOFF =
+    "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
+/// Only when an LSP server covers a project file type.
+pub const LSP_LINE =
+    "  lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path?, " ++
+    "symbol?, line?, column?, query?}. LSP definition/references need a file path, not a " ++
+    "folder.\n";
+/// Only when a tree-sitter grammar covers a project file type.
+pub const TS_LINE =
+    "  Structure: read{path=\"src/a.c\",outline=true|region={line=12}|symbols={\"A\",\"B\"}}; " ++
+    "query{from=\"refs\",path=\"src\",where={name=\"old_name\"}}; " ++
+    "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
+/// The head from the search line to the end of the `Helpers (` line.
+pub const HEAD_SEARCH =
+    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, " ++
+    "expand?, body?} -> {rows,paths,qid,text} (pipes to read/edit via paths=r.qid; omit " ++
+    "pattern to list files). context=N adds N lines around each hit; " ++
+    "expand=\"definition\" adds the signature of the definition a hit is in; body=true returns " ++
+    "those definitions whole, in the same call. With context, expand or body the result is " ++
+    "text (no qid).\n" ++
+    "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
+    "blame={path,from?,to?}} -> text (e.g. git{staged=true,hunks=true}); typed verbs " ++
+    "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|tag|stash|" ++
+    "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
+    "{ok,exit,text,...} (signature(\"git\")). " ++
+    "pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks," ++
+    "comments,comment,review_comments,reply,edit_comment,review; signature(\"pr.<verb>\")); " ++
+    "issue{} / issue.<verb>{} (get,list,search,create,edit,close,reopen,comments,comment," ++
+    "edit_comment; signature(\"issue.<verb>\")). " ++
+    "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
+    "lesson{topic, title?, symptom, cause, fix, cites?}; " ++
+    "skill{load|select|drop|deselect=\"name\"}.\n" ++
+    "  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
+    "(native fast-path for unambiguous reads; shell fallback for builds/tests/scripts; " ++
+    "{structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}). " ++
+    "http{method?, url, headers?, body?, auth?, credential_bindings?} (vault-backed HTTPS " ++
+    "with response redaction). mcp.<server>.<tool>{...} calls MCP endpoints. help(\"...\") " ++
+    "searches built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
+    "continue{run=\"rN\"} (sole statement) resumes paused wait scripts with locals intact; " ++
+    "resume{run=\"rN\", edit?, lines?|line?, replace?|before?|after?} patches failed kept " ++
+    "scripts.\n\n" ++
+    "Combos:\n" ++
+    "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+    "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
+    "Pipeline (symbols->callers->git_churn): local s=query{from=\"symbols\",path=\"src\"," ++
+    "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
+    "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
+    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+    "text(read{paths=g.qid})\n" ++
+    "Structured files (json/zon/toml/sections): text(query{from=\"json\",path=\"config\"," ++
+    "where={key=\"port\"}})\n" ++
+    "Explore+edit+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; " ++
+    "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); claim{paths={p}}; " ++
+    "edit{path=p,lines={a,b},replace=\"...\"}; local ok,r=check{paths={p}}; text(r)\n" ++
+    "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; " ++
+    "edit{path=p,edits={{lines={10,30},replace=\"...\"}," ++
+    "{line=50,after=\"...\"}}}; local ok,report=check{paths={p}}; text(report); " ++
+    "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
+    "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
+    "text(pick(r,{\"path\",\"line\"}))\n" ++
+    "Refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
+    "with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\"," ++
+    "after=\"^[#]include \",last=true}}})\n" ++
+    "Repo state: text(git{})\n\n" ++
+    "Shell to codemode (run{} stays for builds and project scripts; " ++
+    "inline interpreter one-liners are blocked in run{}, use Lua):\n" ++
+    "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
+    "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
+    "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
+    "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
+    "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
+    "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
+    "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
+    "  Bg: local j=run({cmd=\"sleep 9; make\",background=true}," ++
+    "{structured=true}).job; ...; local r=run({job=j,wait=120}," ++
+    "{structured=true}). Foreground run: 120s (timeout=N).\n" ++
+    "  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (or steps{{name,command}}; " ++
+    "pass checks=\"from_run\" to done{}); tests{packages={\"pkg\"}}.\n" ++
+    "  Bulk: preview paths/counts; use expect=N justified by scope, not copied from total, " ++
+    "instead of dry=true.\n\nLua:\n" ++
+    "  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. " ++
+    "re.* takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; " ++
+    "fmt is string.format. No io/os/require/setmetatable; use string.lines(s), json.encode, " ++
+    "store/load.\n" ++
+    "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for " ++
+    "bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\n" ++
+    "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
+    "issue, http, help, recipe, continue, resume, lsp, pick, check, claim, search, " ++
+    "stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
+/// The head with every optional line and the parallel-calls clause.
+pub const DESC_HEAD =
+    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
+    TS_LINE ++ HEAD_SEARCH;
+
+/// Main sessions and orchestrators only: an agent that cannot plan does not get it. It starts
+/// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
+pub const DELEGATE =
+    "\nIsolate edits in subagent.code{} (managed worktree; no manual git worktree add).\n" ++
+    "GitHub auto-hydration: subagent.fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or " ++
+    "subagent.code{fix=\"#N\"} hydrate issue/PR details, checks, and comments automatically.\n" ++
+    "Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
+    "text(subagent.code{task=[=[<goal, scope, check, report>]=]," ++
+    "name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\n" ++
+    "Multi-step/fan-out: workflow.start{name=\"<saved-or-native>\", args={...}} or " ++
+    "workflow.start{code=[=[...]=], args={...}}.\n" ++
+    "No qid: name the target files in the task; query_skip=\"<why>\" only without " ++
+    "checkout source. Use pushed mail; wait only when blocked or asked; no polling.";
+pub const TAIL =
+    "\n" ++
+    "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
+    "specialist{name=} -> {run,role,text} (inline=true: checklist+schema); " ++
+    "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
+    "workflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} " ++
+    "ends each stage (signature(\"workflow\")).\n" ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
+    "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
+    "(verb optional when 1 stage is open; host fills checks, git, not_checked).\n" ++
+    "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.orchestrator{goal,accept},
+    ++ " agent.oracle{question,handoff}, agent.summarize{of}, agent.status{}, " ++
+    "decisions, ask_user; checkpoint/rewind act after script.";
+/// Tail for subagents, oracles, and restricted runs without subagent delegation in their catalog.
+pub const SUBAGENT_TAIL =
+    "\n" ++
+    "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
+    "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
+    ++ " checkpoint/rewind act after script.";
+/// The end of the `Helpers (` line for a subagent that must file a report.
+pub const REPORT_HELPER = " Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
+    "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
+
+/// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
+pub const PROJECT_HEAD = "\nShell to codemode in this project:";
+
+/// The `expect` piece, before the other outcome lines.
+pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
+    "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
+    "before the next call with effects; reads still run. A read that raises stops only the " ++
+    "calls with effects after it and the statements that use its value: the other reads " ++
+    "still run. Any other uncaught error stops the whole script. Give a read that can miss " ++
+    "expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A " ++
+    "call with always=true runs even after a stop (a restore).";
+
+pub const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or local " ++
+    "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
+    "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
+    "no git needed. A restore after a failure: revert{m, always=true}.";
+
+pub const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
+    "local r=tests{...}; if not r.ok then <read the failure ranges with lines={a,b}> end";
+
+pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
+/// A copy-paste call of the tools models call most, by bare name. In a run of an agent
+/// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
+/// field and line; a run without a session keeps the recorded texts.
+pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
+    .{
+        "query",
+        "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
+            "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
+    },
+    .{ "read", "text(read{path=\"src/main.zig\", limit=80})" },
+    .{
+        "grep",
+        "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",
+    },
+    .{ "edit", "edit{path=\"src/main.zig\", lines={10, 12}, replace=\"new line\"}" },
+    .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
+    .{
+        "run",
+        "local r = run({cmd=\"zig build check\"}, {structured=true}); print(r.exit, r.tail)",
+    },
+    .{ "stat", "local s = stat{path=\"src/main.zig\"}; text(s.text)" },
+    .{ "disk_free", "local d = disk_free{}; text(d.text)" },
+    .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
+    .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
+    .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
+    .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
+    .{ "lsp", "text(lsp{action=\"references\", path=\"src/main.zig\", symbol=\"main\"})" },
+    .{ "pr", "text(pr.list{state=\"open\"})" },
+    .{ "issue", "text(issue.list{state=\"open\"})" },
+    .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
+    .{ "help", "text(help(\"git\"))" },
+    .{ "recipe", "text(recipe.list{})" },
+    .{ "continue", "continue{run=\"r1\"}" },
+    .{ "resume", "resume{run=\"r1\", edit=1, lines={10, 12}, replace=\"new line\"}" },
+    .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },
+    .{ "wait_for", "text(wait_for{path=\"run.log\", match=\"EXIT\", seconds=120})" },
+    .{ "procs", "text(procs{match=\"zig\"})" },
+    .{
+        "lines",
+        "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
+    },
+    .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
+    .{ "db", "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
+    .{ "plan", "text(plan{step=1, state=\"done\", brief=\"verified\"})" },
+    .{
+        "done",
+        "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
+    },
+    .{ "msg", "msg{text=\"ready for review\"}" },
+    .{ "skill", "skill{load=\"zig-lang\"}" },
+    .{
+        "subagent",
+        "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}, " ++
+            "query_skip=\"scoped\"}; text(s.text)",
+    },
+});
+pub const PLAN_ACTIONS =
+    "\nActions: create{title,steps,summary?}; step " ++
+    "append{plan?,title,summary?,needs?,uses?,accept?,skills?}, " ++
+    "update{plan?,step,state?,brief?,who?,needs?,uses?,accept?,skills?,notes?,checks?={{n=1 " ++
+    "(criterion number),pass=true,note?}}} (no title); entry{plan?,step,kind,text,verdict?} " ++
+    "(no state; review verdict=approve|changes); show{plan?,step?,all?,after?}; list{}; " ++
+    "continuation{text}; decide{plan?,step?,what?,why?,evidence?,result?,decision?}. A " ++
+    "create step is {title (required), summary?, accept?={...} (a list)}, not " ++
+    "description/acceptance/check/verify; updates use brief, not summary. No owner field: " ++
+    "use who where supported. The host closes a step from the child's typed done{} " ++
+    "result. Skills metadata does not " ++
+    "authorize skill selection.";
+
+pub const WORKFLOW_GUIDE =
+    "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
+    "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
+    "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
+    "sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
+    "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
+    "\nReplay rule: a program must call the same steps in the same order; " ++
+    "reads of state are not steps." ++
+    "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
+    "worktree=false to edit the current checkout; name the source files in the task when " ++
+    "it works on checkout source (caller qids do not cross into a workflow; " ++
+    "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
+    "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
+    "workflow.start{...}, and its end comes as mail." ++
+    "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
+    "subagent.<verb> or subagent.start is a stage brief that you run; " ++
+    "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
+    "\nExamples (also under examples/workflows/):" ++
+    "\n-- simple (examples/workflows/simple.lua):\n" ++
+    \\local c = subagent.start{
+    \\  task = args.task or "implement change", kind = "code", query_skip = "example",
+    \\}
+    \\local w = wait{runs = {c.run}}
+    \\return w.runs[1].result
+    ++ "\n-- intermediate (examples/workflows/review_loop.lua):\n" ++
+    \\local c = subagent.start{
+    \\  task = args.task or "implement", kind = "code", query_skip = "example",
+    \\}
+    \\local w = wait{runs = {c.run}}
+    \\local r = subagent.start{
+    \\  task = "review " .. c.run, kind = "review", of = c.run, query_skip = "example",
+    \\}
+    \\local rw = wait{runs = {r.run}}
+    \\if rw.runs[1].result:find("changes", 1, true) then
+    \\  local f = subagent.start{task = "rework", kind = "fix", query_skip = "example"}
+    \\  return wait{runs = {f.run}}.runs[1].result
+    \\end
+    \\return w.runs[1].result
+    ++ "\n-- advanced (examples/workflows/parallel_lanes.lua):\n" ++
+    \\local a = subagent.start{
+    \\  task = args.a or "lane A", kind = "code", query_skip = "example",
+    \\}
+    \\local b = subagent.start{
+    \\  task = args.b or "lane B", kind = "code", query_skip = "example",
+    \\}
+    \\local w = wait{runs = {a.run, b.run}}
+    \\return w.runs[1].result .. "; " .. w.runs[2].result
+    ;

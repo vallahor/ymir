@@ -1,6 +1,7 @@
 //! Discovery data is independent of the argument checks in helpers.SPECS.
 //! Text and argument order follow src/cm_lib/help.odin in the codemode reference.
 const std = @import("std");
+const prompts = @import("../prompts/codemode.zig");
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "plan", "plan{step:integer, state?, brief?} -> {text}: changes a step (the host " ++
@@ -1687,126 +1688,12 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
 });
 
-pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
-/// A copy-paste call of the tools models call most, by bare name. In a run of an agent
-/// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
-/// field and line; a run without a session keeps the recorded texts.
-pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
-    .{
-        "query",
-        "local s = query{from=\"symbols\", path=\"src\", where={name=\"send\"}}; " ++
-            "text(query{from=s.qid, to=\"callers\", callee=\"send\"})",
-    },
-    .{ "read", "text(read{path=\"src/main.zig\", limit=80})" },
-    .{
-        "grep",
-        "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",
-    },
-    .{ "edit", "edit{path=\"src/main.zig\", lines={10, 12}, replace=\"new line\"}" },
-    .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
-    .{
-        "run",
-        "local r = run({cmd=\"zig build check\"}, {structured=true}); print(r.exit, r.tail)",
-    },
-    .{ "stat", "local s = stat{path=\"src/main.zig\"}; text(s.text)" },
-    .{ "disk_free", "local d = disk_free{}; text(d.text)" },
-    .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
-    .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
-    .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
-    .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
-    .{ "lsp", "text(lsp{action=\"references\", path=\"src/main.zig\", symbol=\"main\"})" },
-    .{ "pr", "text(pr.list{state=\"open\"})" },
-    .{ "issue", "text(issue.list{state=\"open\"})" },
-    .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
-    .{ "help", "text(help(\"git\"))" },
-    .{ "recipe", "text(recipe.list{})" },
-    .{ "continue", "continue{run=\"r1\"}" },
-    .{ "resume", "resume{run=\"r1\", edit=1, lines={10, 12}, replace=\"new line\"}" },
-    .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },
-    .{ "wait_for", "text(wait_for{path=\"run.log\", match=\"EXIT\", seconds=120})" },
-    .{ "procs", "text(procs{match=\"zig\"})" },
-    .{
-        "lines",
-        "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
-    },
-    .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
-    .{ "db", "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
-    .{ "plan", "text(plan{step=1, state=\"done\", brief=\"verified\"})" },
-    .{
-        "done",
-        "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
-    },
-    .{ "msg", "msg{text=\"ready for review\"}" },
-    .{ "skill", "skill{load=\"zig-lang\"}" },
-    .{
-        "subagent",
-        "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}, " ++
-            "query_skip=\"scoped\"}; text(s.text)",
-    },
-});
+pub const DATA_POINTER = prompts.DATA_POINTER;
+pub const EXAMPLES = prompts.EXAMPLES;
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
-pub const PLAN_ACTIONS =
-    "\nActions: create{title,steps,summary?}; step " ++
-    "append{plan?,title,summary?,needs?,uses?,accept?,skills?}, " ++
-    "update{plan?,step,state?,brief?,who?,needs?,uses?,accept?,skills?,notes?,checks?={{n=1 " ++
-    "(criterion number),pass=true,note?}}} (no title); entry{plan?,step,kind,text,verdict?} " ++
-    "(no state; review verdict=approve|changes); show{plan?,step?,all?,after?}; list{}; " ++
-    "continuation{text}; decide{plan?,step?,what?,why?,evidence?,result?,decision?}. A " ++
-    "create step is {title (required), summary?, accept?={...} (a list)}, not " ++
-    "description/acceptance/check/verify; updates use brief, not summary. No owner field: " ++
-    "use who where supported. The host closes a step from the child's typed done{} " ++
-    "result. Skills metadata does not " ++
-    "authorize skill selection.";
+pub const PLAN_ACTIONS = prompts.PLAN_ACTIONS;
 pub const TOOL_RETURNS_JSON =
     "[{\"mode\":\"text\",\"when\":\"default\",\"shape\":\"string\"},{\"mode\":\"data\",\"when\":\"structured=true\",\"shape\":\"table\",\"required\":[\"text\"],\"optional\":[\"metadata\",\"navigation\"]}]";
 pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
-pub const WORKFLOW_GUIDE =
-    "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
-    "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
-    "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
-    "sleep{ms}, decide{question, options?}, state.mail{}." ++
-    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
-    "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
-    "\nReplay rule: a program must call the same steps in the same order; " ++
-    "reads of state are not steps." ++
-    "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
-    "worktree=false to edit the current checkout; name the source files in the task when " ++
-    "it works on checkout source (caller qids do not cross into a workflow; " ++
-    "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
-    "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
-    "workflow.start{...}, and its end comes as mail." ++
-    "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-    "subagent.<verb> or subagent.start is a stage brief that you run; " ++
-    "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
-    "\nExamples (also under examples/workflows/):" ++
-    "\n-- simple (examples/workflows/simple.lua):\n" ++
-    \\local c = subagent.start{
-    \\  task = args.task or "implement change", kind = "code", query_skip = "example",
-    \\}
-    \\local w = wait{runs = {c.run}}
-    \\return w.runs[1].result
-    ++ "\n-- intermediate (examples/workflows/review_loop.lua):\n" ++
-    \\local c = subagent.start{
-    \\  task = args.task or "implement", kind = "code", query_skip = "example",
-    \\}
-    \\local w = wait{runs = {c.run}}
-    \\local r = subagent.start{
-    \\  task = "review " .. c.run, kind = "review", of = c.run, query_skip = "example",
-    \\}
-    \\local rw = wait{runs = {r.run}}
-    \\if rw.runs[1].result:find("changes", 1, true) then
-    \\  local f = subagent.start{task = "rework", kind = "fix", query_skip = "example"}
-    \\  return wait{runs = {f.run}}.runs[1].result
-    \\end
-    \\return w.runs[1].result
-    ++ "\n-- advanced (examples/workflows/parallel_lanes.lua):\n" ++
-    \\local a = subagent.start{
-    \\  task = args.a or "lane A", kind = "code", query_skip = "example",
-    \\}
-    \\local b = subagent.start{
-    \\  task = args.b or "lane B", kind = "code", query_skip = "example",
-    \\}
-    \\local w = wait{runs = {a.run, b.run}}
-    \\return w.runs[1].result .. "; " .. w.runs[2].result
-    ;
+pub const WORKFLOW_GUIDE = prompts.WORKFLOW_GUIDE;

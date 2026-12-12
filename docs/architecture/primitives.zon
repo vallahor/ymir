@@ -41,6 +41,17 @@
             .docs = .{"docs/how-ymir-works.md"},
         },
         .{
+            .id = "prompts",
+            .group = .server_core,
+            .name = "Model-facing prompt and guide prose",
+            .summary = "Pure-data system prompts, role texts, fold prompts, codemode descriptions, and guide notes.",
+            .review = .none,
+            .skill = .zig_lang,
+            .test_filter = "prompt",
+            .code = .{"server/src/prompts/"},
+            .docs = .{"docs/architecture/model-text.md"},
+        },
+        .{
             .id = "runner",
             .group = .server_core,
             .name = "Session runner and coordination bridge",
