@@ -1027,7 +1027,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         sock_path,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" ++
             "\"codemode\",\"arguments\":{\"code\":" ++
-            "\"edit{path='owned.txt', old='old', new='new'}\"}}}",
+            "\"read{path='owned.txt'}; edit{path='owned.txt', line=1, replace='new'}\"}}}",
         gpa,
     );
     defer gpa.free(reply);

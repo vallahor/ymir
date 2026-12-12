@@ -2537,7 +2537,7 @@ fn observed_calls(mode: Stream.Mode, code: []const u8) ![]u8 {
 
 test "codemode stream on: each call's item has the output and details of a run with stream off" {
     const code = "read{path='a'}\\ngrep{pattern='x'}\\n" ++
-        "edit{path='b.txt', old='x', new='y'}\\n";
+        "edit{path='b.txt', line=1, replace='y'}\\n";
     const off = try observed_calls(.off, code);
     defer testing.allocator.free(off);
     const on = try observed_calls(.on, code);
@@ -2545,8 +2545,8 @@ test "codemode stream on: each call's item has the output and details of a run w
     try testing.expectEqualStrings(
         "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
             "start 2 grep {\"pattern\":\"x\"}\nend 2 grep {\"pattern\":\"x\"} []\n" ++
-            "start 3 edit {\"new\":\"y\",\"old\":\"x\",\"path\":\"b.txt\"}\n" ++
-            "end 3 edit {\"new\":\"y\",\"old\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
+            "start 3 edit {\"line\":1,\"path\":\"b.txt\",\"replace\":\"y\"}\n" ++
+            "end 3 edit {\"line\":1,\"path\":\"b.txt\",\"replace\":\"y\"} [{\"n\":1}]\n",
         off,
     );
     try testing.expectEqualStrings(off, on);
@@ -3854,8 +3854,8 @@ const Disk = struct {
         const Args = struct {
             path: []const u8 = "",
             content: []const u8 = "",
-            old: []const u8 = "",
-            new: []const u8 = "",
+            line: u32 = 0,
+            replace: []const u8 = "",
             command: []const u8 = "",
         };
         const parsed = try std.json.parseFromSlice(
@@ -3869,13 +3869,9 @@ const Disk = struct {
         if (std.mem.eql(u8, name, "write")) {
             try disk.put(args.path, args.content);
         } else if (std.mem.eql(u8, name, "edit")) {
-            const old = disk.files.get(args.path) orelse return "edit: no file";
-            const at = std.mem.find(u8, old, args.old) orelse return "edit: no match";
-            const new = try std.mem.concat(
-                disk.gpa,
-                u8,
-                &.{ old[0..at], args.new, old[at + args.old.len ..] },
-            );
+            _ = disk.files.get(args.path) orelse return "edit: no file";
+            if (args.line == 0) return "edit: missing line";
+            const new = try std.fmt.allocPrint(disk.gpa, "{s}\n", .{args.replace});
             defer disk.gpa.free(new);
             try disk.put(args.path, new);
         } else if (std.mem.eql(u8, name, "bash")) {
@@ -4039,7 +4035,7 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const source =
-        \\edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", line=1, replace="two"}
         \\run({command="fail"}, {structured=true})
         \\write{path="b.txt", content="new"}
         \\return tostring(mark)
@@ -4147,10 +4143,10 @@ test "codemode revert: revert(m) undoes each change since the mark, the last fir
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", line=1, replace="two"}
         \\local m = mark{}
-        \\edit{path="a.txt", old="two", new="three"}
-        \\edit{path="a.txt", old="three", new="four"}
+        \\edit{path="a.txt", line=1, replace="three"}
+        \\edit{path="a.txt", line=1, replace="four"}
         \\write{path="b.txt", content="new"}
         \\return revert(m).text
     , true);
@@ -4167,7 +4163,7 @@ test "codemode revert: a file changed since the script's change is a conflict an
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
         \\local m = mark{}
-        \\edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", line=1, replace="two"}
         \\run{command="put a.txt other"}
         \\local r = revert(m)
         \\return tostring(r.ok) .. " " .. r.text
@@ -4257,9 +4253,9 @@ test "codemode revert: a reverted edit is no edit in place in the failure summar
     try disk.put("a.txt", "one\n");
     try disk.put("b.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\edit{path="b.txt", old="one", new="two"}
+        \\edit{path="b.txt", line=1, replace="two"}
         \\local m = mark{}
-        \\edit{path="a.txt", old="one", new="two"}
+        \\edit{path="a.txt", line=1, replace="two"}
         \\revert(m)
         \\error("stop")
     , true);
@@ -6297,19 +6293,19 @@ test "codemode edit aliases: file works when path is absent" {
         r.arena.allocator(),
         r.fake.catalog(),
         "text(read{file=\"a.zig\"})\n" ++
-            "text(edit{file=\"a.zig\", old=\"a\", new=\"b\"})\n" ++
-            "text(edit{file=\"b.zig\", edits={{old=\"c\", new=\"d\"}}})",
+            "text(edit{file=\"a.zig\", line=1, replace=\"b\"})\n" ++
+            "text(edit{file=\"b.zig\", edits={{lines={1, 2}, replace=\"d\"}}})",
         .{ .stop = &r.stop },
     );
     try testing.expect(!ok_res.failed);
     try testing.expect(std.mem.find(u8, ok_res.text, "read {\"path\":\"a.zig\"}") != null);
     try testing.expect(
-        std.mem.find(u8, ok_res.text, "\"old\":\"a\"") != null and
-            std.mem.find(u8, ok_res.text, "\"new\":\"b\"") != null,
+        std.mem.find(u8, ok_res.text, "\"line\":1") != null and
+            std.mem.find(u8, ok_res.text, "\"replace\":\"b\"") != null,
     );
     try testing.expect(
-        std.mem.find(u8, ok_res.text, "\"old\":\"c\"") != null and
-            std.mem.find(u8, ok_res.text, "\"new\":\"d\"") != null,
+        std.mem.find(u8, ok_res.text, "\"lines\":[1,2]") != null and
+            std.mem.find(u8, ok_res.text, "\"replace\":\"d\"") != null,
     );
 
     // Passing both file and path is rejected.
@@ -6636,8 +6632,7 @@ const Stage2aDiskCatalog = struct {
             }
         } else if (std.mem.eql(u8, name, "edit")) {
             const path = json_str(obj, "path");
-            const old_s = json_str(obj, "old");
-            const new_s = json_str(obj, "new");
+            const rep_s = json_str(obj, "replace");
             const full = try std.fs.path.join(a, &.{ self.root, path });
             const orig = std.Io.Dir.cwd().readFileAlloc(
                 self.io,
@@ -6645,21 +6640,20 @@ const Stage2aDiskCatalog = struct {
                 a,
                 .limited(4 * 1024 * 1024),
             ) catch "";
-            if (std.mem.indexOf(u8, orig, old_s)) |idx| {
-                const updated = try std.fmt.allocPrint(
-                    a,
-                    "{s}{s}{s}",
-                    .{ orig[0..idx], new_s, orig[idx + old_s.len ..] },
-                );
-                std.Io.Dir.cwd().writeFile(
-                    self.io,
-                    .{ .sub_path = full, .data = updated },
-                ) catch {
-                    self.gpa.free(res.text);
-                    res.text = try self.gpa.dupe(u8, "edit failed");
-                    res.failed = true;
-                };
-            }
+            const nl = std.mem.findScalar(u8, orig, '\n') orelse orig.len;
+            const updated = try std.fmt.allocPrint(
+                a,
+                "{s}{s}",
+                .{ rep_s, orig[nl..] },
+            );
+            std.Io.Dir.cwd().writeFile(
+                self.io,
+                .{ .sub_path = full, .data = updated },
+            ) catch {
+                self.gpa.free(res.text);
+                res.text = try self.gpa.dupe(u8, "edit failed");
+                res.failed = true;
+            };
         } else if (std.mem.eql(u8, name, "write")) {
             const rel = json_str(obj, "path");
             const content = json_str(obj, "content");
@@ -6779,8 +6773,8 @@ test "codemode stage2a: bare read, write, grep, qid chaining, and unified edit w
         \\assert(tail_r.text:find("other", 1, true), "expected tail read")
         \\local e1 = edit{paths=g.qid, find="old_tok", with="new_tok"}
         \\assert(e1.ok and e1.files_changed == 2, "expected qid multi-file edit")
-        \\local e2 = edit{path="alpha.zig", old="const new_tok = 1;", new="const final_tok = 42;"}
-        \\assert(e2.ok and e2.edits_applied == 1, "expected single exact edit")
+        \\local e2 = edit{path="alpha.zig", line=1, replace="const final_tok = 42;"}
+        \\assert(e2.ok and e2.edits_applied == 1, "expected single positional edit")
         \\local final_a = read{path="alpha.zig", whole=true}
         \\local final_b = read{path="beta.zig", whole=true}
         \\return final_a.content .. "|" .. final_b.content
@@ -8881,7 +8875,7 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     );
 
     // Call 7 + 8: edit invalidates the file; next read returns full lines.
-    const edited = try tree.run("edit{path='re.txt', old='two', new='TWO'}");
+    const edited = try tree.run("edit{path='re.txt', line=2, replace='TWO'}");
     try testing.expect(!edited.is_error);
     const want_after_edit =
         "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
@@ -8982,7 +8976,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     const chk_dup = try tree.run("text(read{path='dup.txt', whole=true})");
     try testing.expectEqualStrings("dup\nTWO\ndup\ndup\n", chk_dup.text);
 
-    // 2. Multi-item edits={} with lines={a,b}, line=N, line+last, before, after, and mixed old/new.
+    // 2. Multi-item edits={} with lines={a,b}, line=N, line+last, before, after.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "multi.txt",
         .data = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nTAIL\n",
@@ -8993,7 +8987,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
         \\  {line=1, before='HEAD'},
         \\  {lines={2, 3}, replace='R23'},
         \\  {line=5, last=6, after='AFTER6'},
-        \\  {old='TAIL', new='END'}
+        \\  {line=8, replace='END'}
         \\}})
     );
     try testing.expect(!ed_multi.is_error);
@@ -9010,14 +9004,14 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try testing.expect(ov_same.is_error);
     try expect_has(ov_same.text, "overlap");
 
-    // 4. Forbidden spellings: prepend/append and mixing line/lines with old/between/insert.
+    // 4. Forbidden spellings: prepend/append and mixing line/lines with between/insert.
     const bad_pre = try tree.run("edit{path='multi.txt', line=2, prepend='x'}");
     try testing.expect(bad_pre.is_error);
     try expect_has(bad_pre.text, "before");
     const bad_app = try tree.run("edit{path='multi.txt', line=2, append='x'}");
     try testing.expect(bad_app.is_error);
     try expect_has(bad_app.text, "after");
-    const bad_mix = try tree.run("edit{path='multi.txt', line=2, old='a', new='b'}");
+    const bad_mix = try tree.run("edit{path='multi.txt', line=2, between='a', replace='b'}");
     try testing.expect(bad_mix.is_error);
     try expect_has(bad_mix.text, "replace");
 
@@ -9100,4 +9094,25 @@ test "codemode resume: positional edit works inside resumed script" {
     );
     try testing.expect(!res2.is_error);
     try expect_has(res2.text, "resumed|alpha\nBETA\nGAMMA\ndelta\nEPSILON\n");
+}
+
+test "codemode edit: positional dry=true validates without modifying disk" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dry_pos.txt",
+        .data = "first\nsecond\nthird\n",
+    });
+    _ = try tree.run("text(read{path='dry_pos.txt', lines={1, 3}})");
+
+    const r_dry = try tree.run(
+        "local r = edit{path='dry_pos.txt', lines={2, 2}, replace='SECOND', dry=true}; " ++
+            "text(tostring(r.ok) .. '|' .. tostring(r.written) .. '|' .. r.text)",
+    );
+    try testing.expect(!r_dry.is_error);
+    try expect_has(r_dry.text, "true|false|");
+    const after = try tree.run("text(read{path='dry_pos.txt', whole=true})");
+    try testing.expectEqualStrings("first\nsecond\nthird\n", after.text);
 }

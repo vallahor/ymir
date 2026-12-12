@@ -29,8 +29,13 @@ const PROBLEMS_MAX = FIELDS_MAX + 8;
 /// The fields whose slip changes what a call does: an unknown field near one of them is a typo
 /// even when the call ignores other unknown fields.
 const BEHAVIOR = [_][]const u8{
-    "old",
-    "new",
+    "lines",
+    "line",
+    "replace",
+    "before",
+    "after",
+    "find",
+    "with",
     "path",
     "paths",
     "command",
@@ -71,7 +76,7 @@ const Unlisted = enum {
     fn fields(tool: Unlisted) []const []const u8 {
         return switch (tool) {
             .grep => &.{ "ext", "depth", "count" },
-            .edit => &.{ "lines", "line", "last", "replace", "before", "after" },
+            .edit => &.{ "lines", "line", "last", "replace", "before", "after", "dry" },
         };
     }
 };

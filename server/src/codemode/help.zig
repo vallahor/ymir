@@ -317,7 +317,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "3. Explore -> read -> edit -> check: local q=query{from=\"symbols\",path=\"src\"," ++
         "where={name=\"foo\"}}; local p=q.rows[1].path; " ++
         "text(read{path=p,symbol=\"foo\"}); " ++
-        "claim{paths={p}}; edit{path=p,old=...,new=...}; check{paths={p}}\n" ++
+        "claim{paths={p}}; edit{path=p,lines={a,b},replace=...}; check{paths={p}}\n" ++
         "4. Handoff qid: subagent.code{task=...,accept={\"<check>\"},query={{clone=r.qid}}}\n" ++
         "5. Tail log errors: query{from=\"logs\",path=\"run.log\",tail=200," ++
         "where={level=\"error\"}}\n" ++
@@ -503,7 +503,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{ "path", "lines" },
         },
         .{
-            .fields = &.{ "path", "line", "before", "after", "replace", "dry" },
+            .fields = &.{ "path", "line", "last", "before", "after", "replace", "dry" },
             .required = &.{ "path", "line" },
         },
         .{
@@ -1019,7 +1019,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "grep",
         "local r = grep{pattern=\"fn main\", path=\"src\"}; text(r.text)",
     },
-    .{ "edit", "edit{path=\"src/main.zig\", old=\"old line\", new=\"new line\"}" },
+    .{ "edit", "edit{path=\"src/main.zig\", lines={10, 12}, replace=\"new line\"}" },
     .{ "write", "write{path=\"notes.txt\", content=\"text\"}" },
     .{
         "run",

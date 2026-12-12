@@ -136,76 +136,25 @@ test "file helpers: a statement end counts brackets; has_line takes whole lines 
     try testing.expect(!try helpers.has_line(state.allocator(), "a\nbb\n", "b\n"));
 }
 
-test "unified_edit: exact mode supports old/new, ordered edits and dry run" {
+test "unified_edit: multi-file dry run validates without writing" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
 
-    // Concise old/new aliases
     var fake: Fake = .{
         .arena = arena,
         .paths = &.{"src/a.zig"},
         .texts = &.{"const a = 1;\nconst b = 2;\n"},
     };
-    const out1 = try helpers.edit(
+    const res_dry = try helpers.edit_structured(
         arena,
         fake.unified_files(),
-        try args(arena, "{\"path\":\"src/a.zig\",\"old\":\"a = 1\",\"new\":\"a = 10\"}"),
+        try args(arena, "{\"paths\":[\"src/a.zig\"],\"find\":\"1\",\"with\":\"2\",\"dry\":true}"),
     );
-    try testing.expect(!out1.failed);
-    try testing.expectEqual(@as(usize, 1), fake.written.items.len);
-    try testing.expectEqualStrings("const a = 10;\nconst b = 2;\n", fake.contents.items[0]);
-    const parsed1 = try std.json.parseFromSliceLeaky(
-        helpers.UnifiedEditResult,
-        arena,
-        out1.details_json,
-        .{},
-    );
-    try testing.expect(parsed1.ok);
-    try testing.expectEqual(@as(?helpers.EditMode, .exact), parsed1.mode);
-    try testing.expectEqual(@as(u32, 1), parsed1.files_changed);
-    try testing.expectEqual(@as(u32, 1), parsed1.edits_applied);
-    try testing.expect(parsed1.written);
-    try testing.expectEqual(@as(usize, 1), parsed1.changed_paths.len);
-    try testing.expectEqualStrings("src/a.zig", parsed1.changed_paths[0]);
-
-    // Ordered multi-edit where edit 2 depends on edit 1
-    var fake3: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/a.zig"},
-        .texts = &.{"alpha\nbeta\n"},
-    };
-    const res3 = try helpers.edit_structured(
-        arena,
-        fake3.unified_files(),
-        try args(
-            arena,
-            "{\"path\":\"src/a.zig\",\"edits\":[" ++
-                "{\"old\":\"alpha\",\"new\":\"ALPHA\"}," ++
-                "{\"old\":\"ALPHA\\nbeta\",\"new\":\"ALPHA\\nBETA\"}]}",
-        ),
-    );
-    try testing.expect(res3.ok);
-    try testing.expectEqual(@as(u32, 1), res3.files_changed);
-    try testing.expectEqual(@as(u32, 2), res3.edits_applied);
-    try testing.expectEqual(@as(usize, 1), fake3.written.items.len);
-    try testing.expectEqualStrings("ALPHA\nBETA\n", fake3.contents.items[0]);
-
-    // Dry run validates without writing
-    var fake4: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/a.zig"},
-        .texts = &.{"const x = 1;\n"},
-    };
-    const res4 = try helpers.edit_structured(
-        arena,
-        fake4.unified_files(),
-        try args(arena, "{\"path\":\"src/a.zig\",\"old\":\"1\",\"new\":\"2\",\"dry\":true}"),
-    );
-    try testing.expect(res4.ok);
-    try testing.expect(!res4.written);
-    try testing.expectEqual(@as(usize, 0), fake4.written.items.len);
-    try testing.expectStringStartsWith(res4.text, "dry run: ");
+    try testing.expect(res_dry.ok);
+    try testing.expect(!res_dry.written);
+    try testing.expectEqual(@as(usize, 0), fake.written.items.len);
+    try testing.expectStringStartsWith(res_dry.text, "dry run: ");
 }
 
 test "unified_edit: replace mode supports glob, paths, qid handles, regex and Tree-sitter kinds" {
@@ -366,7 +315,7 @@ test "unified_edit: auto_claim and claim callbacks guard writes cleanly" {
     const res_ok = try helpers.edit_structured(
         arena,
         ok_fake.unified_files(),
-        try args(arena, "{\"path\":\"src/a.zig\",\"old\":\"1\",\"new\":\"2\"}"),
+        try args(arena, "{\"paths\":[\"src/a.zig\"],\"find\":\"1\",\"with\":\"2\"}"),
     );
     try testing.expect(res_ok.ok);
     try testing.expectEqual(@as(usize, 1), ok_fake.auto_claimed.items.len);
@@ -383,7 +332,7 @@ test "unified_edit: auto_claim and claim callbacks guard writes cleanly" {
     const res_denied = try helpers.edit_structured(
         arena,
         denied_fake.unified_files(),
-        try args(arena, "{\"path\":\"src/a.zig\",\"old\":\"1\",\"new\":\"2\"}"),
+        try args(arena, "{\"paths\":[\"src/a.zig\"],\"find\":\"1\",\"with\":\"2\"}"),
     );
     try testing.expect(!res_denied.ok);
     try testing.expect(std.mem.find(u8, res_denied.text, "Error:") != null);
@@ -412,74 +361,7 @@ test "unified_edit: negative cases and atomic rollback write no files" {
     defer state.deinit();
     const arena = state.allocator();
 
-    // 1. Ambiguous multi-match reports line numbers and Next step; near disambiguates
-    var amb_fake: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/dup.zig"},
-        .texts = &.{"const a = dup;\nconst mid = 0;\nconst b = dup;\n"},
-    };
-    const amb_res = try helpers.edit_structured(
-        arena,
-        amb_fake.unified_files(),
-        try args(arena, "{\"path\":\"src/dup.zig\",\"old\":\"dup\",\"new\":\"uniq\"}"),
-    );
-    try testing.expect(!amb_res.ok);
-    try testing.expect(std.mem.find(u8, amb_res.text, "Error:") != null);
-    try testing.expect(std.mem.find(u8, amb_res.text, "lines 1, 3") != null);
-    try testing.expect(std.mem.find(u8, amb_res.text, "Next step:") != null);
-    try testing.expectEqual(@as(usize, 0), amb_fake.written.items.len);
-
-    const near_res = try helpers.edit_structured(
-        arena,
-        amb_fake.unified_files(),
-        try args(arena, "{\"path\":\"src/dup.zig\",\"old\":\"dup\",\"new\":\"uniq\",\"near\":3}"),
-    );
-    try testing.expect(near_res.ok);
-    try testing.expectEqualStrings(
-        "const a = dup;\nconst mid = 0;\nconst b = uniq;\n",
-        amb_fake.contents.items[0],
-    );
-
-    // 2. Atomic rollback: first edit matches, second edit misses -> zero writes
-    var roll_fake: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/r.zig"},
-        .texts = &.{"one\ntwo\n"},
-    };
-    const roll_res = try helpers.edit_structured(
-        arena,
-        roll_fake.unified_files(),
-        try args(
-            arena,
-            "{\"path\":\"src/r.zig\",\"edits\":[" ++
-                "{\"old\":\"one\",\"new\":\"ONE\"}," ++
-                "{\"old\":\"missing\",\"new\":\"TWO\"}]}",
-        ),
-    );
-    try testing.expect(!roll_res.ok);
-    try testing.expect(std.mem.find(u8, roll_res.text, "Error: edit 2:") != null);
-    try testing.expect(std.mem.find(u8, roll_res.text, "No file was written.") != null);
-    try testing.expect(std.mem.find(u8, roll_res.text, "Next step:") != null);
-    try testing.expectEqual(@as(usize, 0), roll_fake.written.items.len);
-
-    // 3. Missing match single edit
-    var miss_fake: Fake = .{
-        .arena = arena,
-        .paths = &.{"src/m.zig"},
-        .texts = &.{"already_new\n"},
-    };
-    const miss_res = try helpers.edit_structured(
-        arena,
-        miss_fake.unified_files(),
-        try args(arena, "{\"path\":\"src/m.zig\",\"old\":\"absent\",\"new\":\"already_new\"}"),
-    );
-    try testing.expect(!miss_res.ok);
-    try testing.expect(std.mem.find(u8, miss_res.text, "not found") != null);
-    try testing.expect(std.mem.find(u8, miss_res.text, "already appears") != null);
-    try testing.expect(std.mem.find(u8, miss_res.text, "Next step:") != null);
-    try testing.expectEqual(@as(usize, 0), miss_fake.written.items.len);
-
-    // 4. Unknown kinds enum, unknown mode enum, missing target, outside path, bad qid, expect
+    // Unknown kinds enum, unknown mode enum, missing target, bad qid, expect, mix
     var guard_fake: Fake = .{
         .arena = arena,
         .paths = &.{ "src/a.zig", "src/b.zig" },
@@ -493,16 +375,12 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown kind \"prose\"",
         },
         .{
-            .json = "{\"mode\":\"bogus\",\"path\":\"src/a.zig\",\"old\":\"old\",\"new\":\"n\"}",
+            .json = "{\"mode\":\"bogus\",\"paths\":[\"src/a.zig\"],\"find\":\"old\",\"with\":\"n\"}",
             .needle = "unknown mode \"bogus\"",
         },
         .{
             .json = "{\"find\":\"old\",\"with\":\"new\"}",
             .needle = "missing target",
-        },
-        .{
-            .json = "{\"old\":\"old\",\"new\":\"new\"}",
-            .needle = "requires a non-empty path",
         },
         .{
             .json = "{\"steps\":[{\"find\":\"old\",\"with\":\"new\"}]}",
@@ -523,12 +401,8 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown or expired qid",
         },
         .{
-            .json = "{\"path\":\"src/a.zig\",\"old\":\"\",\"new\":\"b\"}",
-            .needle = "old must not be empty",
-        },
-        .{
-            .json = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"new\":\"b\"," ++
-                "\"find\":\"a\",\"with\":\"b\"}",
+            .json = "{\"paths\":[\"src/a.zig\"],\"find\":\"a\",\"with\":\"b\"," ++
+                "\"steps\":[{\"find\":\"a\",\"with\":\"b\"}]}",
             .needle = "cannot mix",
         },
     };

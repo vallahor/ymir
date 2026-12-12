@@ -9488,9 +9488,8 @@ fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.Li
     );
 }
 
-fn is_single_file_exact_edit(ev: *Eval, tbl: TableId) bool {
+fn is_single_file_edit(ev: *Eval, tbl: TableId) bool {
     const o = &ev.o;
-    if (value.truthy(value.raw_get_str(o, tbl, "dry"))) return false;
     const multi_keys = [_][]const u8{ "glob", "paths", "qid", "find", "with", "steps", "mode" };
     for (multi_keys) |k| {
         if (value.raw_get_str(o, tbl, k).kind != .nil) return false;
@@ -9507,14 +9506,6 @@ const PreparedEdit = struct {
 
 fn lua_has_key(ev: *Eval, tbl: TableId, key: []const u8) bool {
     return value.raw_get_str(&ev.o, tbl, key).kind != .nil;
-}
-
-fn lua_item_has_pos_fields(ev: *Eval, tbl: TableId) bool {
-    const keys = [_][]const u8{
-        "lines", "line", "last", "replace", "before", "after", "prepend", "append",
-    };
-    for (keys) |k| if (lua_has_key(ev, tbl, k)) return true;
-    return false;
 }
 
 fn format_lua_quoted(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -9585,8 +9576,9 @@ fn prepare_single_file_edit(
     scratch: Allocator,
     tbl: TableId,
 ) LuaFailure!PreparedEdit {
-    var prep: PreparedEdit = .{};
-    const path_v = value.raw_get_str(&ev.o, tbl, "path");
+    var prep: PreparedEdit = .{ .has_position = true };
+    var path_v = value.raw_get_str(&ev.o, tbl, "path");
+    if (path_v.kind == .nil) path_v = value.raw_get_str(&ev.o, tbl, "file");
     if (path_v.kind != .string) return prep;
     const raw_path = value.as_str(&ev.o, path_v);
 
@@ -9604,29 +9596,43 @@ fn prepare_single_file_edit(
     const edits_v = value.raw_get_str(&ev.o, tbl, "edits");
     if (edits_v.kind == .table) {
         const n = value.raw_len(&ev.o, edits_v.u.t);
+        if (n <= 0) {
+            return eval.throw_at_caller(
+                ev,
+                "edit: edits must be a non-empty list of positional {lines={a,b}|line=N, " ++
+                    "replace|before|after=...} tables",
+            );
+        }
         var i: i64 = 1;
         while (i <= n) : (i += 1) {
             const it = value.raw_get(&ev.o, edits_v.u.t, value.int_value(i));
-            if (it.kind == .table) try item_tables.append(scratch, it.u.t);
+            if (it.kind != .table) {
+                return eval.throw_at_caller(
+                    ev,
+                    try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit {d}: expected a positional edit table {{lines={{a,b}}|line=N, " ++
+                            "replace|before|after=...}}",
+                        .{i},
+                    ),
+                );
+            }
+            try item_tables.append(scratch, it.u.t);
         }
+    } else if (edits_v.kind != .nil) {
+        return eval.throw_at_caller(
+            ev,
+            "edit: edits must be a table of positional {lines={a,b}|line=N, " ++
+                "replace|before|after=...} items",
+        );
     } else {
         try item_tables.append(scratch, tbl);
     }
-
-    for (item_tables.items) |it| {
-        if (lua_item_has_pos_fields(ev, it)) {
-            prep.has_position = true;
-            break;
-        }
-    }
-    if (!prep.has_position) return prep;
 
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
 
     for (item_tables.items) |it| {
-        if (!lua_item_has_pos_fields(ev, it)) continue;
-
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
             const is_prepend = lua_has_key(ev, it, "prepend");
             const bad = if (is_prepend) "prepend" else "append";
@@ -9648,17 +9654,21 @@ fn prepare_single_file_edit(
         if (!has_lines and !has_line and !has_last) {
             return eval.throw_at_caller(
                 ev,
-                "edit: replace=/before=/after= requires line=N or lines={a, b}",
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: single-file edits require line=N or lines={{a, b}} with " ++
+                        "replace=, before=, or after=. " ++
+                        "Form: edit{{path=\"{s}\", lines={{a, b}}, replace=...}}",
+                    .{raw_path},
+                ),
             );
         }
-        if (lua_has_key(ev, it, "old") or lua_has_key(ev, it, "new") or
-            lua_has_key(ev, it, "between") or lua_has_key(ev, it, "insert"))
-        {
+        if (lua_has_key(ev, it, "between") or lua_has_key(ev, it, "insert")) {
             return eval.throw_at_caller(
                 ev,
                 try std.fmt.allocPrint(
                     ev.arena,
-                    "edit: line/lines cannot be combined with old, new, between, or insert. " ++
+                    "edit: line/lines cannot be combined with between or insert. " ++
                         "Form: edit{{path=\"{s}\", lines={{a, b}}, " ++
                         "replace=...|before=...|after=...}}",
                     .{raw_path},
@@ -9974,17 +9984,55 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     const fields = lib.arg(args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
     const runner = runner_of(ev);
-    if (is_single_file_exact_edit(ev, fields.u.t)) {
+    if (is_single_file_edit(ev, fields.u.t)) {
         if (runner.helper_tools) |ht| {
             const edit_fn = value.raw_get_str(&ev.o, ht, "edit");
             if (edit_fn.kind == .function) {
-                const path_v = value.raw_get_str(&ev.o, fields.u.t, "path");
+                var path_v = value.raw_get_str(&ev.o, fields.u.t, "path");
+                if (path_v.kind == .nil) path_v = value.raw_get_str(&ev.o, fields.u.t, "file");
                 const expect_v = value.raw_get_str(&ev.o, fields.u.t, "expect");
+                const is_dry = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "dry"));
                 const backing = runner.gpa orelse runner.arena;
                 var scratch_arena: std.heap.ArenaAllocator = .init(backing);
                 defer scratch_arena.deinit();
                 const scratch = scratch_arena.allocator();
                 const prep = try prepare_single_file_edit(ev, runner, scratch, fields.u.t);
+                const edits_v = value.raw_get_str(&ev.o, fields.u.t, "edits");
+                const applied: i64 = if (edits_v.kind == .table)
+                    @intCast(@max(1, value.raw_len(&ev.o, edits_v.u.t)))
+                else
+                    1;
+                if (is_dry) {
+                    if (prep.pos_hunks.len > 1) {
+                        var idx: usize = 0;
+                        while (idx + 1 < prep.pos_hunks.len) : (idx += 1) {
+                            const hi = prep.pos_hunks[idx];
+                            const lo = prep.pos_hunks[idx + 1];
+                            if (lo.old_count > 0 and lo.old_start + lo.old_count > hi.old_start) {
+                                return eval.throw_at_caller(
+                                    ev,
+                                    "edit: positional edit ranges overlap",
+                                );
+                            }
+                        }
+                    }
+                    const raw_p = if (path_v.kind == .string) value.as_str(&ev.o, path_v) else "";
+                    const summary = try ev.arena.print(
+                        "dry run: {d} positional edit(s) validated on {s}",
+                        .{ applied, raw_p },
+                    );
+                    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                    try set_val(ev, out, "ok", value.bool_value(true));
+                    try set_str(ev, out, "mode", "position");
+                    try set_val(ev, out, "files_changed", value.int_value(1));
+                    try set_val(ev, out, "edits_applied", value.int_value(applied));
+                    const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    if (raw_p.len > 0) try set_idx_str(ev, paths_tbl, 1, raw_p);
+                    try set_val(ev, out, "changed_paths", value.table_value(paths_tbl));
+                    try set_val(ev, out, "written", value.bool_value(false));
+                    try set_str(ev, out, "text", summary);
+                    return lib.ret1(ev, helpers.text_result(ev, out));
+                }
                 if (path_v.kind == .string and expect_v.kind == .nil and
                     runner.catalog.find("claim") != null)
                 {
@@ -10012,13 +10060,8 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     const receipt_val = try value.str_copy(&ev.o, ev.arena, receipt_text);
                     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
                     try set_val(ev, out, "ok", value.bool_value(true));
-                    try set_str(ev, out, "mode", "exact");
+                    try set_str(ev, out, "mode", "position");
                     try set_val(ev, out, "files_changed", value.int_value(1));
-                    const edits_v = value.raw_get_str(&ev.o, fields.u.t, "edits");
-                    const applied: i64 = if (edits_v.kind == .table)
-                        @intCast(@max(1, value.raw_len(&ev.o, edits_v.u.t)))
-                    else
-                        1;
                     try set_val(ev, out, "edits_applied", value.int_value(applied));
                     const paths_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                     if (path_v.kind == .string) {

@@ -1,7 +1,7 @@
-//! Unified composable edit engine (`edit{}`): consolidates single-file exact edit, ordered
-//! multi-edit, single-step multi-file replace (`replace_all`), and multi-step bulk refactor
-//! (`edit_files`) behind one typed `EditMode` / `EditPlan` dispatcher with Tree-sitter `kinds`
-//! classification, query `qid` path resolution, atomic per-file validation, and auto-claim hooks.
+//! Unified composable multi-file bulk edit engine (`edit{}`): single-step multi-file replace
+//! (`find`/`with`) and multi-step bulk refactor (`steps`) behind one typed `EditMode` / `EditPlan`
+//! dispatcher with Tree-sitter `kinds` classification, query `qid` path resolution, atomic
+//! per-file validation, and auto-claim hooks. Single-file edits are positional (`lines`/`line`).
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -19,32 +19,22 @@ const Step = file_helpers.Step;
 const Insert = file_helpers.Insert;
 
 pub const EDITS_MAX: usize = 256;
-pub const PICK_LINES: u64 = 40;
-const AMBIGUITY_SHOWN: usize = 5;
-const EXACT_MATCHES_MAX: usize = 1024;
 const TREE_DEPTH_MAX: usize = 512;
 
 pub const EDIT_USAGE =
-    "edit{path=\"a.zig\", old=\"x\", new=\"y\"} | " ++
-    "edit{path=\"a.zig\", edits={{old=\"a\", new=\"b\"}, ...}} | " ++
+    "edit{path=\"a.zig\", lines={a,b}, replace=\"...\"} | " ++
+    "edit{path=\"a.zig\", line=N, before|after=\"...\"} | " ++
+    "edit{path=\"a.zig\", edits={{lines={a,b}, replace=\"...\"}, ...}} | " ++
     "edit{glob=\"src/**/*.zig\" or paths={...} or paths=r.qid, find=\"x\", with=\"y\", " ++
     "regex?, kinds?, expect?, dry?} | " ++
     "edit{glob=\"src/**/*.zig\" or paths={...} or paths=r.qid, " ++
     "steps={{find=..., with=..., regex?, kinds?}, " ++
     "{insert=..., after?|before?, last?, unless?}, {delete=...}}, expect?, dry?}";
 
-/// The closed set of unified `edit{}` execution modes.
+/// The closed set of multi-file bulk `edit{}` execution modes.
 pub const EditMode = enum {
-    exact,
     replace,
     steps,
-};
-
-/// One exact single-file replacement (`old` and `new`).
-pub const ExactEdit = struct {
-    old: []const u8,
-    new: []const u8,
-    near: u64 = 0,
 };
 
 /// Multi-file target selector: glob pattern(s), explicit path list, or query `qid` handle.
@@ -52,12 +42,6 @@ pub const TargetSpec = union(enum) {
     glob: []const []const u8,
     paths: []const []const u8,
     qid: []const u8,
-};
-
-pub const ExactPlan = struct {
-    path: []const u8,
-    edits: []const ExactEdit,
-    dry: bool = false,
 };
 
 pub const ReplacePlan = struct {
@@ -78,9 +62,8 @@ pub const StepsPlan = struct {
     dry: bool = false,
 };
 
-/// Typed dispatch union covering all 3 ergonomic forms of `edit{}`.
+/// Typed dispatch union covering multi-file bulk forms of `edit{}`.
 pub const EditPlan = union(EditMode) {
-    exact: ExactPlan,
     replace: ReplacePlan,
     steps: StepsPlan,
 };
@@ -227,10 +210,6 @@ fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
 const TopField = enum {
     mode,
     path,
-    old,
-    new,
-    near,
-    edits,
     glob,
     paths,
     qid,
@@ -241,12 +220,6 @@ const TopField = enum {
     steps,
     expect,
     dry,
-};
-
-const ExactItemField = enum {
-    old,
-    new,
-    near,
 };
 
 const StepField = enum {
@@ -337,40 +310,6 @@ fn parse_u32_opt(
     }
 }
 
-fn parse_near_opt(arena: Allocator, v: ?JsonValue) Allocator.Error!union(enum) {
-    ok: u64,
-    err: []const u8,
-} {
-    const x = v orelse return .{ .ok = 0 };
-    switch (x) {
-        .integer => |i| {
-            if (i <= 0) {
-                return .{ .err = try arena.print(
-                    "Error: edit{{}}: near must be a positive 1-based line number, got {d}.\n" ++
-                        "Next step: pass a positive line number such as near=42.",
-                    .{i},
-                ) };
-            }
-            return .{ .ok = @intCast(i) };
-        },
-        .float => |f| {
-            if (!std.math.isFinite(f) or f <= 0 or @floor(f) != f) {
-                return .{ .err = try arena.print(
-                    "Error: edit{{}}: near must be a positive 1-based line number, got {d}.\n" ++
-                        "Next step: pass a positive line number such as near=42.",
-                    .{f},
-                ) };
-            }
-            return .{ .ok = @intFromFloat(f) };
-        },
-        else => return .{ .err = try arena.print(
-            "Error: edit{{}}: near must be a positive line number, got {s}.\n" ++
-                "Next step: pass a positive line number such as near=42.",
-            .{try value_desc(arena, x)},
-        ) },
-    }
-}
-
 fn parse_kinds(arena: Allocator, v: ?JsonValue) Allocator.Error!union(enum) {
     ok: ?[3]bool,
     err: []const u8,
@@ -400,54 +339,6 @@ fn parse_kinds(arena: Allocator, v: ?JsonValue) Allocator.Error!union(enum) {
         keep[@backingInt(kind)] = true;
     }
     return .{ .ok = keep };
-}
-
-fn parse_exact_item(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
-    number: usize,
-    validate_keys: bool,
-) Allocator.Error!union(enum) {
-    ok: ExactEdit,
-    err: []const u8,
-} {
-    if (validate_keys) {
-        for (obj.keys()) |key| {
-            if (std.meta.stringToEnum(ExactItemField, key) == null) {
-                return .{ .err = try arena.print(
-                    "Error: edit {d}: unknown field \"{s}\".\n" ++
-                        "Next step: use old, new, and optional near.",
-                    .{ number, key },
-                ) };
-            }
-        }
-    }
-    const old_str = string_of(get(obj, "old")) orelse {
-        return .{ .err = try arena.print(
-            "Error: edit {d}: missing required string field old.\n" ++
-                "Next step: provide the exact existing text in old=\"...\".",
-            .{number},
-        ) };
-    };
-    if (old_str.len == 0) {
-        return .{ .err = try arena.print(
-            "Error: edit {d}: old must not be empty.\n" ++
-                "Next step: provide the non-empty exact bytes to replace.",
-            .{number},
-        ) };
-    }
-    const new_str = string_of(get(obj, "new")) orelse {
-        return .{ .err = try arena.print(
-            "Error: edit {d}: missing required string field new.\n" ++
-                "Next step: provide the replacement text in new=\"...\" (empty string deletes).",
-            .{number},
-        ) };
-    };
-    const near: u64 = switch (try parse_near_opt(arena, get(obj, "near"))) {
-        .ok => |n| n,
-        .err => |msg| return .{ .err = msg },
-    };
-    return .{ .ok = .{ .old = old_str, .new = new_str, .near = near } };
 }
 
 fn parse_target_spec(arena: Allocator, o: std.json.ObjectMap) Allocator.Error!union(enum) {
@@ -718,10 +609,6 @@ fn check_mode_fields(
     for (o.keys()) |key| {
         const tf = std.meta.stringToEnum(TopField, key).?;
         const allowed = switch (mode) {
-            .exact => switch (tf) {
-                .mode, .path, .old, .new, .near, .edits, .dry => true,
-                else => false,
-            },
             .replace => switch (tf) {
                 .mode, .path, .glob, .paths, .qid, .find => true,
                 .with, .regex, .kinds, .expect, .dry => true,
@@ -762,40 +649,32 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
         const ms = string_of(mv) orelse {
             return .{ .err = try arena.print(
                 "Error: edit{{}}: unknown mode \"{s}\".\n" ++
-                    "Next step: set mode to \"exact\", \"replace\", or \"steps\", or omit mode.",
+                    "Next step: set mode to \"replace\" or \"steps\", or omit mode.",
                 .{try value_desc(arena, mv)},
             ) };
         };
         break :blk std.meta.stringToEnum(EditMode, ms) orelse {
             return .{ .err = try arena.print(
                 "Error: edit{{}}: unknown mode \"{s}\".\n" ++
-                    "Next step: set mode to \"exact\", \"replace\", or \"steps\", or omit mode.",
+                    "Next step: set mode to \"replace\" or \"steps\", or omit mode.",
                 .{ms},
             ) };
         };
     } else null;
 
-    const has_exact = get(o, "edits") != null or get(o, "old") != null or
-        get(o, "new") != null;
     const has_replace = get(o, "find") != null or get(o, "with") != null;
     const has_steps = get(o, "steps") != null;
 
-    const inferred_count = @as(u8, @intFromBool(has_exact)) +
-        @as(u8, @intFromBool(has_replace)) +
-        @as(u8, @intFromBool(has_steps));
-    if (inferred_count > 1) {
-        return .{ .err = "Error: edit{}: cannot mix exact (old/new/edits), replace " ++
-            "(find/with), and bulk steps in one call.\n" ++
-            "Next step: choose one form: old/new (or edits), find/with, or steps." };
+    if (has_replace and has_steps) {
+        return .{ .err = "Error: edit{}: cannot mix replace (find/with) and bulk steps in one " ++
+            "call.\nNext step: choose one form: find/with or steps." };
     }
     const mode: EditMode = explicit_mode orelse if (has_steps)
         .steps
     else if (has_replace)
         .replace
-    else if (has_exact)
-        .exact
     else {
-        return .{ .err = "Error: edit{}: missing edit operation (old/new, edits, find/with, " ++
+        return .{ .err = "Error: edit{}: missing edit operation (lines/line, find/with, " ++
             "or steps).\nNext step: " ++ EDIT_USAGE };
     };
 
@@ -803,54 +682,6 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
     const dry = truthy(get(o, "dry"));
 
     switch (mode) {
-        .exact => {
-            const path = string_of(get(o, "path")) orelse "";
-            if (path.len == 0) {
-                return .{ .err = "Error: edit{}: exact mode requires a non-empty path string.\n" ++
-                    "Next step: pass path=\"src/a.zig\" with old/new or edits={{...}}." };
-            }
-            const has_single = get(o, "old") != null or get(o, "new") != null or
-                get(o, "near") != null;
-            if (get(o, "edits")) |ev| {
-                if (has_single) {
-                    return .{ .err = "Error: edit{}: specify either edits={{...}} or top-level " ++
-                        "old/new, not both.\nNext step: move all edits into the edits list." };
-                }
-                if (ev != .array or ev.array.items.len == 0) {
-                    return .{ .err = "Error: edit{}: edits must be a non-empty list of " ++
-                        "{old=..., new=...} tables.\n" ++
-                        "Next step: pass edits={{old=\"...\", new=\"...\"}}." };
-                }
-                if (ev.array.items.len > EDITS_MAX) {
-                    return .{ .err = try arena.print(
-                        "Error: edit{{}}: at most {d} edits in one call (got {d}).\n" ++
-                            "Next step: split the edits across two edit{{}} calls.",
-                        .{ EDITS_MAX, ev.array.items.len },
-                    ) };
-                }
-                var list: std.ArrayList(ExactEdit) = .empty;
-                for (ev.array.items, 1..) |item, idx| {
-                    if (item != .object) {
-                        return .{ .err = try arena.print(
-                            "Error: edit {d}: expected a table with old/new fields.\n" ++
-                                "Next step: pass {{old=\"...\", new=\"...\"}}.",
-                            .{idx},
-                        ) };
-                    }
-                    switch (try parse_exact_item(arena, item.object, idx, true)) {
-                        .ok => |ed| try list.append(arena, ed),
-                        .err => |msg| return .{ .err = msg },
-                    }
-                }
-                return .{ .ok = .{ .exact = .{ .path = path, .edits = list.items, .dry = dry } } };
-            }
-            const one = try arena.alloc(ExactEdit, 1);
-            one[0] = switch (try parse_exact_item(arena, o, 1, false)) {
-                .ok => |ed| ed,
-                .err => |msg| return .{ .err = msg },
-            };
-            return .{ .ok = .{ .exact = .{ .path = path, .edits = one, .dry = dry } } };
-        },
         .replace => {
             const target = switch (try parse_target_spec(arena, o)) {
                 .ok => |t| t,
@@ -861,7 +692,7 @@ pub fn parse_plan(arena: Allocator, args: JsonValue) Allocator.Error!ParseResult
             if (find.len == 0 or with == null) {
                 return .{ .err = "Error: edit{}: replace mode requires non-empty string find " ++
                     "and string with.\n" ++
-                    "Next step: pass find=\"old\", with=\"new\" with glob, paths, or path." };
+                    "Next step: pass find=\"...\", with=\"...\" with glob, paths, or path." };
             }
             const is_regex = truthy(get(o, "regex"));
             var refs: file_helpers.DollarRefs = .{ .repl = with.? };
@@ -997,242 +828,6 @@ fn resolve_targets(
         if (!gop.found_existing) try dedup.append(arena, path);
     }
     return .{ .ok = dedup.items };
-}
-
-// ---- Exact single-file execution
-
-fn line_number_at(s: []const u8, offset: usize) u32 {
-    return @intCast(1 + std.mem.count(u8, s[0..offset], "\n"));
-}
-
-fn pick_near_offset(content: []const u8, offsets: []const usize, near: u64) ?usize {
-    assert(near > 0);
-    var best_dist: u64 = std.math.maxInt(u64);
-    var best_off: ?usize = null;
-    var tied = false;
-    for (offsets) |off| {
-        const line: u64 = line_number_at(content, off);
-        const dist = if (line >= near) line - near else near - line;
-        if (dist > PICK_LINES) continue;
-        if (dist < best_dist) {
-            best_dist = dist;
-            best_off = off;
-            tied = false;
-        } else if (dist == best_dist) {
-            tied = true;
-        }
-    }
-    return if (tied) null else best_off;
-}
-
-fn format_ambiguous(
-    arena: Allocator,
-    content: []const u8,
-    offsets: []const usize,
-    capped: bool,
-    number: usize,
-    path: []const u8,
-) Allocator.Error![]const u8 {
-    var w: std.ArrayList(u8) = .empty;
-    const suffix = if (capped) "+" else "";
-    try w.print(
-        arena,
-        "Error: edit {d}: old matches {d}{s} times in {s} (lines ",
-        .{ number, offsets.len, suffix, path },
-    );
-    const shown_nums = @min(offsets.len, 10);
-    var first_line: u32 = 1;
-    for (offsets[0..shown_nums], 0..) |off, i| {
-        const line = line_number_at(content, off);
-        if (i == 0) first_line = line;
-        if (i > 0) try w.appendSlice(arena, ", ");
-        try w.print(arena, "{d}", .{line});
-    }
-    if (offsets.len > shown_nums or capped) try w.appendSlice(arena, ", ...");
-    try w.appendSlice(arena, "). No file was written.");
-    for (offsets[0..@min(offsets.len, AMBIGUITY_SHOWN)]) |off| {
-        const pv = file_helpers.preview_of(content, off);
-        try w.print(arena, "\n  line {d}: {s}", .{ pv.line, pv.text });
-    }
-    try w.print(
-        arena,
-        "\nNext step: include more surrounding lines in old to make the match unique, " ++
-            "pass near={d}, or use find/with to replace all occurrences.",
-        .{first_line},
-    );
-    return w.items;
-}
-
-fn format_missing(
-    arena: Allocator,
-    original: []const u8,
-    ed: ExactEdit,
-    number: usize,
-    path: []const u8,
-) Allocator.Error![]const u8 {
-    const stage = if (number > 1) " after earlier staged edits" else "";
-    const clue = if (ed.new.len > 0 and std.mem.find(u8, original, ed.new) != null)
-        " Note: new already appears in the file."
-    else
-        "";
-    return arena.print(
-        "Error: edit {d}: old not found in {s}{s} (must match exact bytes, " ++
-            "whitespace included).{s} No file was written.\n" ++
-            "Next step: read {s} with read{{path=\"{s}\"}} and retry with exact bytes.",
-        .{ number, path, stage, clue, path, path },
-    );
-}
-
-fn exec_exact(arena: Allocator, files: Files, plan: ExactPlan) Failure!ExecResult {
-    const read = try files.read(arena, plan.path);
-    if (read.binary) {
-        return .{ .result = .{
-            .ok = false,
-            .mode = .exact,
-            .text = try arena.print(
-                "Error: edit{{}}: \"{s}\" is a binary file and cannot be edited as text.\n" ++
-                    "Next step: verify the target path.",
-                .{plan.path},
-            ),
-        } };
-    }
-    if (read.err.len > 0) {
-        return .{
-            .read_error = true,
-            .result = .{
-                .ok = false,
-                .mode = .exact,
-                .text = try arena.print(
-                    "Error: edit{{}}: cannot read \"{s}\": {s}.\n" ++
-                        "Next step: verify the file path or create it with " ++
-                        "write{{path=\"{s}\", content=\"...\"}}.",
-                    .{ plan.path, read.err, plan.path },
-                ),
-            },
-        };
-    }
-    if (read.content.len > file_helpers.READ_WHOLE_MAX) {
-        return .{ .result = .{
-            .ok = false,
-            .mode = .exact,
-            .text = try arena.print(
-                "Error: edit{{}}: {s}.\n" ++
-                    "Next step: edit smaller chunks or inspect the file size first.",
-                .{try file_helpers.over_whole(arena, plan.path, read.content.len)},
-            ),
-        } };
-    }
-    const original = read.content;
-    var content = original;
-    var first_line: u32 = 0;
-
-    for (plan.edits, 1..) |ed, number| {
-        var matches: std.ArrayList(usize) = .empty;
-        var pos: usize = 0;
-        var capped = false;
-        while (std.mem.findPos(u8, content, pos, ed.old)) |at| {
-            try matches.append(arena, at);
-            if (matches.items.len >= EXACT_MATCHES_MAX) {
-                capped = true;
-                break;
-            }
-            pos = at + 1;
-        }
-        if (matches.items.len == 0) {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .exact,
-                .text = try format_missing(arena, original, ed, number, plan.path),
-            } };
-        }
-        const chosen: usize = if (matches.items.len == 1)
-            matches.items[0]
-        else if (ed.near > 0)
-            pick_near_offset(content, matches.items, ed.near) orelse {
-                return .{ .result = .{
-                    .ok = false,
-                    .mode = .exact,
-                    .text = try format_ambiguous(
-                        arena,
-                        content,
-                        matches.items,
-                        capped,
-                        number,
-                        plan.path,
-                    ),
-                } };
-            }
-        else {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .exact,
-                .text = try format_ambiguous(
-                    arena,
-                    content,
-                    matches.items,
-                    capped,
-                    number,
-                    plan.path,
-                ),
-            } };
-        };
-        if (first_line == 0) first_line = line_number_at(content, chosen);
-        content = try std.mem.concat(
-            arena,
-            u8,
-            &.{ content[0..chosen], ed.new, content[chosen + ed.old.len ..] },
-        );
-    }
-
-    const modified = !std.mem.eql(u8, content, original);
-    const changed_paths: []const []const u8 = if (modified) blk: {
-        const list = try arena.alloc([]const u8, 1);
-        list[0] = plan.path;
-        break :blk list;
-    } else &.{};
-
-    if (!plan.dry and modified) {
-        const why = try files.claim_batch(arena, changed_paths);
-        if (why.len > 0) {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .exact,
-                .text = try arena.print(
-                    "Error: edit{{}}: claim refused: {s}. No file was written.\n" ++
-                        "Next step: claim or release conflicting paths before retrying.",
-                    .{why},
-                ),
-            } };
-        }
-        const write_err = try files.write(arena, plan.path, content);
-        if (write_err.len > 0) {
-            return .{ .result = .{
-                .ok = false,
-                .mode = .exact,
-                .text = try arena.print(
-                    "Error: edit{{}}: write failed for {s}: {s}. No file was written.\n" ++
-                        "Next step: check file permissions and workspace claim state.",
-                    .{ plan.path, write_err },
-                ),
-            } };
-        }
-    }
-
-    const prefix = if (plan.dry) "dry run: " else "";
-    const files_changed: u32 = if (modified) 1 else 0;
-    const summary = try arena.print(
-        "{s}applied {d} edit(s) in {d} file ({s}, line {d})",
-        .{ prefix, plan.edits.len, files_changed, plan.path, first_line },
-    );
-    return .{ .result = .{
-        .ok = true,
-        .mode = .exact,
-        .files_changed = files_changed,
-        .edits_applied = @intCast(plan.edits.len),
-        .changed_paths = changed_paths,
-        .written = !plan.dry and modified,
-        .text = summary,
-    } };
 }
 
 // ---- Multi-file single-step replace execution
@@ -1756,7 +1351,6 @@ fn exec_args(arena: Allocator, files: Files, args: JsonValue) Failure!ExecResult
         .err => |msg| return .{ .result = .{ .ok = false, .text = msg } },
     };
     return switch (plan) {
-        .exact => |p| exec_exact(arena, files, p),
         .replace => |p| exec_replace(arena, files, p),
         .steps => |p| exec_steps(arena, files, p),
     };

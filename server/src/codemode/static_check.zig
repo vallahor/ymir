@@ -599,6 +599,11 @@ fn tool_problems(
             try std.mem.concat(arena, u8, &.{ k, " is required" }));
     }
     if (found.items.len > 0) {
+        const display_fields = if (bare_kind == .edit)
+            "path, lines, line, last, replace, before, after, edits, glob, paths, qid, find, " ++
+                "with, steps, dry"
+        else
+            try std.mem.join(arena, ", ", schema.names);
         try problems.append(
             arena,
             try arena.print(
@@ -608,7 +613,7 @@ fn tool_problems(
                     call_prefix,
                     display_name,
                     try std.mem.join(arena, "; ", found.items),
-                    try std.mem.join(arena, ", ", schema.names),
+                    display_fields,
                 },
             ),
         );
@@ -659,8 +664,14 @@ const BareReadField = enum {
 };
 const BareEditField = enum {
     mode,
-    old,
-    new,
+    file,
+    lines,
+    line,
+    last,
+    replace,
+    before,
+    after,
+    edits,
     glob,
     paths,
     qid,
@@ -695,7 +706,7 @@ fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
             else => null,
         } else null,
         .edit => if (std.meta.stringToEnum(BareEditField, key)) |ef| switch (ef) {
-            .glob, .paths, .qid => "path",
+            .file, .glob, .paths, .qid => "path",
             else => null,
         } else null,
         else => null,
@@ -1202,7 +1213,7 @@ const BARE_TOOLS = [_]Tool{
         .name = "edit",
         .description = "",
         .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
-            "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}}," ++
+            "\"lines\":{\"type\":\"array\"},\"replace\":{\"type\":\"string\"}}," ++
             "\"required\":[\"path\"]}",
         .effect = .write,
         .strict = true,
@@ -1248,9 +1259,11 @@ test "codemode static check: bare globals validate required fields, types, and o
         (try check_bare_source(arena, &parser, "write{path='a.zig'}")).?,
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: edit: path is required; fields: new, old, path",
-        (try check_bare_source(arena, &parser, "edit{old='a', new='b'}")).?,
+        "[string \"codemode\"]:1:1: edit: path is required; fields: path, lines, line, last, " ++
+            "replace, before, after, edits, glob, paths, qid, find, with, steps, dry",
+        (try check_bare_source(arena, &parser, "edit{lines={1, 2}, replace='b'}")).?,
     );
+
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: run: command is required; fields: command, timeout",
         (try check_bare_source(arena, &parser, "run{}")).?,
@@ -1287,7 +1300,7 @@ test "codemode static check: bare globals validate required fields, types, and o
             &parser,
             "run{command='ls'} run{cmd='ls'} run{argv={'ls', 'src'}} " ++
                 "read{paths={'a.zig'}, whole=true} read{qid='s1'} " ++
-                "edit{path='a.zig', old='a', new='b'} " ++
+                "edit{path='a.zig', lines={1, 2}, replace='b'} " ++
                 "edit{glob='src/*.zig', find='a', with='b', expect=2} " ++
                 "edit{qid='s1', find='a', with='b'} " ++
                 "grep{path='src', glob='*.zig'} " ++
