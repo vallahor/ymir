@@ -265,6 +265,31 @@ const RunColumn = enum {
 };
 const EventColumn = enum { seq, at, run, kind, text, data };
 const MailColumn = enum { id, at, sender, recipient, text, kind, run, status, verdict };
+const RunResultColumn = enum { run, at, data };
+const RunSummaryColumn = enum {
+    run,
+    parent_session,
+    of,
+    agent,
+    state,
+    result,
+    created_ms,
+    started_ms,
+    ended_ms,
+    restarts,
+    input,
+    output,
+    cache_read,
+    cache_write,
+    cost,
+    verdicts_json,
+    cleanup_outcome,
+    kind,
+    strategy,
+    turns,
+    stall_ms,
+    false_pass,
+};
 
 const RunRole = enum {
     main,
@@ -304,8 +329,32 @@ const RunState = enum {
     }
 };
 
-const RunCleanup = enum { none, waiting, approved, asked, done, unknown };
-const RunReport = enum { none, pass, issues, blocked, fail, unknown };
+const RunCleanup = enum { none, waiting, approved, asked, done, deleted, unknown };
+
+const RunReport = enum {
+    none,
+    pass,
+    issues,
+    blocked,
+    fail,
+    failed,
+    cancelled,
+    unknown,
+
+    fn is_ok(report: RunReport) bool {
+        return switch (report) {
+            .none, .pass => true,
+            .issues, .blocked, .fail, .failed, .cancelled, .unknown => false,
+        };
+    }
+
+    fn is_explicit_failure(report: RunReport) bool {
+        return switch (report) {
+            .issues, .blocked, .fail, .failed, .cancelled => true,
+            .none, .pass, .unknown => false,
+        };
+    }
+};
 const TaskKind = enum {
     code,
     fix,
@@ -340,6 +389,9 @@ const EventKind = enum {
     refusal,
     coord_refusal,
     coord_retry,
+    route_guide_fired,
+    workflow_resolved,
+    autofill_applied,
     workflow_start,
     workflow_run,
     workflow_rework,
@@ -351,9 +403,53 @@ const EventKind = enum {
     unknown,
 };
 
-const MailKind = enum { status_poll, poll, redo, verdict, review, done, other };
+const StatusTool = enum { subagent_status, other };
+
+const STATUS_TOOL_MAP = std.StaticStringMap(StatusTool).initComptime(.{
+    .{ "subagent.status", .subagent_status },
+});
+
+const RouteGuideKind = enum { route_status, other };
+
+const WorkflowTier = enum { project_lua, user_lua, native, unknown };
+
+const CoordRefusalKind = enum {
+    live_children,
+    no_checks,
+    not_found,
+    policy,
+    role_gate,
+    missing_field,
+    bad_value,
+    other,
+};
+
+const MailKind = enum { child_end, status_poll, poll, redo, verdict, review, done, other };
 const MailVerdict = enum { approve, changes, pass, fail, none };
-const DeliveryStatus = enum { pass, issues, blocked, fail, unknown };
+
+const DeliveryStatus = enum {
+    pass,
+    issues,
+    blocked,
+    fail,
+    failed,
+    cancelled,
+    unknown,
+
+    fn is_pass(status: DeliveryStatus) bool {
+        return switch (status) {
+            .pass => true,
+            .issues, .blocked, .fail, .failed, .cancelled, .unknown => false,
+        };
+    }
+
+    fn is_explicit_failure(status: DeliveryStatus) bool {
+        return switch (status) {
+            .issues, .blocked, .fail, .failed, .cancelled => true,
+            .pass, .unknown => false,
+        };
+    }
+};
 
 const CoordPrimitive = enum {
     done,
@@ -429,8 +525,13 @@ pub fn build_schedule(
     reps: u32,
 ) ScheduleError![]ScheduleEntry {
     if (arms.len == 0 or tasks.len == 0 or reps == 0) return error.EmptyInput;
-    const total_u64: u64 = @as(u64, reps) * @as(u64, @intCast(tasks.len)) *
-        @as(u64, @intCast(arms.len));
+    if (reps > SCHEDULE_MAX or tasks.len > SCHEDULE_MAX or arms.len > SCHEDULE_MAX) {
+        return error.ScheduleTooLarge;
+    }
+    const r_t = std.math.mul(u64, @as(u64, reps), @as(u64, @intCast(tasks.len))) catch
+        return error.ScheduleTooLarge;
+    const total_u64 = std.math.mul(u64, r_t, @as(u64, @intCast(arms.len))) catch
+        return error.ScheduleTooLarge;
     if (total_u64 > SCHEDULE_MAX) return error.ScheduleTooLarge;
     const total: usize = @intCast(total_u64);
     const entries = try gpa.alloc(ScheduleEntry, total);
@@ -587,7 +688,6 @@ const RunRow = struct {
     turns: u32,
     calls: u32,
     restarts: u32,
-    attempts: u32,
     retry_n: u32,
     active_ms: i64,
     blocked_ms: i64,
@@ -605,8 +705,12 @@ const EventRow = struct {
     at: i64,
     run: []const u8,
     kind: EventKind,
-    text: []const u8,
     tool: []const u8,
+    status_tool: StatusTool,
+    route_guide_kind: RouteGuideKind,
+    workflow_tier: WorkflowTier,
+    workflow_name: []const u8,
+    coord_refusal_kind: CoordRefusalKind,
     status: DeliveryStatus,
     pass_flag: ?bool,
     blocked_ms: i64,
@@ -623,6 +727,37 @@ const MailRow = struct {
     verdict: MailVerdict,
 };
 
+const RunResultRow = struct {
+    run: []const u8,
+    at: i64,
+    status: DeliveryStatus,
+    pass_flag: ?bool,
+    verdict: MailVerdict,
+    redo_count: u32,
+};
+
+const RunSummaryRow = struct {
+    run: []const u8,
+    parent_session: []const u8,
+    of_run: []const u8,
+    role: RunRole,
+    state: RunState,
+    result: RunReport,
+    created_ms: i64,
+    ended_ms: i64,
+    restarts: u32,
+    tokens: i64,
+    cost: f64,
+    verdicts_review: bool,
+    verdicts_rework: bool,
+    cleanup: RunCleanup,
+    kind: TaskKind,
+    strategy: []const u8,
+    turns: u32,
+    stall_ms: i64,
+    false_pass: ?bool,
+};
+
 fn table_exists(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
     var stmt = try db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1",
@@ -635,12 +770,9 @@ fn table_exists(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
 fn inspect_columns(
     comptime ColEnum: type,
     db: sqlite.Db,
-    table_name: []const u8,
+    comptime table_name: []const u8,
 ) ScoreError!std.EnumSet(ColEnum) {
-    var sql_buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&sql_buf);
-    w.print("PRAGMA table_info({s})", .{table_name}) catch return error.SqlBufferOverflow;
-    var stmt = try db.prepare(w.buffered());
+    var stmt = try db.prepare("PRAGMA table_info(" ++ table_name ++ ")");
     defer stmt.finalize();
     var set: std.EnumSet(ColEnum) = .empty;
     for (0..COLS_MAX + 1) |_| {
@@ -683,6 +815,76 @@ fn parse_u32_clamped(val: i64) u32 {
     return std.math.cast(u32, val) orelse std.math.maxInt(u32);
 }
 
+fn parse_retries_column(arena: std.mem.Allocator, stmt: sqlite.Statement, col: u32) u32 {
+    return switch (stmt.column_type(col)) {
+        .integer => parse_u32_clamped(stmt.column_int(col)),
+        .text => blk: {
+            const raw = std.mem.trim(u8, stmt.column_text(col), " \t\r\n");
+            if (raw.len == 0) break :blk 0;
+            const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch
+                break :blk 0;
+            const obj = switch (parsed.value) {
+                .object => |o| o,
+                .integer => |n| break :blk parse_u32_clamped(n),
+                else => break :blk 0,
+            };
+            var total: u32 = 0;
+            var it = obj.iterator();
+            for (0..COLS_MAX) |_| {
+                const entry = it.next() orelse break;
+                const v = switch (entry.value_ptr.*) {
+                    .integer => |n| parse_u32_clamped(n),
+                    else => 0,
+                };
+                total = std.math.add(u32, total, v) catch std.math.maxInt(u32);
+            }
+            break :blk total;
+        },
+        .null, .float, .blob => 0,
+    };
+}
+
+const VerdictSummary = struct {
+    review: bool = false,
+    rework: bool = false,
+};
+
+fn parse_verdicts_json(arena: std.mem.Allocator, raw: []const u8) VerdictSummary {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len < 2) return .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch
+        return .{};
+    const arr = switch (parsed.value) {
+        .array => |a| a,
+        else => return .{},
+    };
+    var out: VerdictSummary = .{};
+    const limit = @min(arr.items.len, ROWS_MAX);
+    for (arr.items[0..limit]) |item| {
+        const verdict_text: []const u8 = switch (item) {
+            .string => |s| s,
+            .object => |obj| blk: {
+                const v = obj.get("verdict") orelse obj.get("status") orelse break :blk "";
+                break :blk switch (v) {
+                    .string => |s| s,
+                    else => "",
+                };
+            },
+            else => "",
+        };
+        const verdict = std.meta.stringToEnum(MailVerdict, verdict_text) orelse .none;
+        switch (verdict) {
+            .approve, .pass => out.review = true,
+            .changes, .fail => {
+                out.review = true;
+                out.rework = true;
+            },
+            .none => {},
+        }
+    }
+    return out;
+}
+
 fn load_runs(
     db: sqlite.Db,
     arena: std.mem.Allocator,
@@ -714,7 +916,8 @@ fn load_runs(
         \\  coalesce(json_extract(d, '$.cleanup'), ''),
         \\  coalesce(json_extract(d, '$.report'), ''),
         \\  coalesce(json_extract(d, '$.workflow_name'),
-        \\           json_extract(d, '$.native_workflow'), ''),
+        \\           json_extract(d, '$.native_workflow'),
+        \\           json_extract(d, '$.workflow_id'), ''),
         \\  coalesce(json_extract(d, '$.of'), ''),
         \\  coalesce(json_extract(d, '$.verdict'), ''),
         \\  coalesce(json_extract(d, '$.input'), 0) +
@@ -728,7 +931,7 @@ fn load_runs(
         \\  coalesce(json_extract(d, '$.turns'), 0),
         \\  coalesce(json_extract(d, '$.calls'), 0),
         \\  coalesce(json_extract(d, '$.restarts'), 0),
-        \\  coalesce(json_extract(d, '$.attempts'), 0),
+        \\  json_extract(d, '$.retries'),
         \\  coalesce(json_extract(d, '$.retry_n'), 0),
         \\  coalesce(json_extract(d, '$.active_ms'), 0),
         \\  coalesce(json_extract(d, '$.main_blocked_ms'),
@@ -838,8 +1041,10 @@ fn load_runs(
             .cost = if (std.math.isFinite(cost) and cost >= 0) cost else 0.0,
             .turns = parse_u32_clamped(stmt.column_int(21)),
             .calls = parse_u32_clamped(stmt.column_int(22)),
-            .restarts = parse_u32_clamped(stmt.column_int(23)),
-            .attempts = parse_u32_clamped(stmt.column_int(24)),
+            .restarts = @max(
+                parse_u32_clamped(stmt.column_int(23)),
+                parse_retries_column(arena, stmt, 24),
+            ),
             .retry_n = parse_u32_clamped(stmt.column_int(25)),
             .active_ms = @max(stmt.column_int(26), 0),
             .blocked_ms = @max(stmt.column_int(27), 0),
@@ -863,8 +1068,10 @@ fn load_events(
     if (!try table_exists(db, "event")) return &.{};
     const cols = try inspect_columns(EventColumn, db, "event");
 
-    const payload_col = if (cols.contains(.data))
+    const payload_col = if (cols.contains(.data) and cols.contains(.text))
         "CASE WHEN json_valid(data) THEN data WHEN json_valid(text) THEN text ELSE '{}' END"
+    else if (cols.contains(.data))
+        "CASE WHEN json_valid(data) THEN data ELSE '{}' END"
     else if (cols.contains(.text))
         "CASE WHEN json_valid(text) THEN text ELSE '{}' END"
     else
@@ -873,7 +1080,7 @@ fn load_events(
     const at_expr = if (cols.contains(.at)) "coalesce(at, 0)" else "0";
     const run_expr = if (cols.contains(.run)) "coalesce(run, '')" else "''";
     const kind_expr = if (cols.contains(.kind)) "coalesce(kind, '')" else "''";
-    const order_expr = if (cols.contains(.seq)) "seq" else "rowid";
+    const order_expr = if (cols.contains(.seq)) "seq" else "_rid";
 
     var sql_buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&sql_buf);
@@ -886,8 +1093,12 @@ fn load_events(
         \\  json_extract(p, '$.pass'),
         \\  coalesce(json_extract(p, '$.blocked_ms'), json_extract(p, '$.ms'), 0),
         \\  coalesce(json_extract(p, '$.verdict'), ''),
-        \\  coalesce(json_extract(p, '$.redo'), json_extract(p, '$.redo_rounds'), 0)
-        \\FROM (SELECT *, {s} AS p FROM event) ORDER BY {s} LIMIT ?1
+        \\  coalesce(json_extract(p, '$.redo'), json_extract(p, '$.redo_rounds'), 0),
+        \\  coalesce(json_extract(p, '$.tool'), ''),
+        \\  coalesce(json_extract(p, '$.kind'), ''),
+        \\  coalesce(json_extract(p, '$.tier'), ''),
+        \\  coalesce(json_extract(p, '$.workflow'), '')
+        \\FROM (SELECT rowid AS _rid, *, {s} AS p FROM event) ORDER BY {s} LIMIT ?1
     ,
         .{ at_expr, run_expr, kind_expr, text_expr, payload_col, order_expr },
     ) catch return error.SqlBufferOverflow;
@@ -909,13 +1120,21 @@ fn load_events(
                 .unknown;
         const tool_raw = stmt.column_text(4);
         const tool = if (tool_raw.len != 0) tool_raw else raw_text;
+        const exact_json_tool = stmt.column_text(10);
+        const payload_kind = stmt.column_text(11);
+        const tier_text = stmt.column_text(12);
 
         try list.append(arena, .{
             .at = stmt.column_int(0),
             .run = try arena.dupe(u8, stmt.column_text(1)),
             .kind = std.meta.stringToEnum(EventKind, stmt.column_text(2)) orelse .unknown,
-            .text = try arena.dupe(u8, raw_text),
             .tool = try arena.dupe(u8, tool),
+            .status_tool = STATUS_TOOL_MAP.get(exact_json_tool) orelse .other,
+            .route_guide_kind = std.meta.stringToEnum(RouteGuideKind, payload_kind) orelse .other,
+            .workflow_tier = std.meta.stringToEnum(WorkflowTier, tier_text) orelse .unknown,
+            .workflow_name = try arena.dupe(u8, stmt.column_text(13)),
+            .coord_refusal_kind = std.meta.stringToEnum(CoordRefusalKind, payload_kind) orelse
+                .other,
             .status = status,
             .pass_flag = parse_bool_column(stmt, 6),
             .blocked_ms = @max(stmt.column_int(7), 0),
@@ -967,13 +1186,183 @@ fn load_mail(
     return list.toOwnedSlice(arena);
 }
 
-fn matches_session_id(candidate: []const u8, sid: []const u8) bool {
-    if (std.mem.eql(u8, candidate, sid)) return true;
-    const sup_prefix = "sup:";
-    if (std.mem.startsWith(u8, candidate, sup_prefix)) {
-        return std.mem.eql(u8, candidate[sup_prefix.len..], sid);
+fn load_run_results(
+    db: sqlite.Db,
+    arena: std.mem.Allocator,
+) ScoreError![]RunResultRow {
+    if (!try table_exists(db, "run_result")) return &.{};
+    const cols = try inspect_columns(RunResultColumn, db, "run_result");
+
+    const run_expr = if (cols.contains(.run)) "coalesce(run, '')" else "''";
+    const at_expr = if (cols.contains(.at)) "coalesce(at, 0)" else "0";
+    const data_expr = if (cols.contains(.data))
+        "CASE WHEN json_valid(data) THEN data ELSE '{}' END"
+    else
+        "'{}'";
+
+    var sql_buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&sql_buf);
+    w.print(
+        \\SELECT
+        \\  {s}, {s},
+        \\  coalesce(json_extract(p, '$.status'), ''),
+        \\  json_extract(p, '$.pass'),
+        \\  coalesce(json_extract(p, '$.verdict'), ''),
+        \\  coalesce(json_extract(p, '$.redo'), json_extract(p, '$.redo_rounds'), 0)
+        \\FROM (SELECT *, {s} AS p FROM run_result) ORDER BY {s}, {s} LIMIT ?1
+    ,
+        .{ run_expr, at_expr, data_expr, at_expr, run_expr },
+    ) catch return error.SqlBufferOverflow;
+
+    var stmt = try db.prepare(w.buffered());
+    defer stmt.finalize();
+    try stmt.bind_int(1, @as(i64, ROWS_MAX) + 1);
+
+    var list: std.ArrayList(RunResultRow) = .empty;
+    for (0..ROWS_MAX + 1) |_| {
+        if (!try stmt.step()) break;
+        if (list.items.len >= ROWS_MAX) return error.TooManyRows;
+        try list.append(arena, .{
+            .run = try arena.dupe(u8, stmt.column_text(0)),
+            .at = stmt.column_int(1),
+            .status = std.meta.stringToEnum(DeliveryStatus, stmt.column_text(2)) orelse .unknown,
+            .pass_flag = parse_bool_column(stmt, 3),
+            .verdict = std.meta.stringToEnum(MailVerdict, stmt.column_text(4)) orelse .none,
+            .redo_count = parse_u32_clamped(stmt.column_int(5)),
+        });
     }
-    return false;
+    return list.toOwnedSlice(arena);
+}
+
+fn load_run_summaries(
+    db: sqlite.Db,
+    arena: std.mem.Allocator,
+) ScoreError![]RunSummaryRow {
+    if (!try table_exists(db, "run_summary")) return &.{};
+    const cols = try inspect_columns(RunSummaryColumn, db, "run_summary");
+
+    const run_expr = if (cols.contains(.run)) "coalesce(run, '')" else "''";
+    const parent_expr = if (cols.contains(.parent_session))
+        "coalesce(parent_session, '')"
+    else
+        "''";
+    const of_expr = if (cols.contains(.of)) "coalesce(of, '')" else "''";
+    const agent_expr = if (cols.contains(.agent)) "coalesce(agent, '')" else "''";
+    const state_expr = if (cols.contains(.state)) "coalesce(state, '')" else "''";
+    const result_expr = if (cols.contains(.result)) "coalesce(result, '')" else "''";
+    const created_expr = if (cols.contains(.created_ms))
+        "coalesce(created_ms, 0)"
+    else if (cols.contains(.started_ms))
+        "coalesce(started_ms, 0)"
+    else
+        "0";
+    const ended_expr = if (cols.contains(.ended_ms)) "coalesce(ended_ms, 0)" else "0";
+    const restarts_expr = if (cols.contains(.restarts)) "coalesce(restarts, 0)" else "0";
+    const in_expr = if (cols.contains(.input)) "coalesce(input, 0)" else "0";
+    const out_expr = if (cols.contains(.output)) "coalesce(output, 0)" else "0";
+    const cr_expr = if (cols.contains(.cache_read)) "coalesce(cache_read, 0)" else "0";
+    const cw_expr = if (cols.contains(.cache_write)) "coalesce(cache_write, 0)" else "0";
+    const cost_expr = if (cols.contains(.cost)) "coalesce(cost, 0.0)" else "0.0";
+    const verdicts_expr = if (cols.contains(.verdicts_json))
+        "coalesce(verdicts_json, '[]')"
+    else
+        "'[]'";
+    const cleanup_expr = if (cols.contains(.cleanup_outcome))
+        "coalesce(cleanup_outcome, '')"
+    else
+        "''";
+    const kind_expr = if (cols.contains(.kind)) "coalesce(kind, '')" else "''";
+    const strategy_expr = if (cols.contains(.strategy)) "coalesce(strategy, '')" else "''";
+    const turns_expr = if (cols.contains(.turns)) "coalesce(turns, 0)" else "0";
+    const stall_expr = if (cols.contains(.stall_ms)) "coalesce(stall_ms, 0)" else "0";
+    const fp_expr = if (cols.contains(.false_pass)) "false_pass" else "NULL";
+
+    var sql_buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&sql_buf);
+    w.print(
+        \\SELECT
+        \\  {s}, {s}, {s}, {s}, {s}, {s}, {s}, {s}, {s},
+        \\  {s} + {s} + {s} + {s}, {s}, {s}, {s}, {s}, {s}, {s}, {s}, {s}
+        \\FROM run_summary ORDER BY rowid LIMIT ?1
+    ,
+        .{
+            run_expr,     parent_expr, of_expr,       agent_expr,   state_expr, result_expr,
+            created_expr, ended_expr,  restarts_expr, in_expr,      out_expr,   cr_expr,
+            cw_expr,      cost_expr,   verdicts_expr, cleanup_expr, kind_expr,  strategy_expr,
+            turns_expr,   stall_expr,  fp_expr,
+        },
+    ) catch return error.SqlBufferOverflow;
+
+    var stmt = try db.prepare(w.buffered());
+    defer stmt.finalize();
+    try stmt.bind_int(1, @as(i64, ROWS_MAX) + 1);
+
+    var list: std.ArrayList(RunSummaryRow) = .empty;
+    for (0..ROWS_MAX + 1) |_| {
+        if (!try stmt.step()) break;
+        if (list.items.len >= ROWS_MAX) return error.TooManyRows;
+        const agent_text = stmt.column_text(3);
+        const role: RunRole = if (agent_text.len != 0)
+            RUN_ROLE_MAP.get(agent_text) orelse .unknown
+        else
+            .unknown;
+        const res_text = std.mem.trim(u8, stmt.column_text(5), " \t\r\n");
+        const res_report: RunReport = if (res_text.len == 0)
+            .none
+        else
+            std.meta.stringToEnum(RunReport, res_text) orelse .unknown;
+        const cost_raw = stmt.column_float(10);
+        const verdicts = parse_verdicts_json(arena, stmt.column_text(11));
+        const cleanup_text = stmt.column_text(12);
+        const cleanup: RunCleanup = if (cleanup_text.len == 0)
+            .none
+        else
+            std.meta.stringToEnum(RunCleanup, cleanup_text) orelse .unknown;
+
+        try list.append(arena, .{
+            .run = try arena.dupe(u8, stmt.column_text(0)),
+            .parent_session = try arena.dupe(u8, stmt.column_text(1)),
+            .of_run = try arena.dupe(u8, stmt.column_text(2)),
+            .role = role,
+            .state = std.meta.stringToEnum(RunState, stmt.column_text(4)) orelse .unknown,
+            .result = res_report,
+            .created_ms = stmt.column_int(6),
+            .ended_ms = stmt.column_int(7),
+            .restarts = parse_u32_clamped(stmt.column_int(8)),
+            .tokens = @max(stmt.column_int(9), 0),
+            .cost = if (std.math.isFinite(cost_raw) and cost_raw >= 0) cost_raw else 0.0,
+            .verdicts_review = verdicts.review,
+            .verdicts_rework = verdicts.rework,
+            .cleanup = cleanup,
+            .kind = std.meta.stringToEnum(TaskKind, stmt.column_text(13)) orelse .unknown,
+            .strategy = try arena.dupe(u8, stmt.column_text(14)),
+            .turns = parse_u32_clamped(stmt.column_int(15)),
+            .stall_ms = @max(stmt.column_int(16), 0),
+            .false_pass = parse_bool_column(stmt, 17),
+        });
+    }
+    return list.toOwnedSlice(arena);
+}
+
+fn canonical_session_id(raw: []const u8) []const u8 {
+    const sup_prefix = "sup:";
+    if (std.mem.startsWith(u8, raw, sup_prefix)) {
+        return raw[sup_prefix.len..];
+    }
+    return raw;
+}
+
+fn result_owner_id(result_run: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, result_run, '/')) |slash| {
+        return result_run[0..slash];
+    }
+    return result_run;
+}
+
+fn matches_session_id(candidate: []const u8, sid: []const u8) bool {
+    const target = canonical_session_id(sid);
+    if (target.len == 0) return false;
+    return std.mem.eql(u8, canonical_session_id(candidate), target);
 }
 
 fn is_root_parent(parent: []const u8, main_id: ?[]const u8) bool {
@@ -983,6 +1372,24 @@ fn is_root_parent(parent: []const u8, main_id: ?[]const u8) bool {
         if (std.mem.eql(u8, parent, mid)) return true;
     }
     return false;
+}
+
+const LoadedTables = struct {
+    runs: []const RunRow,
+    events: []const EventRow,
+    mail: []const MailRow,
+    results: []const RunResultRow,
+    summaries: []const RunSummaryRow,
+};
+
+fn load_all_tables(db: sqlite.Db, arena: std.mem.Allocator) ScoreError!LoadedTables {
+    return .{
+        .runs = try load_runs(db, arena),
+        .events = try load_events(db, arena),
+        .mail = try load_mail(db, arena),
+        .results = try load_run_results(db, arena),
+        .summaries = try load_run_summaries(db, arena),
+    };
 }
 
 /// Scores a single run tree (optionally filtered to `session_filter`) from a SQLite `project.db`.
@@ -997,15 +1404,18 @@ pub fn score_run_tree(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const all_runs = try load_runs(db, arena);
-    const all_events = try load_events(db, arena);
-    const all_mail = try load_mail(db, arena);
-
-    return score_loaded_rows(arena, all_runs, all_events, all_mail, arm, task, session_filter);
+    const tables = try load_all_tables(db, arena);
+    const maybe = try score_loaded_rows_opt(arena, tables, arm, task, session_filter);
+    return maybe orelse .{
+        .arm = arm,
+        .task = task,
+        .expected_primitive = task.spec().expected_primitive,
+    };
 }
 
 /// Scores all distinct sessions in `project.db` (or the single `session_filter` when given) and
-/// returns both the per-run scores and the aggregated `ArmSummary`.
+/// returns both the per-run scores and the aggregated `ArmSummary`. Returns `samples = 0` and an
+/// empty `runs` slice when no matching runs, events, results, or summaries exist.
 pub fn score_db(
     db: sqlite.Db,
     gpa: std.mem.Allocator,
@@ -1017,20 +1427,12 @@ pub fn score_db(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const all_runs = try load_runs(db, arena);
-    const all_events = try load_events(db, arena);
-    const all_mail = try load_mail(db, arena);
+    const tables = try load_all_tables(db, arena);
+    const empty_report: ScoreReport = .{ .summary = .{ .arm = arm, .samples = 0 }, .runs = &.{} };
 
     if (session_filter) |sid| {
-        const single = try score_loaded_rows(
-            arena,
-            all_runs,
-            all_events,
-            all_mail,
-            arm,
-            task,
-            sid,
-        );
+        const single = (try score_loaded_rows_opt(arena, tables, arm, task, sid)) orelse
+            return empty_report;
         const runs_slice = try gpa.alloc(RunScore, 1);
         errdefer gpa.free(runs_slice);
         runs_slice[0] = single;
@@ -1038,16 +1440,42 @@ pub fn score_db(
         return .{ .summary = summary, .runs = runs_slice };
     }
 
-    // Collect distinct non-empty session ids across runs; if <= 1, score the whole DB as 1 sample.
+    var all_run_ids: std.StringHashMapUnmanaged(void) = .empty;
+    for (tables.runs) |row| {
+        if (row.id.len != 0) try all_run_ids.put(arena, row.id, {});
+    }
+
+    // Collect distinct canonical session ids across runs, summaries, and inline results.
     var sessions: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (all_runs) |row| {
-        const sid = if (row.session.len != 0)
+    for (tables.runs) |row| {
+        const raw_sid = if (row.session.len != 0)
             row.session
         else if (row.orchestrator.len != 0)
             row.orchestrator
         else
             "";
+        const sid = canonical_session_id(raw_sid);
+        if (sid.len == 0) continue;
+        if (!seen.contains(sid)) {
+            try seen.put(arena, sid, {});
+            try sessions.append(arena, sid);
+        }
+    }
+    for (tables.summaries) |s| {
+        if (s.parent_session.len == 0 or all_run_ids.contains(s.parent_session)) continue;
+        const sid = canonical_session_id(s.parent_session);
+        if (sid.len == 0) continue;
+        if (!seen.contains(sid)) {
+            try seen.put(arena, sid, {});
+            try sessions.append(arena, sid);
+        }
+    }
+    for (tables.results) |rr| {
+        if (std.mem.indexOfScalar(u8, rr.run, '/') == null) continue;
+        const owner = result_owner_id(rr.run);
+        if (owner.len == 0 or all_run_ids.contains(owner)) continue;
+        const sid = canonical_session_id(owner);
         if (sid.len == 0) continue;
         if (!seen.contains(sid)) {
             try seen.put(arena, sid, {});
@@ -1056,15 +1484,8 @@ pub fn score_db(
     }
 
     if (sessions.items.len <= 1) {
-        const single = try score_loaded_rows(
-            arena,
-            all_runs,
-            all_events,
-            all_mail,
-            arm,
-            task,
-            null,
-        );
+        const single = (try score_loaded_rows_opt(arena, tables, arm, task, null)) orelse
+            return empty_report;
         const runs_slice = try gpa.alloc(RunScore, 1);
         errdefer gpa.free(runs_slice);
         runs_slice[0] = single;
@@ -1072,40 +1493,38 @@ pub fn score_db(
         return .{ .summary = summary, .runs = runs_slice };
     }
 
-    const runs_slice = try gpa.alloc(RunScore, sessions.items.len);
-    errdefer gpa.free(runs_slice);
-    for (sessions.items, 0..) |sid, idx| {
-        runs_slice[idx] = try score_loaded_rows(
-            arena,
-            all_runs,
-            all_events,
-            all_mail,
-            arm,
-            task,
-            sid,
-        );
+    var scored: std.ArrayList(RunScore) = .empty;
+    errdefer scored.deinit(gpa);
+    for (sessions.items) |sid| {
+        if (try score_loaded_rows_opt(arena, tables, arm, task, sid)) |entry| {
+            try scored.append(gpa, entry);
+        }
     }
+    if (scored.items.len == 0) {
+        scored.deinit(gpa);
+        return empty_report;
+    }
+    const runs_slice = try scored.toOwnedSlice(gpa);
+    errdefer gpa.free(runs_slice);
     const summary = try summarize_runs(gpa, arm, runs_slice);
     return .{ .summary = summary, .runs = runs_slice };
 }
 
-fn score_loaded_rows(
+fn score_loaded_rows_opt(
     arena: std.mem.Allocator,
-    all_runs: []const RunRow,
-    all_events: []const EventRow,
-    all_mail: []const MailRow,
+    tables: LoadedTables,
     arm: Arm,
     task: Task,
     session_filter: ?[]const u8,
-) ScoreError!RunScore {
+) ScoreError!?RunScore {
     // 1. Filter runs belonging to the requested session tree (including transitive descendants).
     var run_ids: std.StringHashMapUnmanaged(RunRole) = .empty;
     var matched_runs: std.ArrayList(RunRow) = .empty;
 
     if (session_filter) |sid| {
-        const included = try arena.alloc(bool, all_runs.len);
+        const included = try arena.alloc(bool, tables.runs.len);
         @memset(included, false);
-        for (all_runs, 0..) |row, idx| {
+        for (tables.runs, 0..) |row, idx| {
             if (matches_session_id(row.session, sid) or
                 matches_session_id(row.orchestrator, sid) or
                 matches_session_id(row.parent, sid) or
@@ -1118,7 +1537,7 @@ fn score_loaded_rows(
         // Propagate membership to child runs through parent -> id links.
         for (0..FIXPOINT_MAX) |_| {
             var changed = false;
-            for (all_runs, 0..) |row, idx| {
+            for (tables.runs, 0..) |row, idx| {
                 if (included[idx]) continue;
                 if (row.parent.len != 0 and run_ids.contains(row.parent)) {
                     included[idx] = true;
@@ -1128,11 +1547,11 @@ fn score_loaded_rows(
             }
             if (!changed) break;
         }
-        for (all_runs, 0..) |row, idx| {
+        for (tables.runs, 0..) |row, idx| {
             if (included[idx]) try matched_runs.append(arena, row);
         }
     } else {
-        for (all_runs) |row| {
+        for (tables.runs) |row| {
             try run_ids.put(arena, row.id, row.role);
             try matched_runs.append(arena, row);
         }
@@ -1156,7 +1575,7 @@ fn score_loaded_rows(
     var coord_retries: u32 = 0;
     var run_redo_rounds: u32 = 0;
     var excessive_restarts: u32 = 0;
-    var any_run_failed = false;
+    var all_runs_passed = true;
     var any_delivered = false;
 
     for (runs) |row| {
@@ -1187,14 +1606,13 @@ fn score_loaded_rows(
         if (row.ended > 0) {
             max_ended = if (max_ended) |cur| @max(cur, row.ended) else row.ended;
         }
-        switch (row.state) {
-            .failed, .died, .cancelled => any_run_failed = true,
-            .done, .queued, .running, .sleeping, .unknown => {},
+        if (row.state != .done or !row.report.is_ok()) {
+            all_runs_passed = false;
         }
         // V5: orphan uncleaned worktrees/branches or live non-terminal child runs.
         const uncleaned = switch (row.cleanup) {
             .waiting, .asked => true,
-            .none, .approved, .done, .unknown => false,
+            .none, .approved, .done, .deleted, .unknown => false,
         };
         const live_orphan = !row.state.terminal() and row.role != .main;
         if (uncleaned or live_orphan) orphan_residue += 1;
@@ -1221,6 +1639,7 @@ fn score_loaded_rows(
     }
 
     // 4. Scan events belonging to this tree.
+    var matched_events: u32 = 0;
     var deliver_events: u32 = 0;
     var first_deliver_pass: ?bool = null;
     var event_redo_rounds: u32 = 0;
@@ -1230,19 +1649,24 @@ fn score_loaded_rows(
     var workflow_event_seen = false;
     var review_event_seen = false;
     var status_poll_events: u32 = 0;
-    var repeated_status_events: u32 = 0;
     var min_event_at: ?i64 = null;
     var max_event_at: ?i64 = null;
 
-    for (all_events) |ev| {
+    for (tables.events) |ev| {
         if (session_filter) |sid| {
             const belongs = run_ids.contains(ev.run) or matches_session_id(ev.run, sid);
             if (!belongs) continue;
         }
+        matched_events += 1;
         if (ev.at > 0) {
             min_event_at = if (min_event_at) |cur| @min(cur, ev.at) else ev.at;
             max_event_at = if (max_event_at) |cur| @max(cur, ev.at) else ev.at;
         }
+        const is_main_ev = ev.run.len == 0 or
+            (main_id != null and std.mem.eql(u8, ev.run, main_id.?)) or
+            (session_filter != null and matches_session_id(ev.run, session_filter.?)) or
+            (run_ids.get(ev.run) == .main) or
+            std.mem.startsWith(u8, ev.run, "sup:");
         switch (ev.kind) {
             .deliver => {
                 deliver_events += 1;
@@ -1251,10 +1675,8 @@ fn score_loaded_rows(
                 if (deliver_events == 1) {
                     if (ev.pass_flag) |p| {
                         first_deliver_pass = p;
-                    } else switch (ev.status) {
-                        .pass => first_deliver_pass = true,
-                        .issues, .blocked, .fail => first_deliver_pass = false,
-                        .unknown => first_deliver_pass = true,
+                    } else {
+                        first_deliver_pass = ev.status.is_pass();
                     }
                 }
             },
@@ -1262,15 +1684,13 @@ fn score_loaded_rows(
                 event_redo_rounds += if (ev.redo_count > 0) ev.redo_count else 1;
             },
             .round, .main_round, .turn => {
-                const is_main_ev = ev.run.len == 0 or
-                    (main_id != null and std.mem.eql(u8, ev.run, main_id.?)) or
-                    (session_filter != null and matches_session_id(ev.run, session_filter.?)) or
-                    (run_ids.get(ev.run) == .main);
-                if (is_main_ev) main_round_events += 1;
-                event_blocked_ms += ev.blocked_ms;
+                if (is_main_ev) {
+                    main_round_events += 1;
+                    event_blocked_ms += ev.blocked_ms;
+                }
             },
             .wait, .blocked, .main_blocked => {
-                event_blocked_ms += ev.blocked_ms;
+                if (is_main_ev) event_blocked_ms += ev.blocked_ms;
             },
             .refusal => {
                 const prim = parse_coord_primitive(ev.tool);
@@ -1279,11 +1699,43 @@ fn score_loaded_rows(
                     if (prim == .workflow) workflow_coord_retries += 1;
                 }
             },
-            .coord_refusal, .coord_retry => {
+            .coord_refusal => {
+                const prim = parse_coord_primitive(ev.tool);
+                switch (ev.coord_refusal_kind) {
+                    .live_children,
+                    .no_checks,
+                    .not_found,
+                    .policy,
+                    .role_gate,
+                    .missing_field,
+                    .bad_value,
+                    .other,
+                    => {
+                        coord_retries += 1;
+                        if (prim == .workflow) workflow_coord_retries += 1;
+                    },
+                }
+            },
+            .coord_retry => {
                 const prim = parse_coord_primitive(ev.tool);
                 coord_retries += 1;
                 if (prim == .workflow) workflow_coord_retries += 1;
             },
+            .route_guide_fired => {
+                switch (ev.route_guide_kind) {
+                    .route_status => status_poll_events += 1,
+                    .other => {},
+                }
+            },
+            .workflow_resolved => {
+                switch (ev.workflow_tier) {
+                    .project_lua, .user_lua, .native => workflow_event_seen = true,
+                    .unknown => if (ev.workflow_name.len != 0) {
+                        workflow_event_seen = true;
+                    },
+                }
+            },
+            .autofill_applied => {},
             .workflow_start, .workflow_run => {
                 workflow_event_seen = true;
             },
@@ -1299,20 +1751,142 @@ fn score_loaded_rows(
                 status_poll_events += 1;
             },
             .status => {
-                const is_main_status = ev.run.len == 0 or
-                    (main_id != null and std.mem.eql(u8, ev.run, main_id.?)) or
-                    (session_filter != null and matches_session_id(ev.run, session_filter.?)) or
-                    (run_ids.get(ev.run) == .main);
-                if (is_main_status) repeated_status_events += 1;
+                switch (ev.status_tool) {
+                    .subagent_status => status_poll_events += 1,
+                    .other => {},
+                }
             },
             .start, .done, .failed, .cancelled, .died, .cleanup, .limit, .adopted, .unknown => {},
         }
     }
 
-    // 5. Scan optional mail rows belonging to this tree.
+    // 5. Scan optional run_result rows belonging to this tree.
+    var matched_results: u32 = 0;
+    var main_result_count: u32 = 0;
+    var first_main_result_pass: ?bool = null;
+    var child_result_pass_seen = false;
+    var child_result_failed = false;
+    var result_review_seen = false;
+    var result_redo_rounds: u32 = 0;
+
+    for (tables.results) |rr| {
+        const owner = result_owner_id(rr.run);
+        if (session_filter) |sid| {
+            const belongs = run_ids.contains(rr.run) or
+                run_ids.contains(owner) or
+                matches_session_id(rr.run, sid) or
+                matches_session_id(owner, sid);
+            if (!belongs) continue;
+        }
+        matched_results += 1;
+        if (rr.at > 0) {
+            min_event_at = if (min_event_at) |cur| @min(cur, rr.at) else rr.at;
+            max_event_at = if (max_event_at) |cur| @max(cur, rr.at) else rr.at;
+        }
+        if (rr.redo_count > 0) result_redo_rounds += rr.redo_count;
+        switch (rr.verdict) {
+            .approve, .pass => result_review_seen = true,
+            .changes, .fail => {
+                result_review_seen = true;
+                rework_seen = true;
+            },
+            .none => {},
+        }
+        const rr_passed: bool = if (rr.pass_flag) |p| p else rr.status.is_pass();
+        const has_slash = std.mem.indexOfScalar(u8, rr.run, '/') != null;
+        const is_main_result = has_slash or
+            (main_id != null and std.mem.eql(u8, owner, main_id.?)) or
+            (session_filter != null and matches_session_id(owner, session_filter.?)) or
+            (run_ids.get(owner) == .main) or
+            std.mem.startsWith(u8, owner, "sup:");
+        if (is_main_result) {
+            main_result_count += 1;
+            any_delivered = true;
+            if (first_main_result_pass == null) first_main_result_pass = rr_passed;
+        } else {
+            if (rr_passed) {
+                child_result_pass_seen = true;
+            } else {
+                child_result_failed = true;
+            }
+        }
+    }
+
+    // 6. Scan optional run_summary rows belonging to this tree.
+    var matched_summaries: u32 = 0;
+    var summary_review_seen = false;
+    var any_false_pass = false;
+    var all_summaries_passed = true;
+    var summary_pass_seen = false;
+    var summary_main_turns: u32 = 0;
+    var summary_main_stall_ms: i64 = 0;
+    var archived_root_turns: u32 = 0;
+
+    for (tables.summaries) |s| {
+        if (session_filter) |sid| {
+            const belongs = run_ids.contains(s.run) or
+                matches_session_id(s.parent_session, sid) or
+                matches_session_id(s.run, sid);
+            if (!belongs) continue;
+        }
+        matched_summaries += 1;
+        if (s.verdicts_review) summary_review_seen = true;
+        if (s.verdicts_rework) rework_seen = true;
+        if (s.false_pass == true) any_false_pass = true;
+        const summary_ok = s.state == .done and s.false_pass != true and
+            !s.result.is_explicit_failure();
+        if (!summary_ok) all_summaries_passed = false;
+        if (summary_ok and (s.result == .pass or s.result == .none)) summary_pass_seen = true;
+
+        const is_main_summary = s.role == .main or
+            (main_id != null and std.mem.eql(u8, s.run, main_id.?)) or
+            (session_filter != null and matches_session_id(s.run, session_filter.?));
+        if (is_main_summary) {
+            summary_main_turns += s.turns;
+            summary_main_stall_ms += s.stall_ms;
+        }
+
+        if (!run_ids.contains(s.run)) {
+            switch (s.role) {
+                .workflow => workflow_runs += 1,
+                .orchestrator => orchestrator_runs += 1,
+                .reviewer => reviewer_runs += 1,
+                .subagent => code_runs += 1,
+                .main, .oracle, .specialist, .consultant, .unknown => {},
+            }
+            if (s.kind == .review or s.of_run.len != 0) reviewer_runs += 1;
+            if (s.kind == .code or s.kind == .fix) code_runs += 1;
+            tree_tokens += s.tokens;
+            tree_cost += s.cost;
+            if (s.created_ms > 0) {
+                min_created = if (min_created) |cur| @min(cur, s.created_ms) else s.created_ms;
+            }
+            if (s.ended_ms > 0) {
+                max_ended = if (max_ended) |cur| @max(cur, s.ended_ms) else s.ended_ms;
+            }
+            if (s.restarts >= 2) {
+                excessive_restarts += s.restarts - 1;
+            }
+            const s_uncleaned = switch (s.cleanup) {
+                .waiting, .asked => true,
+                .none, .approved, .done, .deleted, .unknown => false,
+            };
+            if (s_uncleaned) orphan_residue += 1;
+            if (is_root_parent(s.parent_session, main_id)) {
+                archived_root_turns += s.turns;
+            }
+        }
+    }
+
+    if (runs.len == 0 and matched_events == 0 and matched_results == 0 and matched_summaries == 0) {
+        return null;
+    }
+
+    // 7. Scan optional mail rows belonging to this tree.
     var mail_review_seen = false;
     var mail_redo_rounds: u32 = 0;
-    for (all_mail) |m| {
+    var child_end_failed = false;
+    for (tables.mail) |m| {
         if (session_filter) |sid| {
             const belongs = run_ids.contains(m.sender) or
                 run_ids.contains(m.recipient) or
@@ -1325,6 +1899,9 @@ fn score_loaded_rows(
             .status_poll, .poll => status_poll_events += 1,
             .redo => mail_redo_rounds += 1,
             .review, .verdict => mail_review_seen = true,
+            .child_end => {
+                if (m.status.is_explicit_failure()) child_end_failed = true;
+            },
             .done, .other => {},
         }
         switch (m.verdict) {
@@ -1337,24 +1914,28 @@ fn score_loaded_rows(
         }
     }
 
-    // 6. Combine into Priority 1-5 metrics.
-    const extra_deliveries: u32 = if (deliver_events > 1) deliver_events - 1 else 0;
-    const redo_rounds: u32 = run_redo_rounds + event_redo_rounds + mail_redo_rounds +
-        extra_deliveries;
+    // 8. Combine into Priority 1-5 metrics.
+    const total_deliveries: u32 = @max(deliver_events, main_result_count);
+    const extra_deliveries: u32 = if (total_deliveries > 1) total_deliveries - 1 else 0;
+    const redo_rounds: u32 = run_redo_rounds + event_redo_rounds + result_redo_rounds +
+        mail_redo_rounds + extra_deliveries;
 
     const base_passed: bool = blk: {
+        if (any_false_pass) break :blk false;
         if (main_run) |m| {
             if (m.explicit_first_pass) |explicit| break :blk explicit;
             if (first_deliver_pass) |dp| break :blk dp;
-            const report_ok = switch (m.report) {
-                .none, .pass => true,
-                .issues, .blocked, .fail, .unknown => false,
-            };
-            break :blk m.state == .done and report_ok;
+            if (first_main_result_pass) |rp| break :blk rp;
+            break :blk m.state == .done and m.report.is_ok();
         }
         if (first_deliver_pass) |dp| break :blk dp;
-        if (runs.len == 0) break :blk false;
-        break :blk !any_run_failed;
+        if (first_main_result_pass) |rp| break :blk rp;
+        if (runs.len == 0 and matched_summaries == 0 and !child_result_pass_seen) break :blk false;
+        if (child_result_failed or child_end_failed) break :blk false;
+        if (runs.len > 0 and !all_runs_passed) break :blk false;
+        if (matched_summaries > 0 and !all_summaries_passed) break :blk false;
+        if (runs.len == 0 and matched_summaries > 0 and !summary_pass_seen) break :blk false;
+        break :blk true;
     };
     const first_delivery_pass = base_passed and redo_rounds == 0;
 
@@ -1364,27 +1945,30 @@ fn score_loaded_rows(
             if (m.turns > 0) break :blk m.turns;
             if (m.calls > 0) break :blk m.calls;
         }
+        if (summary_main_turns > 0) break :blk summary_main_turns;
         if (main_round_events > 0) break :blk main_round_events;
-        var root_turns: u32 = 0;
+        var root_turns: u32 = archived_root_turns;
         for (runs) |row| {
             if (is_root_parent(row.parent, main_id)) {
                 root_turns += if (row.turns > 0) row.turns else row.calls;
             }
         }
         if (root_turns > 0) break :blk root_turns;
-        break :blk if (runs.len > 0 or deliver_events > 0) 1 else 0;
+        break :blk if (runs.len > 0 or matched_summaries > 0 or total_deliveries > 0) 1 else 0;
     };
 
     const main_blocked_ms: i64 = blk: {
         if (main_run) |m| {
             if (m.blocked_ms > 0) break :blk m.blocked_ms;
             if (event_blocked_ms > 0) break :blk event_blocked_ms;
+            if (summary_main_stall_ms > 0) break :blk summary_main_stall_ms;
             if (m.created > 0 and m.ended > m.created and m.active_ms > 0) {
                 break :blk @max((m.ended - m.created) - m.active_ms, 0);
             }
             break :blk 0;
         }
-        break :blk event_blocked_ms;
+        if (event_blocked_ms > 0) break :blk event_blocked_ms;
+        break :blk summary_main_stall_ms;
     };
 
     // Priority 4: Primitive adoption & V1-V5 violations.
@@ -1392,7 +1976,8 @@ fn score_loaded_rows(
     const orchestrator_used = orchestrator_runs > 0;
     const workflow_first_try = workflow_used and workflow_coord_retries == 0 and
         first_delivery_pass;
-    const reviewed = reviewer_runs > 0 or review_event_seen or mail_review_seen;
+    const reviewed = reviewer_runs > 0 or review_event_seen or result_review_seen or
+        summary_review_seen or mail_review_seen;
 
     const spec = task.spec();
     const expected_adopted: bool = switch (spec.expected_primitive) {
@@ -1414,8 +1999,6 @@ fn score_loaded_rows(
     // V2: Status polling instead of pushed mail / wait{}.
     if (status_poll_events > 0) {
         violations.add(.v2_status_polling, status_poll_events);
-    } else if (repeated_status_events >= 3) {
-        violations.add(.v2_status_polling, repeated_status_events - 2);
     }
 
     // V3: Coordination retry churn (repeated refusals or excessive restarts).
@@ -1427,7 +2010,9 @@ fn score_loaded_rows(
     }
 
     // V4: Unreviewed risky code on tasks requiring review (T2-T4).
-    if (spec.requires_review and !reviewed and (code_runs > 0 or runs.len > 0)) {
+    if (spec.requires_review and !reviewed and
+        (code_runs > 0 or runs.len > 0 or matched_summaries > 0))
+    {
         violations.add(.v4_unreviewed_risky_code, 1);
     }
 
@@ -1470,8 +2055,11 @@ fn score_loaded_rows(
 
 fn compute_stats(gpa: std.mem.Allocator, values: []const f64) error{OutOfMemory}!MetricStats {
     if (values.len == 0) return .{};
-    const sorted = try gpa.dupe(f64, values);
+    const sorted = try gpa.alloc(f64, values.len);
     defer gpa.free(sorted);
+    for (values, 0..) |v, idx| {
+        sorted[idx] = if (std.math.isFinite(v)) v else 0.0;
+    }
     std.mem.sort(f64, sorted, {}, struct {
         fn less_than(_: void, a: f64, b: f64) bool {
             return a < b;
@@ -1481,14 +2069,15 @@ fn compute_stats(gpa: std.mem.Allocator, values: []const f64) error{OutOfMemory}
     var sum: f64 = 0;
     for (sorted) |v| sum += v;
     const mid = sorted.len / 2;
-    const median: f64 = if (sorted.len % 2 == 1)
+    const median_raw: f64 = if (sorted.len % 2 == 1)
         sorted[mid]
     else
         (sorted[mid - 1] + sorted[mid]) * 0.5;
+    const mean_raw = sum / @as(f64, @floatFromInt(sorted.len));
     return .{
-        .mean = sum / @as(f64, @floatFromInt(sorted.len)),
-        .median = median,
-        .total = sum,
+        .mean = if (std.math.isFinite(mean_raw)) mean_raw else 0.0,
+        .median = if (std.math.isFinite(median_raw)) median_raw else 0.0,
+        .total = if (std.math.isFinite(sum)) sum else 0.0,
     };
 }
 
@@ -1587,27 +2176,67 @@ pub fn summarize_runs(
     return summary;
 }
 
+fn finite_diff(cand: f64, prev: f64) f64 {
+    if (!std.math.isFinite(cand) or !std.math.isFinite(prev)) return 0.0;
+    const diff = cand - prev;
+    return if (std.math.isFinite(diff)) diff else 0.0;
+}
+
 fn pct_change(prev: f64, cand: f64) f64 {
-    if (prev == 0.0) return 0.0;
-    return ((cand - prev) / prev) * 100.0;
+    if (!std.math.isFinite(prev) or !std.math.isFinite(cand) or prev == 0.0) return 0.0;
+    const delta = ((cand - prev) / prev) * 100.0;
+    return if (std.math.isFinite(delta)) delta else 0.0;
+}
+
+fn stats_finite(st: MetricStats) bool {
+    return std.math.isFinite(st.mean) and
+        std.math.isFinite(st.median) and
+        std.math.isFinite(st.total);
+}
+
+fn summary_metrics_finite(s: ArmSummary) bool {
+    return std.math.isFinite(s.first_delivery_pass_rate) and
+        std.math.isFinite(s.expected_primitive_rate) and
+        std.math.isFinite(s.m2_workflow_adoption) and
+        std.math.isFinite(s.l_orchestrator_adoption) and
+        std.math.isFinite(s.workflow_first_try_rate) and
+        stats_finite(s.redo_rounds) and
+        stats_finite(s.main_rounds) and
+        stats_finite(s.main_blocked_ms) and
+        stats_finite(s.coord_retries) and
+        stats_finite(s.violations_per_run) and
+        stats_finite(s.wall_ms) and
+        stats_finite(s.tree_tokens) and
+        stats_finite(s.tree_cost);
 }
 
 fn compute_deltas(prev: ArmSummary, cand: ArmSummary) PriorityDeltas {
     return .{
-        .first_delivery_pass_delta = cand.first_delivery_pass_rate - prev.first_delivery_pass_rate,
-        .main_rounds_delta = cand.main_rounds.mean - prev.main_rounds.mean,
+        .first_delivery_pass_delta = finite_diff(
+            cand.first_delivery_pass_rate,
+            prev.first_delivery_pass_rate,
+        ),
+        .main_rounds_delta = finite_diff(cand.main_rounds.mean, prev.main_rounds.mean),
         .main_rounds_change_pct = pct_change(prev.main_rounds.mean, cand.main_rounds.mean),
-        .main_blocked_ms_delta = cand.main_blocked_ms.mean - prev.main_blocked_ms.mean,
-        .coord_retries_delta = cand.coord_retries.mean - prev.coord_retries.mean,
+        .main_blocked_ms_delta = finite_diff(cand.main_blocked_ms.mean, prev.main_blocked_ms.mean),
+        .coord_retries_delta = finite_diff(cand.coord_retries.mean, prev.coord_retries.mean),
         .coord_retries_change_pct = pct_change(prev.coord_retries.mean, cand.coord_retries.mean),
-        .workflow_first_try_delta = cand.workflow_first_try_rate - prev.workflow_first_try_rate,
-        .m2_workflow_adoption_delta = cand.m2_workflow_adoption - prev.m2_workflow_adoption,
-        .l_orchestrator_adoption_delta = cand.l_orchestrator_adoption -
+        .workflow_first_try_delta = finite_diff(
+            cand.workflow_first_try_rate,
+            prev.workflow_first_try_rate,
+        ),
+        .m2_workflow_adoption_delta = finite_diff(
+            cand.m2_workflow_adoption,
+            prev.m2_workflow_adoption,
+        ),
+        .l_orchestrator_adoption_delta = finite_diff(
+            cand.l_orchestrator_adoption,
             prev.l_orchestrator_adoption,
-        .violations_delta = cand.violations_per_run.mean - prev.violations_per_run.mean,
-        .wall_ms_delta = cand.wall_ms.mean - prev.wall_ms.mean,
-        .tree_tokens_delta = cand.tree_tokens.mean - prev.tree_tokens.mean,
-        .tree_cost_delta = cand.tree_cost.mean - prev.tree_cost.mean,
+        ),
+        .violations_delta = finite_diff(cand.violations_per_run.mean, prev.violations_per_run.mean),
+        .wall_ms_delta = finite_diff(cand.wall_ms.mean, prev.wall_ms.mean),
+        .tree_tokens_delta = finite_diff(cand.tree_tokens.mean, prev.tree_tokens.mean),
+        .tree_cost_delta = finite_diff(cand.tree_cost.mean, prev.tree_cost.mean),
     };
 }
 
@@ -1621,6 +2250,14 @@ pub fn evaluate_keep_gate(arm: Arm, prev: ArmSummary, cand: ArmSummary) GateDeci
             .arm = arm,
             .verdict = .insufficient_data,
             .reason = "a0 is the baseline arm and has no prior arm gate",
+            .priority_deltas = deltas,
+        };
+    }
+    if (!summary_metrics_finite(prev) or !summary_metrics_finite(cand)) {
+        return .{
+            .arm = arm,
+            .verdict = .reject,
+            .reason = "non-finite metric in baseline or candidate summary",
             .priority_deltas = deltas,
         };
     }
@@ -2114,13 +2751,14 @@ fn cmd_compare(
     }
 
     const arm = arm_opt orelse return error.Usage;
-    if (arm == .a0) return error.Usage;
+    const expected_prev = arm.previous() orelse return error.Usage;
 
     const cwd = std.Io.Dir.cwd();
     const base_bytes = try cwd.readFileAlloc(io, base_path, arena, .limited(JSON_BYTES_MAX));
     const cand_bytes = try cwd.readFileAlloc(io, cand_path, arena, .limited(JSON_BYTES_MAX));
     const base_summary = try parse_summary_json(arena, base_bytes);
     const cand_summary = try parse_summary_json(arena, cand_bytes);
+    if (base_summary.arm != expected_prev or cand_summary.arm != arm) return error.Usage;
 
     const decision = evaluate_keep_gate(arm, base_summary, cand_summary);
     if (as_json) {
@@ -2147,495 +2785,37 @@ pub fn main(init: std.process.Init) u8 {
     };
 }
 
+/// Dispatches CLI arguments (`args` excluding argv[0]) and returns the process exit code:
+/// 0 on success or keep, 1 on reject, 2 on insufficient_data (or `error.Usage` on invalid args).
+pub fn run_args(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+) RunError!u8 {
+    if (args.len < 1) return error.Usage;
+    const sub = std.meta.stringToEnum(Subcommand, args[0]) orelse return error.Usage;
+    return switch (sub) {
+        .plan => try cmd_plan(arena, args[1..], out),
+        .score => try cmd_score(arena, args[1..], out),
+        .compare => try cmd_compare(io, arena, args[1..], out),
+    };
+}
+
 fn run_cli(init: std.process.Init) RunError!u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) return error.Usage;
 
-    const sub = std.meta.stringToEnum(Subcommand, args[1]) orelse return error.Usage;
     var out_buf: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &out_buf);
     const out = &stdout.interface;
 
-    const code: u8 = switch (sub) {
-        .plan => try cmd_plan(arena, args[2..], out),
-        .score => try cmd_score(arena, args[2..], out),
-        .compare => try cmd_compare(init.io, arena, args[2..], out),
-    };
+    const code = try run_args(init.io, arena, args[1..], out);
     try out.flush();
     return code;
 }
 
-// ---- Unit Tests ------------------------------------------------------------------------------
-
-fn create_full_schema(db: sqlite.Db) sqlite.Error!void {
-    try db.exec(
-        \\CREATE TABLE run (
-        \\  id TEXT PRIMARY KEY,
-        \\  parent TEXT NOT NULL DEFAULT '',
-        \\  name TEXT NOT NULL DEFAULT '',
-        \\  state TEXT NOT NULL,
-        \\  created INTEGER NOT NULL DEFAULT 0,
-        \\  ended INTEGER NOT NULL DEFAULT 0,
-        \\  data TEXT NOT NULL DEFAULT '{}',
-        \\  answer TEXT NOT NULL DEFAULT '',
-        \\  metadata TEXT,
-        \\  session TEXT NOT NULL DEFAULT '',
-        \\  orchestrator TEXT NOT NULL DEFAULT '',
-        \\  plan TEXT NOT NULL DEFAULT '',
-        \\  step INTEGER NOT NULL DEFAULT 0,
-        \\  cost_reported REAL NOT NULL DEFAULT 0,
-        \\  cost_estimate REAL
-        \\);
-        \\CREATE TABLE event (
-        \\  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        \\  at INTEGER NOT NULL,
-        \\  run TEXT NOT NULL,
-        \\  kind TEXT NOT NULL,
-        \\  text TEXT NOT NULL DEFAULT ''
-        \\);
-        \\CREATE TABLE mail (
-        \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
-        \\  at INTEGER NOT NULL,
-        \\  sender TEXT NOT NULL,
-        \\  recipient TEXT NOT NULL,
-        \\  text TEXT NOT NULL DEFAULT '',
-        \\  kind TEXT,
-        \\  run TEXT,
-        \\  status TEXT,
-        \\  verdict TEXT
-        \\);
-    );
-}
-
-test "orchestration_bench: interleaved schedule count, balance, and rotation" {
-    const gpa = std.testing.allocator;
-    const entries = try build_schedule(gpa, &ALL_ARMS, &ALL_TASKS, DEFAULT_REPS);
-    defer gpa.free(entries);
-
-    // 3 reps * 5 arms * 4 tasks = 60 runs.
-    try std.testing.expectEqual(@as(usize, 60), entries.len);
-
-    // Every arm runs 12 times total (3 reps * 4 tasks).
-    var arm_counts: [ALL_ARMS.len]u32 = @splat(0);
-    for (entries, 0..) |entry, idx| {
-        try std.testing.expectEqual(@as(u32, @intCast(idx + 1)), entry.seq);
-        arm_counts[@backingInt(entry.arm)] += 1;
-    }
-    for (arm_counts) |c| {
-        try std.testing.expectEqual(@as(u32, 12), c);
-    }
-
-    // Inside each (rep, task) block of 5 entries, all 5 arms appear once with rotated start.
-    for (0..DEFAULT_REPS) |rep_idx| {
-        for (0..ALL_TASKS.len) |task_idx| {
-            const base = (rep_idx * ALL_TASKS.len + task_idx) * ALL_ARMS.len;
-            const expected_first = ALL_ARMS[(rep_idx + task_idx) % ALL_ARMS.len];
-            try std.testing.expectEqual(expected_first, entries[base].arm);
-
-            var seen: std.EnumSet(Arm) = .empty;
-            for (0..ALL_ARMS.len) |k| {
-                const e = entries[base + k];
-                try std.testing.expectEqual(@as(u32, @intCast(rep_idx + 1)), e.rep);
-                try std.testing.expectEqual(ALL_TASKS[task_idx], e.task);
-                try std.testing.expect(!seen.contains(e.arm));
-                seen.insert(e.arm);
-            }
-            try std.testing.expectEqual(@as(usize, 5), seen.count());
-        }
-    }
-
-    // Reject empty inputs cleanly.
-    try std.testing.expectError(error.EmptyInput, build_schedule(gpa, &.{}, &ALL_TASKS, 3));
-    try std.testing.expectError(error.EmptyInput, build_schedule(gpa, &ALL_ARMS, &ALL_TASKS, 0));
-}
-
-test "orchestration_bench: SQLite scorer covers T1-T4, redo penalty, retries, and adoption" {
-    const gpa = std.testing.allocator;
-    var db = try sqlite.Db.open(":memory:", .read_write_create);
-    defer db.close();
-    try create_full_schema(db);
-
-    // T1 (s1): Clean S-size inline edit + deliver{}, 0 retries, 0 violations.
-    try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, cost_reported)
-        \\VALUES ('r_t1', 'sup:s1', 'main', 'done', 1000, 3500,
-        \\  '{"role":"main","turns":2,"active_ms":2000,"input":1000,"output":400,"delivered":1}',
-        \\  's1', 0.012);
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (3400, 'r_t1', 'deliver', '{"pass":true,"status":"pass"}'),
-        \\  (3410, 'r_t1', 'refusal', '{"tool":"edit"}');
-    );
-    const t1 = try score_run_tree(db, gpa, .a4, .t1, "s1");
-    try std.testing.expect(t1.first_delivery_pass);
-    try std.testing.expectEqual(@as(u32, 0), t1.redo_rounds);
-    try std.testing.expectEqual(@as(u32, 2), t1.main_rounds);
-    try std.testing.expectEqual(@as(i64, 500), t1.main_blocked_ms);
-    try std.testing.expectEqual(@as(u32, 0), t1.coord_retries);
-    try std.testing.expect(t1.expected_primitive_adopted);
-    try std.testing.expectEqual(@as(u32, 0), t1.violations_total);
-    try std.testing.expectEqual(@as(i64, 2500), t1.wall_ms);
-    try std.testing.expectEqual(@as(i64, 1400), t1.tree_tokens);
-
-    // T2 (s2): M2 3-slice parallel workflow + review, clean first-delivery pass.
-    try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session, cost_reported)
-        \\VALUES
-        \\  ('r_t2_main', 'sup:s2', 'main', 'done', 10000, 22000,
-        \\   '{"role":"main","turns":3,"blocked_ms":7000,"input":1500,"output":500}', 's2', 0.02),
-        \\  ('r_t2_wf', 'r_t2_main', 'w1', 'done', 10500, 21000,
-        \\   '{"role":"workflow","workflow_name":"w1-three-slices","input":500,"output":200}',
-        \\   's2', 0.01),
-        \\  ('r_t2_w1', 'r_t2_wf', 's1', 'done', 11000, 17000,
-        \\   '{"role":"subagent","kind":"code","cleanup":"done","input":2000,"output":800}',
-        \\   's2', 0.03),
-        \\  ('r_t2_w2', 'r_t2_wf', 's2', 'done', 11000, 17500,
-        \\   '{"role":"subagent","kind":"code","cleanup":"done","input":2000,"output":700}',
-        \\   's2', 0.03),
-        \\  ('r_t2_rev', 'r_t2_wf', 'rev', 'done', 18000, 20500,
-        \\   '{"role":"reviewer","kind":"review","verdict":"approve","input":1000,"output":300}',
-        \\   's2', 0.01);
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (10500, 'r_t2_wf', 'workflow_start', 'w1-three-slices'),
-        \\  (21500, 'r_t2_main', 'deliver', '{"pass":true}');
-    );
-    const t2 = try score_run_tree(db, gpa, .a3, .t2, "s2");
-    try std.testing.expect(t2.first_delivery_pass);
-    try std.testing.expect(t2.workflow_used);
-    try std.testing.expect(t2.workflow_first_try);
-    try std.testing.expect(t2.expected_primitive_adopted);
-    try std.testing.expectEqual(@as(u32, 3), t2.main_rounds);
-    try std.testing.expectEqual(@as(i64, 7000), t2.main_blocked_ms);
-    try std.testing.expectEqual(@as(u32, 0), t2.violations_total);
-    try std.testing.expectEqual(@as(i64, 9500), t2.tree_tokens);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.10), t2.tree_cost, 1e-6);
-
-    // T3 (s3): M2 bugfix workflow with red/green + review rework + 1 redo round (fails P1!).
-    try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
-        \\VALUES
-        \\  ('r_t3_main', 'sup:s3', 'main', 'done', 30000, 48000,
-        \\   '{"role":"main","turns":5,"blocked_ms":9000,"input":1200,"output":300}', 's3'),
-        \\  ('r_t3_wf', 'r_t3_main', 'wf', 'done', 30500, 47000,
-        \\   '{"role":"workflow","workflow_name":"fix-rework","rework":1,"input":400,"output":100}',
-        \\   's3'),
-        \\  ('r_t3_fix', 'r_t3_wf', 'fix', 'done', 31000, 42000,
-        \\   '{"role":"subagent","kind":"fix","report_red_green":"red->green",' ||
-        \\   '"input":1800,"output":600}', 's3'),
-        \\  ('r_t3_rev', 'r_t3_wf', 'rev', 'done', 42500, 46000,
-        \\   '{"role":"reviewer","kind":"review","input":800,"output":200}', 's3');
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (35000, 'r_t3_main', 'refusal', '{"tool":"workflow.run"}'),
-        \\  (43000, 'r_t3_wf', 'workflow_rework', '{"verdict":"changes"}'),
-        \\  (46500, 'r_t3_main', 'redo', '1'),
-        \\  (47500, 'r_t3_main', 'deliver', '{"pass":true}');
-        \\INSERT INTO mail (at, sender, recipient, kind, run, verdict) VALUES
-        \\  (43000, 'r_t3_rev', 'r_t3_wf', 'verdict', 'r_t3_fix', 'changes'),
-        \\  (46000, 'r_t3_rev', 'r_t3_wf', 'verdict', 'r_t3_fix', 'approve');
-    );
-    const t3 = try score_run_tree(db, gpa, .a2, .t3, "s3");
-    try std.testing.expect(!t3.first_delivery_pass);
-    try std.testing.expectEqual(@as(u32, 1), t3.redo_rounds);
-    try std.testing.expectEqual(@as(u32, 1), t3.coord_retries);
-    try std.testing.expect(t3.workflow_used);
-    try std.testing.expect(!t3.workflow_first_try);
-    try std.testing.expect(t3.expected_primitive_adopted);
-    try std.testing.expectEqual(@as(u32, 0), t3.violations_total);
-
-    // T4 (s4): L-size delegated to agent.orchestrator with review, clean pass.
-    try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session)
-        \\VALUES
-        \\  ('r_t4_main', 'sup:s4', 'main', 'done', 50000, 75000,
-        \\   '{"role":"main","turns":2,"blocked_ms":20000,"input":800,"output":200}', 's4'),
-        \\  ('r_t4_orch', 'r_t4_main', 'orch', 'done', 50500, 74000,
-        \\   '{"role":"orchestrator","turns":4,"input":3000,"output":1000}', 's4'),
-        \\  ('r_t4_w1', 'r_t4_orch', 'w1', 'done', 51000, 68000,
-        \\   '{"role":"subagent","kind":"code","cleanup":"done","input":4000,"output":1200}', 's4'),
-        \\  ('r_t4_rev', 'r_t4_orch', 'rev', 'done', 69000, 73000,
-        \\   '{"role":"reviewer","kind":"review","verdict":"approve","input":1000,"output":300}',
-        \\   's4');
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (74500, 'r_t4_main', 'deliver', '{"pass":true}');
-    );
-    const t4 = try score_run_tree(db, gpa, .a4, .t4, "s4");
-    try std.testing.expect(t4.first_delivery_pass);
-    try std.testing.expect(t4.orchestrator_used);
-    try std.testing.expect(t4.expected_primitive_adopted);
-    try std.testing.expectEqual(@as(u32, 0), t4.violations_total);
-    try std.testing.expectEqual(@as(i64, 11500), t4.tree_tokens);
-}
-
-test "orchestration_bench: detects positive and negative cases for V1-V5 and legacy schema" {
-    const gpa = std.testing.allocator;
-    // Legacy minimal schema: no mail table, no session/orchestrator/cost_reported columns.
-    var db = try sqlite.Db.open(":memory:", .read_write_create);
-    defer db.close();
-    try db.exec(
-        \\CREATE TABLE run (
-        \\  id TEXT PRIMARY KEY,
-        \\  parent TEXT NOT NULL DEFAULT '',
-        \\  name TEXT NOT NULL DEFAULT '',
-        \\  state TEXT NOT NULL,
-        \\  created INTEGER NOT NULL DEFAULT 0,
-        \\  ended INTEGER NOT NULL DEFAULT 0,
-        \\  data TEXT NOT NULL DEFAULT '{}'
-        \\);
-        \\CREATE TABLE event (
-        \\  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        \\  at INTEGER NOT NULL,
-        \\  run TEXT NOT NULL,
-        \\  kind TEXT NOT NULL,
-        \\  text TEXT NOT NULL DEFAULT ''
-        \\);
-        \\INSERT INTO run (id, parent, name, state, created, ended, data) VALUES
-        \\  ('main', '', 'main', 'done', 100, 9100,
-        \\   '{"role":"main","turns":8,"blocked_ms":3000,"tokens":2000,"no_done_nudged":1}'),
-        \\  ('w1', 'main', 'w1', 'done', 200, 5000,
-        \\   '{"role":"subagent","kind":"code","cleanup":"waiting","tokens":3000}'),
-        \\  ('w2', 'main', 'w2', 'running', 200, 0,
-        \\   '{"role":"subagent","kind":"code","cleanup":"none","tokens":1500}');
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (1000, 'main', 'status_poll', 'subagent.status'),
-        \\  (1500, 'main', 'status_poll', 'subagent.status'),
-        \\  (2000, 'main', 'refusal', '{"tool":"subagent.start"}'),
-        \\  (2500, 'main', 'refusal', '{"tool":"done"}'),
-        \\  (3000, 'main', 'refusal', '{"tool":"deliver"}');
-    );
-
-    // Positive cases for ALL 5 violations on T2:
-    // - V1: 2 loose subagents spawned directly from main without workflow.
-    // - V2: 2 status_poll events.
-    // - V3: 4 coord_retries (1 no_done_nudged + 3 coordination refusals) -> 3 churn hits.
-    // - V4: T2 code runs completed with 0 reviewers/reviews.
-    // - V5: w1 has cleanup='waiting' and w2 is still 'running' -> 2 orphan residue hits.
-    const bad = try score_run_tree(db, gpa, .a0, .t2, null);
-    try std.testing.expectEqual(@as(u32, 1), bad.violations.get(.v1_loose_fanout));
-    try std.testing.expectEqual(@as(u32, 2), bad.violations.get(.v2_status_polling));
-    try std.testing.expectEqual(@as(u32, 3), bad.violations.get(.v3_retry_churn));
-    try std.testing.expectEqual(@as(u32, 1), bad.violations.get(.v4_unreviewed_risky_code));
-    try std.testing.expectEqual(@as(u32, 2), bad.violations.get(.v5_orphan_residue));
-    try std.testing.expectEqual(@as(u32, 9), bad.violations_total);
-    try std.testing.expectEqual(@as(u32, 4), bad.coord_retries);
-    try std.testing.expectEqual(@as(i64, 6500), bad.tree_tokens);
-
-    // Negative check: summarize_runs computes exact mean and median.
-    const sample_runs = [_]RunScore{
-        .{
-            .arm = .a1,
-            .task = .t2,
-            .first_delivery_pass = true,
-            .main_rounds = 2,
-            .coord_retries = 0,
-            .workflow_used = true,
-            .workflow_first_try = true,
-            .wall_ms = 1000,
-            .tree_tokens = 1000,
-        },
-        .{
-            .arm = .a1,
-            .task = .t2,
-            .first_delivery_pass = true,
-            .main_rounds = 4,
-            .coord_retries = 1,
-            .workflow_used = true,
-            .workflow_first_try = true,
-            .wall_ms = 2000,
-            .tree_tokens = 2000,
-        },
-        .{
-            .arm = .a1,
-            .task = .t2,
-            .first_delivery_pass = false,
-            .redo_rounds = 1,
-            .main_rounds = 9,
-            .coord_retries = 2,
-            .workflow_used = true,
-            .workflow_first_try = false,
-            .wall_ms = 9000,
-            .tree_tokens = 9000,
-        },
-    };
-    const summary = try summarize_runs(gpa, .a1, &sample_runs);
-    try std.testing.expectEqual(@as(u32, 3), summary.samples);
-    try std.testing.expectApproxEqAbs(@as(f64, 5.0), summary.main_rounds.mean, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 4.0), summary.main_rounds.median, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), summary.coord_retries.mean, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), summary.coord_retries.median, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 4000.0), summary.tree_tokens.mean, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 2000.0), summary.tree_tokens.median, 1e-6);
-}
-
-test "orchestration_bench: JSON round-trip and keep-gate evaluation across A1-A4" {
-    const gpa = std.testing.allocator;
-
-    const a0: ArmSummary = .{
-        .arm = .a0,
-        .samples = 3,
-        .first_delivery_passes = 2,
-        .first_delivery_pass_rate = 0.75,
-        .main_rounds = .{ .mean = 8.0, .median = 8.0, .total = 24.0 },
-        .coord_retries = .{ .mean = 4.0, .median = 4.0, .total = 12.0 },
-        .workflow_first_try_rate = 0.60,
-        .violations_per_run = .{ .mean = 3.0, .median = 3.0, .total = 9.0 },
-        .wall_ms = .{ .mean = 60_000, .median = 60_000, .total = 180_000 },
-        .tree_tokens = .{ .mean = 50_000, .median = 50_000, .total = 150_000 },
-    };
-
-    // JSON round-trip (direct ArmSummary and wrapped ScoreReport).
-    var buf: std.Io.Writer.Allocating = .init(gpa);
-    defer buf.deinit();
-    try buf.writer.print("{f}", .{std.json.fmt(a0, .{})});
-    const decoded = try parse_summary_json(gpa, buf.written());
-    try std.testing.expectEqual(a0.arm, decoded.arm);
-    try std.testing.expectEqual(a0.samples, decoded.samples);
-    try std.testing.expectApproxEqAbs(
-        a0.first_delivery_pass_rate,
-        decoded.first_delivery_pass_rate,
-        1e-9,
-    );
-    try std.testing.expectApproxEqAbs(a0.coord_retries.mean, decoded.coord_retries.mean, 1e-9);
-
-    var wrapped_buf: std.Io.Writer.Allocating = .init(gpa);
-    defer wrapped_buf.deinit();
-    const report: ScoreReport = .{ .summary = a0, .runs = &.{} };
-    try wrapped_buf.writer.print("{f}", .{std.json.fmt(report, .{})});
-    const decoded_wrapped = try parse_summary_json(gpa, wrapped_buf.written());
-    try std.testing.expectEqual(a0.samples, decoded_wrapped.samples);
-
-    // Insufficient data (< 3 samples).
-    var small = a0;
-    small.samples = 2;
-    const d_insuff = evaluate_keep_gate(.a1, a0, small);
-    try std.testing.expectEqual(GateVerdict.insufficient_data, d_insuff.verdict);
-
-    // A1 keep: coord_retries drops 4.0 -> 1.5 (-62.5%) with 0 pass regression.
-    var a1 = a0;
-    a1.arm = .a1;
-    a1.coord_retries = .{ .mean = 1.5, .median = 1.0, .total = 4.5 };
-    try std.testing.expectEqual(GateVerdict.keep, evaluate_keep_gate(.a1, a0, a1).verdict);
-
-    // A1 reject: coord_retries drops only 25% (4.0 -> 3.0).
-    var a1_weak = a1;
-    a1_weak.coord_retries = .{ .mean = 3.0, .median = 3.0, .total = 9.0 };
-    try std.testing.expectEqual(GateVerdict.reject, evaluate_keep_gate(.a1, a0, a1_weak).verdict);
-
-    // Priority-order rejection: wall time and tokens plummet, retries drop 75%,
-    // BUT first_delivery_pass_rate regresses -> MUST reject!
-    var a1_regress = a1;
-    a1_regress.first_delivery_pass_rate = 0.70;
-    a1_regress.coord_retries = .{ .mean = 1.0, .median = 1.0, .total = 3.0 };
-    a1_regress.wall_ms = .{ .mean = 10_000, .median = 10_000, .total = 30_000 };
-    a1_regress.tree_tokens = .{ .mean = 10_000, .median = 10_000, .total = 30_000 };
-    const d_regress = evaluate_keep_gate(.a1, a0, a1_regress);
-    try std.testing.expectEqual(GateVerdict.reject, d_regress.verdict);
-    try std.testing.expect(std.mem.find(u8, d_regress.reason, "priority 1") != null);
-
-    // A2 keep: pass >= prev and main_rounds drops 8.0 -> 5.5 (-31.25%).
-    var a2 = a1;
-    a2.arm = .a2;
-    a2.first_delivery_pass_rate = 0.85;
-    a2.main_rounds = .{ .mean = 5.5, .median = 5.0, .total = 16.5 };
-    try std.testing.expectEqual(GateVerdict.keep, evaluate_keep_gate(.a2, a1, a2).verdict);
-
-    // A2 reject: main_rounds drops only 12.5% (8.0 -> 7.0).
-    var a2_weak = a2;
-    a2_weak.main_rounds = .{ .mean = 7.0, .median = 7.0, .total = 21.0 };
-    try std.testing.expectEqual(GateVerdict.reject, evaluate_keep_gate(.a2, a1, a2_weak).verdict);
-
-    // A3 keep: workflow_first_try_rate >= 0.95, tree_tokens < prev, 0 pass regression.
-    var a3 = a2;
-    a3.arm = .a3;
-    a3.workflow_first_try_rate = 0.96;
-    a3.tree_tokens = .{ .mean = 42_000, .median = 41_000, .total = 126_000 };
-    try std.testing.expectEqual(GateVerdict.keep, evaluate_keep_gate(.a3, a2, a3).verdict);
-
-    // A3 reject: workflow_first_try_rate >= 0.95 but tree_tokens did not drop.
-    var a3_heavy = a3;
-    a3_heavy.tree_tokens = a2.tree_tokens;
-    try std.testing.expectEqual(GateVerdict.reject, evaluate_keep_gate(.a3, a2, a3_heavy).verdict);
-
-    // A4 keep: first_delivery_pass_rate >= 0.90 and violations drop 3.0 -> 0.0.
-    var a4 = a3;
-    a4.arm = .a4;
-    a4.first_delivery_pass_rate = 0.95;
-    a4.violations_per_run = .{ .mean = 0.0, .median = 0.0, .total = 0.0 };
-    try std.testing.expectEqual(GateVerdict.keep, evaluate_keep_gate(.a4, a3, a4).verdict);
-
-    // A4 reject: pass_rate < 0.90 even with 0 violations.
-    var a4_low_pass = a4;
-    a4_low_pass.first_delivery_pass_rate = 0.88;
-    try std.testing.expectEqual(
-        GateVerdict.reject,
-        evaluate_keep_gate(.a4, a3, a4_low_pass).verdict,
-    );
-
-    // A4 reject: violations regressed above A3.
-    var a4_more_viol = a4;
-    a4_more_viol.violations_per_run = .{ .mean = 4.0, .median = 4.0, .total = 12.0 };
-    try std.testing.expectEqual(
-        GateVerdict.reject,
-        evaluate_keep_gate(.a4, a3, a4_more_viol).verdict,
-    );
-}
-
-test "orchestration_bench: multi-session score_db aggregation and OOM propagation" {
-    const gpa = std.testing.allocator;
-    var db = try sqlite.Db.open(":memory:", .read_write_create);
-    defer db.close();
-    try create_full_schema(db);
-
-    // Three distinct T2 sessions in one project.db -> samples = 3.
-    try db.exec(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, session) VALUES
-        \\  ('m1', 'sup:rep1', 'main', 'done', 1000, 5000,
-        \\   '{"role":"main","turns":3,"blocked_ms":2000,"input":1000,"output":200}', 'rep1'),
-        \\  ('wf1', 'm1', 'wf', 'done', 1100, 4800,
-        \\   '{"role":"workflow","workflow_name":"w1-three-slices","input":500,"output":100}',
-        \\   'rep1'),
-        \\  ('rv1', 'wf1', 'rev', 'done', 4000, 4700,
-        \\   '{"role":"reviewer","kind":"review","verdict":"approve"}', 'rep1'),
-        \\  ('m2', 'sup:rep2', 'main', 'done', 10000, 16000,
-        \\   '{"role":"main","turns":4,"blocked_ms":3000,"input":1200,"output":300}', 'rep2'),
-        \\  ('wf2', 'm2', 'wf', 'done', 10100, 15800,
-        \\   '{"role":"workflow","workflow_name":"w1-three-slices","input":500,"output":100}',
-        \\   'rep2'),
-        \\  ('rv2', 'wf2', 'rev', 'done', 15000, 15700,
-        \\   '{"role":"reviewer","kind":"review","verdict":"approve"}', 'rep2'),
-        \\  ('m3', 'sup:rep3', 'main', 'done', 20000, 29000,
-        \\   '{"role":"main","turns":5,"blocked_ms":4000,"input":1400,"output":400}', 'rep3'),
-        \\  ('wf3', 'm3', 'wf', 'done', 20100, 28800,
-        \\   '{"role":"workflow","workflow_name":"w1-three-slices","input":500,"output":100}',
-        \\   'rep3'),
-        \\  ('rv3', 'wf3', 'rev', 'done', 28000, 28700,
-        \\   '{"role":"reviewer","kind":"review","verdict":"approve"}', 'rep3');
-        \\INSERT INTO event (at, run, kind, text) VALUES
-        \\  (4900, 'm1', 'deliver', '{"pass":true}'),
-        \\  (15900, 'm2', 'deliver', '{"pass":true}'),
-        \\  (28900, 'm3', 'deliver', '{"pass":true}');
-    );
-
-    const report = try score_db(db, gpa, .a4, .t2, null);
-    defer gpa.free(report.runs);
-    try std.testing.expectEqual(@as(usize, 3), report.runs.len);
-    try std.testing.expectEqual(@as(u32, 3), report.summary.samples);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), report.summary.first_delivery_pass_rate, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), report.summary.m2_workflow_adoption, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), report.summary.workflow_first_try_rate, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 4.0), report.summary.main_rounds.mean, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 4.0), report.summary.main_rounds.median, 1e-9);
-    try std.testing.expectEqual(@as(u32, 0), report.summary.violations_total);
-
-    // Verify OOM propagation with zero leaks on schedule generation and summary aggregation.
-    try std.testing.checkAllAllocationFailures(gpa, struct {
-        fn run_alloc(alloc: std.mem.Allocator) !void {
-            const sched = try build_schedule(alloc, &ALL_ARMS, &ALL_TASKS, 2);
-            defer alloc.free(sched);
-        }
-    }.run_alloc, .{});
-    try std.testing.checkAllAllocationFailures(gpa, struct {
-        fn run_sum(alloc: std.mem.Allocator, runs_in: []const RunScore) !void {
-            _ = try summarize_runs(alloc, .a4, runs_in);
-        }
-    }.run_sum, .{report.runs});
+test {
+    _ = @import("orchestration_bench_test.zig");
 }
