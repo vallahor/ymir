@@ -119,6 +119,8 @@ const HEAD_SEARCH =
     "built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
     "continue{run=\"rN\"} resumes paused wait scripts with locals intact.\n\n" ++
     "Combos:\n" ++
+    "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+    "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
     "Pipeline (symbols->callers->git_churn): local s=query{from=\"symbols\",path=\"src\"," ++
     "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
     "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
@@ -735,4 +737,13 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
         try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
+}
+
+test "codemode description: Combos read example shows several files and ranges in one call" {
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_SEARCH,
+        "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+            "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})",
+    ) != null);
 }
