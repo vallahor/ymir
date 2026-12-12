@@ -3878,8 +3878,9 @@ pub const RouteStateSource = struct {
                 return;
             }
         }
-        if (std.mem.startsWith(u8, text, "done{}: ") and
-            std.mem.find(u8, text, " still run.") != null)
+        const line = first_line(text);
+        if (std.mem.startsWith(u8, line, "done{}: ") and
+            std.mem.find(u8, line, " still run.") != null)
         {
             route.turn_ending = true;
             return;
@@ -3897,6 +3898,19 @@ pub const RouteStateSource = struct {
         }
     }
 
+    fn all_ascii_digits(s: []const u8) bool {
+        if (s.len == 0) return false;
+        for (s) |ch| {
+            if (!std.ascii.isDigit(ch)) return false;
+        }
+        return true;
+    }
+
+    fn first_line(s: []const u8) []const u8 {
+        const nl = std.mem.findScalar(u8, s, '\n') orelse s.len;
+        return s[0..nl];
+    }
+
     fn strip_error_prefix(raw: []const u8) []const u8 {
         var text = std.mem.trim(u8, raw, " \t\r\n");
         const marker = "[script error]\n";
@@ -3906,15 +3920,24 @@ pub const RouteStateSource = struct {
         if (std.mem.startsWith(u8, text, "line ")) {
             const after_line = text["line ".len..];
             if (std.mem.find(u8, after_line, ": ")) |colon| {
-                var all_digits = colon > 0;
-                for (after_line[0..colon]) |ch| {
-                    if (!std.ascii.isDigit(ch)) {
-                        all_digits = false;
-                        break;
-                    }
-                }
-                if (all_digits) {
+                if (all_ascii_digits(after_line[0..colon])) {
                     text = std.mem.trim(u8, after_line[colon + 2 ..], " \t\r\n");
+                }
+            }
+        } else if (std.mem.startsWith(u8, text, "[string \"")) {
+            const after_head = text["[string \"".len..];
+            if (std.mem.findScalar(u8, after_head, '"')) |quote_at| {
+                const chunk = after_head[0..quote_at];
+                const after_quote = after_head[quote_at + 1 ..];
+                if (std.mem.findScalar(u8, chunk, '\n') == null and
+                    std.mem.startsWith(u8, after_quote, "]:"))
+                {
+                    const after_colon = after_quote["]:".len..];
+                    if (std.mem.find(u8, after_colon, ": ")) |colon| {
+                        if (all_ascii_digits(after_colon[0..colon])) {
+                            text = std.mem.trim(u8, after_colon[colon + 2 ..], " \t\r\n");
+                        }
+                    }
                 }
             }
         }
@@ -3922,9 +3945,10 @@ pub const RouteStateSource = struct {
     }
 
     fn parse_cleanup_refusal(text: []const u8) ?Guide.RouteCleanupRefusal {
+        const line = first_line(text);
         const head = "subagent.cleanup: ";
-        if (!std.mem.startsWith(u8, text, head)) return null;
-        const rest = text[head.len..];
+        if (!std.mem.startsWith(u8, line, head)) return null;
+        const rest = line[head.len..];
         const mid = " branch is not in ";
         const at = std.mem.find(u8, rest, mid) orelse return null;
         if (std.mem.find(u8, rest[at + mid.len ..], " and has no verified bundle") == null) {
@@ -3942,13 +3966,14 @@ pub const RouteStateSource = struct {
         own_verb: Guide.RouteVerb,
         inline_verb: Guide.RouteVerb,
     ) ?Guide.RouteResultIssue {
-        const is_done_head = std.mem.startsWith(u8, text, "done{}: ");
-        const is_deliver_head = std.mem.startsWith(u8, text, "deliver{}: ");
+        const line = first_line(text);
+        const is_done_head = std.mem.startsWith(u8, line, "done{}: ");
+        const is_deliver_head = std.mem.startsWith(u8, line, "deliver{}: ");
         if (!is_done_head and !is_deliver_head) return null;
         const form_sep = ". Form: ";
-        const form_at = std.mem.find(u8, text, form_sep) orelse return null;
-        const body = text[if (is_done_head) "done{}: ".len else "deliver{}: ".len..form_at];
-        const raw_form = std.mem.trim(u8, text[form_at + form_sep.len ..], " \t\r\n.");
+        const form_at = std.mem.find(u8, line, form_sep) orelse return null;
+        const body = line[if (is_done_head) "done{}: ".len else "deliver{}: ".len..form_at];
+        const raw_form = std.mem.trim(u8, line[form_at + form_sep.len ..], " \t\r\n.");
         if (raw_form.len == 0) return null;
 
         const CallKind = enum { deliver, codemode };
@@ -4069,13 +4094,14 @@ pub const RouteStateSource = struct {
     }
 
     fn parse_route_or_input_refusal(text: []const u8) ?Guide.RouteRefusal {
+        const line = first_line(text);
         // InputRefusal: `subagent.<verb>: <reason> Form: <call>.`
-        if (std.mem.startsWith(u8, text, "subagent.")) {
-            if (std.mem.find(u8, text, " Form: ")) |form_at| {
-                const reason = std.mem.trimEnd(u8, text[0..form_at], " \t\r\n.");
+        if (std.mem.startsWith(u8, line, "subagent.")) {
+            if (std.mem.find(u8, line, " Form: ")) |form_at| {
+                const reason = std.mem.trimEnd(u8, line[0..form_at], " \t\r\n.");
                 const allowed = std.mem.trim(
                     u8,
-                    text[form_at + " Form: ".len ..],
+                    line[form_at + " Form: ".len ..],
                     " \t\r\n.",
                 );
                 if (reason.len > 0 and allowed.len > 0) {
@@ -4084,88 +4110,86 @@ pub const RouteStateSource = struct {
             }
         }
         // RouteRefusal variants from `subagent/route.zig`.
-        if (std.mem.startsWith(u8, text, "a subagent starts nothing.")) {
+        if (std.mem.startsWith(u8, line, "a subagent starts nothing.")) {
             return .{
                 .kind = .route,
                 .reason = "a subagent starts nothing",
                 .allowed_call = "msg{call=true, text=...}",
             };
         }
-        if (std.mem.startsWith(u8, text, "orchestrator: start subagents inside")) {
+        if (std.mem.startsWith(u8, line, "orchestrator: start subagents inside")) {
             return .{
                 .kind = .route,
                 .reason = "orchestrator starts subagents only inside workflow.run{}",
                 .allowed_call = "workflow.run{...}",
             };
         }
-        if (std.mem.startsWith(u8, text, "workflow.run{} without inline")) {
+        if (std.mem.startsWith(u8, line, "workflow.run{} without inline")) {
             return .{
                 .kind = .route,
                 .reason = "workflow.run{} without inline is the orchestrator's form",
                 .allowed_call = "workflow.start{...} or workflow.run{..., inline=true}",
             };
         }
-        if (std.mem.startsWith(u8, text, "workflow.start{} is the main")) {
+        if (std.mem.startsWith(u8, line, "workflow.start{} is the main")) {
             return .{
                 .kind = .route,
                 .reason = "workflow.start{} is the main session's form",
                 .allowed_call = "workflow.run{...} or workflow.run{..., inline=true}",
             };
         }
-        if (std.mem.startsWith(u8, text, "start refused: a consultant starts no subagents")) {
+        if (std.mem.startsWith(u8, line, "start refused: a consultant starts no subagents")) {
             return .{
                 .kind = .route,
                 .reason = "a consultant starts no subagents",
                 .allowed_call = "done{...}",
             };
         }
-        if (std.mem.startsWith(u8, text, "start refused: an oracle only answers")) {
+        if (std.mem.startsWith(u8, line, "start refused: an oracle only answers")) {
             return .{
                 .kind = .route,
                 .reason = "an oracle starts no subagents",
                 .allowed_call = "msg{reply=..., text=...}",
             };
         }
-        if (std.mem.startsWith(u8, text, "subagent.handoff: only main sets the tree limit")) {
+        if (std.mem.startsWith(u8, line, "subagent.handoff: only main sets the tree limit")) {
             return .{
                 .kind = .route,
                 .reason = "only main sets the tree limit",
                 .allowed_call = "msg{call=true}",
             };
         }
-        if (std.mem.find(u8, text, " is still running and cannot be targeted") != null) {
-            const nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        if (std.mem.find(u8, line, " is still running and cannot be targeted") != null) {
             return .{
                 .kind = .route,
-                .reason = std.mem.trimEnd(u8, text[0..nl], " \t\r\n."),
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
                 .allowed_call = "subagent.wait{ids={...}}",
             };
         }
         if (std.mem.find(
             u8,
-            text,
+            line,
             " is your own running run; a run cannot target itself.",
         ) != null) {
-            const nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
             return .{
                 .kind = .route,
-                .reason = std.mem.trimEnd(u8, text[0..nl], " \t\r\n."),
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
                 .allowed_call = "subagent.list{}",
             };
         }
-        if (std.mem.find(u8, text, " is not in your session tree.") != null) {
+        if (std.mem.find(u8, line, " is not in your session tree.") != null) {
             return .{
                 .kind = .route,
-                .reason = std.mem.trimEnd(u8, text, " \t\r\n."),
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
                 .allowed_call = "subagent.list{}",
             };
         }
-        if (std.mem.find(u8, text, ": not a ") != null) {
-            if (std.mem.find(u8, text, " uses:")) |uses_at| {
-                const reason = std.mem.trimEnd(u8, text[0..uses_at], " \t\r\n.");
+        if (std.mem.find(u8, line, ": not a ") != null) {
+            if (std.mem.find(u8, line, " uses:")) |uses_at| {
+                const reason = std.mem.trimEnd(u8, line[0..uses_at], " \t\r\n.");
                 const allowed = std.mem.trim(
                     u8,
-                    text[uses_at + " uses:".len ..],
+                    line[uses_at + " uses:".len ..],
                     " \t\r\n.",
                 );
                 if (reason.len > 0 and allowed.len > 0) {
@@ -4173,21 +4197,21 @@ pub const RouteStateSource = struct {
                 }
             }
         }
-        if (std.mem.find(u8, text, " is removed. ")) |rem_at| {
-            const reason = std.mem.trim(u8, text[0 .. rem_at + " is removed".len], " \t\r\n.");
+        if (std.mem.find(u8, line, " is removed. ")) |rem_at| {
+            const reason = std.mem.trim(u8, line[0 .. rem_at + " is removed".len], " \t\r\n.");
             const allowed = std.mem.trim(
                 u8,
-                text[rem_at + " is removed. ".len ..],
+                line[rem_at + " is removed. ".len ..],
                 " \t\r\n.",
             );
             if (reason.len > 0 and allowed.len > 0) {
                 return .{ .kind = .route, .reason = reason, .allowed_call = allowed };
             }
         }
-        if (std.mem.startsWith(u8, text, "workflow: the dry run failed, so nothing started: ")) {
+        if (std.mem.startsWith(u8, line, "workflow: the dry run failed, so nothing started: ")) {
             return .{
                 .kind = .route,
-                .reason = std.mem.trimEnd(u8, text, " \t\r\n."),
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
                 .allowed_call = "workflow.start{...} or workflow.run{...}",
             };
         }
@@ -16038,4 +16062,238 @@ test "runner process: resume note appends handoff packet only when handoff_on_re
         .{base_note},
     );
     try std.testing.expectEqualStrings(expected_on, got_on);
+}
+
+test "guide: route strip_error_prefix strips Lua string chunk prefixes" {
+    try std.testing.expectEqualStrings(
+        "done{}: missing required field: files. Form: done{status=\"pass\"}",
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: " ++
+                "done{}: missing required field: files. Form: done{status=\"pass\"}",
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "deliver{}: pass needs at least one passing check. Form: deliver{status=\"pass\"}",
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"workflow\"]:42: " ++
+                "deliver{}: pass needs at least one passing check. Form: deliver{status=\"pass\"}",
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "subagent.code: task must be non-empty. Form: subagent.code{task}",
+        RouteStateSource.strip_error_prefix(
+            "[string \"my chunk\"]:7: " ++
+                "subagent.code: task must be non-empty. Form: subagent.code{task}",
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "done{}: w1 still run.",
+        RouteStateSource.strip_error_prefix("[script error]\nline 3: done{}: w1 still run."),
+    );
+    // Non-digit line numbers or unclosed quotes stay untouched.
+    try std.testing.expectEqualStrings(
+        "[string \"codemode\"]:abc: done{}: oops",
+        RouteStateSource.strip_error_prefix("[string \"codemode\"]:abc: done{}: oops"),
+    );
+    try std.testing.expectEqualStrings(
+        "[string \"unclosed\n\"]:1: done{}: oops",
+        RouteStateSource.strip_error_prefix("[string \"unclosed\n\"]:1: done{}: oops"),
+    );
+}
+
+test "guide: codemode error prefix drives live route_result and route_children" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 30_000 };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_cm", .session = "s_cm", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+
+    const cm_result_err =
+        "[script error]\n[string \"codemode\"]:1: done{}: missing required field: files, checks. " ++
+        "Form: done{status=\"pass\", summary=\"ok\", result={files={\"...\"}}, " ++
+        "checks={{cmd=\"...\", exit=0}}}.\n" ++
+        "hint: pass required fields\n" ++
+        ">    1 | done{status=\"pass\", summary=\"ok\"}\n" ++
+        "summary: the script failed at line 1";
+    const result_calls = [_]Guide.Call{.{
+        .name = "codemode",
+        .text = cm_result_err,
+        .failed = true,
+    }};
+    const result_route = try source.snapshot(arena, &result_calls);
+    const issue = result_route.result_issue orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteResultCall.done, issue.call);
+    try std.testing.expectEqualStrings("files, checks", issue.missing_fields);
+    try std.testing.expectEqualStrings("files={\"...\"}", issue.result_form);
+
+    var guide: Guide = .init(gpa);
+    defer guide.deinit();
+    const result_hint = try guide.turn(arena, .{
+        .io = io,
+        .route = result_route,
+    }, &result_calls, false);
+    try std.testing.expect(std.mem.find(
+        u8,
+        result_hint,
+        "[ymir guide] The code result needs: files, checks. Form: done{status=\"pass\", " ++
+            "summary=..., checks={{cmd=..., exit=0}}, result={files={\"...\"}}}.",
+    ) != null);
+
+    // Live child + codemode done{} error triggers route_children.
+    try @import("../subagent/db.zig").run_put(coord.db, gpa, &.{
+        .id = "w_cm_live",
+        .parent = "sup:s_cm",
+        .kind = .code,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 20_000,
+        .started_ms = 20_100,
+    }, "s_cm", null);
+    const cm_children_err =
+        "[script error]\n[string \"codemode\"]:1: done{}: w_cm_live still run. " ++
+        "subagent.wait{ids={...}} or subagent.cancel{id=...} first. Form: done{status=\"pass\"}\n" ++
+        "hint: wait for children\n" ++
+        ">    1 | done{status=\"pass\"}\n" ++
+        "summary: the script failed at line 1";
+    const children_calls = [_]Guide.Call{.{
+        .name = "codemode",
+        .text = cm_children_err,
+        .failed = true,
+    }};
+    const children_route = try source.snapshot(arena, &children_calls);
+    try std.testing.expect(children_route.turn_ending);
+    var guide2: Guide = .init(gpa);
+    defer guide2.deinit();
+    const children_hint = try guide2.turn(arena, .{
+        .io = io,
+        .route = children_route,
+    }, &children_calls, false);
+    try std.testing.expect(std.mem.find(
+        u8,
+        children_hint,
+        "[ymir guide] Your subagents w_cm_live still run; their ends come as mail. " ++
+            "Next: subagent.wait{ids={\"w_cm_live\"}};",
+    ) != null);
+}
+
+test "guide: route parsing excludes codemode hint, excerpt, and summary trailers" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const trailer =
+        "\nhint: check the call form\n" ++
+        ">    1 | bad_call()\n" ++
+        "summary: the script failed at line 1";
+
+    // parse_result_issue without nested result={...} uses raw_form directly.
+    const deliver_text = RouteStateSource.strip_error_prefix(
+        "[script error]\n[string \"codemode\"]:1: " ++
+            "deliver{}: pass needs at least one passing check. " ++
+            "Form: deliver{verb=\"code\", status=\"pass\", summary=\"ok\", " ++
+            "checks={{cmd=\"...\", exit=0}}}." ++ trailer,
+    );
+    const issue = RouteStateSource.parse_result_issue(
+        arena,
+        .{ .name = "codemode", .text = deliver_text, .failed = true },
+        deliver_text,
+        .code,
+        .code,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteResultCall.deliver, issue.call);
+    try std.testing.expectEqualStrings(
+        "verb=\"code\", status=\"pass\", summary=\"ok\", checks={{cmd=\"...\", exit=0}}",
+        issue.result_form,
+    );
+
+    // parse_route_or_input_refusal: subagent.<verb> InputRefusal.
+    const input_ref = RouteStateSource.parse_route_or_input_refusal(
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: subagent.code: task must be non-empty. " ++
+                "Form: subagent.code{task, accept, query|query_skip}." ++ trailer,
+        ),
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteRefusalKind.input, input_ref.kind);
+    try std.testing.expectEqualStrings("subagent.code: task must be non-empty", input_ref.reason);
+    try std.testing.expectEqualStrings(
+        "subagent.code{task, accept, query|query_skip}",
+        input_ref.allowed_call,
+    );
+
+    // parse_route_or_input_refusal: foreign session tree.
+    const tree_ref = RouteStateSource.parse_route_or_input_refusal(
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: " ++
+                "subagent.eval: yw_other is not in your session tree." ++ trailer,
+        ),
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteRefusalKind.route, tree_ref.kind);
+    try std.testing.expectEqualStrings(
+        "subagent.eval: yw_other is not in your session tree",
+        tree_ref.reason,
+    );
+    try std.testing.expectEqualStrings("subagent.list{}", tree_ref.allowed_call);
+
+    // parse_route_or_input_refusal: not a <role> call.
+    const role_ref = RouteStateSource.parse_route_or_input_refusal(
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: " ++
+                "start: not a reviewer call. reviewer uses: agent_read, done." ++ trailer,
+        ),
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteRefusalKind.route, role_ref.kind);
+    try std.testing.expectEqualStrings("start: not a reviewer call. reviewer", role_ref.reason);
+    try std.testing.expectEqualStrings("agent_read, done", role_ref.allowed_call);
+
+    // parse_route_or_input_refusal: removed verb.
+    const removed_ref = RouteStateSource.parse_route_or_input_refusal(
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: " ++
+                "start_subagent{} is removed. Use subagent.code{task=...}." ++ trailer,
+        ),
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteRefusalKind.route, removed_ref.kind);
+    try std.testing.expectEqualStrings("start_subagent{} is removed", removed_ref.reason);
+    try std.testing.expectEqualStrings("Use subagent.code{task=...}", removed_ref.allowed_call);
+
+    // parse_route_or_input_refusal: workflow dry run failure.
+    const dry_ref = RouteStateSource.parse_route_or_input_refusal(
+        RouteStateSource.strip_error_prefix(
+            "[script error]\n[string \"codemode\"]:1: " ++
+                "workflow: the dry run failed, so nothing started: workflow:2: boom" ++ trailer,
+        ),
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Guide.RouteRefusalKind.route, dry_ref.kind);
+    try std.testing.expectEqualStrings(
+        "workflow: the dry run failed, so nothing started: workflow:2: boom",
+        dry_ref.reason,
+    );
+    try std.testing.expectEqualStrings(
+        "workflow.start{...} or workflow.run{...}",
+        dry_ref.allowed_call,
+    );
 }
