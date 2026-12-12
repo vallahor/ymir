@@ -504,6 +504,37 @@ pub fn pass_schema(kind: TaskKind) PassSchema {
     };
 }
 
+/// Caller values preserved in a `done{}` or `deliver{}` refusal `Form:`.
+pub const CallValues = struct {
+    status: []const u8 = "",
+    summary: []const u8 = "",
+    checks: []const Check = &.{},
+
+    fn is_empty(self: CallValues) bool {
+        return self.status.len == 0 and self.summary.len == 0 and self.checks.len == 0;
+    }
+};
+
+/// Short done{} call hint for subagent refusals and no-done nudges.
+pub fn done_hint(kind: TaskKind) []const u8 {
+    return switch (kind) {
+        .code, .integrate, .docs => "done{status=\"pass\", summary=\"...\", " ++
+            "checks={{cmd=\"...\", exit=0}}}",
+        .fix => "done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+            "red_green={\"<test>\"}, checks={{cmd=\"...\", exit=0}}}",
+        .investigate => "done{status=\"pass\", summary=\"...\", answer=\"...\", " ++
+            "findings={{path=\"...\", line=1, claim=\"...\", evidence=\"...\"}}}",
+        .design => "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+            "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}",
+        .review => "done{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+        .eval => "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+        .summarize => "done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+            "done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, " ++
+            "decisions_needed={}, next={}, cursor=\"...\"}",
+    };
+}
+
 /// Short deliver{} call hint for inline stage contracts.
 pub fn deliver_hint(kind: TaskKind) []const u8 {
     return switch (kind) {
@@ -532,6 +563,137 @@ pub fn deliver_hint(kind: TaskKind) []const u8 {
     };
 }
 
+const HINT_SUMMARY_MAX: usize = 120;
+const HINT_CHECKS_MAX: usize = 3;
+
+fn append_lua_quoted(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8, max_len: usize) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const clipped = if (trimmed.len > max_len) blk: {
+        var end = max_len;
+        while (end > 0 and (trimmed[end] & 0xc0) == 0x80) end -= 1;
+        break :blk trimmed[0..end];
+    } else trimmed;
+    const quoted = try link_module.quote_alloc(allocator, clipped);
+    defer allocator.free(quoted);
+    try out.appendSlice(allocator, quoted);
+}
+
+fn append_checks_hint(out: *std.ArrayList(u8), allocator: Allocator, checks: []const Check) Allocator.Error!void {
+    try out.appendSlice(allocator, ", checks={");
+    const shown = @min(checks.len, HINT_CHECKS_MAX);
+    for (checks[0..shown], 0..) |c, i| {
+        if (i > 0) try out.appendSlice(allocator, ", ");
+        try out.appendSlice(allocator, "{cmd=");
+        try append_lua_quoted(out, allocator, c.cmd, HINT_SUMMARY_MAX);
+        try out.print(allocator, ", exit={d}}}", .{c.exit});
+    }
+    try out.append(allocator, '}');
+}
+
+/// Formats a `done{}` or `deliver{}` form hint for `verb` and `kind`, filling in the caller's
+/// `status`, `summary`, and `checks` when provided.
+pub fn call_hint(
+    allocator: Allocator,
+    verb: ReportVerb,
+    kind: TaskKind,
+    values: CallValues,
+) Allocator.Error![]u8 {
+    if (values.is_empty()) {
+        return allocator.dupe(u8, switch (verb) {
+            .report => done_hint(kind),
+            .deliver => deliver_hint(kind),
+        });
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const status_val = if (values.status.len > 0) values.status else "pass";
+    switch (verb) {
+        .report => try out.appendSlice(allocator, "done{status="),
+        .deliver => try out.print(allocator, "deliver{{verb=\"{t}\", status=", .{kind}),
+    }
+    try append_lua_quoted(&out, allocator, status_val, 32);
+    try out.appendSlice(allocator, ", summary=");
+    if (values.summary.len > 0) {
+        try append_lua_quoted(&out, allocator, values.summary, HINT_SUMMARY_MAX);
+    } else {
+        try out.appendSlice(allocator, "\"...\"");
+    }
+    switch (verb) {
+        .report => {
+            switch (kind) {
+                .code, .integrate, .docs => {},
+                .fix => try out.appendSlice(allocator, ", cause=\"...\", red_green={\"<test>\"}"),
+                .investigate => try out.appendSlice(
+                    allocator,
+                    ", answer=\"...\", findings={{path=\"...\", line=1, claim=\"...\", evidence=\"...\"}}",
+                ),
+                .design => try out.appendSlice(
+                    allocator,
+                    ", doc_path=\"docs/x.md\", slices={{title=\"...\", accept=\"...\", files={\"...\"}}}",
+                ),
+                .review => try out.appendSlice(allocator, ", verdict=\"approve\"|\"changes\""),
+                .eval => try out.appendSlice(
+                    allocator,
+                    ", verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}",
+                ),
+                .summarize => try out.appendSlice(
+                    allocator,
+                    ", doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, decisions_needed={}, next={}, cursor=\"...\"",
+                ),
+            }
+            if (values.checks.len > 0) {
+                try append_checks_hint(&out, allocator, values.checks);
+            } else switch (kind) {
+                .code, .integrate, .fix, .docs => try out.appendSlice(
+                    allocator,
+                    ", checks={{cmd=\"...\", exit=0}}",
+                ),
+                .investigate, .design, .review, .eval, .summarize => {},
+            }
+        },
+        .deliver => {
+            switch (kind) {
+                .code, .integrate, .docs => {},
+                .fix => try out.appendSlice(
+                    allocator,
+                    ", result={cause=\"...\", red_green={\"pkg.test\"}}",
+                ),
+                .investigate => try out.appendSlice(
+                    allocator,
+                    ", result={answer=\"...\", findings={{path=\"...\", line=1, claim=\"...\", evidence=\"...\"}}}",
+                ),
+                .design => try out.appendSlice(
+                    allocator,
+                    ", result={doc_path=\"docs/x.md\", slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}",
+                ),
+                .review => try out.appendSlice(
+                    allocator,
+                    ", result={verdict=\"approve\"|\"changes\"}",
+                ),
+                .eval => try out.appendSlice(
+                    allocator,
+                    ", result={verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+                ),
+                .summarize => try out.appendSlice(
+                    allocator,
+                    ", result={doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, decisions_needed={}, next={}, cursor=\"...\"}",
+                ),
+            }
+            if (values.checks.len > 0) {
+                try append_checks_hint(&out, allocator, values.checks);
+            } else switch (kind) {
+                .code, .integrate, .fix, .docs => try out.appendSlice(
+                    allocator,
+                    ", checks={{cmd=\"...\", exit=0}}",
+                ),
+                .investigate, .design, .review, .eval, .summarize => {},
+            }
+        },
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
 /// Closed set of pass-validation refusal reasons for `done{}` and `deliver{}`.
 pub const ResultRefusal = enum {
     missing_field,
@@ -543,29 +705,44 @@ pub const ResultRefusal = enum {
     host_check_failed,
 };
 
-/// Structured pass-validation refusal carrying the enum tag, formatted text, and deliver hint.
+/// Structured pass-validation refusal carrying the enum tag, formatted text, and call hint.
 pub const PassRefusal = struct {
     kind: ResultRefusal,
     text: []const u8,
     hint: []const u8,
 };
 
-/// Optional host-side pass guards checked alongside the typed result schema.
+/// Optional host-side pass guards checked alongside the typed result fields.
 pub const PassGuards = struct {
-    require_checks: bool = false,
     live_children: []const u8 = "",
     unaccounted_request: []const u8 = "",
     failed_host_check: []const u8 = "",
+    require_checks: bool = false,
+    values: CallValues = .{},
 };
 
-/// Format one `ResultRefusal` variant consistently and append ` Form: {deliver_hint}`.
+/// Format one `ResultRefusal` variant consistently with `done{}` form (`verb = .report`).
 pub fn refusal_text(
     allocator: Allocator,
     refusal: ResultRefusal,
     detail: []const u8,
     kind: TaskKind,
 ) Allocator.Error![]u8 {
-    const hint = deliver_hint(kind);
+    return refusal_text_for(allocator, .report, refusal, detail, kind, .{});
+}
+
+/// Format one `ResultRefusal` variant for `verb` (`done{}` for `.report`, `deliver{}` for
+/// `.deliver`) and append ` Form: <call_hint>` with the caller's own values filled in.
+pub fn refusal_text_for(
+    allocator: Allocator,
+    verb: ReportVerb,
+    refusal: ResultRefusal,
+    detail: []const u8,
+    kind: TaskKind,
+    values: CallValues,
+) Allocator.Error![]u8 {
+    const hint = try call_hint(allocator, verb, kind, values);
+    defer allocator.free(hint);
     return switch (refusal) {
         .missing_field => if (detail.len > 0)
             std.fmt.allocPrint(
@@ -680,16 +857,36 @@ pub fn validate_pass_refusal(
     return validate_pass_with_guards(arena, verb, typed, design_doc, .{});
 }
 
+/// Shared pass-time validator preserving caller `status`, `summary`, and `checks` in the Form.
+pub fn validate_pass_with_values(
+    arena: Allocator,
+    verb: ReportVerb,
+    typed: Result,
+    design_doc: DesignDocStatus,
+    values: CallValues,
+) Allocator.Error!?[]const u8 {
+    const refusal = (try validate_pass_with_guards(
+        arena,
+        verb,
+        typed,
+        design_doc,
+        .{ .values = values },
+    )) orelse return null;
+    return refusal.text;
+}
+
 fn make_pass_refusal(
     arena: Allocator,
+    verb: ReportVerb,
     kind: ResultRefusal,
     detail: []const u8,
     task_kind: TaskKind,
+    values: CallValues,
 ) Allocator.Error!PassRefusal {
     return .{
         .kind = kind,
-        .text = try refusal_text(arena, kind, detail, task_kind),
-        .hint = deliver_hint(task_kind),
+        .text = try refusal_text_for(arena, verb, kind, detail, task_kind, values),
+        .hint = try call_hint(arena, verb, task_kind, values),
     };
 }
 
@@ -701,29 +898,39 @@ pub fn validate_pass_with_guards(
     design_doc: DesignDocStatus,
     guards: PassGuards,
 ) Allocator.Error!?PassRefusal {
-    _ = verb;
     const task_kind = std.meta.activeTag(typed);
     if (guards.live_children.len > 0) {
-        return try make_pass_refusal(arena, .live_children, guards.live_children, task_kind);
+        return try make_pass_refusal(
+            arena,
+            verb,
+            .live_children,
+            guards.live_children,
+            task_kind,
+            guards.values,
+        );
     }
     if (guards.unaccounted_request.len > 0) {
         return try make_pass_refusal(
             arena,
+            verb,
             .request_unaccounted,
             guards.unaccounted_request,
             task_kind,
+            guards.values,
         );
     }
     if (guards.failed_host_check.len > 0) {
         return try make_pass_refusal(
             arena,
+            verb,
             .host_check_failed,
             guards.failed_host_check,
             task_kind,
+            guards.values,
         );
     }
 
-    if (try validate_typed_fields(arena, typed, design_doc)) |refusal| {
+    if (try validate_typed_fields(arena, verb, typed, design_doc, guards.values)) |refusal| {
         return refusal;
     }
 
@@ -736,7 +943,7 @@ pub fn validate_pass_with_guards(
         };
         if (checks_opt) |checks| {
             if (!has_passing_check(checks)) {
-                return try make_pass_refusal(arena, .no_checks, "", task_kind);
+                return try make_pass_refusal(arena, verb, .no_checks, "", task_kind, guards.values);
             }
         }
     }
@@ -745,8 +952,10 @@ pub fn validate_pass_with_guards(
 
 fn validate_typed_fields(
     arena: Allocator,
+    verb: ReportVerb,
     typed: Result,
     design_doc: DesignDocStatus,
+    values: CallValues,
 ) Allocator.Error!?PassRefusal {
     return switch (typed) {
         .code, .integrate, .docs, .summarize => null,
@@ -754,9 +963,11 @@ fn validate_typed_fields(
             if (v.cause.len == 0) {
                 break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .missing_field,
                     "cause (explain the root cause)",
                     .fix,
+                    values,
                 );
             }
             var has_verified = false;
@@ -769,51 +980,61 @@ fn validate_typed_fields(
             if (!has_verified) {
                 break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .no_red_green,
                     "red before the fix, green at HEAD; run it red then green or pass " ++
                         "red_green_verify=true",
                     .fix,
+                    values,
                 );
             }
             break :blk null;
         },
         .investigate => |v| if (v.answer.len == 0)
-            try make_pass_refusal(arena, .missing_field, "answer", .investigate)
+            try make_pass_refusal(arena, verb, .missing_field, "answer", .investigate, values)
         else
             null,
         .design => |v| blk: {
             if (v.doc_path.len == 0) {
                 break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .missing_field,
                     "doc_path (a file that exists in the checkout)",
                     .design,
+                    values,
                 );
             }
             switch (design_doc) {
                 .ok => {},
                 .outside => break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     "design doc_path must be a relative path inside the checkout",
                     .design,
+                    values,
                 ),
                 .missing => break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     try arena.print(
                         "design doc_path {s} does not exist in the checkout",
                         .{try link_module.quote_alloc(arena, v.doc_path)},
                     ),
                     .design,
+                    values,
                 ),
             }
             if (v.slices.len == 0) {
                 break :blk try make_pass_refusal(
                     arena,
+                    verb,
                     .missing_field,
                     "slices (at least one slice)",
                     .design,
+                    values,
                 );
             }
             break :blk null;
@@ -821,23 +1042,28 @@ fn validate_typed_fields(
         .review => |v| if (v.verdict == null)
             try make_pass_refusal(
                 arena,
+                verb,
                 .missing_field,
                 "verdict (\"approve\" or \"changes\")",
                 .review,
+                values,
             )
         else
             null,
         .eval => |v| blk: {
             const verdict = v.verdict orelse break :blk try make_pass_refusal(
                 arena,
+                verb,
                 .missing_field,
                 "verdict (\"pass\" or \"fail\")",
                 .eval,
+                values,
             );
             for (v.criteria, 1..) |c, k| {
                 if (c.verdict == .pass and c.evidence == null) {
                     break :blk try make_pass_refusal(
                         arena,
+                        verb,
                         .missing_field,
                         try arena.print(
                             "eval criterion {d} has verdict \"pass\" without evidence " ++
@@ -845,11 +1071,13 @@ fn validate_typed_fields(
                             .{k},
                         ),
                         .eval,
+                        values,
                     );
                 }
                 if (verdict == .pass and c.verdict != .pass) {
                     break :blk try make_pass_refusal(
                         arena,
+                        verb,
                         .bad_value,
                         try arena.print(
                             "eval verdict \"pass\" requires every criterion to pass " ++
@@ -857,11 +1085,13 @@ fn validate_typed_fields(
                             .{ k, c.verdict },
                         ),
                         .eval,
+                        values,
                     );
                 }
                 if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
                     break :blk try make_pass_refusal(
                         arena,
+                        verb,
                         .missing_field,
                         try arena.print(
                             "eval criterion {d} failed without a rework entry " ++
@@ -869,6 +1099,7 @@ fn validate_typed_fields(
                             .{k},
                         ),
                         .eval,
+                        values,
                     );
                 }
             }
@@ -1134,36 +1365,49 @@ test "orch-flow: pass_schema and validate_pass share rules for report and delive
     try testing.expectEqualStrings("verdict", pass_schema(.review).required_at_pass[0]);
     try testing.expectEqualStrings("criteria", pass_schema(.eval).required_at_pass[1]);
 
-    // Shared validator formats every refusal via refusal_text with deliver_hint.
+    // Shared validator formats every refusal via refusal_text_for with done_hint/deliver_hint.
     const fix_no_red: Result = .{ .fix = .{ .cause = "off by one" } };
-    const want_fix = try refusal_text(
+    const want_fix_done = try refusal_text_for(
         arena,
+        .report,
         .no_red_green,
         "red before the fix, green at HEAD; run it red then green or pass " ++
             "red_green_verify=true",
         .fix,
+        .{},
+    );
+    const want_fix_deliver = try refusal_text_for(
+        arena,
+        .deliver,
+        .no_red_green,
+        "red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true",
+        .fix,
+        .{},
     );
     try testing.expectEqualStrings(
-        want_fix,
+        want_fix_done,
         (try validate_pass(arena, .report, fix_no_red, .ok)).?,
     );
     try testing.expectEqualStrings(
-        want_fix,
+        want_fix_deliver,
         (try validate_pass(arena, .deliver, fix_no_red, .ok)).?,
     );
 
     const inv_empty: Result = .{ .investigate = .{} };
     try testing.expectEqualStrings(
-        try refusal_text(arena, .missing_field, "answer", .investigate),
+        try refusal_text_for(arena, .deliver, .missing_field, "answer", .investigate, .{}),
         (try validate_pass(arena, .deliver, inv_empty, .ok)).?,
     );
     const des_out: Result = .{ .design = .{ .doc_path = "../x.md" } };
     try testing.expectEqualStrings(
-        try refusal_text(
+        try refusal_text_for(
             arena,
+            .deliver,
             .bad_value,
             "design doc_path must be a relative path inside the checkout",
             .design,
+            .{},
         ),
         (try validate_pass(arena, .deliver, des_out, .outside)).?,
     );
@@ -1276,7 +1520,7 @@ test "result refusal: every ResultRefusal variant has refusal_text with Form hin
     for (cases) |c| {
         const text = try refusal_text(arena, c.refusal, c.detail, c.kind);
         try testing.expect(std.mem.startsWith(u8, text, c.want_prefix));
-        try testing.expect(std.mem.endsWith(u8, text, deliver_hint(c.kind)));
+        try testing.expect(std.mem.endsWith(u8, text, done_hint(c.kind)));
     }
 }
 
@@ -1290,7 +1534,7 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
     const r_missing = (try validate_pass_refusal(arena, .report, fix_no_cause, .ok)).?;
     try testing.expectEqual(ResultRefusal.missing_field, r_missing.kind);
     try testing.expect(std.mem.indexOf(u8, r_missing.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.fix), r_missing.hint);
+    try testing.expectEqualStrings(done_hint(.fix), r_missing.hint);
 
     const fix_ok: Result = .{ .fix = .{
         .cause = "off by one",
@@ -1315,7 +1559,7 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
     const r_rg = (try validate_pass_refusal(arena, .report, fix_no_rg, .ok)).?;
     try testing.expectEqual(ResultRefusal.no_red_green, r_rg.kind);
     try testing.expect(std.mem.indexOf(u8, r_rg.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.fix), r_rg.hint);
+    try testing.expectEqualStrings(done_hint(.fix), r_rg.hint);
     try testing.expect((try validate_pass_refusal(arena, .report, fix_ok, .ok)) == null);
 
     // no_checks: positive (require_checks with empty checks) and negative (passing check).
@@ -1329,8 +1573,7 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
     )).?;
     try testing.expectEqual(ResultRefusal.no_checks, r_nc.kind);
     try testing.expect(std.mem.indexOf(u8, r_nc.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.code), r_nc.hint);
-
+    try testing.expectEqualStrings(done_hint(.code), r_nc.hint);
     const code_ok: Result = .{ .code = .{
         .checks = &.{.{ .cmd = "zig build check", .exit = 0 }},
     } };
@@ -1342,17 +1585,17 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
         .{ .require_checks = true },
     )) == null);
 
-    // live_children: positive (live child id) and negative (no live children).
+    // live_children: positive (running child) and negative (empty).
     const r_live = (try validate_pass_with_guards(
         arena,
         .report,
         code_ok,
         .ok,
-        .{ .live_children = "w12" },
+        .{ .live_children = "yw_child1" },
     )).?;
     try testing.expectEqual(ResultRefusal.live_children, r_live.kind);
     try testing.expect(std.mem.indexOf(u8, r_live.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.code), r_live.hint);
+    try testing.expectEqualStrings(done_hint(.code), r_live.hint);
     try testing.expect((try validate_pass_with_guards(
         arena,
         .report,
@@ -1361,17 +1604,17 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
         .{ .live_children = "" },
     )) == null);
 
-    // request_unaccounted: positive (linked request) and negative (accounted).
+    // request_unaccounted: positive (open request) and negative (empty).
     const r_req = (try validate_pass_with_guards(
         arena,
         .report,
         code_ok,
         .ok,
-        .{ .unaccounted_request = "#23" },
+        .{ .unaccounted_request = "#7" },
     )).?;
     try testing.expectEqual(ResultRefusal.request_unaccounted, r_req.kind);
     try testing.expect(std.mem.indexOf(u8, r_req.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.code), r_req.hint);
+    try testing.expectEqualStrings(done_hint(.code), r_req.hint);
     try testing.expect((try validate_pass_with_guards(
         arena,
         .report,
@@ -1380,7 +1623,7 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
         .{ .unaccounted_request = "" },
     )) == null);
 
-    // host_check_failed: positive (failed host check) and negative (host checks passed).
+    // host_check_failed: positive (failed host check) and negative (empty).
     const r_host = (try validate_pass_with_guards(
         arena,
         .report,
@@ -1390,7 +1633,7 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
     )).?;
     try testing.expectEqual(ResultRefusal.host_check_failed, r_host.kind);
     try testing.expect(std.mem.indexOf(u8, r_host.text, "Form: ") != null);
-    try testing.expectEqualStrings(deliver_hint(.code), r_host.hint);
+    try testing.expectEqualStrings(done_hint(.code), r_host.hint);
     try testing.expect((try validate_pass_with_guards(
         arena,
         .report,
@@ -1398,4 +1641,38 @@ test "result refusal: validate_pass_refusal and guards cover every ResultRefusal
         .ok,
         .{ .failed_host_check = "" },
     )) == null);
+}
+
+test "done refusal: done{} forms never show deliver{} and keep caller status, summary, and checks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. validate_pass_refusal for .report never emits deliver{}.
+    const fix_no_rg: Result = .{ .fix = .{ .cause = "off by one" } };
+    const r_rg = (try validate_pass_refusal(arena, .report, fix_no_rg, .ok)).?;
+    try testing.expect(std.mem.find(u8, r_rg.text, "deliver{") == null);
+    try testing.expect(std.mem.find(u8, r_rg.text, "Form: done{") != null);
+
+    // 2. refusal_text_for keeps caller's status, summary, and checks in the done{} form.
+    const kept_checks = [_]Check{.{ .cmd = "zig build check -Dui=none", .exit = 0 }};
+    const text = try refusal_text_for(
+        arena,
+        .report,
+        .no_red_green,
+        "red before the fix, green at HEAD",
+        .fix,
+        .{ .status = "pass", .summary = "fixed parser", .checks = &kept_checks },
+    );
+    try testing.expect(std.mem.find(u8, text, "deliver{") == null);
+    try testing.expect(std.mem.find(u8, text, "Form: done{") != null);
+    try testing.expect(std.mem.find(u8, text, "status=\"pass\"") != null);
+    try testing.expect(std.mem.find(u8, text, "summary=\"fixed parser\"") != null);
+    try testing.expect(
+        std.mem.find(u8, text, "checks={{cmd=\"zig build check -Dui=none\", exit=0}}") != null,
+    );
+
+    // 3. .deliver keeps deliver{} form.
+    const del = (try validate_pass_refusal(arena, .deliver, fix_no_rg, .ok)).?;
+    try testing.expect(std.mem.find(u8, del.text, "Form: deliver{") != null);
 }

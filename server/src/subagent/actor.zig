@@ -964,7 +964,7 @@ pub fn format_no_done_nudge(
     return std.fmt.allocPrint(
         gpa,
         "{s}{s}.",
-        .{ NO_DONE_NUDGE_PREFIX, result_module.deliver_hint(kind) },
+        .{ NO_DONE_NUDGE_PREFIX, result_module.done_hint(kind) },
     );
 }
 
@@ -2905,7 +2905,7 @@ test "subagents actor: C11 turn without done{} nudges once with deliver_hint the
         try testing.expect(std.mem.find(
             u8,
             f.actor.get(idx).resume_text,
-            result_module.deliver_hint(case.kind),
+            result_module.done_hint(case.kind),
         ) != null);
 
         // Second turn without done{}: fails cleanly with EndCause.no_report.

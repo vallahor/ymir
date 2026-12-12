@@ -1170,6 +1170,11 @@ fn check_named_form(
                     .{ k, field },
                 ),
             );
+        } else if (helper == .done) {
+            try problems.append(ev.arena, try ev.arena.print(
+                "unknown field {s} ({s})",
+                .{ k, done_unknown_field_where(k) },
+            ));
         } else {
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
@@ -1298,6 +1303,31 @@ fn fail_at(
     else
         problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+}
+
+const DONE_UNKNOWN_WHERE = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "result", "pass task-kind fields directly on done{} (cause, red_green, answer, doc_path, verdict) or put details in summary" },
+    .{ "root_cause", "put in cause (for fix) or summary" },
+    .{ "reason", "put in summary" },
+    .{ "message", "put in summary" },
+    .{ "details", "put in summary" },
+    .{ "error", "put in summary or issues" },
+    .{ "note", "put in summary or notes" },
+    .{ "report", "put in summary" },
+    .{ "output", "put in summary" },
+    .{ "tests", "put in red_green or checks" },
+    .{ "test", "put in red_green or checks" },
+    .{ "proof", "put in red_green or checks" },
+    .{ "evidence", "put in red_green or checks" },
+    .{ "files", "put notes in summary (host fills git files)" },
+    .{ "commit", "put notes in summary (host fills git sha)" },
+    .{ "sha", "put notes in summary (host fills git sha)" },
+    .{ "branch", "put notes in summary (host fills git branch)" },
+});
+
+fn done_unknown_field_where(key: []const u8) []const u8 {
+    return DONE_UNKNOWN_WHERE.get(key) orelse
+        "put content in summary or a task-kind field: cause, answer, doc_path, verdict";
 }
 
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++

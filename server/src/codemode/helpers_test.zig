@@ -2880,7 +2880,8 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', zz=1}))",
-            .text = "done: unknown field zz; " ++ fields,
+            .text = "done: unknown field zz (put content in summary or a task-kind field: " ++
+                "cause, answer, doc_path, verdict); " ++ fields,
             .seen = "",
         },
     };
@@ -7264,4 +7265,41 @@ test "done: signature and contract document every field, red_green, returns, and
     }) |needle| {
         try testing.expect(std.mem.find(u8, ctr.text, needle) != null);
     }
+}
+
+test "done refusal: unknown field names valid fields and where the content goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+
+    // Static check path: literal call done{status="pass", result={cause="x"}}
+    const static_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\done{status="pass", summary="ok", result={cause="x"}}
+    ,
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(static_res.failed);
+    try testing.expect(std.mem.find(u8, static_res.text, "unknown field result") != null);
+    try testing.expect(std.mem.find(u8, static_res.text, "summary") != null);
+    try testing.expect(std.mem.find(u8, static_res.text, "fields:") != null);
+
+    // Runtime check path (under pcall): unknown field names valid fields and where content goes.
+    const rt_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\return select(2, pcall(done, {status="pass", summary="ok", root_cause="bug"}))
+    ,
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(std.mem.find(u8, rt_res.text, "unknown field root_cause") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "cause") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "summary") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "fields:") != null);
 }

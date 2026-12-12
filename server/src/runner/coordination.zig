@@ -5595,7 +5595,7 @@ fn is_child(coordination: *Coordination, id: []const u8) !bool {
 }
 
 /// The whole form of done{}, at the end of each refusal of a shape.
-const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+const REPORT_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}," ++
     " not_checked={\"...\"}}";
 /// checks, issues, not_checked: at most this many each.
@@ -5771,12 +5771,14 @@ const ValidatedReport = union(enum) {
 /// `deliver{}`. Refusals share the same text with `verb.prefix()` (`report{}` or `deliver{}`).
 fn pass_refusal(
     arena: Allocator,
+    verb: result_module.ReportVerb,
     kind: result_module.ResultRefusal,
     detail: []const u8,
     task_kind: run_module.TaskKind,
+    values: result_module.CallValues,
 ) Allocator.Error!catalog_module.Result {
     return .{
-        .text = try result_module.refusal_text(arena, kind, detail, task_kind),
+        .text = try result_module.refusal_text_for(arena, verb, kind, detail, task_kind, values),
         .failed = true,
     };
 }
@@ -5808,6 +5810,10 @@ fn validate_and_build_report(
     ) };
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    var call_values: result_module.CallValues = .{
+        .status = @tagName(status),
+        .summary = summary,
+    };
     const caller_id = coordination.coordinator.caller.id;
     const raw_records = if (stage) |s|
         red_green.read_since(
@@ -5843,10 +5849,12 @@ fn validate_and_build_report(
             if (recorded.ran.len == 0) {
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .no_checks,
                     "checks=\"from_run\" has no recorded checks in this run; " ++
                         "run steps{} or tests{} first",
                     task_kind,
+                    call_values,
                 ) };
                 return .{ .refused = try refused(
                     arena,
@@ -5870,9 +5878,11 @@ fn validate_and_build_report(
                     const desc = try problem.describe(arena, refusal);
                     if (status == .pass) return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .bad_value,
                         desc,
                         task_kind,
+                        call_values,
                     ) };
                     return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
                 },
@@ -5883,14 +5893,17 @@ fn validate_and_build_report(
                         nr.array.items[0].string
                     else
                         "step";
+                    call_values.checks = checks.items;
                     return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .no_checks,
                         try arena.print(
                             "step {s} did not run; fix the earlier failure and run steps{{}} again",
                             .{try link_module.quote_alloc(arena, first)},
                         ),
                         task_kind,
+                        call_values,
                     ) };
                 };
             }
@@ -5908,24 +5921,29 @@ fn validate_and_build_report(
                     const desc = try problem.describe(arena, refusal);
                     if (status == .pass) return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .bad_value,
                         desc,
                         task_kind,
+                        call_values,
                     ) };
                     return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
                 },
             };
         }
     }
+    call_values.checks = checks.items;
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
         return .{ .refused = try pass_refusal(
             arena,
+            verb,
             .no_checks,
             try arena.print(
                 "step {s} did not run; fix the earlier failure and run steps{{}} again",
                 .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
             ),
             task_kind,
+            call_values,
         ) };
     }
     const verify_recorded = verb == .deliver or
@@ -5946,9 +5964,11 @@ fn validate_and_build_report(
                 );
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     detail,
                     task_kind,
+                    call_values,
                 ) };
                 return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
             }
@@ -5960,9 +5980,11 @@ fn validate_and_build_report(
             );
             if (status == .pass) return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .bad_value,
                 detail,
                 task_kind,
+                call_values,
             ) };
             return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
         }
@@ -5977,6 +5999,7 @@ fn validate_and_build_report(
     );
     const summary_cut = summary.len > RESULT_TEXT_MAX;
     summary = try clip(arena, summary);
+    call_values.summary = summary;
     if (status == .blocked and summary.len == 0) return .{ .refused = try refused(
         arena,
         "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
@@ -5993,9 +6016,11 @@ fn validate_and_build_report(
             .why => |why| {
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     why,
                     task_kind,
+                    call_values,
                 ) };
                 return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
             },
@@ -6006,9 +6031,11 @@ fn validate_and_build_report(
         .why => |why| {
             if (status == .pass) return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .bad_value,
                 why,
                 task_kind,
+                call_values,
             ) };
             return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
         },
@@ -6024,15 +6051,18 @@ fn validate_and_build_report(
         {
             return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .no_checks,
                 "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
                     "or report status=\"issues\" with not_checked",
                 task_kind,
+                call_values,
             ) };
         }
         for (checks.items) |check| if (check.exit != 0)
             return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .no_checks,
                 try arena.print(
                     "check {s} exited {d}; fix it and run it again, or report status=\"issues\" " ++
@@ -6040,6 +6070,7 @@ fn validate_and_build_report(
                     .{ try link_module.quote_alloc(arena, check.cmd), check.exit },
                 ),
                 task_kind,
+                call_values,
             ) };
     }
     const evidence = try coordination.report_evidence(
@@ -6064,6 +6095,7 @@ fn validate_and_build_report(
         review_of,
         summarize_facts_json,
         recorded,
+        call_values,
     )) {
         .ok => |value| value,
         .why => |why| return .{ .refused = .{ .text = why, .failed = true } },
@@ -6155,7 +6187,14 @@ fn done(
     };
     if (live_children.len > 0) {
         const joined = try std.mem.join(arena, ", ", live_children);
-        return try pass_refusal(arena, .live_children, joined, task_kind);
+        const live_summary = blk: {
+            const s = std.mem.trim(u8, args.summary, " \t\r\n");
+            break :blk if (s.len > 0) s else std.mem.trim(u8, args.text, " \t\r\n");
+        };
+        return try pass_refusal(arena, .report, .live_children, joined, task_kind, .{
+            .status = std.mem.trim(u8, args.status, " \t\r\n"),
+            .summary = live_summary,
+        });
     }
     const built = switch (try coordination.validate_and_build_report(
         arena,
@@ -6781,6 +6820,7 @@ fn build_typed_result(
     review_of: []const u8,
     summarize_facts_json: []const u8,
     recorded_checks: red_green.RecordedChecks,
+    call_values: result_module.CallValues,
 ) Allocator.Error!BuiltResult {
     const pfx = verb.prefix();
     const call_name = verb.call_name();
@@ -6796,7 +6836,7 @@ fn build_typed_result(
         .ok => |items| items,
         .why => |why| return .{
             .why = if (status == .pass)
-                try result_module.refusal_text(arena, .bad_value, why, kind)
+                try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
             else
                 why,
         },
@@ -6836,7 +6876,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6845,7 +6885,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         try arena.print("{s} Form: {s}", .{ why, form }),
                 },
@@ -6861,7 +6901,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6874,7 +6914,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         try arena.print("{s} Form: {s}", .{ why, form }),
                 },
@@ -6895,7 +6935,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6904,7 +6944,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6926,7 +6966,7 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                            try result_module.refusal_text_for(arena, verb, .bad_value, detail, kind, call_values)
                         else
                             try arena.print(
                                 "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
@@ -6963,7 +7003,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6972,7 +7012,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -6987,7 +7027,7 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                            try result_module.refusal_text_for(arena, verb, .bad_value, detail, kind, call_values)
                         else
                             try arena.print(
                                 "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
@@ -7012,7 +7052,7 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -7021,7 +7061,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -7034,7 +7074,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -7043,7 +7083,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
                     else
                         why,
                 },
@@ -7070,8 +7110,10 @@ fn build_typed_result(
         if (typed == .summarize) {
             if (try validate_summarize_pass(
                 arena,
+                verb,
                 typed.summarize,
                 summarize_facts_json,
+                call_values,
             )) |why| {
                 return .{ .why = why };
             }
@@ -7086,7 +7128,13 @@ fn build_typed_result(
             },
             else => .ok,
         };
-        if (try result_module.validate_pass(arena, verb, typed, design_status)) |why| {
+        if (try result_module.validate_pass_with_values(
+            arena,
+            verb,
+            typed,
+            design_status,
+            call_values,
+        )) |why| {
             return .{ .why = why };
         }
     }
@@ -7156,8 +7204,10 @@ fn result_summarize_done_since(
 
 fn validate_summarize_pass(
     arena: Allocator,
+    verb: result_module.ReportVerb,
     summary: result_module.Summarize,
     facts_json: []const u8,
+    call_values: result_module.CallValues,
 ) Allocator.Error!?[]const u8 {
     const facts = parse_summarize_facts(arena, facts_json) orelse {
         if (summary.done_since.len > 0) {
@@ -7166,14 +7216,28 @@ fn validate_summarize_pass(
                     "no host facts were recorded for this run",
                 .{try link_module.quote_alloc(arena, summary.done_since[0].evidence)},
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
         if (summary.cursor.len > 0) {
             const detail = try arena.print(
                 "summarize cursor {s} does not match the facts cursor \"\"",
                 .{try link_module.quote_alloc(arena, summary.cursor)},
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
         return null;
     };
@@ -7191,7 +7255,14 @@ fn validate_summarize_pass(
                     "cite an item id from the provided facts",
                 .{ idx, try link_module.quote_alloc(arena, entry.evidence) },
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
     }
     if (summary.cursor.len > 0 and !std.mem.eql(u8, summary.cursor, facts.cursor)) {
@@ -7202,7 +7273,14 @@ fn validate_summarize_pass(
                 try link_module.quote_alloc(arena, facts.cursor),
             },
         );
-        return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+        return try result_module.refusal_text_for(
+            arena,
+            verb,
+            .bad_value,
+            detail,
+            .summarize,
+            call_values,
+        );
     }
     return null;
 }
@@ -23154,11 +23232,14 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     });
     defer coord.deinit();
 
-    const want = try result_module.refusal_text(
+    const make_ok = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+    const want = try result_module.refusal_text_for(
         arena,
+        .report,
         .bad_value,
         "design doc_path must be a relative path inside the checkout",
         .design,
+        .{ .status = "pass", .checks = &make_ok },
     );
     var stop: std.atomic.Value(bool) = .init(false);
     const bad_paths = [_][]const u8{
@@ -23271,12 +23352,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_cause.failed);
+        const b2_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "cause (explain the root cause)",
                 .fix,
+                b2_vals,
             ),
             no_cause.text,
         );
@@ -23290,12 +23375,14 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_rg.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .no_red_green,
                 "red before the fix, green at HEAD; run it red then green or pass " ++
                     "red_green_verify=true",
                 .fix,
+                b2_vals,
             ),
             no_rg.text,
         );
@@ -23332,8 +23419,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_ans.failed);
+        const b2_inv_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
         try testing.expectEqualStrings(
-            try result_module.refusal_text(arena, .missing_field, "answer", .investigate),
+            try result_module.refusal_text_for(
+                arena,
+                .report,
+                .missing_field,
+                "answer",
+                .investigate,
+                .{ .status = "pass", .checks = &b2_inv_make },
+            ),
             no_ans.text,
         );
 
@@ -23397,12 +23492,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_doc.failed);
+        const b2_des_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_des_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_des_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "doc_path (a file that exists in the checkout)",
                 .design,
+                b2_des_vals,
             ),
             no_doc.text,
         );
@@ -23418,11 +23517,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(missing_doc.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .bad_value,
                 "design doc_path \"missing.md\" does not exist in the checkout",
                 .design,
+                b2_des_vals,
             ),
             missing_doc.text,
         );
@@ -23436,11 +23537,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_slices.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "slices (at least one slice)",
                 .design,
+                b2_des_vals,
             ),
             no_slices.text,
         );
@@ -23477,12 +23580,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_v.failed);
+        const b2_rev_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_rev_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_rev_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "verdict (\"approve\" or \"changes\")",
                 .review,
+                b2_rev_vals,
             ),
             no_v.text,
         );
@@ -23496,11 +23603,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(bad_v.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .bad_value,
                 "verdict \"maybe\" is not \"approve\" or \"changes\"",
                 .review,
+                b2_rev_vals,
             ),
             bad_v.text,
         );
@@ -23619,12 +23728,15 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     });
     defer coord.deinit();
 
-    const want = try result_module.refusal_text(
+    const b3_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+    const want = try result_module.refusal_text_for(
         arena,
+        .report,
         .no_red_green,
         "red before the fix, green at HEAD; run it red then green or pass " ++
             "red_green_verify=true",
         .fix,
+        .{ .status = "pass", .checks = &b3_make },
     );
     var stop: std.atomic.Value(bool) = .init(false);
 
@@ -23779,12 +23891,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         &stop,
     );
     try testing.expect(no_verdict.failed);
+    const ev_vals: result_module.CallValues = .{ .status = "pass", .summary = "done" };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "verdict (\"pass\" or \"fail\")",
             .eval,
+            ev_vals,
         ),
         no_verdict.text,
     );
@@ -23800,12 +23915,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_ev.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "eval criterion 1 has verdict \"pass\" without evidence " ++
                 "(give evidence={cmd=\"...\"} or {path=\"...\", line=N})",
             .eval,
+            ev_vals,
         ),
         no_ev.text,
     );
@@ -23821,12 +23938,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(unv.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "eval verdict \"pass\" requires every criterion to pass " ++
                 "(criterion 1 is \"unverified\")",
             .eval,
+            ev_vals,
         ),
         unv.text,
     );
@@ -23842,12 +23961,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_rw.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "eval criterion 1 failed without a rework entry " ++
                 "(add rework={{criterion=..., hint=\"...\"}})",
             .eval,
+            ev_vals,
         ),
         no_rw.text,
     );
@@ -23864,13 +23985,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(fake_cmd.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval evidence \"zig build test\" did not run in this run " ++
                 "(no hand-typed exit for a command that never ran); " ++
                 "run steps{} or tests{} first.",
             .eval,
+            ev_vals,
         ),
         fake_cmd.text,
     );
@@ -23897,12 +24020,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(bad_exit.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval evidence \"zig build test\" exited 0 in this run, not 1; " ++
                 "omit exit or run it again.",
             .eval,
+            ev_vals,
         ),
         bad_exit.text,
     );
@@ -23984,12 +24109,14 @@ test "orch-verbs eval: done refuses pass criterion with nonzero cmd exit" {
     );
     try testing.expect(res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval criterion 1 has verdict \"pass\" with failed command " ++
                 "\"zig build test\" (exit 2); mark it \"fail\" or \"unverified\".",
             .eval,
+            .{ .status = "pass", .summary = "done" },
         ),
         res.text,
     );
@@ -24182,12 +24309,14 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
     try testing.expect(no_checks.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_checks,
             "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
                 "or report status=\"issues\" with not_checked",
             .code,
+            .{ .status = "pass", .summary = "changed a.txt" },
         ),
         no_checks.text,
     );
@@ -24210,13 +24339,16 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         &stop,
     );
     try testing.expect(fix_no_red.failed);
+    const make_chk = [_]ResultCheck{.{ .cmd = "make", .exit = 0 }};
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_red_green,
             "red before the fix, green at HEAD; run it red then green or pass " ++
                 "red_green_verify=true",
             .fix,
+            .{ .status = "pass", .summary = "fixed", .checks = &make_chk },
         ),
         fix_no_red.text,
     );
@@ -24482,14 +24614,22 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
         &stop,
     );
     try testing.expect(res.failed);
+    const b2a_chk = [_]ResultCheck{.{ .cmd = "make", .exit = 0 }};
+    const b2a_vals: result_module.CallValues = .{
+        .status = "pass",
+        .summary = "edited",
+        .checks = &b2a_chk,
+    };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .bad_value,
             "check \"make\" did not run in this run " ++
                 "(no hand-typed exit for a step that never ran); " ++
                 "run steps{} or tests{} and pass checks=\"from_run\" or its result",
             .code,
+            b2a_vals,
         ),
         res.text,
     );
@@ -24512,12 +24652,14 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
     );
     try testing.expect(wrong_exit.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .bad_value,
             "check \"make\" exited 1 in this run, not 0; " ++
                 "pass checks=\"from_run\" or run it again",
             .code,
+            b2a_vals,
         ),
         wrong_exit.text,
     );
@@ -24658,13 +24800,16 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
         &stop,
     );
     try testing.expect(ng_res.failed);
+    const ng_chk = [_]ResultCheck{.{ .cmd = "tests{names={\"pkg.ng\"}}", .exit = 0 }};
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_red_green,
             "red before the fix, green at HEAD; run it red then green or pass " ++
                 "red_green_verify=true",
             .fix,
+            .{ .status = "pass", .summary = "fixed nogit", .checks = &ng_chk },
         ),
         ng_res.text,
     );
@@ -24795,13 +24940,16 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
         &stop,
     );
     try testing.expect(bad_ev.failed);
+    const sum_ok_vals: result_module.CallValues = .{ .status = "pass", .summary = "ok" };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize done_since item 1 cites unknown evidence \"invented_99\"; " ++
                 "cite an item id from the provided facts",
             .summarize,
+            sum_ok_vals,
         ),
         bad_ev.text,
     );
@@ -24821,11 +24969,13 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
     const over_res = try Coordination.helper_call(&coord, arena, .done, over_buf.written(), &stop);
     try testing.expect(over_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: done_since has 65 items; at most 64.",
             .summarize,
+            sum_ok_vals,
         ),
         over_res.text,
     );
@@ -25031,12 +25181,14 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(mis_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize cursor \"9999:run:wrong\" does not match the facts cursor " ++
                 "\"4000:run:yw_ok\"",
             .summarize,
+            .{ .status = "pass", .summary = "bad cursor" },
         ),
         mis_res.text,
     );
@@ -25070,11 +25222,13 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(empty_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize cursor \"9999:run:fake\" does not match the facts cursor \"\"",
             .summarize,
+            .{ .status = "pass", .summary = "fake cursor" },
         ),
         empty_res.text,
     );
@@ -25141,12 +25295,14 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(out_of_win.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize done_since item 1 cites unknown evidence \"yw_win_old\"; " ++
                 "cite an item id from the provided facts",
             .summarize,
+            .{ .status = "pass", .summary = "cited old" },
         ),
         out_of_win.text,
     );
@@ -25937,7 +26093,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_miss.failed);
         try testing.expect(std.mem.startsWith(u8, r_miss.text, "done{}: missing required field: "));
-        try testing.expect(std.mem.endsWith(u8, r_miss.text, result_module.deliver_hint(.fix)));
+        try testing.expect(std.mem.find(u8, r_miss.text, "Form: done{") != null);
+        try testing.expect(std.mem.find(u8, r_miss.text, "deliver{") == null);
+        try testing.expect(
+            std.mem.find(u8, r_miss.text, "checks={{cmd=\"zig build check exit 0\", exit=0}}") != null,
+        );
     }
     {
         var coord: Coordination = undefined;
@@ -25964,7 +26124,8 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_bad.failed);
         try testing.expect(std.mem.startsWith(u8, r_bad.text, "done{}: invalid result value: "));
-        try testing.expect(std.mem.endsWith(u8, r_bad.text, result_module.deliver_hint(.review)));
+        try testing.expect(std.mem.find(u8, r_bad.text, "Form: done{") != null);
+        try testing.expect(std.mem.find(u8, r_bad.text, "deliver{") == null);
     }
     {
         var coord: Coordination = undefined;
@@ -25993,9 +26154,10 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try testing.expect(
             std.mem.startsWith(u8, r_nc.text, "done{}: pass needs at least one passing check: "),
         );
-        try testing.expect(std.mem.endsWith(u8, r_nc.text, result_module.deliver_hint(.code)));
+        try testing.expect(std.mem.find(u8, r_nc.text, "Form: done{status=\"pass\", summary=\"edited\"") != null);
+        try testing.expect(std.mem.find(u8, r_nc.text, "deliver{") == null);
     }
-    // 2. Summarize pass refusal ends with Form: deliver_hint(.summarize).
+    // 2. Summarize pass refusal ends with Form: done{...} keeping summary.
     {
         var coord: Coordination = undefined;
         try coord.open(gpa, io, clock.clock(), .{
@@ -26024,11 +26186,10 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_sum.failed);
         try testing.expect(std.mem.startsWith(u8, r_sum.text, "done{}: invalid result value: "));
-        try testing.expect(
-            std.mem.endsWith(u8, r_sum.text, result_module.deliver_hint(.summarize)),
-        );
+        try testing.expect(std.mem.find(u8, r_sum.text, "Form: done{status=\"pass\", summary=\"ok\"") != null);
+        try testing.expect(std.mem.find(u8, r_sum.text, "deliver{") == null);
     }
-    // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with Form.
+    // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with deliver{} Form.
     {
         var main_coord: Coordination = undefined;
         try main_coord.open(gpa, io, clock.clock(), .{
@@ -26057,7 +26218,7 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try testing.expect(r_del.failed);
         try testing.expect(std.mem.startsWith(u8, r_del.text, "done{}: missing required field: "));
         try testing.expect(
-            std.mem.endsWith(u8, r_del.text, result_module.deliver_hint(.investigate)),
+            std.mem.find(u8, r_del.text, "Form: deliver{verb=\"investigate\", status=\"pass\", summary=\"done\"") != null,
         );
     }
 }
@@ -26138,15 +26299,24 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     }, "s_c12", null);
 
     // 1. All statuses (pass, issues, blocked) refused while 2 children live, naming both IDs.
-    const want_two = try result_module.refusal_text(arena, .live_children, "yw_ch1, yw_ch2", .code);
-    for ([_][]const u8{
-        "{\"status\":\"pass\",\"summary\":\"all good\"}",
-        "{\"status\":\"issues\",\"summary\":\"partial\"}",
-        "{\"status\":\"blocked\",\"summary\":\"stuck\"}",
-    }) |args| {
-        const res = try Coordination.helper_call(&coord, arena, .done, args, &stop);
+    for ([_]struct { args: []const u8, status: []const u8, summary: []const u8 }{
+        .{ .args = "{\"status\":\"pass\",\"summary\":\"all good\"}", .status = "pass", .summary = "all good" },
+        .{ .args = "{\"status\":\"issues\",\"summary\":\"partial\"}", .status = "issues", .summary = "partial" },
+        .{ .args = "{\"status\":\"blocked\",\"summary\":\"stuck\"}", .status = "blocked", .summary = "stuck" },
+    }) |case| {
+        const res = try Coordination.helper_call(&coord, arena, .done, case.args, &stop);
         try testing.expect(res.failed);
-        try testing.expectEqualStrings(want_two, res.text);
+        try testing.expectEqualStrings(
+            try result_module.refusal_text_for(
+                arena,
+                .report,
+                .live_children,
+                "yw_ch1, yw_ch2",
+                .code,
+                .{ .status = case.status, .summary = case.summary },
+            ),
+            res.text,
+        );
     }
     // No report request was sent to the host.
     {
@@ -26166,7 +26336,14 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
         .created_ms = 101,
         .ended_ms = 200,
     }, "s_c12", null);
-    const want_one = try result_module.refusal_text(arena, .live_children, "yw_ch2", .code);
+    const want_one = try result_module.refusal_text_for(
+        arena,
+        .report,
+        .live_children,
+        "yw_ch2",
+        .code,
+        .{ .status = "pass", .summary = "all good" },
+    );
     const res_one = try Coordination.helper_call(
         &coord,
         arena,
