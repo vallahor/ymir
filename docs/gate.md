@@ -58,7 +58,7 @@ connected clients cleanly. The program is `tools/gate/restart.zig`.
 
 | Command | Built binaries | Pointers updated |
 |---|---|---|
-| `zig build restart -Dui=none` | `ymir-server`, `libfff_c` (restarts server only) | `DIR/current -> release-SHA` |
+| `zig build restart -Dui=none` | `ymir-server`, `libfff_c` | `DIR/current -> release-SHA` |
 | `zig build restart` (default `-Dui=tui`) | `ymir-server`, `ymir` (POSIX TUI), `libfff_c` | `DIR/current -> release-SHA` |
 | `zig build restart -Dui=gui` | `ymir-server`, `ymir-gui`, `libfff_c` (no TUI compiled) | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |
 | `zig build restart -Dui=both` | `ymir-server`, `ymir`, `ymir-gui`, `libfff_c` | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |

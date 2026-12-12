@@ -31,8 +31,8 @@ const HEAD_CALLS_PRE =
 const HEAD_CALLS_POST =
     "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
     "mcp.<server>.<tool>{}). IMPORTANT: {structured=true} as a second arg returns " ++
-    "tool-specific fields, not a universal wrapper. Read: {path,first,last,total," ++
-    "lines}; symbol/outline/region read: {path,items={{name,first,last,path?}}} (no " ++
+    "tool-specific fields, not a universal wrapper. Read returns {path,first,last,total," ++
+    "lines}; symbol/outline/region read returns {path,items={{name,first,last,path?}}} (no " ++
     "top-level lines/text). A wrong field is named with the valid fields. help(\"topic\"), " ++
     "signature(name), contract(name): live search over built-ins, connected " ++
     "mcp.<server>.<tool>{}, recipes, glossary, and rules.\n" ++

@@ -67,20 +67,45 @@ pub const Intent = enum { msg, plan, claim };
 /// what they do (read{first=...} reads a whole page, an edit flag is not applied).
 const Refuses = enum { plan, read, edit };
 
+/// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
+pub const READ_FIELDS_TEXT =
+    "path, lines, whole, paths, qid, json, jsonl, tail, match, match_regex, max_bytes, " ++
+    "region, symbol, symbols, outline, kinds, body, skeleton, callees, callers, full, " ++
+    "offset, limit";
+
+/// The field names shown on an `edit{}` field refusal (positional + multi-file fields).
+pub const EDIT_FIELDS_TEXT =
+    "path, lines, line, last, replace, before, after, edits, glob, paths, qid, find, " ++
+    "with, steps, dry";
+
+const DisplayTool = enum { read, edit };
+
+/// The displayed field list for bare tools whose codemode surface extends their catalog schema.
+pub fn display_fields(name: []const u8) ?[]const u8 {
+    return switch (std.meta.stringToEnum(DisplayTool, name) orelse return null) {
+        .read => READ_FIELDS_TEXT,
+        .edit => EDIT_FIELDS_TEXT,
+    };
+}
+
 /// The tools that take fields their schema does not name. The schema is the model's request
-/// text and stays as it is; grep{} of a script sends these on the native search route.
+/// text and stays as it is; codemode scripts route these on the unified/native paths.
 const Unlisted = enum {
+    read,
     grep,
     edit,
 
     fn fields(tool: Unlisted) []const []const u8 {
         return switch (tool) {
+            .read => &.{
+                "whole",       "lines",     "json", "jsonl", "tail", "paths", "qid", "match",
+                "match_regex", "max_bytes",
+            },
             .grep => &.{ "ext", "depth", "count" },
             .edit => &.{ "lines", "line", "last", "replace", "before", "after", "dry" },
         };
     }
 };
-
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
     file,
@@ -212,7 +237,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
         &.{};
     try check_fields(ev.arena, &fields, schema, unlisted, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
-    const list = try std.mem.join(ev.arena, ", ", schema.names);
+    const list = display_fields(name) orelse try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
         return eval.throw(
             ev,

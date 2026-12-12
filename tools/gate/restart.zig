@@ -9,7 +9,8 @@
 //!
 //! Run it from any checkout or worktree of the repository. By default it resolves `main` (falling
 //! back to `HEAD` only when no `main` ref exists) and uses `--ui tui`.
-//! - `none`: builds and restarts only `ymir-server` (`DIR/release-SHA`, `DIR/current`).
+//! - `none`: builds only `ymir-server` (`DIR/release-SHA`, `DIR/current`); still relaunches an
+//!   installed `ymir-gui`.
 //! - `tui`: builds `ymir-server` + `ymir` (POSIX TUI) into `DIR/release-SHA` (`DIR/current`).
 //! - `gui`: builds `ymir-server` (`DIR/release-SHA`) and `ymir-gui` (`DIR/gui-release-SHA`,
 //!   `DIR/gui-current`) with `-Dui=gui` (no TUI compiled).
@@ -418,9 +419,7 @@ fn run_apply(
     };
     try say(output, true, "host ready ({s})", .{host.socket_path()});
 
-    if (options.ui == .none) {
-        try say(output, true, "server restarted (-Dui=none)", .{});
-    } else if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
+    if (try find_installed_gui(arena, io, options.out, current_dir)) |gui_bin| {
         const launch_cwd = if (options.launch_cwd.len > 0) options.launch_cwd else options.state;
         try spawn_gui_detached(arena, io, output, .{
             .gui_bin = gui_bin,

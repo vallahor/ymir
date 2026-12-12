@@ -15,6 +15,7 @@ const description = @import("../codemode/description.zig");
 const model_tools = @import("model_tools.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const tooling = @import("../codemode/tooling.zig");
+const tool_fields = @import("../codemode/tool_fields.zig");
 const Store = @import("../syntax/installer.zig");
 const scout_tool = @import("../scout/tool.zig");
 const RecallStore = @import("../scout/store.zig");
@@ -896,8 +897,7 @@ test "codemode: a public read refuses the raw field" {
         "return tostring(ok) .. ' ' .. err", true);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
-        "false read: unknown field raw; fields: body, callees, callers, full, kinds, limit, " ++
-            "offset, outline, path, region, skeleton, symbol, symbols",
+        "false read: unknown field raw; fields: " ++ tool_fields.READ_FIELDS_TEXT,
         result.text,
     );
 }
@@ -919,8 +919,7 @@ test "codemode: read and edit refuse unknown fields and name the valid fields" {
         "return table.concat(out, '\\n')\n";
     const result = try project.run("unknown-fields", code, true);
     try reference_contains(result.text, "false read: unknown field first; unknown field last; " ++
-        "fields: body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
-        "skeleton, symbol, symbols\n");
+        "fields: " ++ tool_fields.READ_FIELDS_TEXT ++ "\n");
     try reference_contains(result.text, "\nfalse edit: unknown field all");
     try reference_contains(result.text, "\n  1\talpha\n");
 }
@@ -1316,8 +1315,8 @@ test "codemode reference: native tool fields" {
         "\t\tlocal args = {path='a.txt'}; args[f] = 1\n" ++
         "\t\tlocal ok_read, refused = pcall(read, args)\n" ++
         "\t\tassert(not ok_read)\n" ++
-        "\t\tassert(string.find(tostring(refused), 'read: unknown field bogus; fields: b" ++
-        "ody, callees, callers', 1, true), tostring(refused))\n" ++
+        "\t\tassert(string.find(tostring(refused), 'read: unknown field bogus; fields: p" ++
+        "ath, lines, whole', 1, true), tostring(refused))\n" ++
         "\t\tlocal plain = read{path='a.txt'}\n" ++
         "\t\tassert(not string.find(plain, 'ignored unknown field', 1, true), p" ++
         "lain)\n" ++

@@ -626,11 +626,11 @@ fn tool_problems(
             try std.mem.concat(arena, u8, &.{ k, " is required" }));
     }
     if (found.items.len > 0) {
-        const display_fields = if (bare_kind == .edit)
-            "path, lines, line, last, replace, before, after, edits, glob, paths, qid, find, " ++
-                "with, steps, dry"
-        else
-            try std.mem.join(arena, ", ", schema.names);
+        const display_fields = if (bare_kind) |bk| switch (bk) {
+            .read => tool_fields.READ_FIELDS_TEXT,
+            .edit => tool_fields.EDIT_FIELDS_TEXT,
+            else => try std.mem.join(arena, ", ", schema.names),
+        } else try std.mem.join(arena, ", ", schema.names);
         try problems.append(
             arena,
             try arena.print(
@@ -1296,7 +1296,8 @@ test "codemode static check: bare globals validate required fields, types, and o
 
     // Missing required fields on bare read, write, edit, run, grep.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: read: path is required; fields: limit, path",
+        "[string \"codemode\"]:1:1: read: path is required; fields: " ++
+            tool_fields.READ_FIELDS_TEXT,
         (try check_bare_source(arena, &parser, "read{}")).?,
     );
     try testing.expectEqualStrings(
