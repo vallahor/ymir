@@ -9057,3 +9057,47 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try expect_has(s4.text, "  9\tX9\n");
     try expect_has(s4.text, "read{path=\"map.txt\"");
 }
+
+test "codemode resume: positional edit works inside resumed script" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "pos_resume.txt",
+        .data = "alpha\nbeta\ngamma\ndelta\n",
+    });
+
+    // Show lines 1-4 in this session before the kept run fails.
+    const rd = try tree.run("text(read{path='pos_resume.txt', lines={1, 4}})");
+    try testing.expect(!rd.is_error);
+
+    const xs: [1060]u8 = @splat('x');
+    const pad = " -- " ++ xs ++ "\n";
+    const failing_script =
+        "local tag = 'resumed'\n" ++
+        "error('stop_here')\n" ++
+        "text(tag..'|'..read{path='pos_resume.txt', whole=true})\n" ++
+        pad;
+    const failed = try tree.run(failing_script);
+    try testing.expect(failed.is_error);
+    try expect_has(failed.text, "run r1 kept");
+
+    // Resume with positional edit{lines=...} and verify helper_tools is restored.
+    const res1 = try tree.run(
+        "resume{run=\"r1\", code=[[edit{path='pos_resume.txt', lines={2, 3}, replace='BETA\\nGAMMA'}]]}",
+    );
+    try testing.expect(!res1.is_error);
+    try expect_has(res1.text, "resumed|alpha\nBETA\nGAMMA\ndelta\n");
+
+    // Also verify line=N, after=... works inside a resumed script.
+    _ = try tree.run("text(read{path='pos_resume.txt', lines={1, 4}})");
+    const failed2 = try tree.run(failing_script);
+    try testing.expect(failed2.is_error);
+    try expect_has(failed2.text, "run r2 kept");
+    const res2 = try tree.run(
+        "resume{run=\"r2\", code=[[edit{path='pos_resume.txt', line=4, after='EPSILON'}]]}",
+    );
+    try testing.expect(!res2.is_error);
+    try expect_has(res2.text, "resumed|alpha\nBETA\nGAMMA\ndelta\nEPSILON\n");
+}

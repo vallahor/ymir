@@ -1586,7 +1586,7 @@ fn resume_run(
         ready.boundary,
         k.slots,
     );
-    helpers.rebind(
+    runner.helper_tools = helpers.rebind(
         &k.ev,
         runner.tools,
         options.checks,
