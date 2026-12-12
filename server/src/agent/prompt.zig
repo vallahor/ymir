@@ -73,8 +73,9 @@ pub const PROMPT_HEAD =
     "- Be concise in the user's language; write spaced prose in replies, briefs, and reports.";
 
 pub const PROMPT_MAIN = "\n\n" ++
-    "Role: main. Stay available to the user. One lane: subagent.<verb>{} or the same verb " ++
-    "inline. A goal to own: agent.orchestrator{goal=...}.\n" ++
+    "Role: main. Stay available to the user. One slice: subagent.<verb>{} (or inline=true + " ++
+    "deliver{}). 2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}. " ++
+    "Open-ended goal: agent.orchestrator{goal=..., accept={...}}.\n" ++
     "Do not block or poll subagents by default. Use pushed mail; continue independent " ++
     "work or end your turn. Wait when the user explicitly asks you to wait.\n" ++
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.

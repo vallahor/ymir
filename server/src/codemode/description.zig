@@ -178,6 +178,8 @@ pub const DELEGATE =
     "Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
     "text(subagent.code{task=[=[<goal, scope, check, report>]=]," ++
     "name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\n" ++
+    "Multi-step/fan-out: workflow.start{name=\"<saved-or-native>\", args={...}} or " ++
+    "workflow.start{code=[=[...]=], args={...}}.\n" ++
     "No qid: name the target files in the task; query_skip=\"<why>\" only without " ++
     "checkout source. Use pushed mail; wait only when blocked or asked; no polling.";
 pub const TAIL =
@@ -701,6 +703,10 @@ test "codemode description: the project lines are the codemode strings of .ymir/
 test "orch-flow: codemode description names inline=true and deliver once" {
     try testing.expect(std.mem.find(u8, TAIL, "inline=true") != null);
     try testing.expect(std.mem.find(u8, TAIL, "deliver{") != null);
+}
+
+test "codemode description: DELEGATE names workflow.start{name=" {
+    try testing.expect(std.mem.find(u8, DELEGATE, "workflow.start{name=") != null);
 }
 
 test "codemode description: inline interpreter clause, accept field, and catalog gating" {

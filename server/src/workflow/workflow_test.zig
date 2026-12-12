@@ -13,6 +13,7 @@ const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const store = @import("../store/store.zig");
 const journal = @import("journal.zig");
+const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
 
 const Run = run_module.Run;
@@ -4768,4 +4769,204 @@ test "workflow subagent verb aliases: conflicting kind is rejected" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+fn load_starter_workflow(
+    gpa: std.mem.Allocator,
+    name: []const u8,
+) !project_workflows.LoadedWorkflow {
+    for ([_][]const u8{ ".", ".." }) |root| {
+        var res = try project_workflows.load_project_workflow(gpa, testing.io, root, name);
+        switch (res) {
+            .ok => |wf| return wf,
+            .not_found => continue,
+            .refused => {
+                res.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    return error.FileNotFound;
+}
+
+test "workflow starter blueprints: code_review runs code, review, rework, and re-review" {
+    const gpa = testing.allocator;
+    var loaded = try load_starter_workflow(gpa, "code_review");
+    defer loaded.deinit(gpa);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    var wf = try make_workflow("yw_0000000000000601", "sup:s1", "bp-code-review", loaded.code);
+    try wf.set(gpa, "workflow_args", "{\"task\":\"add widget\",\"max_rounds\":2}");
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // 1. Initial code child spawns as .subagent/.code with empty `of`.
+    const code_id = rig.runners.spawned.items[0];
+    const code_idx = s.actor.find(code_id).?;
+    const code_run = s.actor.get(code_idx);
+    try testing.expectEqual(run_module.Role.subagent, code_run.role);
+    try testing.expectEqual(run_module.TaskKind.code, code_run.kind);
+    try testing.expectEqualStrings("", code_run.of);
+
+    try s.send(.{ .report = .{ .run = code_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = code_idx, .end = .{ .done = "widget v1" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    // 2. Review round 1 spawns as .reviewer/.review targeting the code run.
+    const rev1_id = rig.runners.spawned.items[1];
+    const rev1_idx = s.actor.find(rev1_id).?;
+    const rev1_run = s.actor.get(rev1_idx);
+    try testing.expectEqual(run_module.Role.reviewer, rev1_run.role);
+    try testing.expectEqual(run_module.TaskKind.review, rev1_run.kind);
+    try testing.expectEqualStrings(code_id, rev1_run.of);
+
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        code_id,
+        rev1_id,
+        .changes,
+        "add edge test",
+        10_100,
+    );
+    try s.send(.{ .report = .{ .run = rev1_idx, .status = .issues } });
+    try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "add edge test" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+
+    // 3. Rework spawns as .subagent/.code (NOT .reviewer), with empty `of` and prior ID in task.
+    const rework_id = rig.runners.spawned.items[2];
+    const rework_idx = s.actor.find(rework_id).?;
+    const rework_run = s.actor.get(rework_idx);
+    try testing.expectEqual(run_module.Role.subagent, rework_run.role);
+    try testing.expectEqual(run_module.TaskKind.code, rework_run.kind);
+    try testing.expectEqualStrings("", rework_run.of);
+    try testing.expect(std.mem.find(u8, rework_run.task, code_id) != null);
+    try testing.expect(std.mem.find(u8, rework_run.task, "add edge test") != null);
+
+    try s.send(.{ .report = .{ .run = rework_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rework_idx, .end = .{ .done = "widget v2" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 4), rig.runners.spawned.items.len);
+
+    // 4. Review round 2 spawns as .reviewer/.review targeting the rework run and approves.
+    const rev2_id = rig.runners.spawned.items[3];
+    const rev2_idx = s.actor.find(rev2_id).?;
+    const rev2_run = s.actor.get(rev2_idx);
+    try testing.expectEqual(run_module.Role.reviewer, rev2_run.role);
+    try testing.expectEqual(run_module.TaskKind.review, rev2_run.kind);
+    try testing.expectEqualStrings(rework_id, rev2_run.of);
+
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        rework_id,
+        rev2_id,
+        .approve,
+        "looks good",
+        10_200,
+    );
+    try s.send(.{ .report = .{ .run = rev2_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "looks good" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        parse_arena.allocator(),
+        s.actor.get(wf_idx).result,
+        .{},
+    );
+    try testing.expect(parsed == .object);
+    try testing.expect(parsed.object.get("ok").?.bool);
+    try testing.expectEqual(@as(i64, 2), parsed.object.get("rounds").?.integer);
+    try testing.expectEqualStrings(rework_id, parsed.object.get("code_run").?.string);
+    try testing.expectEqualStrings(rev2_id, parsed.object.get("review_run").?.string);
+}
+
+test "workflow starter blueprints: fanout_impl runs parallel slices and fan-in review" {
+    const gpa = testing.allocator;
+    var loaded = try load_starter_workflow(gpa, "fanout_impl");
+    defer loaded.deinit(gpa);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    var wf = try make_workflow("yw_0000000000000602", "sup:s1", "bp-fanout-impl", loaded.code);
+    try wf.set(
+        gpa,
+        "workflow_args",
+        "{\"slices\":[{\"name\":\"api\",\"task\":\"build api\"}," ++
+            "{\"name\":\"ui\",\"task\":\"build ui\"}],\"review_task\":\"check integration\"}",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    // 1. Both parallel slices spawn as .subagent/.code with empty `of`.
+    const s0_id = rig.runners.spawned.items[0];
+    const s1_id = rig.runners.spawned.items[1];
+    const s0_idx = s.actor.find(s0_id).?;
+    const s1_idx = s.actor.find(s1_id).?;
+    const s0_run = s.actor.get(s0_idx);
+    const s1_run = s.actor.get(s1_idx);
+    try testing.expectEqual(run_module.Role.subagent, s0_run.role);
+    try testing.expectEqual(run_module.TaskKind.code, s0_run.kind);
+    try testing.expectEqualStrings("", s0_run.of);
+    try testing.expectEqual(run_module.Role.subagent, s1_run.role);
+    try testing.expectEqual(run_module.TaskKind.code, s1_run.kind);
+    try testing.expectEqualStrings("", s1_run.of);
+
+    try s.send(.{ .report = .{ .run = s0_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = s0_idx, .end = .{ .done = "api ready" } } });
+    try s.send(.{ .report = .{ .run = s1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = s1_idx, .end = .{ .done = "ui ready" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+
+    // 2. Fan-in review spawns as .reviewer/.review referencing both slice IDs.
+    const rev_id = rig.runners.spawned.items[2];
+    const rev_idx = s.actor.find(rev_id).?;
+    const rev_run = s.actor.get(rev_idx);
+    try testing.expectEqual(run_module.Role.reviewer, rev_run.role);
+    try testing.expectEqual(run_module.TaskKind.review, rev_run.kind);
+    try testing.expectEqualStrings(s0_id, rev_run.of);
+    try testing.expect(std.mem.find(u8, rev_run.task, s0_id) != null);
+    try testing.expect(std.mem.find(u8, rev_run.task, s1_id) != null);
+
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        s0_id,
+        rev_id,
+        .approve,
+        "all slices clean",
+        10_300,
+    );
+    try s.send(.{ .report = .{ .run = rev_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "all slices clean" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        parse_arena.allocator(),
+        s.actor.get(wf_idx).result,
+        .{},
+    );
+    try testing.expect(parsed == .object);
+    try testing.expect(parsed.object.get("ok").?.bool);
+    try testing.expectEqualStrings("approve", parsed.object.get("verdict").?.string);
+    try testing.expectEqualStrings(rev_id, parsed.object.get("review_run").?.string);
+    const slices = parsed.object.get("slices").?.array;
+    try testing.expectEqual(@as(usize, 2), slices.items.len);
+    try testing.expectEqualStrings(s0_id, slices.items[0].string);
+    try testing.expectEqualStrings(s1_id, slices.items[1].string);
 }
