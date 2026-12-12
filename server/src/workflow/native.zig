@@ -42,11 +42,7 @@ pub const MAX_REVIEW_PANEL_MEMBERS: usize = 3;
 pub const MAX_FINDING_FAN_MEMBERS: usize = 4;
 
 /// Closed supervision policy governing member failure handling in fan-out strategies.
-pub const GroupPolicy = enum {
-    none,
-    one_for_all,
-    rest_for_one,
-};
+pub const GroupPolicy = run_module.GroupPolicy;
 
 /// Closed set of review panel scopes (at most 3 reviewers at the same tip).
 pub const ReviewScope = enum {
@@ -67,41 +63,7 @@ pub const DEFAULT_REVIEW_PANEL_SCOPES: [MAX_REVIEW_PANEL_MEMBERS]ReviewScope = .
 };
 
 /// Built-in native workflows implemented directly in Zig.
-pub const NativeWorkflow = enum {
-    plain,
-    solo,
-    lane,
-    lane_merge,
-    review,
-    review_panel,
-    finding,
-    finding_fan,
-    design,
-    docs,
-    integrate,
-
-    pub fn parse(name: []const u8) ?NativeWorkflow {
-        return std.meta.stringToEnum(NativeWorkflow, name);
-    }
-
-    /// Returns the closed supervision `GroupPolicy` for this workflow.
-    pub fn group_policy(self: NativeWorkflow) GroupPolicy {
-        return switch (self) {
-            .review_panel => .one_for_all,
-            .finding_fan => .rest_for_one,
-            .plain,
-            .solo,
-            .lane,
-            .lane_merge,
-            .review,
-            .finding,
-            .design,
-            .docs,
-            .integrate,
-            => .none,
-        };
-    }
-};
+pub const NativeWorkflow = run_module.NativeWorkflow;
 
 /// Closed set of typed causes why a native workflow ended in `blocked`.
 pub const BlockCause = enum {

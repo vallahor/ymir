@@ -39,6 +39,7 @@ pub const input_check = @import("input_check.zig");
 pub const end_checks = @import("end_checks.zig");
 pub const strategy = @import("strategy.zig");
 pub const run_summary = @import("run_summary.zig");
+pub const compliance = @import("compliance.zig");
 
 test {
     _ = subagent;
@@ -87,6 +88,7 @@ test {
     _ = @import("created_paths_test.zig");
     _ = strategy;
     _ = run_summary;
+    _ = compliance;
     _ = @import("strategy_test.zig");
     _ = @import("forge_github.zig");
     _ = @import("forge_ref.zig");

@@ -64,6 +64,9 @@ const hint_module = @import("hint.zig");
 const loop_brake = @import("loop_brake.zig");
 const discovery = @import("discovery.zig");
 const recent_text = @import("recent_text.zig");
+const bash_known = @import("../harness/bash_known.zig");
+const lua_parsers = @import("lua_parsers.zig");
+const red_green = @import("../subagent/red_green.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const prefetch_module = @import("prefetch.zig");
@@ -3807,6 +3810,11 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         tool.effect,
         form.expect,
     );
+    if (runner.bash_purpose == .tool and target == .builtin and
+        (target.builtin == .bash or target.builtin == .powershell))
+    {
+        try record_bash_verification(ev.arena, runner, args_json, result);
+    }
     const change = runner.last_change;
     const out = try give_result(ev, runner, target, result, form);
     if (discarded_write and !result.failed) {
@@ -9544,7 +9552,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             form.explicit = true;
         }
     }
-    const result = execute_unified_read(ev, runner, tbl);
+    const result = execute_unified_read(ev, runner, parsed.fields, form.structured);
     const out = result catch |err| {
         if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
         if (form.expect == .ok) return err;
@@ -9565,7 +9573,13 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     return out;
 }
 
-fn execute_unified_read(ev: *Eval, runner: *Runner, tbl: TableId) LuaFailure![]const Value {
+fn execute_unified_read(
+    ev: *Eval,
+    runner: *Runner,
+    fields_val: Value,
+    is_structured: bool,
+) LuaFailure![]const Value {
+    const tbl = fields_val.u.t;
     var problems: std.ArrayList([]const u8) = .empty;
     try tool_fields.unknown_fields(ev, tbl, &unified_read.REQUEST_FIELDS, &problems);
     if (problems.items.len > 0) return eval.throw_at_caller(
@@ -11332,6 +11346,146 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, note));
     }
     return out_vals;
+}
+
+fn is_extra_verification_cmd(cmd: []const u8) bool {
+    const markers = [_][]const u8{
+        "zig build check",
+        "zig build diff_lint",
+        "zig build verify_table",
+        "zig build doc_check",
+        "zig build repo_lint",
+        "zig fmt --check",
+    };
+    for (markers) |m| {
+        if (std.mem.find(u8, cmd, m) != null) return true;
+    }
+    return false;
+}
+
+fn extract_filter_names(arena: Allocator, cmd: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, cmd, i, "-Dfilter=")) |at| {
+        const start = at + "-Dfilter=".len;
+        if (start >= cmd.len) break;
+        const first = cmd[start];
+        if (first == '\'' or first == '"') {
+            if (std.mem.findScalarPos(u8, cmd, start + 1, first)) |end| {
+                if (end > start + 1) try out.append(arena, cmd[start + 1 .. end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        // Handle single-quoted token like '-Dfilter=my test'
+        if (at > 0 and (cmd[at - 1] == '\'' or cmd[at - 1] == '"')) {
+            const quote = cmd[at - 1];
+            if (std.mem.findScalarPos(u8, cmd, start, quote)) |end| {
+                if (end > start) try out.append(arena, cmd[start..end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        var end = start;
+        while (end < cmd.len and cmd[end] != ' ' and
+            cmd[end] != '\t' and cmd[end] != '\n') end += 1;
+        if (end > start) try out.append(arena, cmd[start..end]);
+        i = end;
+    }
+    return out.items;
+}
+
+/// Records completed verification/test shell runs into `run_test` so `done{}` can auto-fill
+/// `checks` and `red_green` without requiring the model to re-type them.
+fn record_bash_verification(
+    arena: Allocator,
+    runner: *Runner,
+    args_json: []const u8,
+    result: catalog_module.Result,
+) Allocator.Error!void {
+    const coordination = runner.options.coordination orelse return;
+    const save = coordination.test_record orelse return;
+    if (result.details_json.len == 0) return;
+
+    const BashArgs = struct {
+        command: []const u8 = "",
+        background: bool = false,
+        status_only: bool = false,
+        job: []const u8 = "",
+    };
+    const parsed_args = std.json.parseFromSliceLeaky(BashArgs, arena, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (parsed_args.background or parsed_args.status_only or parsed_args.job.len > 0) return;
+    const cmd = std.mem.trim(u8, parsed_args.command, " \t\r\n");
+    if (cmd.len == 0) return;
+
+    const Details = struct {
+        exit: ?i64 = null,
+        killed: ?[]const u8 = null,
+        spill: ?[]const u8 = null,
+    };
+    const detail = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (detail.killed != null) return;
+    const exit = detail.exit orelse return;
+    if (exit < 0) return;
+
+    const cfg = try runner.options.checks.reread(arena);
+    const known = try bash_known.known_command(
+        arena,
+        cmd,
+        &cfg.languages,
+        .{ .runners = cfg.runners },
+    );
+    if (known.kind == .tests) {
+        const output = if (detail.spill) |file| blk: {
+            const io = runner.options.io orelse break :blk result.text;
+            break :blk std.Io.Dir.cwd().readFileAlloc(
+                io,
+                file,
+                arena,
+                .limited(4 << 20),
+            ) catch result.text;
+        } else result.text;
+        const fmt_name: []const u8 = if (known.format) |f| @tagName(f) else "lines";
+        const parsed_report = try lua_parsers.parse(arena, cfg.parsers, fmt_name, output, .{
+            .io = runner.options.io,
+        });
+        const failed = try arena.alloc([]const u8, parsed_report.failures.len);
+        for (parsed_report.failures, failed) |f, *slot| {
+            slot.* = try red_green.failure_id(arena, f.pkg, f.name);
+        }
+        const names = try extract_filter_names(arena, cmd);
+        try save(coordination.context, arena, .{
+            .kind = .tests,
+            .cmd = cmd,
+            .items = known.items,
+            .names = names,
+            .ok = exit == 0 and parsed_report.failed == 0 and parsed_report.failures.len == 0,
+            .exit = exit,
+            .passed = parsed_report.passed,
+            .failed = failed,
+            .ran = true,
+        });
+        return;
+    }
+    if (known.kind == .check or is_extra_verification_cmd(cmd)) {
+        try save(coordination.context, arena, .{
+            .kind = .check,
+            .cmd = cmd,
+            .ok = exit == 0,
+            .exit = exit,
+            .ran = true,
+        });
+    }
 }
 
 fn execute_native_fast_path(

@@ -16,6 +16,67 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
         ".msg{}, .cancel{id}, .wait{ids}, .handoff{id, model?|effort?|limit?|give?|restart?}, " ++
         ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
+    .{ "subagent.code", "subagent.code{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a code subagent." },
+    .{ "subagent.fix", "subagent.fix{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a fix subagent." },
+    .{ "subagent.investigate", "subagent.investigate{task:string, query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts an investigate subagent." },
+    .{ "subagent.design", "subagent.design{task:string, query?:table | query_skip?:string, " ++
+        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
+        "text}: starts a design subagent." },
+    .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a docs subagent." },
+    .{ "subagent.review", "subagent.review{task:string, of:string, query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a reviewer subagent for `of`." },
+    .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
+        "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
+        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
+        "text}: starts an evaluation reviewer for `of`." },
+    .{ "subagent.integrate", "subagent.integrate{task:string, accept?:string[], " ++
+        "of?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, worktree?:boolean, group?:string, " ++
+        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts " ++
+        "an integrate subagent (workflow verb alias for kind=\"integrate\")." },
+    .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
+        "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
+        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a read-only summarize subagent." },
+    .{ "subagent.specialist", "subagent.specialist{name:string, task:string, " ++
+        "specialist?:string, query?:table | query_skip?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts a " ++
+        "named specialist subagent." },
+    .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
+        "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
+        "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
+        "leftovers?:boolean, offset?:integer} -> 2 values: rows, text: lists subagents." },
+    .{ "subagent.msg", "subagent.msg{to?:string (default: your parent), text:string, " ++
+        "call?:boolean, reply?:integer, urgent?:boolean} -> {resumed?:string, text}: " ++
+        "alias for msg{}; to an ended child resumes it with text." },
+    .{ "subagent.cancel", "subagent.cancel{id:string, force?:boolean, reason?:string} -> " ++
+        "{text}: cancels a running subagent." },
     .{ "subagent.status", "subagent.status{id?:string, activity?:boolean, brief?:boolean, " ++
         "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
         "activity=true returns live progress (optional `id`, `minutes`); " ++
@@ -41,10 +102,48 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
         "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
         "starts nothing." },
-    .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
-        "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
-        "ends; the host closes its workflow step when the result validates as pass." },
-    .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
+    .{ "agent.summarize", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+        "read-only summarize subagent on a cheap model." },
+    .{ "agent.orchestrator", "agent.orchestrator{goal:string, accept:string[], " ++
+        "limits?:string, query?:table | query_skip?:string} -> {run:string, text:string}: " ++
+        "main only; starts an orchestrator that owns the goal." },
+    .{ "agent.oracle", "agent.oracle{question:string, handoff?:string, " ++
+        "context?:\"handoff\"|\"full\", model?:string} -> string: a read-only consultant's " ++
+        "answer; blocks until it ends." },
+    .{ "agent.status", "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
+        "subagents; read only, starts nothing." },
+    .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary?:string, text?:string " ++
+        "(alias for summary), checks?:\"from_run\"|({cmd:string, exit:integer}|{n:integer, " ++
+        "pass:boolean, note?:string})[]|table (steps{} result), issues?:string[], " ++
+        "not_checked?:string[], red_green?:string[]|{name:string, package?:string}[] " ++
+        "(test names proven red before the fix and green at HEAD; record a red run by running " ++
+        "tests{} before the fix so the test fails, then after the fix so it passes at HEAD, " ++
+        "or pass red_green_verify=true to verify at merge base and HEAD), " ++
+        "red_green_verify?:boolean, text_changes?:{path:string, before:string, after:string}[], " ++
+        "cause?:string (fix root cause), answer?:string (investigate), " ++
+        "findings?:{path:string, line:integer, claim:string, evidence:string}[], " ++
+        "open_questions?:string[], doc_path?:string (design), slices?:{title:string, " ++
+        "accept:string, files:string[]}[], decisions_needed?:string[], " ++
+        "verdict?:\"approve\"|\"changes\"|\"pass\"|\"fail\", blockers?:string[], " ++
+        "notes?:string[], criteria?:{text:string, verdict:\"pass\"|\"fail\", " ++
+        "evidence:{cmd:string}|{path:string, line:integer}}[], " ++
+        "rework?:{criterion:integer|string, hint:string}[], doing?:string, " ++
+        "done_since?:{item:string, evidence:string}[], next?:string[], cursor?:string} -> " ++
+        "{status:string, summary:string, summary_cut?:boolean, checks:{cmd, exit, origin}[], " ++
+        "issues:string[], not_checked:string[], sha:string, branch:string, base:string, " ++
+        "ahead:integer, dirty:boolean, no_changes:boolean, at:integer, line:string, " ++
+        "red_green:{test, verdict, how, detail}[], kind:string, result:table}: your own work " ++
+        "ends; the host closes its workflow step when the result validates as pass.\n" ++
+        "Examples:\n" ++
+        "  -- code pass: done{status=\"pass\", summary=\"added X\", " ++
+        "checks={{cmd=\"zig build check -Dui=none\", exit=0}}}\n" ++
+        "  -- fix pass: done{status=\"pass\", summary=\"fixed off-by-one\", " ++
+        "cause=\"loop ended at len-1\", red_green={\"parse handles empty\"}, " ++
+        "checks=\"from_run\"}\n" ++
+        "  -- issues: done{status=\"issues\", summary=\"server fixed; gui unchecked\", " ++
+        "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
+    .{ "deliver", "deliver{verb?:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
         "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
         "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
         "inline stage and records the validated result; for a workflow stage it returns the " ++
@@ -359,6 +458,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "deliver{}, which returns the next brief or the end." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
+    .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
+        "{run:string, text:string}: patches a failed or paused workflow's Lua code and " ++
+        "resumes it from its journal." },
     .{ "text", "text(v) -> nothing: adds v to the script's output (a string as it is; a table as " ++
         "JSON, an array of like objects as a TOON table, or its text when it has one). One " ++
         "call per value: text(a); text(b), or text(a..b)." },
@@ -440,6 +542,8 @@ pub const Variant = struct {
     fields: []const []const u8,
     /// Null means the required fields are not known.
     required: ?[]const []const u8,
+    /// Optional per-field type/shape descriptions matching `fields` in declaration order.
+    types: []const []const u8 = &.{},
 };
 
 pub const Arguments = struct {
@@ -485,17 +589,50 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
                 "notes",        "criteria", "rework",
             },
-            .required = &.{"verb"},
+            .required = &.{},
         },
     } } },
     .{ "done", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "status", "summary",     "text",      "checks",
-                "issues", "not_checked", "red_green", "red_green_verify",
-                "doing",  "done_since",  "next",      "cursor",
+                "status",         "summary",     "text",       "checks",
+                "issues",         "not_checked", "red_green",  "red_green_verify",
+                "text_changes",   "cause",       "answer",     "findings",
+                "open_questions", "doc_path",    "slices",     "decisions_needed",
+                "verdict",        "blockers",    "notes",      "criteria",
+                "rework",         "doing",       "done_since", "next",
+                "cursor",
             },
             .required = &.{"status"},
+            .types = &.{
+                "\"pass\"|\"issues\"|\"blocked\"",
+                "string",
+                "string (alias for summary)",
+                "\"from_run\"|({cmd:string, exit:integer}|" ++
+                    "{n:integer, pass:boolean, note?:string})[]|table",
+                "string[]",
+                "string[]",
+                "string[]|{name:string, package?:string}[]",
+                "boolean",
+                "{path:string, before:string, after:string}[]",
+                "string",
+                "string",
+                "{path:string, line:integer, claim:string, evidence:string}[]",
+                "string[]",
+                "string",
+                "{title:string, accept:string, files:string[]}[]",
+                "string[]",
+                "\"approve\"|\"changes\"|\"pass\"|\"fail\"",
+                "string[]",
+                "string[]",
+                "{text:string, verdict:\"pass\"|\"fail\", " ++
+                    "evidence:{cmd:string}|{path:string, line:integer}}[]",
+                "{criterion:integer|string, hint:string}[]",
+                "string",
+                "{item:string, evidence:string}[]",
+                "string[]",
+                "string",
+            },
         },
     } } },
     .{ "edit", Arguments{ .variants = &.{
@@ -909,6 +1046,25 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\]
     },
     .{
+        "done",
+        "[{\"mode\":\"data\",\"optional\":[\"summary_cut\"]," ++
+            "\"required\":[\"status\",\"summary\"," ++
+            "\"checks\",\"issues\",\"not_checked\",\"sha\",\"branch\",\"base\",\"ahead\"," ++
+            "\"dirty\",\"no_changes\",\"at\",\"line\",\"red_green\",\"kind\",\"result\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\",\"note\":" ++
+            "\"red_green: list of test names string[] or {name, package?}[]; record a red run " ++
+            "by running tests{} before the fix so the test fails, then after the fix so it " ++
+            "passes at HEAD (or pass red_green_verify=true to verify at merge base and HEAD)." ++
+            "\\nExamples:\\n  -- code pass: done{status=\\\"pass\\\", summary=\\\"added X\\\", " ++
+            "checks={{cmd=\\\"zig build check -Dui=none\\\", exit=0}}}\\n" ++
+            "  -- fix pass: done{status=\\\"pass\\\", summary=\\\"fixed off-by-one\\\", " ++
+            "cause=\\\"loop ended at len-1\\\", red_green={\\\"parse handles empty\\\"}, " ++
+            "checks=\\\"from_run\\\"}\\n" ++
+            "  -- issues: done{status=\\\"issues\\\", " ++
+            "summary=\\\"server fixed; gui unchecked\\\", " ++
+            "issues={\\\"gui test not run\\\"}, not_checked={\\\"zig build gui_test\\\"}}\"}]",
+    },
+    .{
         "edit",
         "[{\"mode\":\"data\",\"optional\":[\"ok\",\"files_changed\",\"edits_applied\"," ++
             "\"changed_paths\",\"mode\"],\"required\":[\"text\"],\"shape\":\"table\"," ++
@@ -1077,8 +1233,12 @@ pub const TOOL_RETURNS_JSON =
 pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
 pub const WORKFLOW_GUIDE =
-    "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, of?, " ++
-    "query?, query_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
+    "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
+    "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
+    "sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
+    "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
@@ -1088,8 +1248,8 @@ pub const WORKFLOW_GUIDE =
     "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
     "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-    "subagent.start is a stage brief that you run; deliver{verb=KIND, status, summary, " ++
-    "result} ends it and returns the next one." ++
+    "subagent.<verb> or subagent.start is a stage brief that you run; " ++
+    "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{

@@ -22,6 +22,7 @@ pub const Report = struct { line: []const u8, evidence: []const Evidence };
 pub const Named = struct {
     @"test": []const u8,
     package: []const u8,
+    explicit_package: bool = false,
 };
 
 pub const Names = union(enum) { tests: []const Named, why: []const u8 };
@@ -77,11 +78,12 @@ fn named(input: Value) ?Named {
         else => return null,
     }
     if (test_name.len == 0) return null;
+    const explicit_package = package.len > 0;
     if (package.len == 0) {
         const dot = std.mem.findLast(u8, test_name, ".") orelse 0;
         package = if (dot == 0) test_name else test_name[0..dot];
     }
-    return .{ .@"test" = test_name, .package = package };
+    return .{ .@"test" = test_name, .package = package, .explicit_package = explicit_package };
 }
 
 pub const Kind = enum { tests, headless, check, fmt, step };
@@ -110,6 +112,7 @@ pub const RecordedCheck = struct {
     exit: i64,
     ok: bool,
     ran: bool = true,
+    state: []const u8 = "",
 };
 
 pub const RecordedChecks = struct {
@@ -188,6 +191,7 @@ pub fn recorded_checks(arena: Allocator, records: []const Record) Allocator.Erro
             .exit = record.exit,
             .ok = record.ok,
             .ran = record.ran,
+            .state = record.state,
         };
         if (record.ran) {
             remove_matching(&not_run, record.kind, cmd, record.from_steps);
@@ -305,7 +309,12 @@ fn covered(record: Record, test_name: Named) bool {
         .check, .fmt, .step => return false,
     }
     if (record.names.len > 0) {
-        if (whole(test_name)) return false;
+        if (whole(test_name)) {
+            // A bare test name (e.g. Zig test without a dot) matches an exact recorded filter,
+            // while a package name ("pkg") does not match a single test ("pkg.one").
+            for (record.names) |name| if (std.mem.eql(u8, name, test_name.@"test")) return true;
+            return false;
+        }
         for (record.names) |name| if (matches(name, test_name.@"test")) return true;
         return false;
     }
@@ -316,9 +325,7 @@ fn covered(record: Record, test_name: Named) bool {
 
 fn red(record: Record, test_name: Named) bool {
     if (!covered(record, test_name)) return false;
-    if (!whole(test_name)) {
-        for (record.failed) |failed| if (matches(failed, test_name.@"test")) return true;
-    }
+    for (record.failed) |failed| if (matches(failed, test_name.@"test")) return true;
     return !record.ok and (whole(test_name) or record.names.len > 0);
 }
 
@@ -359,6 +366,118 @@ pub fn history(
         return .{ .stale = try arena.print("{s}; the code changed since", .{detail}) };
     }
     return .{ .missing = if (last_red == null) "no red run recorded" else "a red run recorded, no green run after an edit" };
+}
+
+fn append_unique_named(
+    arena: Allocator,
+    list: *std.ArrayList(Named),
+    raw: []const u8,
+    max: u32,
+) Allocator.Error!void {
+    if (list.items.len >= max) return;
+    const trimmed = std.mem.trim(u8, raw, SPACE);
+    if (trimmed.len == 0) return;
+    if (std.mem.eql(u8, trimmed, "build") or std.mem.eql(u8, trimmed, "tests")) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing.@"test", trimmed)) return;
+    }
+    if (named(.{ .string = trimmed })) |cand| try list.append(arena, cand);
+}
+
+/// Discovers tests with a verified red-before-fix, green-at-HEAD transition in `records`.
+pub fn inferred_tests(
+    arena: Allocator,
+    records: []const Record,
+    now: []const u8,
+    max: u32,
+) Allocator.Error![]const Named {
+    if (now.len == 0 or records.len == 0) return &.{};
+    var candidates: std.ArrayList(Named) = .empty;
+    for (records) |record| {
+        if (!record.ran or record.ok) continue;
+        switch (record.kind) {
+            .tests, .headless => {},
+            .check, .fmt, .step => continue,
+        }
+        if (record.state.len == 0 or std.mem.eql(u8, record.state, now)) continue;
+        for (record.failed) |id| try append_unique_named(arena, &candidates, id, max * 4);
+        if (record.failed.len == 0) {
+            for (record.names) |id| try append_unique_named(arena, &candidates, id, max * 4);
+        }
+    }
+    var verified_list: std.ArrayList(Named) = .empty;
+    for (candidates.items) |cand| {
+        if (verified_list.items.len >= max) break;
+        switch (try history(arena, records, cand, now)) {
+            .verified => try verified_list.append(arena, cand),
+            .stale, .missing => {},
+        }
+    }
+    return verified_list.items;
+}
+
+fn accept_covered(accept_item: []const u8, ran: []const RecordedCheck) bool {
+    const trimmed = std.mem.trim(u8, accept_item, SPACE);
+    if (trimmed.len == 0) return true;
+    for (ran) |item| {
+        if (!item.ok or item.exit != 0) continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, item.cmd, SPACE), trimmed)) return true;
+        if (item.kind == .check and
+            (std.mem.eql(u8, trimmed, "check") or std.mem.eql(u8, trimmed, "zig build check")))
+        {
+            return true;
+        }
+        var all_tokens = true;
+        var token_count: u32 = 0;
+        var toks = std.mem.tokenizeAny(u8, trimmed, SPACE);
+        while (toks.next()) |tok| {
+            token_count += 1;
+            if (std.mem.find(u8, item.cmd, tok) == null) {
+                all_tokens = false;
+                break;
+            }
+        }
+        if (token_count > 0 and all_tokens) return true;
+    }
+    return false;
+}
+
+/// Computes `not_checked` from skipped steps (`recorded.not_run`) and named `accept_items` that
+/// have no passing record in `recorded.ran`.
+pub fn derive_not_checked(
+    arena: Allocator,
+    accept_items: []const []const u8,
+    recorded: RecordedChecks,
+    max: u32,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (recorded.not_run) |item| {
+        if (out.items.len >= max) break;
+        const trimmed = std.mem.trim(u8, item.cmd, SPACE);
+        if (trimmed.len == 0) continue;
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, trimmed)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try out.append(arena, trimmed);
+    }
+    for (accept_items) |raw| {
+        if (out.items.len >= max) break;
+        const trimmed = std.mem.trim(u8, raw, SPACE);
+        if (trimmed.len == 0 or accept_covered(trimmed, recorded.ran)) continue;
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, trimmed)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try out.append(arena, trimmed);
+    }
+    return out.items;
 }
 
 pub fn write_result_line(w: *std.Io.Writer, evidence: []const Evidence) std.Io.Writer.Error!void {
@@ -467,4 +586,86 @@ test "red green: recorded_checks keeps latest executions and excludes non-test s
     try testing.expect(r2.matches_ran("zig build check", 0));
     try testing.expect(r2.matches_ran("zig fmt --check a.zig b.zig", 0));
     try testing.expect(r2.matches_ran("zig build test -Dfilter=one", 0));
+}
+
+test "red green: bare Zig test name recorded red then green verifies in history" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = switch (try names(arena, .{ .string = "done: signature and contract" }, 8)) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const records = [_]Record{
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=done: signature and contract'",
+            .names = &.{"done: signature and contract"},
+            .state = "base1234",
+            .ok = false,
+            .exit = 1,
+            .failed = &.{"codemode.helpers_test.done: signature and contract"},
+        },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=done: signature and contract'",
+            .names = &.{"done: signature and contract"},
+            .state = "head5678",
+            .ok = true,
+            .exit = 0,
+            .passed = 1,
+        },
+    };
+    const h = try history(arena, &records, parsed, "head5678");
+    try testing.expectEqual(std.meta.Tag(History).verified, std.meta.activeTag(h));
+}
+
+test "red green: inferred_tests and derive_not_checked cover red->green and accept" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const records = [_]Record{
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=parser handles empty'",
+            .names = &.{"parser handles empty"},
+            .state = "base1111",
+            .ok = false,
+            .exit = 1,
+            .failed = &.{"parser.parser handles empty"},
+        },
+        .{
+            .kind = .check,
+            .cmd = "zig build check -Dui=none",
+            .state = "head2222",
+            .ok = true,
+            .exit = 0,
+        },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=parser handles empty'",
+            .names = &.{"parser handles empty"},
+            .state = "head2222",
+            .ok = true,
+            .exit = 0,
+            .passed = 1,
+        },
+    };
+    const inferred = try inferred_tests(arena, &records, "head2222", 8);
+    try testing.expectEqual(@as(usize, 1), inferred.len);
+    try testing.expectEqualStrings("parser.parser handles empty", inferred[0].@"test");
+
+    const rec = try recorded_checks(arena, &records);
+    const nc = try derive_not_checked(
+        arena,
+        &.{ "zig build check", "zig build gui_test" },
+        rec,
+        8,
+    );
+    try testing.expectEqual(@as(usize, 1), nc.len);
+    try testing.expectEqualStrings("zig build gui_test", nc[0]);
 }

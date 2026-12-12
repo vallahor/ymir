@@ -181,6 +181,8 @@ pub const DELEGATE =
     "Handoff: local r=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
     "text(subagent.code{task=[=[<goal, scope, check, report>]=]," ++
     "name=\"<2-5 words>\",accept={\"<check>\"},query={{clone=r.qid}}})\n" ++
+    "Multi-step/fan-out: workflow.start{name=\"<saved-or-native>\", args={...}} or " ++
+    "workflow.start{code=[=[...]=], args={...}}.\n" ++
     "No qid: name the target files in the task; query_skip=\"<why>\" only without " ++
     "checkout source. Use pushed mail; wait only when blocked or asked; no polling.";
 pub const TAIL =
@@ -191,8 +193,10 @@ pub const TAIL =
     "subagent.list|status|msg|cancel|wait|handoff|cleanup.\n" ++
     "workflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} " ++
     "ends each stage (signature(\"workflow\")).\n" ++
-    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: ends your work. " ++
-    "deliver{verb,status,summary,checks?,result?}: ends inline stage.\n" ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
+    "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
+    "(verb optional when 1 stage is open; host fills checks, git, not_checked).\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint/rewind act after script.";
@@ -200,14 +204,14 @@ pub const TAIL =
 pub const SUBAGENT_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
-    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: ends your work. " ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
     ++ " checkpoint/rewind act after script.";
 /// The end of the `Helpers (` line for a subagent that must file a report.
-pub const REPORT_HELPER = " Last: " ++
-    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
-    "files your result (a run that changed no files needs no checks).";
+pub const REPORT_HELPER = " Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
+    "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
 
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
@@ -703,6 +707,10 @@ test "orch-flow: codemode description names inline=true and deliver once" {
     try testing.expect(std.mem.find(u8, TAIL, "deliver{") != null);
 }
 
+test "codemode description: DELEGATE names workflow.start{name=" {
+    try testing.expect(std.mem.find(u8, DELEGATE, "workflow.start{name=") != null);
+}
+
 test "codemode description: inline interpreter clause, accept field, and catalog gating" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -769,4 +777,41 @@ test "codemode description: Combos read example shows several files and ranges i
         HEAD_SEARCH,
         "edit{path=p,edits={{lines={10,30},replace=\"...\"},{line=50,after=\"...\"}}}",
     ) != null);
+}
+
+test "codemode description: done{} line shows minimal MUST form in main and subagent" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const want = "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
+        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
+    const want_report = "Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
+        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
+    try testing.expect(std.mem.find(u8, TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, REPORT_HELPER, want_report) != null);
+    try testing.expect(std.mem.findScalar(u8, REPORT_HELPER, '\n') == null);
+
+    const main_text = try build(arena, .{ .form = .main });
+    const sub_text = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, main_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want_report) != null);
+}
+
+test "codemode description: deliver{} line shows minimal MUST form in main TAIL" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const want = "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
+        "(verb optional when 1 stage is open; host fills checks, git, not_checked).";
+    try testing.expect(std.mem.find(u8, TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) == null);
+
+    const main_text = try build(arena, .{ .form = .main });
+    const sub_text = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, main_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want) == null);
 }

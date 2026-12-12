@@ -2383,7 +2383,7 @@ test "S8 C11: default config nudges once with deliver_hint then fails EndCause.n
     try testing.expect(std.mem.find(
         u8,
         s.actor.get(w).resume_text,
-        @import("result.zig").deliver_hint(.fix),
+        @import("result.zig").done_hint(.fix),
     ) != null);
     {
         const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);

@@ -729,6 +729,50 @@ pub const ExecMode = enum {
     pub const jsonParse = RowTagParser(ExecMode, .subagents).parse;
 };
 
+/// Closed supervision policy governing member failure handling in fan-out strategies.
+pub const GroupPolicy = enum {
+    none,
+    one_for_all,
+    rest_for_one,
+};
+
+/// Built-in native workflows implemented directly in Zig.
+pub const NativeWorkflow = enum {
+    plain,
+    solo,
+    lane,
+    lane_merge,
+    review,
+    review_panel,
+    finding,
+    finding_fan,
+    design,
+    docs,
+    integrate,
+
+    pub fn parse(name: []const u8) ?NativeWorkflow {
+        return std.meta.stringToEnum(NativeWorkflow, name);
+    }
+
+    /// Returns the closed supervision `GroupPolicy` for this workflow.
+    pub fn group_policy(self: NativeWorkflow) GroupPolicy {
+        return switch (self) {
+            .review_panel => .one_for_all,
+            .finding_fan => .rest_for_one,
+            .plain,
+            .solo,
+            .lane,
+            .lane_merge,
+            .review,
+            .finding,
+            .design,
+            .docs,
+            .integrate,
+            => .none,
+        };
+    }
+};
+
 /// Subagent roles that a subagent start call can express.
 pub const SubagentRole = enum {
     subagent,
@@ -1088,6 +1132,8 @@ pub const Run = struct {
     of_tip: []const u8 = "",
     /// Host-recorded summarize facts (`SummarizeFacts` as JSON); empty: none.
     summarize_facts: []const u8 = "",
+    /// Named acceptance checks passed at start (`accept={...}` as JSON string array); empty: none.
+    accept_checks: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
@@ -1109,10 +1155,14 @@ pub const Run = struct {
     workflow_code: []const u8 = "",
     /// Durable workflow source path (empty for inline code).
     workflow_path: []const u8 = "",
+    /// Owning workflow run id when started by or under a workflow; empty otherwise.
+    workflow_id: []const u8 = "",
     /// Stable workflow reference name, unique among live workflows of a project.
     workflow_name: []const u8 = "",
     /// Durable workflow arguments as JSON (empty: none).
     workflow_args: []const u8 = "",
+    /// Built-in native Zig workflow (`null` for Lua workflows and non-workflow runs).
+    native_workflow: ?NativeWorkflow = null,
     /// Execution mode for a workflow run (`role == .workflow`).
     exec_mode: ExecMode = .subagents,
     /// Active yielded inline stage journal sequence number (`null` when none).

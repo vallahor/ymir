@@ -623,6 +623,26 @@ fn encode_input(ev: *Eval, args: []const Value) LuaError![]const u8 {
     return try ev.arena.dupe(u8, encoded);
 }
 
+fn encode_start_input(
+    ev: *Eval,
+    tbl: lua_value.TableId,
+    preset_kind: ?run_module.TaskKind,
+) LuaError![]const u8 {
+    if (preset_kind) |pk| {
+        const copy = try lua_value.new_table(&ev.o, ev.arena, 0, .object);
+        var it: lua_json.Entries = .{};
+        while (it.next(&ev.o, tbl)) |entry| {
+            try lua_value.raw_set(&ev.o, ev.arena, copy, entry.k, entry.v);
+        }
+        const kind_val = try lua_value.str_copy(&ev.o, ev.arena, @tagName(pk));
+        try lua_value.raw_set_str(&ev.o, ev.arena, copy, "kind", kind_val);
+        const copy_args = [_]Value{lua_value.table_value(copy)};
+        return encode_input(ev, &copy_args);
+    }
+    const raw_args = [_]Value{lua_value.table_value(tbl)};
+    return encode_input(ev, &raw_args);
+}
+
 fn decode_json_value(ev: *Eval, text: []const u8) LuaError!Value {
     const s = try lua_value.str_copy(&ev.o, ev.arena, text);
     return try lua_json.decode(ev, s);
@@ -660,20 +680,59 @@ fn format_side_effect_fail_json(
     }, .{});
 }
 
-fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
+fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]const Value {
     const rt = get_rt(ev);
-    const tbl = try lua_lib.check_table(ev, args, 0, "subagent.start");
-    const task = field_str(ev, tbl, "task");
-    if (task.len == 0) return lua_eval.throw(ev, "subagent.start: task is required");
-
-    const kind_str = field_str(ev, tbl, "kind");
-    const kind: run_module.TaskKind = if (kind_str.len == 0)
-        .code
+    const ni = ev.o.native_index(@backingInt(f));
+    const vals = ev.o.natives.items(.vals)[ni];
+    const preset_kind: ?run_module.TaskKind = if (vals.len == 1 and vals[0].kind == .int)
+        std.enums.fromInt(run_module.TaskKind, vals[0].u.i).?
     else
-        run_module.TaskKind.parse(kind_str) catch {
-            const msg = try ev.arena.print("subagent.start: unknown kind '{s}'", .{kind_str});
-            return lua_eval.throw(ev, msg);
-        };
+        null;
+    const fn_name = if (preset_kind) |pk|
+        try ev.arena.print("subagent.{s}", .{@tagName(pk)})
+    else
+        "subagent.start";
+
+    const tbl = try lua_lib.check_table(ev, args, 0, fn_name);
+    const task = field_str(ev, tbl, "task");
+    if (task.len == 0) {
+        const msg = try ev.arena.print("{s}: task is required", .{fn_name});
+        return lua_eval.throw(ev, msg);
+    }
+
+    const kind: run_module.TaskKind = if (preset_kind) |pk| blk: {
+        const kind_val = lua_value.raw_get_str(&ev.o, tbl, "kind");
+        if (kind_val.kind != .nil) {
+            if (kind_val.kind != .string) {
+                const msg = try ev.arena.print(
+                    "{s}: conflicting kind (expected '{s}')",
+                    .{ fn_name, @tagName(pk) },
+                );
+                return lua_eval.throw(ev, msg);
+            }
+            const given = lua_value.as_str(&ev.o, kind_val);
+            if (given.len > 0) {
+                const parsed = run_module.TaskKind.parse(given) catch null;
+                if (parsed == null or parsed.? != pk) {
+                    const msg = try ev.arena.print(
+                        "{s}: conflicting kind '{s}' (expected '{s}')",
+                        .{ fn_name, given, @tagName(pk) },
+                    );
+                    return lua_eval.throw(ev, msg);
+                }
+            }
+        }
+        break :blk pk;
+    } else blk: {
+        const kind_str = field_str(ev, tbl, "kind");
+        break :blk if (kind_str.len == 0)
+            .code
+        else
+            run_module.TaskKind.parse(kind_str) catch {
+                const msg = try ev.arena.print("subagent.start: unknown kind '{s}'", .{kind_str});
+                return lua_eval.throw(ev, msg);
+            };
+    };
 
     rt.stage_index += 1;
     const stage_index = rt.stage_index;
@@ -683,7 +742,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
     const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
     const is_inline = rt.is_inline_mode() and !force_subagent;
 
-    const input_json = try encode_input(ev, args);
+    const input_json = try encode_start_input(ev, tbl, preset_kind);
     const step_choice = try rt.next_step_with_policy(ev, .start, input_json, step_safe);
 
     const StartStep = struct { journal.StepRef, u32, []const u8, bool };
@@ -797,7 +856,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         }, rt.opts.now_ms) catch |end_err| {
             std.log.warn("workflow: journal_end on start failure failed: {t}", .{end_err});
         };
-        return lua_eval.throw(ev, try ev.arena.print("subagent.start failed: {t}", .{err}));
+        return lua_eval.throw(ev, try ev.arena.print("{s} failed: {t}", .{ fn_name, err }));
     };
     const started_id = switch (start_res) {
         .ok => |id| id,
@@ -1384,9 +1443,19 @@ fn setup_env(ev: *Eval) LuaError!void {
         try lua_value.raw_set_str(&ev.o, ev.arena, g, "args", lua_value.table_value(empty));
     }
 
-    // subagent table
+    // subagent table: start plus one verb alias per TaskKind
     const subagent = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
     try lua_lib.set_fn(ev, subagent, "start", binding_subagent_start);
+    for (std.enums.values(run_module.TaskKind)) |tk| {
+        const verb_name = @tagName(tk);
+        const fn_name = try ev.arena.print("subagent.{s}", .{verb_name});
+        const func = try lua_lib.builtin(ev, fn_name, binding_subagent_start);
+        const ni = ev.o.native_index(@backingInt(func.u.func));
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = lua_value.int_value(@backingInt(tk));
+        ev.o.natives.items(.vals)[ni] = vals;
+        try lua_value.raw_set_str(&ev.o, ev.arena, subagent, verb_name, func);
+    }
     try lua_value.raw_set_str(&ev.o, ev.arena, g, "subagent", lua_value.table_value(subagent));
 
     // wait, sleep, and decide globals

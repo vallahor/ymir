@@ -24,6 +24,7 @@ const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const db_read = @import("db_read.zig");
 const run_module = @import("../subagent/run.zig");
+const strategy_module = @import("../subagent/strategy.zig");
 const route = @import("../subagent/route.zig");
 const retained_tree = @import("../subagent/retained_tree.zig");
 const planner = @import("../subagent/planner.zig");
@@ -47,6 +48,7 @@ const Status = @import("../subagent/status.zig");
 const limits_module = @import("../subagent/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../subagent/housekeeping.zig");
+const Guide = @import("../agent/guide.zig");
 const lane_report_module = @import("../subagent/lane_report.zig");
 const subagent_query = @import("../subagent/query.zig");
 const query_session = @import("query_session.zig");
@@ -88,6 +90,8 @@ bell: Bell,
 bell_registered: bool = false,
 reply_timeout_ms: i64,
 root: []const u8,
+/// The user's home directory, where `~/.ymir/workflows/` lives; empty: none.
+home: []const u8 = "",
 session_db: []const u8,
 coordinator: Coordinator,
 coord: Coordinator.CoordCatalog = undefined,
@@ -129,6 +133,8 @@ saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
 /// Caller's policy gate for file reads (workflow.run path=), plus workspace confinement.
 policy_gate: ?*PolicyGate = null,
+/// Optional live settings stack (session > project > global) for strategy resolution and routes.
+settings_stack: ?*const settings_layers.Stack = null,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -145,6 +151,8 @@ pub const Options = struct {
     ymir_db: ?[:0]const u8 = null,
     /// The project root, where a run's folder is made (consult `context=full`).
     root: []const u8 = "",
+    /// The user's home directory, where `~/.ymir/workflows/` lives; empty: none.
+    home: []const u8 = "",
     /// The caller's session.db: its context for a consult with `context=full`; empty: none.
     session_db: []const u8 = "",
     /// Global settings file path for cross-session lock checks; null: none.
@@ -154,6 +162,8 @@ pub const Options = struct {
     /// Register a bell row in project.db so the host scheduler can wake this runner.
     /// False in standalone `--run`, where there is no host and `bell` must stay empty for claims.
     register_bell: bool = true,
+    /// Optional live settings stack for strategy resolution and subagent routes.
+    settings_stack: ?*const settings_layers.Stack = null,
 };
 
 pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
@@ -201,8 +211,10 @@ pub fn open(
         .bell_registered = options.register_bell,
         .reply_timeout_ms = options.reply_timeout_ms,
         .root = options.root,
+        .home = options.home,
         .session_db = options.session_db,
         .handoff_on_resume = options.handoff_on_resume,
+        .settings_stack = options.settings_stack,
         .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
         .query_state = .init(gpa),
         .coordinator = .{
@@ -433,6 +445,189 @@ fn helper_call(
     return owner_helper_call(context, arena, helper, args_json, stop, null);
 }
 
+pub const WorkflowTier = enum {
+    project_lua,
+    user_lua,
+    native,
+};
+
+pub const CoordRefusalKind = enum {
+    role_gate,
+    live_children,
+    no_checks,
+    bad_value,
+    missing_field,
+    not_found,
+    policy,
+    other,
+};
+
+pub const AutofillField = enum {
+    verb,
+    checks,
+    cause,
+    answer,
+    doc_path,
+    verdict,
+    cursor,
+};
+
+fn telemetry_run_id(coordination: *const Coordination) []const u8 {
+    const caller = coordination.coordinator.caller;
+    return if (caller.id.len > 0) caller.id else caller.session;
+}
+
+fn record_event(
+    coordination: *Coordination,
+    kind: db_module.EventKind,
+    text: []const u8,
+) void {
+    const run_id = coordination.telemetry_run_id();
+    db_module.event_add(
+        coordination.db,
+        coordination.clock.wall_ms(),
+        run_id,
+        kind,
+        text,
+    ) catch |err| std.log.warn(
+        "coordination: {s} event for {s} was not written: {t}",
+        .{ @tagName(kind), run_id, err },
+    );
+}
+
+pub fn record_route_guide(coordination: *Coordination, kind: Guide.Kind) void {
+    var buf: [96]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &buf,
+        "{{\"kind\":\"{s}\"}}",
+        .{@tagName(kind)},
+    ) catch return;
+    coordination.record_event(.route_guide_fired, text);
+}
+
+fn record_workflow_resolved(
+    coordination: *Coordination,
+    arena: Allocator,
+    tier: WorkflowTier,
+    workflow_name: []const u8,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tier = @tagName(tier),
+        .workflow = workflow_name,
+    }, .{}) catch return;
+    coordination.record_event(.workflow_resolved, text);
+}
+
+fn record_coord_refusal(
+    coordination: *Coordination,
+    arena: Allocator,
+    tool: []const u8,
+    kind: CoordRefusalKind,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = tool,
+        .kind = @tagName(kind),
+    }, .{}) catch return;
+    coordination.record_event(.coord_refusal, text);
+}
+
+fn record_autofill_applied(
+    coordination: *Coordination,
+    arena: Allocator,
+    tool: []const u8,
+    fields: std.EnumSet(AutofillField),
+) void {
+    if (fields.count() == 0) return;
+    var names: [std.enums.values(AutofillField).len][]const u8 = undefined;
+    var count: usize = 0;
+    for (std.enums.values(AutofillField)) |field| {
+        if (fields.contains(field)) {
+            names[count] = @tagName(field);
+            count += 1;
+        }
+    }
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = tool,
+        .fields = names[0..count],
+    }, .{}) catch return;
+    coordination.record_event(.autofill_applied, text);
+}
+
+fn record_status_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    target_id: []const u8,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = "subagent.status",
+        .target = target_id,
+    }, .{}) catch return;
+    coordination.record_event(.status, text);
+}
+
+fn classify_refusal_kind(text: []const u8) CoordRefusalKind {
+    if (std.ascii.findIgnoreCase(text, "still run") != null) return .live_children;
+    if (std.ascii.findIgnoreCase(text, "invalid") != null or
+        std.ascii.findIgnoreCase(text, "must be") != null or
+        std.ascii.findIgnoreCase(text, "not one of") != null)
+    {
+        return .bad_value;
+    }
+    if (std.ascii.findIgnoreCase(text, "checks") != null) return .no_checks;
+    if (std.ascii.findIgnoreCase(text, "not found") != null or
+        std.ascii.findIgnoreCase(text, "no subagent") != null or
+        std.ascii.findIgnoreCase(text, "no open inline stage") != null)
+    {
+        return .not_found;
+    }
+    if (std.ascii.findIgnoreCase(text, "policy") != null or
+        std.ascii.findIgnoreCase(text, "denied") != null)
+    {
+        return .policy;
+    }
+    if (std.ascii.findIgnoreCase(text, "only ") != null or
+        std.ascii.findIgnoreCase(text, "may not") != null or
+        std.ascii.findIgnoreCase(text, "cannot ") != null)
+    {
+        return .role_gate;
+    }
+    if (std.ascii.findIgnoreCase(text, "required") != null or
+        std.ascii.findIgnoreCase(text, "needs ") != null or
+        std.ascii.findIgnoreCase(text, "missing") != null)
+    {
+        return .missing_field;
+    }
+    return .other;
+}
+
+fn workflow_tool_name(arena: Allocator, args_json: []const u8) []const u8 {
+    const parsed = std.json.parseFromSliceLeaky(
+        struct { action: []const u8 = "" },
+        arena,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return "workflow";
+    const action = std.meta.stringToEnum(WorkflowAction, parsed.action) orelse return "workflow";
+    return switch (action) {
+        .start => "workflow.start",
+        .run => "workflow.run",
+        .@"resume" => "workflow.resume",
+        .patch => "workflow.patch",
+    };
+}
+
+fn subagent_manage_tool_name(helper: helpers_module.Helper) []const u8 {
+    return switch (helper) {
+        .subagent_list => "subagent.list",
+        .subagent_status => "subagent.status",
+        .subagent_cancel => "subagent.cancel",
+        .subagent_wait => "subagent.wait",
+        .subagent_handoff => "subagent.handoff",
+        .subagent_cleanup => "subagent.cleanup",
+        else => "subagent",
+    };
+}
+
 fn owner_helper_call(
     context: *anyopaque,
     arena: Allocator,
@@ -456,14 +651,22 @@ fn owner_helper_call(
         .subagent_handoff,
         .subagent_cleanup,
         => manage: {
+            const tool_name = subagent_manage_tool_name(helper);
             coordination.coordinator.may_call(arena, .subagent_manage) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.Refused => break :manage .{
-                    .text = coordination.coordinator.last_refusal,
-                    .failed = true,
+                error.Refused => {
+                    coordination.record_coord_refusal(
+                        arena,
+                        tool_name,
+                        classify_refusal_kind(coordination.coordinator.last_refusal),
+                    );
+                    break :manage .{
+                        .text = coordination.coordinator.last_refusal,
+                        .failed = true,
+                    };
                 },
             };
-            break :manage switch (helper) {
+            const manage_res = try switch (helper) {
                 .subagent_list => coordination.subagent_facts(
                     arena,
                     .subagent_list,
@@ -477,6 +680,14 @@ fn owner_helper_call(
                 .subagent_cleanup => coordination.subagent_cleanup(arena, args_json),
                 else => unreachable,
             };
+            if (manage_res.failed) {
+                coordination.record_coord_refusal(
+                    arena,
+                    tool_name,
+                    classify_refusal_kind(manage_res.text),
+                );
+            }
+            break :manage manage_res;
         },
         .decision => coordination.plan_action(arena, helper, args_json),
         .plan => coordination.plan(arena, args_json),
@@ -1462,14 +1673,34 @@ fn run_facts(
     };
 }
 
+fn route_table_has_any(table: strategy_module.RouteTable) bool {
+    for (std.enums.values(strategy_module.RouteRole)) |role| {
+        if (table.get(role).len > 0) return true;
+    }
+    return false;
+}
+
+fn format_strategy_line(
+    arena: Allocator,
+    resolved: strategy_module.Resolved,
+) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    strategy_module.format_line(&out.writer, resolved) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 /// subagent.*{...}: routes through `Coordinator.subagent_start` (preserving `role` and
-/// `specialist` validation and `of=` checks).
+/// `specialist` validation and `of=` checks). When `strategy=` is given or a project/session
+/// `strategy_trial`, `strategies` mapping for the resolved kind, or `strategy_skill` is
+/// configured, resolves via `strategy.resolve()` and dispatches baked/custom workflows through
+/// the workflow path (keeping baked `.plain` direct).
 fn subagent(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
+    var strategy_line: []const u8 = "";
     const parsed_opt = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -1490,7 +1721,225 @@ fn subagent(
             if (step_num != 0) {
                 coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
-            if (obj.swapRemove("plan")) {
+            var modified = obj.swapRemove("plan");
+
+            const explicit_raw: ?[]const u8 = if (obj.get("strategy")) |sv| switch (sv) {
+                .null => null,
+                .string => |s| if (s.len > 0) s else return .{
+                    .text = "subagent: strategy must be a non-empty string",
+                    .failed = true,
+                },
+                else => return .{
+                    .text = "subagent: strategy must be a non-empty string",
+                    .failed = true,
+                },
+            } else null;
+            if (obj.swapRemove("strategy")) modified = true;
+
+            var session_strategies = strategy_module.empty_kind_map();
+            var project_strategies = strategy_module.empty_kind_map();
+            var session_skill: ?[]const u8 = null;
+            var project_skill: ?[]const u8 = null;
+            var project_trials = strategy_module.empty_trial_map();
+            var routes_table: strategy_module.RouteTable = .empty;
+            if (coordination.settings_stack) |stack| {
+                session_strategies = try settings_layers.strategies_of_layer(
+                    arena,
+                    stack,
+                    .session,
+                );
+                project_strategies = try settings_layers.strategies_of_layer(
+                    arena,
+                    stack,
+                    .project,
+                );
+                session_skill = try settings_layers.strategy_skill_of_layer(
+                    arena,
+                    stack,
+                    .session,
+                );
+                project_skill = try settings_layers.strategy_skill_of_layer(
+                    arena,
+                    stack,
+                    .project,
+                );
+                project_trials = try settings_layers.strategy_trial_of_layer(
+                    arena,
+                    stack,
+                    .project,
+                );
+                routes_table = try settings_layers.subagent_routes_table(arena, stack);
+            }
+
+            if (explicit_raw != null or coordination.settings_stack != null) {
+                const kind: run_module.TaskKind = blk: {
+                    if (obj.get("kind")) |kv| switch (kv) {
+                        .null => {},
+                        .string => |s| break :blk run_module.TaskKind.parse(s) catch
+                            return .{ .text = Coordinator.KIND_ERROR, .failed = true },
+                        else => return .{ .text = Coordinator.KIND_ERROR, .failed = true },
+                    };
+                    const has_of = if (obj.get("of")) |ov|
+                        ov == .string and ov.string.len > 0
+                    else
+                        false;
+                    break :blk if (has_of) .review else .code;
+                };
+                const has_kind_strategy = project_trials.get(kind) != null or
+                    session_strategies.get(kind) != null or
+                    project_strategies.get(kind) != null or
+                    (session_skill != null and session_skill.?.len > 0) or
+                    (project_skill != null and project_skill.?.len > 0);
+                if (explicit_raw != null or has_kind_strategy) {
+                    const explicit_ref: ?strategy_module.StrategyRef = if (explicit_raw) |raw|
+                        strategy_module.StrategyRef.parse(raw) catch return .{
+                            .text = try arena.print(
+                                "subagent: invalid strategy reference \"{s}\"",
+                                .{raw},
+                            ),
+                            .failed = true,
+                        }
+                    else
+                        null;
+
+                    const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+                        coordination.coordinator.caller.cwd
+                    else
+                        coordination.root;
+                    const project_lua = try project_workflows.list_project_workflows(
+                        arena,
+                        coordination.io,
+                        workspace,
+                    );
+                    const user_lua: []const []const u8 = if (coordination.home.len > 0)
+                        try project_workflows.list_project_workflows(
+                            arena,
+                            coordination.io,
+                            coordination.home,
+                        )
+                    else
+                        &.{};
+
+                    const resolution = strategy_module.resolve(arena, .{
+                        .kind = kind,
+                        .explicit = explicit_ref,
+                        .session_strategies = session_strategies,
+                        .project_strategies = project_strategies,
+                        .session_strategy_skill = session_skill,
+                        .project_strategy_skill = project_skill,
+                        .project_trials = project_trials,
+                        .trial_db = coordination.db,
+                        .project_id = workspace,
+                        .catalog = .{ .project = project_lua, .plugin = user_lua },
+                    }) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return .{
+                            .text = try arena.print(
+                                "subagent: strategy resolve failed: {t}",
+                                .{err},
+                            ),
+                            .failed = true,
+                        },
+                    };
+                    switch (resolution) {
+                        .unknown_strategy => |u| return .{
+                            .text = try arena.print(
+                                "subagent: unknown strategy \"{s}\" for kind {t} " ++
+                                    "(from {s}; searched {s})",
+                                .{ u.name, u.kind, u.source.label(), u.lookup_order },
+                            ),
+                            .failed = true,
+                        },
+                        .needs_skill => |ns| {
+                            const text = if (ns.body.len > 0)
+                                try arena.print("{s}\n{s}", .{ ns.message, ns.body })
+                            else
+                                ns.message;
+                            return .{ .text = text, .failed = true };
+                        },
+                        .resolved => |res| {
+                            strategy_line = try format_strategy_line(arena, res);
+                            const is_plain_direct = res.tier == .baked and switch (res.ref) {
+                                .baked => |b| b == .plain,
+                                .named, .file => false,
+                            };
+                            if (!is_plain_direct) {
+                                if (route_table_has_any(routes_table) and
+                                    !obj.contains("route_table") and
+                                    !obj.contains("subagent_routes"))
+                                {
+                                    const routes_json = try strategy_module.format_routes_json(
+                                        arena,
+                                        routes_table,
+                                    );
+                                    const routes_val = std.json.parseFromSliceLeaky(
+                                        std.json.Value,
+                                        arena,
+                                        routes_json,
+                                        .{},
+                                    ) catch |err| switch (err) {
+                                        error.OutOfMemory => return error.OutOfMemory,
+                                        else => unreachable,
+                                    };
+                                    try obj.put(arena, "route_table", routes_val);
+                                }
+                                if (!obj.contains("kind")) {
+                                    try obj.put(arena, "kind", .{ .string = @tagName(kind) });
+                                }
+                                var wf_payload: std.json.ObjectMap = .empty;
+                                try wf_payload.put(arena, "action", .{ .string = "start" });
+                                switch (res.ref) {
+                                    .file => |p| try wf_payload.put(
+                                        arena,
+                                        "path",
+                                        .{ .string = p },
+                                    ),
+                                    .baked, .named => try wf_payload.put(
+                                        arena,
+                                        "name",
+                                        .{ .string = res.ref.name() },
+                                    ),
+                                }
+                                const wf_alias: []const u8 = if (obj.get("name")) |nv| switch (nv) {
+                                    .string => |s| s,
+                                    else => "",
+                                } else "";
+                                try wf_payload.put(arena, "workflow_name", .{ .string = wf_alias });
+                                try wf_payload.put(arena, "args", .{ .object = obj });
+                                const wf_json = try std.json.Stringify.valueAlloc(
+                                    arena,
+                                    std.json.Value{ .object = wf_payload },
+                                    .{},
+                                );
+                                const wf_res = try workflow_call(coordination, arena, wf_json);
+                                if (wf_res.failed) return wf_res;
+                                const combined = try arena.print(
+                                    "{s}\n{s}",
+                                    .{ strategy_line, wf_res.text },
+                                );
+                                const started = try read_details(
+                                    Started,
+                                    arena,
+                                    wf_res.details_json,
+                                ) orelse return .{
+                                    .text = combined,
+                                    .details_json = wf_res.details_json,
+                                };
+                                const updated: catalog_module.Result = .{
+                                    .text = combined,
+                                    .details_json = wf_res.details_json,
+                                };
+                                return with_text(arena, updated, .{ .started = .{
+                                    .run = started.run,
+                                    .text = combined,
+                                } });
+                            }
+                        },
+                    }
+                }
+            }
+
+            if (modified) {
                 forwarded = try std.json.Stringify.valueAlloc(
                     arena,
                     std.json.Value{ .object = obj },
@@ -1501,9 +1950,27 @@ fn subagent(
     }
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .subagent, forwarded);
-    if (result.failed) return result;
-    const started = try read_details(Started, arena, result.details_json) orelse return result;
-    return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
+    if (result.failed) {
+        coordination.record_coord_refusal(
+            arena,
+            "subagent",
+            classify_refusal_kind(result.text),
+        );
+        return result;
+    }
+    const receipt = if (strategy_line.len > 0)
+        try arena.print("{s}\n{s}", .{ strategy_line, result.text })
+    else
+        result.text;
+    const started = try read_details(Started, arena, result.details_json) orelse return .{
+        .text = receipt,
+        .details_json = result.details_json,
+    };
+    const updated: catalog_module.Result = .{
+        .text = receipt,
+        .details_json = result.details_json,
+    };
+    return with_text(arena, updated, .{ .started = .{ .run = started.run, .text = receipt } });
 }
 
 fn native_agent_status(
@@ -1524,6 +1991,7 @@ fn agent_call(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
+    var is_orchestrator = false;
     const parsed_opt = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -1546,7 +2014,8 @@ fn agent_call(
                 else => "",
             } else "";
             const action = subagent_module.AgentAction.parse(action_str) catch null;
-            const is_subagent_start = action == .summarize or action == .orchestrator;
+            is_orchestrator = action == .orchestrator;
+            const is_subagent_start = action == .summarize or is_orchestrator;
             if (step_num != 0 and is_subagent_start) {
                 coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
@@ -1565,7 +2034,16 @@ fn agent_call(
     defer coordination.coordinator.stop = before;
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .agent, forwarded);
-    if (result.failed) return result;
+    if (result.failed) {
+        if (is_orchestrator) {
+            coordination.record_coord_refusal(
+                arena,
+                "agent.orchestrator",
+                classify_refusal_kind(result.text),
+            );
+        }
+        return result;
+    }
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{
         .started = .{ .run = started.run, .text = result.text },
@@ -4643,23 +5121,33 @@ fn subagent_status(
         .{},
     );
     if (args.activity) {
-        return coordination.read_status_look(arena, .activity, .{
+        const act_res = coordination.read_status_look(arena, .activity, .{
             .id = args.id,
             .minutes = args.minutes,
         }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => .{ .text = "subagent.status: project.db cannot be opened", .failed = true },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = "subagent.status: project.db cannot be opened",
+                .failed = true,
+            },
         };
+        if (!act_res.failed) coordination.record_status_call(arena, args.id);
+        return act_res;
     }
     if (args.brief) {
         if (args.id.len == 0) return refused(arena, "subagent.status: brief=true requires id", .{});
-        return coordination.read_status_look(arena, .brief, .{
+        const brief_res = coordination.read_status_look(arena, .brief, .{
             .id = args.id,
             .minutes = 0,
         }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => .{ .text = "subagent.status: project.db cannot be opened", .failed = true },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = "subagent.status: project.db cannot be opened",
+                .failed = true,
+            },
         };
+        if (!brief_res.failed) coordination.record_status_call(arena, args.id);
+        return brief_res;
     }
     if (args.id.len == 0) return refused(
         arena,
@@ -4684,6 +5172,7 @@ fn subagent_status(
         (if (run.state == .sleeping and run.wait_kind == .paused) run.pause_cause else null)
     else
         null;
+    coordination.record_status_call(arena, found.id);
     return with_text(arena, .{ .text = shown.text }, .{ .status = .{
         .text = shown.text,
         .pause_cause = pause_cause,
@@ -5595,7 +6084,7 @@ fn is_child(coordination: *Coordination, id: []const u8) !bool {
 }
 
 /// The whole form of done{}, at the end of each refusal of a shape.
-const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+const REPORT_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}," ++
     " not_checked={\"...\"}}";
 /// checks, issues, not_checked: at most this many each.
@@ -5752,6 +6241,36 @@ fn merge_deliver_args(d: DeliverArgs) MergedDeliverArgs {
     return .{ .ok = out };
 }
 
+fn deliver_call_values(args: DeliverArgs) result_module.CallValues {
+    var status = std.mem.trim(u8, args.status, " \t\r\n");
+    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
+    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    if (args.result) |res| if (res == .object) {
+        if (status.len == 0) if (res.object.get("status")) |v| if (v == .string) {
+            status = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+        if (summary.len == 0) if (res.object.get("summary")) |v| if (v == .string) {
+            summary = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+        if (summary.len == 0) if (res.object.get("text")) |v| if (v == .string) {
+            summary = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+    };
+    return .{ .status = status, .summary = summary };
+}
+
+fn refusal_form(
+    arena: Allocator,
+    verb: result_module.ReportVerb,
+    task_kind: run_module.TaskKind,
+    values: result_module.CallValues,
+) Allocator.Error![]const u8 {
+    return switch (verb) {
+        .report => REPORT_FORM,
+        .deliver => result_module.call_hint(arena, .deliver, task_kind, values),
+    };
+}
+
 const ValidatedReport = union(enum) {
     ok: struct {
         status: run_module.Report,
@@ -5763,6 +6282,7 @@ const ValidatedReport = union(enum) {
         note: []const u8,
         at_ms: i64,
         data: []const u8,
+        autofilled: std.EnumSet(AutofillField) = .{},
     },
     refused: catalog_module.Result,
 };
@@ -5771,12 +6291,14 @@ const ValidatedReport = union(enum) {
 /// `deliver{}`. Refusals share the same text with `verb.prefix()` (`report{}` or `deliver{}`).
 fn pass_refusal(
     arena: Allocator,
+    verb: result_module.ReportVerb,
     kind: result_module.ResultRefusal,
     detail: []const u8,
     task_kind: run_module.TaskKind,
+    values: result_module.CallValues,
 ) Allocator.Error!catalog_module.Result {
     return .{
-        .text = try result_module.refusal_text(arena, kind, detail, task_kind),
+        .text = try result_module.refusal_text_for(arena, verb, kind, detail, task_kind, values),
         .failed = true,
     };
 }
@@ -5793,10 +6315,8 @@ fn validate_and_build_report(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!ValidatedReport {
     const pfx = verb.prefix();
-    const form = switch (verb) {
-        .report => REPORT_FORM,
-        .deliver => DELIVER_FORM,
-    };
+    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
+    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     const word = std.mem.trim(u8, args.status, " \t\r\n");
     const status = STATUS_WORDS.get(std.ascii.lowerString(
         try arena.alloc(u8, word.len),
@@ -5804,10 +6324,16 @@ fn validate_and_build_report(
     )) orelse return .{ .refused = try refused(
         arena,
         "{s}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
-        .{ pfx, try link_module.quote_alloc(arena, args.status), form },
+        .{
+            pfx,
+            try link_module.quote_alloc(arena, args.status),
+            try refusal_form(arena, verb, task_kind, .{ .summary = summary }),
+        },
     ) };
-    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
-    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    var call_values: result_module.CallValues = .{
+        .status = @tagName(status),
+        .summary = summary,
+    };
     const caller_id = coordination.coordinator.caller.id;
     const raw_records = if (stage) |s|
         red_green.read_since(
@@ -5826,6 +6352,27 @@ fn validate_and_build_report(
             else => &.{},
         };
     const recorded = try red_green.recorded_checks(arena, raw_records);
+    const checkout_for_state: EvidenceCheckout = if (stage) |s|
+        .{ .path = coordination.coordinator.caller.cwd, .base = s.base_head }
+    else
+        try coordination.evidence_checkout(arena);
+    const now_state = try red_green.tree_state(arena, coordination.io, checkout_for_state.path);
+    const accept_items: []const []const u8 = if (stage == null) blk: {
+        const row = (db_module.run_get(coordination.db, arena, caller_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }) orelse break :blk &.{};
+        if (row.accept_checks.len == 0) break :blk &.{};
+        break :blk std.json.parseFromSliceLeaky(
+            []const []const u8,
+            arena,
+            row.accept_checks,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        };
+    } else &.{};
     const ChecksKeyword = enum { from_run };
     const ChecksMode = enum { none, from_run, steps_table, manual };
     var checks_mode: ChecksMode = .none;
@@ -5843,10 +6390,18 @@ fn validate_and_build_report(
             if (recorded.ran.len == 0) {
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .no_checks,
                     "checks=\"from_run\" has no recorded checks in this run; " ++
                         "run steps{} or tests{} first",
                     task_kind,
+                    call_values,
+                ) };
+                if (verb == .deliver) return .{ .refused = try refused(
+                    arena,
+                    "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
+                        "run steps{{}} or tests{{}} first. Form: {s}",
+                    .{ pfx, try refusal_form(arena, verb, task_kind, call_values) },
                 ) };
                 return .{ .refused = try refused(
                     arena,
@@ -5870,11 +6425,14 @@ fn validate_and_build_report(
                     const desc = try problem.describe(arena, refusal);
                     if (status == .pass) return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .bad_value,
                         desc,
                         task_kind,
+                        call_values,
                     ) };
-                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                    const hint = try refusal_form(arena, verb, task_kind, call_values);
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, hint }) };
                 },
             };
             if (status == .pass) {
@@ -5883,14 +6441,17 @@ fn validate_and_build_report(
                         nr.array.items[0].string
                     else
                         "step";
+                    call_values.checks = checks.items;
                     return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .no_checks,
                         try arena.print(
                             "step {s} did not run; fix the earlier failure and run steps{{}} again",
                             .{try link_module.quote_alloc(arena, first)},
                         ),
                         task_kind,
+                        call_values,
                     ) };
                 };
             }
@@ -5908,24 +6469,61 @@ fn validate_and_build_report(
                     const desc = try problem.describe(arena, refusal);
                     if (status == .pass) return .{ .refused = try pass_refusal(
                         arena,
+                        verb,
                         .bad_value,
                         desc,
                         task_kind,
+                        call_values,
                     ) };
-                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                    const hint = try refusal_form(arena, verb, task_kind, call_values);
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, hint }) };
                 },
             };
         }
     }
+    var autofilled: std.EnumSet(AutofillField) = .{};
+    if (args.checks == null and recorded.ran.len > 0 and
+        task_kind != .eval and task_kind != .summarize)
+    {
+        var has_green_test_now = false;
+        if (now_state.len > 0) {
+            for (recorded.ran) |item| {
+                if ((item.kind == .tests or item.kind == .headless) and item.ok and
+                    std.mem.eql(u8, item.state, now_state))
+                {
+                    has_green_test_now = true;
+                    break;
+                }
+            }
+        }
+        for (recorded.ran) |item| {
+            if (checks.items.len >= RESULT_LIST_MAX) break;
+            if (!item.ok and (item.kind == .tests or item.kind == .headless) and
+                now_state.len > 0 and item.state.len > 0 and
+                !std.mem.eql(u8, item.state, now_state) and has_green_test_now)
+            {
+                continue;
+            }
+            try checks.append(arena, .{
+                .cmd = try clip(arena, item.cmd),
+                .exit = item.exit,
+                .origin = .recorded,
+            });
+        }
+        if (checks.items.len > 0) autofilled.insert(.checks);
+    }
+    call_values.checks = checks.items;
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
         return .{ .refused = try pass_refusal(
             arena,
+            verb,
             .no_checks,
             try arena.print(
                 "step {s} did not run; fix the earlier failure and run steps{{}} again",
                 .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
             ),
             task_kind,
+            call_values,
         ) };
     }
     const verify_recorded = verb == .deliver or
@@ -5946,9 +6544,16 @@ fn validate_and_build_report(
                 );
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     detail,
                     task_kind,
+                    call_values,
+                ) };
+                if (verb == .deliver) return .{ .refused = try refused(
+                    arena,
+                    "{s}: {s}. Form: {s}",
+                    .{ pfx, detail, try refusal_form(arena, verb, task_kind, call_values) },
                 ) };
                 return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
             }
@@ -5960,9 +6565,16 @@ fn validate_and_build_report(
             );
             if (status == .pass) return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .bad_value,
                 detail,
                 task_kind,
+                call_values,
+            ) };
+            if (verb == .deliver) return .{ .refused = try refused(
+                arena,
+                "{s}: {s}. Form: {s}",
+                .{ pfx, detail, try refusal_form(arena, verb, task_kind, call_values) },
             ) };
             return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
         }
@@ -5977,12 +6589,21 @@ fn validate_and_build_report(
     );
     const summary_cut = summary.len > RESULT_TEXT_MAX;
     summary = try clip(arena, summary);
-    if (status == .blocked and summary.len == 0) return .{ .refused = try refused(
-        arena,
-        "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
-            "what stops you and what you need.",
-        .{pfx},
-    ) };
+    call_values.summary = summary;
+    if (status == .blocked and summary.len == 0) {
+        if (verb == .deliver) return .{ .refused = try refused(
+            arena,
+            "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
+                "what stops you and what you need. Form: {s}",
+            .{ pfx, try refusal_form(arena, verb, task_kind, call_values) },
+        ) };
+        return .{ .refused = try refused(
+            arena,
+            "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
+                "what stops you and what you need.",
+            .{pfx},
+        ) };
+    }
     var lists: [2][]const []const u8 = undefined;
     for ([_]?std.json.Value{
         args.issues,
@@ -5993,46 +6614,74 @@ fn validate_and_build_report(
             .why => |why| {
                 if (status == .pass) return .{ .refused = try pass_refusal(
                     arena,
+                    verb,
                     .bad_value,
                     why,
                     task_kind,
+                    call_values,
                 ) };
-                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+                const hint = try refusal_form(arena, verb, task_kind, call_values);
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, hint }) };
             },
         }
     }
-    const named = switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
-        .tests => |tests| tests,
-        .why => |why| {
-            if (status == .pass) return .{ .refused = try pass_refusal(
-                arena,
-                .bad_value,
-                why,
-                task_kind,
-            ) };
-            return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
-        },
-    };
+    if (args.not_checked == null and (accept_items.len > 0 or recorded.not_run.len > 0)) {
+        lists[1] = try red_green.derive_not_checked(arena, accept_items, recorded, RESULT_LIST_MAX);
+    }
+    const named = if (args.red_green != null)
+        switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
+            .tests => |tests| tests,
+            .why => |why| {
+                if (status == .pass) return .{ .refused = try pass_refusal(
+                    arena,
+                    verb,
+                    .bad_value,
+                    why,
+                    task_kind,
+                    call_values,
+                ) };
+                const hint = try refusal_form(arena, verb, task_kind, call_values);
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, hint }) };
+            },
+        }
+    else
+        try red_green.inferred_tests(arena, raw_records, now_state, RESULT_LIST_MAX);
     const git = if (stage) |s|
         try coordination.git_read_inline(arena, s.base_head)
+    else if (try coordination.git_read(arena)) |facts|
+        facts
+    else if (verb == .deliver)
+        try coordination.git_read_inline(arena, "")
     else
-        try coordination.git_read(arena);
+        null;
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and
             task_kind != .eval and task_kind != .summarize)
         {
+            const no_check_detail = if (accept_items.len > 0)
+                try arena.print(
+                    "this run changed files and has no recorded check; run run{{cmd={s}}} " ++
+                        "(or steps{{}} / tests{{}}) first, or report status=\"issues\" with " ++
+                        "not_checked",
+                    .{try link_module.quote_alloc(arena, accept_items[0])},
+                )
+            else
+                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
+                    "or report status=\"issues\" with not_checked";
             return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .no_checks,
-                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
-                    "or report status=\"issues\" with not_checked",
+                no_check_detail,
                 task_kind,
+                call_values,
             ) };
         }
         for (checks.items) |check| if (check.exit != 0)
             return .{ .refused = try pass_refusal(
                 arena,
+                verb,
                 .no_checks,
                 try arena.print(
                     "check {s} exited {d}; fix it and run it again, or report status=\"issues\" " ++
@@ -6040,6 +6689,7 @@ fn validate_and_build_report(
                     .{ try link_module.quote_alloc(arena, check.cmd), check.exit },
                 ),
                 task_kind,
+                call_values,
             ) };
     }
     const evidence = try coordination.report_evidence(
@@ -6064,6 +6714,7 @@ fn validate_and_build_report(
         review_of,
         summarize_facts_json,
         recorded,
+        call_values,
     )) {
         .ok => |value| value,
         .why => |why| return .{ .refused = .{ .text = why, .failed = true } },
@@ -6099,6 +6750,7 @@ fn validate_and_build_report(
         .kind = @tagName(task_kind),
         .result = typed_result,
     }, .{ .emit_null_optional_fields = false });
+    autofilled.setUnion(built.autofilled);
     return .{ .ok = .{
         .status = status,
         .summary = summary,
@@ -6109,6 +6761,7 @@ fn validate_and_build_report(
         .note = built.note,
         .at_ms = at_ms,
         .data = data,
+        .autofilled = autofilled,
     } };
 }
 
@@ -6117,6 +6770,20 @@ fn validate_and_build_report(
 /// A pass needs checks, each with exit 0, unless the checkout has no commit since the
 /// base and no uncommitted file. The git facts of the checkout go with the result.
 fn done(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const res = try coordination.done_inner(arena, helper, args_json, stop);
+    if (res.failed) {
+        coordination.record_coord_refusal(arena, "done", classify_refusal_kind(res.text));
+    }
+    return res;
+}
+
+fn done_inner(
     coordination: *Coordination,
     arena: Allocator,
     helper: helpers_module.Helper,
@@ -6155,7 +6822,14 @@ fn done(
     };
     if (live_children.len > 0) {
         const joined = try std.mem.join(arena, ", ", live_children);
-        return try pass_refusal(arena, .live_children, joined, task_kind);
+        const live_summary = blk: {
+            const s = std.mem.trim(u8, args.summary, " \t\r\n");
+            break :blk if (s.len > 0) s else std.mem.trim(u8, args.text, " \t\r\n");
+        };
+        return try pass_refusal(arena, .report, .live_children, joined, task_kind, .{
+            .status = std.mem.trim(u8, args.status, " \t\r\n"),
+            .summary = live_summary,
+        });
     }
     const built = switch (try coordination.validate_and_build_report(
         arena,
@@ -6206,6 +6880,7 @@ fn done(
             .{ row.step, me, err },
         );
     };
+    coordination.record_autofill_applied(arena, "done", built.autofilled);
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
@@ -6253,8 +6928,22 @@ fn deliver(
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
-    if (try coordination.open_workflow_stage(arena)) |workflow_id| {
-        return coordination.deliver_workflow_stage(arena, workflow_id, args_json, stop);
+    const res = try coordination.deliver_inner(arena, args_json, stop);
+    if (res.failed) {
+        coordination.record_coord_refusal(arena, "deliver", classify_refusal_kind(res.text));
+    }
+    return res;
+}
+
+fn deliver_inner(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const wf_stages = try coordination.open_workflow_stages(arena);
+    if (wf_stages.len > 0) {
+        return coordination.deliver_workflow_stage(arena, wf_stages, args_json, stop);
     }
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => {},
@@ -6271,12 +6960,6 @@ fn deliver(
     };
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
-    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
-    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
-        arena,
-        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
-    );
     const stage_opt = db_module.inline_stage_get(
         coordination.db,
         arena,
@@ -6286,21 +6969,61 @@ fn deliver(
         error.OutOfMemory => return error.OutOfMemory,
         else => return refused(arena, "deliver{{}}: could not read inline stage ({t}).", .{err}),
     };
-    const stage = stage_opt orelse return refused(
-        arena,
-        "deliver{{}}: no open inline stage for verb \"{s}\"; " ++
-            "call subagent.{s}{{inline=true}} first.",
-        .{ @tagName(task_kind), @tagName(task_kind) },
-    );
-    if (stage.verb != task_kind) return refused(
-        arena,
-        "deliver{{}}: open inline stage is \"{s}\", not \"{s}\"; " ++
-            "call subagent.{s}{{inline=true}} first.",
-        .{ @tagName(stage.verb), @tagName(task_kind), @tagName(task_kind) },
-    );
+    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
+    const stage: db_module.InlineStageRow, const task_kind: run_module.TaskKind =
+        if (verb_word.len == 0) blk: {
+            const open_stage = stage_opt orelse return refused(
+                arena,
+                "deliver{{}}: no open inline stage; call subagent.<verb>{{inline=true}} first.",
+                .{},
+            );
+            break :blk .{ open_stage, open_stage.verb };
+        } else blk: {
+            const parsed = run_module.TaskKind.parse(verb_word) catch {
+                const hint = if (stage_opt) |open_stage|
+                    try result_module.call_hint(
+                        arena,
+                        .deliver,
+                        open_stage.verb,
+                        deliver_call_values(args),
+                    )
+                else
+                    DELIVER_FORM;
+                return refused(
+                    arena,
+                    "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+                    .{
+                        try link_module.quote_alloc(arena, args.verb),
+                        run_module.TaskKind.NAMES,
+                        hint,
+                    },
+                );
+            };
+            const open_stage = stage_opt orelse return refused(
+                arena,
+                "deliver{{}}: no open inline stage for verb \"{s}\"; " ++
+                    "call subagent.{s}{{inline=true}} first.",
+                .{ @tagName(parsed), @tagName(parsed) },
+            );
+            if (open_stage.verb != parsed) return refused(
+                arena,
+                "deliver{{}}: open inline stage is \"{s}\", not \"{s}\"; " ++
+                    "call subagent.{s}{{inline=true}} first.",
+                .{ @tagName(open_stage.verb), @tagName(parsed), @tagName(parsed) },
+            );
+            break :blk .{ open_stage, parsed };
+        };
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
-        .refused => |why| return .{ .text = why, .failed = true },
+        .refused => |why| {
+            const hint = try result_module.call_hint(
+                arena,
+                .deliver,
+                task_kind,
+                deliver_call_values(args),
+            );
+            return refused(arena, "{s} Form: {s}", .{ why, hint });
+        },
     };
     const built = switch (try coordination.validate_and_build_report(
         arena,
@@ -6347,6 +7070,9 @@ fn deliver(
             .{ caller.id, err },
         ),
     };
+    var deliver_filled = built.autofilled;
+    if (verb_word.len == 0) deliver_filled.insert(.verb);
+    coordination.record_autofill_applied(arena, "deliver", deliver_filled);
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
@@ -6751,7 +7477,11 @@ fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allo
 }
 
 const BuiltResult = union(enum) {
-    ok: struct { result: result_module.Result, note: []const u8 = "" },
+    ok: struct {
+        result: result_module.Result,
+        note: []const u8 = "",
+        autofilled: std.EnumSet(AutofillField) = .{},
+    },
     why: []const u8,
 };
 
@@ -6781,13 +7511,9 @@ fn build_typed_result(
     review_of: []const u8,
     summarize_facts_json: []const u8,
     recorded_checks: red_green.RecordedChecks,
+    call_values: result_module.CallValues,
 ) Allocator.Error!BuiltResult {
     const pfx = verb.prefix();
-    const call_name = verb.call_name();
-    const form = switch (verb) {
-        .report => REPORT_FORM,
-        .deliver => DELIVER_FORM,
-    };
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
     const files_cut = facts.files_cut or facts.files.len > RESULT_LIST_MAX;
@@ -6796,12 +7522,13 @@ fn build_typed_result(
         .ok => |items| items,
         .why => |why| return .{
             .why = if (status == .pass)
-                try result_module.refusal_text(arena, .bad_value, why, kind)
+                try result_module.refusal_text_for(arena, verb, .bad_value, why, kind, call_values)
             else
                 why,
         },
     };
     var note: []const u8 = "";
+    var autofilled: std.EnumSet(AutofillField) = .{};
     const typed: result_module.Result = switch (kind) {
         .code => .{ .code = .{
             .commit = commit,
@@ -6829,14 +7556,29 @@ fn build_typed_result(
             .checks = checks,
             .text_changes = text_changes,
             .not_checked = not_checked,
-            .cause = try clip(arena, std.mem.trim(u8, args.cause, " \t\r\n")),
+            .cause = try clip(arena, blk_cause: {
+                const raw = std.mem.trim(u8, args.cause, " \t\r\n");
+                if (raw.len > 0) break :blk_cause raw;
+                if (verb == .report and call_values.summary.len > 0) {
+                    autofilled.insert(.cause);
+                    break :blk_cause call_values.summary;
+                }
+                break :blk_cause "";
+            }),
         } },
         .investigate => blk: {
             const findings = switch (try result_findings(arena, args.findings)) {
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6845,14 +7587,32 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
-                        try arena.print("{s} Form: {s}", .{ why, form }),
+                        try arena.print(
+                            "{s} Form: {s}",
+                            .{ why, try refusal_form(arena, verb, kind, call_values) },
+                        ),
                 },
             };
             break :blk .{ .investigate = .{
                 .findings = findings,
-                .answer = try clip(arena, std.mem.trim(u8, args.answer, " \t\r\n")),
+                .answer = try clip(arena, blk_ans: {
+                    const raw = std.mem.trim(u8, args.answer, " \t\r\n");
+                    if (raw.len > 0) break :blk_ans raw;
+                    if (verb == .report and call_values.summary.len > 0) {
+                        autofilled.insert(.answer);
+                        break :blk_ans call_values.summary;
+                    }
+                    break :blk_ans "";
+                }),
                 .open_questions = open_q,
             } };
         },
@@ -6861,7 +7621,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6874,13 +7641,41 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
-                        try arena.print("{s} Form: {s}", .{ why, form }),
+                        try arena.print(
+                            "{s} Form: {s}",
+                            .{ why, try refusal_form(arena, verb, kind, call_values) },
+                        ),
                 },
             };
             break :blk .{ .design = .{
-                .doc_path = try clip(arena, std.mem.trim(u8, args.doc_path, " \t\r\n")),
+                .doc_path = try clip(arena, blk_doc: {
+                    const raw = std.mem.trim(u8, args.doc_path, " \t\r\n");
+                    if (raw.len > 0) break :blk_doc raw;
+                    if (verb == .report and call_values.summary.len > 0) {
+                        var md: []const u8 = "";
+                        var md_count: u32 = 0;
+                        for (files) |f| {
+                            if (std.mem.endsWith(u8, f, ".md")) {
+                                md = f;
+                                md_count += 1;
+                            }
+                        }
+                        if (md_count == 1) {
+                            autofilled.insert(.doc_path);
+                            break :blk_doc md;
+                        }
+                    }
+                    break :blk_doc "";
+                }),
                 .slices = slices,
                 .decisions_needed = decisions_needed,
             } };
@@ -6895,7 +7690,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6904,7 +7706,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6918,6 +7727,7 @@ fn build_typed_result(
                 };
             }
             const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
+            if (given_word.len == 0 and verdict != null) autofilled.insert(.verdict);
             if (given_word.len > 0) {
                 const parsed = result_module.Verdict.parse(given_word) catch {
                     const detail = try arena.print(
@@ -6926,12 +7736,18 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                            try result_module.refusal_text_for(
+                                arena,
+                                verb,
+                                .bad_value,
+                                detail,
+                                kind,
+                                call_values,
+                            )
                         else
                             try arena.print(
-                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                                    "verdict=\"approve\"|\"changes\"}}",
-                                .{ pfx, detail, call_name },
+                                "{s}: {s}. Form: {s}",
+                                .{ pfx, detail, try refusal_form(arena, verb, kind, call_values) },
                             ),
                     };
                 };
@@ -6963,7 +7779,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6972,7 +7795,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -6987,12 +7817,18 @@ fn build_typed_result(
                     );
                     return .{
                         .why = if (status == .pass)
-                            try result_module.refusal_text(arena, .bad_value, detail, kind)
+                            try result_module.refusal_text_for(
+                                arena,
+                                verb,
+                                .bad_value,
+                                detail,
+                                kind,
+                                call_values,
+                            )
                         else
                             try arena.print(
-                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                                    "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
-                                .{ pfx, detail, call_name },
+                                "{s}: {s}. Form: {s}",
+                                .{ pfx, detail, try refusal_form(arena, verb, kind, call_values) },
                             ),
                     };
                 };
@@ -7012,7 +7848,14 @@ fn build_typed_result(
                 .ok => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7021,7 +7864,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7034,7 +7884,14 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
@@ -7043,19 +7900,28 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{
                     .why = if (status == .pass)
-                        try result_module.refusal_text(arena, .bad_value, why, kind)
+                        try result_module.refusal_text_for(
+                            arena,
+                            verb,
+                            .bad_value,
+                            why,
+                            kind,
+                            call_values,
+                        )
                     else
                         why,
                 },
             };
             const sum_facts = parse_summarize_facts(arena, summarize_facts_json);
             const given_cursor = std.mem.trim(u8, args.cursor, " \t\r\n");
-            const cursor = if (given_cursor.len > 0)
-                given_cursor
-            else if (sum_facts) |f|
-                f.cursor
-            else
-                "";
+            const cursor = blk_cur: {
+                if (given_cursor.len > 0) break :blk_cur given_cursor;
+                if (sum_facts) |f| {
+                    if (f.cursor.len > 0) autofilled.insert(.cursor);
+                    break :blk_cur f.cursor;
+                }
+                break :blk_cur "";
+            };
             break :blk .{ .summarize = .{
                 .doing = try clip(arena, std.mem.trim(u8, args.doing, " \t\r\n")),
                 .done_since = done_since_items,
@@ -7070,8 +7936,10 @@ fn build_typed_result(
         if (typed == .summarize) {
             if (try validate_summarize_pass(
                 arena,
+                verb,
                 typed.summarize,
                 summarize_facts_json,
+                call_values,
             )) |why| {
                 return .{ .why = why };
             }
@@ -7086,11 +7954,17 @@ fn build_typed_result(
             },
             else => .ok,
         };
-        if (try result_module.validate_pass(arena, verb, typed, design_status)) |why| {
+        if (try result_module.validate_pass_with_values(
+            arena,
+            verb,
+            typed,
+            design_status,
+            call_values,
+        )) |why| {
             return .{ .why = why };
         }
     }
-    return .{ .ok = .{ .result = typed, .note = note } };
+    return .{ .ok = .{ .result = typed, .note = note, .autofilled = autofilled } };
 }
 
 fn parse_summarize_facts(
@@ -7156,8 +8030,10 @@ fn result_summarize_done_since(
 
 fn validate_summarize_pass(
     arena: Allocator,
+    verb: result_module.ReportVerb,
     summary: result_module.Summarize,
     facts_json: []const u8,
+    call_values: result_module.CallValues,
 ) Allocator.Error!?[]const u8 {
     const facts = parse_summarize_facts(arena, facts_json) orelse {
         if (summary.done_since.len > 0) {
@@ -7166,14 +8042,28 @@ fn validate_summarize_pass(
                     "no host facts were recorded for this run",
                 .{try link_module.quote_alloc(arena, summary.done_since[0].evidence)},
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
         if (summary.cursor.len > 0) {
             const detail = try arena.print(
                 "summarize cursor {s} does not match the facts cursor \"\"",
                 .{try link_module.quote_alloc(arena, summary.cursor)},
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
         return null;
     };
@@ -7191,7 +8081,14 @@ fn validate_summarize_pass(
                     "cite an item id from the provided facts",
                 .{ idx, try link_module.quote_alloc(arena, entry.evidence) },
             );
-            return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+            return try result_module.refusal_text_for(
+                arena,
+                verb,
+                .bad_value,
+                detail,
+                .summarize,
+                call_values,
+            );
         }
     }
     if (summary.cursor.len > 0 and !std.mem.eql(u8, summary.cursor, facts.cursor)) {
@@ -7202,7 +8099,14 @@ fn validate_summarize_pass(
                 try link_module.quote_alloc(arena, facts.cursor),
             },
         );
-        return try result_module.refusal_text(arena, .bad_value, detail, .summarize);
+        return try result_module.refusal_text_for(
+            arena,
+            verb,
+            .bad_value,
+            detail,
+            .summarize,
+            call_values,
+        );
     }
     return null;
 }
@@ -12176,6 +13080,7 @@ const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
+const workflow_native = @import("../workflow/native.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 
@@ -12376,9 +13281,247 @@ fn read_workflow_file(
 /// The receipt of a resume or a patch whose resume waits for the cleanup check of the run.
 const HELD_RECEIPT = "{s} {s}; the run waits for its cleanup check and goes on when it ends.";
 
+fn validate_native_workflow_args(
+    arena: Allocator,
+    fn_name: []const u8,
+    obj: std.json.ObjectMap,
+) Allocator.Error!?[]const u8 {
+    for ([_][]const u8{
+        "task",
+        "name",
+        "model",
+        "group",
+        "review_tip",
+        "verifier_command",
+        "enqueued_commit",
+        "current_commit",
+    }) |field| {
+        if (obj.get(field)) |v| {
+            if (v != .string) {
+                return try arena.print("{s}: args.{s} must be a string", .{ fn_name, field });
+            }
+        }
+    }
+    if (obj.get("kind")) |v| {
+        if (v != .string or (run_module.TaskKind.parse(v.string) catch null) == null) {
+            return try arena.print(
+                "{s}: args.kind must be one of: {s}",
+                .{ fn_name, run_module.TaskKind.NAMES },
+            );
+        }
+    }
+    if (obj.get("effort")) |v| {
+        if (v != .null) {
+            if (v != .string or (v.string.len > 0 and
+                std.meta.stringToEnum(strategy_module.Effort, v.string) == null))
+            {
+                return try arena.print(
+                    "{s}: args.effort must be a valid effort level",
+                    .{fn_name},
+                );
+            }
+        }
+    }
+    if (obj.get("route_role")) |v| {
+        if (v != .null) {
+            if (v != .string or (v.string.len > 0 and
+                (strategy_module.RouteRole.parse(v.string) catch null) == null))
+            {
+                return try arena.print(
+                    "{s}: args.route_role must be one of: {s}",
+                    .{ fn_name, strategy_module.RouteRole.NAMES },
+                );
+            }
+        }
+    }
+    for ([_][]const u8{ "worktree", "publish_delegated" }) |field| {
+        if (obj.get(field)) |v| {
+            if (v != .bool) {
+                return try arena.print("{s}: args.{s} must be a boolean", .{ fn_name, field });
+            }
+        }
+    }
+    for ([_][]const u8{ "rework_max", "turn_budget" }) |field| {
+        if (obj.get(field)) |v| {
+            if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) {
+                return try arena.print(
+                    "{s}: args.{s} must be a non-negative integer",
+                    .{ fn_name, field },
+                );
+            }
+        }
+    }
+    if (obj.get("now_ms")) |v| {
+        if (v != .integer) {
+            return try arena.print("{s}: args.now_ms must be an integer", .{fn_name});
+        }
+    }
+    if (obj.get("source_revision")) |v| {
+        if (v != .string or (workflow_journal.SourceRevision.parse(v.string) catch null) == null) {
+            return try arena.print(
+                "{s}: args.source_revision must be \"latest\" or \"pinned\"",
+                .{fn_name},
+            );
+        }
+    }
+    if (obj.get("review_scopes")) |v| {
+        if (v != .array) {
+            return try arena.print("{s}: args.review_scopes must be an array", .{fn_name});
+        }
+        for (v.array.items) |item| {
+            if (item != .string or workflow_native.ReviewScope.parse(item.string) == null) {
+                return try arena.print(
+                    "{s}: args.review_scopes items must be policy, tests, or behavior",
+                    .{fn_name},
+                );
+            }
+        }
+    }
+    for ([_][]const u8{ "sub_questions", "open_decisions" }) |field| {
+        if (obj.get(field)) |v| {
+            if (v != .array) {
+                return try arena.print("{s}: args.{s} must be an array", .{ fn_name, field });
+            }
+            for (v.array.items) |item| {
+                if (item != .string) {
+                    return try arena.print(
+                        "{s}: args.{s} items must be strings",
+                        .{ fn_name, field },
+                    );
+                }
+            }
+        }
+    }
+    if (obj.get("merge_tips")) |v| {
+        if (v != .array) {
+            return try arena.print("{s}: args.merge_tips must be an array", .{fn_name});
+        }
+        for (v.array.items) |item| {
+            switch (item) {
+                .string => |s| if (s.len == 0) {
+                    return try arena.print(
+                        "{s}: args.merge_tips entries must be non-empty",
+                        .{fn_name},
+                    );
+                },
+                .object => |tip_obj| {
+                    const hv = tip_obj.get("head") orelse return try arena.print(
+                        "{s}: args.merge_tips objects require a non-empty head string",
+                        .{fn_name},
+                    );
+                    if (hv != .string or hv.string.len == 0) {
+                        return try arena.print(
+                            "{s}: args.merge_tips objects require a non-empty head string",
+                            .{fn_name},
+                        );
+                    }
+                    if (tip_obj.get("branch")) |bv| {
+                        if (bv != .string) {
+                            return try arena.print(
+                                "{s}: args.merge_tips branch must be a string",
+                                .{fn_name},
+                            );
+                        }
+                    }
+                },
+                else => return try arena.print(
+                    "{s}: args.merge_tips entries must be strings or objects",
+                    .{fn_name},
+                ),
+            }
+        }
+    }
+    if (obj.get("subagent_routes")) |v| {
+        switch (v) {
+            .null => {},
+            .array => |arr| {
+                for (arr.items) |item| {
+                    switch (item) {
+                        .string => |raw| {
+                            _ = strategy_module.RouteEntry.parse(raw) catch
+                                return try arena.print(
+                                    "{s}: args.subagent_routes contains an invalid route entry",
+                                    .{fn_name},
+                                );
+                        },
+                        .object => |ro| {
+                            const mv = ro.get("model") orelse return try arena.print(
+                                "{s}: args.subagent_routes objects require model and effort",
+                                .{fn_name},
+                            );
+                            const ev = ro.get("effort") orelse return try arena.print(
+                                "{s}: args.subagent_routes objects require model and effort",
+                                .{fn_name},
+                            );
+                            if (mv != .string or mv.string.len == 0 or ev != .string or
+                                std.meta.stringToEnum(strategy_module.Effort, ev.string) == null)
+                            {
+                                return try arena.print(
+                                    "{s}: args.subagent_routes contains an invalid route entry",
+                                    .{fn_name},
+                                );
+                            }
+                        },
+                        else => return try arena.print(
+                            "{s}: args.subagent_routes entries must be strings or objects",
+                            .{fn_name},
+                        ),
+                    }
+                }
+            },
+            .object => {
+                const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
+                _ = strategy_module.parse_subagent_routes(arena, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return try arena.print(
+                        "{s}: args.subagent_routes must be a valid route table",
+                        .{fn_name},
+                    ),
+                };
+            },
+            else => return try arena.print(
+                "{s}: args.subagent_routes must be an array or object",
+                .{fn_name},
+            ),
+        }
+    }
+    if (obj.get("route_table")) |v| {
+        if (v != .null) {
+            if (v != .object) {
+                return try arena.print("{s}: args.route_table must be an object", .{fn_name});
+            }
+            const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
+            _ = strategy_module.parse_subagent_routes(arena, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return try arena.print(
+                    "{s}: args.route_table must be a valid route table",
+                    .{fn_name},
+                ),
+            };
+        }
+    }
+    return null;
+}
+
 /// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const res = try coordination.workflow_call_inner(arena, args_json);
+    if (res.failed) {
+        coordination.record_coord_refusal(
+            arena,
+            workflow_tool_name(arena, args_json),
+            classify_refusal_kind(res.text),
+        );
+    }
+    return res;
+}
+
+fn workflow_call_inner(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
@@ -12475,6 +13618,7 @@ pub fn workflow_call(
                 coordination.root;
             var wf_code: []const u8 = "";
             var wf_path: []const u8 = "";
+            var native_wf: ?run_module.NativeWorkflow = null;
             if (code_opt) |code_val| {
                 if (code_val != .string or code_val.string.len == 0) return .{
                     .text = try arena.print("{s}: code must be a non-empty string", .{fn_name}),
@@ -12502,6 +13646,9 @@ pub fn workflow_call(
                     .text = try arena.print("{s}: name must be a non-empty string", .{fn_name}),
                     .failed = true,
                 };
+                var resolved_lua = false;
+
+                // Tier 1: `<workspace>/.ymir/workflows/<name>.lua` (with workspace policy_gate).
                 const path_res = try project_workflows.resolve_project_workflow_path(
                     arena,
                     coordination.io,
@@ -12513,13 +13660,7 @@ pub fn workflow_call(
                         .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
                         .failed = true,
                     },
-                    .not_found => return .{
-                        .text = try arena.print(
-                            "{s}: workflow \"{s}\" not found in .ymir/workflows/",
-                            .{ fn_name, name_val.string },
-                        ),
-                        .failed = true,
-                    },
+                    .not_found => {},
                     .ok => |resolved| {
                         var approved_path: []const u8 = resolved.real_target;
                         if (coordination.policy_gate) |gate| {
@@ -12581,19 +13722,79 @@ pub fn workflow_call(
                                 .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
                                 .failed = true,
                             },
-                            .not_found => return .{
-                                .text = try arena.print(
-                                    "{s}: workflow \"{s}\" not found in .ymir/workflows/",
-                                    .{ fn_name, name_val.string },
-                                ),
-                                .failed = true,
-                            },
+                            .not_found => {},
                             .ok => |loaded| {
                                 wf_code = loaded.code;
                                 wf_path = loaded.path;
+                                resolved_lua = true;
+                                coordination.record_workflow_resolved(
+                                    arena,
+                                    .project_lua,
+                                    name_val.string,
+                                );
                             },
                         }
                     },
+                }
+
+                // Tier 2: `<home>/.ymir/workflows/<name>.lua` (host-level user config).
+                if (!resolved_lua) {
+                    const user_res = try project_workflows.load_user_workflow(
+                        arena,
+                        coordination.io,
+                        coordination.home,
+                        name_val.string,
+                    );
+                    switch (user_res) {
+                        .refused => |ref| return .{
+                            .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
+                            .failed = true,
+                        },
+                        .not_found => {},
+                        .ok => |loaded| {
+                            wf_code = loaded.code;
+                            wf_path = loaded.path;
+                            resolved_lua = true;
+                            coordination.record_workflow_resolved(
+                                arena,
+                                .user_lua,
+                                name_val.string,
+                            );
+                        },
+                    }
+                }
+
+                // Tier 3: built-in `native.NativeWorkflow`, else `.not_found` listing all tiers.
+                if (!resolved_lua) {
+                    if (workflow_native.NativeWorkflow.parse(name_val.string)) |parsed_native| {
+                        native_wf = parsed_native;
+                        coordination.record_workflow_resolved(
+                            arena,
+                            .native,
+                            name_val.string,
+                        );
+                    } else {
+                        const available = try project_workflows.list_workflows(
+                            arena,
+                            coordination.io,
+                            workspace,
+                            coordination.home,
+                        );
+                        var list_buf: std.ArrayList(u8) = .empty;
+                        for (available, 0..) |item, i| {
+                            if (i > 0) try list_buf.appendSlice(arena, ", ");
+                            try list_buf.appendSlice(arena, item);
+                        }
+                        return .{
+                            .text = try arena.print(
+                                "{s}: workflow \"{s}\" not found in .ymir/workflows/, " ++
+                                    "~/.ymir/workflows/, or built-in native workflows " ++
+                                    "(available: {s})",
+                                .{ fn_name, name_val.string, list_buf.items },
+                            ),
+                            .failed = true,
+                        };
+                    }
                 }
             }
             // C7: main starts with workflow.start{} or runs inline; an orchestrator runs.
@@ -12624,6 +13825,30 @@ pub fn workflow_call(
                 };
                 break :blk nv.string;
             } else "";
+            const wf_alias: []const u8 = if (obj.get("workflow_name")) |av| blk: {
+                if (av != .string) return .{
+                    .text = try arena.print("{s}: workflow_name must be a string", .{fn_name}),
+                    .failed = true,
+                };
+                break :blk av.string;
+            } else name;
+            var wf_task: []const u8 = "workflow";
+            if (native_wf != null) {
+                if (obj.get("args")) |av| {
+                    if (av != .null) {
+                        if (av != .object) return .{
+                            .text = try arena.print("{s}: args must be a JSON object", .{fn_name}),
+                            .failed = true,
+                        };
+                        if (try validate_native_workflow_args(arena, fn_name, av.object)) |why| {
+                            return .{ .text = why, .failed = true };
+                        }
+                        if (av.object.get("task")) |tv| {
+                            if (tv == .string and tv.string.len > 0) wf_task = tv.string;
+                        }
+                    }
+                }
+            }
             const wf_args_json: []const u8 = if (obj.get("args")) |av|
                 try std.json.Stringify.valueAlloc(arena, av, .{})
             else
@@ -12668,14 +13893,15 @@ pub fn workflow_call(
                 .name = display_name,
                 .parent = coordination.coordinator.caller.id,
                 .cwd = coordination.coordinator.caller.cwd,
-                .task = "workflow",
+                .task = wf_task,
                 .model = default_model,
                 .skills = inherited,
                 .policy = chain,
                 .workflow_code = wf_code,
                 .workflow_path = wf_path,
-                .workflow_name = name,
+                .workflow_name = wf_alias,
                 .workflow_args = wf_args_json,
+                .native_workflow = native_wf,
                 .exec_mode = exec_mode,
             };
             const enqueued_commit: []const u8 = if (workspace.len > 0)
@@ -12908,12 +14134,20 @@ fn workflow_inline_result(
     return error.OutOfMemory;
 }
 
-/// The live workflow whose open inline stage the caller ends with `deliver{}`: a child
-/// workflow of main, an oracle or an orchestrator, or the parent workflow of the solo actor
-/// of an `inline_background` workflow. Null when there is none.
-fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.Error!?[]const u8 {
+/// Live workflows whose open inline stage the caller can end with `deliver{}`: child
+/// workflows of main, an oracle or an orchestrator, or the parent workflow of the solo actor
+/// of an `inline_background` workflow. Empty when there is none.
+const OpenWorkflowStage = struct {
+    workflow_id: []const u8,
+    verb: ?run_module.TaskKind,
+};
+
+fn open_workflow_stages(
+    coordination: *Coordination,
+    arena: Allocator,
+) Allocator.Error![]const OpenWorkflowStage {
     const caller = coordination.coordinator.caller;
-    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return null;
+    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return &.{};
     switch (caller.role) {
         .main, .oracle, .orchestrator => {
             const children = db_module.run_load_children(
@@ -12922,56 +14156,192 @@ fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.
                 caller.id,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
+                else => return &.{},
             };
+            var stages: std.ArrayList(OpenWorkflowStage) = .empty;
             for (children) |child| {
                 if (child.role != .workflow or !child.state.live()) continue;
-                if (child.inline_stage_seq != null) return child.id;
+                if (child.inline_stage_seq == null) continue;
+                try stages.append(arena, .{
+                    .workflow_id = child.id,
+                    .verb = child.inline_stage_verb,
+                });
             }
-            return null;
+            return stages.items;
         },
         .subagent => {
             const own = (db_module.run_get(coordination.db, arena, caller.id) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return null,
-                }) orelse return null;
+                    else => return &.{},
+                }) orelse return &.{};
             const parent = (db_module.run_get(coordination.db, arena, own.parent) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return null,
-                }) orelse return null;
-            if (parent.role != .workflow or !parent.state.live()) return null;
-            if (parent.exec_mode != .inline_background) return null;
-            if (parent.inline_stage_seq == null) return null;
-            return parent.id;
+                    else => return &.{},
+                }) orelse return &.{};
+            if (parent.role != .workflow or !parent.state.live()) return &.{};
+            if (parent.exec_mode != .inline_background) return &.{};
+            if (parent.inline_stage_seq == null) return &.{};
+            return try arena.dupe(OpenWorkflowStage, &.{.{
+                .workflow_id = parent.id,
+                .verb = parent.inline_stage_verb,
+            }});
         },
-        .reviewer, .specialist, .consultant, .workflow => return null,
+        .reviewer, .specialist, .consultant, .workflow => return &.{},
     }
 }
 
-/// `deliver{}` for the open stage of workflow `workflow_id`: validates the result as a report
-/// of the stage verb, then the scheduler journals it and advances the workflow.
+/// Merges host-enriched `built.data` fields (`status`, `summary`, `checks`, `red_green`,
+/// `not_checked`, git facts, typed `result`, etc.) with caller custom fields in `args_result`.
+fn build_workflow_stage_outcome(
+    arena: Allocator,
+    built_data: []const u8,
+    args_result: ?std.json.Value,
+    merged: DoneArgs,
+) Allocator.Error![]const u8 {
+    var result: std.json.ObjectMap = .empty;
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        built_data,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.json.Value{ .object = .empty },
+    };
+    if (parsed == .object) {
+        var it = parsed.object.iterator();
+        while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+        if (parsed.object.get("result")) |typed| if (typed == .object) {
+            var typed_it = typed.object.iterator();
+            while (typed_it.next()) |entry| {
+                if (!result.contains(entry.key_ptr.*)) {
+                    try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+        };
+    }
+    if (args_result) |value| if (value == .object) {
+        var it = value.object.iterator();
+        while (it.next()) |entry| {
+            if (!result.contains(entry.key_ptr.*)) {
+                try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+    };
+    if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
+    if (!result.contains("summary")) {
+        try result.put(arena, "summary", .{ .string = merged.summary });
+    }
+    return std.json.Stringify.valueAlloc(
+        arena,
+        std.json.Value{ .object = result },
+        .{},
+    );
+}
+
+/// `deliver{}` for an open inline workflow stage: selects the matching workflow from
+/// `wf_stages`, validates the result as a report of the stage verb, then journals and advances.
 fn deliver_workflow_stage(
     coordination: *Coordination,
     arena: Allocator,
-    workflow_id: []const u8,
+    wf_stages: []const OpenWorkflowStage,
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
+    std.debug.assert(wf_stages.len > 0);
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
     const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
-    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
-        arena,
-        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
-    );
+    const workflow_id: []const u8, const task_kind: run_module.TaskKind =
+        if (verb_word.len == 0) blk: {
+            if (wf_stages.len > 1) return refused(
+                arena,
+                "deliver{{}}: multiple inline workflow stages are open; pass verb=\"...\".",
+                .{},
+            );
+            const stage = wf_stages[0];
+            const expected = stage.verb orelse return refused(
+                arena,
+                "deliver{{}}: no open inline workflow stage.",
+                .{},
+            );
+            break :blk .{ stage.workflow_id, expected };
+        } else blk: {
+            const parsed = run_module.TaskKind.parse(verb_word) catch {
+                const hint = if (wf_stages.len == 1) blk_hint: {
+                    break :blk_hint if (wf_stages[0].verb) |expected|
+                        try result_module.call_hint(
+                            arena,
+                            .deliver,
+                            expected,
+                            deliver_call_values(args),
+                        )
+                    else
+                        DELIVER_FORM;
+                } else DELIVER_FORM;
+                return refused(
+                    arena,
+                    "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+                    .{
+                        try link_module.quote_alloc(arena, args.verb),
+                        run_module.TaskKind.NAMES,
+                        hint,
+                    },
+                );
+            };
+            if (wf_stages.len == 1) {
+                const stage = wf_stages[0];
+                if (stage.verb) |expected| if (expected != parsed) {
+                    const hint = try result_module.call_hint(
+                        arena,
+                        .deliver,
+                        expected,
+                        deliver_call_values(args),
+                    );
+                    return refused(
+                        arena,
+                        "deliver{{}}: open inline stage is \"{s}\", not \"{s}\". Form: {s}",
+                        .{ @tagName(expected), @tagName(parsed), hint },
+                    );
+                };
+                break :blk .{ stage.workflow_id, parsed };
+            }
+            var matched: ?OpenWorkflowStage = null;
+            var match_count: usize = 0;
+            for (wf_stages) |stage| {
+                if (stage.verb == parsed) {
+                    matched = stage;
+                    match_count += 1;
+                }
+            }
+            if (match_count == 0) return refused(
+                arena,
+                "deliver{{}}: no open inline workflow stage for verb \"{s}\". Form: {s}",
+                .{ @tagName(parsed), DELIVER_FORM },
+            );
+            if (match_count > 1) return refused(
+                arena,
+                "deliver{{}}: {d} open inline workflow stages match verb \"{s}\"; " ++
+                    "only one open stage per verb can be delivered.",
+                .{ match_count, @tagName(parsed) },
+            );
+            break :blk .{ matched.?.workflow_id, parsed };
+        };
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
-        .refused => |why| return .{ .text = why, .failed = true },
+        .refused => |why| {
+            const hint = try result_module.call_hint(
+                arena,
+                .deliver,
+                task_kind,
+                deliver_call_values(args),
+            );
+            return refused(arena, "{s} Form: {s}", .{ why, hint });
+        },
     };
-    switch (try coordination.validate_and_build_report(
+    const built = switch (try coordination.validate_and_build_report(
         arena,
         .deliver,
         task_kind,
@@ -12981,24 +14351,10 @@ fn deliver_workflow_stage(
         null,
         stop,
     )) {
-        .ok => {},
+        .ok => |v| v,
         .refused => |r| return r,
-    }
-    // The stage result that the workflow reads: the result table with status and summary.
-    var result: std.json.ObjectMap = .empty;
-    if (args.result) |value| if (value == .object) {
-        var it = value.object.iterator();
-        while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
     };
-    if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
-    if (!result.contains("summary")) {
-        try result.put(arena, "summary", .{ .string = merged.summary });
-    }
-    const outcome = try std.json.Stringify.valueAlloc(
-        arena,
-        std.json.Value{ .object = result },
-        .{},
-    );
+    const outcome = try build_workflow_stage_outcome(arena, built.data, args.result, merged);
     const reply = request(coordination, arena, .{
         .kind = .workflow_deliver,
         .id = workflow_id,
@@ -13009,6 +14365,9 @@ fn deliver_workflow_stage(
         .text = if (reply.@"error".len > 0) reply.@"error" else "deliver{} refused",
         .failed = true,
     };
+    var wf_filled = built.autofilled;
+    if (verb_word.len == 0) wf_filled.insert(.verb);
+    coordination.record_autofill_applied(arena, "deliver", wf_filled);
     const state = reply.inline_state orelse return .{
         .text = try arena.print("Delivered the stage of {s}.", .{workflow_id}),
     };
@@ -15192,8 +16551,11 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
     try testing.expect(!report.is_error);
-    const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: " ++
-        "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run", .{history.head});
+    const want = try arena.print(
+        "issues · {s} · 2 checks, 1 failed · uncommitted · red_green: " ++
+            "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run",
+        .{history.head},
+    );
     try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
     const after_trees = (try git_exec.git(arena, io, tree, &wt_list)) orelse
@@ -23158,11 +24520,14 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     });
     defer coord.deinit();
 
-    const want = try result_module.refusal_text(
+    const make_ok = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+    const want = try result_module.refusal_text_for(
         arena,
+        .report,
         .bad_value,
         "design doc_path must be a relative path inside the checkout",
         .design,
+        .{ .status = "pass", .checks = &make_ok },
     );
     var stop: std.atomic.Value(bool) = .init(false);
     const bad_paths = [_][]const u8{
@@ -23275,12 +24640,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_cause.failed);
+        const b2_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "cause (explain the root cause)",
                 .fix,
+                b2_vals,
             ),
             no_cause.text,
         );
@@ -23294,12 +24663,14 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_rg.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .no_red_green,
-                "red before the fix, green at HEAD; run it red then green or pass " ++
-                    "red_green_verify=true",
+                "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then " ++
+                    "green or pass red_green_verify=true",
                 .fix,
+                b2_vals,
             ),
             no_rg.text,
         );
@@ -23336,8 +24707,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_ans.failed);
+        const b2_inv_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
         try testing.expectEqualStrings(
-            try result_module.refusal_text(arena, .missing_field, "answer", .investigate),
+            try result_module.refusal_text_for(
+                arena,
+                .report,
+                .missing_field,
+                "answer",
+                .investigate,
+                .{ .status = "pass", .checks = &b2_inv_make },
+            ),
             no_ans.text,
         );
 
@@ -23401,12 +24780,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_doc.failed);
+        const b2_des_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_des_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_des_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "doc_path (a file that exists in the checkout)",
                 .design,
+                b2_des_vals,
             ),
             no_doc.text,
         );
@@ -23422,11 +24805,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(missing_doc.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .bad_value,
                 "design doc_path \"missing.md\" does not exist in the checkout",
                 .design,
+                b2_des_vals,
             ),
             missing_doc.text,
         );
@@ -23440,11 +24825,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(no_slices.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "slices (at least one slice)",
                 .design,
+                b2_des_vals,
             ),
             no_slices.text,
         );
@@ -23481,12 +24868,16 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
             &stop,
         );
         try testing.expect(no_v.failed);
+        const b2_rev_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+        const b2_rev_vals: result_module.CallValues = .{ .status = "pass", .checks = &b2_rev_make };
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .missing_field,
                 "verdict (\"approve\" or \"changes\")",
                 .review,
+                b2_rev_vals,
             ),
             no_v.text,
         );
@@ -23500,11 +24891,13 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
         );
         try testing.expect(bad_v.failed);
         try testing.expectEqualStrings(
-            try result_module.refusal_text(
+            try result_module.refusal_text_for(
                 arena,
+                .report,
                 .bad_value,
                 "verdict \"maybe\" is not \"approve\" or \"changes\"",
                 .review,
+                b2_rev_vals,
             ),
             bad_v.text,
         );
@@ -23623,12 +25016,24 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     });
     defer coord.deinit();
 
-    const want = try result_module.refusal_text(
+    const b3_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
+    const want_missing = try result_module.refusal_text_for(
         arena,
+        .report,
         .no_red_green,
-        "red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true",
+        "red before the fix, green at HEAD; run tests{names={\"pk.missing\"}} red then " ++
+            "green or pass red_green_verify=true",
         .fix,
+        .{ .status = "pass", .checks = &b3_make },
+    );
+    const want_always = try result_module.refusal_text_for(
+        arena,
+        .report,
+        .no_red_green,
+        "red before the fix, green at HEAD; run tests{names={\"pk.always\"}} red then " ++
+            "green or pass red_green_verify=true",
+        .fix,
+        .{ .status = "pass", .checks = &b3_make },
     );
     var stop: std.atomic.Value(bool) = .init(false);
 
@@ -23642,7 +25047,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
         &stop,
     );
     try testing.expect(no_rec.failed);
-    try testing.expectEqualStrings(want, no_rec.text);
+    try testing.expectEqualStrings(want_missing, no_rec.text);
 
     // Wire red_green_runtime so base_run produces not_red_at_base and verified.
     var shell: ReportHarness = undefined;
@@ -23664,7 +25069,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
         &stop,
     );
     try testing.expect(not_red.failed);
-    try testing.expectEqualStrings(want, not_red.text);
+    try testing.expectEqualStrings(want_always, not_red.text);
 
     // Positive: pk.red fails at base and passes at head -> verified -> accepted.
     const verified = try Coordination.helper_call(
@@ -23783,12 +25188,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         &stop,
     );
     try testing.expect(no_verdict.failed);
+    const ev_vals: result_module.CallValues = .{ .status = "pass", .summary = "done" };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "verdict (\"pass\" or \"fail\")",
             .eval,
+            ev_vals,
         ),
         no_verdict.text,
     );
@@ -23804,12 +25212,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_ev.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "eval criterion 1 has verdict \"pass\" without evidence " ++
                 "(give evidence={cmd=\"...\"} or {path=\"...\", line=N})",
             .eval,
+            ev_vals,
         ),
         no_ev.text,
     );
@@ -23825,12 +25235,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(unv.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "eval verdict \"pass\" requires every criterion to pass " ++
                 "(criterion 1 is \"unverified\")",
             .eval,
+            ev_vals,
         ),
         unv.text,
     );
@@ -23846,12 +25258,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(no_rw.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .missing_field,
             "eval criterion 1 failed without a rework entry " ++
                 "(add rework={{criterion=..., hint=\"...\"}})",
             .eval,
+            ev_vals,
         ),
         no_rw.text,
     );
@@ -23868,13 +25282,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(fake_cmd.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval evidence \"zig build test\" did not run in this run " ++
                 "(no hand-typed exit for a command that never ran); " ++
                 "run steps{} or tests{} first.",
             .eval,
+            ev_vals,
         ),
         fake_cmd.text,
     );
@@ -23901,12 +25317,14 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
     try testing.expect(bad_exit.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval evidence \"zig build test\" exited 0 in this run, not 1; " ++
                 "omit exit or run it again.",
             .eval,
+            ev_vals,
         ),
         bad_exit.text,
     );
@@ -23988,12 +25406,14 @@ test "orch-verbs eval: done refuses pass criterion with nonzero cmd exit" {
     );
     try testing.expect(res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: eval criterion 1 has verdict \"pass\" with failed command " ++
                 "\"zig build test\" (exit 2); mark it \"fail\" or \"unverified\".",
             .eval,
+            .{ .status = "pass", .summary = "done" },
         ),
         res.text,
     );
@@ -24186,12 +25606,14 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
     try testing.expect(no_checks.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_checks,
             "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
                 "or report status=\"issues\" with not_checked",
             .code,
+            .{ .status = "pass", .summary = "changed a.txt" },
         ),
         no_checks.text,
     );
@@ -24214,13 +25636,16 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         &stop,
     );
     try testing.expect(fix_no_red.failed);
+    const make_chk = [_]ResultCheck{.{ .cmd = "make", .exit = 0 }};
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_red_green,
-            "red before the fix, green at HEAD; run it red then green or pass " ++
-                "red_green_verify=true",
+            "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then " ++
+                "green or pass red_green_verify=true",
             .fix,
+            .{ .status = "pass", .summary = "fixed", .checks = &make_chk },
         ),
         fix_no_red.text,
     );
@@ -24330,7 +25755,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     try testing.expect(bad_verdict.failed);
     try testing.expectEqualStrings(
         "deliver{}: verdict \"maybe\" is not \"approve\" or \"changes\". " ++
-            "Form: deliver{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+            "Form: deliver{verb=\"review\", status=\"issues\", summary=\"r\", " ++
+            "result={verdict=\"approve\"|\"changes\"}}",
         bad_verdict.text,
     );
 }
@@ -24486,14 +25912,22 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
         &stop,
     );
     try testing.expect(res.failed);
+    const b2a_chk = [_]ResultCheck{.{ .cmd = "make", .exit = 0 }};
+    const b2a_vals: result_module.CallValues = .{
+        .status = "pass",
+        .summary = "edited",
+        .checks = &b2a_chk,
+    };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .bad_value,
             "check \"make\" did not run in this run " ++
                 "(no hand-typed exit for a step that never ran); " ++
                 "run steps{} or tests{} and pass checks=\"from_run\" or its result",
             .code,
+            b2a_vals,
         ),
         res.text,
     );
@@ -24516,12 +25950,14 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
     );
     try testing.expect(wrong_exit.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .bad_value,
             "check \"make\" exited 1 in this run, not 0; " ++
                 "pass checks=\"from_run\" or run it again",
             .code,
+            b2a_vals,
         ),
         wrong_exit.text,
     );
@@ -24662,13 +26098,16 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
         &stop,
     );
     try testing.expect(ng_res.failed);
+    const ng_chk = [_]ResultCheck{.{ .cmd = "tests{names={\"pkg.ng\"}}", .exit = 0 }};
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .deliver,
             .no_red_green,
-            "red before the fix, green at HEAD; run it red then green or pass " ++
-                "red_green_verify=true",
+            "red before the fix, green at HEAD; run tests{names={\"pkg.ng\"}} red then " ++
+                "green or pass red_green_verify=true",
             .fix,
+            .{ .status = "pass", .summary = "fixed nogit", .checks = &ng_chk },
         ),
         ng_res.text,
     );
@@ -24799,13 +26238,16 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
         &stop,
     );
     try testing.expect(bad_ev.failed);
+    const sum_ok_vals: result_module.CallValues = .{ .status = "pass", .summary = "ok" };
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize done_since item 1 cites unknown evidence \"invented_99\"; " ++
                 "cite an item id from the provided facts",
             .summarize,
+            sum_ok_vals,
         ),
         bad_ev.text,
     );
@@ -24825,11 +26267,13 @@ test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and move
     const over_res = try Coordination.helper_call(&coord, arena, .done, over_buf.written(), &stop);
     try testing.expect(over_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "report{}: done_since has 65 items; at most 64.",
             .summarize,
+            sum_ok_vals,
         ),
         over_res.text,
     );
@@ -25035,12 +26479,14 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(mis_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize cursor \"9999:run:wrong\" does not match the facts cursor " ++
                 "\"4000:run:yw_ok\"",
             .summarize,
+            .{ .status = "pass", .summary = "bad cursor" },
         ),
         mis_res.text,
     );
@@ -25074,11 +26520,13 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(empty_res.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize cursor \"9999:run:fake\" does not match the facts cursor \"\"",
             .summarize,
+            .{ .status = "pass", .summary = "fake cursor" },
         ),
         empty_res.text,
     );
@@ -25145,12 +26593,14 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
     );
     try testing.expect(out_of_win.failed);
     try testing.expectEqualStrings(
-        try result_module.refusal_text(
+        try result_module.refusal_text_for(
             arena,
+            .report,
             .bad_value,
             "summarize done_since item 1 cites unknown evidence \"yw_win_old\"; " ++
                 "cite an item id from the provided facts",
             .summarize,
+            .{ .status = "pass", .summary = "cited old" },
         ),
         out_of_win.text,
     );
@@ -25941,7 +27391,13 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_miss.failed);
         try testing.expect(std.mem.startsWith(u8, r_miss.text, "done{}: missing required field: "));
-        try testing.expect(std.mem.endsWith(u8, r_miss.text, result_module.deliver_hint(.fix)));
+        try testing.expect(std.mem.find(u8, r_miss.text, "Form: done{") != null);
+        try testing.expect(std.mem.find(u8, r_miss.text, "deliver{") == null);
+        try testing.expect(std.mem.find(
+            u8,
+            r_miss.text,
+            "checks={{cmd=\"zig build check exit 0\", exit=0}}",
+        ) != null);
     }
     {
         var coord: Coordination = undefined;
@@ -25968,7 +27424,8 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_bad.failed);
         try testing.expect(std.mem.startsWith(u8, r_bad.text, "done{}: invalid result value: "));
-        try testing.expect(std.mem.endsWith(u8, r_bad.text, result_module.deliver_hint(.review)));
+        try testing.expect(std.mem.find(u8, r_bad.text, "Form: done{") != null);
+        try testing.expect(std.mem.find(u8, r_bad.text, "deliver{") == null);
     }
     {
         var coord: Coordination = undefined;
@@ -25997,9 +27454,14 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         try testing.expect(
             std.mem.startsWith(u8, r_nc.text, "done{}: pass needs at least one passing check: "),
         );
-        try testing.expect(std.mem.endsWith(u8, r_nc.text, result_module.deliver_hint(.code)));
+        try testing.expect(std.mem.find(
+            u8,
+            r_nc.text,
+            "Form: done{status=\"pass\", summary=\"edited\"",
+        ) != null);
+        try testing.expect(std.mem.find(u8, r_nc.text, "deliver{") == null);
     }
-    // 2. Summarize pass refusal ends with Form: deliver_hint(.summarize).
+    // 2. Summarize pass refusal ends with Form: done{...} keeping summary.
     {
         var coord: Coordination = undefined;
         try coord.open(gpa, io, clock.clock(), .{
@@ -26028,11 +27490,14 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_sum.failed);
         try testing.expect(std.mem.startsWith(u8, r_sum.text, "done{}: invalid result value: "));
-        try testing.expect(
-            std.mem.endsWith(u8, r_sum.text, result_module.deliver_hint(.summarize)),
-        );
+        try testing.expect(std.mem.find(
+            u8,
+            r_sum.text,
+            "Form: done{status=\"pass\", summary=\"ok\"",
+        ) != null);
+        try testing.expect(std.mem.find(u8, r_sum.text, "deliver{") == null);
     }
-    // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with Form.
+    // 3. Inline deliver{} pass refusal returns ResultRefusal text ending with deliver{} Form.
     {
         var main_coord: Coordination = undefined;
         try main_coord.open(gpa, io, clock.clock(), .{
@@ -26060,9 +27525,11 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         );
         try testing.expect(r_del.failed);
         try testing.expect(std.mem.startsWith(u8, r_del.text, "done{}: missing required field: "));
-        try testing.expect(
-            std.mem.endsWith(u8, r_del.text, result_module.deliver_hint(.investigate)),
-        );
+        try testing.expect(std.mem.find(
+            u8,
+            r_del.text,
+            "Form: deliver{verb=\"investigate\", status=\"pass\", summary=\"done\"",
+        ) != null);
     }
 }
 
@@ -26142,15 +27609,36 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     }, "s_c12", null);
 
     // 1. All statuses (pass, issues, blocked) refused while 2 children live, naming both IDs.
-    const want_two = try result_module.refusal_text(arena, .live_children, "yw_ch1, yw_ch2", .code);
-    for ([_][]const u8{
-        "{\"status\":\"pass\",\"summary\":\"all good\"}",
-        "{\"status\":\"issues\",\"summary\":\"partial\"}",
-        "{\"status\":\"blocked\",\"summary\":\"stuck\"}",
-    }) |args| {
-        const res = try Coordination.helper_call(&coord, arena, .done, args, &stop);
+    for ([_]struct { args: []const u8, status: []const u8, summary: []const u8 }{
+        .{
+            .args = "{\"status\":\"pass\",\"summary\":\"all good\"}",
+            .status = "pass",
+            .summary = "all good",
+        },
+        .{
+            .args = "{\"status\":\"issues\",\"summary\":\"partial\"}",
+            .status = "issues",
+            .summary = "partial",
+        },
+        .{
+            .args = "{\"status\":\"blocked\",\"summary\":\"stuck\"}",
+            .status = "blocked",
+            .summary = "stuck",
+        },
+    }) |case| {
+        const res = try Coordination.helper_call(&coord, arena, .done, case.args, &stop);
         try testing.expect(res.failed);
-        try testing.expectEqualStrings(want_two, res.text);
+        try testing.expectEqualStrings(
+            try result_module.refusal_text_for(
+                arena,
+                .report,
+                .live_children,
+                "yw_ch1, yw_ch2",
+                .code,
+                .{ .status = case.status, .summary = case.summary },
+            ),
+            res.text,
+        );
     }
     // No report request was sent to the host.
     {
@@ -26170,7 +27658,14 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
         .created_ms = 101,
         .ended_ms = 200,
     }, "s_c12", null);
-    const want_one = try result_module.refusal_text(arena, .live_children, "yw_ch2", .code);
+    const want_one = try result_module.refusal_text_for(
+        arena,
+        .report,
+        .live_children,
+        "yw_ch2",
+        .code,
+        .{ .status = "pass", .summary = "all good" },
+    );
     const res_one = try Coordination.helper_call(
         &coord,
         arena,
@@ -26203,6 +27698,257 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     host.stop.store(true, .release);
     host_thread.join();
     joined = true;
+}
+
+test "runner coordination: telemetry events write and query via query{from=events}" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    {
+        var f = try tmp.dir.createFile(io, "ws/.ymir/workflows/proj_wf.lua", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "return { ok = true }\n");
+    }
+    {
+        var f = try tmp.dir.createFile(io, "home/.ymir/workflows/user_wf.lua", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "return { ok = true }\n");
+    }
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ws = try std.fs.path.join(arena, &.{ base, "ws" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    _ = try evidence_git(arena, ws, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, ws, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, ws, &.{ "config", "user.name", "Test" });
+    _ = try evidence_git(arena, ws, &.{ "add", ".ymir/workflows/proj_wf.lua" });
+    _ = try evidence_git(arena, ws, &.{ "commit", "-q", "-m", "init" });
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .home = home,
+        .caller = .{
+            .id = "sup:s_tel",
+            .session = "s_tel",
+            .cwd = ws,
+            .role = .main,
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coord.deinit();
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    // 1. route_guide_fired via RouteState callback hook.
+    const RouteHook = struct {
+        fn on_guide(ctx: ?*anyopaque, kind: Guide.Kind) void {
+            const c: *Coordination = @ptrCast(@alignCast(ctx.?));
+            c.record_route_guide(kind);
+        }
+    };
+    const native_route: @import("../agent/agent.zig").RouteState = .{
+        .context = &coord,
+        .on_route_guide_fn = RouteHook.on_guide,
+    };
+    var guide = Guide.init(gpa);
+    defer guide.deinit();
+    try testing.expect(guide.pick(.route_loose));
+    try testing.expectEqual(@as(?Guide.Kind, .route_loose), guide.last_route_kind);
+    native_route.on_route_guide(guide.last_route_kind.?);
+
+    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, native).
+    const wf_proj = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"proj_wf\"}",
+    );
+    try testing.expect(!wf_proj.failed);
+    const wf_user = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"user_wf\"}",
+    );
+    try testing.expect(!wf_user.failed);
+    const wf_nat = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"lane\",\"args\":{\"task\":\"check\"}}",
+    );
+    try testing.expect(!wf_nat.failed);
+
+    // 3. coord_refusal across done, deliver, workflow.start, subagent.status, agent.orchestrator.
+    const ref_done = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"x\"}",
+        &stop,
+    );
+    try testing.expect(ref_done.failed);
+    const ref_deliv = try Coordination.helper_call(
+        &coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"x\"}",
+        &stop,
+    );
+    try testing.expect(ref_deliv.failed);
+    const ref_wf = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"nonexistent_wf\"}",
+    );
+    try testing.expect(ref_wf.failed);
+    const ref_status = try Coordination.helper_call(
+        &coord,
+        arena,
+        .subagent_status,
+        "{}",
+        &stop,
+    );
+    try testing.expect(ref_status.failed);
+    // Include "plan" so agent_call exercises obj.swapRemove("plan") before refusal logging.
+    const ref_orch = try Coordination.helper_call(
+        &coord,
+        arena,
+        .agent,
+        "{\"action\":\"orchestrator\",\"plan\":1}",
+        &stop,
+    );
+    try testing.expect(ref_orch.failed);
+
+    // 4. autofill_applied via deliver{} inferring verb from an open inline stage.
+    const h = coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+    const deliv_ok = try Coordination.helper_call(
+        &coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"found root cause\"," ++
+            "\"result\":{\"answer\":\"root cause confirmed\"}}",
+        &stop,
+    );
+    try testing.expect(!deliv_ok.failed);
+
+    // 5. Query all 4 new EventKind rows through query{from="events"}.
+    const q_route = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"route_guide_fired\"}}",
+        &stop,
+    );
+    try testing.expect(!q_route.failed);
+    try testing.expect(std.mem.find(u8, q_route.details_json, "route_loose") != null);
+
+    const q_wf = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"workflow_resolved\"}}",
+        &stop,
+    );
+    try testing.expect(!q_wf.failed);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "project_lua") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "user_lua") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "native") != null);
+
+    const q_ref = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"coord_refusal\"}}",
+        &stop,
+    );
+    try testing.expect(!q_ref.failed);
+    try testing.expect(std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"done\\\"") != null);
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"deliver\\\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.start\\\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"subagent.status\\\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"agent.orchestrator\\\"") != null,
+    );
+
+    const q_auto = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"autofill_applied\"}}",
+        &stop,
+    );
+    try testing.expect(!q_auto.failed);
+    try testing.expect(std.mem.find(u8, q_auto.details_json, "deliver") != null);
+    try testing.expect(std.mem.find(u8, q_auto.details_json, "verb") != null);
+}
+
+test "runner coordination: classify_refusal_kind and workflow_tool_name handle edge cases" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(
+        CoordRefusalKind.bad_value,
+        classify_refusal_kind("checks must be a list"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.bad_value,
+        classify_refusal_kind("done{}: invalid result value: bad checks"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.no_checks,
+        classify_refusal_kind("done: pass needs checks"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.no_checks,
+        classify_refusal_kind("checks=\"from_run\" has no recorded checks in this run"),
+    );
+
+    const long_pad: [300]u8 = @splat('x');
+    const long_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"action\":\"start\",\"task\":\"{s}\"}}",
+        .{&long_pad},
+    );
+    try testing.expectEqualStrings("workflow.start", workflow_tool_name(arena, long_args));
 }
 
 test {

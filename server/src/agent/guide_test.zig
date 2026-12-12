@@ -2271,10 +2271,10 @@ test "guide: route_loose fires for 2+ start verbs or 2nd start while a child run
     };
     const first = try guide.hint(arena, ctx, &two_starts, false);
     try testing.expectEqualStrings(
-        "These lanes depend on each other or run together: one workflow.start{} holds them, " ++
-            "checks each step's typed result and ends as one mail. Next: " ++
-            "workflow.start{name=\"<goal>\", code=[=[local a=subagent.code{task=args.a, " ++
-            "accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}}",
+        "These lanes belong together: use workflow.start{name=\"lane\", args={...}} or " ++
+            "workflow.start{code=[=[local a=subagent.code{task=args.a, accept=args.accept_a}; " ++
+            "local r=subagent.review{of=a.run}]=], args={...}} " ++
+            "(or agent.orchestrator{goal=...} for an open-ended goal).",
         first,
     );
 

@@ -52,6 +52,8 @@ rw_files: std.ArrayList([]u8) = .empty,
 phase: phase_module.State,
 /// Per-session state for route guide hints.
 route: route_module.RouteState = .{},
+/// Most recent route guide hint kind fired during the last `turn`/`hint` call; null if none.
+last_route_kind: ?Kind = null,
 /// The tree after the last batch: a change no edit explains is a change a command made.
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
@@ -147,6 +149,22 @@ pub const Kind = enum {
     route_review,
     /// A cleanup was refused with CleanupRefusal.not_merged_not_saved.
     route_cleanup,
+
+    pub fn is_route(kind: Kind) bool {
+        return switch (kind) {
+            .route_loose,
+            .route_inline,
+            .route_result,
+            .route_children,
+            .route_refused,
+            .route_status,
+            .route_clone,
+            .route_review,
+            .route_cleanup,
+            => true,
+            else => false,
+        };
+    }
 };
 
 pub const GUIDE_HINT_MAX: u8 = 2;
@@ -203,10 +221,10 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.",
-    .route_loose = "These lanes depend on each other or run together: one workflow.start{} " ++
-        "holds them, checks each step's typed result and ends as one mail. Next: " ++
-        "workflow.start{name=\"<goal>\", code=[=[local a=subagent.%s{task=args.a, " ++
-        "accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}}",
+    .route_loose = "These lanes belong together: use workflow.start{name=\"lane\", args={...}} " ++
+        "or workflow.start{code=[=[local a=subagent.%s{task=args.a, accept=args.accept_a}; " ++
+        "local r=subagent.review{of=a.run}]=], args={...}} " ++
+        "(or agent.orchestrator{goal=...} for an open-ended goal).",
     .route_inline = "You are doing a %s stage by hand: subagent.%s{inline=true, task=...} " ++
         "returns its checklist and the fields deliver{} needs; then deliver{verb=\"%s\", ...}.",
     .route_result = "The %s result needs: %s. Form: %s{status=\"pass\", summary=..., " ++
@@ -329,6 +347,7 @@ pub fn pick(guide: *Guide, kind: Kind) bool {
     };
     if (guide.fired.get(kind) >= limit) return false;
     guide.fired.set(kind, guide.fired.get(kind) + 1);
+    if (kind.is_route()) guide.last_route_kind = kind;
     return true;
 }
 
@@ -378,6 +397,7 @@ pub fn turn(
     calls: []const Call,
     explored: bool,
 ) error{OutOfMemory}![]const u8 {
+    guide.last_route_kind = null;
     const state = &guide.phase;
     try state.read_done(arena, context.answer);
     var ops = try guide.ops_of(arena, context, calls);
@@ -628,6 +648,7 @@ pub fn hint(
     explored: bool,
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
+    guide.last_route_kind = null;
     for (calls) |call| try guide.track(context, call);
     const route = try route_module.evaluate(guide, arena, context, calls);
     if (route.len > 0) {

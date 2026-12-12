@@ -31,6 +31,7 @@ pub const BakedStrategy = enum {
     finding,
     finding_fan,
     design,
+    docs,
     integrate,
 
     /// Comma-separated list of all baked strategy names for prompts and refusals.
@@ -55,7 +56,7 @@ pub const BakedStrategy = enum {
             .review => .review,
             .investigate => .finding,
             .design => .design,
-            .docs => .solo,
+            .docs => .docs,
             .integrate => .integrate,
             .eval => .review,
             .summarize => .plain,
@@ -819,4 +820,12 @@ pub fn format_line(w: *std.Io.Writer, resolved: Resolved) std.Io.Writer.Error!vo
         resolved.kind,
         resolved.source.label(),
     });
+}
+
+test "strategy: BakedStrategy includes docs and defaults docs kind to docs" {
+    const testing = std.testing;
+    try testing.expectEqual(BakedStrategy.docs, try BakedStrategy.parse("docs"));
+    try testing.expectEqual(BakedStrategy.docs, BakedStrategy.default_for(.docs));
+    try testing.expectEqual(StrategyRef{ .baked = .docs }, try StrategyRef.parse("docs"));
+    try testing.expect(std.mem.find(u8, BakedStrategy.NAMES, "docs") != null);
 }

@@ -186,7 +186,7 @@ test "subagent.cleanup: refuses empty selector and dry run lists nothing for unk
 }
 
 /// The form that every report{} shape refusal ends with.
-const REPORT_FORM_TEXT = "Form: report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+const REPORT_FORM_TEXT = "Form: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
     "issues={\"...\"}, not_checked={\"...\"}}";
 
@@ -206,15 +206,16 @@ test "quote refusal: report quotes the status and the check command" {
             .text = "[string \"codemode\"]:1: done{}: pass needs at least one passing check: " ++
                 "check \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" exited 1; fix it and " ++
                 "run it again, or report status=\"issues\" with the failure in issues. Form: " ++
-                comptime @import("../subagent/result.zig").deliver_hint(.code),
+                "done{status=\"pass\", summary=\"s\", checks={{cmd=\"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
+                "\u{1f600}\u{fffd}\", exit=1}}}",
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1.5}}}))",
             .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
                 "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\": exit 1.5 is not a whole " ++
-                "number.. Form: " ++
-                comptime @import("../subagent/result.zig").deliver_hint(.code),
+                "number.. Form: done{status=\"pass\", summary=\"s\", " ++
+                "checks={{cmd=\"...\", exit=0}}}",
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
@@ -222,8 +223,8 @@ test "quote refusal: report quotes the status and the check command" {
             .text = "[string \"codemode\"]:1: done{}: invalid result value: report{}: check " ++
                 "\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" has no exit: give the exit " ++
                 "status you read, as {cmd=\"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\", " ++
-                "exit=0}.. Form: " ++
-                comptime @import("../subagent/result.zig").deliver_hint(.code),
+                "exit=0}.. Form: done{status=\"pass\", summary=\"s\", " ++
+                "checks={{cmd=\"...\", exit=0}}}",
         },
     });
 }
