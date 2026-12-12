@@ -22,6 +22,7 @@ pub const Report = struct { line: []const u8, evidence: []const Evidence };
 pub const Named = struct {
     @"test": []const u8,
     package: []const u8,
+    explicit_package: bool = false,
 };
 
 pub const Names = union(enum) { tests: []const Named, why: []const u8 };
@@ -77,11 +78,12 @@ fn named(input: Value) ?Named {
         else => return null,
     }
     if (test_name.len == 0) return null;
+    const explicit_package = package.len > 0;
     if (package.len == 0) {
         const dot = std.mem.findLast(u8, test_name, ".") orelse 0;
         package = if (dot == 0) test_name else test_name[0..dot];
     }
-    return .{ .@"test" = test_name, .package = package };
+    return .{ .@"test" = test_name, .package = package, .explicit_package = explicit_package };
 }
 
 pub const Kind = enum { tests, headless, check, fmt, step };
@@ -305,7 +307,12 @@ fn covered(record: Record, test_name: Named) bool {
         .check, .fmt, .step => return false,
     }
     if (record.names.len > 0) {
-        if (whole(test_name)) return false;
+        if (whole(test_name)) {
+            // A bare test name (e.g. Zig test without a dot) matches an exact recorded filter,
+            // while a package name ("pkg") does not match a single test ("pkg.one").
+            for (record.names) |name| if (std.mem.eql(u8, name, test_name.@"test")) return true;
+            return false;
+        }
         for (record.names) |name| if (matches(name, test_name.@"test")) return true;
         return false;
     }
@@ -316,9 +323,7 @@ fn covered(record: Record, test_name: Named) bool {
 
 fn red(record: Record, test_name: Named) bool {
     if (!covered(record, test_name)) return false;
-    if (!whole(test_name)) {
-        for (record.failed) |failed| if (matches(failed, test_name.@"test")) return true;
-    }
+    for (record.failed) |failed| if (matches(failed, test_name.@"test")) return true;
     return !record.ok and (whole(test_name) or record.names.len > 0);
 }
 
@@ -467,4 +472,38 @@ test "red green: recorded_checks keeps latest executions and excludes non-test s
     try testing.expect(r2.matches_ran("zig build check", 0));
     try testing.expect(r2.matches_ran("zig fmt --check a.zig b.zig", 0));
     try testing.expect(r2.matches_ran("zig build test -Dfilter=one", 0));
+}
+
+test "red green: bare Zig test name recorded via tests{names=...} red then green verifies in history" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = switch (try names(arena, .{ .string = "done: signature and contract" }, 8)) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const records = [_]Record{
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=done: signature and contract'",
+            .names = &.{"done: signature and contract"},
+            .state = "base1234",
+            .ok = false,
+            .exit = 1,
+            .failed = &.{"codemode.helpers_test.done: signature and contract"},
+        },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_server -Dui=none '-Dfilter=done: signature and contract'",
+            .names = &.{"done: signature and contract"},
+            .state = "head5678",
+            .ok = true,
+            .exit = 0,
+            .passed = 1,
+        },
+    };
+    const h = try history(arena, &records, parsed, "head5678");
+    try testing.expectEqual(std.meta.Tag(History).verified, std.meta.activeTag(h));
 }

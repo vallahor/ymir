@@ -1,11 +1,11 @@
 {
-  // tests{names={...}}: zig build test_server -Dfilter=NAME for each name; tests{packages=
-  // {"ui_test"}} runs the wire client and TUI tests instead (any test step of build.zig).
+  // tests{names={...}}: zig build test_server -Dui=none -Dfilter=NAME for each name;
+  // tests{packages={"ui_test"}} runs the wire client and TUI tests instead (any test step of build.zig).
   "runners": [
     {
       "id": "tests",
       "run": ["zig", "build", "{args}", "-Dfilter={name}"],
-      "args": ["test_server"],
+      "args": ["test_server", "-Dui=none"],
       "format": "zig"
     }
   ],
