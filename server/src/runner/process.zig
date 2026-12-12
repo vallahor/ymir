@@ -6572,7 +6572,7 @@ const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
 const PROVIDER_END_NEXT =
-    "Next: resume it: subagent{action=\"resume\", id=\"yw_provider\"}\n\n";
+    "Next: resume it: subagent.handoff{id=\"yw_provider\", restart=true, text=\"...\"}\n\n";
 
 test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_subagent_provider_end(.{
@@ -10008,7 +10008,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
         "already applied; reads run first; effects run in script order and do not run after a " ++
         "failure; a failure the script does not read stops what comes after it.";
     const edit =
-        \\edit{path="src/a.go", old="count := 0", new="count := 1"}
+        \\edit{path="src/a.go", line=4, replace="\tcount := 1"}
         \\
     ;
     const Case = struct { code: []const u8, guide: []const u8 };

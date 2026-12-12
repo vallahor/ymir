@@ -30,7 +30,7 @@ const Meant = struct { helper: helpers.Helper, field: []const u8, fix: []const u
 const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "diff", .fix = "hunks=true" },
     .{ .helper = .git, .field = "patch", .fix = "hunks=true" },
-    .{ .helper = .git, .field = "stat", .fix = "names=true" },
+    .{ .helper = .git, .field = "stat", .fix = "git{} already includes diff stat (or git.diff{stat=true})" },
     .{ .helper = .git, .field = "cached", .fix = "staged=true" },
     .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
     .{ .helper = .tests, .field = "test", .fix = "names" },
@@ -690,7 +690,7 @@ fn tool_problems(
     try problems.appendSlice(arena, types.items);
 }
 
-const BareReadField = enum {
+pub const BareReadField = enum {
     whole,
     lines,
     json,
@@ -702,7 +702,7 @@ const BareReadField = enum {
     match_regex,
     max_bytes,
 };
-const BareEditField = enum {
+pub const BareEditField = enum {
     mode,
     file,
     lines,
@@ -723,7 +723,7 @@ const BareEditField = enum {
     expect,
     dry,
 };
-const BareGrepField = enum {
+pub const BareGrepField = enum {
     regex,
     literal,
     glob,

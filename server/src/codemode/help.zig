@@ -16,58 +16,64 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
         ".msg{}, .cancel{id}, .wait{ids}, .handoff{id, model?|effort?|limit?|give?|restart?}, " ++
         ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
-    .{ "subagent.code", "subagent.code{task:string, accept:string[], query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
-        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+    .{ "subagent.code", "subagent.code{task?:string, accept?:string[], fix?:string, " ++
+        "issue?:string, pr?:string, query?:table | query_skip?:string, name?:string, " ++
+        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a code subagent." },
-    .{ "subagent.fix", "subagent.fix{task:string, accept:string[], query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
-        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+    .{ "subagent.fix", "subagent.fix{task?:string, accept?:string[], issue?:string, " ++
+        "pr?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
+        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a fix subagent." },
-    .{ "subagent.investigate", "subagent.investigate{task:string, query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
-        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
-        "{run:string, role:string, text}: starts an investigate subagent." },
+    .{ "subagent.investigate", "subagent.investigate{task?:string, issue?:string, pr?:string, " ++
+        "fix?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, step?:integer, " ++
+        "plan?:integer, brief?:string, group?:string, policy?:table, metadata?:table, " ++
+        "request?:integer, strategy?:string} -> {run:string, role:string, text}: starts an " ++
+        "investigate subagent." },
     .{ "subagent.design", "subagent.design{task:string, query?:table | query_skip?:string, " ++
         "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
         "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
-        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
-        "text}: starts a design subagent." },
+        "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
+        "{run:string, role:string, text}: starts a design subagent." },
     .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
         "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
         "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
-        "{run:string, role:string, text}: starts a docs subagent." },
-    .{ "subagent.review", "subagent.review{task:string, of:string, query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
-        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer, strategy?:string} " ++
+        "-> {run:string, role:string, text}: starts a docs subagent." },
+    .{ "subagent.review", "subagent.review{task:string, of?:string, pr?:string, " ++
+        "issue?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
+        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a reviewer subagent for `of`." },
     .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
         "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
         "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
         "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
-        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
-        "text}: starts an evaluation reviewer for `of`." },
+        "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
+        "{run:string, role:string, text}: starts an evaluation reviewer for `of`." },
     .{ "subagent.integrate", "subagent.integrate{task:string, accept?:string[], " ++
         "of?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
         "effort?:string, inline?:boolean, worktree?:boolean, group?:string, " ++
-        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts " ++
-        "an integrate subagent (workflow verb alias for kind=\"integrate\")." },
+        "metadata?:table, request?:integer, strategy?:string} -> " ++
+        "{run:string, role:string, text}: starts an integrate subagent " ++
+        "(workflow verb alias for kind=\"integrate\")." },
     .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
         "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
         "effort?:string, inline?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
-        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
-        "{run:string, role:string, text}: starts a read-only summarize subagent." },
+        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:string} -> {run:string, role:string, text}: starts a read-only summarize " ++
+        "subagent." },
     .{ "subagent.specialist", "subagent.specialist{name:string, task:string, " ++
         "specialist?:string, query?:table | query_skip?:string, model?:string, " ++
         "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
-        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts a " ++
-        "named specialist subagent." },
+        "metadata?:table, request?:integer, strategy?:string} -> " ++
+        "{run:string, role:string, text}: starts a named specialist subagent." },
     .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
         "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
         "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
@@ -81,10 +87,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
         "activity=true returns live progress (optional `id`, `minutes`); " ++
         "brief=true returns the run's brief/task and later messages (requires `id`)." },
-    .{ "subagent.handoff", "subagent.handoff{id?:string, model?:string, effort?:string, " ++
-        "limit?:integer, give?:string, restart?:boolean|string, text?:string} -> " ++
-        "{run, text} | {text}: read form (only `id`) returns the deterministic handoff packet; " ++
-        "write forms apply model/effort, tree slot limit (main only), give, or restart/resume." },
+    .{ "subagent.handoff", "subagent.handoff{id?:string, name?:string, model?:string, " ++
+        "effort?:string, limit?:integer, give?:string, restart?:boolean|string, " ++
+        "text?:string} -> {run, text} | {text}: read form (only `id`) returns the " ++
+        "deterministic handoff packet; write forms rename or apply model/effort, tree slot " ++
+        "limit (main only), give, or restart/resume." },
     .{ "subagent.cleanup", "subagent.cleanup{ids?:string[] | filters?:table, dry?:boolean, " ++
         "expect?:integer, discard?:boolean} -> {runs, text}: routes to worktree housekeeping; " ++
         "dry=true lists without deleting; expect=N mismatch deletes nothing and reports the " ++
@@ -219,16 +226,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "worktree list. Refuses links (lstat) and checks bash policy on the equivalent rm -rf." },
     .{ "headless", "headless{scripts?:string[], seconds?:integer} -> tests{} fields plus " ++
         "results:{script, ok, step, line, expected, got, screenshot}[]." },
-    .{ "steps", "steps{{name, command, seconds?}|\"command\", ..., dir?:string, env?:table, " ++
-        "keep_going?:boolean, wait?:integer, job?:string, seconds?:integer} -> {ok?, job?, " ++
-        "state?, failed?:string (the first step that failed), steps:{name, command, ok, exit, " ++
+    .{ "steps", "steps{filters?:string[], check?:boolean, fmt?:boolean, tests?:boolean, " ++
+        "names?:string[], packages?:string[], base?:string, seconds?:integer, dir?:string, " ++
+        "env?:table, keep_going?:boolean, wait?:integer} | " ++
+        "steps{{name, command, seconds?}|\"command\", ..., dir?:string, env?:table, " ++
+        "keep_going?:boolean, wait?:integer, seconds?:integer} | steps{job:string, " ++
+        "wait?:integer} -> {ok?, job?, state?, failed?:string, steps:{name, command, ok, exit, " ++
         "ms?, timed_out, tail, log?, spill?, lines?, failure_lines?, running?, runner?, " ++
-        "failures?, leaks?, results?, error?}[], not_run:string[], text}: runs the commands " ++
-        "in order (dir runs each in that folder as cd DIR &&; env adds K=V prefixes; " ++
-        "keep_going=true runs past failures; wait=N returns a running job past N s and " ++
-        "steps{job=ID, wait=N} gets the end). A passed step is one line; a failure shows its " ++
-        "exit, time, log path and failure lines. A step that runs the project's tests or " ++
-        "headless runner (checks.json) runs as tests{} / headless{} and adds its parsed failures." },
+        "failures?, leaks?, results?, error?}[], not_run:string[], text}: lane-check mode " ++
+        "runs project check/fmt/tests; command-list mode runs commands in order (pass " ++
+        "checks=\"from_run\" to done{})." },
     .{ "gate", "gate{seconds?:integer, wait?:integer (150), job?:string} -> steps{} result plus job " ++
         "and state for the checks.json \"gate\" list (a runner id or a command each, in " ++
         "order), run as one background job: it waits up to wait s; while the job runs, " ++
@@ -242,24 +249,26 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}.\n" ++
         "Typed native verbs (all return {ok, exit, action, sha?, branch?, changed?, conflicts?, " ++
         "items?, stdout, stderr, text}; policy-gated, no shell):\n" ++
-        "  Read: git.status{}, git.diff{staged?, stat?, names?, hunks?, base?, rev?, " ++
-        "range?, paths?}, " ++
-        "git.log{limit?, files?, paths?}, git.show{spec?|rev?, path?, from?, stat?}, " ++
-        "git.blame{path, from?, to?}, " ++
+        "  Read: git.status{paths?}, git.diff{staged?, stat?, names?, hunks?, context?, " ++
+        "base?, rev?, range?, paths?}, " ++
+        "git.log{base?, rev?, range?, limit?, files?, paths?}, " ++
+        "git.show{spec?|rev?, path?, from?, stat?}, git.blame{path, from?, to?}, " ++
         "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?}, " ++
-        "git.branches{all?, remotes?}, git.tags{pattern?, limit?}, git.stashes{limit?}.\n" ++
+        "git.branches{all?, remotes?, limit?}, git.tags{pattern?, limit?}, " ++
+        "git.stashes{limit?}.\n" ++
         "  Write: git.add{paths?|all?|update?}, " ++
         "git.commit{message?, all?, amend?, allow_empty?, no_edit?, paths?}, " ++
         "git.cherry_pick{rev?|revs?, mode?=\"pick\"|\"abort\"|\"continue\"|\"skip\", " ++
         "no_commit?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|\"squash\"|" ++
-        "\"abort\"|\"continue\", message?}, " ++
+        "\"abort\"|\"continue\", ff_only?, message?}, " ++
         "git.rebase{onto?, mode?=\"start\"|\"abort\"|\"continue\"|\"skip\", autostash?}, " ++
         "git.switch{branch, create?, start_point?, detach?, force?}, " ++
         "git.branch{action?=\"list\"|\"create\"|\"delete\"|\"rename\", " ++
-        "name?, new_name?, force?}, " ++
-        "git.tag{action?=\"list\"|\"create\"|\"delete\", name?, target?, message?, force?}, " ++
+        "name?, new_name?, start_point?, all?, remotes?, limit?, force?}, " ++
+        "git.tag{action?=\"list\"|\"create\"|\"delete\", name?, target?, message?, " ++
+        "pattern?, limit?, force?}, " ++
         "git.stash{action?=\"list\"|\"push\"|\"pop\"|\"apply\"|\"drop\"|\"show\", " ++
-        "message?, index?, paths?}, " ++
+        "message?, index?, paths?, include_untracked?, limit?}, " ++
         "git.restore{paths, staged?, worktree?, source?}, " ++
         "git.reset{mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?}, " ++
         "git.fetch{remote?, refspec?, prune?, tags?, all?}, " ++
@@ -332,8 +341,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "tostring gives one line per part." },
 
     .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|\"ymir\"|id|path (project), " ++
-        "sql:string, args?:any[], " ++
-        "limit?:integer (200, max 2000), schema?:boolean} -> {columns, rows={{col=value}}, " ++
+        "sql:string, args?:any[], limit?:integer (200, max 2000), schema?:boolean, " ++
+        "project?:string} -> {columns, rows={{col=value}}, " ++
         "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
         "id opens its session.db, also another session's unless its settings lock it. Tables " ++
         "and columns that hold credentials are refused. project and planner show only your " ++
@@ -436,26 +445,29 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "at; reports: run, at, status, summary; checks: run, at, kind, ok, exit, passed" },
     .{ "transcript", "transcript{id?:session or run id (\"session\": this one), " ++
         "role?:\"user\"|\"assistant\"|\"toolResult\", tool?:string, grep?:string, from?:integer, " ++
-        "last?:integer, limit?:integer (50)} -> {items={{n, at, role, tool, text}}, more, " ++
-        "text}: a conversation's messages from its session.db agent_message (text: the " ++
-        "message text and tool calls, thinking left out)." },
+        "last?:integer, limit?:integer (50), project?:string} -> " ++
+        "{items={{n, at, role, tool, text}}, more, source?, text}: a conversation's messages " ++
+        "from its session.db agent_message (text: the message text and tool calls, thinking " ++
+        "left out)." },
 
-    .{ "workflow", "workflow.start{code:string | path:string, name?:string, args?:any, " ++
-        "inline?:boolean} -> {run:string, text:string}; workflow.run{code:string | path:string, " ++
-        "name?:string, args?:any, inline?:boolean} -> {run:string, text:string}; " ++
-        "workflow.resume{ref:string} -> {run:string, text:string}; " ++
+    .{ "workflow", "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
+        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
+        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
-    .{ "workflow.start", "workflow.start{code:string | path:string, name?:string, args?:any, " ++
-        "inline?:boolean} -> {run:string, text:string}: main only; starts a durable workflow " ++
-        "(code and path as in workflow.run) that runs on its own; its end comes as mail. " ++
-        "inline=true: one background actor runs its stages and ends each with deliver{}." },
-    .{ "workflow.run", "workflow.run{code:string | path:string, name?:string, args?:any, " ++
-        "inline?:boolean} -> {run:string, text:string}: starts a durable workflow from inline " ++
-        "Lua (code) or a workspace file (path inside the workspace after symlink resolution, " ++
-        "read with the caller's read policy, 64 KiB cap). Without inline it is the " ++
-        "orchestrator's form. inline=true or a first line `--- inline=true` (main and " ++
-        "orchestrator): text is the first stage brief; you do the stage and end it with " ++
-        "deliver{}, which returns the next brief or the end." },
+    .{ "workflow.start", "workflow.start{code?:string | path?:string | name?:string, " ++
+        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}: main only; starts a durable workflow (code, path, or " ++
+        "named workflow) that runs on its own; its end comes as mail. inline=true: one " ++
+        "background actor runs its stages and ends each with deliver{}." },
+    .{ "workflow.run", "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
+        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
+        "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), or " ++
+        "a saved/native workflow name. Without inline it is the orchestrator's form. " ++
+        "inline=true or a first line `--- inline=true`: text is the first stage brief; " ++
+        "end each stage with deliver{}." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
     .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
@@ -494,19 +506,89 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "under the list policy; raises where statvfs is not available." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
+    .{ "read", "read{path?:string, lines?:boolean|{a,b}|{{a,b},...}, offset?:integer, " ++
+        "limit?:integer, whole?:boolean, json?:boolean, jsonl?:boolean, tail?:integer|boolean, " ++
+        "match?:string, match_regex?:boolean, max_bytes?:integer, " ++
+        "region?:integer|{line:integer, context?:integer}, symbol?:string, " ++
+        "symbols?:string[], outline?:boolean, kinds?:string[], body?:boolean, " ++
+        "skeleton?:boolean, callees?:boolean, callers?:boolean, full?:boolean, " ++
+        "paths?:string[]|qid, qid?:string} -> text (plain read; {structured=true} -> " ++
+        "{path, first, last, total, lines} | {path, items}) or text-printable table " ++
+        "{mode, entries, paths, content?, lines?, data?, json?, rows?, truncated, text} " ++
+        "(unified options). Bare read{path} reads whole file up to 800 lines." },
     .{ "edit", "edit{path:string, lines:{a,b}, replace:string, dry?:boolean} | " ++
-        "edit{path:string, line:integer, before|after|replace:string, dry?:boolean} | " ++
-        "edit{path:string, edits:{{lines:{a,b}, replace:string} | " ++
+        "edit{path:string, line:integer, last?:integer, before|after|replace:string, " ++
+        "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string} | " ++
         "{line:integer, before|after|replace:string}, ...}, dry?:boolean} | " ++
-        "edit{glob|paths|qid, find:string, with:string, regex?:boolean, " ++
+        "edit{glob|paths|qid, find:string, with:string, mode?:string, regex?:boolean, " ++
         "kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
-        "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, expect?:integer, " ++
-        "dry?:boolean} -> {ok, files_changed, edits_applied, changed_paths, mode, text}. " ++
-        "Atomic per call; positional edits use inclusive line numbers from read{}." },
+        "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, mode?:string, " ++
+        "expect?:integer, dry?:boolean} -> {ok, files_changed, edits_applied, changed_paths, " ++
+        "mode, text}. Atomic per call; positional edits use inclusive line numbers from read{}." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
-        "regex?:boolean, limit?:integer, context?:integer, kind?:string} -> " ++
-        "{rows, paths, groups?, qid, text}. Omit pattern to list files. Pipes directly via " ++
-        "r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
+        "ext?:string, regex?:boolean, literal?:boolean, case?:string, count?:boolean, " ++
+        "depth?:integer, limit?:integer, max?:integer, context?:integer, expand?:string, " ++
+        "body?:boolean} -> {rows, paths, groups?, qid, mode, total, truncated, text} " ++
+        "(text only when context, expand, or body is set). Omit pattern to list files. " ++
+        "Pipes via r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
+    .{ "http", "http{url:string, method?:string, headers?:table, query?:table, body?:string, " ++
+        "json?:any, body_kind?:string, auth?:table, credentials?:table, " ++
+        "credential_bindings?:table, timeout_ms?:integer, max_response_bytes?:integer} -> " ++
+        "{ok, status, headers, body, json?, truncated?, redacted?, text}: vault-backed HTTPS " ++
+        "with response redaction." },
+    .{ "help", "help(query:string, opts?:{kind?:string, limit?:integer}) -> string: live " ++
+        "search over built-ins, MCP tools, recipes, plugins, glossary, and rules." },
+    .{ "recipe", "recipe.list{} | recipe.save{name, description, body, inputs?} | " ++
+        "recipe.load{name} | recipe.run{name, args?|inputs?} -> text/table: saved Lua macros." },
+    .{ "recipe.list", "recipe.list{} -> {items, text}: lists saved project recipes." },
+    .{ "recipe.save", "recipe.save{name:string, description:string, body:string, " ++
+        "inputs?:table[]} -> {name, path, text}: saves a project recipe." },
+    .{ "recipe.load", "recipe.load{name:string} -> {name, description, inputs, body, text}: " ++
+        "loads a saved recipe definition." },
+    .{ "recipe.run", "recipe.run{name:string, args?:table, inputs?:table} -> any: runs a " ++
+        "saved recipe with args." },
+    .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
+        "(must be the sole statement in the script)." },
+    .{ "resume", "resume{run:string, edit?:integer, lines?:{a,b}, line?:integer, " ++
+        "last?:integer, replace?:string, before?:string, after?:string} | " ++
+        "resume{run:string, code:string} -> patches a failed kept script and resumes it " ++
+        "(must be the sole statement in the script)." },
+    .{ "mark", "mark{paths?:string[]} -> mark_id:string: snapshots file hashes for revert()." },
+    .{ "revert", "revert(mark_id:string) | revert{mark_id, always?:boolean} -> {reverted, " ++
+        "text}: restores files changed since mark_id in reverse order." },
+    .{ "pr", "pr{number?:integer, pr?:integer, query?:string, state?:string, limit?:integer, " ++
+        "page?:integer, repo?:string} | pr.<verb>{...} -> {ok, ..., text}: read, search, " ++
+        "review, and manage GitHub pull requests (verbs: get, list, search, create, edit, " ++
+        "close, reopen, merge, diff, files, checks, comments, comment, review_comments, " ++
+        "reply, edit_comment, review; call signature(\"pr.<verb>\"))." },
+    .{ "issue", "issue{number?:integer, issue?:integer, query?:string, state?:string, " ++
+        "labels?:string[], limit?:integer, page?:integer, repo?:string} | issue.<verb>{...} " ++
+        "-> {ok, ..., text}: read, search, and manage GitHub issues (verbs: get, list, " ++
+        "search, create, edit, close, reopen, comments, comment, edit_comment; call " ++
+        "signature(\"issue.<verb>\"))." },
+    .{ "decide", "decide{what:string, why:string, evidence:string, result?:string, " ++
+        "step?:integer, plan?:integer} | decide{id:integer, result:string, plan?:integer} -> " ++
+        "{plan, decision, text}: records or resolves a decision." },
+    .{ "backlog", "backlog{add?:string, kind?:\"task\"|\"question\", id?:integer, " ++
+        "done?:string, blocked?:string, state?:string, answer?:string} -> {id, state, text}: " ++
+        "adds or updates a session backlog item." },
+    .{ "branch", "branch{run:string, disposition:\"held_for_user\"|\"rejected\"|" ++
+        "\"superseded\", reason:string} | branch{prune:true, run?:string, runs?:string[], " ++
+        "confirm?:boolean} -> {..., text}: records branch disposition or prunes branches." },
+    .{ "request", "request{text?:string, kind?:string, id?:integer, state?:string, " ++
+        "run?:string, rank?:integer, done?:string, blocked?:string, decision?:integer} -> " ++
+        "{id, kind, state, text, run, rank, session, decision}: creates or updates a backlog " ++
+        "request." },
+    .{ "commitment", "commitment{add?:string, kind?:string, source?:table, parts?:table[], " ++
+        "run?:string, id?:integer, part?:integer, state?:string, branch?:string, " ++
+        "commit?:string, gate?:string, test?:string, reason?:string, check?:boolean, " ++
+        "file?:string} -> {..., text}: tracks commitments and completion gates." },
+    .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
+        "text: loads, drops, selects, or deselects one named skill per call." },
+    .{ "console", "console.log(...) | .info(...) | .warn(...) | .error(...) | .debug(...) " ++
+        "-> nothing: prints values joined by a space." },
+    .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
+        "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
         "env?:table, timeout?:integer, background?:boolean, job?:string, wait?:integer, " ++
         "kill?:boolean, status_only?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
@@ -560,8 +642,63 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "db", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "name", "sql", "args", "limit", "schema" },
+            .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
             .required = null,
+        },
+    } } },
+    .{ "ask_user", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"questions"},
+            .required = &.{"questions"},
+        },
+    } } },
+    .{ "backlog", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "add", "kind", "id", "done", "blocked", "state", "answer" },
+            .required = &.{},
+        },
+    } } },
+    .{ "branch", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "run", "disposition", "reason", "prune", "runs", "confirm" },
+            .required = &.{},
+        },
+    } } },
+    .{ "claim", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "paths", "priority" },
+            .required = &.{"paths"},
+        },
+    } } },
+    .{ "commitment", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "add",    "kind",   "source", "parts", "run",    "id",    "part", "state",
+                "branch", "commit", "gate",   "test",  "reason", "check", "file",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "continue", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"run"},
+            .required = &.{"run"},
+        },
+    } } },
+    .{ "decide", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "result", "plan" },
+            .required = &.{ "id", "result" },
+        },
+        .{
+            .fields = &.{ "what", "why", "evidence", "result", "step", "plan" },
+            .required = &.{ "what", "why", "evidence" },
+        },
+    } } },
+    .{ "decisions", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "query", "limit", "id", "offset" },
+            .required = &.{},
         },
     } } },
     .{ "decision", Arguments{ .variants = &.{
@@ -637,25 +774,26 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "edit", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "path", "lines", "replace", "before", "after", "dry" },
+            .fields = &.{ "path", "file", "lines", "replace", "before", "after", "dry" },
             .required = &.{ "path", "lines" },
         },
         .{
-            .fields = &.{ "path", "line", "last", "before", "after", "replace", "dry" },
+            .fields = &.{ "path", "file", "line", "last", "before", "after", "replace", "dry" },
             .required = &.{ "path", "line" },
         },
         .{
-            .fields = &.{ "path", "edits", "dry" },
+            .fields = &.{ "path", "file", "edits", "dry" },
             .required = &.{ "path", "edits" },
         },
         .{
             .fields = &.{
-                "glob", "paths", "qid", "find", "with", "regex", "kinds", "expect", "dry",
+                "mode", "glob", "paths", "qid", "find", "with", "regex", "kinds", "expect",
+                "dry",
             },
             .required = &.{ "find", "with" },
         },
         .{
-            .fields = &.{ "glob", "paths", "qid", "steps", "expect", "dry" },
+            .fields = &.{ "mode", "glob", "paths", "qid", "steps", "expect", "dry" },
             .required = &.{"steps"},
         },
     } } },
@@ -668,9 +806,112 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "grep", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "pattern", "patterns", "path", "glob",    "ext",   "regex", "case",
-                "count",   "limit",    "max",  "context", "depth", "kind",
+                "pattern", "patterns", "path",  "glob", "ext",     "regex", "literal",
+                "case",    "count",    "limit", "max",  "context", "depth", "expand",
+                "body",
             },
+            .required = &.{},
+        },
+    } } },
+    .{ "help", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "query", "kind", "limit" },
+            .required = &.{"query"},
+        },
+    } } },
+    .{ "http", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "url",         "method",              "headers",    "query",
+                "body",        "json",                "body_kind",  "auth",
+                "credentials", "credential_bindings", "timeout_ms", "max_response_bytes",
+            },
+            .required = &.{"url"},
+        },
+    } } },
+    .{ "issue", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "number", "issue", "query", "state", "labels", "limit", "page", "repo" },
+            .required = &.{},
+        },
+    } } },
+    .{ "mark", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"paths"},
+            .required = &.{},
+        },
+    } } },
+    .{ "pr", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "number", "pr", "query", "state", "limit", "page", "repo" },
+            .required = &.{},
+        },
+    } } },
+    .{ "read", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "path",      "paths",    "qid",     "offset",  "limit",   "whole",
+                "lines",     "json",     "jsonl",   "tail",    "match",   "match_regex",
+                "max_bytes", "region",   "symbol",  "symbols", "outline", "kinds",
+                "body",      "skeleton", "callees", "callers", "full",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "recipe", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "name", "description", "body", "inputs", "args" },
+            .required = &.{},
+        },
+    } } },
+    .{ "recipe.list", Arguments{ .variants = &.{
+        .{ .fields = &.{}, .required = &.{} },
+    } } },
+    .{ "recipe.save", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "name", "description", "body", "inputs" },
+            .required = &.{ "name", "description", "body" },
+        },
+    } } },
+    .{ "recipe.load", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"name"},
+            .required = &.{"name"},
+        },
+    } } },
+    .{ "recipe.run", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "name", "args", "inputs" },
+            .required = &.{"name"},
+        },
+    } } },
+    .{ "request", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "resume", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "run", "edit", "lines", "line", "last", "replace", "before", "after" },
+            .required = &.{"run"},
+        },
+        .{
+            .fields = &.{ "run", "code" },
+            .required = &.{ "run", "code" },
+        },
+    } } },
+    .{ "revert", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "mark", "always" },
+            .required = &.{},
+        },
+    } } },
+    .{ "skill", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "load", "drop", "select", "deselect" },
             .required = &.{},
         },
     } } },
@@ -818,17 +1059,46 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "transcript", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" },
+            .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
+            .required = &.{},
+        },
+    } } },
+    .{ "agent.summarize", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "of", "scope", "since", "audience" },
+            .required = &.{},
+        },
+    } } },
+    .{ "agent.orchestrator", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "goal", "accept", "limits", "query", "query_skip" },
+            .required = &.{ "goal", "accept" },
+        },
+    } } },
+    .{ "agent.oracle", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "question", "handoff", "context", "model" },
+            .required = &.{"question"},
+        },
+    } } },
+    .{ "agent.status", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "ids",  "id",      "state",        "match",      "plan",
+                "step", "merged",  "has_worktree", "has_branch", "older_than",
+                "tree", "orphans", "leftovers",    "offset",
+            },
             .required = &.{},
         },
     } } },
     .{ "subagent.code", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",  "query",  "query_skip", "name",
-                "model",    "effort",  "inline", "worktree",   "lessons",
-                "step",     "plan",    "brief",  "group",      "policy",
-                "metadata", "request",
+                "task",     "accept",     "fix",     "issue",    "pr",
+                "query",    "query_skip", "name",    "model",    "effort",
+                "inline",   "worktree",   "lessons", "step",     "plan",
+                "brief",    "group",      "policy",  "metadata", "request",
+                "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -836,10 +1106,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.fix", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",  "query",  "query_skip", "name",
-                "model",    "effort",  "inline", "worktree",   "lessons",
-                "step",     "plan",    "brief",  "group",      "policy",
-                "metadata", "request",
+                "task",     "accept",     "issue",   "pr",       "fix",
+                "query",    "query_skip", "name",    "model",    "effort",
+                "inline",   "worktree",   "lessons", "step",     "plan",
+                "brief",    "group",      "policy",  "metadata", "request",
+                "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -847,10 +1118,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.investigate", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",    "query",  "query_skip", "name",    "model",
-                "effort",  "inline", "worktree",   "lessons", "step",
-                "plan",    "brief",  "group",      "policy",  "metadata",
-                "request",
+                "task",       "issue",   "pr",       "fix",     "query",
+                "query_skip", "name",    "model",    "effort",  "inline",
+                "worktree",   "lessons", "step",     "plan",    "brief",
+                "group",      "policy",  "metadata", "request", "strategy",
             },
             .required = &.{"task"},
         },
@@ -858,10 +1129,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.design", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",    "query",  "query_skip", "name",    "model",
-                "effort",  "inline", "worktree",   "lessons", "step",
-                "plan",    "brief",  "group",      "policy",  "metadata",
-                "request",
+                "task",    "query",    "query_skip", "name",    "model",
+                "effort",  "inline",   "worktree",   "lessons", "step",
+                "plan",    "brief",    "group",      "policy",  "metadata",
+                "request", "strategy",
             },
             .required = &.{"task"},
         },
@@ -869,10 +1140,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.docs", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",  "query",  "query_skip", "name",
-                "model",    "effort",  "inline", "worktree",   "lessons",
-                "step",     "plan",    "brief",  "group",      "policy",
-                "metadata", "request",
+                "task",     "accept",  "query",    "query_skip", "name",
+                "model",    "effort",  "inline",   "worktree",   "lessons",
+                "step",     "plan",    "brief",    "group",      "policy",
+                "metadata", "request", "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -880,10 +1151,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.review", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "of",      "query",  "query_skip", "name",
-                "model",    "effort",  "inline", "worktree",   "lessons",
-                "step",     "plan",    "brief",  "group",      "policy",
-                "metadata", "request",
+                "task",     "of",         "pr",      "issue",    "fix",
+                "query",    "query_skip", "name",    "model",    "effort",
+                "inline",   "worktree",   "lessons", "step",     "plan",
+                "brief",    "group",      "policy",  "metadata", "request",
+                "strategy",
             },
             .required = &.{ "task", "of" },
         },
@@ -891,10 +1163,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.eval", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",         "task",    "goal",  "accept", "checks", "query",
-                "query_skip", "name",    "model", "effort", "inline", "worktree",
-                "lessons",    "step",    "plan",  "brief",  "group",  "policy",
-                "metadata",   "request",
+                "of",         "task",    "goal",     "accept", "checks", "query",
+                "query_skip", "name",    "model",    "effort", "inline", "worktree",
+                "lessons",    "step",    "plan",     "brief",  "group",  "policy",
+                "metadata",   "request", "strategy",
             },
             .required = &.{"of"},
         },
@@ -904,7 +1176,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "of",    "task",   "audience", "scope",    "since",   "name",
                 "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request",
+                "brief", "group",  "policy",   "metadata", "request", "strategy",
             },
             .required = &.{"of"},
         },
@@ -912,7 +1184,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "scope", "task",   "audience", "of",       "since",   "name",
                 "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request",
+                "brief", "group",  "policy",   "metadata", "request", "strategy",
             },
             .required = &.{"scope"},
         },
@@ -920,7 +1192,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "task",  "of",     "audience", "scope",    "since",   "name",
                 "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request",
+                "brief", "group",  "policy",   "metadata", "request", "strategy",
             },
             .required = &.{"task"},
         },
@@ -931,9 +1203,31 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "name",     "task",    "specialist", "query",    "query_skip",
                 "model",    "effort",  "inline",     "worktree", "lessons",
                 "step",     "plan",    "brief",      "group",    "policy",
-                "metadata", "request",
+                "metadata", "request", "strategy",
             },
             .required = &.{ "name", "task" },
+        },
+    } } },
+    .{ "subagent.list", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "ids",  "id",      "state",        "match",      "plan",
+                "step", "merged",  "has_worktree", "has_branch", "older_than",
+                "tree", "orphans", "leftovers",    "offset",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "subagent.msg", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "to", "text", "call", "reply", "urgent" },
+            .required = &.{"text"},
+        },
+    } } },
+    .{ "subagent.cancel", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "id", "force", "reason" },
+            .required = &.{"id"},
         },
     } } },
     .{ "subagent.status", Arguments{ .variants = &.{
@@ -968,7 +1262,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "mail", "seconds", "call" },
+            .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg" },
             .required = &.{},
         },
     } } },
@@ -985,42 +1279,74 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
 
     .{ "workflow", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "code", "name", "args", "inline" },
+            .fields = &.{
+                "action", "code", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"code"},
         },
         .{
-            .fields = &.{ "path", "name", "args", "inline" },
+            .fields = &.{
+                "action", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{"ref"},
+            .fields = &.{
+                "action", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
+            .required = &.{"name"},
+        },
+        .{
+            .fields = &.{ "action", "ref", "run" },
             .required = &.{"ref"},
         },
     } } },
     .{ "workflow.start", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "code", "name", "args", "inline" },
+            .fields = &.{
+                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"code"},
         },
         .{
-            .fields = &.{ "path", "name", "args", "inline" },
+            .fields = &.{
+                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"path"},
+        },
+        .{
+            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .required = &.{"name"},
         },
     } } },
     .{ "workflow.run", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "code", "name", "args", "inline" },
+            .fields = &.{
+                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"code"},
         },
         .{
-            .fields = &.{ "path", "name", "args", "inline" },
+            .fields = &.{
+                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+            },
             .required = &.{"path"},
+        },
+        .{
+            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .required = &.{"name"},
         },
     } } },
     .{ "workflow.resume", Arguments{ .variants = &.{
         .{
-            .fields = &.{"ref"},
-            .required = &.{"ref"},
+            .fields = &.{ "ref", "run", "id" },
+            .required = &.{},
+        },
+    } } },
+    .{ "workflow.patch", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "run", "ref", "id", "code" },
+            .required = &.{"code"},
         },
     } } },
     .{ "stat", Arguments{ .variants = &.{
@@ -1080,7 +1406,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "grep",
         \\[
-        \\    {"mode":"text","shape":"string","when":"default"},
+        \\    {"mode":"data","optional":["groups","qid","total","truncated"],"required":["rows","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
+        \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
         \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],"required":["path","line","text"]},"mode":"lines","optional":["total","paths","note"],"required":["items","truncated"],"shape":"table","when":"structured=true"},
         \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"bodies","optional":["more","outside","note"],"required":["items"],"shape":"table","when":"structured=true with body=true"}
         \\]
@@ -1102,7 +1429,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "read",
         \\[
-        \\    {"mode":"text","shape":"string","when":"default"},
+        \\    {"mode":"text","shape":"string","when":"default (plain page/symbol/outline)"},
+        \\    {"mode":"unified","optional":["content","lines","data","json","rows","paths","entries"],"required":["mode","truncated","text"],"shape":"table","when":"unified options (whole, lines, json, jsonl, tail, match, paths, qid, region table)"},
         \\    {"mode":"lines","optional":["total","next","note"],"required":["path","first","last","lines"],"shape":"table","when":"structured=true without symbol, symbols, kinds, body, outline or region"},
         \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"definitions","optional":["note"],"required":["path","items"],"shape":"table","when":"structured=true with symbol, outline or region"},
         \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"bodies","optional":["more","ambiguous","missing","note"],"required":["path","items"],"shape":"table","when":"structured=true with symbols, or kinds and body=true"}
@@ -1147,6 +1475,210 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "workflow.resume",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "workflow.patch",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "http",
+        "[{\"mode\":\"data\",\"optional\":[\"json\",\"truncated\",\"redacted\"]," ++
+            "\"required\":[\"ok\",\"status\",\"headers\",\"body\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "help",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "pr",
+        "[{\"mode\":\"data\",\"optional\":[\"number\",\"title\",\"state\",\"url\",\"items\"," ++
+            "\"files\",\"checks\",\"comments\",\"diff\",\"sha\",\"merged\"]," ++
+            "\"required\":[\"ok\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "issue",
+        "[{\"mode\":\"data\",\"optional\":[\"number\",\"title\",\"state\",\"url\",\"items\"," ++
+            "\"labels\",\"comments\"],\"required\":[\"ok\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "recipe",
+        "[{\"mode\":\"data\",\"optional\":[\"items\",\"name\",\"path\",\"body\"]," ++
+            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "recipe.list",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"items\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "recipe.save",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"name\",\"path\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "recipe.load",
+        "[{\"mode\":\"data\",\"optional\":[\"inputs\"],\"required\":[\"name\"," ++
+            "\"description\",\"body\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "recipe.run",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "continue",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "resume",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "mark",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "revert",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"reverted\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "transcript",
+        "[{\"mode\":\"data\",\"optional\":[\"source\"],\"required\":[\"items\",\"more\"," ++
+            "\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "msg",
+        "[{\"mode\":\"data\",\"optional\":[\"resumed\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.msg",
+        "[{\"mode\":\"data\",\"optional\":[\"resumed\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.code",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.fix",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.investigate",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.design",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.docs",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.review",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.eval",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.summarize",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.specialist",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.list",
+        "[{\"mode\":\"values\",\"shape\":\"values\",\"values\":[" ++
+            "{\"name\":\"rows\",\"type\":\"table[]\"},{\"name\":\"text\",\"type\":\"string\"}]," ++
+            "\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.status",
+        "[{\"mode\":\"data\",\"optional\":[\"id\",\"state\",\"phase\"]," ++
+            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.cancel",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.handoff",
+        "[{\"mode\":\"data\",\"optional\":[\"run\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.cleanup",
+        "[{\"mode\":\"data\",\"optional\":[\"runs\"],\"required\":[\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "agent.summarize",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "agent.orchestrator",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "agent.oracle",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
+    },
+    .{
+        "agent.status",
+        "[{\"mode\":\"values\",\"shape\":\"values\",\"values\":[" ++
+            "{\"name\":\"rows\",\"type\":\"table[]\"},{\"name\":\"text\",\"type\":\"string\"}]," ++
+            "\"when\":\"always\"}]",
+    },
+    .{
+        "decide",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"plan\",\"decision\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "backlog",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"id\",\"state\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "branch",
+        "[{\"mode\":\"data\",\"optional\":[\"run\",\"disposition\",\"pruned\",\"count\"]," ++
+            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "request",
+        "[{\"mode\":\"data\",\"optional\":[\"run\",\"rank\",\"decision\"]," ++
+            "\"required\":[\"id\",\"kind\",\"state\",\"text\"],\"shape\":\"table\"," ++
+            "\"when\":\"always\"}]",
+    },
+    .{
+        "commitment",
+        "[{\"mode\":\"data\",\"optional\":[\"id\",\"state\",\"parts\",\"ok\"]," ++
+            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "skill",
+        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
     },
     .{
         "stat",
@@ -1194,7 +1726,8 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
     .{ "help", "text(help(\"git\"))" },
     .{ "recipe", "text(recipe.list{})" },
-    .{ "continue", "text(continue{run=\"r1\"})" },
+    .{ "continue", "continue{run=\"r1\"}" },
+    .{ "resume", "resume{run=\"r1\", edit=1, lines={10, 12}, replace=\"new line\"}" },
     .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },
     .{ "wait_for", "text(wait_for{path=\"run.log\", match=\"EXIT\", seconds=120})" },
     .{ "procs", "text(procs{match=\"zig\"})" },
@@ -1202,17 +1735,19 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "lines",
         "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
     },
-    .{ "re", "local m = re.find(\"fn (%w+)\", line); if m then print(m) end" },
-    .{ "db", "text(db{path=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
+    .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
+    .{ "db", "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
     .{ "plan", "text(plan{step=1, state=\"done\", brief=\"verified\"})" },
     .{
         "done",
         "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
     },
     .{ "msg", "msg{text=\"ready for review\"}" },
+    .{ "skill", "skill{load=\"zig-lang\"}" },
     .{
         "subagent",
-        "local s = subagent.code{task=\"fix foo\", query_skip=\"scoped\"}; text(s.text)",
+        "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}, " ++
+            "query_skip=\"scoped\"}; text(s.text)",
     },
 });
 pub const ARGS_OF = std.StaticStringMap([]const u8).initComptime(.{.{ "check", "check" }});
@@ -1245,7 +1780,7 @@ pub const WORKFLOW_GUIDE =
     "worktree=false to edit the current checkout; name the source files in the task when " ++
     "it works on checkout source (caller qids do not cross into a workflow; " ++
     "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
-    "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
+    "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
     "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
     "subagent.<verb> or subagent.start is a stage brief that you run; " ++

@@ -415,11 +415,11 @@ test "codemode discovery: signature() of a session is compact in a later run unt
     const source = "return signature('read')";
     const full = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(!full.failed);
-    try testing.expect(std.mem.find(u8, full.text, "read(args:") != null);
+    try testing.expect(std.mem.find(u8, full.text, "read{path?:string") != null);
     try testing.expect(std.mem.find(u8, full.text, "\nExample: text(read{") != null);
     const compact = try codemode.run(testing.allocator, arena, Catalog.catalog(), source, options);
     try testing.expect(std.mem.find(u8, compact.text, "signature(\"read\"): unchanged") != null);
-    try testing.expect(std.mem.find(u8, compact.text, "read(args:") == null);
+    try testing.expect(std.mem.find(u8, compact.text, "read{path?:string") == null);
     const asked = try codemode.run(
         testing.allocator,
         arena,
@@ -463,8 +463,8 @@ const Calls = struct {
     gpa: std.mem.Allocator,
     calls: std.ArrayList([]const u8) = .empty,
     slow: []const u8 = "",
-    /// The schema of read; a test changes it to change signature('read').
-    read_schema: []const u8 =
+    /// The schema of write; a test changes it to change signature('write').
+    write_schema: []const u8 =
         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
     list_buf: [4]catalog_module.Tool = undefined,
 
@@ -491,9 +491,9 @@ const Calls = struct {
     fn list(context: *anyopaque) []const catalog_module.Tool {
         const c: *Calls = @ptrCast(@alignCast(context));
         c.list_buf = .{
-            .{ .name = "read", .description = "", .schema_json = c.read_schema, .effect = .read },
+            .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read },
             .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
-            .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+            .{ .name = "write", .description = "", .schema_json = c.write_schema, .effect = .write },
             .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .read },
         };
         return &c.list_buf;
@@ -829,8 +829,8 @@ test "codemode discovery: a changed text is full again after fold or schema edit
         .session_store = &store,
         .store_allocator = testing.allocator,
     };
-    const bare_source = "return signature('read')";
-    const unchanged_msg = "signature(\"read\"): unchanged";
+    const bare_source = "return signature('write')";
+    const unchanged_msg = "signature(\"write\"): unchanged";
     const initial = try codemode.run(
         testing.allocator,
         arena,
@@ -838,7 +838,7 @@ test "codemode discovery: a changed text is full again after fold or schema edit
         bare_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, initial.text, "\nExample: text(read{") != null);
+    try testing.expect(std.mem.find(u8, initial.text, "\nExample: write{") != null);
     const again = try codemode.run(
         testing.allocator,
         arena,
@@ -855,7 +855,7 @@ test "codemode discovery: a changed text is full again after fold or schema edit
         bare_source,
         options,
     );
-    try testing.expect(std.mem.find(u8, bare.text, "\nExample: text(read{") != null);
+    try testing.expect(std.mem.find(u8, bare.text, "\nExample: write{") != null);
     const after_bare = try codemode.run(
         testing.allocator,
         arena,
@@ -866,9 +866,9 @@ test "codemode discovery: a changed text is full again after fold or schema edit
     try testing.expect(std.mem.find(u8, after_bare.text, unchanged_msg) != null);
 
     // The schema changed mid-session: signature() is full again.
-    calls.read_schema =
+    calls.write_schema =
         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
-        "\"limit\":{\"type\":\"integer\"}}}";
+        "\"append\":{\"type\":\"string\"}}}";
     const changed = try codemode.run(
         testing.allocator,
         arena,
@@ -877,7 +877,7 @@ test "codemode discovery: a changed text is full again after fold or schema edit
         options,
     );
     try testing.expect(std.mem.find(u8, changed.text, "unchanged") == null);
-    try testing.expect(std.mem.find(u8, changed.text, "limit") != null);
+    try testing.expect(std.mem.find(u8, changed.text, "append") != null);
 }
 
 fn codemode_call(id: []const u8, args_json: []const u8) agent_tools.Call {

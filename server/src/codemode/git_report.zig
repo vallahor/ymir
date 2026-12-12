@@ -957,7 +957,7 @@ pub const ShowParse = union(enum) { spec: ShowSpec, refused: []const u8 };
 pub fn show_spec(arena: Allocator, spec: []const u8) Allocator.Error!ShowParse {
     const rev, const path = std.mem.cutScalar(u8, spec, ':') orelse .{ spec, "" };
     if (path.len == 0) return .{ .refused = try arena.print(
-        "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.zig\"",
         .{std.json.fmt(spec, .{})},
     ) };
     const ref = if (rev.len == 0) "HEAD" else rev;
@@ -1249,11 +1249,11 @@ test "git state: a show spec with no path or an option-like ref is refused befor
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings(
-        "show \"HEAD\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        "show \"HEAD\": give REV:PATH, as in show=\"HEAD~1:src/a.zig\"",
         (try show_spec(arena, "HEAD")).refused,
     );
     try std.testing.expectEqualStrings(
-        "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+        "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.zig\"",
         (try show_spec(arena, "HEAD:")).refused,
     );
     try std.testing.expectEqualStrings("bad ref \"-x\"", (try show_spec(arena, "-x:a")).refused);

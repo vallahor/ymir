@@ -81,23 +81,23 @@ const GOLDEN_CASES = [_]struct { name: []const u8, code: []const u8 }{
     .{ .name = "bash_exit", .code = "text(run({cmd=\"echo out; echo err >&2;" ++
         " exit 3\"}, {structured=false}))" },
     .{ .name = "edit", .code = "text(edit{path=\"src/b.go\", " ++
-        "old=\"helper\", new=\"helper_two\"})" },
+        "line=3, replace=\"func helper_two() int {\"})" },
     .{ .name = "write_new", .code = "text(write{path=\"src/c.go\", " ++
         "content=\"package a\\n\\nconst c = 1\\n\"})" },
-    .{ .name = "edit_then_read", .code = "edit{path=\"src/a.go\", old=\"count := 0\"," ++
-        " new=\"count := 1\"}; t" ++
+    .{ .name = "edit_then_read", .code = "edit{path=\"src/a.go\", line=5," ++
+        " replace=\"\\tcount := 1\"}; t" ++
         "ext(read{path=\"src/a.go\", offset=5, " ++
         "limit=1})" },
     .{ .name = "syntax_error", .code = "text(\"a\"" },
     .{ .name = "script_error", .code = "local t = nil\ntext(t.x)" },
     .{ .name = "unknown_global", .code = "text(lenn(\"x\"))" },
-    .{ .name = "tool_error", .code = "edit{path=\"src/b.go\", old=\"return\", " ++
-        "new=\"return 0 +\"}\nread{path=\"src/none.go" ++
-        "\"}\nedit{path=\"src/a.go\", old=\"main\", " ++
-        "new=\"main2\"}" },
+    .{ .name = "tool_error", .code = "edit{path=\"src/b.go\", line=4, " ++
+        "replace=\"\\treturn 0 + parse_args(nil)\"}\nread{path=\"src/none.go" ++
+        "\"}\nedit{path=\"src/a.go\", line=14, " ++
+        "replace=\"func main2() {\"}" },
     .{ .name = "expect_fail", .code = "read{path=\"src/none.go\", expect=\"fail\"}; " ++
-        "edit{path=\"src/a.go\", old=\"func " ++
-        "main()\", new=\"func main2()\"}" },
+        "edit{path=\"src/a.go\", line=14, " ++
+        "replace=\"func main2() {\"}" },
     .{ .name = "bash_secret", .code = "text(run{cmd=\"echo " ++
         "password=abcd1234efgh5678; echo " ++
         "ghp_0123456789abcdefghij0123\"})" },
@@ -908,8 +908,8 @@ test "codemode description examples: each published chain runs on the real tools
             \\for _,i in ipairs(grep({pattern=[=[old_name\(]=],path="src"},
             \\  {structured=true}).items) do
             \\  text(read{path=i.path,offset=math.max(i.line-2,1),limit=5})
-            \\  edit{path=i.path,old=i.text,
-            \\    new=(i.text:gsub("old_name%(","new_name("))}
+            \\  edit{path=i.path,line=i.line,
+            \\    replace=(i.text:gsub("old_name%(","new_name("))}
             \\end
             ,
             .after = "text(read{path='src/b.go', whole=true}.content)",

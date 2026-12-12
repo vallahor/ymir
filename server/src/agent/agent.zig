@@ -7466,7 +7466,7 @@ test "codemode retention: keeps an earlier patch after failure and cancel" {
     defer native.deinit();
     for ([_]bool{ false, true }) |stop| {
         var fixture: RetentionRunFixture = .{ .stop_after_edit = stop };
-        const call = "edit{path=\"a\",old=\"a\",new=\"b\"}; ";
+        const call = "edit{path=\"a\",line=1,replace=\"b\"}; ";
         const script = if (stop)
             call ++ "while true do end"
         else

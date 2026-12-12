@@ -994,7 +994,7 @@ pub fn run_maintenance(
     const head = if (dry)
         try arena.print("dry run, nothing removed: {d} {s} would go, {d} would keep {s}.\n" ++
             "rows: {s}.\nrun folders: {d} would go, {d} server files ({d} bytes) would go; " ++
-            "other files stay.\nsubagent{{action=\"purge\", dry=false}} removes them.", .{
+            "other files stay.\nsubagent.cleanup{{ids={{...}}, dry=false}} removes them.", .{
             outcome.whole, runs,        outcome.partial, kept, listed,
             files.folders, files.files, files.bytes,
         })
@@ -1685,7 +1685,7 @@ test "subagents lifetime: the maintenance dry run counts; the real run removes" 
     try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 1 would keep " ++
         "only their cleanup data (run row, mail, run folder).\n" ++ rows ++
         "\nrun folders: 1 would go, 3 server files (6 bytes) would go; other files stay." ++
-        "\nsubagent{action=\"purge\", dry=false} removes them.", dry.text);
+        "\nsubagent.cleanup{ids={...}, dry=false} removes them.", dry.text);
     try testing.expect(std.mem.startsWith(u8, dry.details_json, "{\"dry\":true,\"whole\":1," ++
         "\"partial\":1,\"truncated\":false,\"tables\":[{\"table\":\"event\",\"rows\":2,"));
     for ([_][]const u8{ "yw_a", "yw_b" }) |id| {

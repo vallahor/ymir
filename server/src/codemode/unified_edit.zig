@@ -207,6 +207,12 @@ fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
 
 // ---- Argument parsing & strict enum validation
 
+/// All canonical named fields accepted by single-file positional or multi-file bulk `edit{}`.
+pub const REQUEST_FIELDS = [_][]const u8{
+    "mode", "path",  "file", "lines", "line", "last",  "replace", "before", "after",  "edits",
+    "glob", "paths", "qid",  "find",  "with", "regex", "kinds",   "steps",  "expect", "dry",
+};
+
 const TopField = enum {
     mode,
     path,
@@ -221,6 +227,19 @@ const TopField = enum {
     expect,
     dry,
 };
+
+comptime {
+    for (@typeInfo(TopField).@"enum".field_names) |name| {
+        var found = false;
+        for (REQUEST_FIELDS) |f| {
+            if (std.mem.eql(u8, f, name)) {
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    }
+}
 
 const StepField = enum {
     find,

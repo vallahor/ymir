@@ -67,8 +67,9 @@ const HEAD_FAILURES =
     "is not complete JSON; never repeat effects to recover output.\n\n" ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
     "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-    "tail?, region?, symbol?, outline?, paths?, qid?} (read{path} reads the whole file up to " ++
-    "800 lines by default; use lines={a,b} only for large files); " ++
+    "tail?, match?, region?, symbol?, symbols?, outline?, full?, paths?, qid?} (read{path} " ++
+    "reads the whole file up to 800 lines by default; use lines={a,b} only for large files; " ++
+    "unified options return a text-printable table); " ++
     "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...} | " ++
     "edit{path, edits={{lines={a,b}, replace=...}, {line=N, before|after=...}}} and " ++
     "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
@@ -97,28 +98,33 @@ pub const TS_LINE =
     "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const HEAD_SEARCH =
-    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, expand?, " ++
-    "body?} -> {rows,paths,qid,text} (pipes to read/edit via paths=r.qid; omit " ++
+    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, " ++
+    "expand?, body?} -> {rows,paths,qid,text} (pipes to read/edit via paths=r.qid; omit " ++
     "pattern to list files). context=N adds N lines around each hit; " ++
     "expand=\"definition\" adds the signature of the definition a hit is in; body=true returns " ++
     "those definitions whole, in the same call. With context, expand or body the result is " ++
     "text (no qid).\n" ++
     "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
-    "blame={path,from?,to?}} (e.g. git{staged=true,hunks=true}); typed verbs " ++
-    "git.status|diff|log|show|blame|add|commit|switch|branch|tag|stash|merge|rebase|" ++
-    "cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv (signature(\"git\")). " ++
+    "blame={path,from?,to?}} -> text (e.g. git{staged=true,hunks=true}); typed verbs " ++
+    "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|tag|stash|" ++
+    "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
+    "{ok,exit,text,...} (signature(\"git\")). " ++
     "pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks," ++
-    "comments,comment,review_comments,reply,edit_comment,review); issue{} / issue.<verb>{} " ++
-    "(get,list,search,create,edit,close,reopen,comments,comment,edit_comment). " ++
+    "comments,comment,review_comments,reply,edit_comment,review; signature(\"pr.<verb>\")); " ++
+    "issue{} / issue.<verb>{} (get,list,search,create,edit,close,reopen,comments,comment," ++
+    "edit_comment; signature(\"issue.<verb>\")). " ++
     "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
     "lesson{topic, title?, symptom, cause, fix, cites?}; " ++
     "skill{load|select|drop|deselect=\"name\"}.\n" ++
     "  Run, HTTP, MCP & Discovery: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
-    "(native fast-path for unambiguous reads; shell fallback for builds/tests/scripts). " ++
-    "http{method?, url, headers?, body?, vault_secret?} (vault-backed HTTPS with response " ++
-    "redaction). mcp.<server>.<tool>{...} calls MCP endpoints. help(\"...\") searches " ++
-    "built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
-    "continue{run=\"rN\"} resumes paused wait scripts with locals intact.\n\n" ++
+    "(native fast-path for unambiguous reads; shell fallback for builds/tests/scripts; " ++
+    "{structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}). " ++
+    "http{method?, url, headers?, body?, auth?, credential_bindings?} (vault-backed HTTPS " ++
+    "with response redaction). mcp.<server>.<tool>{...} calls MCP endpoints. help(\"...\") " ++
+    "searches built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
+    "continue{run=\"rN\"} (sole statement) resumes paused wait scripts with locals intact; " ++
+    "resume{run=\"rN\", edit?, lines?|line?, replace?|before?|after?} patches failed kept " ++
+    "scripts.\n\n" ++
     "Combos:\n" ++
     "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
     "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
@@ -148,14 +154,14 @@ const HEAD_SEARCH =
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
-    "transcript{id=\"ID\"}.\n" ++
+    "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
-    "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n" ++
+    "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
     "  Bg: local j=run({cmd=\"sleep 9; make\",background=true}," ++
     "{structured=true}).job; ...; local r=run({job=j,wait=120}," ++
     "{structured=true}). Foreground run: 120s (timeout=N).\n" ++
-    "  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (pass checks=\"from_run\" " ++
-    "to done{}); tests{packages={\"pkg\"}}.\n" ++
+    "  Checks/tests: steps{filters={\"name\"}, base?=\"main\"} (or steps{{name,command}}; " ++
+    "pass checks=\"from_run\" to done{}); tests{packages={\"pkg\"}}.\n" ++
     "  Bulk: preview paths/counts; use expect=N justified by scope, not copied from total, " ++
     "instead of dry=true.\n\nLua:\n" ++
     "  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. " ++
@@ -165,8 +171,8 @@ const HEAD_SEARCH =
     "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for " ++
     "bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\n" ++
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, lsp, pick, check, claim, search, stacks, " ++
-    "wait_for, procs, me(), parent(), siblings(), db, transcript{id}.";
+    "issue, http, help, recipe, continue, resume, lsp, pick, check, claim, search, " ++
+    "stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
@@ -188,9 +194,9 @@ pub const DELEGATE =
 pub const TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
-    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
-    "{run,role,text} (inline=true: checklist+schema); " ++
-    "subagent.list|status|msg|cancel|wait|handoff|cleanup.\n" ++
+    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
+    "specialist{name=} -> {run,role,text} (inline=true: checklist+schema); " ++
+    "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
     "workflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} " ++
     "ends each stage (signature(\"workflow\")).\n" ++
     "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
@@ -198,8 +204,9 @@ pub const TAIL =
     "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
     "(verb optional when 1 stage is open; host fills checks, git, not_checked).\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
-    ++ " agent.status{}, decisions, ask_user; checkpoint/rewind act after script.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.orchestrator{goal,accept},
+    ++ " agent.oracle{question,handoff}, agent.summarize{of}, agent.status{}, " ++
+    "decisions, ask_user; checkpoint/rewind act after script.";
 /// Tail for subagents, oracles, and restricted runs without subagent delegation in their catalog.
 pub const SUBAGENT_TAIL =
     "\n" ++
@@ -321,11 +328,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_SEARCH,
-            "  Search: grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, " ++
-                "expand?, body?} -> {rows,paths,qid,text}",
-            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-                "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, limit?, " ++
+            "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
                 "context?, expand?, body?} -> {rows,paths,qid,text}",
+            "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
+                "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, literal?, " ++
+                "limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
         ),
         .shell_pairs => try append_variant(
             &out,
@@ -468,18 +475,18 @@ test "reference: codemode payload failure contract" {
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
         "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-            "tail?, region?, symbol?, outline?, paths?, qid?}",
+            "tail?, match?, region?, symbol?, symbols?, outline?, full?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
         "write{path, content|append}",
-        "grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, expand?, " ++
+        "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, expand?, " ++
             "body?} -> {rows,paths,qid,text}",
         "body=true returns those definitions whole, in the same call",
         "run{cmd=..., argv?, timeout?, background?, job?, wait?}",
-        "http{method?, url, headers?, body?, vault_secret?}",
+        "http{method?, url, headers?, body?, auth?, credential_bindings?}",
         "mcp.<server>.<tool>{...}",
         "help(\"...\") searches built-ins, MCP tools, recipes, glossary, and rules",
         "recipe.list|save|load|run",
-        "continue{run=\"rN\"} resumes paused wait scripts with locals intact",
+        "continue{run=\"rN\"} (sole statement) resumes paused wait scripts with locals intact",
         "tests{packages?, names?, seconds?} -> r; text(r.text) prints the " ++
             "counts, each failure with its code, leaks and cache notes. Fields " ++
             "(r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, " ++
@@ -490,8 +497,8 @@ test "reference: codemode payload failure contract" {
             "lesson{topic, title?, symptom, cause, fix, cites?}",
         "long brackets, as in [=[a\\.b]=]",
         "git{staged=true,hunks=true}",
-        "git.status|diff|log|show|blame|add|commit|switch|branch|tag|stash|merge|rebase|" ++
-            "cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv",
+        "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|" ++
+            "tag|stash|merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv",
         "pr{} / pr.<verb>{}",
         "issue{} / issue.<verb>{}",
         "text containing ]=] needs [==[...]==]",
@@ -506,7 +513,7 @@ test "reference: codemode payload failure contract" {
         "subagent.code",
         "done{status",
         "msg{to",
-        "subagent.list|status|msg|cancel|wait|handoff|cleanup",
+        "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup",
         "wait{mail=true}",
     }) |form| try reference_contains_text(TAIL, form);
     try testing.expect(std.mem.find(u8, DELEGATE, "subagent.fix{issue=\"#N\"}") != null);

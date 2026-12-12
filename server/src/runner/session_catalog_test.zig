@@ -587,7 +587,7 @@ test "reference: outcome pass follows actual workspace changes" {
             project.session.codemode.outcome = pass;
             const first = try outcome_pass_text(&project, check);
             try testing.expect(std.mem.find(u8, first, outcome_pieces.PASS_LINE) == null);
-            const edit = "edit{path=\"a.txt\",old=\"one\",new=\"ONE\"}; " ++ check;
+            const edit = "edit{path=\"a.txt\",line=1,replace=\"ONE\"}; " ++ check;
             const edited = try outcome_pass_text(&project, edit);
             try testing.expect(std.mem.endsWith(u8, edited, check_line));
         }
@@ -595,7 +595,7 @@ test "reference: outcome pass follows actual workspace changes" {
             try project.start_with(.{ .outcome = .empty, .session = "pass-off" }, null, null);
             defer project.session.deinit();
             project.session.codemode.outcome = .empty;
-            const edit = "edit{path=\"a.txt\",old=\"ONE\",new=\"one\"}; ";
+            const edit = "edit{path=\"a.txt\",line=1,replace=\"one\"}; ";
             const bash = "run{cmd=\"echo three >> a.txt\"}; " ++ check;
             const quiet = try outcome_pass_text(&project, edit ++ bash);
             try testing.expect(std.mem.find(u8, quiet, "Passed after") == null);
@@ -1192,7 +1192,7 @@ fn reference_finite_corpus(index: ?usize) !void {
         .{
             .code = "local s=read{path='input.txt'}; " ++
                 "if string.find(s,'alpha',1,true) then " ++
-                "edit{path='input.txt',old='alpha',new='ALPHA'} end; return 'ok'",
+                "edit{path='input.txt',line=1,replace='ALPHA'} end; return 'ok'",
             .edited = true,
         },
         .{ .code = "local ok=pcall(function() read{path='absent.txt'} end); " ++
@@ -1323,12 +1323,11 @@ test "codemode reference: native tool fields" {
         "lain)\n" ++
         "\t\tlocal w = {path='b.txt', content='beta'}; w.mode = 'x'\n" ++
         "\t\tassert(string.find(write(w), '(ignored unknown field mode; f" ++
-        "ields: content, path)', 1, true))\n" ++
-        "\t\tlocal ok, err = pcall(edit, {old='alpha', new='gamma" ++
-        "'})\n" ++
+        "ields: append, content, path)', 1, true))\n" ++
+        "\t\tlocal ok, err = pcall(edit, {line=1, replace='gamma'})\n" ++
         "\t\tassert(not ok, tostring(err))\n" ++
-        "\t\tassert(string.find(read{path='a.txt'}, 'alpha', 1, true))\n" ++
-        "\t\tlocal typo = {pth='a.txt', old='alpha', new='delta'}\n" ++
+        "\t\tassert(string.find(read{path='a.txt', whole=true}, 'alpha', 1, true))\n" ++
+        "\t\tlocal typo = {pth='a.txt', line=1, replace='delta'}\n" ++
         "\t\tassert(string.find(tostring(edit(typo)), '(took pth as path)', 1, true))\n" ++
         "\t\treturn 'native fields checked'\n" ++
         "\t";
@@ -3987,11 +3986,11 @@ test "prompt variant: exact_anchor changes only the old sentence" {
 test "prompt variant: scout_at_search changes only the search line" {
     try expect_prompt_variant(
         "\"scout_at_search\"",
-        "  Search: grep{pattern?|patterns?, path?, glob?, regex?, limit?, context?, expand?, " ++
-            "body?} -> {rows,paths,qid,text}",
+        "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, " ++
+            "expand?, body?} -> {rows,paths,qid,text}",
         "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-            "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, limit?, " ++
-            "context?, expand?, body?} -> {rows,paths,qid,text}",
+            "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, literal?, " ++
+            "limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
     );
 }
 
@@ -4184,7 +4183,7 @@ const WireDetails = struct {
     native_scratch_capacity: usize,
 };
 
-const WIRE_CODE = "edit{path=\"a\",old=\"a\",new=\"b\"}; error(\"later failure\")";
+const WIRE_CODE = "edit{path=\"a\",line=1,replace=\"b\"}; error(\"later failure\")";
 
 fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
     const gpa = testing.allocator;
@@ -4250,7 +4249,7 @@ test "harness codemode wire: executed text" {
             "a blank line between groups\n" ++
             "-- a group: the statements whose calls started between two waits for a result " ++
             "(approximate start times)\n" ++
-            "edit{path=\"a\",old=\"a\",new=\"b\"}\n\n;\nerror(\"later failure\")\n",
+            "edit{path=\"a\",line=1,replace=\"b\"}\n\n;\nerror(\"later failure\")\n",
         details.executed,
     );
 }
@@ -4262,7 +4261,7 @@ test "harness codemode wire: retained result bytes" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const details = try wire_details(memory.allocator(), WIRE_CODE);
-    try testing.expectEqual(56, details.job_result_retained_peak);
+    try testing.expectEqual(138, details.job_result_retained_peak);
 }
 
 // The reference reserves an arena. This evaluator reuses its JSON byte buffer instead.
@@ -4274,7 +4273,7 @@ test "harness codemode wire: native scratch capacity" {
     const arena = memory.allocator();
     const baseline = try wire_details(arena, "error(\"later failure\")");
     const small = try wire_details(arena, WIRE_CODE);
-    const args = "{\"path\":\"a\",\"old\":\"a\",\"new\":\"b\"}";
+    const args = "{\"path\":\"a\",\"line\":1,\"replace\":\"b\"}";
     try testing.expect(small.native_scratch_capacity >= args.len);
     const bytes = 4096;
     const code = try arena.print("json.encode(string.rep(\"x\", {d})); error(\"later failure\")", .{

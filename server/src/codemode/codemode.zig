@@ -3160,10 +3160,10 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             given = value.table_value(t);
         },
         .nil, .table, .string => {},
-        else => return eval.throw(ev, try ev.arena.print(
-            "[string \"ymir-prelude\"]:820: attempt to index a {s} value (local 'a')",
-            .{value.type_name(given)},
-        )),
+        else => return eval.throw(
+            ev,
+            "wait: expected a table of options or seconds",
+        ),
     }
     const fields = if (given.kind == .table) given.u.t else null;
     if (fields) |f_id| _ = try helpers.coordination_fields(ev, .wait, value.table_value(f_id));
@@ -9459,7 +9459,8 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             if (read_fn.kind == .function) {
                 const track_dedup = fields_val.kind == .table and !is_structured and
                     is_dedup_delegated_read(ev, fields_val.u.t);
-                const is_full = value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"));
+                const is_full = fields_val.kind == .table and
+                    value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"));
                 if (track_dedup and !is_full) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
                         return lib.ret1(ev, dedup_val);

@@ -947,7 +947,7 @@ test "guide phase reference: git phases" {
         try guide_answer(arena, "", &.{.{
             .id = "c1",
             .name = "codemode",
-            .args_json = "{\"code\":\"edit{path='a.txt',old='one',new='uno'}\"}",
+            .args_json = "{\"code\":\"edit{path='a.txt',line=1,replace='uno'}\"}",
         }}),
         try guide_answer(arena, "", &.{.{
             .id = "b2",

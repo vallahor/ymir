@@ -28,6 +28,7 @@ const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
+const forge_helpers = @import("forge_helpers.zig");
 const query_sql = @import("../runner/query_sql.zig");
 const os_tag = @import("builtin").os.tag;
 
@@ -182,10 +183,11 @@ const GIT_FIELDS = [_][]const u8{
     "blame",
     "audit",
     "symbols",
+    "history",
 };
 
 /// claim's usage, also its error for an argument that names no paths.
-pub const CLAIM_USAGE = "claim{paths={\"src/a.odin\"}}";
+pub const CLAIM_USAGE = "claim{paths={\"src/a.zig\"}}";
 
 pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured result, a list of " ++
     "item tables or one record";
@@ -258,7 +260,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "max_seconds",
         },
         .aliases = &.{ "cmd", "timeout", "pattern" },
-        .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}",
+        .usage = "wait_for{path=\"run.log\", match=\"EXIT\"}",
         .returns = "{found, line?, reason, seconds, tail, text}",
     },
     .procs = .{
@@ -408,7 +410,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .msg = .{
         .fields = &.{ "to", "text", "call", "reply", "urgent" },
         .usage = "msg{to?, text, call?, reply?, urgent?}",
-        .returns = "{id, state}",
+        .returns = "{resumed?, text}",
     },
     .query = .{
         .fields = &.{
@@ -447,7 +449,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
         .aliases = &.{ "tail", "match", "pattern", "run" },
         .usage = "transcript{id}",
-        .returns = "{messages, text}",
+        .returns = "{items, more, source?, text}",
     },
     .claim = .{
         .fields = &.{ "paths", "priority" },
@@ -522,9 +524,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .workflow = .{
-        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run", "inline" },
-        .usage = "workflow.start{code=LUA | path=PATH, name?, args?, inline?}, " ++
-            "workflow.run{code=LUA | path=PATH, name?, args?, inline?}, " ++
+        .fields = &.{
+            "action", "code", "path",   "name",            "args",
+            "ref",    "run",  "inline", "idempotency_key", "source_revision",
+        },
+        .usage = "workflow.start{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
+            "workflow.run{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
@@ -624,11 +629,7 @@ const FIELD_SETS = blk: {
     @setEvalBranchQuota(20_000);
     var sets = std.EnumArray(Helper, std.StaticStringMap(void)).initUndefined();
     for (std.enums.values(Helper)) |helper| {
-        // History has its own argument form but must also pass the literal-call check.
-        const fields: []const []const u8 = switch (helper) {
-            .git => &(GIT_FIELDS ++ .{"history"}),
-            else => ACCEPTED.get(helper),
-        };
+        const fields: []const []const u8 = ACCEPTED.get(helper);
         var pairs: [fields.len + 1]struct { []const u8 } = undefined;
         pairs[0] = .{"expect"};
         for (fields, 1..) |field, position| pairs[position] = .{field};
@@ -1176,7 +1177,7 @@ fn check_named_form(
                 if (std.mem.eql(u8, k, field)) break :named true;
             }
             break :named false;
-        } else is_field(helper, k) or is_alias(helper, k);
+        } else is_field(helper, k) or (helper != .git and is_alias(helper, k));
         if (known) continue;
         if (unknown_count == FIELDS_MAX) return fail_at(
             ev,
@@ -1602,7 +1603,7 @@ fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
 }
 
 const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
-    "fields: name, sql, args, limit, schema";
+    "fields: name, sql, args, limit, schema, project";
 
 /// db{"SELECT ..."} gives sql; query= and q= are sql, db= is name, params= is args.
 fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
@@ -2441,12 +2442,13 @@ const VERB_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{"plan"}, .{"msg"}, .{"subagent"}, .{"wait"}, .{"edit"}, .{"grep"},
 });
 
-/// True when a unified bare-global tool (`edit`, `grep`, `run`) is backed by a callable
-/// catalog tool in `tools`. Returns true for non-catalog helpers.
+/// True when a unified bare-global tool (`read`, `edit`, `grep`, `run`) is backed by a
+/// callable catalog tool in `tools`. Returns true for non-catalog helpers.
 fn unified_tool_available(tools: []const catalog_module.Tool, name: []const u8) bool {
-    const Unified = enum { edit, grep, run };
+    const Unified = enum { read, edit, grep, run };
     const kind = std.meta.stringToEnum(Unified, name) orelse return true;
     return switch (kind) {
+        .read => if (discovery_tool(tools, "read")) |t| t.nested_refusal == null else false,
         .edit => if (discovery_tool(tools, "edit")) |t| t.nested_refusal == null else false,
         .grep => (if (discovery_tool(tools, "grep")) |t| t.nested_refusal == null else false) or
             (if (discovery_tool(tools, "find")) |t| t.nested_refusal == null else false),
@@ -2490,6 +2492,16 @@ fn session_example(
     if (std.mem.startsWith(u8, name, "git.")) {
         if (std.meta.stringToEnum(git_ops.Verb, name["git.".len..])) |verb| {
             return verb.example_call();
+        }
+    }
+    if (std.mem.startsWith(u8, name, "pr.")) {
+        if (std.meta.stringToEnum(forge_helpers.PrVerb, name["pr.".len..])) |verb| {
+            return verb.example();
+        }
+    }
+    if (std.mem.startsWith(u8, name, "issue.")) {
+        if (std.meta.stringToEnum(forge_helpers.IssueVerb, name["issue.".len..])) |verb| {
+            return verb.example();
         }
     }
     if (help.EXAMPLES.get(name)) |ex| return ex;
@@ -2608,6 +2620,20 @@ pub fn signature(
         try report.appendSlice(arena, verb.signature_line());
         try report.print(arena, help.DATA_POINTER, .{lookup_name});
         return .{ .text = report.items };
+    } else if (std.mem.startsWith(u8, lookup_name, "pr.")) {
+        const verb = std.meta.stringToEnum(forge_helpers.PrVerb, lookup_name["pr.".len..]) orelse
+            return .{ .missing = try unknown_tool_text(arena, lookup_name) };
+        try report.appendSlice(arena, verb.signature_line());
+        try report.print(arena, help.DATA_POINTER, .{lookup_name});
+        return .{ .text = report.items };
+    } else if (std.mem.startsWith(u8, lookup_name, "issue.")) {
+        const verb = std.meta.stringToEnum(
+            forge_helpers.IssueVerb,
+            lookup_name["issue.".len..],
+        ) orelse return .{ .missing = try unknown_tool_text(arena, lookup_name) };
+        try report.appendSlice(arena, verb.signature_line());
+        try report.print(arena, help.DATA_POINTER, .{lookup_name});
+        return .{ .text = report.items };
     } else if (discovery_tool(tools, lookup_name)) |tool| {
         try tool_signature(arena, tool, &report);
     } else return .{ .missing = try unknown_tool_text(arena, lookup_name) };
@@ -2622,6 +2648,7 @@ pub fn signature(
         .{ "workflow.start", {} },
         .{ "workflow.run", {} },
         .{ "workflow.resume", {} },
+        .{ "workflow.patch", {} },
     });
     if (WORKFLOW_GUIDE_NAMES.has(name)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
     try report.appendSlice(arena, @import("root_signature.zig").of(name));
@@ -2677,12 +2704,21 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         std.meta.stringToEnum(git_ops.Verb, name["git.".len..])
     else
         null;
+    const pr_verb: ?forge_helpers.PrVerb = if (std.mem.startsWith(u8, name, "pr."))
+        std.meta.stringToEnum(forge_helpers.PrVerb, name["pr.".len..])
+    else
+        null;
+    const issue_verb: ?forge_helpers.IssueVerb = if (std.mem.startsWith(u8, name, "issue."))
+        std.meta.stringToEnum(forge_helpers.IssueVerb, name["issue.".len..])
+    else
+        null;
+    const has_ns_verb = git_verb != null or pr_verb != null or issue_verb != null;
     const helper_args = if (!unified_tool_available(c.context.catalog, name))
         null
     else
         help.ARGUMENTS.get(name);
-    const is_helper = helper_args != null or args_of != null or git_verb != null or tool == null;
-    const has_help = helper_args != null or args_of != null or git_verb != null or
+    const is_helper = helper_args != null or args_of != null or has_ns_verb or tool == null;
+    const has_help = helper_args != null or args_of != null or has_ns_verb or
         (unified_tool_available(c.context.catalog, name) and help.SIGNATURES.has(name));
     if (is_helper and !has_help) {
         if (!value.truthy(get(ev, ev.globals, name))) return eval.throw(ev, try ev.arena.print(
@@ -2699,6 +2735,18 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     } else if (git_verb) |verb| {
         const variant = [_]help.Variant{.{ .fields = verb.allowed_fields(), .required = &.{} }};
         try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
+    } else if (pr_verb) |verb| {
+        const variant = [_]help.Variant{.{
+            .fields = verb.allowed_fields(),
+            .required = verb.required_fields(),
+        }};
+        try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
+    } else if (issue_verb) |verb| {
+        const variant = [_]help.Variant{.{
+            .fields = verb.allowed_fields(),
+            .required = verb.required_fields(),
+        }};
+        try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
     } else {
         const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, args_of != null, &report) else false;
         if (!has_schema) {
@@ -2707,8 +2755,14 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         }
     }
     const own_returns = if (git_verb != null)
-        "{\"default\":{\"type\":\"table\",\"fields\":[\"ok\",\"exit\",\"action\"," ++
-            "\"sha\",\"branch\",\"changed\",\"conflicts\",\"stdout\",\"stderr\",\"text\"]}}"
+        "[{\"mode\":\"data\",\"when\":\"always\",\"shape\":\"table\"," ++
+            "\"required\":[\"ok\",\"exit\",\"action\",\"text\"]," ++
+            "\"optional\":[\"sha\",\"branch\",\"changed\",\"conflicts\"," ++
+            "\"stdout\",\"stderr\"]}]"
+    else if (pr_verb != null)
+        forge_helpers.PR_RETURNS_JSON
+    else if (issue_verb != null)
+        forge_helpers.ISSUE_RETURNS_JSON
     else
         help.RETURNS.get(name);
     const returns_json = own_returns orelse if (is_helper) help.UNKNOWN_RETURNS_JSON else help.TOOL_RETURNS_JSON;
@@ -2732,6 +2786,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
 fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.Arguments, report: *Report) LuaFailure!void {
     const source = "helper check";
     try put_text(ev, data, "source", source);
+    try put(ev, data, "strict", bool_value(!arguments.lenient));
     try put(ev, data, "lenient", bool_value(arguments.lenient));
     const variants = try new_list(ev);
     var types_table: ?TableId = null;
@@ -2794,8 +2849,7 @@ fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_modu
     }
     try report.appendSlice(ev.arena, "}\n");
     try put_text(ev, data, "source", source);
-    // Read checks fields but ignores unrecognized optional fields with a note.
-    const strict = tool.strict and !(target == .builtin and target.builtin == .read);
+    const strict = tool.strict or (target == .builtin and target.builtin == .read);
     try put(ev, data, "strict", bool_value(strict));
     try put(ev, data, "types", value.table_value(types));
     try put(ev, data, "variants", value.table_value(variants));
@@ -7752,7 +7806,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         const show_spec = value.as_str(&ev.o, show);
         const rev, const path = std.mem.cutScalar(u8, show_spec, ':') orelse .{ show_spec, "" };
         if (path.len == 0) return c.failf(
-            "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+            "show {f}: give REV:PATH, as in show=\"HEAD~1:src/a.zig\"",
             .{std.json.fmt(show_spec, .{})},
         );
         try git_option_ref(c, rev);

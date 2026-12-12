@@ -5777,7 +5777,8 @@ fn subagent_control(
         .text = if (args.id == .null)
             "subagent: id is required; fields: id, cancel, model, effort, brief, name"
         else
-            "subagent: id is required: subagent{id=" ++ "\"yw_...\", cancel=true}",
+            "subagent: id is required: subagent.status{id=\"yw_...\"} or " ++
+                "subagent.cancel{id=\"yw_...\"}",
         .failed = true,
     };
     const act_model = !args.cancel and args.model != null;
@@ -13608,7 +13609,10 @@ fn workflow_call_inner(
                 (code_opt == null and path_opt == null and name_opt == null))
             {
                 return .{
-                    .text = try arena.print("{s}: give exactly one of code or path", .{fn_name}),
+                    .text = try arena.print(
+                        "{s}: give exactly one of code, path, or name",
+                        .{fn_name},
+                    ),
                     .failed = true,
                 };
             }
@@ -13945,16 +13949,18 @@ fn workflow_call_inner(
             const receipt = if (name.len > 0)
                 try arena.print(
                     "Started {s} (workflow {s}); its end comes as mail. " ++
-                        "wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
-                    .{ run_id, name, run_id, run_id },
+                        "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
+                        "subagent.status{{id=\"{s}\"}}: status; " ++
+                        "subagent.cancel{{id=\"{s}\"}}: stop.",
+                    .{ run_id, name, run_id, run_id, run_id },
                 )
             else
                 try arena.print(
                     "Started {s} (workflow); its end comes as mail. " ++
-                        "wait{{ids={{\"{s}\"}}}}: wait; " ++
-                        "subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
-                    .{ run_id, run_id, run_id },
+                        "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
+                        "subagent.status{{id=\"{s}\"}}: status; " ++
+                        "subagent.cancel{{id=\"{s}\"}}: stop.",
+                    .{ run_id, run_id, run_id, run_id },
                 );
             const details = try std.json.Stringify.valueAlloc(
                 arena,
@@ -22235,8 +22241,9 @@ test "runner coordination: workflow.run receipt names wait and subagent controls
     const named_id = named_obj.object.get("run").?.string;
     const want_named = try arena.print(
         "Started {s} (workflow three-slices); its end comes as mail. " ++
-            "wait{{ids={{\"{s}\"}}}}: wait; subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
-        .{ named_id, named_id, named_id },
+            "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
+            "subagent.status{{id=\"{s}\"}}: status; subagent.cancel{{id=\"{s}\"}}: stop.",
+        .{ named_id, named_id, named_id, named_id },
     );
     try testing.expectEqualStrings(want_named, named.text);
 
@@ -22254,8 +22261,9 @@ test "runner coordination: workflow.run receipt names wait and subagent controls
     const unnamed_id = unnamed_obj.object.get("run").?.string;
     const want_unnamed = try arena.print(
         "Started {s} (workflow); its end comes as mail. " ++
-            "wait{{ids={{\"{s}\"}}}}: wait; subagent{{id=\"{s}\"}}: status; cancel=true: stop.",
-        .{ unnamed_id, unnamed_id, unnamed_id },
+            "subagent.wait{{ids={{\"{s}\"}}}}: wait; " ++
+            "subagent.status{{id=\"{s}\"}}: status; subagent.cancel{{id=\"{s}\"}}: stop.",
+        .{ unnamed_id, unnamed_id, unnamed_id, unnamed_id },
     );
     try testing.expectEqualStrings(want_unnamed, unnamed.text);
 }
@@ -22638,13 +22646,16 @@ test "runner coordination: workflow.run W2 refuses invalid path, cap, policy, tr
         "{\"action\":\"run\",\"code\":\"return 1\",\"path\":\"ok.lua\"}",
     );
     try testing.expect(r_both.failed);
-    try testing.expectEqualStrings("workflow.run: give exactly one of code or path", r_both.text);
+    try testing.expectEqualStrings(
+        "workflow.run: give exactly one of code, path, or name",
+        r_both.text,
+    );
 
     // 2. Neither code= nor path= refuses (golden).
     const r_neither = try coordination.workflow_call(arena, "{\"action\":\"run\"}");
     try testing.expect(r_neither.failed);
     try testing.expectEqualStrings(
-        "workflow.run: give exactly one of code or path",
+        "workflow.run: give exactly one of code, path, or name",
         r_neither.text,
     );
 

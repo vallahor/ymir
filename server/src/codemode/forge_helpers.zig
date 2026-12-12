@@ -111,7 +111,62 @@ pub const PrVerb = enum {
             .review => &.{ "number", "pr", "event", "body", "comments", "repo" },
         };
     }
+
+    pub fn required_fields(verb: PrVerb) []const []const u8 {
+        return switch (verb) {
+            .create => &.{ "title", "head" },
+            .comment => &.{"body"},
+            .reply => &.{ "comment_id", "body" },
+            .edit_comment => &.{ "comment_id", "body" },
+            .review => &.{"event"},
+            else => &.{},
+        };
+    }
+
+    pub fn signature_line(verb: PrVerb) []const u8 {
+        return switch (verb) {
+            .get => "pr.get{number?:integer, pr?:integer, repo?:string} -> {ok, ..., text}",
+            .list => "pr.list{state?:string, limit?:integer, page?:integer, repo?:string} -> " ++
+                "{ok, items, text}",
+            .search => "pr.search{query?:string, state?:string, limit?:integer, repo?:string} " ++
+                "-> {ok, items, text}",
+            .create => "pr.create{title:string, head:string, base?:string, body?:string, " ++
+                "draft?:boolean, repo?:string} -> {ok, number, url, text}",
+            .edit => "pr.edit{number?:integer, pr?:integer, title?:string, body?:string, " ++
+                "base?:string, state?:string, maintainer_can_modify?:boolean, repo?:string} -> " ++
+                "{ok, number, text}",
+            .close => "pr.close{number?:integer, pr?:integer, repo?:string} -> {ok, number, text}",
+            .reopen => "pr.reopen{number?:integer, pr?:integer, repo?:string} -> " ++
+                "{ok, number, text}",
+            .merge => "pr.merge{number?:integer, pr?:integer, method?:string, " ++
+                "commit_title?:string, commit_message?:string, sha?:string, repo?:string} -> " ++
+                "{ok, merged, sha, text}",
+            .diff => "pr.diff{number?:integer, pr?:integer, repo?:string} -> {ok, diff, text}",
+            .files => "pr.files{number?:integer, pr?:integer, limit?:integer, repo?:string} " ++
+                "-> {ok, files, text}",
+            .checks => "pr.checks{number?:integer, pr?:integer, ref?:string, limit?:integer, " ++
+                "repo?:string} -> {ok, checks, text}",
+            .comments => "pr.comments{number?:integer, pr?:integer, limit?:integer, " ++
+                "repo?:string} -> {ok, comments, text}",
+            .comment => "pr.comment{number?:integer, pr?:integer, body:string, repo?:string} " ++
+                "-> {ok, text}",
+            .review_comments => "pr.review_comments{number?:integer, pr?:integer, " ++
+                "limit?:integer, repo?:string} -> {ok, comments, text}",
+            .reply => "pr.reply{number?:integer, pr?:integer, comment_id:integer, " ++
+                "body:string, repo?:string} -> {ok, text}",
+            .edit_comment => "pr.edit_comment{comment_id:integer, body:string, " ++
+                "review?:boolean, repo?:string} -> {ok, text}",
+            .review => "pr.review{number?:integer, pr?:integer, event:string, body?:string, " ++
+                "comments?:table[], repo?:string} -> {ok, text}",
+        };
+    }
 };
+
+pub const PR_RETURNS_JSON =
+    "[{\"mode\":\"data\",\"when\":\"always\",\"shape\":\"table\"," ++
+    "\"required\":[\"ok\",\"text\"]," ++
+    "\"optional\":[\"number\",\"title\",\"state\",\"url\",\"head\",\"base\",\"draft\"," ++
+    "\"body\",\"items\",\"files\",\"checks\",\"comments\",\"diff\",\"sha\",\"merged\"]}]";
 
 pub const IssueVerb = enum {
     get,
@@ -161,7 +216,47 @@ pub const IssueVerb = enum {
             .edit_comment => &.{ "comment_id", "body", "repo" },
         };
     }
+
+    pub fn required_fields(verb: IssueVerb) []const []const u8 {
+        return switch (verb) {
+            .create => &.{"title"},
+            .comment => &.{"body"},
+            .edit_comment => &.{ "comment_id", "body" },
+            else => &.{},
+        };
+    }
+
+    pub fn signature_line(verb: IssueVerb) []const u8 {
+        return switch (verb) {
+            .get => "issue.get{number?:integer, issue?:integer, repo?:string} -> {ok, ..., text}",
+            .list => "issue.list{state?:string, labels?:string[], limit?:integer, " ++
+                "page?:integer, repo?:string} -> {ok, items, text}",
+            .search => "issue.search{query?:string, state?:string, limit?:integer, " ++
+                "repo?:string} -> {ok, items, text}",
+            .create => "issue.create{title:string, body?:string, labels?:string[], " ++
+                "assignees?:string[], repo?:string} -> {ok, number, url, text}",
+            .edit => "issue.edit{number?:integer, issue?:integer, title?:string, body?:string, " ++
+                "state?:string, state_reason?:string, labels?:string[], assignees?:string[], " ++
+                "repo?:string} -> {ok, number, text}",
+            .close => "issue.close{number?:integer, issue?:integer, state_reason?:string, " ++
+                "repo?:string} -> {ok, number, text}",
+            .reopen => "issue.reopen{number?:integer, issue?:integer, repo?:string} -> " ++
+                "{ok, number, text}",
+            .comments => "issue.comments{number?:integer, issue?:integer, limit?:integer, " ++
+                "repo?:string} -> {ok, comments, text}",
+            .comment => "issue.comment{number?:integer, issue?:integer, body:string, " ++
+                "repo?:string} -> {ok, text}",
+            .edit_comment => "issue.edit_comment{comment_id:integer, body:string, " ++
+                "repo?:string} -> {ok, text}",
+        };
+    }
 };
+
+pub const ISSUE_RETURNS_JSON =
+    "[{\"mode\":\"data\",\"when\":\"always\",\"shape\":\"table\"," ++
+    "\"required\":[\"ok\",\"text\"]," ++
+    "\"optional\":[\"number\",\"title\",\"state\",\"url\",\"body\",\"labels\"," ++
+    "\"assignees\",\"items\",\"comments\"]}]";
 
 pub fn is_write_action(action: forge.ForgeAction) bool {
     return switch (action) {

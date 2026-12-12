@@ -2867,7 +2867,7 @@ fn started_result(
     // A fallback name: one later call renames the subagent.
     const rename = if (unnamed)
         try arena.print(
-            "\nIt needs a name: subagent{{id=\"{s}\", name=\"...\"}} renames it.",
+            "\nIt needs a name: subagent.handoff{{id=\"{s}\", name=\"...\"}} renames it.",
             .{id},
         )
     else

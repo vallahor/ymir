@@ -102,7 +102,7 @@ pub const StartVerb = enum {
         };
     }
 
-    fn fields(verb: StartVerb) FieldSet {
+    pub fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
             .task,    .name,     .model,    .effort,  .@"inline",
             .lessons, .step,     .plan,     .brief,   .group,
@@ -138,7 +138,7 @@ pub const ValidationOptions = struct {
 };
 
 /// Closed set of start fields. A key outside it, or outside the verb's set, is refused.
-const Field = enum {
+pub const Field = enum {
     task,
     name,
     accept,

@@ -648,7 +648,7 @@ fn end_text_write(
                 .none => {},
                 .text => |next| try w.print("\nNext: {s}", .{next}),
                 .resume_id => try w.print(
-                    "\nNext: resume it: subagent{{action=\"resume\", id=\"{s}\"}}",
+                    "\nNext: resume it: subagent.handoff{{id=\"{s}\", restart=true, text=\"...\"}}",
                     .{run.id},
                 ),
             }
@@ -2363,7 +2363,7 @@ pub fn check_cancel_guard(
             .refusal = try arena.print(
                 "{s} has {d} turns and {d} commits ahead of base; pass force=true and a " ++
                     "non-empty reason=\"...\" to cancel " ++
-                    "(subagent{{action=\"cancel\", id=\"{s}\", force=true, reason=\"...\"}})",
+                    "(subagent.cancel{{id=\"{s}\", force=true, reason=\"...\"}})",
                 .{ run.id, run.turns, work.commits, run.id },
             ),
         };
@@ -5230,7 +5230,7 @@ test "subagents scheduler: child end mail names cause and deterministic next ste
     };
     const read_err =
         "read its error; resume it once the cause is fixed, or do the task another way";
-    const resume_c = "resume it: subagent{action=\"resume\", id=\"yw_c\"}";
+    const resume_c = "resume it: subagent.handoff{id=\"yw_c\", restart=true, text=\"...\"}";
     const cases = [_]Case{
         .{ .cause = .quota, .next = "wait for the quota reset, then subagent resume" },
         .{ .cause = .login, .next = "log in to the provider, then subagent resume" },

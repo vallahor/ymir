@@ -605,7 +605,7 @@ test "codemode: signature names a listed tool; an unknown tool raises the discov
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",
-            .text = "read(args:unknown, options?:{structured?:boolean}) -> string (default) ",
+            .text = "read{path?:string, lines?:boolean",
         },
         .{
             .source = "signature('nope')",
@@ -3421,7 +3421,7 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     try testing.expectEqualStrings(
         "one\n\n[script error]\n[string \"codemode\"]:4: the streamed run stopped: " ++
             "[string \"codemode\"]:3: attempt to call a nil value (global 'nope')\nhint: there is " ++
-            "no nope; the closest: store, load, gate. help(\"nope\") or signature(name) shows " ++
+            "no nope; the closest: done, store, load. help(\"nope\") or signature(name) shows " ++
             "a call's fields.; " ++
             "lines 1-2 ran\nsummary: the script failed at line 3 after 1 call; 1 ok; 0 not run\n" ++
             "calls[1]{n,status,tool,arg:raw}:\n  1,ok,write,b.txt",

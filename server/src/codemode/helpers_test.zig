@@ -1842,7 +1842,7 @@ test "codemode helpers: a helper error names the line of the script call and the
             .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return " ++
                 "wait_for{} end) return e",
             .text = "[string \"codemode\"]:4: wait_for: give one of path, command or pid: " ++
-                "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}",
+                "wait_for{path=\"run.log\", match=\"EXIT\"}",
         },
     });
 }
@@ -1899,9 +1899,7 @@ test "codemode helpers: fmt, signature and contract" {
 
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
-            .text = "read(args:{kinds?:(string)[], limit?:integer, offset?:integer, " ++
-                "outline?:boolean, path:string, region?:integer, symbols?:(string)[]}, " ++
-                "options?:{structured?:boolean}) -> string (default) ",
+            .text = "read{path?:string, lines?:boolean",
         },
         // The tools whose path takes a library root end with that line, as the reference's
         // lib_signature (root_signature.zig); the others do not.
@@ -1923,7 +1921,8 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return tostring(contract('db'))",
-            .text = "db args (helper check; required: unknown): {name, sql, args, limit, schema}\n" ++
+            .text = "db args (helper check; required: unknown): " ++
+                "{name, sql, args, limit, schema, project}\n" ++
                 "db returns: unknown (signature(\"db\") describes it)",
         },
         .{
@@ -1949,8 +1948,8 @@ test "codemode helpers: fmt, signature and contract" {
             ,
         },
         .{
-            .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.args.variants[1].fields, ',')..' '..table.concat(c.args.variants[1].required, ',')",
-            .text = "tool read kinds,limit,offset,outline,path,region,symbols path",
+            .source = "local c = contract('read') return c.kind..' '..c.name..' '..tostring(c.args.strict)..' '..c.args.variants[1].fields[1]",
+            .text = "helper read true path",
         },
         .{
             .source = "return select(2, pcall(contract))",
@@ -1985,7 +1984,7 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .source = "return tostring(contract('subagent.status'))",
             .text =
             \\subagent.status args (helper check): {id?, activity?, brief?, minutes?}
-            \\subagent.status returns: unknown (signature("subagent.status") describes it)
+            \\subagent.status returns data (always): {text, id?, state?, phase?}
             ,
         },
         .{
@@ -2012,7 +2011,7 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         .{
             .source = "return tostring(contract('read').args.strict) .. ' ' .. " ++
                 "tostring(contract('probe').args.strict)",
-            .text = "false true",
+            .text = "true true",
         },
         // contract has its own miss texts.
         .{
@@ -2303,7 +2302,7 @@ test "codemode helpers: wait_for and procs read a log and the processes" {
         .{
             .source = "return select(2, pcall(wait_for, {path='a', command='b', match='x'}))",
             .text = "wait_for: give one of path, command or pid: " ++
-                "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}",
+                "wait_for{path=\"run.log\", match=\"EXIT\"}",
         },
         .{
             .source = "return select(2, pcall(wait_for, {path='a'}))",
@@ -2906,7 +2905,7 @@ test "codemode helpers: subagent and db take the reference forms and refusal tex
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
-        "args, limit, schema";
+        "args, limit, schema, project";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
             .source = "return select(2, pcall(subagent.cancel, {}))",
@@ -3866,7 +3865,7 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
         },
         .{
             .source = "return select(2, pcall(git, {show='HEAD:'}))",
-            .text = "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.odin\"",
+            .text = "show \"HEAD:\": give REV:PATH, as in show=\"HEAD~1:src/a.zig\"",
             .calls = "git_state {\"show\":\"HEAD:\"}\n",
         },
         .{
@@ -4249,7 +4248,7 @@ test "git item A: hunk heads and names use the enclosing definition" {
 
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
-        "staged, log, files, context, blame, audit, symbols";
+        "staged, log, files, context, blame, audit, symbols, history";
     inline for (.{"git"}) |name| {
         try expect_cases(&.{
             .{
@@ -4305,7 +4304,7 @@ test "codemode helpers: git data reports counts without an upstream" {
 
 test "codemode helpers: git and git_data call the host tool git_state" {
     const fields = "base, rev, range, show, from, dir, paths, names, hunks, staged, log, " ++
-        "files, context, blame, audit, symbols";
+        "files, context, blame, audit, symbols, history";
     const unknown = "; fields: " ++ fields;
     try expect_cases_with(&GIT_TOOLS, &.{
         // no fields, nil or false: the uncommitted work against HEAD
@@ -6316,10 +6315,11 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!sig.failed);
     const expected_sig =
-        "workflow.start{code:string | path:string, name?:string, args?:any, " ++
-        "inline?:boolean} -> {run:string, text:string}; workflow.run{code:string | path:string, " ++
-        "name?:string, args?:any, inline?:boolean} -> {run:string, text:string}; " ++
-        "workflow.resume{ref:string} -> {run:string, text:string}; " ++
+        "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
+        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
+        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
         "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
@@ -6334,7 +6334,7 @@ test "workflow W2 help and contract: signature and contract golden" {
         "worktree=false to edit the current checkout; name the source files in the task when " ++
         "it works on checkout source (caller qids do not cross into a workflow; " ++
         "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
-        "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
+        "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
         "workflow.start{...}, and its end comes as mail." ++
         "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
         "subagent.<verb> or subagent.start is a stage brief that you run; " ++
@@ -6383,13 +6383,13 @@ test "workflow W2 help and contract: signature and contract golden" {
     try testing.expect(std.mem.startsWith(
         u8,
         sig_run.text,
-        "workflow.run{code:string | path:string, name?:string, args?:any, " ++
-            "inline?:boolean} -> {run:string, text:string}: starts a durable workflow from " ++
-            "inline Lua (code) or a workspace file (path inside the workspace after symlink " ++
-            "resolution, read with the caller's read policy, 64 KiB cap). Without inline it " ++
-            "is the orchestrator's form. inline=true or a first line `--- inline=true` (main " ++
-            "and orchestrator): text is the first stage brief; you do the stage and end it " ++
-            "with deliver{}, which returns the next brief or the end.",
+        "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
+            "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+            "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
+            "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), " ++
+            "or a saved/native workflow name. Without inline it is the orchestrator's form. " ++
+            "inline=true or a first line `--- inline=true`: text is the first stage brief; " ++
+            "end each stage with deliver{}.",
     ));
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
     try testing.expect(
@@ -6413,8 +6413,9 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!con.failed);
     try testing.expectEqualStrings(
-        \\workflow.run args 1 (helper check): {code, name?, args?, inline?}
-        \\workflow.run args 2 (helper check): {path, name?, args?, inline?}
+        \\workflow.run args 1 (helper check): {code, name?, args?, inline?, idempotency_key?, source_revision?}
+        \\workflow.run args 2 (helper check): {path, name?, args?, inline?, idempotency_key?, source_revision?}
+        \\workflow.run args 3 (helper check): {name, args?, inline?, idempotency_key?, source_revision?}
         \\workflow.run returns data (always): {run, text}
     ,
         con.text,

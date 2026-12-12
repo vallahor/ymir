@@ -1493,7 +1493,7 @@ test "subagents scheduler: recovered host loss tells the parent why the process 
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
             "Status: failed: host_restart\n" ++
-            "Next: resume it: subagent{action=\"resume\", id=\"yw_r\"}\n\n",
+            "Next: resume it: subagent.handoff{id=\"yw_r\", restart=true, text=\"...\"}\n\n",
         mails[0].text,
     );
 }

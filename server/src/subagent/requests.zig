@@ -1084,7 +1084,7 @@ test "subagents requests: purge counts by default, removes with dry=false and re
     try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 0 would keep " ++
         "only their cleanup data (run row, mail, run folder).\nrows: run 1.\n" ++
         "run folders: 0 would go, 0 server files (0 bytes) would go; other files stay.\n" ++
-        "subagent{action=\"purge\", dry=false} removes them.", dry.housekeep.?.text);
+        "subagent.cleanup{ids={...}, dry=false} removes them.", dry.housekeep.?.text);
     try testing.expectEqual(1, try run_rows(t.db, "yw_old"));
 
     const removed = try send(t.db, gpa, "sup:s1", .{ .kind = .purge, .dry = false }, 3);

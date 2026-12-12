@@ -17,8 +17,16 @@ pub const HELPERS = [_][]const u8{
     "fmt",
 };
 
-/// File/volume fact helpers checked for close typos without altering the recorded HELPERS list.
-const EXTRA_HELPERS = [_][]const u8{ "stat", "disk_free" };
+/// Additional bare globals checked for close typos without altering the recorded HELPERS list.
+const EXTRA_HELPERS = [_][]const u8{
+    "stat",   "disk_free", "read",       "edit",      "write",    "grep",
+    "lsp",    "run",       "http",       "help",      "recipe",   "pr",
+    "issue",  "subagent",  "agent",      "workflow",  "plan",     "msg",
+    "wait",   "done",      "deliver",    "changes",   "lessons",  "lesson",
+    "disk",   "remove",    "pick",       "skill",     "continue", "resume",
+    "mark",   "revert",    "decide",     "decisions", "ask_user", "backlog",
+    "branch", "request",   "commitment", "contract",
+};
 
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;
@@ -41,11 +49,11 @@ pub fn hint_for(
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (has(msg, "git: unknown field ")) {
-        return "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
-            "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
-            "rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch are " ++
-            "not fields; " ++
-            "help(\"git\") or signature(\"git\") lists all fields and typed verbs.";
+        return "git{} includes a diff stat (for typed diff/show flags use git.diff{stat=true} " ++
+            "or git.show{stat=true}); git{staged=true, hunks=true} shows index-only changes; " ++
+            "git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use rev=\"HEAD\" for " ++
+            "one commit or range=\"A..B\" for a range; help(\"git\") or signature(\"git\") " ++
+            "lists all fields and typed verbs.";
     }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
     if (has(
@@ -278,8 +286,9 @@ pub fn hint_for(
         "syntax error near",
     ) or has(msg, "unfinished string")) {
         if (has(code, "\\\"") or has(code, "\\n")) return "text that holds quotes, backslashes " ++
-            "or several lines (code for old, new or content) goes in long brackets, not " ++
-            "in quotes: new=[=[...]=] keeps it as it is, with real line breaks and no escapes.";
+            "or several lines (code for replace, before, after or content) goes in long " ++
+            "brackets, not in quotes: replace=[=[...]=] keeps it as it is, with real line " ++
+            "breaks and no escapes.";
     }
     // git log --format=%h|%s unquoted: the shell runs %s as a command
     if (has(msg, ": %") and has(msg, "command not found")) {
@@ -316,8 +325,8 @@ pub fn hint_for(
             );
         }
         if (has(code, "run{") or has(code, "run(")) return "a non-zero exit is an " ++
-            "error: end the command with || true, or use local ok, out = pcall(run, " ++
-            "{cmd=...}).";
+            "error: use run({cmd=...}, {structured=true}) to inspect r.ok and r.exit, or " ++
+            "run{cmd=..., expect=\"any\"}.";
     }
     for ([_][]const u8{ "io", "os", "require" }) |g| {
         if (has(msg, try arena.print("(global '{s}')", .{g}))) return "io, os and require do " ++
@@ -1054,8 +1063,8 @@ test "codemode hint: a failed bash names the exit and the log; a long string clo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "a non-zero exit is an error: end the command with || true, or use local ok, out = " ++
-            "pcall(run, {cmd=...}).",
+        "a non-zero exit is an error: use run({cmd=...}, {structured=true}) to inspect r.ok " ++
+            "and r.exit, or run{cmd=..., expect=\"any\"}.",
         try hint(arena, "run{cmd='false'}", "out\n[exit 1 · 2 ms]"),
     );
     try testing.expectEqualStrings(
@@ -1123,10 +1132,11 @@ test "codemode hint: an unknown git field" {
         "text(git{stat=true})",
         "git: unknown field stat",
         &.{},
-        "git{} includes a diff stat; git{staged=true, hunks=true} shows index-only " ++
-            "changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use " ++
-            "rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch are " ++
-            "not fields; help(\"git\") or signature(\"git\") lists all fields and typed verbs.",
+        "git{} includes a diff stat (for typed diff/show flags use git.diff{stat=true} " ++
+            "or git.show{stat=true}); git{staged=true, hunks=true} shows index-only changes; " ++
+            "git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use rev=\"HEAD\" for " ++
+            "one commit or range=\"A..B\" for a range; help(\"git\") or signature(\"git\") " ++
+            "lists all fields and typed verbs.",
     );
 }
 
@@ -1337,9 +1347,9 @@ test "codemode hint: code pasted into a quoted string" {
         "x = \"a\\nb",
         "[string \"codemode\"]:1: unfinished string near '\"a\\nb'",
         &.{},
-        "text that holds quotes, backslashes or several lines (code for old, new or " ++
-            "content) goes in long brackets, not in quotes: new=[=[...]=] keeps it as it " ++
-            "is, with real line breaks and no escapes.",
+        "text that holds quotes, backslashes or several lines (code for replace, before, " ++
+            "after or content) goes in long brackets, not in quotes: replace=[=[...]=] keeps " ++
+            "it as it is, with real line breaks and no escapes.",
     );
 }
 

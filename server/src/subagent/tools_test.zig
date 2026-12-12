@@ -421,7 +421,7 @@ test "subagent start: with nothing to infer it starts with a fallback name and a
         "Started {s} (subagent, subagent) in /p, with no " ++
             "worktree of its own. You get a message when it ends; keep working meanwhile. " ++
             "Query skipped: \"no files\".\nIt needs a name: " ++
-            "subagent{{id=\"{s}\", name=\"...\"}} renames it.",
+            "subagent.handoff{{id=\"{s}\", name=\"...\"}} renames it.",
         .{ run.id, run.id },
     );
     try testing.expectEqualStrings(expected, started.text);
