@@ -567,6 +567,12 @@ fn record_status_call(
 
 fn classify_refusal_kind(text: []const u8) CoordRefusalKind {
     if (std.ascii.findIgnoreCase(text, "still run") != null) return .live_children;
+    if (std.ascii.findIgnoreCase(text, "invalid") != null or
+        std.ascii.findIgnoreCase(text, "must be") != null or
+        std.ascii.findIgnoreCase(text, "not one of") != null)
+    {
+        return .bad_value;
+    }
     if (std.ascii.findIgnoreCase(text, "checks") != null) return .no_checks;
     if (std.ascii.findIgnoreCase(text, "not found") != null or
         std.ascii.findIgnoreCase(text, "no subagent") != null or
@@ -591,21 +597,13 @@ fn classify_refusal_kind(text: []const u8) CoordRefusalKind {
     {
         return .missing_field;
     }
-    if (std.ascii.findIgnoreCase(text, "invalid") != null or
-        std.ascii.findIgnoreCase(text, "must be") != null or
-        std.ascii.findIgnoreCase(text, "not one of") != null)
-    {
-        return .bad_value;
-    }
     return .other;
 }
 
-fn workflow_tool_name(args_json: []const u8) []const u8 {
-    var buf: [256]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+fn workflow_tool_name(arena: Allocator, args_json: []const u8) []const u8 {
     const parsed = std.json.parseFromSliceLeaky(
         struct { action: []const u8 = "" },
-        fba.allocator(),
+        arena,
         args_json,
         .{ .ignore_unknown_fields = true },
     ) catch return "workflow";
@@ -1993,6 +1991,7 @@ fn agent_call(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
+    var is_orchestrator = false;
     const parsed_opt = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -2015,7 +2014,8 @@ fn agent_call(
                 else => "",
             } else "";
             const action = subagent_module.AgentAction.parse(action_str) catch null;
-            const is_subagent_start = action == .summarize or action == .orchestrator;
+            is_orchestrator = action == .orchestrator;
+            const is_subagent_start = action == .summarize or is_orchestrator;
             if (step_num != 0 and is_subagent_start) {
                 coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
             }
@@ -2035,17 +2035,7 @@ fn agent_call(
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .agent, forwarded);
     if (result.failed) {
-        const is_orch = blk_orch: {
-            const pv = parsed_opt orelse break :blk_orch false;
-            if (pv != .object) break :blk_orch false;
-            const act_s = if (pv.object.get("action")) |v| switch (v) {
-                .string => |s| s,
-                else => "",
-            } else "";
-            const act = subagent_module.AgentAction.parse(act_s) catch null;
-            break :blk_orch act == .orchestrator;
-        };
-        if (is_orch) {
+        if (is_orchestrator) {
             coordination.record_coord_refusal(
                 arena,
                 "agent.orchestrator",
@@ -13524,7 +13514,7 @@ pub fn workflow_call(
     if (res.failed) {
         coordination.record_coord_refusal(
             arena,
-            workflow_tool_name(args_json),
+            workflow_tool_name(arena, args_json),
             classify_refusal_kind(res.text),
         );
     }
@@ -27845,11 +27835,12 @@ test "runner coordination: telemetry events write and query via query{from=event
         &stop,
     );
     try testing.expect(ref_status.failed);
+    // Include "plan" so agent_call exercises obj.swapRemove("plan") before refusal logging.
     const ref_orch = try Coordination.helper_call(
         &coord,
         arena,
         .agent,
-        "{\"action\":\"orchestrator\"}",
+        "{\"action\":\"orchestrator\",\"plan\":1}",
         &stop,
     );
     try testing.expect(ref_orch.failed);
@@ -27922,6 +27913,38 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expect(!q_auto.failed);
     try testing.expect(std.mem.find(u8, q_auto.details_json, "deliver") != null);
     try testing.expect(std.mem.find(u8, q_auto.details_json, "verb") != null);
+}
+
+test "runner coordination: classify_refusal_kind and workflow_tool_name handle edge cases" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(
+        CoordRefusalKind.bad_value,
+        classify_refusal_kind("checks must be a list"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.bad_value,
+        classify_refusal_kind("done{}: invalid result value: bad checks"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.no_checks,
+        classify_refusal_kind("done: pass needs checks"),
+    );
+    try testing.expectEqual(
+        CoordRefusalKind.no_checks,
+        classify_refusal_kind("checks=\"from_run\" has no recorded checks in this run"),
+    );
+
+    const long_pad: [300]u8 = @splat('x');
+    const long_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"action\":\"start\",\"task\":\"{s}\"}}",
+        .{&long_pad},
+    );
+    try testing.expectEqualStrings("workflow.start", workflow_tool_name(arena, long_args));
 }
 
 test {

@@ -2263,7 +2263,7 @@ fn flush_pending_usage(self: *BackendDriver) void {
         self.usage_flush_in_flight -= 1;
         if (self.usage_flush_in_flight == 0) {
             self.usage_flush_cond.broadcast(self.io);
-            should_wake = self.outputs.items.len > 0;
+            should_wake = self.outputs.items.len > 0 or !self.turn_active;
         }
     }
     if (should_wake) self.notify_wake();

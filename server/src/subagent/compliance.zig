@@ -24,7 +24,7 @@ pub const ViolationKind = enum {
     retry_churn,
     /// V4: ended `code`/`fix` run with zero `review`/`eval` child or sibling targeting it.
     unreviewed_risky_code,
-    /// V5: ended run still holding uncleaned worktree/branch metadata (`cleanup != .deleted`).
+    /// V5: ended run still holding uncleaned worktree/branch metadata.
     orphan_residue,
 
     pub fn code(kind: ViolationKind) []const u8 {
@@ -104,13 +104,8 @@ const LoadedRun = struct {
     session: []const u8,
 };
 
-const EventRow = struct {
-    at_ms: i64,
-    run: []const u8,
-    text: []const u8,
-};
-
 const SUP_PREFIX = "sup:";
+const MAX_ANCESTOR_DEPTH: usize = 16;
 
 /// Runs all V1-V5 deterministic compliance checks against `db`.
 pub fn check(db: Db, gpa: Allocator, options: Options) Error!Report {
@@ -209,16 +204,38 @@ fn run_in_session(filter: []const u8, item: LoadedRun) bool {
     return false;
 }
 
-fn has_workflow_or_orchestrator_parent(
+fn has_workflow_or_orchestrator_ancestor(
     run: Run,
     by_id: *const std.StringHashMapUnmanaged(LoadedRun),
 ) bool {
     if (run.workflow_id.len > 0) return true;
-    if (run.parent.len == 0 or std.mem.startsWith(u8, run.parent, SUP_PREFIX)) return false;
+    var parent_id = run.parent;
+    var depth: usize = 0;
+    while (depth < MAX_ANCESTOR_DEPTH) : (depth += 1) {
+        if (parent_id.len == 0 or std.mem.startsWith(u8, parent_id, SUP_PREFIX)) return false;
+        const parent = by_id.get(parent_id) orelse return false;
+        if (parent.run.workflow_id.len > 0) return true;
+        const is_coord = switch (parent.run.role) {
+            .workflow, .orchestrator => true,
+            .main, .subagent, .reviewer, .specialist, .consultant, .oracle => false,
+        };
+        if (is_coord) return true;
+        if (std.mem.eql(u8, parent.run.parent, parent_id)) return false;
+        parent_id = parent.run.parent;
+    }
+    return false;
+}
+
+fn started_by_main(
+    run: Run,
+    by_id: *const std.StringHashMapUnmanaged(LoadedRun),
+) bool {
+    if (run.parent.len == 0) return true;
+    if (std.mem.startsWith(u8, run.parent, SUP_PREFIX)) return true;
     const parent = by_id.get(run.parent) orelse return false;
     return switch (parent.run.role) {
-        .workflow, .orchestrator => true,
-        .main, .subagent, .reviewer, .specialist, .consultant, .oracle => false,
+        .main => true,
+        .orchestrator, .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => false,
     };
 }
 
@@ -233,7 +250,8 @@ fn is_loose_subagent(run: Run, by_id: *const std.StringHashMapUnmanaged(LoadedRu
         .code, .fix, .investigate, .design, .docs, .integrate, .summarize => false,
     };
     if (is_review_kind) return false;
-    return !has_workflow_or_orchestrator_parent(run, by_id);
+    if (!started_by_main(run, by_id)) return false;
+    return !has_workflow_or_orchestrator_ancestor(run, by_id);
 }
 
 /// V1: `main` starts >= 2 non-review `subagent.*` runs in a session without a parent
@@ -291,23 +309,25 @@ const STATUS_TOOLS = std.StaticStringMap(StatusTool).initComptime(.{
     .{ "subagent.status", .subagent_status },
 });
 
-fn is_status_poll_text(arena: Allocator, text: []const u8) bool {
-    if (std.mem.startsWith(u8, text, "subagent.status")) return true;
+fn parse_status_poll(arena: Allocator, text: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, text, "subagent.status")) return "";
     const parsed = std.json.parseFromSliceLeaky(
-        struct { tool: []const u8 = "" },
+        struct {
+            tool: []const u8 = "",
+            target: []const u8 = "",
+        },
         arena,
         text,
         .{ .ignore_unknown_fields = true },
-    ) catch return false;
-    return STATUS_TOOLS.get(parsed.tool) == .subagent_status;
+    ) catch return null;
+    if (STATUS_TOOLS.get(parsed.tool) != .subagent_status) return null;
+    return parsed.target;
 }
 
-fn first_arrival_for_caller(
-    db: Db,
+fn caller_names(
     arena: Allocator,
     caller: []const u8,
-    runs: []const LoadedRun,
-) Error!?i64 {
+) Allocator.Error!struct { bare: []const u8, prefixed: []const u8 } {
     const bare = if (std.mem.startsWith(u8, caller, SUP_PREFIX))
         caller[SUP_PREFIX.len..]
     else
@@ -316,23 +336,81 @@ fn first_arrival_for_caller(
         caller
     else
         try std.fmt.allocPrint(arena, SUP_PREFIX ++ "{s}", .{caller});
+    return .{ .bare = bare, .prefixed = prefixed };
+}
 
+fn child_belongs_to_caller(item: LoadedRun, bare: []const u8, prefixed: []const u8) bool {
+    return std.mem.eql(u8, item.run.parent, bare) or
+        std.mem.eql(u8, item.run.parent, prefixed) or
+        std.mem.eql(u8, item.session, bare);
+}
+
+fn first_arrival_for_target(
+    db: Db,
+    arena: Allocator,
+    caller: []const u8,
+    target: []const u8,
+) Error!?i64 {
+    const names = try caller_names(arena, caller);
     var earliest: ?i64 = null;
 
-    // 1. Earliest mail row addressed to this caller (either `sup:<sess>` or bare id).
     {
         var stmt = try db.prepare(
-            "SELECT min(at) FROM mail WHERE recipient = ?1 OR recipient = ?2",
+            "SELECT min(at) FROM mail " ++
+                "WHERE (recipient = ?1 OR recipient = ?2) AND sender = ?3",
         );
         defer stmt.finalize();
-        try stmt.bind_text(1, bare);
-        try stmt.bind_text(2, prefixed);
+        try stmt.bind_text(1, names.bare);
+        try stmt.bind_text(2, names.prefixed);
+        try stmt.bind_text(3, target);
         if (try stmt.step() and stmt.column_type(0) != .null) {
             earliest = stmt.column_int(0);
         }
     }
 
-    // 2. Earliest child completion event (`done`, `failed`, `cancelled`, `died`).
+    {
+        var stmt = try db.prepare(
+            "SELECT min(at) FROM event " ++
+                "WHERE run = ?1 AND kind IN ('done', 'failed', 'cancelled', 'died')",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, target);
+        if (try stmt.step() and stmt.column_type(0) != .null) {
+            const at_ms = stmt.column_int(0);
+            if (earliest == null or at_ms < earliest.?) earliest = at_ms;
+        }
+    }
+
+    return earliest;
+}
+
+const CallerArrivalData = struct {
+    arrivals: []i64,
+    child_ends: std.StringHashMapUnmanaged(i64),
+};
+
+fn arrivals_for_caller(
+    db: Db,
+    arena: Allocator,
+    caller: []const u8,
+    runs: []const LoadedRun,
+) Error!CallerArrivalData {
+    const names = try caller_names(arena, caller);
+    var list: std.ArrayList(i64) = .empty;
+    var child_ends: std.StringHashMapUnmanaged(i64) = .empty;
+
+    {
+        var stmt = try db.prepare(
+            "SELECT at FROM mail WHERE recipient = ?1 OR recipient = ?2 ORDER BY at",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, names.bare);
+        try stmt.bind_text(2, names.prefixed);
+        while (try stmt.step()) {
+            try list.append(arena, stmt.column_int(0));
+        }
+    }
+
     {
         var stmt = try db.prepare(
             "SELECT run, min(at) FROM event " ++
@@ -345,23 +423,42 @@ fn first_arrival_for_caller(
             var belongs = false;
             for (runs) |item| {
                 if (!std.mem.eql(u8, item.run.id, child_id)) continue;
-                if (std.mem.eql(u8, item.run.parent, bare) or
-                    std.mem.eql(u8, item.run.parent, prefixed) or
-                    std.mem.eql(u8, item.session, bare))
-                {
-                    belongs = true;
-                }
+                belongs = child_belongs_to_caller(item, names.bare, names.prefixed);
                 break;
             }
             if (!belongs) continue;
-            if (earliest == null or at_ms < earliest.?) earliest = at_ms;
+            try list.append(arena, at_ms);
+            try child_ends.put(arena, try arena.dupe(u8, child_id), at_ms);
         }
     }
 
-    return earliest;
+    std.mem.sort(i64, list.items, {}, std.sort.asc(i64));
+    return .{ .arrivals = list.items, .child_ends = child_ends };
 }
 
-/// V2: >= 2 `subagent.status` calls before any mail/completion arrives.
+fn caller_has_live_child_at(
+    bare: []const u8,
+    prefixed: []const u8,
+    runs: []const LoadedRun,
+    child_ends: *const std.StringHashMapUnmanaged(i64),
+    at_ms: i64,
+) bool {
+    var has_any_child = false;
+    for (runs) |item| {
+        if (!child_belongs_to_caller(item, bare, prefixed)) continue;
+        has_any_child = true;
+        if (item.run.created_ms > at_ms) continue;
+        if (!item.run.state.terminal()) return true;
+        const end_ms: i64 = if (item.run.ended_ms > 0)
+            item.run.ended_ms
+        else
+            child_ends.get(item.run.id) orelse 0;
+        if (end_ms > 0 and at_ms < end_ms) return true;
+    }
+    return !has_any_child;
+}
+
+/// V2: >= 2 `subagent.status` calls before mail/completion arrives.
 fn check_v2_status_polling(
     db: Db,
     arena: Allocator,
@@ -372,33 +469,53 @@ fn check_v2_status_polling(
     out: *std.ArrayList(Violation),
     counts: *std.enums.EnumArray(ViolationKind, u32),
 ) Error!void {
+    const TargetedBucket = struct {
+        caller: []const u8,
+        target: []const u8,
+        times: std.ArrayList(i64) = .empty,
+    };
     var stmt = try db.prepare(
         "SELECT at, run, text FROM event WHERE kind = ?1 ORDER BY at, seq",
     );
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(db_module.EventKind.status));
 
-    var by_caller: std.StringArrayHashMapUnmanaged(std.ArrayList(i64)) = .empty;
+    var targeted: std.StringArrayHashMapUnmanaged(TargetedBucket) = .empty;
+    var untargeted: std.StringArrayHashMapUnmanaged(std.ArrayList(i64)) = .empty;
     while (try stmt.step()) {
         const at_ms = stmt.column_int(0);
         const caller = stmt.column_text(1);
         const text = stmt.column_text(2);
-        if (!is_status_poll_text(arena, text)) continue;
+        const target = parse_status_poll(arena, text) orelse continue;
         if (!session_matches(session_filter, caller, by_id)) continue;
         const owned_caller = try arena.dupe(u8, caller);
-        const gop = try by_caller.getOrPut(arena, owned_caller);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(arena, at_ms);
+        if (target.len > 0) {
+            const owned_target = try arena.dupe(u8, target);
+            const key = try std.fmt.allocPrint(
+                arena,
+                "{s}\x00{s}",
+                .{ owned_caller, owned_target },
+            );
+            const gop = try targeted.getOrPut(arena, key);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{ .caller = owned_caller, .target = owned_target };
+            }
+            try gop.value_ptr.times.append(arena, at_ms);
+        } else {
+            const gop = try untargeted.getOrPut(arena, owned_caller);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(arena, at_ms);
+        }
     }
 
-    var it = by_caller.iterator();
-    while (it.next()) |entry| {
-        const times = entry.value_ptr.items;
-        if (times.len < 2) continue;
-        const arrival = try first_arrival_for_caller(db, arena, entry.key_ptr.*, runs);
+    var t_it = targeted.iterator();
+    while (t_it.next()) |entry| {
+        const bucket = entry.value_ptr.*;
+        if (bucket.times.items.len < 2) continue;
+        const arrival = try first_arrival_for_target(db, arena, bucket.caller, bucket.target);
         var before_count: u32 = 0;
         var second_at: i64 = 0;
-        for (times) |t| {
+        for (bucket.times.items) |t| {
             if (arrival) |first_ms| {
                 if (t >= first_ms) continue;
             }
@@ -408,18 +525,81 @@ fn check_v2_status_polling(
         if (before_count < 2) continue;
         const detail = try std.fmt.allocPrint(
             arena,
-            "{d} subagent.status calls before any mail or completion arrived",
-            .{before_count},
+            "{d} subagent.status calls for {s} before mail or completion arrived",
+            .{ before_count, bucket.target },
         );
         try append_violation(
             gpa,
             out,
             counts,
             .status_polling,
-            entry.key_ptr.*,
+            bucket.caller,
             detail,
             second_at,
         );
+    }
+
+    var u_it = untargeted.iterator();
+    while (u_it.next()) |entry| {
+        const caller = entry.key_ptr.*;
+        const times = entry.value_ptr.items;
+        if (times.len < 2) continue;
+        const names = try caller_names(arena, caller);
+        const data = try arrivals_for_caller(db, arena, caller, runs);
+        var arr_idx: usize = 0;
+        var streak: u32 = 0;
+        var second_at: i64 = 0;
+        for (times) |t| {
+            var arrived = false;
+            while (arr_idx < data.arrivals.len and data.arrivals[arr_idx] <= t) : (arr_idx += 1) {
+                arrived = true;
+            }
+            if (arrived) {
+                if (streak >= 2) {
+                    const detail = try std.fmt.allocPrint(
+                        arena,
+                        "{d} consecutive subagent.status calls before mail or completion arrived",
+                        .{streak},
+                    );
+                    try append_violation(
+                        gpa,
+                        out,
+                        counts,
+                        .status_polling,
+                        caller,
+                        detail,
+                        second_at,
+                    );
+                }
+                streak = 0;
+                second_at = 0;
+            }
+            if (!caller_has_live_child_at(
+                names.bare,
+                names.prefixed,
+                runs,
+                &data.child_ends,
+                t,
+            )) continue;
+            streak += 1;
+            if (streak == 2) second_at = t;
+        }
+        if (streak >= 2) {
+            const detail = try std.fmt.allocPrint(
+                arena,
+                "{d} consecutive subagent.status calls before mail or completion arrived",
+                .{streak},
+            );
+            try append_violation(
+                gpa,
+                out,
+                counts,
+                .status_polling,
+                caller,
+                detail,
+                second_at,
+            );
+        }
     }
 }
 
@@ -538,8 +718,12 @@ fn check_v4_unreviewed_code(
         for (runs) |other| {
             if (std.mem.eql(u8, other.run.id, run.id)) continue;
             if (!is_review_or_eval(other.run)) continue;
+            const same_workflow = other.run.of.len == 0 and
+                run.workflow_id.len > 0 and
+                std.mem.eql(u8, other.run.workflow_id, run.workflow_id);
             if (std.mem.eql(u8, other.run.of, run.id) or
-                std.mem.eql(u8, other.run.parent, run.id))
+                std.mem.eql(u8, other.run.parent, run.id) or
+                same_workflow)
             {
                 reviewed = true;
                 break;
@@ -559,7 +743,7 @@ fn check_v4_unreviewed_code(
     }
 }
 
-/// V5: ended run still holding uncleaned worktree/branch metadata (`cleanup != .deleted`).
+/// V5: ended run still holding uncleaned worktree/branch metadata.
 fn check_v5_orphan_residue(
     gpa: Allocator,
     runs: []const LoadedRun,
@@ -572,7 +756,11 @@ fn check_v5_orphan_residue(
         const run = item.run;
         if (!run.state.terminal()) continue;
         if (run.wt_path.len == 0 and run.wt_branch.len == 0) continue;
-        if (run.cleanup == .deleted) continue;
+        const cleaned = switch (run.cleanup) {
+            .done, .deleted => true,
+            .none, .waiting, .approved, .asked => false,
+        };
+        if (cleaned) continue;
         const at_ms = if (run.ended_ms > 0) run.ended_ms else run.created_ms;
         try append_violation(
             gpa,
@@ -723,6 +911,73 @@ test "compliance V1 loose_fanout: flags >=2 loose subagents and clears workflow 
         defer report.deinit(gpa);
         try testing.expect(report.clean());
     }
+
+    // Negative: orchestrator grandchildren (workflow_id == "") produce 0 violations.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_orch",
+            .parent = "sup:s1",
+            .role = .orchestrator,
+            .state = .done,
+            .created_ms = 50,
+        }, "s1", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_sub",
+            .parent = "yw_orch",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .created_ms = 80,
+        }, "s1", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_gc1",
+            .parent = "yw_sub",
+            .role = .subagent,
+            .kind = .investigate,
+            .state = .done,
+            .created_ms = 100,
+        }, "s1", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_gc2",
+            .parent = "yw_sub",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .created_ms = 120,
+        }, "s1", null);
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expect(report.clean());
+    }
+
+    // Negative: 1 main subagent spawning 1 child produces 0 violations.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_top",
+            .parent = "sup:s1",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .created_ms = 100,
+        }, "s1", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_nested",
+            .parent = "yw_top",
+            .role = .subagent,
+            .kind = .investigate,
+            .state = .done,
+            .created_ms = 150,
+        }, "s1", null);
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expect(report.clean());
+    }
 }
 
 test "compliance V2 status_polling: flags >=2 polls before mail and clears after arrival" {
@@ -781,6 +1036,102 @@ test "compliance V2 status_polling: flags >=2 polls before mail and clears after
         var report = try check(db, gpa, .{});
         defer report.deinit(gpa);
         try testing.expect(report.clean());
+    }
+
+    // Positive (multi-wave targeted): Wave 1 completes, then Wave 2 is polled >=2 times.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.event_add(
+            db,
+            100,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"yw_w1\"}",
+        );
+        try insert_mail(db, 150, "yw_w1", "sup:s2");
+        try db_module.event_add(
+            db,
+            300,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"yw_w2\"}",
+        );
+        try db_module.event_add(
+            db,
+            400,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"yw_w2\"}",
+        );
+        try insert_mail(db, 600, "yw_w2", "sup:s2");
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), report.count_of(.status_polling));
+        try testing.expectEqual(@as(u32, 1), report.total());
+        try testing.expectEqualStrings("sup:s2", report.violations[0].subject);
+        try testing.expectEqual(@as(i64, 400), report.violations[0].at_ms);
+    }
+
+    // Positive (multi-wave untargeted): Wave 1 completes, then Wave 2 polls reset and flag.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_wf",
+            .parent = "sup:s2",
+            .role = .workflow,
+            .state = .done,
+            .created_ms = 10,
+            .ended_ms = 650,
+        }, "s2", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_w1",
+            .parent = "yw_wf",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .created_ms = 50,
+            .ended_ms = 150,
+        }, "s2", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_w2",
+            .parent = "yw_wf",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .created_ms = 200,
+            .ended_ms = 600,
+        }, "s2", null);
+        try db_module.event_add(
+            db,
+            100,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"\"}",
+        );
+        try insert_mail(db, 150, "yw_w1", "sup:s2");
+        try db_module.event_add(
+            db,
+            300,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"\"}",
+        );
+        try db_module.event_add(
+            db,
+            400,
+            "sup:s2",
+            .status,
+            "{\"tool\":\"subagent.status\",\"target\":\"\"}",
+        );
+        try insert_mail(db, 600, "yw_w2", "sup:s2");
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), report.count_of(.status_polling));
+        try testing.expectEqual(@as(i64, 400), report.violations[0].at_ms);
     }
 }
 
@@ -954,6 +1305,92 @@ test "compliance V4 unreviewed_risky_code: flags unreviewed code/fix and clears 
         defer report.deinit(gpa);
         try testing.expect(report.clean());
     }
+
+    // Negative: native lane workflow review sibling with matching workflow_id and empty `of`.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_lane",
+            .parent = "sup:s4",
+            .role = .workflow,
+            .state = .done,
+            .created_ms = 50,
+        }, "s4", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_code_lane",
+            .parent = "yw_lane",
+            .workflow_id = "yw_lane",
+            .role = .subagent,
+            .kind = .code,
+            .state = .done,
+            .created_ms = 100,
+            .ended_ms = 200,
+        }, "s4", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_rev_lane",
+            .parent = "yw_lane",
+            .workflow_id = "yw_lane",
+            .role = .reviewer,
+            .kind = .review,
+            .state = .done,
+            .created_ms = 210,
+            .ended_ms = 250,
+        }, "s4", null);
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expect(report.clean());
+    }
+
+    // Positive: sibling review with matching workflow_id but explicit `of` targeting another run.
+    {
+        var db = try open_test_db();
+        defer db.close();
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_lane",
+            .parent = "sup:s4",
+            .role = .workflow,
+            .state = .done,
+            .created_ms = 50,
+        }, "s4", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_code_a",
+            .parent = "yw_lane",
+            .workflow_id = "yw_lane",
+            .role = .subagent,
+            .kind = .code,
+            .state = .done,
+            .created_ms = 100,
+            .ended_ms = 200,
+        }, "s4", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_code_b",
+            .parent = "yw_lane",
+            .workflow_id = "yw_lane",
+            .role = .subagent,
+            .kind = .code,
+            .state = .done,
+            .created_ms = 110,
+            .ended_ms = 210,
+        }, "s4", null);
+        try db_module.run_put(db, gpa, &.{
+            .id = "yw_rev_a",
+            .parent = "yw_lane",
+            .workflow_id = "yw_lane",
+            .of = "yw_code_a",
+            .role = .reviewer,
+            .kind = .review,
+            .state = .done,
+            .created_ms = 220,
+            .ended_ms = 250,
+        }, "s4", null);
+
+        var report = try check(db, gpa, .{});
+        defer report.deinit(gpa);
+        try testing.expectEqual(@as(u32, 1), report.count_of(.unreviewed_risky_code));
+        try testing.expectEqualStrings("yw_code_b", report.violations[0].subject);
+    }
 }
 
 test "compliance V5 orphan_residue: flags ended runs with worktree residue and clears clean" {
@@ -1026,6 +1463,18 @@ test "compliance V5 orphan_residue: flags ended runs with worktree residue and c
             .ended_ms = 200,
         }, "s5", null);
         try db_module.run_put(db, gpa, &.{
+            .id = "yw_clean_done",
+            .parent = "yw_wf",
+            .role = .subagent,
+            .kind = .docs,
+            .state = .done,
+            .wt_path = "/repo/.ymir/local/worktrees/yw_clean_done",
+            .wt_branch = "ymir/yw_clean_done",
+            .cleanup = .done,
+            .created_ms = 105,
+            .ended_ms = 205,
+        }, "s5", null);
+        try db_module.run_put(db, gpa, &.{
             .id = "yw_clean2",
             .parent = "yw_wf",
             .role = .subagent,
@@ -1050,4 +1499,93 @@ test "compliance V5 orphan_residue: flags ended runs with worktree residue and c
         defer report.deinit(gpa);
         try testing.expect(report.clean());
     }
+}
+
+test "compliance: Options.session filters V1-V5 to matching session only" {
+    const gpa = testing.allocator;
+    var db = try open_test_db();
+    defer db.close();
+
+    // Session s_keep: V1 loose fanout + V3 refusal.
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_k1",
+        .parent = "sup:s_keep",
+        .role = .subagent,
+        .kind = .docs,
+        .state = .done,
+        .created_ms = 100,
+    }, "s_keep", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_k2",
+        .parent = "sup:s_keep",
+        .role = .subagent,
+        .kind = .investigate,
+        .state = .done,
+        .created_ms = 120,
+    }, "s_keep", null);
+    try db_module.event_add(
+        db,
+        130,
+        "yw_k1",
+        .coord_refusal,
+        "{\"tool\":\"done\",\"kind\":\"no_checks\"}",
+    );
+
+    // Session s_other: V2 status polling + V4 unreviewed code + V5 orphan residue.
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_o_wf",
+        .parent = "sup:s_other",
+        .role = .workflow,
+        .state = .done,
+        .created_ms = 50,
+    }, "s_other", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_o_code",
+        .parent = "yw_o_wf",
+        .workflow_id = "yw_o_wf",
+        .role = .subagent,
+        .kind = .code,
+        .state = .done,
+        .wt_path = "/repo/.ymir/local/worktrees/yw_o_code",
+        .wt_branch = "ymir/yw_o_code",
+        .cleanup = .waiting,
+        .created_ms = 100,
+        .ended_ms = 200,
+    }, "s_other", null);
+    try db_module.event_add(
+        db,
+        110,
+        "sup:s_other",
+        .status,
+        "{\"tool\":\"subagent.status\",\"target\":\"yw_o_code\"}",
+    );
+    try db_module.event_add(
+        db,
+        120,
+        "sup:s_other",
+        .status,
+        "{\"tool\":\"subagent.status\",\"target\":\"yw_o_code\"}",
+    );
+
+    var keep = try check(db, gpa, .{ .session = "s_keep" });
+    defer keep.deinit(gpa);
+    try testing.expectEqual(@as(u32, 1), keep.count_of(.loose_fanout));
+    try testing.expectEqual(@as(u32, 0), keep.count_of(.status_polling));
+    try testing.expectEqual(@as(u32, 1), keep.count_of(.retry_churn));
+    try testing.expectEqual(@as(u32, 0), keep.count_of(.unreviewed_risky_code));
+    try testing.expectEqual(@as(u32, 0), keep.count_of(.orphan_residue));
+    try testing.expectEqual(@as(u32, 2), keep.total());
+
+    var other = try check(db, gpa, .{ .session = "s_other" });
+    defer other.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), other.count_of(.loose_fanout));
+    try testing.expectEqual(@as(u32, 1), other.count_of(.status_polling));
+    try testing.expectEqual(@as(u32, 0), other.count_of(.retry_churn));
+    try testing.expectEqual(@as(u32, 1), other.count_of(.unreviewed_risky_code));
+    try testing.expectEqual(@as(u32, 1), other.count_of(.orphan_residue));
+    try testing.expectEqual(@as(u32, 3), other.total());
+
+    var empty = try check(db, gpa, .{ .session = "s_none" });
+    defer empty.deinit(gpa);
+    try testing.expect(empty.clean());
 }
