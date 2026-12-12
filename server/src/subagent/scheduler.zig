@@ -3626,6 +3626,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         model: []const u8,
         plan_id: i64,
         is_native: bool = false,
+        pending_base_branch: []const u8 = "",
 
         const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
@@ -3657,7 +3658,17 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
                 return .{ .ok = true, .id = run.id };
             }
-            const owned = try run.clone(self.scheduler.gpa);
+            var owned = try run.clone(self.scheduler.gpa);
+            if (owned.worktree and self.pending_base_branch.len > 0) {
+                owned.set(
+                    self.scheduler.gpa,
+                    "worktree_base",
+                    self.pending_base_branch,
+                ) catch |err| {
+                    owned.deinit(self.scheduler.gpa);
+                    return err;
+                };
+            }
             _ = self.scheduler.start(owned) catch |err| switch (err) {
                 error.LimitRefused => return .{
                     .ok = false,
@@ -3773,6 +3784,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .seed = 0,
             };
             const child_args = try normalize_child_args(arena, spec, self.is_native);
+            self.pending_base_branch = spec.base_branch;
+            defer self.pending_base_branch = "";
             const res = try coord.start_child_json(
                 arena,
                 child_args,
@@ -3807,6 +3820,21 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 else
                     false;
                 if (!has_task) try obj.put(arena, "task", .{ .string = spec.task });
+            }
+            if (spec.handoff.len > 0) {
+                const current_task: []const u8 = if (obj.get("task")) |v| switch (v) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                const merged_task = if (current_task.len > 0)
+                    try std.fmt.allocPrint(
+                        arena,
+                        "{s}\n\nHandoff:\n{s}",
+                        .{ current_task, spec.handoff },
+                    )
+                else
+                    spec.handoff;
+                try obj.put(arena, "task", .{ .string = merged_task });
             }
             if (!obj.contains("kind")) {
                 try obj.put(arena, "kind", .{ .string = @tagName(spec.kind) });
@@ -3877,16 +3905,24 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 ) catch |e| return map_err(e);
             };
 
+            const stored_answer: []const u8 = if (self.scheduler.actor.find(r.id)) |ci|
+                (self.scheduler.answer_read(arena, ci) catch |e| return map_err(e)) orelse ""
+            else
+                (db_module.run_answer(self.scheduler.db, arena, r.id) catch |e|
+                    return map_err(e)) orelse "";
+            const result_copy = try arena.dupe(u8, r.result);
+
             return .{
                 .id = try arena.dupe(u8, r.id),
                 .state = r.state,
-                .result = try arena.dupe(u8, r.result),
+                .result = result_copy,
                 .@"error" = try arena.dupe(u8, r.@"error"),
                 .status = r.report,
                 .branch = try arena.dupe(u8, branch_src),
                 .head = try arena.dupe(u8, head_src),
                 .verdict = verdict,
                 .end_cause = r.cause,
+                .answer = if (stored_answer.len > 0) stored_answer else result_copy,
                 .drift = r.drift,
                 .drift_level = r.drift_level,
                 .turn_count = r.turns,
@@ -4033,20 +4069,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             spec: workflow_native.ResumeSpec,
         ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            const idx = (self.scheduler.find_for_resume(spec.id) catch |e|
-                return map_err(e)) orelse return .{ .refused = "no such child run" };
-            const child = self.scheduler.actor.get(idx);
-            if (!std.mem.eql(u8, child.parent, self.owner)) {
-                return .{ .refused = "run id belongs to another parent" };
-            }
-            self.scheduler.send(.{ .@"resume" = .{
-                .run = idx,
-                .text = spec.message,
-            } }) catch |e| switch (e) {
-                error.CleanupBusy => return .{ .refused = CLEANUP_BUSY },
-                else => return map_err(e),
-            };
-            return .{ .ok = try arena.dupe(u8, spec.id) };
+            return self.scheduler.resume_workflow_child(self.owner, arena, spec);
         }
 
         fn send_steer(
@@ -4067,7 +4090,6 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .sender = self.owner,
                 .recipient = recipient,
                 .urgent = true,
-                .notice_run = if (steer.subagent_run.len > 0) steer.subagent_run else self.owner,
                 .text = steer.text,
             }, now) catch |e| return map_err(e);
             if (self.scheduler.options.ring) |r| r.ring(recipient);
@@ -4100,7 +4122,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             self: *const @This(),
             arena: std.mem.Allocator,
             child_id: []const u8,
-        ) std.mem.Allocator.Error![]const u8 {
+        ) workflow_runtime.CallbackError![]const u8 {
             if (child_id.len > 0) {
                 if (self.scheduler.actor.find(child_id)) |ci| {
                     const r = self.scheduler.actor.get(ci);
@@ -4111,7 +4133,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     self.scheduler.db,
                     self.scheduler.gpa,
                     child_id,
-                ) catch null;
+                ) catch |e| return map_err(e);
                 if (persisted) |found| {
                     var r = found;
                     defer r.deinit(self.scheduler.gpa);
@@ -4120,6 +4142,31 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
             }
             return arena.dupe(u8, self.cwd);
+        }
+
+        fn child_isolated_worktree(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            child_id: []const u8,
+        ) workflow_runtime.CallbackError!?[]const u8 {
+            if (child_id.len == 0) return null;
+            if (self.scheduler.actor.find(child_id)) |ci| {
+                const r = self.scheduler.actor.get(ci);
+                if (!r.worktree or r.wt_path.len == 0) return null;
+                return try arena.dupe(u8, r.wt_path);
+            }
+            const persisted = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                child_id,
+            ) catch |e| return map_err(e);
+            if (persisted) |found| {
+                var r = found;
+                defer r.deinit(self.scheduler.gpa);
+                if (!r.worktree or r.wt_path.len == 0) return null;
+                return try arena.dupe(u8, r.wt_path);
+            }
+            return null;
         }
 
         fn inspect_tree(
@@ -4174,13 +4221,16 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (self.scheduler.options.native_hooks) |hooks| {
                 if (hooks.commit_wip) |f| return f(hooks.ctx, arena, target);
             }
-            const dir = try self.child_work_dir(arena, target.child_id);
-            if (dir.len == 0) return .{ .failed = "no working directory for WIP commit" };
+            const dir = (try self.child_isolated_worktree(arena, target.child_id)) orelse
+                return .{ .failed = "WIP commit requires an isolated child worktree" };
             const io = self.scheduler.options.io orelse
                 std.Io.Threaded.global_single_threaded.io();
             const facts = (try git_facts.read(arena, io, dir)) orelse
                 return .{ .failed = "not a git checkout" };
             const branch = if (facts.branch.len > 0) facts.branch else target.branch;
+            if (workflow_native.is_main_branch(branch)) {
+                return .{ .failed = "WIP commit refused on main branch" };
+            }
             if ((facts.dirty orelse 0) == 0) {
                 return .{ .clean = .{ .branch = branch, .head = facts.head } };
             }
@@ -4220,7 +4270,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     self.scheduler.db,
                     self.scheduler.gpa,
                     target.child_id,
-                ) catch null) |found| {
+                ) catch |e| return map_err(e)) |found| {
                     var r = found;
                     defer r.deinit(self.scheduler.gpa);
                     report_json = try arena.dupe(u8, r.report_red_green);
@@ -4660,6 +4710,18 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
         std.log.warn("subagents: workflow turn_ended for {s} failed: {t}", .{ owner, err });
     };
+    if (native_wf != null and outcome == .wait and outcome.wait.kind == .children) {
+        const wf = scheduler.actor.get(index);
+        if (wf.state == .sleeping and wf.wait_kind == .children) {
+            wf.wait_any_child = true;
+            scheduler.persist(index) catch |err| {
+                std.log.warn(
+                    "subagents: workflow wait_any_child persist for {s} failed: {t}",
+                    .{ owner, err },
+                );
+            };
+        }
+    }
 }
 
 fn fail_inline_stage(
@@ -4842,6 +4904,53 @@ pub fn dry_run_workflow(
         .refused => |why| try arena.dupe(u8, why),
         .ok => null,
     };
+}
+
+/// Resumes one child run on behalf of a native workflow rework step.
+/// Refuses empty messages, deleted runs, cleanup-reserved/held runs, and any resume that
+/// leaves the child non-live so rework cannot read stale terminal status from the prior turn.
+pub fn resume_workflow_child(
+    scheduler: *Scheduler,
+    owner: []const u8,
+    arena: std.mem.Allocator,
+    spec: workflow_native.ResumeSpec,
+) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+    if (spec.message.len == 0) {
+        return .{ .refused = "resume requires a non-empty message" };
+    }
+    const idx = (scheduler.find_for_resume(spec.id) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed) orelse
+        return .{ .refused = "no such child run" };
+    const child = scheduler.actor.get(idx);
+    if (!std.mem.eql(u8, child.parent, owner)) {
+        return .{ .refused = "run id belongs to another parent" };
+    }
+    if (child.cleanup == .deleted) {
+        return .{ .refused = "child run was deleted and cannot be resumed" };
+    }
+    if (scheduler.resume_waits(idx)) {
+        return .{ .refused = CLEANUP_BUSY };
+    }
+    if (scheduler.options.cleaner) |cleaner| {
+        if (cleaner.reserves(idx)) {
+            return .{ .refused = CLEANUP_BUSY };
+        }
+    }
+    scheduler.send(.{ .@"resume" = .{
+        .run = idx,
+        .text = spec.message,
+    } }) catch |e| switch (e) {
+        error.CleanupBusy => return .{ .refused = CLEANUP_BUSY },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Failed,
+    };
+    if (scheduler.resume_waits(idx)) {
+        return .{ .refused = CLEANUP_BUSY };
+    }
+    if (!scheduler.actor.get(idx).state.live()) {
+        return .{ .refused = "child run did not resume" };
+    }
+    return .{ .ok = try arena.dupe(u8, spec.id) };
 }
 
 /// What a patch of a workflow's code did.

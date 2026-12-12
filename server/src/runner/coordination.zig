@@ -1473,13 +1473,6 @@ fn run_facts(
     };
 }
 
-fn kind_map_has_any(map: strategy_module.KindMap) bool {
-    for (std.enums.values(run_module.TaskKind)) |kind| {
-        if (map.get(kind) != null) return true;
-    }
-    return false;
-}
-
 fn route_table_has_any(table: strategy_module.RouteTable) bool {
     for (std.enums.values(strategy_module.RouteRole)) |role| {
         if (table.get(role).len > 0) return true;
@@ -1498,8 +1491,9 @@ fn format_strategy_line(
 
 /// subagent.*{...}: routes through `Coordinator.subagent_start` (preserving `role` and
 /// `specialist` validation and `of=` checks). When `strategy=` is given or a project/session
-/// `strategies` mapping / `strategy_skill` is configured, resolves via `strategy.resolve()`
-/// and dispatches baked/custom workflows through the workflow path (keeping `.plain` direct).
+/// `strategy_trial`, `strategies` mapping for the resolved kind, or `strategy_skill` is
+/// configured, resolves via `strategy.resolve()` and dispatches baked/custom workflows through
+/// the workflow path (keeping baked `.plain` direct).
 fn subagent(
     coordination: *Coordination,
     arena: Allocator,
@@ -1548,7 +1542,6 @@ fn subagent(
             var project_skill: ?[]const u8 = null;
             var project_trials = strategy_module.empty_trial_map();
             var routes_table: strategy_module.RouteTable = .empty;
-            var has_settings_strategy = false;
             if (coordination.settings_stack) |stack| {
                 session_strategies = try settings_layers.strategies_of_layer(
                     arena,
@@ -1576,154 +1569,169 @@ fn subagent(
                     .project,
                 );
                 routes_table = try settings_layers.subagent_routes_table(arena, stack);
-                has_settings_strategy = kind_map_has_any(session_strategies) or
-                    kind_map_has_any(project_strategies) or
-                    (session_skill != null and session_skill.?.len > 0) or
-                    (project_skill != null and project_skill.?.len > 0);
             }
 
-            if (explicit_raw != null or has_settings_strategy) {
-                const kind: run_module.TaskKind = if (obj.get("kind")) |kv| blk: {
-                    if (kv != .string) return .{ .text = Coordinator.KIND_ERROR, .failed = true };
-                    break :blk run_module.TaskKind.parse(kv.string) catch
-                        return .{ .text = Coordinator.KIND_ERROR, .failed = true };
-                } else blk: {
+            if (explicit_raw != null or coordination.settings_stack != null) {
+                const kind: run_module.TaskKind = blk: {
+                    if (obj.get("kind")) |kv| switch (kv) {
+                        .null => {},
+                        .string => |s| break :blk run_module.TaskKind.parse(s) catch
+                            return .{ .text = Coordinator.KIND_ERROR, .failed = true },
+                        else => return .{ .text = Coordinator.KIND_ERROR, .failed = true },
+                    };
                     const has_of = if (obj.get("of")) |ov|
                         ov == .string and ov.string.len > 0
                     else
                         false;
                     break :blk if (has_of) .review else .code;
                 };
-                const explicit_ref: ?strategy_module.StrategyRef = if (explicit_raw) |raw|
-                    strategy_module.StrategyRef.parse(raw) catch return .{
-                        .text = try arena.print(
-                            "subagent: invalid strategy reference \"{s}\"",
-                            .{raw},
-                        ),
-                        .failed = true,
-                    }
-                else
-                    null;
-
-                const workspace = if (coordination.coordinator.caller.cwd.len > 0)
-                    coordination.coordinator.caller.cwd
-                else
-                    coordination.root;
-                const available = project_workflows.list_workflows(
-                    arena,
-                    coordination.io,
-                    workspace,
-                    coordination.home,
-                ) catch &.{};
-
-                const resolution = strategy_module.resolve(arena, .{
-                    .kind = kind,
-                    .explicit = explicit_ref,
-                    .session_strategies = session_strategies,
-                    .project_strategies = project_strategies,
-                    .session_strategy_skill = session_skill,
-                    .project_strategy_skill = project_skill,
-                    .project_trials = project_trials,
-                    .trial_db = coordination.db,
-                    .project_id = workspace,
-                    .catalog = .{ .project = available },
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .{
-                        .text = try arena.print("subagent: strategy resolve failed: {t}", .{err}),
-                        .failed = true,
-                    },
-                };
-                switch (resolution) {
-                    .unknown_strategy => |u| return .{
-                        .text = try arena.print(
-                            "subagent: unknown strategy \"{s}\" for kind {t} " ++
-                                "(from {s}; searched {s})",
-                            .{ u.name, u.kind, u.source.label(), u.lookup_order },
-                        ),
-                        .failed = true,
-                    },
-                    .needs_skill => |ns| {
-                        const text = if (ns.body.len > 0)
-                            try arena.print("{s}\n{s}", .{ ns.message, ns.body })
-                        else
-                            ns.message;
-                        return .{ .text = text, .failed = true };
-                    },
-                    .resolved => |res| {
-                        strategy_line = try format_strategy_line(arena, res);
-                        const is_plain_direct = switch (res.ref) {
-                            .baked => |b| b == .plain,
-                            .named, .file => false,
-                        };
-                        if (!is_plain_direct) {
-                            if (route_table_has_any(routes_table) and
-                                !obj.contains("route_table") and
-                                !obj.contains("subagent_routes"))
-                            {
-                                const routes_json = try strategy_module.format_routes_json(
-                                    arena,
-                                    routes_table,
-                                );
-                                const routes_val = std.json.parseFromSliceLeaky(
-                                    std.json.Value,
-                                    arena,
-                                    routes_json,
-                                    .{},
-                                ) catch |err| switch (err) {
-                                    error.OutOfMemory => return error.OutOfMemory,
-                                    else => unreachable,
-                                };
-                                try obj.put(arena, "route_table", routes_val);
-                            }
-                            if (!obj.contains("kind")) {
-                                try obj.put(arena, "kind", .{ .string = @tagName(kind) });
-                            }
-                            var wf_payload: std.json.ObjectMap = .empty;
-                            try wf_payload.put(arena, "action", .{ .string = "start" });
-                            switch (res.ref) {
-                                .file => |p| try wf_payload.put(arena, "path", .{ .string = p }),
-                                .baked, .named => try wf_payload.put(
-                                    arena,
-                                    "name",
-                                    .{ .string = res.ref.name() },
-                                ),
-                            }
-                            const wf_alias: []const u8 = if (obj.get("name")) |nv| switch (nv) {
-                                .string => |s| s,
-                                else => "",
-                            } else "";
-                            try wf_payload.put(arena, "workflow_name", .{ .string = wf_alias });
-                            try wf_payload.put(arena, "args", .{ .object = obj });
-                            const wf_json = try std.json.Stringify.valueAlloc(
-                                arena,
-                                std.json.Value{ .object = wf_payload },
-                                .{},
-                            );
-                            const wf_res = try workflow_call(coordination, arena, wf_json);
-                            if (wf_res.failed) return wf_res;
-                            const combined = try arena.print(
-                                "{s}\n{s}",
-                                .{ strategy_line, wf_res.text },
-                            );
-                            const started = try read_details(
-                                Started,
-                                arena,
-                                wf_res.details_json,
-                            ) orelse return .{
-                                .text = combined,
-                                .details_json = wf_res.details_json,
-                            };
-                            const updated: catalog_module.Result = .{
-                                .text = combined,
-                                .details_json = wf_res.details_json,
-                            };
-                            return with_text(arena, updated, .{ .started = .{
-                                .run = started.run,
-                                .text = combined,
-                            } });
+                const has_kind_strategy = project_trials.get(kind) != null or
+                    session_strategies.get(kind) != null or
+                    project_strategies.get(kind) != null or
+                    (session_skill != null and session_skill.?.len > 0) or
+                    (project_skill != null and project_skill.?.len > 0);
+                if (explicit_raw != null or has_kind_strategy) {
+                    const explicit_ref: ?strategy_module.StrategyRef = if (explicit_raw) |raw|
+                        strategy_module.StrategyRef.parse(raw) catch return .{
+                            .text = try arena.print(
+                                "subagent: invalid strategy reference \"{s}\"",
+                                .{raw},
+                            ),
+                            .failed = true,
                         }
-                    },
+                    else
+                        null;
+
+                    const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+                        coordination.coordinator.caller.cwd
+                    else
+                        coordination.root;
+                    const project_lua = try project_workflows.list_project_workflows(
+                        arena,
+                        coordination.io,
+                        workspace,
+                    );
+                    const user_lua: []const []const u8 = if (coordination.home.len > 0)
+                        try project_workflows.list_project_workflows(
+                            arena,
+                            coordination.io,
+                            coordination.home,
+                        )
+                    else
+                        &.{};
+
+                    const resolution = strategy_module.resolve(arena, .{
+                        .kind = kind,
+                        .explicit = explicit_ref,
+                        .session_strategies = session_strategies,
+                        .project_strategies = project_strategies,
+                        .session_strategy_skill = session_skill,
+                        .project_strategy_skill = project_skill,
+                        .project_trials = project_trials,
+                        .trial_db = coordination.db,
+                        .project_id = workspace,
+                        .catalog = .{ .project = project_lua, .plugin = user_lua },
+                    }) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return .{
+                            .text = try arena.print(
+                                "subagent: strategy resolve failed: {t}",
+                                .{err},
+                            ),
+                            .failed = true,
+                        },
+                    };
+                    switch (resolution) {
+                        .unknown_strategy => |u| return .{
+                            .text = try arena.print(
+                                "subagent: unknown strategy \"{s}\" for kind {t} " ++
+                                    "(from {s}; searched {s})",
+                                .{ u.name, u.kind, u.source.label(), u.lookup_order },
+                            ),
+                            .failed = true,
+                        },
+                        .needs_skill => |ns| {
+                            const text = if (ns.body.len > 0)
+                                try arena.print("{s}\n{s}", .{ ns.message, ns.body })
+                            else
+                                ns.message;
+                            return .{ .text = text, .failed = true };
+                        },
+                        .resolved => |res| {
+                            strategy_line = try format_strategy_line(arena, res);
+                            const is_plain_direct = res.tier == .baked and switch (res.ref) {
+                                .baked => |b| b == .plain,
+                                .named, .file => false,
+                            };
+                            if (!is_plain_direct) {
+                                if (route_table_has_any(routes_table) and
+                                    !obj.contains("route_table") and
+                                    !obj.contains("subagent_routes"))
+                                {
+                                    const routes_json = try strategy_module.format_routes_json(
+                                        arena,
+                                        routes_table,
+                                    );
+                                    const routes_val = std.json.parseFromSliceLeaky(
+                                        std.json.Value,
+                                        arena,
+                                        routes_json,
+                                        .{},
+                                    ) catch |err| switch (err) {
+                                        error.OutOfMemory => return error.OutOfMemory,
+                                        else => unreachable,
+                                    };
+                                    try obj.put(arena, "route_table", routes_val);
+                                }
+                                if (!obj.contains("kind")) {
+                                    try obj.put(arena, "kind", .{ .string = @tagName(kind) });
+                                }
+                                var wf_payload: std.json.ObjectMap = .empty;
+                                try wf_payload.put(arena, "action", .{ .string = "start" });
+                                switch (res.ref) {
+                                    .file => |p| try wf_payload.put(arena, "path", .{ .string = p }),
+                                    .baked, .named => try wf_payload.put(
+                                        arena,
+                                        "name",
+                                        .{ .string = res.ref.name() },
+                                    ),
+                                }
+                                const wf_alias: []const u8 = if (obj.get("name")) |nv| switch (nv) {
+                                    .string => |s| s,
+                                    else => "",
+                                } else "";
+                                try wf_payload.put(arena, "workflow_name", .{ .string = wf_alias });
+                                try wf_payload.put(arena, "args", .{ .object = obj });
+                                const wf_json = try std.json.Stringify.valueAlloc(
+                                    arena,
+                                    std.json.Value{ .object = wf_payload },
+                                    .{},
+                                );
+                                const wf_res = try workflow_call(coordination, arena, wf_json);
+                                if (wf_res.failed) return wf_res;
+                                const combined = try arena.print(
+                                    "{s}\n{s}",
+                                    .{ strategy_line, wf_res.text },
+                                );
+                                const started = try read_details(
+                                    Started,
+                                    arena,
+                                    wf_res.details_json,
+                                ) orelse return .{
+                                    .text = combined,
+                                    .details_json = wf_res.details_json,
+                                };
+                                const updated: catalog_module.Result = .{
+                                    .text = combined,
+                                    .details_json = wf_res.details_json,
+                                };
+                                return with_text(arena, updated, .{ .started = .{
+                                    .run = started.run,
+                                    .text = combined,
+                                } });
+                            }
+                        },
+                    }
                 }
             }
 

@@ -2115,3 +2115,196 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     try testing.expect(std.mem.find(u8, r_skill.text, "choose-strategy") != null);
     try testing.expectEqual(runs_before_skill, host.scheduler.actor.entries.items.len);
 }
+
+test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua override" {
+    // skip: requires POSIX (not supported on Windows), as the host fixtures above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ base, "project.db" });
+    const planner_db_path = try std.fs.path.joinZ(arena, &.{ base, "planner.db" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 80_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = base,
+        .project_root = base,
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = base,
+        .caller = .{ .id = "sup:s_strat2", .session = "s_strat2", .cwd = base, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main_coord.deinit();
+
+    // 1. strategy_trial configured alone (no strategies, no strategy_skill) runs strategy.resolve()
+    // and enforces explicit > trial > baked_default precedence without incrementing on explicit.
+    var trial_stack = settings_layers.empty_stack();
+    trial_stack.set(.project, .{ .members = &.{
+        .{ .key = "strategy_trial", .value = "{\"code\":{\"candidate\":\"solo\",\"every\":2}}" },
+    } });
+    main_coord.settings_stack = &trial_stack;
+
+    // Start 1: counter becomes 1 (1 % 2 != 0) -> falls through to baked default .lane.
+    const r_t1 = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"trial start 1\",\"kind\":\"code\"}",
+    );
+    try testing.expect(!r_t1.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_t1.text,
+        "strategy lane \xc2\xb7 kind code \xc2\xb7 from baked default",
+    ) != null);
+    const t1_row = try workflow_run_of(arena, host.db, r_t1.details_json);
+    try testing.expectEqual(run_module.Role.workflow, t1_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), t1_row.native_workflow);
+
+    // Start 2: counter becomes 2 (2 % 2 == 0) -> trial candidate .solo wins.
+    const r_t2 = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"trial start 2\",\"kind\":\"code\"}",
+    );
+    try testing.expect(!r_t2.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_t2.text,
+        "strategy solo \xc2\xb7 kind code \xc2\xb7 from trial",
+    ) != null);
+    const t2_row = try workflow_run_of(arena, host.db, r_t2.details_json);
+    try testing.expectEqual(run_module.Role.workflow, t2_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .solo), t2_row.native_workflow);
+
+    // Explicit strategy="plain" overrides trial and must not increment the trial counter.
+    const r_exp = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"role\":\"subagent\",\"task\":\"explicit beats trial\",\"kind\":\"code\"," ++
+            "\"accept\":[\"zig build check\"],\"query_skip\":\"unit test\",\"strategy\":\"plain\"}",
+    );
+    try testing.expect(!r_exp.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_exp.text,
+        "strategy plain \xc2\xb7 kind code \xc2\xb7 from strategy=",
+    ) != null);
+    const exp_row = try workflow_run_of(arena, host.db, r_exp.details_json);
+    try testing.expectEqual(run_module.Role.subagent, exp_row.role);
+
+    // Start 3 (non-explicit): counter becomes 3 (not 4), confirming explicit did not increment it.
+    const r_t3 = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"trial start 3\",\"kind\":\"code\"}",
+    );
+    try testing.expect(!r_t3.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_t3.text,
+        "strategy lane \xc2\xb7 kind code \xc2\xb7 from baked default",
+    ) != null);
+
+    // 2. Unmapped-kind backward compat: mapping `review` must NOT hijack unmapped `code`.
+    var review_only_stack = settings_layers.empty_stack();
+    review_only_stack.set(.project, .{ .members = &.{
+        .{ .key = "strategies", .value = "{\"review\":\"review_panel\"}" },
+    } });
+    main_coord.settings_stack = &review_only_stack;
+
+    const r_unmapped = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"role\":\"subagent\",\"task\":\"unmapped code stays direct\",\"kind\":\"code\"," ++
+            "\"accept\":[\"zig build check\"],\"query_skip\":\"unit test\"}",
+    );
+    try testing.expect(!r_unmapped.failed);
+    try testing.expect(std.mem.find(u8, r_unmapped.text, "strategy ") == null);
+    const unmapped_row = try workflow_run_of(arena, host.db, r_unmapped.details_json);
+    try testing.expectEqual(run_module.Role.subagent, unmapped_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), unmapped_row.native_workflow);
+
+    const r_mapped_rev = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"mapped review\",\"kind\":\"review\"," ++
+            "\"review_tip\":\"abc123\",\"review_scopes\":[\"policy\",\"tests\"]}",
+    );
+    try testing.expect(!r_mapped_rev.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_mapped_rev.text,
+        "strategy review_panel \xc2\xb7 kind review \xc2\xb7 from project mapping",
+    ) != null);
+    const mapped_rev_row = try workflow_run_of(arena, host.db, r_mapped_rev.details_json);
+    try testing.expectEqual(run_module.Role.workflow, mapped_rev_row.role);
+    try testing.expectEqual(
+        @as(?run_module.NativeWorkflow, .review_panel),
+        mapped_rev_row.native_workflow,
+    );
+
+    // 3. `.ymir/workflows/plain.lua` overrides direct `.plain` and dispatches as Tier 1 workflow.
+    main_coord.settings_stack = null;
+    try tmp.dir.createDirPath(io, ".ymir/workflows");
+    const plain_lua_code = "return \"custom project plain override\"\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/workflows/plain.lua",
+        .data = plain_lua_code,
+    });
+
+    const r_override = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"override plain\",\"kind\":\"code\",\"strategy\":\"plain\"}",
+    );
+    try testing.expect(!r_override.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_override.text,
+        "strategy plain \xc2\xb7 kind code \xc2\xb7 from strategy=",
+    ) != null);
+    const override_row = try workflow_run_of(arena, host.db, r_override.details_json);
+    try testing.expectEqual(run_module.Role.workflow, override_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), override_row.native_workflow);
+    try testing.expect(std.mem.find(u8, override_row.workflow_code, "custom project plain") != null);
+}
