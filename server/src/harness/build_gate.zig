@@ -1,7 +1,7 @@
 //! The disk floor and the build slots of a heavy build command (`zig build`, `zig build-exe`,
 //! `zig test`). Parallel subagents each kept a build cache of 2 to 12 GiB and built at the same
 //! time, and free disk fell from 19 to 7 GiB. docs/resource-strategy.md (26151b2d), sections 2
-//! and 3, gives the values: 2 `build` slots, no new build below 8 GiB free.
+//! and 3, gives the floor (no new build below 8 GiB free); default is 4 `build` slots.
 //!
 //! Before a heavy build starts: free disk under the floor refuses it, and no command runs. Then
 //! the build takes one of the host's slots: an exclusive record lock on `slot-N.lock` in the
@@ -56,8 +56,8 @@ const CACHE_DIR_NAMES = std.StaticStringMap(CacheDir).initComptime(.{
 
 /// resource-strategy.md section 3: the `hold` level, no new build below 8 GiB free.
 pub const FLOOR_BYTES_DEFAULT: u64 = 8 * GIB;
-/// resource-strategy.md section 2: the `build` resource, 2 concurrent builds.
-pub const SLOTS_DEFAULT: u32 = 2;
+/// Default concurrent heavy builds (raised from 2 to 4 by user request).
+pub const SLOTS_DEFAULT: u32 = 4;
 pub const SLOTS_MAX: u32 = 16;
 /// The wait between two looks at the slots.
 pub const POLL_MS: u32 = 200;
