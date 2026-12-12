@@ -8966,7 +8966,7 @@ test "runner process: the next provider request gets the report nudge" {
     const result = @import("../subagent/result.zig");
     try expect_subagent_resume_request(
         .report,
-        Actor.NO_DONE_NUDGE_PREFIX ++ comptime result.deliver_hint(.code) ++ ".",
+        Actor.NO_DONE_NUDGE_PREFIX ++ comptime result.done_hint(.code) ++ ".",
     );
 }
 
@@ -10665,20 +10665,22 @@ test "runner process: done{} in subagent codemode checks result and sends status
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    const FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    const FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
         "issues={\"...\"}, not_checked={\"...\"}}";
     // A status word agents write (OK) is a pass; a text check with an exit is a check, one that
     // did not run is a note. The pass goes to the host as a report request.
-    const CODE_HINT = comptime @import("../subagent/result.zig").deliver_hint(.code);
+    const CODE_HINT_EMPTY = "done{status=\"pass\", summary=\"x\", checks={{cmd=\"...\", exit=0}}}";
+    const CODE_HINT_FAIL = "done{status=\"pass\", summary=\"...\", " ++
+        "checks={{cmd=\"make test\", exit=2}}}";
     try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is " ++
         "not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
         "|[string \"codemode\"]:2: done{}: pass needs at least one passing check: this run " ++
         "changed files; run steps{} or tests{} and pass checks=\"from_run\", or report " ++
-        "status=\"issues\" with not_checked. Form: " ++ CODE_HINT ++
+        "status=\"issues\" with not_checked. Form: " ++ CODE_HINT_EMPTY ++
         "|[string \"codemode\"]:3: done{}: pass needs at least one passing check: check " ++
         "\"make test\" exited 2; fix it and run it again, or report status=\"issues\" " ++
-        "with the failure in issues. Form: " ++ CODE_HINT ++
+        "with the failure in issues. Form: " ++ CODE_HINT_FAIL ++
         "|report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and " ++
         "what you need." ++
         "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status " ++

@@ -2880,7 +2880,8 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
         },
         .{
             .source = "return select(2, pcall(done, {status='pass', zz=1}))",
-            .text = "done: unknown field zz; " ++ fields,
+            .text = "done: unknown field zz (put content in summary or a task-kind field: " ++
+                "cause, answer, doc_path, verdict); " ++ fields,
             .seen = "",
         },
     };
@@ -7187,4 +7188,118 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
             "agent returns: unknown (signature(\"agent\") describes it)",
         ctr.text,
     );
+}
+
+test "done: signature and contract document every field, red_green, returns, and 3 examples" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const opts: codemode.Options = .{ .stop = &stop, .io = testing.io };
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('done')",
+        opts,
+    );
+    try testing.expect(!sig.failed);
+    errdefer std.debug.print("signature('done'):\n{s}\n", .{sig.text});
+    for (helpers.SPECS.get(.done).fields.?) |field| {
+        try testing.expect(std.mem.find(u8, sig.text, field) != null);
+    }
+    for ([_][]const u8{
+        "red_green?:string[]",
+        "red_green_verify?:boolean",
+        "not_checked?:string[]",
+        "issues?:string[]",
+        "before the fix",
+        "sha",
+        "branch",
+        "no_changes",
+        "result:table}",
+        "code pass",
+        "fix pass",
+        "status=\"issues\"",
+        "not_checked={",
+        "red_green={",
+    }) |needle| {
+        try testing.expect(std.mem.find(u8, sig.text, needle) != null);
+    }
+
+    const ctr = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\local c = contract('done')
+        \\assert(type(c.args.types) == 'table', 'missing c.args.types')
+        \\assert(c.args.types.red_green ~= nil, 'missing red_green type')
+        \\assert(c.args.types.red_green_verify ~= nil, 'missing red_green_verify type')
+        \\assert(c.args.types.not_checked ~= nil, 'missing not_checked type')
+        \\assert(c.args.types.issues ~= nil, 'missing issues type')
+        \\assert(c.returns[1].unknown == nil, 'returns must not be unknown')
+        \\return c.text
+    ,
+        opts,
+    );
+    try testing.expect(!ctr.failed);
+    errdefer std.debug.print("contract('done'):\n{s}\n", .{ctr.text});
+    try testing.expect(std.mem.find(u8, ctr.text, "returns: unknown") == null);
+    for (helpers.SPECS.get(.done).fields.?) |field| {
+        try testing.expect(std.mem.find(u8, ctr.text, field) != null);
+    }
+    for ([_][]const u8{
+        "done returns data (always):",
+        "status, summary, checks, issues, not_checked, sha, branch, base, ahead, dirty, " ++
+            "no_changes, at, line, red_green, kind, result, summary_cut?",
+        "red_green?:string[]",
+        "red_green_verify?:boolean",
+        "not_checked?:string[]",
+        "issues?:string[]",
+        "before the fix",
+        "code pass",
+        "fix pass",
+        "status=\"issues\"",
+    }) |needle| {
+        try testing.expect(std.mem.find(u8, ctr.text, needle) != null);
+    }
+}
+
+test "done refusal: unknown field names valid fields and where the content goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+
+    // Static check path: literal call done{status="pass", result={cause="x"}}
+    const static_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\done{status="pass", summary="ok", result={cause="x"}}
+    ,
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(static_res.failed);
+    try testing.expect(std.mem.find(u8, static_res.text, "unknown field result") != null);
+    try testing.expect(std.mem.find(u8, static_res.text, "summary") != null);
+    try testing.expect(std.mem.find(u8, static_res.text, "fields:") != null);
+
+    // Runtime check path (under pcall): unknown field names valid fields and where content goes.
+    const rt_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\return select(2, pcall(done, {status="pass", summary="ok", root_cause="bug"}))
+    ,
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(std.mem.find(u8, rt_res.text, "unknown field root_cause") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "cause") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "summary") != null);
+    try testing.expect(std.mem.find(u8, rt_res.text, "fields:") != null);
 }

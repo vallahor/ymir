@@ -41,9 +41,36 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
         "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
         "starts nothing." },
-    .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
-        "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
-        "ends; the host closes its workflow step when the result validates as pass." },
+    .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary?:string, text?:string " ++
+        "(alias for summary), checks?:\"from_run\"|({cmd:string, exit:integer}|{n:integer, " ++
+        "pass:boolean, note?:string})[]|table (steps{} result), issues?:string[], " ++
+        "not_checked?:string[], red_green?:string[]|{name:string, package?:string}[] " ++
+        "(test names proven red before the fix and green at HEAD; record a red run by running " ++
+        "tests{} before the fix so the test fails, then after the fix so it passes at HEAD, " ++
+        "or pass red_green_verify=true to verify at merge base and HEAD), " ++
+        "red_green_verify?:boolean, text_changes?:{path:string, before:string, after:string}[], " ++
+        "cause?:string (fix root cause), answer?:string (investigate), " ++
+        "findings?:{path:string, line:integer, claim:string, evidence:string}[], " ++
+        "open_questions?:string[], doc_path?:string (design), slices?:{title:string, " ++
+        "accept:string, files:string[]}[], decisions_needed?:string[], " ++
+        "verdict?:\"approve\"|\"changes\"|\"pass\"|\"fail\", blockers?:string[], " ++
+        "notes?:string[], criteria?:{text:string, verdict:\"pass\"|\"fail\", " ++
+        "evidence:{cmd:string}|{path:string, line:integer}}[], " ++
+        "rework?:{criterion:integer|string, hint:string}[], doing?:string, " ++
+        "done_since?:{item:string, evidence:string}[], next?:string[], cursor?:string} -> " ++
+        "{status:string, summary:string, summary_cut?:boolean, checks:{cmd, exit, origin}[], " ++
+        "issues:string[], not_checked:string[], sha:string, branch:string, base:string, " ++
+        "ahead:integer, dirty:boolean, no_changes:boolean, at:integer, line:string, " ++
+        "red_green:{test, verdict, how, detail}[], kind:string, result:table}: your own work " ++
+        "ends; the host closes its workflow step when the result validates as pass.\n" ++
+        "Examples:\n" ++
+        "  -- code pass: done{status=\"pass\", summary=\"added X\", " ++
+        "checks={{cmd=\"zig build check -Dui=none\", exit=0}}}\n" ++
+        "  -- fix pass: done{status=\"pass\", summary=\"fixed off-by-one\", " ++
+        "cause=\"loop ended at len-1\", red_green={\"parse handles empty\"}, " ++
+        "checks=\"from_run\"}\n" ++
+        "  -- issues: done{status=\"issues\", summary=\"server fixed; gui unchecked\", " ++
+        "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
     .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
         "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
         "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
@@ -437,6 +464,8 @@ pub const Variant = struct {
     fields: []const []const u8,
     /// Null means the required fields are not known.
     required: ?[]const []const u8,
+    /// Optional per-field type/shape descriptions matching `fields` in declaration order.
+    types: []const []const u8 = &.{},
 };
 
 pub const Arguments = struct {
@@ -488,11 +517,44 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "done", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "status", "summary",     "text",      "checks",
-                "issues", "not_checked", "red_green", "red_green_verify",
-                "doing",  "done_since",  "next",      "cursor",
+                "status",         "summary",     "text",       "checks",
+                "issues",         "not_checked", "red_green",  "red_green_verify",
+                "text_changes",   "cause",       "answer",     "findings",
+                "open_questions", "doc_path",    "slices",     "decisions_needed",
+                "verdict",        "blockers",    "notes",      "criteria",
+                "rework",         "doing",       "done_since", "next",
+                "cursor",
             },
             .required = &.{"status"},
+            .types = &.{
+                "\"pass\"|\"issues\"|\"blocked\"",
+                "string",
+                "string (alias for summary)",
+                "\"from_run\"|({cmd:string, exit:integer}|" ++
+                    "{n:integer, pass:boolean, note?:string})[]|table",
+                "string[]",
+                "string[]",
+                "string[]|{name:string, package?:string}[]",
+                "boolean",
+                "{path:string, before:string, after:string}[]",
+                "string",
+                "string",
+                "{path:string, line:integer, claim:string, evidence:string}[]",
+                "string[]",
+                "string",
+                "{title:string, accept:string, files:string[]}[]",
+                "string[]",
+                "\"approve\"|\"changes\"|\"pass\"|\"fail\"",
+                "string[]",
+                "string[]",
+                "{text:string, verdict:\"pass\"|\"fail\", " ++
+                    "evidence:{cmd:string}|{path:string, line:integer}}[]",
+                "{criterion:integer|string, hint:string}[]",
+                "string",
+                "{item:string, evidence:string}[]",
+                "string[]",
+                "string",
+            },
         },
     } } },
     .{ "edit", Arguments{ .variants = &.{
@@ -900,6 +962,25 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\[
         \\    {"mode":"values","shape":"values","values":[{"name":"ok","type":"boolean"},{"name":"report","type":"string"},{"item":{"optional":["col","symbol","symbol_kind","signature","source"],"required":["path","line","severity","message"]},"name":"items","type":"table[]"}],"when":"always"}
         \\]
+    },
+    .{
+        "done",
+        "[{\"mode\":\"data\",\"optional\":[\"summary_cut\"]," ++
+            "\"required\":[\"status\",\"summary\"," ++
+            "\"checks\",\"issues\",\"not_checked\",\"sha\",\"branch\",\"base\",\"ahead\"," ++
+            "\"dirty\",\"no_changes\",\"at\",\"line\",\"red_green\",\"kind\",\"result\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\",\"note\":" ++
+            "\"red_green: list of test names string[] or {name, package?}[]; record a red run " ++
+            "by running tests{} before the fix so the test fails, then after the fix so it " ++
+            "passes at HEAD (or pass red_green_verify=true to verify at merge base and HEAD)." ++
+            "\\nExamples:\\n  -- code pass: done{status=\\\"pass\\\", summary=\\\"added X\\\", " ++
+            "checks={{cmd=\\\"zig build check -Dui=none\\\", exit=0}}}\\n" ++
+            "  -- fix pass: done{status=\\\"pass\\\", summary=\\\"fixed off-by-one\\\", " ++
+            "cause=\\\"loop ended at len-1\\\", red_green={\\\"parse handles empty\\\"}, " ++
+            "checks=\\\"from_run\\\"}\\n" ++
+            "  -- issues: done{status=\\\"issues\\\", " ++
+            "summary=\\\"server fixed; gui unchecked\\\", " ++
+            "issues={\\\"gui test not run\\\"}, not_checked={\\\"zig build gui_test\\\"}}\"}]",
     },
     .{
         "edit",

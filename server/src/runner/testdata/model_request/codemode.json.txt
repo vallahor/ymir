@@ -145,18 +145,19 @@ ing.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}
 nt.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (
 inline=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\nworkflow.
 start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each stage (sig
-nature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: e
-nds your work. deliver{verb,status,summary,checks?,result?}: ends inline stage.\nmsg{to?=parent,
-text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: query{from=\"steps\"|
-\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; che
-ckpoint/rewind act after script.\nOutcomes: every call and helper takes expect=\"ok\" (default),
- \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the ru
-n before the next call with effects; reads still run. A read that raises stops only the calls wi
-th effects after it and the statements that use its value: the other reads still run. Any other 
-uncaught error stops the whole script. Give a read that can miss expect=\"any\". expect=\"fail\"
- or \"any\" gives a raising call's error as its value. A call with always=true runs even after a
- stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","descrip
-tion":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.i
-nput]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],"tool_
-choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cach
-e_key":"s_request","reasoning":{"summary":"auto"}}
+nature(\"workflow\")).\nMUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"
+|\"blocked\"; host fills checks, red_green, git, not_checked). deliver{verb,status,summary,check
+s?,result?}: ends inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes
+); wait{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,ha
+ndoff}, agent.status{}, decisions, ask_user; checkpoint/rewind act after script.\nOutcomes: ever
+y call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does 
+not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still
+ run. A read that raises stops only the calls with effects after it and the statements that use 
+its value: the other reads still run. Any other uncaught error stops the whole script. Give a re
+ad that can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its 
+value. A call with always=true runs even after a stop (a restore).","parameters":{"type":"object
+","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes an
+d multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==].
+"}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"inclu
+de":["reasoning.encrypted_content"],"prompt_cache_key":"s_request","reasoning":{"summary":"auto"
+}}

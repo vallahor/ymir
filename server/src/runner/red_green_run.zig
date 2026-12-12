@@ -167,6 +167,61 @@ fn seconds_left(io: Io, input: Input) u32 {
     return @intCast(@divTrunc(@max(0, TOTAL_MS_MAX - elapsed), 1000));
 }
 
+pub const BuiltCommand = struct {
+    command: []const u8,
+    whole: bool,
+};
+
+fn runner_has_name_filter(runner: *const checks.Runner) bool {
+    for (runner.run) |word| {
+        if (std.mem.find(u8, word, "{name}") != null or std.mem.find(u8, word, "{names}") != null) {
+            return true;
+        }
+    }
+    for (runner.env) |pair| {
+        if (std.mem.find(u8, pair.value, "{name}") != null or
+            std.mem.find(u8, pair.value, "{names}") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn runner_has_args(runner: *const checks.Runner) bool {
+    for (runner.run) |word| {
+        if (std.mem.eql(u8, word, "{args}")) return true;
+    }
+    return false;
+}
+
+/// Builds the runner command for one `red_green` test from the project's `checks.json` runner.
+/// When a runner configures default `args` (such as Zig's `["test_server", "-Dui=none"]`) and
+/// filters by `{name}`/`{names}` without `dirs`, an implicit test name is passed as the filter
+/// while `{args}` keeps `runner.args` instead of treating the test name as a build step.
+pub fn build_command(
+    arena: Allocator,
+    runner: *const checks.Runner,
+    test_name: red_green.Named,
+) Allocator.Error!BuiltCommand {
+    const has_filter = runner_has_name_filter(runner);
+    const use_default_args = !test_name.explicit_package and has_filter and
+        ((runner.args.len > 0 and (runner.dirs.len == 0 or red_green.whole(test_name))) or
+            !runner_has_args(runner));
+    if (use_default_args) {
+        return .{
+            .command = try checks.words(arena, runner, &.{}, &.{test_name.@"test"}),
+            .whole = false,
+        };
+    }
+    const is_whole = red_green.whole(test_name);
+    const filters: []const []const u8 = if (is_whole) &.{} else &.{test_name.@"test"};
+    return .{
+        .command = try checks.words(arena, runner, &.{test_name.package}, filters),
+        .whole = is_whole,
+    };
+}
+
 fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8) Allocator.Error!Outcome {
     const available = seconds_left(io, input);
     if (available < 5) return .{ .no_run = "no time left in this script" };
@@ -175,9 +230,11 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     var timeout = @min(RUN_S_MAX, available);
     if (runner.timeout_s > 0) timeout = @min(timeout, runner.timeout_s);
     const test_name = input.test_name;
-    const filters: []const []const u8 = if (red_green.whole(test_name)) &.{} else &.{test_name.@"test"};
-    const words = try checks.words(arena, runner, &.{test_name.package}, filters);
-    const command = try arena.print("(cd -- {s} && {s})", .{ try checks.shell_quote(arena, dir), words });
+    const built = try build_command(arena, runner, test_name);
+    const command = try arena.print(
+        "(cd -- {s} && {s})",
+        .{ try checks.shell_quote(arena, dir), built.command },
+    );
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command, .timeout = timeout }, .{});
     switch (runtime.gate.check(.{ .id = "red-green", .name = "bash", .args = args, .stop = input.stop })) {
         .allow => {},
@@ -217,8 +274,14 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     for (report.failures) |failure| {
         const name = try red_green.failure_id(arena, failure.pkg, failure.name);
         if (red_green.matches(name, test_name.@"test")) return .{ .red = first_text(failure.message) };
+        if (!built.whole and std.mem.eql(u8, format, "zig") and
+            !std.mem.eql(u8, failure.name, "build") and
+            std.mem.find(u8, failure.name, test_name.@"test") != null)
+        {
+            return .{ .red = first_text(failure.message) };
+        }
     }
-    if (red_green.whole(test_name)) return .{ .red = if (report.failures.len > 0)
+    if (built.whole) return .{ .red = if (report.failures.len > 0)
         first_text(report.failures[0].message)
     else
         try arena.print("exit {d}", .{exit}) };
@@ -238,4 +301,92 @@ fn first_text(text: []const u8) []const u8 {
     var end: usize = 160;
     while (end > 0 and (first[end] & 0xc0) == 0x80) end -= 1;
     return first[0..end];
+}
+
+test "red_green_run: builds zig test command from checks config" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Reads the repo .ymir/checks.json and checks a named zig test uses test_server -Dui=none.
+    const loaded = try checks.load(arena, testing.io, &.{".ymir/checks.json"});
+    const repo_runner = loaded.config.runner("tests") orelse return error.MissingTestsRunner;
+    const bare = switch (try red_green.names(
+        arena,
+        .{ .string = "done: signature and contract" },
+        8,
+    )) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const cmd_bare = try build_command(arena, repo_runner, bare);
+    try testing.expect(!cmd_bare.whole);
+    try testing.expectEqualStrings(
+        "zig build test_server -Dui=none '-Dfilter=done: signature and contract'",
+        cmd_bare.command,
+    );
+
+    // A Zig test name containing a dot still uses runner.args instead of splitting as a step name.
+    const dotted = switch (try red_green.names(
+        arena,
+        .{ .string = "red_green.zig: parses named" },
+        8,
+    )) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const cmd_dotted = try build_command(arena, repo_runner, dotted);
+    try testing.expect(!cmd_dotted.whole);
+    try testing.expectEqualStrings(
+        "zig build test_server -Dui=none '-Dfilter=red_green.zig: parses named'",
+        cmd_dotted.command,
+    );
+
+    // Another Zig project's checks.json (not hard-coded to this repo).
+    const other_zig: checks.Runner = .{
+        .id = "tests",
+        .run = &.{ "zig", "build", "{args}", "-Dfilter={name}" },
+        .args = &.{"test"},
+        .format = "zig",
+    };
+    const cmd_other = try build_command(arena, &other_zig, bare);
+    try testing.expect(!cmd_other.whole);
+    try testing.expectEqualStrings(
+        "zig build test '-Dfilter=done: signature and contract'",
+        cmd_other.command,
+    );
+
+    // Explicit package override still substitutes {args}.
+    const obj_val = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"name\":\"ui widget\",\"package\":\"ui_test\"}",
+        .{},
+    );
+    const explicit = switch (try red_green.names(arena, obj_val, 8)) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const cmd_explicit = try build_command(arena, repo_runner, explicit);
+    try testing.expect(!cmd_explicit.whole);
+    try testing.expectEqualStrings(
+        "zig build ui_test '-Dfilter=ui widget'",
+        cmd_explicit.command,
+    );
+
+    // Package-based runner with no default args keeps pkg.test behavior.
+    const pkg_runner: checks.Runner = .{
+        .id = "tests",
+        .run = &.{ "sh", "run_tests.sh", "{args}" },
+        .env = &.{.{ .key = "NAMES", .value = "{names}" }},
+        .format = "tap",
+    };
+    const pkg_test = switch (try red_green.names(arena, .{ .string = "pk.red" }, 8)) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+    const cmd_pkg = try build_command(arena, &pkg_runner, pkg_test);
+    try testing.expect(!cmd_pkg.whole);
+    try testing.expectEqualStrings("NAMES=pk.red sh run_tests.sh pk", cmd_pkg.command);
 }

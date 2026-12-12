@@ -1170,6 +1170,11 @@ fn check_named_form(
                     .{ k, field },
                 ),
             );
+        } else if (helper == .done) {
+            try problems.append(ev.arena, try ev.arena.print(
+                "unknown field {s} ({s})",
+                .{ k, done_unknown_field_where(k) },
+            ));
         } else {
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
@@ -1298,6 +1303,35 @@ fn fail_at(
     else
         problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+}
+
+const DONE_UNKNOWN_WHERE = std.StaticStringMap([]const u8).initComptime(.{
+    .{
+        "result",
+        "pass task-kind fields directly on done{} " ++
+            "(cause, red_green, answer, doc_path, verdict) or put details in summary",
+    },
+    .{ "root_cause", "put in cause (for fix) or summary" },
+    .{ "reason", "put in summary" },
+    .{ "message", "put in summary" },
+    .{ "details", "put in summary" },
+    .{ "error", "put in summary or issues" },
+    .{ "note", "put in summary or notes" },
+    .{ "report", "put in summary" },
+    .{ "output", "put in summary" },
+    .{ "tests", "put in red_green or checks" },
+    .{ "test", "put in red_green or checks" },
+    .{ "proof", "put in red_green or checks" },
+    .{ "evidence", "put in red_green or checks" },
+    .{ "files", "put notes in summary (host fills git files)" },
+    .{ "commit", "put notes in summary (host fills git sha)" },
+    .{ "sha", "put notes in summary (host fills git sha)" },
+    .{ "branch", "put notes in summary (host fills git branch)" },
+});
+
+fn done_unknown_field_where(key: []const u8) []const u8 {
+    return DONE_UNKNOWN_WHERE.get(key) orelse
+        "put content in summary or a task-kind field: cause, answer, doc_path, verdict";
 }
 
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
@@ -2610,6 +2644,7 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
     try put_text(ev, data, "source", source);
     try put(ev, data, "lenient", bool_value(arguments.lenient));
     const variants = try new_list(ev);
+    var types_table: ?TableId = null;
     for (arguments.variants, 1..) |variant, index| {
         const row = try new_table(ev);
         try put(ev, row, "fields", try text_list(ev, variant.fields));
@@ -2623,15 +2658,23 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
             if (variant.required == null) "; required: unknown" else "",
             if (arguments.lenient) "; unknown fields dropped with a note" else "",
         });
+        const has_types = variant.types.len == variant.fields.len and variant.types.len > 0;
+        if (has_types and types_table == null) types_table = try new_table(ev);
         for (variant.fields, 0..) |field, field_index| {
             if (field_index > 0) try report.appendSlice(ev.arena, ", ");
             try report.appendSlice(ev.arena, field);
             if (variant.required) |fields| {
                 if (!contains_text(fields, field)) try report.append(ev.arena, '?');
             }
+            if (has_types) {
+                const field_type = variant.types[field_index];
+                try report.print(ev.arena, ":{s}", .{field_type});
+                try put_text(ev, types_table.?, field, field_type);
+            }
         }
         try report.appendSlice(ev.arena, "}\n");
     }
+    if (types_table) |tt| try put(ev, data, "types", value.table_value(tt));
     try put(ev, data, "variants", value.table_value(variants));
 }
 
@@ -2839,6 +2882,13 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     var items = try get_field(ev, r, "items");
     if (!is_table(ev, items)) items = try check_items_value(ev, parsed_items);
+    try record_step(c, .{
+        .kind = .check,
+        .cmd = "check",
+        .ok = ok,
+        .exit = if (ok) 0 else 1,
+        .ran = true,
+    });
     return lib.ret3(ev, bool_value(ok), report_value, items);
 }
 

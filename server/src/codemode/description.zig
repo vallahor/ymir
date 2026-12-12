@@ -188,7 +188,8 @@ pub const TAIL =
     "subagent.list|status|msg|cancel|wait|handoff|cleanup.\n" ++
     "workflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} " ++
     "ends each stage (signature(\"workflow\")).\n" ++
-    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: ends your work. " ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
     "deliver{verb,status,summary,checks?,result?}: ends inline stage.\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
@@ -197,14 +198,14 @@ pub const TAIL =
 pub const SUBAGENT_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
-    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: ends your work. " ++
+    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
+    "host fills checks, red_green, git, not_checked). " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
     ++ " checkpoint/rewind act after script.";
 /// The end of the `Helpers (` line for a subagent that must file a report.
-pub const REPORT_HELPER = " Last: " ++
-    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
-    "files your result (a run that changed no files needs no checks).";
+pub const REPORT_HELPER = " Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
+    "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
 
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
@@ -735,4 +736,25 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
         try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
+}
+
+test "codemode description: done{} line shows minimal MUST form in main and subagent" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const want = "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
+        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
+    const want_report = "Last: MUST call done{status=\"pass\", summary=\"...\"} " ++
+        "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
+    try testing.expect(std.mem.find(u8, TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, REPORT_HELPER, want_report) != null);
+    try testing.expect(std.mem.findScalar(u8, REPORT_HELPER, '\n') == null);
+
+    const main_text = try build(arena, .{ .form = .main });
+    const sub_text = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, main_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want_report) != null);
 }

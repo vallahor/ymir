@@ -1712,6 +1712,17 @@ fn start_with_options(
         }
     else
         null;
+    const accept_checks_json: []const u8 = if (args.accept) |acc| blk: {
+        if (acc != .array) break :blk "";
+        var list: std.ArrayList([]const u8) = .empty;
+        for (acc.array.items) |item| {
+            if (item != .string) continue;
+            const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+            if (trimmed.len > 0) try list.append(arena, trimmed);
+        }
+        if (list.items.len == 0) break :blk "";
+        break :blk try std.json.Stringify.valueAlloc(arena, list.items, .{});
+    } else "";
     const eval_checks: []const []const u8 = if (is_eval and args.checks != null)
         switch (try eval_string_list(arena, args.checks.?, "checks")) {
             .items => |items| items,
@@ -1857,6 +1868,7 @@ fn start_with_options(
         .of = args.of,
         .of_tip = if (eval_built) |built| built.of_tip else "",
         .summarize_facts = if (sum_built) |built| built.facts_json else "",
+        .accept_checks = accept_checks_json,
         .kind = task_kind,
         .role = role,
         .specialist = if (options) |extra| extra.subagent_specialist else "",

@@ -192,29 +192,30 @@ ng.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?};
 t.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (i
 nline=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\nworkflow.s
 tart (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each stage (sign
-ature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: en
-ds your work. deliver{verb,status,summary,checks?,result?}: ends inline stage.\nmsg{to?=parent,t
-ext,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: query{from=\"steps\"|\
-"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisions, ask_user; chec
-kpoint/rewind act after script.\nOutcomes: every call and helper takes expect=\"ok\" (default), 
-\"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run
- before the next call with effects; reads still run. A read that raises stops only the calls wit
-h effects after it and the statements that use its value: the other reads still run. Any other u
-ncaught error stops the whole script. Give a read that can miss expect=\"any\". expect=\"fail\" 
-or \"any\" gives a raising call's error as its value. A call with always=true runs even after a 
-stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","descript
-ion":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.in
-put]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false},{"type":
-"function","name":"check","description":"Check edited code before builds/tests: compiler/type/li
-nt diagnostics, no tests. paths selects files/folders; empty checks changes since the last commi
-t.","parameters":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"
-},"description":"files/folders; empty = uncommitted changes"}}},"strict":false},{"type":"functio
-n","name":"lsp","description":"Navigate before reading or editing: definition (docs, body at pat
-h:line), references (callers, uses), hover (types, docs), symbols (outline of path, or query sea
-rch).","parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"strin
-g","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},
-"line":{"type":"integer","description":"1-based (default: symbol's line)"},"symbol":{"type":"str
-ing"},"column":{"type":"integer","description":"1-based, without symbol"},"query":{"type":"strin
-g","description":"symbols: project search"},"server":{"type":"string","description":"when a resu
-lt asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoni
-ng.encrypted_content"],"prompt_cache_key":"s_request","reasoning":{"summary":"auto"}}
+ature(\"workflow\")).\nMUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|
+\"blocked\"; host fills checks, red_green, git, not_checked). deliver{verb,status,summary,checks
+?,result?}: ends inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes)
+; wait{mail=true}. Reads: query{from=\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,han
+doff}, agent.status{}, decisions, ask_user; checkpoint/rewind act after script.\nOutcomes: every
+ call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does n
+ot read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still 
+run. A read that raises stops only the calls with effects after it and the statements that use i
+ts value: the other reads still run. Any other uncaught error stops the whole script. Give a rea
+d that can miss expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its v
+alue. A call with always=true runs even after a stop (a restore).","parameters":{"type":"object"
+,"properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and
+ multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."
+}},"required":["code"]},"strict":false},{"type":"function","name":"check","description":"Check e
+dited code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects files/fo
+lders; empty checks changes since the last commit.","parameters":{"type":"object","properties":{
+"paths":{"type":"array","items":{"type":"string"},"description":"files/folders; empty = uncommit
+ted changes"}}},"strict":false},{"type":"function","name":"lsp","description":"Navigate before r
+eading or editing: definition (docs, body at path:line), references (callers, uses), hover (type
+s, docs), symbols (outline of path, or query search).","parameters":{"type":"object","required":
+["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","sy
+mbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","description":"1-based 
+(default: symbol's line)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"
+1-based, without symbol"},"query":{"type":"string","description":"symbols: project search"},"ser
+ver":{"type":"string","description":"when a result asks"}}},"strict":false}],"tool_choice":"auto
+","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_req
+uest","reasoning":{"summary":"auto"}}

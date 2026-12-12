@@ -35,6 +35,28 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
+    .{
+        .helper = .done,
+        .field = "result",
+        .fix = "pass task-kind fields directly on done{} " ++
+            "(cause, red_green, answer, doc_path, verdict) or put details in summary",
+    },
+    .{ .helper = .done, .field = "root_cause", .fix = "cause (for fix) or summary" },
+    .{ .helper = .done, .field = "reason", .fix = "summary" },
+    .{ .helper = .done, .field = "message", .fix = "summary" },
+    .{ .helper = .done, .field = "details", .fix = "summary" },
+    .{ .helper = .done, .field = "error", .fix = "summary or issues" },
+    .{ .helper = .done, .field = "note", .fix = "summary or notes" },
+    .{ .helper = .done, .field = "report", .fix = "summary" },
+    .{ .helper = .done, .field = "output", .fix = "summary" },
+    .{ .helper = .done, .field = "tests", .fix = "red_green or checks" },
+    .{ .helper = .done, .field = "test", .fix = "red_green or checks" },
+    .{ .helper = .done, .field = "proof", .fix = "red_green or checks" },
+    .{ .helper = .done, .field = "evidence", .fix = "red_green or checks" },
+    .{ .helper = .done, .field = "files", .fix = "summary (host fills git files)" },
+    .{ .helper = .done, .field = "commit", .fix = "summary (host fills git sha)" },
+    .{ .helper = .done, .field = "sha", .fix = "summary (host fills git sha)" },
+    .{ .helper = .done, .field = "branch", .fix = "summary (host fills git branch)" },
 };
 
 /// The fields a helper cannot run without, as the static check names them when a literal
@@ -505,6 +527,12 @@ fn helper_problem(
             try meant.append(arena, try arena.print(
                 "unknown field {s} (did you mean {s}? it is given too)",
                 .{ key, want },
+            ));
+        } else if (helper == .done) {
+            try meant.append(arena, try arena.print(
+                "unknown field {s} (put content in summary or a task-kind field: " ++
+                    "cause, answer, doc_path, verdict)",
+                .{key},
             ));
         } else {
             try meant.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", key }));
