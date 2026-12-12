@@ -16,6 +16,67 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
         ".msg{}, .cancel{id}, .wait{ids}, .handoff{id, model?|effort?|limit?|give?|restart?}, " ++
         ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
+    .{ "subagent.code", "subagent.code{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a code subagent." },
+    .{ "subagent.fix", "subagent.fix{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a fix subagent." },
+    .{ "subagent.investigate", "subagent.investigate{task:string, query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts an investigate subagent." },
+    .{ "subagent.design", "subagent.design{task:string, query?:table | query_skip?:string, " ++
+        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
+        "text}: starts a design subagent." },
+    .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a docs subagent." },
+    .{ "subagent.review", "subagent.review{task:string, of:string, query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a reviewer subagent for `of`." },
+    .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
+        "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
+        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer} -> {run:string, role:string, " ++
+        "text}: starts an evaluation reviewer for `of`." },
+    .{ "subagent.integrate", "subagent.integrate{task:string, accept?:string[], " ++
+        "of?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, worktree?:boolean, group?:string, " ++
+        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts " ++
+        "an integrate subagent (workflow verb alias for kind=\"integrate\")." },
+    .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
+        "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
+        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer} -> " ++
+        "{run:string, role:string, text}: starts a read-only summarize subagent." },
+    .{ "subagent.specialist", "subagent.specialist{name:string, task:string, " ++
+        "specialist?:string, query?:table | query_skip?:string, model?:string, " ++
+        "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer} -> {run:string, role:string, text}: starts a " ++
+        "named specialist subagent." },
+    .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
+        "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
+        "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
+        "leftovers?:boolean, offset?:integer} -> 2 values: rows, text: lists subagents." },
+    .{ "subagent.msg", "subagent.msg{to?:string (default: your parent), text:string, " ++
+        "call?:boolean, reply?:integer, urgent?:boolean} -> {resumed?:string, text}: " ++
+        "alias for msg{}; to an ended child resumes it with text." },
+    .{ "subagent.cancel", "subagent.cancel{id:string, force?:boolean, reason?:string} -> " ++
+        "{text}: cancels a running subagent." },
     .{ "subagent.status", "subagent.status{id?:string, activity?:boolean, brief?:boolean, " ++
         "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
         "activity=true returns live progress (optional `id`, `minutes`); " ++
@@ -41,6 +102,17 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
         "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
         "starts nothing." },
+    .{ "agent.summarize", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+        "read-only summarize subagent on a cheap model." },
+    .{ "agent.orchestrator", "agent.orchestrator{goal:string, accept:string[], " ++
+        "limits?:string, query?:table | query_skip?:string} -> {run:string, text:string}: " ++
+        "main only; starts an orchestrator that owns the goal." },
+    .{ "agent.oracle", "agent.oracle{question:string, handoff?:string, " ++
+        "context?:\"handoff\"|\"full\", model?:string} -> string: a read-only consultant's " ++
+        "answer; blocks until it ends." },
+    .{ "agent.status", "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
+        "subagents; read only, starts nothing." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary?:string, text?:string " ++
         "(alias for summary), checks?:\"from_run\"|({cmd:string, exit:integer}|{n:integer, " ++
         "pass:boolean, note?:string})[]|table (steps{} result), issues?:string[], " ++
@@ -385,6 +457,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "deliver{}, which returns the next brief or the end." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
+    .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
+        "{run:string, text:string}: patches a failed or paused workflow's Lua code and " ++
+        "resumes it from its journal." },
     .{ "text", "text(v) -> nothing: adds v to the script's output (a string as it is; a table as " ++
         "JSON, an array of like objects as a TOON table, or its text when it has one). One " ++
         "call per value: text(a); text(b), or text(a..b)." },
@@ -1151,8 +1226,12 @@ pub const TOOL_RETURNS_JSON =
 pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
 pub const WORKFLOW_GUIDE =
-    "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, of?, " ++
-    "query?, query_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
+    "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
+    "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
+    "sleep{ms}, decide{question, options?}, state.mail{}." ++
+    "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
+    "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
@@ -1162,8 +1241,8 @@ pub const WORKFLOW_GUIDE =
     "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
     "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-    "subagent.start is a stage brief that you run; deliver{verb=KIND, status, summary, " ++
-    "result} ends it and returns the next one." ++
+    "subagent.<verb> or subagent.start is a stage brief that you run; " ++
+    "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{

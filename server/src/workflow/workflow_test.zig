@@ -4543,3 +4543,229 @@ test "workflow decide: find_call excludes mail bound to an earlier step" {
     try testing.expectEqual(journal.State.failed, steps[1].state);
     try testing.expectEqual(journal.Cause.failed_after_side_effect, steps[1].cause);
 }
+
+test "workflow subagent verb aliases: all TaskKind verbs set spec.kind, args_json and replay" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_verb_aliases_1";
+    const code =
+        \\local shared = { task = "review slice", of = "yw_parent_a" }
+        \\local r1 = subagent.code{task="t_code"}
+        \\local r2 = subagent.fix{task="t_fix"}
+        \\local r3 = subagent.investigate{task="t_investigate"}
+        \\local r4 = subagent.design{task="t_design"}
+        \\local r5 = subagent.docs{task="t_docs"}
+        \\local r6 = subagent.review(shared)
+        \\assert(shared.kind == nil, "caller table must not be mutated")
+        \\local r7 = subagent.eval{task="t_eval", of=r1.run}
+        \\local r8 = subagent.integrate{task="t_integrate"}
+        \\local r9 = subagent.summarize{task="t_summarize", kind="summarize"}
+        \\return r1.run .. "," .. r6.run .. "," .. r9.run
+    ;
+
+    const Recorded = struct {
+        kind: run_module.TaskKind,
+        args_json: []u8,
+        id: []u8,
+    };
+    const State = struct {
+        gpa: std.mem.Allocator,
+        calls: std.ArrayList(Recorded) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.calls.items) |c| {
+                self.gpa.free(c.args_json);
+                self.gpa.free(c.id);
+            }
+            self.calls.deinit(self.gpa);
+        }
+
+        fn start_child(
+            ctx: *anyopaque,
+            arena: std.mem.Allocator,
+            spec: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            try st.calls.append(st.gpa, .{
+                .kind = spec.kind,
+                .args_json = try st.gpa.dupe(u8, spec.args_json),
+                .id = try st.gpa.dupe(u8, spec.id),
+            });
+            return .{ .ok = try arena.dupe(u8, spec.id) };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+    };
+
+    var st: State = .{ .gpa = gpa };
+    defer st.deinit();
+
+    const cbs: runtime.Callbacks = .{
+        .ctx = &st,
+        .start_child = State.start_child,
+        .lookup_child = State.lookup_child,
+        .list_children = State.list_children,
+        .read_mail = State.read_mail,
+    };
+
+    // First run executes all 9 subagent.<verb> calls and journals each step.
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 20_000,
+        .callbacks = cbs,
+    });
+    defer r1.deinit(gpa);
+
+    const expected_kinds = [_]run_module.TaskKind{
+        .code,
+        .fix,
+        .investigate,
+        .design,
+        .docs,
+        .review,
+        .eval,
+        .integrate,
+        .summarize,
+    };
+    try testing.expectEqual(expected_kinds.len, st.calls.items.len);
+
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const pa = parse_arena.allocator();
+
+    for (expected_kinds, st.calls.items) |want_kind, rec| {
+        try testing.expectEqual(want_kind, rec.kind);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, pa, rec.args_json, .{});
+        try testing.expect(parsed == .object);
+        const kind_field = parsed.object.get("kind") orelse return error.TestExpectedEqual;
+        try testing.expect(kind_field == .string);
+        try testing.expectEqualStrings(@tagName(want_kind), kind_field.string);
+    }
+
+    // Verify `of` was preserved alongside injected `kind` on subagent.review.
+    const review_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        pa,
+        st.calls.items[5].args_json,
+        .{},
+    );
+    try testing.expectEqualStrings("yw_parent_a", review_json.object.get("of").?.string);
+    try testing.expectEqualStrings("review", review_json.object.get("kind").?.string);
+
+    const first_text = switch (r1) {
+        .done => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+
+    // Second replay must be deterministic: 0 new start_child calls and identical return value.
+    const calls_before = st.calls.items.len;
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 20_100,
+        .callbacks = cbs,
+    });
+    defer r2.deinit(gpa);
+    try testing.expectEqual(calls_before, st.calls.items.len);
+    switch (r2) {
+        .done => |t| try testing.expectEqualStrings(first_text, t),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow subagent verb aliases: conflicting kind is rejected" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const Noop = struct {
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return error.Failed;
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    const cbs: runtime.Callbacks = .{
+        .ctx = &dummy,
+        .start_child = Noop.start_child,
+        .lookup_child = Noop.lookup_child,
+        .list_children = Noop.list_children,
+        .read_mail = Noop.read_mail,
+    };
+
+    var res_str = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_verb_conflict_1",
+        .code = "return subagent.review{task=\"check\", kind=\"code\"}",
+        .now_ms = 21_000,
+        .callbacks = cbs,
+    });
+    defer res_str.deinit(gpa);
+    switch (res_str) {
+        .failed => |msg| {
+            try testing.expect(std.mem.find(u8, msg, "subagent.review") != null);
+            try testing.expect(std.mem.find(u8, msg, "conflicting kind") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var res_num = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_verb_conflict_2",
+        .code = "return subagent.code{task=\"impl\", kind=123}",
+        .now_ms = 21_001,
+        .callbacks = cbs,
+    });
+    defer res_num.deinit(gpa);
+    switch (res_num) {
+        .failed => |msg| {
+            try testing.expect(std.mem.find(u8, msg, "subagent.code") != null);
+            try testing.expect(std.mem.find(u8, msg, "conflicting kind") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}

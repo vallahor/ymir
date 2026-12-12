@@ -180,10 +180,10 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.",
-    .route_loose = "These lanes depend on each other or run together: one workflow.start{} " ++
-        "holds them, checks each step's typed result and ends as one mail. Next: " ++
-        "workflow.start{name=\"<goal>\", code=[=[local a=subagent.%s{task=args.a, " ++
-        "accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}}",
+    .route_loose = "These lanes belong together: use workflow.start{name=\"lane\", args={...}} " ++
+        "or workflow.start{code=[=[local a=subagent.%s{task=args.a, accept=args.accept_a}; " ++
+        "local r=subagent.review{of=a.run}]=], args={...}} " ++
+        "(or agent.orchestrator{goal=...} for an open-ended goal).",
     .route_inline = "You are doing a %s stage by hand: subagent.%s{inline=true, task=...} " ++
         "returns its checklist and the fields deliver{} needs; then deliver{verb=\"%s\", ...}.",
     .route_result = "The %s result needs: %s. Form: %s{status=\"pass\", summary=..., " ++

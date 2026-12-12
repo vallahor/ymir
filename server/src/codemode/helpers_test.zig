@@ -6272,9 +6272,12 @@ test "workflow W2 help and contract: signature and contract golden" {
         "workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
-        "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
-        "of?, query?, query_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, " ++
-        "state.mail{}." ++
+        "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
+        "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
+        "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
+        "sleep{ms}, decide{question, options?}, state.mail{}." ++
+        "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
+        "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
         "\nReplay rule: a program must call the same steps in the same order; " ++
         "reads of state are not steps." ++
         "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
@@ -6284,8 +6287,8 @@ test "workflow W2 help and contract: signature and contract golden" {
         "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
         "workflow.start{...}, and its end comes as mail." ++
         "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-        "subagent.start is a stage brief that you run; deliver{verb=KIND, status, summary, " ++
-        "result} ends it and returns the next one." ++
+        "subagent.<verb> or subagent.start is a stage brief that you run; " ++
+        "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
         "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{
@@ -6493,6 +6496,69 @@ test "S7 help: contract() returns per-verb ARGUMENTS for all 9 subagent start ve
     try testing.expect(std.mem.find(u8, out.text, "subagent.code") != null);
     try testing.expect(std.mem.find(u8, out.text, "accept") != null);
     try testing.expect(std.mem.find(u8, out.text, "task") != null);
+}
+
+test "help: dotted SIGNATURES resolve via signature() and WORKFLOW_GUIDE documents aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const dotted_keys = [_][]const u8{
+        "agent.summarize",
+        "agent.orchestrator",
+        "agent.oracle",
+        "agent.status",
+        "subagent.code",
+        "subagent.fix",
+        "subagent.investigate",
+        "subagent.design",
+        "subagent.docs",
+        "subagent.review",
+        "subagent.eval",
+        "subagent.integrate",
+        "subagent.summarize",
+        "subagent.specialist",
+        "subagent.list",
+        "subagent.status",
+        "subagent.msg",
+        "subagent.cancel",
+        "subagent.wait",
+        "subagent.handoff",
+        "subagent.cleanup",
+        "workflow.start",
+        "workflow.run",
+        "workflow.resume",
+        "workflow.patch",
+    };
+
+    for (dotted_keys) |key| {
+        try testing.expect(help_module.SIGNATURES.has(key));
+        const script = try std.fmt.allocPrint(arena, "return signature('{s}')", .{key});
+        const res = try codemode.run(
+            testing.allocator,
+            arena,
+            cat.catalog(),
+            script,
+            .{ .stop = &stop },
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.startsWith(u8, res.text, key));
+    }
+
+    const wf_sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow.start')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!wf_sig.failed);
+    try testing.expect(std.mem.find(u8, wf_sig.text, "subagent.<verb>") != null);
+    try testing.expect(std.mem.find(u8, wf_sig.text, "<project>/.ymir/workflows/") != null);
+    try testing.expect(std.mem.find(u8, wf_sig.text, "~/.ymir/workflows/") != null);
+    try testing.expect(std.mem.find(u8, wf_sig.text, "built-in native workflows") != null);
 }
 
 test "codemode helpers: text results support concat, string.*, re.*, and utf8.*" {
