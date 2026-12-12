@@ -86,27 +86,27 @@ pub const PrVerb = enum {
         };
     }
 
-    fn allowed_fields(verb: PrVerb) []const []const u8 {
+    pub fn allowed_fields(verb: PrVerb) []const []const u8 {
         return switch (verb) {
             .get => &.{ "number", "pr", "repo" },
             .list => &.{ "state", "limit", "page", "repo" },
             .search => &.{ "query", "state", "limit", "repo" },
             .create => &.{ "title", "head", "base", "body", "draft", "repo" },
             .edit => &.{
-                "number", "title", "body", "base", "state", "maintainer_can_modify", "repo",
+                "number", "pr", "title", "body", "base", "state", "maintainer_can_modify", "repo",
             },
-            .close => &.{ "number", "repo" },
-            .reopen => &.{ "number", "repo" },
-            .merge => &.{ "number", "method", "commit_title", "commit_message", "sha", "repo" },
-            .diff => &.{ "number", "repo" },
-            .files => &.{ "number", "limit", "repo" },
-            .checks => &.{ "number", "ref", "limit", "repo" },
-            .comments => &.{ "number", "limit", "repo" },
-            .comment => &.{ "number", "body", "repo" },
-            .review_comments => &.{ "number", "limit", "repo" },
-            .reply => &.{ "number", "comment_id", "body", "repo" },
+            .close => &.{ "number", "pr", "repo" },
+            .reopen => &.{ "number", "pr", "repo" },
+            .merge => &.{ "number", "pr", "method", "commit_title", "commit_message", "sha", "repo" },
+            .diff => &.{ "number", "pr", "repo" },
+            .files => &.{ "number", "pr", "limit", "repo" },
+            .checks => &.{ "number", "pr", "ref", "limit", "repo" },
+            .comments => &.{ "number", "pr", "limit", "repo" },
+            .comment => &.{ "number", "pr", "body", "repo" },
+            .review_comments => &.{ "number", "pr", "limit", "repo" },
+            .reply => &.{ "number", "pr", "comment_id", "body", "repo" },
             .edit_comment => &.{ "comment_id", "body", "review", "repo" },
-            .review => &.{ "number", "event", "body", "comments", "repo" },
+            .review => &.{ "number", "pr", "event", "body", "comments", "repo" },
         };
     }
 };
@@ -142,19 +142,19 @@ pub const IssueVerb = enum {
         };
     }
 
-    fn allowed_fields(verb: IssueVerb) []const []const u8 {
+    pub fn allowed_fields(verb: IssueVerb) []const []const u8 {
         return switch (verb) {
             .get => &.{ "number", "issue", "repo" },
             .list => &.{ "state", "labels", "limit", "page", "repo" },
             .search => &.{ "query", "state", "limit", "repo" },
             .create => &.{ "title", "body", "labels", "assignees", "repo" },
             .edit => &.{
-                "number", "title", "body", "state", "state_reason", "labels", "assignees", "repo",
+                "number", "issue", "title", "body", "state", "state_reason", "labels", "assignees", "repo",
             },
-            .close => &.{ "number", "state_reason", "repo" },
-            .reopen => &.{ "number", "repo" },
-            .comments => &.{ "number", "limit", "repo" },
-            .comment => &.{ "number", "body", "repo" },
+            .close => &.{ "number", "issue", "state_reason", "repo" },
+            .reopen => &.{ "number", "issue", "repo" },
+            .comments => &.{ "number", "issue", "limit", "repo" },
+            .comment => &.{ "number", "issue", "body", "repo" },
             .edit_comment => &.{ "comment_id", "body", "repo" },
         };
     }
@@ -412,7 +412,7 @@ fn dispatch_pr(
         },
         .edit => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const title = try opt_string(ev, cmd, tbl, "title");
             const body = try opt_string(ev, cmd, tbl, "body");
             const base = try opt_string(ev, cmd, tbl, "base");
@@ -438,7 +438,7 @@ fn dispatch_pr(
         },
         .close => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .close_pr = .{
                 .number = num_spec.number,
@@ -454,7 +454,7 @@ fn dispatch_pr(
         },
         .reopen => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .reopen_pr = .{
                 .number = num_spec.number,
@@ -470,7 +470,7 @@ fn dispatch_pr(
         },
         .merge => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const method = try opt_merge_method(ev, cmd, tbl);
             const commit_title = try opt_string(ev, cmd, tbl, "commit_title");
             const commit_message = try opt_string(ev, cmd, tbl, "commit_message");
@@ -494,7 +494,7 @@ fn dispatch_pr(
         },
         .diff => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .pr_diff = .{
                 .number = num_spec.number,
@@ -507,7 +507,7 @@ fn dispatch_pr(
         },
         .files => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .pr_files = .{
@@ -527,7 +527,8 @@ fn dispatch_pr(
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const maybe_ref = try opt_string(ev, cmd, tbl, "ref");
-            const has_num = get_field(ev, tbl, "number").kind != .nil;
+            const has_num = get_field(ev, tbl, "number").kind != .nil or
+                get_field(ev, tbl, "pr").kind != .nil;
             if (maybe_ref == null and !has_num) {
                 return fail(
                     ev,
@@ -542,7 +543,7 @@ fn dispatch_pr(
                     ev,
                     cmd,
                     tbl,
-                    null,
+                    "pr",
                     .pr,
                     verb.example(),
                 );
@@ -584,7 +585,7 @@ fn dispatch_pr(
         },
         .comments => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .pr_comments = .{
@@ -608,7 +609,7 @@ fn dispatch_pr(
         },
         .comment => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const body = try req_string(ev, cmd, tbl, "body", verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .comment_pr = .{
@@ -626,7 +627,7 @@ fn dispatch_pr(
         },
         .review_comments => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .pr_review_comments = .{
@@ -644,7 +645,7 @@ fn dispatch_pr(
         },
         .reply => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const comment_id = try req_u64(ev, cmd, tbl, "comment_id", verb.example());
             const body = try req_string(ev, cmd, tbl, "body", verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
@@ -707,7 +708,7 @@ fn dispatch_pr(
         },
         .review => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .pr, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "pr", .pr, verb.example());
             const event_raw = try req_string(ev, cmd, tbl, "event", verb.example());
             const decision = forge.parse_review_decision(event_raw) orelse {
                 const msg = try ev.arena.print(
@@ -858,7 +859,7 @@ fn dispatch_issue(
         },
         .edit => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .issue, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
             const title = try opt_string(ev, cmd, tbl, "title");
             const body = try opt_string(ev, cmd, tbl, "body");
             const state = try opt_patch_state(ev, cmd, tbl);
@@ -886,7 +887,7 @@ fn dispatch_issue(
         },
         .close => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .issue, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
             const state_reason = try opt_state_reason(ev, cmd, tbl);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .close_issue = .{
@@ -904,7 +905,7 @@ fn dispatch_issue(
         },
         .reopen => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .issue, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .reopen_issue = .{
                 .number = num_spec.number,
@@ -920,7 +921,7 @@ fn dispatch_issue(
         },
         .comments => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .issue, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
             const limit = try opt_limit(ev, cmd, tbl, forge.PER_PAGE_DEFAULT);
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .list_issue_comments = .{
@@ -944,7 +945,7 @@ fn dispatch_issue(
         },
         .comment => {
             const tbl = try require_table(ev, cmd, maybe_tbl, verb.example());
-            const num_spec = try parse_item_number_arg(ev, cmd, tbl, null, .issue, verb.example());
+            const num_spec = try parse_item_number_arg(ev, cmd, tbl, "issue", .issue, verb.example());
             const body = try req_string(ev, cmd, tbl, "body", verb.example());
             const repo = try resolve_repo(ev, host, cmd, tbl, num_spec.repo_override);
             const resp = try run_action(ev, host, cmd, repo, .{ .comment_issue = .{
@@ -2570,4 +2571,63 @@ test "forge helpers: allow_write denial, unknown field, and bad enum fail cleanl
     try testing.expectEqual(engine.End.failed, r4);
     try testing.expect(std.mem.find(u8, run.err_buf.items, "invalid method \"yolo\"") != null);
     try testing.expectEqual(@as(u32, 1), mock.calls);
+}
+
+test "forge helpers: pr and issue aliases work across all item-targeted verbs" {
+    var mock: MockFetcher = .{
+        .routes = &.{
+            .{ .method = .GET, .url_suffix = "/repos/acme/widget/pulls/88", .response = .{
+                .status = 200,
+                .body = PR_88_JSON,
+            } },
+            .{ .method = .GET, .url_suffix = "/repos/acme/widget/pulls/88/files?per_page=30", .response = .{
+                .status = 200,
+                .body = "[]",
+            } },
+            .{ .method = .GET, .url_suffix = "/repos/acme/widget/commits/0123456789abcdef0123456789abcdef01234567/check-runs?per_page=30", .response = .{
+                .status = 200,
+                .body = "{\"total_count\":0,\"check_runs\":[]}",
+            } },
+            .{ .method = .POST, .url_suffix = "/repos/acme/widget/issues/88/comments", .response = .{
+                .status = 201,
+                .body = COMMENT_JSON,
+            } },
+            .{ .method = .POST, .url_suffix = "/repos/acme/widget/issues/42/comments", .response = .{
+                .status = 201,
+                .body = COMMENT_JSON,
+            } },
+            .{ .method = .PATCH, .url_suffix = "/repos/acme/widget/issues/42", .response = .{
+                .status = 200,
+                .body = ISSUE_42_JSON,
+            } },
+        },
+    };
+    var dummy: u8 = 0;
+    var run: TestRun = .{
+        .allocator = testing.allocator,
+        .forge_host = .{
+            .allocator = testing.allocator,
+            .fetcher = mock.fetcher(),
+            .repo_override = .{ .owner = "acme", .name = "widget" },
+            .ctx = &dummy,
+        },
+    };
+    defer run.deinit();
+
+    const script =
+        \\local f = pr.files{pr=88}
+        \\assert(f.ok)
+        \\local ck = pr.checks{pr=88}
+        \\assert(ck.ok)
+        \\local pc = pr.comment{pr=88, body="looks good"}
+        \\assert(pc.ok)
+        \\local ic = issue.comment{issue=42, body="on it"}
+        \\assert(ic.ok)
+        \\local cl = issue.close{issue=42}
+        \\assert(cl.ok)
+        \\return "aliases-ok"
+    ;
+    const end = try run.exec(script);
+    try testing.expectEqual(engine.End.done, end);
+    try testing.expectEqualStrings("aliases-ok", run.result_buf.items);
 }

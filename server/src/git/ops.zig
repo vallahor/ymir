@@ -281,9 +281,13 @@ pub const Alias = enum {
     rev,
     ref,
     abort,
+    cwd,
+    path,
+    ff_only,
+    skip,
 
     /// A field that an alias stands for.
-    pub const Field = enum { limit, rev, ref, mode };
+    pub const Field = enum { limit, rev, ref, mode, dir, paths, onto, source };
 
     pub const Target = union(enum) {
         /// The field takes the value of the alias: `n=5` is `limit=5`.
@@ -306,16 +310,42 @@ pub const Alias = enum {
                 .log, .branches, .tags, .stashes, .branch, .tag, .stash => .{ .value = .limit },
                 else => null,
             },
+            .cwd => .{ .value = .dir },
+            .path => switch (verb) {
+                .status,
+                .diff,
+                .log,
+                .add,
+                .commit,
+                .stash,
+                .restore,
+                .reset,
+                .rm,
+                => .{ .value = .paths },
+                else => null,
+            },
             .rev => switch (verb) {
                 .rev_parse, .merge, .reset => .{ .value = .ref },
+                .rebase => .{ .value = .onto },
+                .restore => .{ .value = .source },
                 else => null,
             },
             .ref => switch (verb) {
                 .diff, .log, .show, .blame, .cherry_pick => .{ .value = .rev },
+                .rebase => .{ .value = .onto },
+                .restore => .{ .value = .source },
                 else => null,
             },
             .abort => switch (verb) {
                 .cherry_pick, .merge, .rebase => .mode,
+                else => null,
+            },
+            .ff_only => switch (verb) {
+                .merge => .mode,
+                else => null,
+            },
+            .skip => switch (verb) {
+                .cherry_pick, .rebase => .mode,
                 else => null,
             },
         };
@@ -2727,4 +2757,30 @@ test "git ops: policy classification matches bash git actions and hard locks" {
         .paths = &.{"."},
     });
     try testing.expect(restore_staged_dot.hard_lock == null);
+}
+
+test "git ops: extended Alias maps cwd, path, ff_only, skip, and ref/rev on rebase and restore" {
+    for (std.enums.values(Verb)) |verb| {
+        const t = Alias.cwd.target(verb) orelse return error.TestExpectedEqual;
+        try testing.expectEqual(Alias.Field.dir, t.field());
+    }
+    for ([_]Verb{ .status, .diff, .log, .add, .commit, .stash, .restore, .reset, .rm }) |v| {
+        const t = Alias.path.target(v) orelse return error.TestExpectedEqual;
+        try testing.expectEqual(Alias.Field.paths, t.field());
+    }
+    // show/blame already take singular `path` as a canonical field.
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.path.target(.show));
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.path.target(.blame));
+
+    try testing.expectEqual(Alias.Target.mode, Alias.ff_only.target(.merge).?);
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.ff_only.target(.pull));
+
+    try testing.expectEqual(Alias.Target.mode, Alias.skip.target(.cherry_pick).?);
+    try testing.expectEqual(Alias.Target.mode, Alias.skip.target(.rebase).?);
+    try testing.expectEqual(@as(?Alias.Target, null), Alias.skip.target(.merge));
+
+    try testing.expectEqual(Alias.Field.onto, Alias.ref.target(.rebase).?.field());
+    try testing.expectEqual(Alias.Field.onto, Alias.rev.target(.rebase).?.field());
+    try testing.expectEqual(Alias.Field.source, Alias.ref.target(.restore).?.field());
+    try testing.expectEqual(Alias.Field.source, Alias.rev.target(.restore).?.field());
 }

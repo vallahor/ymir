@@ -67,11 +67,11 @@ pub const Verb = enum {
 pub const KNOWN_SPECIALISTS: []const []const u8 = &.{};
 
 pub const SUBAGENT_FIELDS = [_][]const u8{
-    "role",     "kind",   "name",       "specialist", "task",   "of",
-    "accept",   "checks", "goal",       "since",      "scope",  "audience",
-    "inline",   "step",   "plan",       "brief",      "model",  "effort",
-    "worktree", "group",  "query_skip", "lessons",    "policy", "metadata",
-    "issue",    "pr",     "fix",        "request",
+    "role",     "kind",   "name",       "specialist", "task",    "of",
+    "accept",   "checks", "goal",       "since",      "scope",   "audience",
+    "inline",   "step",   "plan",       "brief",      "model",   "effort",
+    "worktree", "group",  "query_skip", "query",      "lessons", "policy",
+    "metadata", "issue",  "pr",         "fix",        "request", "strategy",
 };
 
 const COMMON_PROPS =
@@ -86,6 +86,7 @@ const COMMON_PROPS =
     "\"worktree\":{\"type\":\"boolean\"}," ++
     "\"group\":{\"type\":\"string\"}," ++
     "\"query_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
+    "\"query\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}," ++
     "\"accept\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
     "\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
     "\"goal\":{\"type\":\"string\"}," ++
@@ -103,7 +104,9 @@ const COMMON_PROPS =
     "\"pr\":{\"description\":\"GitHub pull request ref (#N, owner/repo#N, or URL)\"," ++
     "\"type\":[\"string\",\"integer\"]}," ++
     "\"fix\":{\"description\":\"GitHub PR or issue ref to fix (#N, owner/repo#N, or URL)\"," ++
-    "\"type\":[\"string\",\"integer\"]}";
+    "\"type\":[\"string\",\"integer\"]}," ++
+    "\"request\":{\"type\":\"integer\"}," ++
+    "\"strategy\":{\"type\":\"string\"}";
 
 pub const SINGLE_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"role\",\"task\"],\"properties\":{" ++
@@ -736,10 +739,18 @@ pub fn decode_agent_summarize(
     }
     const obj = &parsed.object;
 
-    const of_val = obj.get("of") orelse return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+    const of_val = obj.get("of") orelse obj.get("scope") orelse
+        return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
     if (of_val != .string) return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
     const scope = SummarizeScope.parse(std.mem.trim(u8, of_val.string, " \t\r\n")) catch
         return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+    if (obj.get("of") != null and obj.get("scope") != null) {
+        const s_val = obj.get("scope").?;
+        if (s_val != .string) return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+        const scope_alias = SummarizeScope.parse(std.mem.trim(u8, s_val.string, " \t\r\n")) catch
+            return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+        if (scope_alias != scope) return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+    }
 
     var audience: SummarizeAudience = .agent;
     if (obj.get("audience")) |aud_val| {
@@ -1376,6 +1387,41 @@ test "S7 C8: native subagent kind=integrate starts without of= and preserves kin
                 "Form: subagent.code{task, accept, query|query_skip}.",
             msg,
         ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "subagent: SUBAGENT_FIELDS and COMMON_PROPS include query, request, strategy and summarize accepts scope" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "query", "request", "strategy" }) |field| {
+        var found = false;
+        for (SUBAGENT_FIELDS) |f| {
+            if (std.mem.eql(u8, f, field)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+        const needle = try arena.print("\"{s}\":", .{field});
+        try testing.expect(std.mem.indexOf(u8, SINGLE_SCHEMA, needle) != null);
+    }
+
+    // decode_agent_summarize accepts `scope` as alias for `of`.
+    switch (try decode_agent_summarize(arena, "{\"scope\":\"session\",\"audience\":\"user\"}")) {
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"scope\":\"session\"") != null);
+            try testing.expect(std.mem.indexOf(u8, dec.payload_json, "\"audience\":\"user\"") != null);
+        },
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // Conflicting `of` and `scope` is refused.
+    switch (try decode_agent_summarize(arena, "{\"of\":\"session\",\"scope\":\"project\"}")) {
+        .refused => {},
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }
