@@ -48,6 +48,7 @@ const Status = @import("../subagent/status.zig");
 const limits_module = @import("../subagent/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../subagent/housekeeping.zig");
+const Guide = @import("../agent/guide.zig");
 const lane_report_module = @import("../subagent/lane_report.zig");
 const subagent_query = @import("../subagent/query.zig");
 const query_session = @import("query_session.zig");
@@ -444,6 +445,191 @@ fn helper_call(
     return owner_helper_call(context, arena, helper, args_json, stop, null);
 }
 
+pub const WorkflowTier = enum {
+    project_lua,
+    user_lua,
+    native,
+};
+
+pub const CoordRefusalKind = enum {
+    role_gate,
+    live_children,
+    no_checks,
+    bad_value,
+    missing_field,
+    not_found,
+    policy,
+    other,
+};
+
+pub const AutofillField = enum {
+    verb,
+    checks,
+    cause,
+    answer,
+    doc_path,
+    verdict,
+    cursor,
+};
+
+fn telemetry_run_id(coordination: *const Coordination) []const u8 {
+    const caller = coordination.coordinator.caller;
+    return if (caller.id.len > 0) caller.id else caller.session;
+}
+
+fn record_event(
+    coordination: *Coordination,
+    kind: db_module.EventKind,
+    text: []const u8,
+) void {
+    const run_id = coordination.telemetry_run_id();
+    db_module.event_add(
+        coordination.db,
+        coordination.clock.wall_ms(),
+        run_id,
+        kind,
+        text,
+    ) catch |err| std.log.warn(
+        "coordination: {s} event for {s} was not written: {t}",
+        .{ @tagName(kind), run_id, err },
+    );
+}
+
+pub fn record_route_guide(coordination: *Coordination, kind: Guide.Kind) void {
+    var buf: [96]u8 = undefined;
+    const text = std.fmt.bufPrint(
+        &buf,
+        "{{\"kind\":\"{s}\"}}",
+        .{@tagName(kind)},
+    ) catch return;
+    coordination.record_event(.route_guide_fired, text);
+}
+
+fn record_workflow_resolved(
+    coordination: *Coordination,
+    arena: Allocator,
+    tier: WorkflowTier,
+    workflow_name: []const u8,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tier = @tagName(tier),
+        .workflow = workflow_name,
+    }, .{}) catch return;
+    coordination.record_event(.workflow_resolved, text);
+}
+
+fn record_coord_refusal(
+    coordination: *Coordination,
+    arena: Allocator,
+    tool: []const u8,
+    kind: CoordRefusalKind,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = tool,
+        .kind = @tagName(kind),
+    }, .{}) catch return;
+    coordination.record_event(.coord_refusal, text);
+}
+
+fn record_autofill_applied(
+    coordination: *Coordination,
+    arena: Allocator,
+    tool: []const u8,
+    fields: std.EnumSet(AutofillField),
+) void {
+    if (fields.count() == 0) return;
+    var names: [std.enums.values(AutofillField).len][]const u8 = undefined;
+    var count: usize = 0;
+    for (std.enums.values(AutofillField)) |field| {
+        if (fields.contains(field)) {
+            names[count] = @tagName(field);
+            count += 1;
+        }
+    }
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = tool,
+        .fields = names[0..count],
+    }, .{}) catch return;
+    coordination.record_event(.autofill_applied, text);
+}
+
+fn record_status_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    target_id: []const u8,
+) void {
+    const text = std.json.Stringify.valueAlloc(arena, .{
+        .tool = "subagent.status",
+        .target = target_id,
+    }, .{}) catch return;
+    coordination.record_event(.status, text);
+}
+
+fn classify_refusal_kind(text: []const u8) CoordRefusalKind {
+    if (std.ascii.findIgnoreCase(text, "still run") != null) return .live_children;
+    if (std.ascii.findIgnoreCase(text, "checks") != null) return .no_checks;
+    if (std.ascii.findIgnoreCase(text, "not found") != null or
+        std.ascii.findIgnoreCase(text, "no subagent") != null or
+        std.ascii.findIgnoreCase(text, "no open inline stage") != null)
+    {
+        return .not_found;
+    }
+    if (std.ascii.findIgnoreCase(text, "policy") != null or
+        std.ascii.findIgnoreCase(text, "denied") != null)
+    {
+        return .policy;
+    }
+    if (std.ascii.findIgnoreCase(text, "only ") != null or
+        std.ascii.findIgnoreCase(text, "may not") != null or
+        std.ascii.findIgnoreCase(text, "cannot ") != null)
+    {
+        return .role_gate;
+    }
+    if (std.ascii.findIgnoreCase(text, "required") != null or
+        std.ascii.findIgnoreCase(text, "needs ") != null or
+        std.ascii.findIgnoreCase(text, "missing") != null)
+    {
+        return .missing_field;
+    }
+    if (std.ascii.findIgnoreCase(text, "invalid") != null or
+        std.ascii.findIgnoreCase(text, "must be") != null or
+        std.ascii.findIgnoreCase(text, "not one of") != null)
+    {
+        return .bad_value;
+    }
+    return .other;
+}
+
+fn workflow_tool_name(args_json: []const u8) []const u8 {
+    var buf: [256]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    const parsed = std.json.parseFromSliceLeaky(
+        struct { action: []const u8 = "" },
+        fba.allocator(),
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return "workflow";
+    const action = std.meta.stringToEnum(WorkflowAction, parsed.action) orelse return "workflow";
+    return switch (action) {
+        .start => "workflow.start",
+        .run => "workflow.run",
+        .@"resume" => "workflow.resume",
+        .patch => "workflow.patch",
+    };
+}
+
+fn subagent_manage_tool_name(helper: helpers_module.Helper) []const u8 {
+    return switch (helper) {
+        .subagent_list => "subagent.list",
+        .subagent_status => "subagent.status",
+        .subagent_cancel => "subagent.cancel",
+        .subagent_wait => "subagent.wait",
+        .subagent_handoff => "subagent.handoff",
+        .subagent_cleanup => "subagent.cleanup",
+        else => "subagent",
+    };
+}
+
 fn owner_helper_call(
     context: *anyopaque,
     arena: Allocator,
@@ -467,14 +653,22 @@ fn owner_helper_call(
         .subagent_handoff,
         .subagent_cleanup,
         => manage: {
+            const tool_name = subagent_manage_tool_name(helper);
             coordination.coordinator.may_call(arena, .subagent_manage) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.Refused => break :manage .{
-                    .text = coordination.coordinator.last_refusal,
-                    .failed = true,
+                error.Refused => {
+                    coordination.record_coord_refusal(
+                        arena,
+                        tool_name,
+                        classify_refusal_kind(coordination.coordinator.last_refusal),
+                    );
+                    break :manage .{
+                        .text = coordination.coordinator.last_refusal,
+                        .failed = true,
+                    };
                 },
             };
-            break :manage switch (helper) {
+            const manage_res = try switch (helper) {
                 .subagent_list => coordination.subagent_facts(
                     arena,
                     .subagent_list,
@@ -488,6 +682,14 @@ fn owner_helper_call(
                 .subagent_cleanup => coordination.subagent_cleanup(arena, args_json),
                 else => unreachable,
             };
+            if (manage_res.failed) {
+                coordination.record_coord_refusal(
+                    arena,
+                    tool_name,
+                    classify_refusal_kind(manage_res.text),
+                );
+            }
+            break :manage manage_res;
         },
         .decision => coordination.plan_action(arena, helper, args_json),
         .plan => coordination.plan(arena, args_json),
@@ -1750,7 +1952,14 @@ fn subagent(
     }
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .subagent, forwarded);
-    if (result.failed) return result;
+    if (result.failed) {
+        coordination.record_coord_refusal(
+            arena,
+            "subagent",
+            classify_refusal_kind(result.text),
+        );
+        return result;
+    }
     const receipt = if (strategy_line.len > 0)
         try arena.print("{s}\n{s}", .{ strategy_line, result.text })
     else
@@ -1825,7 +2034,26 @@ fn agent_call(
     defer coordination.coordinator.stop = before;
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .agent, forwarded);
-    if (result.failed) return result;
+    if (result.failed) {
+        const is_orch = blk_orch: {
+            const pv = parsed_opt orelse break :blk_orch false;
+            if (pv != .object) break :blk_orch false;
+            const act_s = if (pv.object.get("action")) |v| switch (v) {
+                .string => |s| s,
+                else => "",
+            } else "";
+            const act = subagent_module.AgentAction.parse(act_s) catch null;
+            break :blk_orch act == .orchestrator;
+        };
+        if (is_orch) {
+            coordination.record_coord_refusal(
+                arena,
+                "agent.orchestrator",
+                classify_refusal_kind(result.text),
+            );
+        }
+        return result;
+    }
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{
         .started = .{ .run = started.run, .text = result.text },
@@ -4903,23 +5131,33 @@ fn subagent_status(
         .{},
     );
     if (args.activity) {
-        return coordination.read_status_look(arena, .activity, .{
+        const act_res = coordination.read_status_look(arena, .activity, .{
             .id = args.id,
             .minutes = args.minutes,
         }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => .{ .text = "subagent.status: project.db cannot be opened", .failed = true },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = "subagent.status: project.db cannot be opened",
+                .failed = true,
+            },
         };
+        if (!act_res.failed) coordination.record_status_call(arena, args.id);
+        return act_res;
     }
     if (args.brief) {
         if (args.id.len == 0) return refused(arena, "subagent.status: brief=true requires id", .{});
-        return coordination.read_status_look(arena, .brief, .{
+        const brief_res = coordination.read_status_look(arena, .brief, .{
             .id = args.id,
             .minutes = 0,
         }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => .{ .text = "subagent.status: project.db cannot be opened", .failed = true },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = "subagent.status: project.db cannot be opened",
+                .failed = true,
+            },
         };
+        if (!brief_res.failed) coordination.record_status_call(arena, args.id);
+        return brief_res;
     }
     if (args.id.len == 0) return refused(
         arena,
@@ -4944,6 +5182,7 @@ fn subagent_status(
         (if (run.state == .sleeping and run.wait_kind == .paused) run.pause_cause else null)
     else
         null;
+    coordination.record_status_call(arena, found.id);
     return with_text(arena, .{ .text = shown.text }, .{ .status = .{
         .text = shown.text,
         .pause_cause = pause_cause,
@@ -6053,6 +6292,7 @@ const ValidatedReport = union(enum) {
         note: []const u8,
         at_ms: i64,
         data: []const u8,
+        autofilled: std.EnumSet(AutofillField) = .{},
     },
     refused: catalog_module.Result,
 };
@@ -6251,6 +6491,7 @@ fn validate_and_build_report(
             };
         }
     }
+    var autofilled: std.EnumSet(AutofillField) = .{};
     if (args.checks == null and recorded.ran.len > 0 and
         task_kind != .eval and task_kind != .summarize)
     {
@@ -6279,6 +6520,7 @@ fn validate_and_build_report(
                 .origin = .recorded,
             });
         }
+        if (checks.items.len > 0) autofilled.insert(.checks);
     }
     call_values.checks = checks.items;
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
@@ -6518,6 +6760,7 @@ fn validate_and_build_report(
         .kind = @tagName(task_kind),
         .result = typed_result,
     }, .{ .emit_null_optional_fields = false });
+    autofilled.setUnion(built.autofilled);
     return .{ .ok = .{
         .status = status,
         .summary = summary,
@@ -6528,6 +6771,7 @@ fn validate_and_build_report(
         .note = built.note,
         .at_ms = at_ms,
         .data = data,
+        .autofilled = autofilled,
     } };
 }
 
@@ -6536,6 +6780,20 @@ fn validate_and_build_report(
 /// A pass needs checks, each with exit 0, unless the checkout has no commit since the
 /// base and no uncommitted file. The git facts of the checkout go with the result.
 fn done(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const res = try coordination.done_inner(arena, helper, args_json, stop);
+    if (res.failed) {
+        coordination.record_coord_refusal(arena, "done", classify_refusal_kind(res.text));
+    }
+    return res;
+}
+
+fn done_inner(
     coordination: *Coordination,
     arena: Allocator,
     helper: helpers_module.Helper,
@@ -6632,6 +6890,7 @@ fn done(
             .{ row.step, me, err },
         );
     };
+    coordination.record_autofill_applied(arena, "done", built.autofilled);
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
@@ -6674,6 +6933,19 @@ fn close_own_step(
 /// deliver{verb, result?, status, summary?, checks?}: a main or oracle session ends an inline
 /// stage, validates with the shared done{} validator, and records the row in `run_result`.
 fn deliver(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const res = try coordination.deliver_inner(arena, args_json, stop);
+    if (res.failed) {
+        coordination.record_coord_refusal(arena, "deliver", classify_refusal_kind(res.text));
+    }
+    return res;
+}
+
+fn deliver_inner(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
@@ -6808,6 +7080,9 @@ fn deliver(
             .{ caller.id, err },
         ),
     };
+    var deliver_filled = built.autofilled;
+    if (verb_word.len == 0) deliver_filled.insert(.verb);
+    coordination.record_autofill_applied(arena, "deliver", deliver_filled);
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
@@ -7212,7 +7487,11 @@ fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allo
 }
 
 const BuiltResult = union(enum) {
-    ok: struct { result: result_module.Result, note: []const u8 = "" },
+    ok: struct {
+        result: result_module.Result,
+        note: []const u8 = "",
+        autofilled: std.EnumSet(AutofillField) = .{},
+    },
     why: []const u8,
 };
 
@@ -7259,6 +7538,7 @@ fn build_typed_result(
         },
     };
     var note: []const u8 = "";
+    var autofilled: std.EnumSet(AutofillField) = .{};
     const typed: result_module.Result = switch (kind) {
         .code => .{ .code = .{
             .commit = commit,
@@ -7289,7 +7569,11 @@ fn build_typed_result(
             .cause = try clip(arena, blk_cause: {
                 const raw = std.mem.trim(u8, args.cause, " \t\r\n");
                 if (raw.len > 0) break :blk_cause raw;
-                break :blk_cause if (verb == .report) call_values.summary else "";
+                if (verb == .report and call_values.summary.len > 0) {
+                    autofilled.insert(.cause);
+                    break :blk_cause call_values.summary;
+                }
+                break :blk_cause "";
             }),
         } },
         .investigate => blk: {
@@ -7333,7 +7617,11 @@ fn build_typed_result(
                 .answer = try clip(arena, blk_ans: {
                     const raw = std.mem.trim(u8, args.answer, " \t\r\n");
                     if (raw.len > 0) break :blk_ans raw;
-                    break :blk_ans if (verb == .report) call_values.summary else "";
+                    if (verb == .report and call_values.summary.len > 0) {
+                        autofilled.insert(.answer);
+                        break :blk_ans call_values.summary;
+                    }
+                    break :blk_ans "";
                 }),
                 .open_questions = open_q,
             } };
@@ -7391,7 +7679,10 @@ fn build_typed_result(
                                 md_count += 1;
                             }
                         }
-                        if (md_count == 1) break :blk_doc md;
+                        if (md_count == 1) {
+                            autofilled.insert(.doc_path);
+                            break :blk_doc md;
+                        }
                     }
                     break :blk_doc "";
                 }),
@@ -7446,6 +7737,7 @@ fn build_typed_result(
                 };
             }
             const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
+            if (given_word.len == 0 and verdict != null) autofilled.insert(.verdict);
             if (given_word.len > 0) {
                 const parsed = result_module.Verdict.parse(given_word) catch {
                     const detail = try arena.print(
@@ -7632,12 +7924,14 @@ fn build_typed_result(
             };
             const sum_facts = parse_summarize_facts(arena, summarize_facts_json);
             const given_cursor = std.mem.trim(u8, args.cursor, " \t\r\n");
-            const cursor = if (given_cursor.len > 0)
-                given_cursor
-            else if (sum_facts) |f|
-                f.cursor
-            else
-                "";
+            const cursor = blk_cur: {
+                if (given_cursor.len > 0) break :blk_cur given_cursor;
+                if (sum_facts) |f| {
+                    if (f.cursor.len > 0) autofilled.insert(.cursor);
+                    break :blk_cur f.cursor;
+                }
+                break :blk_cur "";
+            };
             break :blk .{ .summarize = .{
                 .doing = try clip(arena, std.mem.trim(u8, args.doing, " \t\r\n")),
                 .done_since = done_since_items,
@@ -7680,7 +7974,7 @@ fn build_typed_result(
             return .{ .why = why };
         }
     }
-    return .{ .ok = .{ .result = typed, .note = note } };
+    return .{ .ok = .{ .result = typed, .note = note, .autofilled = autofilled } };
 }
 
 fn parse_summarize_facts(
@@ -13226,6 +13520,22 @@ pub fn workflow_call(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
+    const res = try coordination.workflow_call_inner(arena, args_json);
+    if (res.failed) {
+        coordination.record_coord_refusal(
+            arena,
+            workflow_tool_name(args_json),
+            classify_refusal_kind(res.text),
+        );
+    }
+    return res;
+}
+
+fn workflow_call_inner(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
     coordination.coordinator.may_call(arena, .workflow) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Refused => return .{ .text = coordination.coordinator.last_refusal, .failed = true },
@@ -13427,6 +13737,11 @@ pub fn workflow_call(
                                 wf_code = loaded.code;
                                 wf_path = loaded.path;
                                 resolved_lua = true;
+                                coordination.record_workflow_resolved(
+                                    arena,
+                                    .project_lua,
+                                    name_val.string,
+                                );
                             },
                         }
                     },
@@ -13450,6 +13765,11 @@ pub fn workflow_call(
                             wf_code = loaded.code;
                             wf_path = loaded.path;
                             resolved_lua = true;
+                            coordination.record_workflow_resolved(
+                                arena,
+                                .user_lua,
+                                name_val.string,
+                            );
                         },
                     }
                 }
@@ -13458,6 +13778,11 @@ pub fn workflow_call(
                 if (!resolved_lua) {
                     if (workflow_native.NativeWorkflow.parse(name_val.string)) |parsed_native| {
                         native_wf = parsed_native;
+                        coordination.record_workflow_resolved(
+                            arena,
+                            .native,
+                            name_val.string,
+                        );
                     } else {
                         const available = try project_workflows.list_workflows(
                             arena,
@@ -14046,6 +14371,9 @@ fn deliver_workflow_stage(
         .text = if (reply.@"error".len > 0) reply.@"error" else "deliver{} refused",
         .failed = true,
     };
+    var wf_filled = built.autofilled;
+    if (verb_word.len == 0) wf_filled.insert(.verb);
+    coordination.record_autofill_applied(arena, "deliver", wf_filled);
     const state = reply.inline_state orelse return .{
         .text = try arena.print("Delivered the stage of {s}.", .{workflow_id}),
     };
@@ -27376,6 +27704,222 @@ test "S8 C12: done with live children refuses all statuses and succeeds once ter
     host.stop.store(true, .release);
     host_thread.join();
     joined = true;
+}
+
+test "runner coordination: telemetry events write and query via query{from=events}" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    {
+        var f = try tmp.dir.createFile(io, "ws/.ymir/workflows/proj_wf.lua", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "return { ok = true }\n");
+    }
+    {
+        var f = try tmp.dir.createFile(io, "home/.ymir/workflows/user_wf.lua", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "return { ok = true }\n");
+    }
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ws = try std.fs.path.join(arena, &.{ base, "ws" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    _ = try evidence_git(arena, ws, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, ws, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, ws, &.{ "config", "user.name", "Test" });
+    _ = try evidence_git(arena, ws, &.{ "add", ".ymir/workflows/proj_wf.lua" });
+    _ = try evidence_git(arena, ws, &.{ "commit", "-q", "-m", "init" });
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .home = home,
+        .caller = .{
+            .id = "sup:s_tel",
+            .session = "s_tel",
+            .cwd = ws,
+            .role = .main,
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coord.deinit();
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    // 1. route_guide_fired via RouteState callback hook.
+    const RouteHook = struct {
+        fn on_guide(ctx: ?*anyopaque, kind: Guide.Kind) void {
+            const c: *Coordination = @ptrCast(@alignCast(ctx.?));
+            c.record_route_guide(kind);
+        }
+    };
+    const native_route: @import("../agent/agent.zig").RouteState = .{
+        .context = &coord,
+        .on_route_guide_fn = RouteHook.on_guide,
+    };
+    var guide = Guide.init(gpa);
+    defer guide.deinit();
+    try testing.expect(guide.pick(.route_loose));
+    try testing.expectEqual(@as(?Guide.Kind, .route_loose), guide.last_route_kind);
+    native_route.on_route_guide(guide.last_route_kind.?);
+
+    // 2. workflow_resolved across all 3 tiers (project_lua, user_lua, native).
+    const wf_proj = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"proj_wf\"}",
+    );
+    try testing.expect(!wf_proj.failed);
+    const wf_user = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"user_wf\"}",
+    );
+    try testing.expect(!wf_user.failed);
+    const wf_nat = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"lane\",\"args\":{\"task\":\"check\"}}",
+    );
+    try testing.expect(!wf_nat.failed);
+
+    // 3. coord_refusal across done, deliver, workflow.start, subagent.status, agent.orchestrator.
+    const ref_done = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"x\"}",
+        &stop,
+    );
+    try testing.expect(ref_done.failed);
+    const ref_deliv = try Coordination.helper_call(
+        &coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"x\"}",
+        &stop,
+    );
+    try testing.expect(ref_deliv.failed);
+    const ref_wf = try coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"nonexistent_wf\"}",
+    );
+    try testing.expect(ref_wf.failed);
+    const ref_status = try Coordination.helper_call(
+        &coord,
+        arena,
+        .subagent_status,
+        "{}",
+        &stop,
+    );
+    try testing.expect(ref_status.failed);
+    const ref_orch = try Coordination.helper_call(
+        &coord,
+        arena,
+        .agent,
+        "{\"action\":\"orchestrator\"}",
+        &stop,
+    );
+    try testing.expect(ref_orch.failed);
+
+    // 4. autofill_applied via deliver{} inferring verb from an open inline stage.
+    const h = coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+    const deliv_ok = try Coordination.helper_call(
+        &coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"found root cause\"," ++
+            "\"result\":{\"answer\":\"root cause confirmed\"}}",
+        &stop,
+    );
+    try testing.expect(!deliv_ok.failed);
+
+    // 5. Query all 4 new EventKind rows through query{from="events"}.
+    const q_route = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"route_guide_fired\"}}",
+        &stop,
+    );
+    try testing.expect(!q_route.failed);
+    try testing.expect(std.mem.find(u8, q_route.details_json, "route_loose") != null);
+
+    const q_wf = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"workflow_resolved\"}}",
+        &stop,
+    );
+    try testing.expect(!q_wf.failed);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "project_lua") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "user_lua") != null);
+    try testing.expect(std.mem.find(u8, q_wf.details_json, "native") != null);
+
+    const q_ref = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"coord_refusal\"}}",
+        &stop,
+    );
+    try testing.expect(!q_ref.failed);
+    try testing.expect(std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"done\\\"") != null);
+    try testing.expect(std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"deliver\\\"") != null);
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.start\\\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"subagent.status\\\"") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"agent.orchestrator\\\"") != null,
+    );
+
+    const q_auto = try Coordination.helper_call(
+        &coord,
+        arena,
+        .query,
+        "{\"from\":\"events\",\"where\":{\"kind\":\"autofill_applied\"}}",
+        &stop,
+    );
+    try testing.expect(!q_auto.failed);
+    try testing.expect(std.mem.find(u8, q_auto.details_json, "deliver") != null);
+    try testing.expect(std.mem.find(u8, q_auto.details_json, "verb") != null);
 }
 
 test {

@@ -52,6 +52,8 @@ rw_files: std.ArrayList([]u8) = .empty,
 phase: phase_module.State,
 /// Per-session state for route guide hints.
 route: route_module.RouteState = .{},
+/// Most recent route guide hint kind fired during the last `turn`/`hint` call; null if none.
+last_route_kind: ?Kind = null,
 /// The tree after the last batch: a change no edit explains is a change a command made.
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
@@ -122,6 +124,22 @@ pub const Kind = enum {
     route_review,
     /// A cleanup was refused with CleanupRefusal.not_merged_not_saved.
     route_cleanup,
+
+    pub fn is_route(kind: Kind) bool {
+        return switch (kind) {
+            .route_loose,
+            .route_inline,
+            .route_result,
+            .route_children,
+            .route_refused,
+            .route_status,
+            .route_clone,
+            .route_review,
+            .route_cleanup,
+            => true,
+            else => false,
+        };
+    }
 };
 
 pub const GUIDE_HINT_MAX: u8 = 2;
@@ -304,6 +322,7 @@ pub fn pick(guide: *Guide, kind: Kind) bool {
     };
     if (guide.fired.get(kind) >= limit) return false;
     guide.fired.set(kind, guide.fired.get(kind) + 1);
+    if (kind.is_route()) guide.last_route_kind = kind;
     return true;
 }
 
@@ -352,6 +371,7 @@ pub fn turn(
     calls: []const Call,
     explored: bool,
 ) error{OutOfMemory}![]const u8 {
+    guide.last_route_kind = null;
     const state = &guide.phase;
     try state.read_done(arena, context.answer);
     var ops = try guide.ops_of(arena, context, calls);
@@ -578,6 +598,7 @@ pub fn hint(
     explored: bool,
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
+    guide.last_route_kind = null;
     for (calls) |call| try guide.track(context, call);
     const route = try route_module.evaluate(guide, arena, context, calls);
     if (route.len > 0) {

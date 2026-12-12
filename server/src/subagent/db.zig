@@ -187,6 +187,10 @@ pub const EventKind = enum {
     failed,
     cancelled,
     died,
+    route_guide_fired,
+    workflow_resolved,
+    coord_refusal,
+    autofill_applied,
 };
 
 /// Writes one `event` row of run `run`.

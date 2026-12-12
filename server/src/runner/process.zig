@@ -3655,7 +3655,13 @@ pub const RouteStateSource = struct {
         return .{
             .context = source,
             .snapshot_fn = snapshot_cb,
+            .on_route_guide_fn = on_route_guide_cb,
         };
+    }
+
+    fn on_route_guide_cb(context: ?*anyopaque, kind: Guide.Kind) void {
+        const source: *RouteStateSource = @ptrCast(@alignCast(context.?));
+        source.coordination.record_route_guide(kind);
     }
 
     fn snapshot_cb(

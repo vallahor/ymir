@@ -1163,6 +1163,16 @@ fn gate_start(scheduler: *Scheduler, gated: *Run) Error!void {
         scheduler.refused_len = @intCast(text.len);
         return error.LimitRefused;
     }
+    if (gated.workflow_id.len == 0 and gated.parent.len > 0) {
+        if (scheduler.actor.find(gated.parent)) |parent_idx| {
+            const parent = scheduler.actor.get(parent_idx);
+            const inherited = if (parent.role == .workflow)
+                parent.id
+            else
+                parent.workflow_id;
+            if (inherited.len > 0) try gated.set(scheduler.gpa, "workflow_id", inherited);
+        }
+    }
     if (gated.role == .workflow and gated.workflow_name.len > 0) {
         if (try scheduler.has_live_workflow_name(gated.workflow_name)) {
             const text = std.mem.print(

@@ -4287,3 +4287,174 @@ test "backend_integration: session/stats and stats.updated expose tree_cost" {
     try testing.expectApproxEqAbs(@as(f64, 1.06), tc2.total, 1e-9);
     try testing.expectEqual(@as(i64, 0), tc2.unknown);
 }
+
+test "backend_integration: antigravity turn holds completion until usage flush completes without double-counting non-ACP" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const GateRecorder = struct {
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        entered: bool = false,
+        release: bool = false,
+        calls: u32 = 0,
+
+        fn record_cb(ctx: *anyopaque, _: usage_ledger.CallEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.entered = true;
+            self.calls += 1;
+            self.cond.broadcast(self.io);
+            while (!self.release) {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+        }
+
+        fn wait_entered(self: *@This()) void {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            while (!self.entered) {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+        }
+
+        fn unblock(self: *@This()) void {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.release = true;
+            self.cond.broadcast(self.io);
+        }
+
+        fn recorder(self: *@This()) usage_ledger.UsageRecorder {
+            return .{ .context = self, .record_fn = record_cb };
+        }
+    };
+
+    // Part A: Antigravity ACP turn completing on a background thread while usage_recorder blocks.
+    {
+        var clock_state: FakeClock = .{ .wall = 1_800_000_200_000, .monotonic = 10_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+        var gate: GateRecorder = .{ .io = io };
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .antigravity,
+            .cwd = "/workspace",
+            .session_id = "sess-agy-race",
+            .default_model = "antigravity/gemini-4-neon",
+            .usage_recorder = gate.recorder(),
+            .usage_run_id = "yw_agy_race",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+
+        try driver.open();
+        try driver.feed_line(
+            \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-race\"," ++
+                "\"models\":{\"currentModelId\":\"antigravity/gemini-4-neon\"}}}",
+        );
+        // Acknowledge `session/set_model` (id=3) sent because currentModelId differed from bare.
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}");
+        try driver.agent().prompt(.{ .text = "check turns" });
+
+        const Feeder = struct {
+            driver: *BackendDriver,
+            fn run(self: *@This()) void {
+                self.driver.feed_line(
+                    "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"," ++
+                        "\"usage\":{\"inputTokens\":1500,\"outputTokens\":80}}}",
+                ) catch {};
+            }
+        };
+        var feeder: Feeder = .{ .driver = &driver };
+        const thread = try std.Thread.spawn(.{}, Feeder.run, .{&feeder});
+        gate.wait_entered();
+
+        // While usage flush is in flight, vt_next must NOT deliver `.done` prematurely.
+        const mid = driver.agent().next() orelse return error.ExpectedPending;
+        try testing.expect(mid == .pending);
+
+        gate.unblock();
+        thread.join();
+
+        // Once usage flush completes, `.done` arrives and calls/turns count is 1 (never 0).
+        var saw_done = false;
+        var steps: u32 = 0;
+        while (steps < 16) : (steps += 1) {
+            const out = driver.agent().next() orelse break;
+            if (out == .done) {
+                saw_done = true;
+                break;
+            }
+        }
+        try testing.expect(saw_done);
+        const st = driver.agent().stats();
+        const total_calls = st.reported + st.estimates + st.unknown;
+        try testing.expectEqual(@as(i64, 1), total_calls);
+        try testing.expectEqual(@as(u32, 1), gate.calls);
+    }
+
+    // Part B: Non-ACP (Claude Code stream_json) keeps exact single call count with no double count.
+    {
+        var clock_state: FakeClock = .{ .wall = 1_800_000_300_000, .monotonic = 20_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .@"claude-code",
+            .cwd = "/workspace",
+            .session_id = "sess-cc-nodup",
+            .default_model = "claude-code/claude-sonnet-4-6",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+
+        try driver.open();
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cc-nodup\"," ++
+                "\"model\":\"claude-sonnet-5-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+                "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+        );
+        try driver.agent().prompt(.{ .text = "hello" });
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"," ++
+                "\"message\":{\"model\":\"claude-sonnet-5-5\",\"role\":\"assistant\"," ++
+                "\"content\":[],\"usage\":{\"input_tokens\":500,\"output_tokens\":10}}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\"," ++
+                "\"model\":\"claude-sonnet-5-5\"," ++
+                "\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]," ++
+                "\"usage\":{\"input_tokens\":500,\"output_tokens\":10}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"end_turn\"}," ++
+                "\"usage\":{\"input_tokens\":500,\"output_tokens\":50}}}",
+        );
+        try driver.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}");
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"stop_reason\":\"end_turn\",\"total_cost_usd\":0.01," ++
+                "\"usage\":{\"input_tokens\":500,\"output_tokens\":50}}",
+        );
+        var saw_done = false;
+        var steps: u32 = 0;
+        while (steps < 16) : (steps += 1) {
+            const out = driver.agent().next() orelse break;
+            if (out == .done) {
+                saw_done = true;
+                break;
+            }
+        }
+        try testing.expect(saw_done);
+        const st = driver.agent().stats();
+        const total_calls = st.reported + st.estimates + st.unknown;
+        try testing.expectEqual(@as(i64, 1), total_calls);
+    }
+}

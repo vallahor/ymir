@@ -107,6 +107,10 @@ pub const RouteState = struct {
         arena: Allocator,
         calls: []const Guide.Call,
     ) Allocator.Error!Guide.RouteContext = null,
+    on_route_guide_fn: ?*const fn (
+        context: ?*anyopaque,
+        kind: Guide.Kind,
+    ) void = null,
 
     pub const none: RouteState = .{};
 
@@ -117,6 +121,11 @@ pub const RouteState = struct {
     ) Allocator.Error!Guide.RouteContext {
         const read_fn = self.snapshot_fn orelse return .{};
         return read_fn(self.context, arena, calls);
+    }
+
+    pub fn on_route_guide(self: RouteState, kind: Guide.Kind) void {
+        const cb = self.on_route_guide_fn orelse return;
+        cb(self.context, kind);
     }
 };
 
@@ -4027,6 +4036,9 @@ fn prepare_finished_batch(
         guide_calls[0..count_calls],
         explored,
     );
+    if (native.guide.last_route_kind) |route_kind| {
+        native.route_state.on_route_guide(route_kind);
+    }
     native.effort.after(native.guide.outcome);
     var note_calls: [CALLS_MAX]notes_module.Call = undefined;
     for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{

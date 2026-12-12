@@ -617,6 +617,10 @@ recorded_cost: f64 = 0,
 recorded_in_turn_calls: u64 = 0,
 /// Queued usage items drained and executed (ledger + pricer) outside `mu`.
 pending_usage: std.ArrayList(PendingUsage) = .empty,
+/// Number of threads currently executing `flush_pending_usage` outside `mu`.
+usage_flush_in_flight: u32 = 0,
+/// Signaled under `mu` when `usage_flush_in_flight` drops to zero.
+usage_flush_cond: std.Io.Condition = .init,
 /// True once the active prompt has counted a token-bearing usage update.
 turn_usage_reported: bool = false,
 
@@ -1246,6 +1250,7 @@ fn vt_next(context: *anyopaque) ?Output {
     _ = self.poll_subagent_steers() catch |err| {
         std.log.warn("backend_driver: poll steers failed: {t}", .{err});
     };
+    self.flush_pending_usage();
 
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
@@ -1259,10 +1264,19 @@ fn vt_next(context: *anyopaque) ?Output {
         self.current_output = null;
     }
     if (self.outputs.items.len > 0) {
+        const is_terminal = switch (self.outputs.items[0].output) {
+            .done, .ended, .failure => true,
+            else => false,
+        };
+        if (is_terminal and
+            (self.pending_usage.items.len > 0 or self.usage_flush_in_flight > 0))
+        {
+            return .pending;
+        }
         self.current_output = self.outputs.orderedRemove(0);
         return self.current_output.?.output;
     }
-    if (self.turn_active) return .pending;
+    if (self.turn_active or self.usage_flush_in_flight > 0) return .pending;
     return null;
 }
 
@@ -1285,8 +1299,12 @@ fn vt_deny_note(context: *anyopaque, key: agent_module.ApprovalKey, _: []const u
 
 fn vt_stats(context: *anyopaque) agent_module.Stats {
     const self = from(context);
+    self.flush_pending_usage();
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
+    while (self.usage_flush_in_flight > 0) {
+        self.usage_flush_cond.waitUncancelable(self.io, &self.mu);
+    }
     return self.stats_snapshot;
 }
 
@@ -2166,6 +2184,7 @@ fn flush_pending_usage(self: *BackendDriver) void {
         if (self.pending_usage.items.len == 0) return;
         batch = self.pending_usage;
         self.pending_usage = .empty;
+        self.usage_flush_in_flight += 1;
     }
     defer {
         for (batch.items) |*item| item.deinit(self.gpa);
@@ -2230,15 +2249,24 @@ fn flush_pending_usage(self: *BackendDriver) void {
         }
     }
 
-    self.mu.lockUncancelable(self.io);
-    defer self.mu.unlock(self.io);
-    self.stats_snapshot.cost += add_cost;
-    self.stats_snapshot.estimated += add_estimated;
-    self.stats_snapshot.cost_estimate += add_cost_estimate;
-    self.stats_snapshot.reported += add_reported;
-    self.stats_snapshot.estimates += add_estimates;
-    self.stats_snapshot.cost_estimates += add_cost_estimates;
-    self.stats_snapshot.unknown += add_unknown;
+    var should_wake = false;
+    {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.stats_snapshot.cost += add_cost;
+        self.stats_snapshot.estimated += add_estimated;
+        self.stats_snapshot.cost_estimate += add_cost_estimate;
+        self.stats_snapshot.reported += add_reported;
+        self.stats_snapshot.estimates += add_estimates;
+        self.stats_snapshot.cost_estimates += add_cost_estimates;
+        self.stats_snapshot.unknown += add_unknown;
+        self.usage_flush_in_flight -= 1;
+        if (self.usage_flush_in_flight == 0) {
+            self.usage_flush_cond.broadcast(self.io);
+            should_wake = self.outputs.items.len > 0;
+        }
+    }
+    if (should_wake) self.notify_wake();
 }
 
 fn push_simple_output_locked(self: *BackendDriver, out: Output) Allocator.Error!void {
