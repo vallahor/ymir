@@ -4337,7 +4337,7 @@ test "harness edit: empty before and after insert a single blank line cleanly" {
     try testing.expect(!r_nonl.failed);
     try testing.expect(std.mem.find(u8, r_nonl.text, "after line 2 -> 3-3 (1)") != null);
     try testing.expectEqualStrings(
-        "alpha\nbeta\n",
+        "alpha\nbeta\n\n",
         try tmp.dir.readFile(io, "nonl.txt", &buf),
     );
 }

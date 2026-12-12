@@ -2010,7 +2010,10 @@ fn apply_position_edits(
                         } else {
                             start = original.len;
                             end = original.len;
-                            repl = try std.mem.concat(arena, u8, &.{ "\n", p.text });
+                            repl = if (p.text.len == 0)
+                                "\n\n"
+                            else
+                                try std.mem.concat(arena, u8, &.{ "\n", p.text });
                         }
                         new_count = if (p.text.len == 0) 1 else count_lines_written(p.text);
                     },
