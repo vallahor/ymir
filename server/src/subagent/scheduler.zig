@@ -10,6 +10,7 @@
 const Scheduler = @This();
 
 const std = @import("std");
+const coord_prompts = @import("../prompts/coordination.zig").scheduler;
 const assert = std.debug.assert;
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
@@ -379,15 +380,11 @@ const USAGE_ARENA_KEPT_BYTES_MAX = 1 << 20;
 const ANSWER_KEPT_BYTES_MAX = sources.REPORT_BYTES_MAX;
 
 /// The head of the mail that tells a parent a limit decision or a failed limit call.
-pub const LIMIT_PREFIX = "[ymir limit] ";
+pub const LIMIT_PREFIX = coord_prompts.LIMIT_PREFIX;
 
 /// What a parent reads when review run `{s}` ended without its verdict: its report is not
 /// an approval.
-pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without a " ++
-    "kind=review entry, so its report is not an approval. Resume the reviewer to record its " ++
-    "verdict: msg{{to=\"{s}\", text=\"record your verdict\"}}. " ++
-    "A verdict you record yourself must come from your own review of the diff; it shows as " ++
-    "recorded by you.";
+pub const NO_VERDICT_TEXT = coord_prompts.NO_VERDICT_TEXT;
 
 /// Records `merge_pending` in the branch ledger when an ended run is ahead of its base.
 fn record_branch_end(scheduler: *Scheduler, index: u32) void {
@@ -551,39 +548,13 @@ fn end_text_event(
     return out.toOwnedSlice();
 }
 
-const CauseNext = union(enum) {
-    none,
-    text: []const u8,
-    resume_id,
-};
-
-const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
-    .none = .none,
-    .done = .none,
-    .quota = .{ .text = "wait for the quota reset, then subagent resume" },
-    .login = .{ .text = "log in to the provider, then subagent resume" },
-    .overload = .resume_id,
-    .connection = .resume_id,
-    .provider = .resume_id,
-    .step_limit = .{ .text = "resume it to continue (subagent resume)" },
-    .crash = .{
-        .text = "read its error; resume it once the cause is fixed, or do the task another way",
-    },
-    .host_restart = .resume_id,
-    .context_limit = .{ .text = "start a fresh subagent from brief_of{id}" },
-    .tool = .{
-        .text = "read its error; resume it once the cause is fixed, or do the task another way",
-    },
-    .other = .{
-        .text = "read its error; resume it once the cause is fixed, or do the task another way",
-    },
-    .start = .{
-        .text = "read its error; resume it once the cause is fixed, or do the task another way",
-    },
-    .cancelled = .none,
-    .limit = .{ .text = "read the historical error; resume it if the task still applies" },
-    .no_report = .{ .text = "resume it and ask it to end with done{}" },
-});
+fn cause_next(cause: run_module.EndCause) coord_prompts.CauseNext {
+    return switch (cause) {
+        inline else => |tag| coord_prompts.CAUSE_NEXT.get(
+            @field(coord_prompts.EndCause, @tagName(tag)),
+        ),
+    };
+}
 
 fn end_text_write(
     w: *std.Io.Writer,
@@ -617,11 +588,9 @@ fn end_text_write(
     }
     if (unjudged) try w.print("\n" ++ NO_VERDICT_TEXT, .{run.id});
     if (run.state == .died) switch (run.restart) {
-        .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
+        .temporary => try w.writeAll(coord_prompts.END_TEMPORARY_NOT_RESTARTED),
         .transient => try w.print(
-            "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
-                "stays down. Resume it (subagent resume) once what kills it is fixed, or do its " ++
-                "task another way.",
+            coord_prompts.END_CRASHED_AGAIN_FMT,
             .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) },
         ),
     };
@@ -644,13 +613,10 @@ fn end_text_write(
         try w.writeAll("\n\nStatus: ");
         try Status.write_text(w, run, status);
         if (status.phase == .failed) {
-            switch (CAUSE_NEXT.get(run.cause)) {
+            switch (cause_next(run.cause)) {
                 .none => {},
                 .text => |next| try w.print("\nNext: {s}", .{next}),
-                .resume_id => try w.print(
-                    "\nNext: resume it: subagent.handoff{{id=\"{s}\", restart=true, text=\"...\"}}",
-                    .{run.id},
-                ),
+                .resume_id => try w.print(coord_prompts.END_NEXT_RESUME_FMT, .{run.id}),
             }
         } else {
             const next = Status.next(status.reason);
@@ -716,10 +682,7 @@ pub fn nudge_text(
     last: []const u8,
 ) error{OutOfMemory}![]u8 {
     const name_space: []const u8 = if (run.name.len != 0) " " else "";
-    return gpa.print("[ymir_subagent no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
-        "report_nudge\n" ++
-        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
-        "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
+    return gpa.print(coord_prompts.NUDGE_TEXT_FMT, .{
         run.role,
         run.id,
         name_space,
@@ -731,18 +694,18 @@ pub fn nudge_text(
 /// The mail a `monitor` link sends when the watched run ends.
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
     if (run.@"error".len == 0) return gpa.print(
-        "[ymir down] {s} ({t}) ended: {t}",
+        coord_prompts.DOWN_TEXT_FMT,
         .{ run.id, run.role, run.state },
     );
     return gpa.print(
-        "[ymir down] {s} ({t}) ended: {t} — {s}",
+        coord_prompts.DOWN_TEXT_ERROR_FMT,
         .{ run.id, run.role, run.state, run.@"error" },
     );
 }
 
 /// The error of a running row that no entry held when the scheduler adopted it: no process
 /// of this host runs it, so its agent is gone.
-pub const LOST = "no scheduler held it (its record was lost); its agent is gone";
+pub const LOST = coord_prompts.LOST;
 
 /// How often the live rows are compared with the run table in memory: the tree check interval.
 pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
@@ -816,7 +779,7 @@ pub fn deinit(scheduler: *Scheduler) void {
 
 pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, CleanupBusy };
 
-pub const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
+pub const CLEANUP_BUSY = coord_prompts.CLEANUP_BUSY;
 
 const HeldResume = struct { run: u32, text: []u8 };
 
@@ -1916,10 +1879,10 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
 fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
-    const notice = try gpa.print("[ymir focus] subagent {s} drifts ({t}, past its threshold " ++
-        "twice): {s} Read its activity (subagent activity id={s}), then steer it back to one " ++
-        "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
-        "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
+    const notice = try gpa.print(
+        coord_prompts.DRIFT_NOTICE_FMT,
+        .{ run.id, run.drift, text, run.id },
+    );
     defer gpa.free(notice);
     _ = try db_module.mail_send(scheduler.db, .{
         .event_kind = .urgent,
@@ -1937,8 +1900,7 @@ fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
 fn tell_stall(scheduler: *Scheduler, index: u32) Error!void {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
-    const notice = try gpa.print("[ymir] subagent {s} has said nothing for {d} min while no " ++
-        "tool runs (stalled): check on it (subagent status), steer or cancel it.", .{
+    const notice = try gpa.print(coord_prompts.STALL_NOTICE_FMT, .{
         run.id,
         @divExact(Actor.STALL_MS, std.time.ms_per_min),
     });
@@ -2006,7 +1968,7 @@ fn tell_idle(scheduler: *Scheduler, index: u32, minutes: i64) Error!void {
     if (entry.child_history != .some) return;
     const name = if (run.name.len > 0) run.name else "subagent";
     const text = try scheduler.gpa.print(
-        "{s} ({s}): idle {d} min, 0 running children",
+        coord_prompts.IDLE_NOTICE_FMT,
         .{ name, run.id, minutes },
     );
     defer scheduler.gpa.free(text);
@@ -2147,7 +2109,7 @@ pub fn change_model(
     // (src/subagent_host/set_model.odin:114, user_set_model).
     const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (!person and !try scheduler.commands(arena, sender, id))
-        return "only the parent or a orchestrator of the subagent can change its model or effort";
+        return coord_prompts.CHANGE_MODEL_REFUSED;
     if (try scheduler.slot_label_model_refusal(arena, change.model)) |why| return why;
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);
@@ -2188,7 +2150,7 @@ pub fn rename(
     assert(name.len > 0);
     const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (!person and !try scheduler.commands(arena, sender, id))
-        return "only the parent or a orchestrator of the subagent can rename it";
+        return coord_prompts.RENAME_REFUSED;
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);
         const next = try scheduler.gpa.dupe(u8, name);
@@ -2225,9 +2187,9 @@ pub fn give(
     id: []const u8,
     to: []const u8,
 ) Error![]const u8 {
-    if (id.len == 0) return "give needs id";
-    if (to.len == 0) return "give needs to";
-    if (std.mem.eql(u8, id, to)) return arena.print("cannot give {s} to itself", .{id});
+    if (id.len == 0) return coord_prompts.GIVE_NEEDS_ID;
+    if (to.len == 0) return coord_prompts.GIVE_NEEDS_TO;
+    if (std.mem.eql(u8, id, to)) return arena.print(coord_prompts.GIVE_SELF_FMT, .{id});
 
     var x_parent: []const u8 = "";
     var x_session: []const u8 = "";
@@ -2239,7 +2201,7 @@ pub fn give(
         );
         defer row.finalize();
         try row.bind_text(1, id);
-        if (!try row.step()) return arena.print("no such run {s}", .{id});
+        if (!try row.step()) return arena.print(coord_prompts.GIVE_NO_SUCH_RUN_FMT, .{id});
         x_parent = try arena.dupe(u8, row.column_text(0));
         x_state = std.meta.stringToEnum(run_module.State, row.column_text(1)) orelse
             return error.BadRow;
@@ -2247,7 +2209,7 @@ pub fn give(
         x_data = try arena.dupe(u8, row.column_text(3));
     }
     if (!std.mem.eql(u8, x_parent, sender)) {
-        return arena.print("only the current parent of {s} can give it away", .{id});
+        return arena.print(coord_prompts.GIVE_NOT_PARENT_FMT, .{id});
     }
 
     var o_state: run_module.State = .queued;
@@ -2256,25 +2218,25 @@ pub fn give(
         var row = try scheduler.db.prepare("SELECT state, session FROM run WHERE id = ?1");
         defer row.finalize();
         try row.bind_text(1, to);
-        if (!try row.step()) return arena.print("no such target run {s}", .{to});
+        if (!try row.step()) return arena.print(coord_prompts.GIVE_NO_SUCH_TARGET_FMT, .{to});
         o_state = std.meta.stringToEnum(run_module.State, row.column_text(0)) orelse
             return error.BadRow;
         o_session = try arena.dupe(u8, row.column_text(1));
     }
     if (!o_state.live()) {
-        return arena.print("target {s} is not live ({t})", .{ to, o_state });
+        return arena.print(coord_prompts.GIVE_TARGET_NOT_LIVE_FMT, .{ to, o_state });
     }
     if (x_session.len == 0) x_session = try scheduler.session_of_db(arena, id);
     if (o_session.len == 0) o_session = try scheduler.session_of_db(arena, to);
     if (x_session.len == 0 or o_session.len == 0 or !std.mem.eql(u8, x_session, o_session)) {
-        return arena.print("{s} is not in the same session tree as {s}", .{ to, id });
+        return arena.print(coord_prompts.GIVE_OTHER_TREE_FMT, .{ to, id });
     }
 
     // Walk `to`'s ancestors to prevent a cycle (`to` must not be a descendant of `id`).
     var cur: []const u8 = to;
     for (0..actor_module.DEPTH_MAX) |_| {
         if (std.mem.eql(u8, cur, id)) {
-            return arena.print("cannot give {s} to its own descendant {s}", .{ id, to });
+            return arena.print(coord_prompts.GIVE_DESCENDANT_FMT, .{ id, to });
         }
         var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
         defer row.finalize();
@@ -2307,8 +2269,7 @@ pub fn give(
     }
 
     const notice = try arena.print(
-        "{s} gave you ownership of {s} ({t}). You are now its parent: you can resume, " ++
-            "steer, cancel, wait on, or message it.",
+        coord_prompts.GIVE_NOTICE_FMT,
         .{ sender, id, x_state },
     );
     _ = try db_module.mail_send(scheduler.db, .{
@@ -2361,9 +2322,7 @@ pub fn check_cancel_guard(
     if (mode != .forced or trimmed.len == 0) {
         return .{
             .refusal = try arena.print(
-                "{s} has {d} turns and {d} commits ahead of base; pass force=true and a " ++
-                    "non-empty reason=\"...\" to cancel " ++
-                    "(subagent.cancel{{id=\"{s}\", force=true, reason=\"...\"}})",
+                coord_prompts.CANCEL_GUARD_REFUSAL_FMT,
                 .{ run.id, run.turns, work.commits, run.id },
             ),
         };
@@ -2460,7 +2419,7 @@ fn slot_label_model_refusal(
     }
     return try std.fmt.allocPrint(
         arena,
-        "\"{s}\" is a credential slot label, not a provider; use {s}/{s}",
+        coord_prompts.SLOT_LABEL_MODEL_REFUSAL_FMT,
         .{ provider, suggested, model_id },
     );
 }
@@ -3214,7 +3173,7 @@ fn format_inline_stage_prompt(
     stage: workflow_runtime.InlineStage,
 ) error{OutOfMemory}![]u8 {
     return gpa.print(
-        "[ymir inline_stage] workflow `{s}` step {d} ({t})\n\n{s}",
+        coord_prompts.INLINE_STAGE_PROMPT_FMT,
         .{ workflow_id, stage.step_seq, stage.kind, stage.task },
     );
 }
@@ -4990,9 +4949,7 @@ pub fn patch_workflow(
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
     if (run.native_workflow != null) {
-        return .{
-            .refused = "workflow.patch: native workflows are built-in Zig and cannot be patched",
-        };
+        return .{ .refused = coord_prompts.PATCH_NATIVE_REFUSED };
     }
     const owner = try gpa.dupe(u8, run.id);
     defer gpa.free(owner);

@@ -9,6 +9,7 @@
 const Coordinator = @This();
 
 const std = @import("std");
+const coord_prompts = @import("../prompts/coordination.zig").tools;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -136,17 +137,7 @@ const MSG_SCHEMA =
     "ssage of yours\"},\"timeout\":{\"type\":\"number\",\"description\":\"read id: secon" ++
     "ds to wait, max 120\"}}}";
 
-const PLAN_DESCRIPTION =
-    "Track one multi-step delivery (at most 8 steps). create: title, steps " ++
-    "(the first is active). step: set state/brief/who, or append a todo step " ++
-    "with title (never combine title with state/brief/who/notes/checks). " ++
-    "show: outline (step=N: detail; plan=N: another plan). entry: " ++
-    "task/report/review/fix (review needs verdict). decide: what, why, " ++
-    "evidence (sha, file:line, doc, URL), result?; later decision=N result=. " ++
-    "drop: end what you cannot finish. accept/checks: criteria; another agent " ++
-    "checks a subagent's step. continuation: only on an explicit user request, " ++
-    "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
-    "generation, plan, first, last, budget 1-32}.";
+const PLAN_DESCRIPTION = coord_prompts.PLAN_DESCRIPTION;
 
 /// The plan tool's schema, in the bytes the model reads.
 const PLAN_SCHEMA =
@@ -371,15 +362,12 @@ pub const TOOLS = [_]Tool{
 };
 
 /// The data side of the coordination helpers: the verb names the helper that serves the call.
-pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, msg{} and subagent.* helpers: " ++
-    "JSON with text. Use the helpers.";
+pub const COORD_DESCRIPTION = coord_prompts.COORD_DESCRIPTION;
 pub const COORD_SCHEMA = "{\"type\":\"object\",\"required\":[\"verb\"],\"properties\":{\"verb\":" ++
     "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"msg\",\"subagent_cancel\"," ++
     "\"subagent_handoff\",\"subagent_cleanup\"]}}}";
 
-const PROC_STACK_DESCRIPTION =
-    "Data side of the stacks{} helper: the stack of a running process this agent started," ++
-    " top frames per thread. Use stacks{pid=N}.";
+const PROC_STACK_DESCRIPTION = coord_prompts.STACKS_DESCRIPTION;
 const PROC_STACK_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"pid\"],\"properties\":{\"pid\":{\"type\":\"inte" ++
     "ger\"}}}";
@@ -590,10 +578,9 @@ const CONSULT_WAIT_NS: u64 = 2 * std.time.ns_per_hour;
 const CONSULT_ROUNDS_MAX: u32 = 100_000;
 const CONSULT_SLICE_MS: i64 = 500;
 /// The head of the notice that tells main what its oracle answered.
-pub const ORACLE_PREFIX = "[ymir oracle] ";
+pub const ORACLE_PREFIX = coord_prompts.ORACLE_PREFIX;
 /// msg's refusal of an approval's wake mail or its prefix.
-pub const MSG_APPROVAL_REFUSED =
-    "msg: a policy approval is ymir's: its code answers it, a message cannot";
+pub const MSG_APPROVAL_REFUSED = coord_prompts.MSG_APPROVAL_REFUSED;
 
 /// A text that a model could take for ymir's approval mail (a wake or an item): its head is
 /// `[ymir approval` in any case, after any leading white space.
@@ -1294,11 +1281,9 @@ pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     return run_module.new_id(buffer, hasher.final());
 }
 
-pub const EFFORT_ERROR = "subagent: effort must be adaptive, off, low, medium, high or xhigh";
-pub const KIND_ERROR = "subagent: kind must be one of: " ++ run_module.TaskKind.NAMES;
-pub const AGENT_REMOVED_ERROR =
-    "agent is removed; use subagent.code{}, subagent.review{}, subagent.specialist{}, " ++
-    "agent.orchestrator{}, or agent.oracle{}";
+pub const EFFORT_ERROR = coord_prompts.EFFORT_ERROR;
+pub const KIND_ERROR = coord_prompts.KIND_ERROR_PREFIX ++ run_module.TaskKind.NAMES;
+pub const AGENT_REMOVED_ERROR = coord_prompts.AGENT_REMOVED_ERROR;
 
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
@@ -1410,7 +1395,7 @@ fn subagent_start(
             if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
                 if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
                     break :blk .{
-                        .text = "subagent: caller has no id; cannot open an inline stage.",
+                        .text = coord_prompts.SUBAGENT_NO_ID_INLINE,
                         .failed = true,
                     };
                 }
@@ -1469,7 +1454,7 @@ pub fn skill_names_problem(
     arena: Allocator,
     skills: std.json.Value,
 ) Allocator.Error!?[]const u8 {
-    const shape = "skills must be an array of skill names";
+    const shape = coord_prompts.SKILLS_SHAPE_ERROR;
     if (skills != .array) return shape;
     if (skills.array.items.len > planner.STEP_SKILLS_MAX) {
         return try arena.print("skills: at most {d} names", .{planner.STEP_SKILLS_MAX});
@@ -1966,16 +1951,13 @@ fn hydrate_forge_args(
     args: StartArgs,
 ) Allocator.Error!ForgeHydrateResult {
     const raw_issue = raw_target_from_json(args.issue) catch return .{
-        .failure = "Error: GitHub issue target must be a string or integer.\n" ++
-            "Next step: pass issue=\"#123\" or issue=123.",
+        .failure = coord_prompts.FORGE_ISSUE_TARGET,
     };
     const raw_pr = raw_target_from_json(args.pr) catch return .{
-        .failure = "Error: GitHub PR target must be a string or integer.\n" ++
-            "Next step: pass pr=\"#456\" or pr=456.",
+        .failure = coord_prompts.FORGE_PR_TARGET,
     };
     const raw_fix = raw_target_from_json(args.fix) catch return .{
-        .failure = "Error: GitHub fix target must be a string or integer.\n" ++
-            "Next step: pass fix=\"#123\" or fix=123.",
+        .failure = coord_prompts.FORGE_FIX_TARGET,
     };
     if (raw_issue == null and raw_pr == null and raw_fix == null) return .none;
 
@@ -2015,8 +1997,7 @@ fn hydrate_forge_args(
     }
 
     const io = coordinator.io orelse return .{
-        .failure = "Error: cannot hydrate GitHub target without an HTTP transport.\n" ++
-            "Next step: configure coordinator I/O or inject a mock forge fetcher in tests.",
+        .failure = coord_prompts.FORGE_NO_TRANSPORT,
     };
     var http_client: std.http.Client = .{ .allocator = arena, .io = io };
     defer http_client.deinit();
@@ -2436,13 +2417,10 @@ fn step_task(
     step.who = id;
     var out: std.Io.Writer.Allocating = .init(arena);
     const done_hint = result_module.step_done_hint(kind);
-    out.writer.print("{s}\n\nYou work on step {d} of plan P{d}. End your work with " ++
-        "{s} in codemode (status=\"blocked\" with the reason when " ++
-        "you cannot go on); the host closes the step when that result validates as pass. Your " ++
-        "final answer becomes the step's report: say what you did, the files and the gate " ++
-        "there. Ask the subagent of a step yours uses with msg{{to=...}}; " ++
-        "plan{{plan={d}}} shows the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
-        return error.OutOfMemory;
+    out.writer.print(
+        coord_prompts.STEP_TASK_FMT,
+        .{ task, n, plan_id, done_hint, plan_id },
+    ) catch return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     planner.write_step_delivery(&out.writer, step.*) catch return error.OutOfMemory;
@@ -2851,25 +2829,22 @@ fn started_result(
 ) Allocator.Error!Result {
     const id = run.id;
     const tree = if (run.worktree)
-        try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
+        try arena.print(coord_prompts.STARTED_WORKTREE_FMT, .{id})
     else
-        try arena.print("in {s}, with no worktree of its own", .{run.cwd});
+        try arena.print(coord_prompts.STARTED_CWD_FMT, .{run.cwd});
     const note = switch (query_note) {
         .explicit => "",
         .skipped => try arena.print(
-            " Query skipped: {s}.",
+            coord_prompts.STARTED_QUERY_SKIPPED_FMT,
             .{try link.quote_alloc(arena, args.query_skip.?)},
         ),
         // A start with neither field passes only with a recipe from its task's names.
-        .derived => " Query derived from the files the task names.",
-        .derived_over_skip => "\nQuery derived from the files the task names (query_skip ignored).",
+        .derived => coord_prompts.STARTED_QUERY_DERIVED,
+        .derived_over_skip => coord_prompts.STARTED_QUERY_DERIVED_OVER_SKIP,
     };
     // A fallback name: one later call renames the subagent.
     const rename = if (unnamed)
-        try arena.print(
-            "\nIt needs a name: subagent.handoff{{id=\"{s}\", name=\"...\"}} renames it.",
-            .{id},
-        )
+        try arena.print(coord_prompts.STARTED_RENAME_HINT_FMT, .{id})
     else
         "";
     const role_tag = if (run.role.is_subagent())
@@ -2893,8 +2868,7 @@ fn started_result(
     } else try arena.print("{{\"run\":\"{s}\",\"role\":\"{t}\"}}", .{ id, run.role });
     return .{
         .text = try arena.print(
-            "Started {s} ({s}){s} {s}. You get a message when it ends; " ++
-                "keep working meanwhile.{s}{s}",
+            coord_prompts.STARTED_RECEIPT_FMT,
             .{ id, role_tag, target_tag, tree, note, rename },
         ),
         .details_json = details_json,
@@ -3079,11 +3053,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             planner.StepState,
             args.state,
         ) orelse
-            return coordinator.refuse(
-                arena,
-                "plan.state must be one of: todo, active, done, skipped, blocked",
-                .{},
-            );
+            return coordinator.refuse(arena, coord_prompts.PLAN_STATE_ERROR, .{});
         return coordinator.change_step(arena, id, args.step, .{
             .state = state,
             .brief = args.brief,
@@ -3233,10 +3203,9 @@ fn step_refusal_text(
         .no_plan => return arena.print("no plan P{d}", .{id}),
         .not_open => return arena.print("P{d} is {t}", .{ id, loaded.state }),
         .no_step => return arena.print("P{d} has steps 1-{d}", .{ id, loaded.steps.len }),
-        .too_many_criteria => return "accept has at most 8 criteria.",
-        .checker_not_allowed => return "only another agent or the plan's owner may check " ++
-            "this step.",
-        .no_title, .too_many_steps, .no_decision => return "planner write failed",
+        .too_many_criteria => return coord_prompts.STEP_REFUSAL_TOO_MANY_CRITERIA,
+        .checker_not_allowed => return coord_prompts.STEP_REFUSAL_CHECKER_NOT_ALLOWED,
+        .no_title, .too_many_steps, .no_decision => return coord_prompts.STEP_REFUSAL_WRITE_FAILED,
         .needs_first, .bad_link, .unchecked, .failed, .bad_criterion, .bad_text => {},
     }
     assert(n >= 1 and n <= loaded.steps.len);
@@ -3265,10 +3234,11 @@ fn step_refusal_text(
         },
         .bad_text => {
             for (update.checks) |check| {
-                if (check.note.len > planner.NOTE_BYTES_MAX) return "check note exceeds 500 bytes.";
+                if (check.note.len > planner.NOTE_BYTES_MAX)
+                    return coord_prompts.STEP_REFUSAL_NOTE_TOO_LONG;
             }
             const notes: []const u8 = update.notes orelse "";
-            if (notes.len > 4096) return "notes exceed 4096 bytes.";
+            if (notes.len > 4096) return coord_prompts.STEP_REFUSAL_NOTES_TOO_LONG;
             const skills: []const []const u8 = update.skills orelse &.{};
             if (skills.len > planner.STEP_SKILLS_MAX) {
                 return arena.print("skills: at most {d} names.", .{planner.STEP_SKILLS_MAX});
@@ -3281,8 +3251,10 @@ fn step_refusal_text(
                 for (criteria, texts, 0..) |*criterion, text, index| {
                     const one_line = text.len > 0 and text.len <= planner.CRITERION_BYTES_MAX and
                         std.mem.findAny(u8, text, "\r\n") == null;
-                    if (!one_line) return arena.print("criterion {d} must be a nonempty single " ++
-                        "line of at most 240 bytes.", .{index + 1});
+                    if (!one_line) return arena.print(
+                        coord_prompts.STEP_REFUSAL_CRITERION_LINE_FMT,
+                        .{index + 1},
+                    );
                     criterion.* = .{ .text = text, .pass = null, .note = "" };
                     if (index < step.criteria.len and
                         std.mem.eql(u8, step.criteria[index].text, text))
@@ -3293,8 +3265,7 @@ fn step_refusal_text(
             }
             for (update.checks) |check| {
                 if (check.k < 1 or check.k > criteria.len) return arena.print(
-                    "criterion {d} does not exist: the step has {d} (omit checks when it " ++
-                        "has none).",
+                    coord_prompts.STEP_REFUSAL_CRITERION_MISSING_FMT,
                     .{ check.k, criteria.len },
                 );
                 criteria[check.k - 1].pass = check.pass;
@@ -3310,7 +3281,7 @@ fn step_refusal_text(
         },
         else => unreachable,
     }
-    return "planner write failed";
+    return coord_prompts.STEP_REFUSAL_WRITE_FAILED;
 }
 
 /// Step numbers as the planner lists them: "[1, 2]".
@@ -3348,16 +3319,16 @@ fn plan_list(coordinator: *Coordinator, arena: Allocator) CallError!Result {
 
 fn plan_drop(coordinator: *Coordinator, arena: Allocator, id: i64) CallError!Result {
     const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse
-        return coordinator.refuse(arena, "plan: no open plan to drop.", .{});
+        return coordinator.refuse(arena, coord_prompts.PLAN_DROP_NO_OPEN, .{});
     switch (try planner.drop(coordinator.planner_db, id)) {
         .ok => {},
-        .refused => return coordinator.refuse(arena, "plan: no open plan to drop.", .{}),
+        .refused => return coordinator.refuse(arena, coord_prompts.PLAN_DROP_NO_OPEN, .{}),
     }
     if (coordinator.caller.plan == id) coordinator.caller.plan = 0;
     var done: u32 = 0;
     for (loaded.steps) |step| done += @intFromBool(step.state == .done);
     return .{ .text = try arena.print(
-        "P{d} {s} dropped ({d}/{d} steps done) and removed from the planner.",
+        coord_prompts.PLAN_DROP_RECEIPT_FMT,
         .{ id, try link.quote_alloc(arena, loaded.title), done, loaded.steps.len },
     ) };
 }
@@ -3369,21 +3340,17 @@ fn plan_decide(
     args: PlanArgs,
     now: i64,
 ) CallError!Result {
-    if (id == 0) return coordinator.refuse(
-        arena,
-        "plan: this project has no open plan (create one).",
-        .{},
-    );
+    if (id == 0) return coordinator.refuse(arena, coord_prompts.PLAN_DECIDE_NO_OPEN, .{});
     const result = std.mem.trim(u8, args.result, " \t\r\n");
     const decision = if (args.decision) |decision| found: {
         if (decision < 1) return coordinator.refuse(
             arena,
-            "plan: decision must be a positive integer",
+            coord_prompts.PLAN_DECIDE_POSITIVE_INT,
             .{},
         );
         if (args.what.len != 0) return coordinator.refuse(
             arena,
-            "plan: decision=N sets only result; a new decision has no decision field.",
+            coord_prompts.PLAN_DECIDE_RESULT_ONLY,
             .{},
         );
         try coordinator.plan_decision_field(arena, .result, result);
@@ -3391,7 +3358,7 @@ fn plan_decide(
             .ok => break :found decision,
             .refused => return coordinator.refuse(
                 arena,
-                "plan: P{d} has no decision D{d}",
+                coord_prompts.PLAN_DECIDE_NO_DECISION_FMT,
                 .{ id, decision },
             ),
         }
@@ -3416,7 +3383,7 @@ fn plan_decide(
             }}),
         }
     };
-    return .{ .text = try arena.print("P{d} decision D{d} saved", .{ id, decision }) };
+    return .{ .text = try arena.print(coord_prompts.PLAN_DECIDE_RECEIPT_FMT, .{ id, decision }) };
 }
 
 const DecisionField = enum { what, why, evidence, result };
@@ -3597,7 +3564,7 @@ const MsgToolArgs = struct {
 const MsgAction = enum { progress, send, call, reply, read, forward, sent };
 
 /// The head of ymir's approval mail: a msg text that starts with it is refused.
-const MAIL_APPROVAL_PREFIX = "[ymir approval] ";
+const MAIL_APPROVAL_PREFIX = coord_prompts.MAIL_APPROVAL_PREFIX;
 const MSG_SPACE = " \t\r\n\x0b\x0c";
 
 fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
@@ -4393,14 +4360,11 @@ fn recipient_wait(db: db_module.Db, arena: Allocator, to: []const u8) CallError!
     };
 }
 
-const WAIT_DESCRIPTION = "End turn until message (arg: sender; its end wakes you too), " ++
-    "reply (#id), subagent (id/name), children or timer. seconds: a time limit; only when you " ++
-    "must act at that time.";
+const WAIT_DESCRIPTION = coord_prompts.WAIT_DESCRIPTION;
 const WAIT_SCHEMA = "{\"type\":\"object\",\"required\":[\"for\"],\"properties\":{\"for\":" ++
     "{\"type\":\"string\",\"enum\":[\"message\",\"reply\",\"subagent\",\"children\",\"timer\"]}," ++
     "\"arg\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}}}";
-pub const WAIT_NOT_SUBAGENT = "wait is a subagent's: a orchestrator gets its subagents' " ++
-    "messages and ends as they come (keep working, or end your turn).";
+pub const WAIT_NOT_SUBAGENT = coord_prompts.WAIT_NOT_SUBAGENT;
 
 /// A subagent's checked wait: what wakes it, and its time limit in seconds (0 or less: none).
 pub const TurnWait = struct {
@@ -4523,7 +4487,7 @@ fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) Cal
     const given = std.meta.stringToEnum(approval_module.ModelAnswer, args.answer) orelse
         return coordinator.refuse(
             arena,
-            "approval refused: answer is allow or deny, not \"{s}\"",
+            coord_prompts.APPROVAL_BAD_ANSWER_FMT,
             .{args.answer},
         );
     const now = coordinator.clock.wall_ms();
@@ -4540,10 +4504,10 @@ fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) Cal
     };
     if (!answered) return coordinator.refuse(
         arena,
-        "approval refused: #{d} is no open item of yours",
+        coord_prompts.APPROVAL_NOT_OPEN_FMT,
         .{args.id},
     );
-    return .{ .text = try arena.print("approval #{d}: {t}", .{ args.id, given }) };
+    return .{ .text = try arena.print(coord_prompts.APPROVAL_RECEIPT_FMT, .{ args.id, given }) };
 }
 
 pub fn changes_place(coordinator: Coordinator) changes_module.Place {

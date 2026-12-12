@@ -16,6 +16,7 @@ const limits_module = @import("limits.zig");
 const peer = @import("../policy/peer.zig");
 const route_module = @import("route.zig");
 const workflow_journal = @import("../workflow/journal.zig");
+const coord_prompts = @import("../prompts/coordination.zig").requests;
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -177,7 +178,7 @@ fn inline_state(
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
-    const run = persisted orelse return .{ .failed = "no such run" };
+    const run = persisted orelse return .{ .failed = coord_prompts.NO_SUCH_RUN };
     return switch (run.state) {
         .done => blk: {
             if (run.result.len > 0) break :blk .{ .done = run.result };
@@ -320,7 +321,7 @@ fn purge(
 ) Scheduler.Error!Reply {
     if (!std.mem.startsWith(u8, sender, actor_module.SESSION_PREFIX)) return .{
         .ok = false,
-        .@"error" = "only the main session runs the purge",
+        .@"error" = coord_prompts.PURGE_MAIN_ONLY,
     };
     const answered = try lifetime.run_maintenance(
         scheduler.db,
@@ -373,11 +374,11 @@ fn handle_cleanup(
     row: db_module.RequestRow,
 ) Scheduler.Error![]const u8 {
     const how = RESOLVE_HOWS.get(row.body) orelse return arena.print(
-        "unknown \"{s}\": keep, discard or retry",
+        coord_prompts.CLEANUP_UNKNOWN_HOW_FMT,
         .{row.body},
     );
     const index = scheduler.actor.find(row.run) orelse return arena.print(
-        "no subagent \"{s}\"",
+        coord_prompts.NO_SUBAGENT_FMT,
         .{row.run},
     );
     cleanup.may_decide(
@@ -409,8 +410,10 @@ fn handle(
     switch (request.kind) {
         .housekeep, .purge, .peer_resolve, .peer_projects, .peer_sessions => unreachable,
         .start => {
-            const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
-            if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
+            const run = request.run orelse
+                return .{ .ok = false, .@"error" = coord_prompts.START_NEEDS_RUN };
+            if (run.id.len == 0)
+                return .{ .ok = false, .@"error" = coord_prompts.START_NEEDS_RUN_ID };
             if (run.role == .workflow) {
                 workflow_journal.ensure(scheduler.db) catch |err|
                     return map_journal_error(err);
@@ -432,7 +435,7 @@ fn handle(
                 }
             }
             if (scheduler.actor.find(run.id) != null)
-                return .{ .ok = false, .@"error" = "run id in use" };
+                return .{ .ok = false, .@"error" = coord_prompts.RUN_ID_IN_USE };
             // C21: a workflow that fails its dry run starts nothing and creates no run.
             if (run.role == .workflow) {
                 if (try scheduler.dry_run_workflow(
@@ -485,7 +488,7 @@ fn handle(
         .workflow_deliver => {
             const verb = request.verb orelse return .{
                 .ok = false,
-                .@"error" = "deliver{}: verb is required",
+                .@"error" = coord_prompts.DELIVER_VERB_REQUIRED,
             };
             var delivered = scheduler.deliver_inline_stage(
                 request.id,
@@ -495,11 +498,11 @@ fn handle(
                 scheduler.clock.wall_ms(),
             ) catch |err| return .{ .ok = false, .@"error" = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.NotFound, error.NotOwner => "deliver{}: no such workflow",
-                error.WorkflowNotLive => "deliver{}: the workflow has ended",
-                error.NoOpenStage, error.NotRunning => "deliver{}: the workflow has no open stage",
-                error.VerbMismatch => "deliver{}: the verb is not the verb of the open stage",
-                else => try arena.print("deliver{{}}: the stage was not saved ({t})", .{err}),
+                error.NotFound, error.NotOwner => coord_prompts.DELIVER_NO_SUCH_WORKFLOW,
+                error.WorkflowNotLive => coord_prompts.DELIVER_WORKFLOW_ENDED,
+                error.NoOpenStage, error.NotRunning => coord_prompts.DELIVER_NO_OPEN_STAGE,
+                error.VerbMismatch => coord_prompts.DELIVER_VERB_MISMATCH,
+                else => try arena.print(coord_prompts.DELIVER_SAVE_FAILED_FMT, .{err}),
             } };
             delivered.deinit(scheduler.gpa);
             return .{
@@ -521,7 +524,8 @@ fn handle(
                 }
                 break :blk try scheduler.find_workflow_ref(arena, sender, request.id);
             } else try scheduler.find_or_adopt(request.id);
-            const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
+            const index = found orelse
+                return .{ .ok = false, .@"error" = coord_prompts.NO_SUCH_RUN };
             switch (request.kind) {
                 .cancel => {
                     const guard = try scheduler.check_cancel_guard(
@@ -541,7 +545,7 @@ fn handle(
                     else if (request.text.len != 0)
                         request.text
                     else
-                        try arena.print("cancelled by {s}", .{sender});
+                        try arena.print(coord_prompts.CANCELLED_BY_FMT, .{sender});
                     try scheduler.send(.{ .cancel = .{ .run = index, .reason = reason } });
                 },
                 .pause => try scheduler.send(.{ .pause = .{
@@ -568,18 +572,18 @@ fn handle(
         .workflow_patch => {
             const person = std.mem.eql(u8, sender, cleanup.PERSON);
             const index = (try scheduler.find_workflow_ref(arena, sender, request.id)) orelse
-                return .{ .ok = false, .@"error" = "no such run" };
+                return .{ .ok = false, .@"error" = coord_prompts.NO_SUCH_RUN };
             if (!person and !try scheduler.commands(arena, sender, scheduler.actor.get(index).id)) {
-                return .{ .ok = false, .@"error" = "no such run" };
+                return .{ .ok = false, .@"error" = coord_prompts.NO_SUCH_RUN };
             }
             if (request.text.len == 0) {
                 return .{
                     .ok = false,
-                    .@"error" = "workflow.patch: code must be a non-empty string",
+                    .@"error" = coord_prompts.WORKFLOW_PATCH_EMPTY_CODE,
                 };
             }
             if (request.text.len > run_module.WORKFLOW_CODE_MAX) {
-                return .{ .ok = false, .@"error" = "workflow.patch: code exceeds 64 KiB cap" };
+                return .{ .ok = false, .@"error" = coord_prompts.WORKFLOW_PATCH_CODE_CAP };
             }
             const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
             return switch (try scheduler.patch_workflow(arena, index, request.text)) {
@@ -587,12 +591,11 @@ fn handle(
                 .held => .{ .ok = true, .id = resolved_id, .held = true },
                 .refused => |why| .{ .ok = false, .@"error" = why },
                 .save_failed => |err| .{ .ok = false, .@"error" = try arena.print(
-                    "workflow.patch: the new code was not saved ({t}); the run is unchanged",
+                    coord_prompts.WORKFLOW_PATCH_SAVE_FAILED_FMT,
                     .{err},
                 ) },
                 .resume_failed => |err| .{ .ok = false, .@"error" = try arena.print(
-                    "workflow.patch: the new code is saved; its resume failed ({t}): " ++
-                        "workflow.resume{{ref=\"{s}\"}} tries again",
+                    coord_prompts.WORKFLOW_PATCH_RESUME_FAILED_FMT,
                     .{ err, resolved_id },
                 ) },
             };
@@ -600,9 +603,9 @@ fn handle(
         .model => {
             if (request.model.len > 0) {
                 if (!valid_model(request.model))
-                    return .{ .ok = false, .@"error" = "bad model: use provider/id" };
+                    return .{ .ok = false, .@"error" = coord_prompts.BAD_MODEL };
             } else if (request.thinking == null) {
-                return .{ .ok = false, .@"error" = "give model, effort or both" };
+                return .{ .ok = false, .@"error" = coord_prompts.MODEL_OR_EFFORT_REQUIRED };
             }
             const why = try scheduler.change_model(arena, sender, request.id, .{
                 .model = request.model,
@@ -612,7 +615,8 @@ fn handle(
             return .{ .ok = true, .id = request.id };
         },
         .rename => {
-            if (request.name.len == 0) return .{ .ok = false, .@"error" = "rename needs a name" };
+            if (request.name.len == 0)
+                return .{ .ok = false, .@"error" = coord_prompts.RENAME_NEEDS_NAME };
             const why = try scheduler.rename(arena, sender, request.id, request.name);
             if (why.len > 0) return .{ .ok = false, .@"error" = why };
             return .{ .ok = true, .id = request.id };
@@ -625,11 +629,11 @@ fn handle(
         .cleanup => {
             const how = request.how orelse return .{
                 .ok = false,
-                .@"error" = "cleanup needs how: approve, keep or retry",
+                .@"error" = coord_prompts.CLEANUP_NEEDS_HOW,
             };
             const index = scheduler.actor.find(request.id) orelse return .{
                 .ok = false,
-                .@"error" = "no such run",
+                .@"error" = coord_prompts.NO_SUCH_RUN,
             };
             cleanup.may_decide(
                 scheduler.actor.get(index),
@@ -647,11 +651,11 @@ fn handle(
         .report => {
             const status = request.status orelse return .{
                 .ok = false,
-                .@"error" = "report needs a status: pass, issues or blocked",
+                .@"error" = coord_prompts.REPORT_NEEDS_STATUS,
             };
             const index = scheduler.actor.find(sender) orelse return .{
                 .ok = false,
-                .@"error" = "no such run",
+                .@"error" = coord_prompts.NO_SUCH_RUN,
             };
             const git = if (request.git) |facts|
                 try std.json.Stringify.valueAlloc(arena, facts, .{})
@@ -671,12 +675,12 @@ fn handle(
         .limit => {
             const lim = request.limit orelse return .{
                 .ok = false,
-                .@"error" = "bad limit request",
+                .@"error" = coord_prompts.BAD_LIMIT_REQUEST,
             };
             // Only a main session: a subagent must not undo the raise the user allowed its tree.
             if (!std.mem.startsWith(u8, sender, actor_module.SESSION_PREFIX)) return .{
                 .ok = false,
-                .@"error" = "only the main session sets its tree's limit",
+                .@"error" = coord_prompts.LIMIT_MAIN_ONLY,
             };
             const root = try limits_module.tree_root(scheduler.db, arena, sender);
             const now = scheduler.clock.wall_ms();
@@ -684,7 +688,7 @@ fn handle(
                 switch (err) {
                     error.Constraint => return .{
                         .ok = false,
-                        .@"error" = "too many tree limits",
+                        .@"error" = coord_prompts.TOO_MANY_TREE_LIMITS,
                     },
                     else => |e| return e,
                 };
@@ -889,6 +893,40 @@ test "subagent model change: scheduler rejects another session and keeps the run
         arena,
         "yw_1",
     )).?);
+}
+test "subagent model change: rejects empty model without thinking" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer scheduler.deinit();
+    const subagent: Run = .{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .model = "fake/old",
+    };
+    try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try subagent.clone(gpa) });
+    const refused = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_1",
+        .text = "{\"kind\":\"model\",\"id\":\"yw_1\"}",
+    }, null)) orelse return error.NoReply;
+    try testing.expect(!refused.ok);
+    try testing.expectEqualStrings("give model, effort or both", refused.@"error");
+    try testing.expectEqualStrings("fake/old", scheduler.actor.get(0).model);
 }
 
 test "subagent start: a rename request renames the run of its parent only" {

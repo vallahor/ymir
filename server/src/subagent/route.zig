@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const run = @import("run.zig");
 const input_check = @import("input_check.zig");
+const coord_prompts = @import("../prompts/coordination.zig").route;
 const Role = run.Role;
 
 /// A coordination call, as the route sees it. One tool can give more than one call: a `msg{}`
@@ -148,40 +149,12 @@ pub const RemovedCall = enum {
     /// The refusal text for a removed call, naming its replacement.
     pub fn refusal_text(removed: RemovedCall) []const u8 {
         return switch (removed) {
-            .start => "start{} is removed. One lane: subagent.code{task=...}. " ++
-                "Several steps: workflow.start{...}.",
-            .start_subagent => "start_subagent{} is removed. Use subagent.code{task=...}.",
-            .subagent_subagent => "subagent.subagent{} is removed. Use subagent.<kind>{} " ++
-                "(code, fix, investigate, design, docs).",
-            .subagent_reviewer => "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
-            .consult => "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
-            .plan => "plan{title, steps} is removed. " ++ SEVERAL_STEPS,
-            .plan_create => "plan_create{} is removed. " ++ SEVERAL_STEPS,
-            .close => "close{} is removed. " ++ HOST_CLOSES_STEP,
-            .step_done => "step_done{} is removed. " ++ HOST_CLOSES_STEP,
-            .review => "review{} is removed. A reviewer ends with " ++
-                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
-            .report => "report{} is removed. Use done{...}.",
-            .subagent => "subagent{} is removed. Use subagent.status{}, subagent.cancel{}, " ++
-                "or subagent.handoff{}.",
-            .subagents => "subagents{} is removed. Use subagent.list{}.",
-            .subagent_activity => "subagent_activity{} is removed. Use " ++
-                "subagent.status{activity=true} (or subagent.status{id=..., activity=true}).",
-            .brief_of => "brief_of{} is removed. Use subagent.status{id=..., brief=true}.",
-            .wait_subagents => "wait_subagents{} is removed. Use subagent.wait{ids={...}}.",
-            .wait_mail => "wait_mail{} is removed. Use wait{mail=true}.",
-            .children => "children() is removed. Use subagent.list{}.",
-            .handoff => "handoff{} is removed. Use subagent.handoff{id=...}.",
-            .subagent_look => "subagent_look{} is removed. Use " ++
-                "subagent.status{id=..., activity=true|brief=true}.",
+            inline else => |tag| coord_prompts.REMOVED_TEXT.get(
+                @field(coord_prompts.Removed, @tagName(tag)),
+            ),
         };
     }
 };
-
-const SEVERAL_STEPS = "Several steps: workflow.start{...} (main) or workflow.run{...} " ++
-    "(orchestrator).";
-const HOST_CLOSES_STEP = "The host closes a workflow step from the child's typed done{} result.";
-
 /// A refusal of the route. `text` makes its words.
 pub const RouteRefusal = enum {
     /// The role has no such call.
@@ -300,51 +273,40 @@ pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
 /// The one place that makes the words of a route refusal.
 pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator.Error![]const u8 {
     return switch (refusal) {
-        .subagent_starts_nothing => "a subagent starts nothing. Ask your parent: " ++
-            "msg{call=true, text=...}.",
-        .consultant_starts_nothing => "start refused: a consultant starts no subagents",
-        .oracle_starts_nothing => "start refused: an oracle only answers the subagents' calls; " ++
-            "the main session starts subagents",
-        .orchestrator_needs_workflow => "orchestrator: start subagents inside workflow.run{...}.",
+        .subagent_starts_nothing => coord_prompts.SUBAGENT_STARTS_NOTHING,
+        .consultant_starts_nothing => coord_prompts.CONSULTANT_STARTS_NOTHING,
+        .oracle_starts_nothing => coord_prompts.ORACLE_STARTS_NOTHING,
+        .orchestrator_needs_workflow => coord_prompts.ORCHESTRATOR_NEEDS_WORKFLOW,
         .removed => @as(RemovedCall, context.removed orelse .start).refusal_text(),
         .wrong_workflow_form => switch (context.role) {
-            .main => "workflow.run{} without inline is the orchestrator's form. Use " ++
-                "workflow.start{...} (async; its end comes as mail) or " ++
-                "workflow.run{..., inline=true} (you run each stage and end it with deliver{}).",
-            .orchestrator => "workflow.start{} is the main session's form. Use " ++
-                "workflow.run{...} or workflow.run{..., inline=true}.",
+            .main => coord_prompts.WRONG_WORKFLOW_FORM_MAIN,
+            .orchestrator => coord_prompts.WRONG_WORKFLOW_FORM_ORCHESTRATOR,
             .subagent, .reviewer, .specialist, .consultant, .oracle, .workflow => try arena.print(
-                "{t}: not a {t} call. workflow.start{{...}} is for the main session; " ++
-                    "workflow.run{{...}} is for an orchestrator.",
+                coord_prompts.WRONG_WORKFLOW_FORM_OTHER_FMT,
                 .{ context.call, context.role },
             ),
         },
         .workflow_dry_run => try arena.print(
-            "workflow: the dry run failed, so nothing started: {s}",
+            coord_prompts.WORKFLOW_DRY_RUN_FMT,
             .{context.detail},
         ),
-        .limit_main_only => "subagent.handoff: only main sets the tree limit; " ++
-            "ask your parent with msg{call=true}.",
+        .limit_main_only => coord_prompts.LIMIT_MAIN_ONLY,
         .of_self => try arena.print(
-            "Error: subagent.{t}: {s} is your own running run; a run cannot target itself.\n" ++
-                "Next step: pass a finished child run id in of=\"<child_id>\" " ++
-                "(use subagent.list{{}} to find one).",
+            coord_prompts.OF_SELF_FMT,
             .{ context.verb, context.target },
         ),
         .of_not_ended => try arena.print(
-            "Error: subagent.{t}: {s} is still running and cannot be targeted until it " ++
-                "finishes.\nNext step: wait for it to finish with " ++
-                "subagent.wait{{ids={{\"{s}\"}}}}, then call subagent.{t}{{of=\"{s}\", ...}}.",
+            coord_prompts.OF_NOT_ENDED_FMT,
             .{ context.verb, context.target, context.target, context.verb, context.target },
         ),
         .of_not_yours => try arena.print(
-            "subagent.{t}: {s} is not in your session tree.",
+            coord_prompts.OF_NOT_YOURS_FMT,
             .{ context.verb, context.target },
         ),
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
-            writer.print("{t}: not a {t} call. {t} uses:", .{
+            writer.print(coord_prompts.NOT_IN_ROLE_HEAD_FMT, .{
                 context.call,
                 context.role,
                 context.role,

@@ -22,6 +22,7 @@ const Bell = @import("../subagent/bell.zig");
 const Bus = @import("../subagent/bus.zig");
 const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
+const coord_prompts = @import("../prompts/coordination.zig").runner;
 const db_read = @import("db_read.zig");
 const run_module = @import("../subagent/run.zig");
 const strategy_module = @import("../subagent/strategy.zig");
@@ -297,7 +298,7 @@ fn native_turn_wait(
     defer coordination.wait_mutex.unlock(coordination.io);
     if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
     coordination.pending_wait = .{ .kind = wait_call.kind, .arg = arg, .until_ms = until_ms };
-    return .{ .text = "Waiting: your turn ends here; you go on when it comes." };
+    return .{ .text = coord_prompts.WAIT_RECEIPT };
 }
 
 /// The reference's refusal of a wait while background jobs run (`b1, b2`).
@@ -308,10 +309,7 @@ fn wait_jobs_refusal(arena: Allocator, numbers: []const u32) Allocator.Error![]c
         if (index > 0) jobs.writer.writeAll(", ") catch return error.OutOfMemory;
         jobs.writer.print("b{d}", .{number}) catch return error.OutOfMemory;
     }
-    return arena.print("wait refused: your background job {s} still runs, and ending your " ++
-        "turn stops it. Wait for it inside your turn: run{{job=\"b{d}\", wait=120}} or " ++
-        "wait_for{{path=..., match=..., seconds=...}} in a script, again until it ends; or kill " ++
-        "it (run{{job=\"b{d}\", kill=true}}) first.", .{
+    return arena.print(coord_prompts.WAIT_JOBS_REFUSAL_FMT, .{
         jobs.written(),
         numbers[0],
         numbers[0],
@@ -893,7 +891,7 @@ fn coordination_of(context: *anyopaque) *Coordination {
 }
 
 fn stack_refused(arena: Allocator, pid: i64) Allocator.Error!catalog_module.Result {
-    return refused(arena, "stacks: pid {d} is not a running process this agent started", .{pid});
+    return refused(arena, coord_prompts.STACK_REFUSED_FMT, .{pid});
 }
 
 const LiveStack = struct {
@@ -1149,7 +1147,7 @@ fn native_msg(
     // A direct call's `to` is one id: an array is not this shape.
     const args = parse_args(Args, arena, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = "msg: the arguments are not JSON", .failed = true },
+        else => return .{ .text = coord_prompts.MSG_BAD_JSON, .failed = true },
     };
     switch (args.action) {
         .read => {
@@ -1203,11 +1201,11 @@ fn msg(
         .{ .allocate = .alloc_always },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = "msg: the arguments are not JSON", .failed = true },
+        else => return .{ .text = coord_prompts.MSG_BAD_JSON, .failed = true },
     };
-    if (args.text != .string) return .{ .text = "msg: the arguments are not JSON", .failed = true };
+    if (args.text != .string) return .{ .text = coord_prompts.MSG_BAD_JSON, .failed = true };
     if (std.mem.trim(u8, args.text.string, " \t\r\n").len == 0) return .{
-        .text = "msg: the text is empty",
+        .text = coord_prompts.MSG_EMPTY_TEXT,
         .failed = true,
     };
     if (args.reply == 0) {
@@ -1215,8 +1213,7 @@ fn msg(
         args.to = (coordination.msg_recipient(arena, given) catch |err|
             return failed(arena, "msg", err)) orelse return .{
             .text = try arena.print(
-                "msg: nobody to {s} as {s} (\"orchestrator\", parent(), a live subagent's " ++
-                    "id or name, \"*\" or an array of these)",
+                coord_prompts.MSG_NOBODY_FMT,
                 .{ if (args.call) "call" else "send", try link_module.quote_alloc(arena, given) },
             ),
             .failed = true,
@@ -1242,12 +1239,12 @@ fn msg(
                     .{ .kind = .@"resume", .id = args.to, .text = args.text.string },
                 ) catch |err| return failed(arena, "msg", err);
                 if (!reply.ok) return .{ .text = try arena.print(
-                    "msg: {s} {s} and did not resume: {s}",
+                    coord_prompts.MSG_RESUME_FAILED_FMT,
                     .{ args.to, why.phrase(), reply.@"error" },
                 ), .failed = true };
                 // The resume line follows the text.
                 const text = try arena.print(
-                    "{s} {s}: resumed with the message. Done: resume {s}.",
+                    coord_prompts.MSG_RESUMED_RECEIPT_FMT,
                     .{ args.to, why.phrase(), args.to },
                 );
                 return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
@@ -1351,7 +1348,7 @@ fn bad_args(
 ) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return .{ .text = try arena.print(
-        "{t} refused: bad arguments ({t}); {s}",
+        coord_prompts.BAD_ARGS_FMT,
         .{ helper, err, helpers_module.SPECS.get(helper).usage },
     ), .failed = true };
 }
@@ -13536,22 +13533,22 @@ fn workflow_call_inner(
         arena,
         args_json,
         .{},
-    ) catch return .{ .text = "workflow: invalid JSON arguments", .failed = true };
+    ) catch return .{ .text = coord_prompts.WORKFLOW_INVALID_JSON, .failed = true };
     if (parsed != .object) return .{
-        .text = "workflow: arguments must be an object",
+        .text = coord_prompts.WORKFLOW_ARGS_OBJECT,
         .failed = true,
     };
     const obj = parsed.object;
     const action_val = obj.get("action") orelse return .{
-        .text = "workflow: action is required (start, run, resume, or patch)",
+        .text = coord_prompts.WORKFLOW_ACTION_REQUIRED,
         .failed = true,
     };
     if (action_val != .string) return .{
-        .text = "workflow: action must be a string",
+        .text = coord_prompts.WORKFLOW_ACTION_STRING,
         .failed = true,
     };
     const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
-        .text = "workflow: action must be start, run, resume, or patch",
+        .text = coord_prompts.WORKFLOW_ACTION_INVALID,
         .failed = true,
     };
 
@@ -13561,14 +13558,14 @@ fn workflow_call_inner(
             const inline_flag: ?bool = if (obj.get("inline")) |v| switch (v) {
                 .bool => |b| b,
                 else => return .{
-                    .text = try arena.print("{s}: inline must be a boolean", .{fn_name}),
+                    .text = try arena.print(coord_prompts.WORKFLOW_INLINE_BOOL_FMT, .{fn_name}),
                     .failed = true,
                 },
             } else null;
             const idempotency_key: []const u8 = if (obj.get("idempotency_key")) |kv| blk: {
                 if (kv != .string) return .{
                     .text = try arena.print(
-                        "{s}: idempotency_key must be a string",
+                        coord_prompts.WORKFLOW_IDEMPOTENCY_STRING_FMT,
                         .{fn_name},
                     ),
                     .failed = true,
@@ -13577,7 +13574,7 @@ fn workflow_call_inner(
                 const trimmed = std.mem.trim(u8, kv.string, " \t\r\n");
                 if (trimmed.len == 0) return .{
                     .text = try arena.print(
-                        "{s}: idempotency_key must not be whitespace-only",
+                        coord_prompts.WORKFLOW_IDEMPOTENCY_BLANK_FMT,
                         .{fn_name},
                     ),
                     .failed = true,
@@ -13589,14 +13586,14 @@ fn workflow_call_inner(
             )) |sv| blk: {
                 if (sv != .string or sv.string.len == 0) return .{
                     .text = try arena.print(
-                        "{s}: source_revision must be \"latest\" or \"pinned\"",
+                        coord_prompts.WORKFLOW_SOURCE_REV_FMT,
                         .{fn_name},
                     ),
                     .failed = true,
                 };
                 break :blk workflow_journal.SourceRevision.parse(sv.string) catch return .{
                     .text = try arena.print(
-                        "{s}: source_revision must be \"latest\" or \"pinned\"",
+                        coord_prompts.WORKFLOW_SOURCE_REV_FMT,
                         .{fn_name},
                     ),
                     .failed = true,
@@ -13610,7 +13607,7 @@ fn workflow_call_inner(
             {
                 return .{
                     .text = try arena.print(
-                        "{s}: give exactly one of code, path, or name",
+                        coord_prompts.WORKFLOW_EXACTLY_ONE_SOURCE_FMT,
                         .{fn_name},
                     ),
                     .failed = true,
