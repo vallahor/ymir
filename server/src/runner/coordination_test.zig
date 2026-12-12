@@ -924,6 +924,7 @@ test "done auto-fill: minimal done fills checks, red_green, git, not_checked" {
 }
 
 test "deliver parity: omitted verb on standalone inline stage infers verb and auto-fills host" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1031,6 +1032,7 @@ test "deliver parity: omitted verb on standalone inline stage infers verb and au
 }
 
 test "deliver parity: inline workflow stage infers omitted verb and journals host-enriched result" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1180,6 +1182,7 @@ test "deliver parity: inline workflow stage infers omitted verb and journals hos
 }
 
 test "deliver parity: refusals echo caller values, open stage verb, and missing-field template" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

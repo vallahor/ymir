@@ -6467,7 +6467,11 @@ fn deliver(
                 return refused(
                     arena,
                     "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-                    .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, hint },
+                    .{
+                        try link_module.quote_alloc(arena, args.verb),
+                        run_module.TaskKind.NAMES,
+                        hint,
+                    },
                 );
             };
             const open_stage = stage_opt orelse return refused(
