@@ -4297,9 +4297,10 @@ test "codemode resume: a failed run is kept; its report names the statements and
             "kept locals; s1-s2 do not run again and their effects stay. Keep the local names " ++
             "s3 declares.",
     );
+    try expect_has(r.result.text, "\ns3 (line 3):\n  3\terror(\"boom\")");
     try expect_has(
         r.result.text,
-        "\nresume{run=\"r1\", old=[[<the wrong part of s3>]], new=[[<its fix>]]}",
+        "\nresume{run=\"r1\", lines={3, 3}, replace=[[<its fix>]]}",
     );
 }
 
@@ -4325,11 +4326,12 @@ test "codemode resume: the report of a kept run names the statements not run by 
             "\nresume: run r1 kept. If only s4 (the failed statement) must change: one call " ++
             "resume{run=\"r1\", code=[[...]]} runs your code in place of s4, then s5 with the " ++
             "kept locals; s1-s3 do not run again and their effects stay. Keep the local names " ++
-            "s4 declares. For a long s4, old=[[...]], new=[[...]] in place of code " ++
-            "patches its text (it must match once from s4 on), so s4 is not sent again. If the " ++
-            "fix is elsewhere, send a whole script that does not repeat s1-s3. A script that " ++
-            "only reads keeps the run; one with effects drops it." ++
-            "\nresume{run=\"r1\", old=[[<the wrong part of s4>]], new=[[<its fix>]]}",
+            "s4 declares. For a long s4, lines={a, b}, replace=[[...]] or " ++
+            "line=N, before|after|replace=[[...]] in place of code patches its text by line " ++
+            "number, so s4 is not sent again. If the fix is elsewhere, send a whole script " ++
+            "that does not repeat s1-s3. A script that only reads keeps the run; one with " ++
+            "effects drops it.\ns4 (line 4):\n  4\terror(\"boom\")" ++
+            "\nresume{run=\"r1\", lines={4, 4}, replace=[[<its fix>]]}",
     );
     try testing.expect(std.mem.find(u8, r.result.text, "code=[[error(\"boom\")]]") == null);
     try testing.expect(std.mem.find(u8, r.result.text, "statements:") == null);
@@ -4426,18 +4428,31 @@ test "codemode resume: the code runs in place of the failed statement with the k
     try testing.expect(slot.kept == null);
 }
 
-test "codemode resume: old and new patch the failed statement" {
+test "codemode resume: positional lines and line before/after/replace patch the failed statement" {
     var r: Run = .init();
     defer r.deinit();
     var slot: resume_module.Slot = .{};
     defer slot.deinit();
     try go_kept(&r, &slot, KEPT_SCRIPT);
-    try go_kept(
-        &r,
-        &slot,
-        "resume{run=\"r1\", old=[[error(\"boom\")]], new=[[n = n + 2]]}",
-    );
+    // Out-of-range and before-failed-statement patches are refused and keep the run.
+    try go_kept(&r, &slot, "resume{run=\"r1\", line=1, replace=[[local a = 'x']]}");
+    try testing.expect(r.result.failed);
+    try testing.expect(slot.kept != null);
+    try go_kept(&r, &slot, "resume{run=\"r1\", lines={3, 3}, replace=[[n = n + 2]]}");
+    try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 44");
+
+    // line=N, before=... and line=N, after=... work on kept scripts.
+    const multi_script =
+        \\local a = read{path="a.txt"}
+        \\local n = 40
+        \\if n == 40 then error("boom") end
+        \\print(a .. " " .. n)
+    ++ PAD;
+    try go_kept(&r, &slot, multi_script);
+    try go_kept(&r, &slot, "resume{run=\"r2\", line=3, before=[[n = 45]]}");
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 45");
 }
 
 test "codemode resume: a captured local keeps its cell, so a kept function still sees it" {
@@ -8782,11 +8797,12 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     // Pad the trailing comment past RESUME_MIN_REST so the failed edit run is kept.
     const xs: [1060]u8 = @splat('x');
     const pad = " -- " ++ xs ++ "\n";
+    _ = try tree.run("text(read{path='code.txt', lines={1, 3}})");
     const batch_script =
         "local tag = 'kept'\n" ++
         "edit{path='code.txt', edits={\n" ++
-        "  {old=[=[alpha = 1]=], new=[=[alpha = 10]=]},\n" ++
-        "  {old=[=[beta = 999]=], new=[=[beta = 20]=]},\n" ++
+        "  {line=1, replace=[=[alpha = 10]=]},\n" ++
+        "  {lines={9, 10}, replace=[=[beta = 20]=]},\n" ++
         "}}\n" ++
         "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
         pad;
@@ -8795,34 +8811,36 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     try testing.expect(failed.is_error);
     try expect_has(
         failed.text,
-        "resume{run=\"r1\", edit=2, old=[[<fixed old>]], new=[[<fixed new>]]}",
+        "resume{run=\"r1\", edit=2, lines={a, b}, replace=[[<fixed text>]]}",
     );
+    try expect_has(failed.text, "  4\t  {lines={9, 10}, replace=");
 
     // Out-of-range edit=K is refused and keeps the run.
-    const oob = try tree.run("resume{run=\"r1\", edit=5, old=\"beta = 2\"}");
+    const oob = try tree.run("resume{run=\"r1\", edit=5, line=2}");
     try testing.expect(oob.is_error);
     try expect_has(oob.text, "edit=5");
 
-    // Patch edit 2 with new containing ]=] (no Lua long-bracket collision).
+    // Patch edit 2 with range and replace containing ]=] (no Lua long-bracket collision).
     const resumed = try tree.run(
-        "resume{run=\"r1\", edit=2, old=\"beta = 2\", new=\"beta = 20 -- ]=] ok\"}",
+        "resume{run=\"r1\", edit=2, lines={2, 2}, replace=\"beta = 20 -- ]=] ok\"}",
     );
     try testing.expect(!resumed.is_error);
     try expect_has(resumed.text, "kept|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 3\n");
 
-    // Patching only old keeps the original new intact, and single-edit call hints edit=1.
+    // Patching only lines keeps the original replace intact, and single-edit call hints edit=1.
+    _ = try tree.run("text(read{path='code.txt', lines={1, 3}})");
     const single_script =
         "local tag = 'one'\n" ++
-        "edit{path='code.txt', old=[=[gamma = 999]=], new=[=[gamma = 30]=]}\n" ++
+        "edit{path='code.txt', lines={9, 10}, replace=[=[gamma = 30]=]}\n" ++
         "text(tag..'|'..read{path='code.txt', whole=true})\n" ++
         pad;
     const failed2 = try tree.run(single_script);
     try testing.expect(failed2.is_error);
     try expect_has(
         failed2.text,
-        "resume{run=\"r2\", edit=1, old=[[<fixed old>]], new=[[<fixed new>]]}",
+        "resume{run=\"r2\", edit=1, lines={a, b}, replace=[[<fixed text>]]}",
     );
-    const resumed2 = try tree.run("resume{run=\"r2\", edit=1, old=\"gamma = 3\"}");
+    const resumed2 = try tree.run("resume{run=\"r2\", edit=1, line=3}");
     try testing.expect(!resumed2.is_error);
     try expect_has(resumed2.text, "one|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 30\n");
 }
@@ -9115,4 +9133,34 @@ test "codemode edit: positional dry=true validates without modifying disk" {
     try expect_has(r_dry.text, "true|false|");
     const after = try tree.run("text(read{path='dry_pos.txt', whole=true})");
     try testing.expectEqualStrings("first\nsecond\nthird\n", after.text);
+}
+
+test "codemode resume: positional lines and line patch kept script and print numbered snippet" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    // Stop report prints numbered lines of the failed statement s3 (line 3).
+    try expect_has(r.result.text, "  3\terror(\"boom\")\n");
+    try expect_has(r.result.text, "resume{run=\"r1\", lines={3, 3}, replace=[[<its fix>]]}");
+
+    // Replace line 3 via lines={3, 3}, replace=...
+    try go_kept(
+        &r,
+        &slot,
+        "resume{run=\"r1\", lines={3, 3}, replace=[[n = n + 2]]}",
+    );
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 44");
+
+    // Also verify line=N, before=... and line=N, replace=...
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try go_kept(
+        &r,
+        &slot,
+        "resume{run=\"r2\", line=3, replace=[[n = n + 3]]}",
+    );
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 45");
 }

@@ -1716,10 +1716,14 @@ fn keep_plan(
     k.insert = insert;
     k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
     k.id = slot.next_id();
+    const err_text = if (runner.failed_err.len > 0)
+        runner.failed_err
+    else
+        runner.err;
     const failed_edit = if (!insert) try resume_module.failed_edit_index(
         runner.arena,
         runner.failed_tool,
-        runner.failed_err,
+        err_text,
         tree.source[spans[point].start..spans[point].end],
     ) else null;
     runner.resume_text = try resume_module.stop_text(
@@ -9632,7 +9636,7 @@ fn prepare_single_file_edit(
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
 
-    for (item_tables.items) |it| {
+    for (item_tables.items, 1..) |it, item_idx| {
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
             const is_prepend = lua_has_key(ev, it, "prepend");
             const bad = if (is_prepend) "prepend" else "append";
@@ -9810,23 +9814,33 @@ fn prepare_single_file_edit(
                 );
             },
             .not_shown => {
-                return eval.throw_at_caller(
-                    ev,
-                    try format_pos_refusal(
-                        ev.arena,
+                if (first <= total and last <= total) {
+                    const reason = if (item_tables.items.len > 1)
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit {d}: lines {d}-{d} of {s} have not been shown in this session",
+                            .{ item_idx, first, last, id.display_path },
+                        )
+                    else
                         try std.fmt.allocPrint(
                             ev.arena,
                             "edit: lines {d}-{d} of {s} have not been shown in this session",
                             .{ first, last, id.display_path },
+                        );
+                    return eval.throw_at_caller(
+                        ev,
+                        try format_pos_refusal(
+                            ev.arena,
+                            reason,
+                            raw_path,
+                            id,
+                            first,
+                            last,
+                            op_name,
+                            op_text,
                         ),
-                        raw_path,
-                        id,
-                        first,
-                        last,
-                        op_name,
-                        op_text,
-                    ),
-                );
+                    );
+                }
             },
             .touched => {
                 return eval.throw_at_caller(
@@ -9868,15 +9882,23 @@ fn prepare_single_file_edit(
             },
         }
         if (eff_last > total) {
+            const reason = if (item_tables.items.len > 1)
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit {d}: lines {d}-{d} exceed {s} ({d} lines)",
+                    .{ item_idx, eff_first, eff_last, id.display_path, total },
+                )
+            else
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: lines {d}-{d} exceed {s} ({d} lines)",
+                    .{ eff_first, eff_last, id.display_path, total },
+                );
             return eval.throw_at_caller(
                 ev,
                 try format_pos_refusal(
                     ev.arena,
-                    try std.fmt.allocPrint(
-                        ev.arena,
-                        "edit: lines {d}-{d} exceed {s} ({d} lines)",
-                        .{ eff_first, eff_last, id.display_path, total },
-                    ),
+                    reason,
                     raw_path,
                     id,
                     eff_first,
