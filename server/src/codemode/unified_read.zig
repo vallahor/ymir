@@ -58,7 +58,7 @@ pub const FileIdentity = struct {
 pub const RangeStatus = enum { ok, not_shown, changed };
 
 /// One line-count transformation applied by the edit tool since the last read view.
-/// `old_start` is 1-based in the pre-edit file; `old_count == 0` is an insertion before `old_start`.
+/// `old_start` is 1-based in the pre-edit file (`old_count == 0`: insertion before `old_start`).
 pub const LineHunk = struct {
     old_start: u32,
     old_count: u32,

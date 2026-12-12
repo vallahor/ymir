@@ -1978,7 +1978,7 @@ test "guide single_read: fires once per session after two read-only scripts with
     const read_b: Call = .{ .name = "read", .args = "{\"path\":\"src/b.zig\"}", .text = "b" };
     const grep_c: Call = .{ .name = "grep", .args = "{\"pattern\":\"foo\"}", .text = "0 hits" };
 
-    // On by default: two consecutive read-only scripts fire once with combined call, then never again.
+    // On by default: two consecutive read-only scripts fire once with combined call.
     {
         var guide: Guide = .init(testing.allocator);
         defer guide.deinit();
@@ -1990,9 +1990,10 @@ test "guide single_read: fires once per session after two read-only scripts with
         // Two consecutive read-only scripts fire with the combined script.
         _ = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{read_b})}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
         try testing.expectEqualStrings(
-            PREFIX ++ "The last 2 scripts only read files. Put the reads you can name in one script:\n" ++
-                "text(read{path=\"src/a.zig\"}); text(read{path=\"src/b.zig\"})",
+            head ++ "text(read{path=\"src/a.zig\"}); text(read{path=\"src/b.zig\"})",
             fired,
         );
         // At most once per session.
@@ -2018,9 +2019,11 @@ test "guide single_read: fires once per session after two read-only scripts with
         };
         _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{r2})}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
         try testing.expectEqualStrings(
-            PREFIX ++ "The last 2 scripts only read files. Put the reads you can name in one script:\n" ++
-                "text(read{path=\"src/agent/adapter.odin\", lines={{1530, 1589}, {1589, 1602}}})",
+            head ++ "text(read{path=\"src/agent/adapter.odin\", " ++
+                "lines={{1530, 1589}, {1589, 1602}}})",
             fired,
         );
     }
@@ -2046,9 +2049,10 @@ test "guide single_read: fires once per session after two read-only scripts with
         };
         _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
         const fired = try guide.turn(arena, context, &.{script_of(&.{ r2, r3 })}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
         try testing.expectEqualStrings(
-            PREFIX ++ "The last 2 scripts only read files. Put the reads you can name in one script:\n" ++
-                "text(read{path=\"src/t.zig\", lines={{1, 20}, {40, 60}, {70, 90}}}); " ++
+            head ++ "text(read{path=\"src/t.zig\", lines={{1, 20}, {40, 60}, {70, 90}}}); " ++
                 "text(read{path=\"src/u.zig\"})",
             fired,
         );

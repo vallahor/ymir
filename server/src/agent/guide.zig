@@ -1537,7 +1537,9 @@ fn format_combined_reads(
         var has_other = false;
         for (all.items) |s| {
             if (!eql(s.path, path)) continue;
-            if (s.first > 0 and s.last >= s.first and !s.whole and !s.outline and s.symbol.len == 0) {
+            if (s.first > 0 and s.last >= s.first and !s.whole and !s.outline and
+                s.symbol.len == 0)
+            {
                 try ranges.append(arena, .{ .first = s.first, .last = s.last });
             } else {
                 has_other = true;

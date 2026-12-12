@@ -4491,7 +4491,11 @@ fn record_nested(
         .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
-    if (target.is_patch() and !result.failed and std.mem.eql(u8, name, "write")) {
+    const is_write = switch (target) {
+        .builtin => |kind| kind == .write,
+        else => false,
+    };
+    if (is_write and !result.failed) {
         try invalidate_read_path(runner, call.path);
     }
     const patch = if (target.is_patch() and !result.failed)
@@ -8694,8 +8698,12 @@ fn try_default_capped_read(
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
-        return null;
+    const id = (try unified_read.load_file_identity(
+        scratch,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return null;
     const total: u32 = @intCast(id.lines.len);
     // Small files <= 32 KiB and <= DEFAULT_SLICE_LINES stay on harness files.read (keeps long-line
     // cutting and goldens intact). Larger files render whole up to DEFAULT_SLICE_LINES / 48 KiB
@@ -8801,8 +8809,12 @@ fn try_dedup_delegated_read(
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
-        return null;
+    const id = (try unified_read.load_file_identity(
+        scratch,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return null;
     const total: u32 = @intCast(id.lines.len);
     if (total == 0) return null;
 
@@ -8884,8 +8896,12 @@ fn record_delegated_read_text(
     if (runner.options.root.len == 0 or runner.read_call_num == 0) return;
 
     const range = parse_fx2_line_range(text) orelse return;
-    const id = (try unified_read.load_file_identity(arena, io, runner.options.root, raw_path)) orelse
-        return;
+    const id = (try unified_read.load_file_identity(
+        arena,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return;
     const total: u32 = @intCast(id.lines.len);
     if (total == 0) return;
 
@@ -8913,8 +8929,12 @@ fn record_unified_read_entries(
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0 or runner.read_call_num == 0) return;
 
-    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
-        return;
+    const id = (try unified_read.load_file_identity(
+        scratch,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return;
     var ranges: std.ArrayList(unified_read.LineRange) = .empty;
     for (entries) |e| {
         if (e.first > 0 and e.last >= e.first) {
@@ -8948,8 +8968,12 @@ fn apply_unified_read_dedup(
     const io = runner.options.io orelse return original_text;
     if (runner.options.root.len == 0 or runner.read_call_num == 0) return original_text;
 
-    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
-        return original_text;
+    const id = (try unified_read.load_file_identity(
+        scratch,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return original_text;
     const total: u32 = @intCast(id.lines.len);
 
     var asked: std.ArrayList(unified_read.LineRange) = .empty;
@@ -9050,7 +9074,8 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             if (read_fn.kind == .function) {
                 const track_dedup = fields_val.kind == .table and !is_structured and
                     is_dedup_delegated_read(ev, fields_val.u.t);
-                if (track_dedup and !value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"))) {
+                const is_full = value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"));
+                if (track_dedup and !is_full) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
                         return lib.ret1(ev, dedup_val);
                     }
@@ -9207,7 +9232,12 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             };
         if (req.path) |raw_path| {
             if (res.mode == .whole) {
-                try record_unified_read_entries(runner, scratch_arena.allocator(), raw_path, res.entries);
+                try record_unified_read_entries(
+                    runner,
+                    scratch_arena.allocator(),
+                    raw_path,
+                    res.entries,
+                );
             } else if (res.mode == .ranges and !is_structured) {
                 res.text = try apply_unified_read_dedup(
                     runner,
@@ -9530,7 +9560,8 @@ fn format_pos_refusal(
     if (clamped_first > 0 and clamped_last >= clamped_first) {
         const cap_last = @min(clamped_last, clamped_first + 39);
         const slice = id.lines[clamped_first - 1 .. cap_last];
-        @import("../harness/model_text.zig").read(w, id.display_path, clamped_first, total, slice) catch
+        const model_text_mod = @import("../harness/model_text.zig");
+        model_text_mod.read(w, id.display_path, clamped_first, total, slice) catch
             return error.OutOfMemory;
     }
     const quoted = try format_lua_quoted(arena, op_text);
@@ -9597,8 +9628,9 @@ fn prepare_single_file_edit(
         if (!lua_item_has_pos_fields(ev, it)) continue;
 
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
-            const bad = if (lua_has_key(ev, it, "prepend")) "prepend" else "append";
-            const good = if (std.mem.eql(u8, bad, "prepend")) "before" else "after";
+            const is_prepend = lua_has_key(ev, it, "prepend");
+            const bad = if (is_prepend) "prepend" else "append";
+            const good = if (is_prepend) "before" else "after";
             return eval.throw_at_caller(
                 ev,
                 try std.fmt.allocPrint(
@@ -9627,7 +9659,8 @@ fn prepare_single_file_edit(
                 try std.fmt.allocPrint(
                     ev.arena,
                     "edit: line/lines cannot be combined with old, new, between, or insert. " ++
-                        "Form: edit{{path=\"{s}\", lines={{a, b}}, replace=...|before=...|after=...}}",
+                        "Form: edit{{path=\"{s}\", lines={{a, b}}, " ++
+                        "replace=...|before=...|after=...}}",
                     .{raw_path},
                 ),
             );
@@ -9695,7 +9728,7 @@ fn prepare_single_file_edit(
         }
         const op_text = value.as_str(&ev.o, op_val);
 
-        // Guard: lines a-b must have been shown in this session and file unchanged (or safely mapped).
+        // Guard: lines a-b must be shown in this session and unchanged (or safely mapped).
         const id = prep.before_id orelse continue;
         const total: u32 = @intCast(id.lines.len);
         const store = runner.options.session_store orelse {
@@ -9738,10 +9771,22 @@ fn prepare_single_file_edit(
             .mapped => |m| {
                 eff_first = m.mapped.first;
                 eff_last = m.mapped.last;
-                // Rewrite Lua table to the mapped range so harness/files.zig splices at the new lines.
+                // Rewrite Lua table to mapped range so files.zig splices at the new lines.
                 const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
-                try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), value.int_value(eff_first));
-                try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), value.int_value(eff_last));
+                try value.raw_set(
+                    &ev.o,
+                    ev.arena,
+                    arr,
+                    value.int_value(1),
+                    value.int_value(eff_first),
+                );
+                try value.raw_set(
+                    &ev.o,
+                    ev.arena,
+                    arr,
+                    value.int_value(2),
+                    value.int_value(eff_last),
+                );
                 try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
                 try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
                 try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));

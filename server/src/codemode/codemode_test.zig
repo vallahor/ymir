@@ -8738,7 +8738,7 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     try expect_has(resumed2.text, "one|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 30\n");
 }
 
-test "codemode read: unchanged re-read returns compact header plus only unseen lines and invalidates on change" {
+test "codemode read: unchanged re-read returns compact header and invalidates on change" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -8794,12 +8794,16 @@ test "codemode read: unchanged re-read returns compact header plus only unseen l
     try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
 
     // Call 9 + 10: write invalidates even if content looks similar.
-    const wrote = try tree.run("write{path='re.txt', content='one\\nTWO\\nthree\\nfour\\nfive\\nsix\\n'}");
+    const wrote = try tree.run(
+        "write{path='re.txt', content='one\\nTWO\\nthree\\nfour\\nfive\\nsix\\n'}",
+    );
     try testing.expect(!wrote.is_error);
     try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
 
     // Call 11 + 12: shell change invalidates the file.
-    const sh = try tree.run("run{cmd='printf \"ONE\\nTWO\\nthree\\nfour\\nfive\\nsix\\n\" > re.txt'}");
+    const sh = try tree.run(
+        "run{cmd='printf \"ONE\\nTWO\\nthree\\nfour\\nfive\\nsix\\n\" > re.txt'}",
+    );
     try testing.expect(!sh.is_error);
     const want_after_shell =
         "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
@@ -8818,7 +8822,7 @@ test "codemode read: default read returns whole file up to cap and cut line name
     const io = testing.io;
     const arena = tree.memory.allocator();
 
-    // Medium source file: 600 lines, ~36 KB (above the old 32 KB outline cutoff, under 800-line / 48 KB cap).
+    // Medium source file: 600 lines, ~36 KB (above 32 KB outline cutoff, under 800/48 KB cap).
     var med: std.ArrayList(u8) = .empty;
     try med.appendSlice(arena, "pub fn alpha() u32 { return 1; }\n");
     for (2..601) |ln| {
@@ -8930,7 +8934,9 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     });
     _ = try tree.run("text(read{path='map.txt', lines={1, 10}})");
     // Script 1: replace lines 2-3 (2 lines) with 4 lines (+2 shift below line 3).
-    const s1 = try tree.run("text(edit{path='map.txt', lines={2, 3}, replace='b1\\nb2\\nb3\\nb4'})");
+    const s1 = try tree.run(
+        "text(edit{path='map.txt', lines={2, 3}, replace='b1\\nb2\\nb3\\nb4'})",
+    );
     try testing.expect(!s1.is_error);
     try expect_has(s1.text, "lines 2-3 (2) -> 2-5 (4)");
 
@@ -8947,7 +8953,9 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try expect_has(s3.text, "read{path=\"map.txt\"");
 
     // Script 4: outside shell change invalidates line map -> refused with current text!
-    const sh = try tree.run("run{cmd='printf \"X1\\nX2\\nX3\\nX4\\nX5\\nX6\\nX7\\nX8\\nX9\\nX10\\n\" > map.txt'}");
+    const sh = try tree.run(
+        "run{cmd='printf \"X1\\nX2\\nX3\\nX4\\nX5\\nX6\\nX7\\nX8\\nX9\\nX10\\n\" > map.txt'}",
+    );
     try testing.expect(!sh.is_error);
     const s4 = try tree.run("edit{path='map.txt', lines={9, 10}, replace='NOPE'}");
     try testing.expect(s4.is_error);

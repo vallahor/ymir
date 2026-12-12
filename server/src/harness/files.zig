@@ -1409,15 +1409,17 @@ fn write_edit_problem(
             else => return try arena.print("edit {d} must be an object", .{number}),
         };
         // A dropped key would change the edit (all=true, a near typo): refuse it.
+        const BadPosField = enum { prepend, append };
         for (one.object.?.keys()) |key| {
-            if (std.mem.eql(u8, key, "prepend") or std.mem.eql(u8, key, "append")) {
+            if (std.meta.stringToEnum(BadPosField, key) != null) {
                 return try arena.print(
                     "edit {d}: use before= or after= with line=/lines= (not {s})",
                     .{ number, key },
                 );
             }
             if (std.meta.stringToEnum(EditItemField, key) == null) return try arena.print(
-                "edit {d}: unknown field {s}; fields: after, before, last, line, lines, near, new, old, replace",
+                "edit {d}: unknown field {s}; fields: after, before, last, line, lines, " ++
+                    "near, new, old, replace",
                 .{ number, key },
             );
         }
@@ -1495,7 +1497,10 @@ fn edit_item_problem(
     }
     if (parse_pos_range(one) == null) {
         return if (number) |n|
-            try arena.print("edit {d}: lines={{a, b}} / line=N requires integers with 1 <= a <= b", .{n})
+            try arena.print(
+                "edit {d}: lines={{a, b}} / line=N requires integers with 1 <= a <= b",
+                .{n},
+            )
         else
             "lines={a, b} / line=N requires integers with 1 <= a <= b";
     }
@@ -1569,10 +1574,20 @@ const EditItem = union(enum) {
 fn parse_edit_item(one: Args) EditItem {
     if (parse_pos_range(one)) |r| {
         if (one.string("replace")) |s| {
-            return .{ .position = .{ .first = r.first, .last = r.last, .op = .replace, .text = s } };
+            return .{ .position = .{
+                .first = r.first,
+                .last = r.last,
+                .op = .replace,
+                .text = s,
+            } };
         }
         if (one.string("before")) |s| {
-            return .{ .position = .{ .first = r.first, .last = r.last, .op = .before, .text = s } };
+            return .{ .position = .{
+                .first = r.first,
+                .last = r.last,
+                .op = .before,
+                .text = s,
+            } };
         }
         return .{ .position = .{
             .first = r.first,
@@ -2036,7 +2051,10 @@ fn apply_position_edits(
                 var at = found;
                 if (std.mem.findPos(u8, original, found + 1, t.old) != null) {
                     const near = if (use_near) t.near else 0;
-                    const pick = if (near > 0) edit_match.pick_near(original, t.old, near) else null;
+                    const pick = if (near > 0)
+                        edit_match.pick_near(original, t.old, near)
+                    else
+                        null;
                     at = pick orelse return .{ .text = try edit_match.repeated(
                         arena,
                         original,
@@ -2173,10 +2191,8 @@ fn apply_position_edits(
             if (s.new_count > 0 and new_first >= 1 and new_first <= new_total and
                 receipt_lines_used < RECEIPT_LINES_MAX)
             {
-                const capped_end = @min(
-                    new_total,
-                    @min(new_last, new_first + @as(u32, @intCast(RECEIPT_LINES_MAX - receipt_lines_used)) - 1),
-                );
+                const rem: u32 = @intCast(RECEIPT_LINES_MAX - receipt_lines_used);
+                const capped_end = @min(new_total, @min(new_last, new_first + rem - 1));
                 if (capped_end >= new_first) {
                     const slice = new_lines[new_first - 1 .. capped_end];
                     try shown_regions.append(arena, .{ .first = new_first, .lines = slice });
