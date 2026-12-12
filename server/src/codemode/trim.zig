@@ -87,7 +87,7 @@ fn fit_plain(
             arena,
             "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
                 "full output saved to {s}; Next step: filter in Lua " ++
-                "(for l in lines({f}) do ... end) or read{{path={f}, offset=1, limit=80}}]\n",
+                "(for l in lines({f}) do ... end) or read{{path={f}, limit=80}}]\n",
             .{
                 label,
                 max_bytes,
@@ -121,7 +121,7 @@ fn fit_plain(
             arena,
             "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
                 "full output saved to {s}; Next step: filter in Lua " ++
-                "(for l in lines({f}) do ... end) or read{{path={f}, offset=1, limit=80}}]\n",
+                "(for l in lines({f}) do ... end) or read{{path={f}, limit=80}}]\n",
             .{
                 label,
                 kept.len,

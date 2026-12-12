@@ -36,6 +36,7 @@ const BEHAVIOR = [_][]const u8{
     "command",
     "edits",
     "content",
+    "append",
     "pattern",
     "action",
     "text",

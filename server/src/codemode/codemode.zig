@@ -35,6 +35,7 @@ const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const harness_catalog = @import("../harness/catalog.zig");
+const model_text = @import("../harness/model_text.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
@@ -1676,10 +1677,23 @@ fn keep_plan(
     k.insert = insert;
     k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
     k.id = slot.next_id();
+    const failed_edit = if (!insert) try resume_module.failed_edit_index(
+        runner.arena,
+        runner.failed_tool,
+        runner.failed_err,
+        tree.source[spans[point].start..spans[point].end],
+    ) else null;
     runner.resume_text = try resume_module.stop_text(
         runner.arena,
         tree,
-        .{ .id = k.id, .at = at, .point = point, .insert = insert, .kind = .failed },
+        .{
+            .id = k.id,
+            .at = at,
+            .point = point,
+            .insert = insert,
+            .kind = .failed,
+            .failed_edit = failed_edit,
+        },
     );
     return true;
 }
@@ -8679,7 +8693,16 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (lim_v.kind == .int and lim_v.u.i > 0) req.limit = @intCast(lim_v.u.i);
 
     req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole"));
-    req.lines = value.truthy(value.raw_get_str(&ev.o, tbl, "lines"));
+    const lines_v = value.raw_get_str(&ev.o, tbl, "lines");
+    switch (lines_v.kind) {
+        .nil => {},
+        .bool => req.lines = lines_v.u.b,
+        .table => req.ranges = try parse_line_ranges(ev, lines_v.u.t),
+        else => return eval.throw_at_caller(
+            ev,
+            "read: lines must be true, {start, end}, or {{start, end}, ...}",
+        ),
+    }
     req.json = value.truthy(value.raw_get_str(&ev.o, tbl, "json"));
     req.jsonl = value.truthy(value.raw_get_str(&ev.o, tbl, "jsonl"));
     req.outline = value.truthy(value.raw_get_str(&ev.o, tbl, "outline"));
@@ -8785,6 +8808,50 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             try set_val(ev, out, "data", decoded);
             try set_val(ev, out, "json", decoded);
             try set_str(ev, out, "mode", "json");
+        } else if (req.ranges.len > 0) {
+            if (req.offset != null or req.limit != null or req.whole or req.jsonl or
+                req.outline or req.symbol != null or req.symbols.len > 0 or req.region != null or
+                req.tail != null)
+            {
+                return eval.throw_at_caller(
+                    ev,
+                    try unified_read.format_error(ev.arena, error.InvalidCombination, p),
+                );
+            }
+            const file_lines = try @import("../scout/line_finder.zig").split_lines(
+                ev.arena,
+                rf.content,
+            );
+            const total: u32 = @intCast(file_lines.len);
+            const entries = try ev.arena.alloc(unified_read.ReadEntry, req.ranges.len);
+            const rendered = try ev.arena.alloc(model_text.ReadRange, req.ranges.len);
+            for (req.ranges, 0..) |r, idx| {
+                const first: u32 = if (total == 0 or r.first > total) 0 else r.first;
+                const last: u32 = if (first == 0) 0 else @min(total, r.last);
+                const slice: []const []const u8 = if (first == 0)
+                    &.{}
+                else
+                    file_lines[first - 1 .. last];
+                entries[idx] = .{
+                    .path = p,
+                    .first = first,
+                    .last = last,
+                    .total = total,
+                    .truncated = false,
+                    .payload = .{ .lines = slice },
+                };
+                rendered[idx] = .{ .first = first, .lines = slice };
+            }
+            var buf: std.Io.Writer.Allocating = .init(ev.arena);
+            model_text.read_ranges(&buf.writer, p, total, rendered) catch {
+                return error.OutOfMemory;
+            };
+            return lib.ret1(ev, try read_result_to_lua(ev, .{
+                .mode = .ranges,
+                .entries = entries,
+                .truncated = false,
+                .text = buf.written(),
+            }));
         } else if (req.lines) {
             const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
             var it = std.mem.splitScalar(u8, rf.content, '\n');
@@ -8888,9 +8955,66 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
             }
         }
     }
+    if (res.mode == .ranges and res.entries.len > 1) {
+        try set_str(ev, out, "path", res.entries[0].path);
+        try set_val(ev, out, "total", value.int_value(@intCast(res.entries[0].total)));
+    }
     try set_val(ev, out, "entries", value.table_value(entries_tbl));
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
     return helpers.text_result(ev, out);
+}
+
+fn parse_one_line_range(ev: *Eval, tbl: TableId) LuaFailure!unified_read.LineRange {
+    const n = value.raw_len(&ev.o, tbl);
+    if (n != 2) {
+        return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+    }
+    const a = value.raw_get(&ev.o, tbl, value.int_value(1));
+    const b = value.raw_get(&ev.o, tbl, value.int_value(2));
+    if (a.kind != .int or b.kind != .int or a.u.i < 1 or b.u.i < a.u.i or
+        b.u.i > std.math.maxInt(u32))
+    {
+        return eval.throw_at_caller(
+            ev,
+            "read: line range bounds must be positive integers with start <= end",
+        );
+    }
+    return .{ .first = @intCast(a.u.i), .last = @intCast(b.u.i) };
+}
+
+fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.LineRange {
+    const n = value.raw_len(&ev.o, tbl);
+    if (n == 0) {
+        return eval.throw_at_caller(
+            ev,
+            "read: lines range table cannot be empty; use {start, end} or {{start, end}, ...}",
+        );
+    }
+    const first = value.raw_get(&ev.o, tbl, value.int_value(1));
+    if (first.kind == .int) {
+        const out = try ev.arena.alloc(unified_read.LineRange, 1);
+        out[0] = try parse_one_line_range(ev, tbl);
+        return out;
+    }
+    if (first.kind == .table) {
+        if (n > unified_read.RANGES_MAX) {
+            return eval.throw_at_caller(ev, "read: too many line ranges");
+        }
+        const out = try ev.arena.alloc(unified_read.LineRange, @intCast(n));
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const item = value.raw_get(&ev.o, tbl, value.int_value(i));
+            if (item.kind != .table) {
+                return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+            }
+            out[@intCast(i - 1)] = try parse_one_line_range(ev, item.u.t);
+        }
+        return out;
+    }
+    return eval.throw_at_caller(
+        ev,
+        "read: lines must be true, {start, end}, or {{start, end}, ...}",
+    );
 }
 
 fn is_single_file_exact_edit(ev: *Eval, tbl: TableId) bool {
@@ -9147,7 +9271,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     };
 
     // Enforce PolicyGate before scanning files.
-    const gate_tool = if (req.pattern != null) "grep" else "find";
+    const gate_tool = if (req.pattern != null or req.patterns.len > 0) "grep" else "find";
     if (try gate_check(ev, gate_tool, encoded)) |why| return eval.throw(ev, why);
 
     if (runner.options.root.len > 0 and runner.options.io != null) {
@@ -9239,8 +9363,43 @@ fn grep_result_to_lua(
     }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
 
+    try set_val(ev, out, "rows", value.table_value(try grep_rows_to_lua(ev, res.rows)));
+    if (res.groups.len > 0) {
+        const groups_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (res.groups, 0..) |grp, gidx| {
+            const gt = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try set_str(ev, gt, "pattern", grp.pattern);
+            try set_val(ev, gt, "total", value.int_value(@intCast(grp.total)));
+            try set_val(ev, gt, "truncated", value.bool_value(grp.truncated));
+            try set_str(ev, gt, "text", grp.text);
+            const gpaths = try value.new_table(&ev.o, ev.arena, 0, .array);
+            for (grp.unique_paths, 0..) |p, pidx| try set_idx_str(ev, gpaths, pidx + 1, p);
+            try set_val(ev, gt, "paths", value.table_value(gpaths));
+            try set_val(ev, gt, "rows", value.table_value(try grep_rows_to_lua(ev, grp.rows)));
+            try set_idx(ev, groups_tbl, gidx + 1, value.table_value(gt));
+        }
+        try set_val(ev, out, "groups", value.table_value(groups_tbl));
+    }
+    return helpers.text_result(ev, out);
+}
+
+fn grep_context_to_lua(
+    ev: *Eval,
+    lines: []const unified_grep.ContextLine,
+) LuaFailure!TableId {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (lines, 0..) |ln, idx| {
+        const item = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, item, "line", value.int_value(@intCast(ln.line)));
+        try set_str(ev, item, "text", ln.text);
+        try set_idx(ev, tbl, idx + 1, value.table_value(item));
+    }
+    return tbl;
+}
+
+fn grep_rows_to_lua(ev: *Eval, rows: unified_grep.Rows) LuaFailure!TableId {
     const rows_tbl = try value.new_table(&ev.o, ev.arena, 0, .array);
-    switch (res.rows) {
+    switch (rows) {
         .content => |items| for (items, 0..) |row, idx| {
             const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
             try set_str(ev, rt, "path", row.path);
@@ -9249,6 +9408,14 @@ fn grep_result_to_lua(
             try set_str(ev, rt, "text", row.text);
             if (row.symbol) |sym| try set_str(ev, rt, "symbol", sym);
             if (row.kind) |knd| try set_str(ev, rt, "kind", knd);
+            if (row.before.len > 0) {
+                const before = try grep_context_to_lua(ev, row.before);
+                try set_val(ev, rt, "before", value.table_value(before));
+            }
+            if (row.after.len > 0) {
+                const after = try grep_context_to_lua(ev, row.after);
+                try set_val(ev, rt, "after", value.table_value(after));
+            }
             try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
         },
         .files => |items| for (items, 0..) |row, idx| {
@@ -9265,8 +9432,7 @@ fn grep_result_to_lua(
             try set_idx(ev, rows_tbl, idx + 1, value.table_value(rt));
         },
     }
-    try set_val(ev, out, "rows", value.table_value(rows_tbl));
-    return helpers.text_result(ev, out);
+    return rows_tbl;
 }
 
 fn quote_argv_for_shell(arena: Allocator, argv: []const []const u8) Allocator.Error![]const u8 {
