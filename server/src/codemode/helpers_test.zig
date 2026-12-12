@@ -6250,6 +6250,56 @@ test "orch-flow: deliver helper binds through coordination" {
     try testing.expect(std.mem.find(u8, r.text, "nil value") == null);
 }
 
+test "deliver parity: codemode.run passes deliver without verb through static_check and helpers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var desk: Desk = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const direct = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = deliver{status='pass', summary='coded it'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!direct.failed);
+    try testing.expectEqualStrings("3", direct.text);
+    try testing.expectEqualStrings(
+        "deliver {\"status\":\"pass\",\"summary\":\"coded it\"}",
+        desk.seen,
+    );
+
+    const nested = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = deliver{result={status='pass', summary='nested'}} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!nested.failed);
+    try testing.expectEqualStrings("3", nested.text);
+    try testing.expectEqualStrings(
+        "deliver {\"result\":{\"status\":\"pass\",\"summary\":\"nested\"}}",
+        desk.seen,
+    );
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('deliver')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig.failed);
+    try testing.expect(std.mem.find(u8, sig.text, "deliver{verb?:") != null);
+    const help = @import("help.zig");
+    const deliver_args = help.ARGUMENTS.get("deliver") orelse return error.TestExpectedEqual;
+    try testing.expectEqual(@as(usize, 0), deliver_args.variants[0].required.?.len);
+}
+
 test "workflow W2 help and contract: signature and contract golden" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

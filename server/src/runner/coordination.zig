@@ -6417,8 +6417,9 @@ fn deliver(
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
-    if (try coordination.open_workflow_stage(arena)) |wf_stage| {
-        return coordination.deliver_workflow_stage(arena, wf_stage, args_json, stop);
+    const wf_stages = try coordination.open_workflow_stages(arena);
+    if (wf_stages.len > 0) {
+        return coordination.deliver_workflow_stage(arena, wf_stages, args_json, stop);
     }
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => {},
@@ -6982,7 +6983,6 @@ fn build_typed_result(
     call_values: result_module.CallValues,
 ) Allocator.Error!BuiltResult {
     const pfx = verb.prefix();
-    const call_name = verb.call_name();
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
     const files_cut = facts.files_cut or facts.files.len > RESULT_LIST_MAX;
@@ -7202,9 +7202,8 @@ fn build_typed_result(
                             )
                         else
                             try arena.print(
-                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                                    "verdict=\"approve\"|\"changes\"}}",
-                                .{ pfx, detail, call_name },
+                                "{s}: {s}. Form: {s}",
+                                .{ pfx, detail, try refusal_form(arena, verb, kind, call_values) },
                             ),
                     };
                 };
@@ -7284,9 +7283,8 @@ fn build_typed_result(
                             )
                         else
                             try arena.print(
-                                "{s}: {s}. Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                                    "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
-                                .{ pfx, detail, call_name },
+                                "{s}: {s}. Form: {s}",
+                                .{ pfx, detail, try refusal_form(arena, verb, kind, call_values) },
                             ),
                     };
                 };
@@ -13264,21 +13262,20 @@ fn workflow_inline_result(
     return error.OutOfMemory;
 }
 
-/// The live workflow whose open inline stage the caller ends with `deliver{}`: a child
-/// workflow of main, an oracle or an orchestrator, or the parent workflow of the solo actor
-/// of an `inline_background` workflow. Null when there is none.
+/// Live workflows whose open inline stage the caller can end with `deliver{}`: child
+/// workflows of main, an oracle or an orchestrator, or the parent workflow of the solo actor
+/// of an `inline_background` workflow. Empty when there is none.
 const OpenWorkflowStage = struct {
     workflow_id: []const u8,
     verb: ?run_module.TaskKind,
-    count: usize = 1,
 };
 
-fn open_workflow_stage(
+fn open_workflow_stages(
     coordination: *Coordination,
     arena: Allocator,
-) Allocator.Error!?OpenWorkflowStage {
+) Allocator.Error![]const OpenWorkflowStage {
     const caller = coordination.coordinator.caller;
-    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return null;
+    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return &.{};
     switch (caller.role) {
         .main, .oracle, .orchestrator => {
             const children = db_module.run_load_children(
@@ -13287,45 +13284,39 @@ fn open_workflow_stage(
                 caller.id,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
+                else => return &.{},
             };
-            var found: ?OpenWorkflowStage = null;
+            var stages: std.ArrayList(OpenWorkflowStage) = .empty;
             for (children) |child| {
                 if (child.role != .workflow or !child.state.live()) continue;
                 if (child.inline_stage_seq == null) continue;
-                if (found) |*f| {
-                    f.count += 1;
-                } else {
-                    found = .{
-                        .workflow_id = child.id,
-                        .verb = child.inline_stage_verb,
-                        .count = 1,
-                    };
-                }
+                try stages.append(arena, .{
+                    .workflow_id = child.id,
+                    .verb = child.inline_stage_verb,
+                });
             }
-            return found;
+            return stages.items;
         },
         .subagent => {
             const own = (db_module.run_get(coordination.db, arena, caller.id) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return null,
-                }) orelse return null;
+                    else => return &.{},
+                }) orelse return &.{};
             const parent = (db_module.run_get(coordination.db, arena, own.parent) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return null,
-                }) orelse return null;
-            if (parent.role != .workflow or !parent.state.live()) return null;
-            if (parent.exec_mode != .inline_background) return null;
-            if (parent.inline_stage_seq == null) return null;
-            return .{
+                    else => return &.{},
+                }) orelse return &.{};
+            if (parent.role != .workflow or !parent.state.live()) return &.{};
+            if (parent.exec_mode != .inline_background) return &.{};
+            if (parent.inline_stage_seq == null) return &.{};
+            return try arena.dupe(OpenWorkflowStage, &.{.{
                 .workflow_id = parent.id,
                 .verb = parent.inline_stage_verb,
-                .count = 1,
-            };
+            }});
         },
-        .reviewer, .specialist, .consultant, .workflow => return null,
+        .reviewer, .specialist, .consultant, .workflow => return &.{},
     }
 }
 
@@ -13350,6 +13341,14 @@ fn build_workflow_stage_outcome(
     if (parsed == .object) {
         var it = parsed.object.iterator();
         while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+        if (parsed.object.get("result")) |typed| if (typed == .object) {
+            var typed_it = typed.object.iterator();
+            while (typed_it.next()) |entry| {
+                if (!result.contains(entry.key_ptr.*)) {
+                    try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+        };
     }
     if (args_result) |value| if (value == .object) {
         var it = value.object.iterator();
@@ -13359,16 +13358,6 @@ fn build_workflow_stage_outcome(
             }
         }
     };
-    if (parsed == .object) {
-        if (parsed.object.get("result")) |typed| if (typed == .object) {
-            var it = typed.object.iterator();
-            while (it.next()) |entry| {
-                if (!result.contains(entry.key_ptr.*)) {
-                    try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-                }
-            }
-        };
-    }
     if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
     if (!result.contains("summary")) {
         try result.put(arena, "summary", .{ .string = merged.summary });
@@ -13380,57 +13369,94 @@ fn build_workflow_stage_outcome(
     );
 }
 
-/// `deliver{}` for the open stage of workflow `wf_stage.workflow_id`: validates the result as a
-/// report of the stage verb, then the scheduler journals it and advances the workflow.
+/// `deliver{}` for an open inline workflow stage: selects the matching workflow from
+/// `wf_stages`, validates the result as a report of the stage verb, then journals and advances.
 fn deliver_workflow_stage(
     coordination: *Coordination,
     arena: Allocator,
-    wf_stage: OpenWorkflowStage,
+    wf_stages: []const OpenWorkflowStage,
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
-    const workflow_id = wf_stage.workflow_id;
+    std.debug.assert(wf_stages.len > 0);
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
     const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
-    const task_kind: run_module.TaskKind = if (verb_word.len == 0) blk: {
-        if (wf_stage.count > 1) return refused(
-            arena,
-            "deliver{{}}: multiple inline workflow stages are open; pass verb=\"...\".",
-            .{},
-        );
-        break :blk wf_stage.verb orelse return refused(
-            arena,
-            "deliver{{}}: no open inline workflow stage.",
-            .{},
-        );
-    } else blk: {
-        const parsed = run_module.TaskKind.parse(verb_word) catch {
-            const hint = if (wf_stage.verb) |expected|
-                try result_module.call_hint(arena, .deliver, expected, deliver_call_values(args))
-            else
-                DELIVER_FORM;
-            return refused(
+    const workflow_id: []const u8, const task_kind: run_module.TaskKind =
+        if (verb_word.len == 0) blk: {
+            if (wf_stages.len > 1) return refused(
                 arena,
-                "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-                .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, hint },
+                "deliver{{}}: multiple inline workflow stages are open; pass verb=\"...\".",
+                .{},
             );
+            const stage = wf_stages[0];
+            const expected = stage.verb orelse return refused(
+                arena,
+                "deliver{{}}: no open inline workflow stage.",
+                .{},
+            );
+            break :blk .{ stage.workflow_id, expected };
+        } else blk: {
+            const parsed = run_module.TaskKind.parse(verb_word) catch {
+                const hint = if (wf_stages.len == 1) blk_hint: {
+                    break :blk_hint if (wf_stages[0].verb) |expected|
+                        try result_module.call_hint(
+                            arena,
+                            .deliver,
+                            expected,
+                            deliver_call_values(args),
+                        )
+                    else
+                        DELIVER_FORM;
+                } else DELIVER_FORM;
+                return refused(
+                    arena,
+                    "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+                    .{
+                        try link_module.quote_alloc(arena, args.verb),
+                        run_module.TaskKind.NAMES,
+                        hint,
+                    },
+                );
+            };
+            if (wf_stages.len == 1) {
+                const stage = wf_stages[0];
+                if (stage.verb) |expected| if (expected != parsed) {
+                    const hint = try result_module.call_hint(
+                        arena,
+                        .deliver,
+                        expected,
+                        deliver_call_values(args),
+                    );
+                    return refused(
+                        arena,
+                        "deliver{{}}: open inline stage is \"{s}\", not \"{s}\". Form: {s}",
+                        .{ @tagName(expected), @tagName(parsed), hint },
+                    );
+                };
+                break :blk .{ stage.workflow_id, parsed };
+            }
+            var matched: ?OpenWorkflowStage = null;
+            var match_count: usize = 0;
+            for (wf_stages) |stage| {
+                if (stage.verb == parsed) {
+                    matched = stage;
+                    match_count += 1;
+                }
+            }
+            if (match_count == 0) return refused(
+                arena,
+                "deliver{{}}: no open inline workflow stage for verb \"{s}\". Form: {s}",
+                .{ @tagName(parsed), DELIVER_FORM },
+            );
+            if (match_count > 1) return refused(
+                arena,
+                "deliver{{}}: {d} open inline workflow stages match verb \"{s}\"; " ++
+                    "only one open stage per verb can be delivered.",
+                .{ match_count, @tagName(parsed) },
+            );
+            break :blk .{ matched.?.workflow_id, parsed };
         };
-        if (wf_stage.count == 1) if (wf_stage.verb) |expected| if (expected != parsed) {
-            const hint = try result_module.call_hint(
-                arena,
-                .deliver,
-                expected,
-                deliver_call_values(args),
-            );
-            return refused(
-                arena,
-                "deliver{{}}: open inline stage is \"{s}\", not \"{s}\". Form: {s}",
-                .{ @tagName(expected), @tagName(parsed), hint },
-            );
-        };
-        break :blk parsed;
-    };
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
         .refused => |why| {
@@ -24854,7 +24880,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     try testing.expect(bad_verdict.failed);
     try testing.expectEqualStrings(
         "deliver{}: verdict \"maybe\" is not \"approve\" or \"changes\". " ++
-            "Form: deliver{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+            "Form: deliver{verb=\"review\", status=\"issues\", summary=\"r\", " ++
+            "result={verdict=\"approve\"|\"changes\"}}",
         bad_verdict.text,
     );
 }

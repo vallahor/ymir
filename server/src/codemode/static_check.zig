@@ -65,7 +65,6 @@ const HELPER_MEANT = [_]Meant{
 const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&.{}, .{
     .stacks = &.{"pid"},
     .done = &.{"status"},
-    .deliver = &.{"verb"},
     .msg = &.{"text"},
 });
 

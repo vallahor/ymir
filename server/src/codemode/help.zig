@@ -71,7 +71,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "checks=\"from_run\"}\n" ++
         "  -- issues: done{status=\"issues\", summary=\"server fixed; gui unchecked\", " ++
         "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
-    .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
+    .{ "deliver", "deliver{verb?:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
         "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
         "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
         "inline stage and records the validated result; for a workflow stage it returns the " ++
@@ -511,7 +511,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
                 "notes",        "criteria", "rework",
             },
-            .required = &.{"verb"},
+            .required = &.{},
         },
     } } },
     .{ "done", Arguments{ .variants = &.{

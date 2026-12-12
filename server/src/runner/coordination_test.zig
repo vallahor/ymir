@@ -1306,4 +1306,421 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
             "result={cause=\"...\", red_green={\"pkg.test\"}}, " ++
             "checks={{cmd=\"zig build check -Dui=none\", exit=0}}}",
     ) != null);
+
+    // 6. Non-pass invalid verdict refusals for review and eval echo caller status via refusal_form.
+    const close_fix = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"blocked\",\"summary\":\"closing fix stage\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(!close_fix.failed);
+
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .review)) == null);
+    const bad_review_verdict = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"issues\",\"summary\":\"partial review\",\"verdict\":\"bogus\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(bad_review_verdict.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_review_verdict.text,
+        "Form: deliver{verb=\"review\", status=\"issues\", summary=\"partial review\", " ++
+            "result={verdict=\"approve\"|\"changes\"}",
+    ) != null);
+    const close_review = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"blocked\",\"summary\":\"closing review stage\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(!close_review.failed);
+
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .eval)) == null);
+    const bad_eval_verdict = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"issues\",\"summary\":\"partial eval\",\"verdict\":\"bogus\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(bad_eval_verdict.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_eval_verdict.text,
+        "Form: deliver{verb=\"eval\", status=\"issues\", summary=\"partial eval\", " ++
+            "result={verdict=\"pass\"|\"fail\", criteria=",
+    ) != null);
+}
+
+const EmptyCatalog = struct {
+    fn catalog() @import("../codemode/catalog.zig").Catalog {
+        const S = struct {
+            const C = @import("../codemode/catalog.zig");
+            fn list(_: *anyopaque) []const C.Tool {
+                return &.{};
+            }
+            fn start(
+                _: *anyopaque,
+                _: []const u8,
+                _: []const u8,
+                _: C.StartOptions,
+                _: *const std.atomic.Value(bool),
+            ) C.StartError!C.CallId {
+                return error.UnknownTool;
+            }
+            fn wait(_: *anyopaque, _: C.CallId, _: std.mem.Allocator) error{OutOfMemory}!C.Result {
+                return .{ .text = "" };
+            }
+            var dummy: u8 = 0;
+            const vtable: C.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+        };
+        return .{ .context = @ptrCast(&S.dummy), .vtable = &S.vtable };
+    }
+};
+
+test "deliver parity: codemode.run delivers without verb end-to-end through coordination" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+    const codemode = @import("../codemode/codemode.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var clock: clock_module.FakeClock = .{ .wall = 8100 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_lua_del", .session = "s_lua_del", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
+
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(main_coord.db, arena, "sup:s_lua_del", 8101, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+
+    const lua_res = try codemode.run(
+        gpa,
+        arena,
+        EmptyCatalog.catalog(),
+        "local r = deliver{status=\"pass\", summary=\"coded via lua\"} " ++
+            "return r.kind .. \"|\" .. r.checks[1].cmd .. \"|\" .. r.summary",
+        .{ .stop = &stop, .coordination = h },
+    );
+    errdefer std.debug.print("codemode deliver failed: {s}\n", .{lua_res.text});
+    try testing.expect(!lua_res.failed);
+    try testing.expectEqualStrings("code|zig build check -Dui=none|coded via lua", lua_res.text);
+}
+
+test "deliver parity: multiple open inline workflows match by verb and refuse invalid or ambiguous" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_wf_multi", .session = "s_wf_multi", .cwd = tree, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer main_coord.deinit();
+
+    // Open workflow A on `code` and workflow B on `review`.
+    const wf_a_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .@"inline" = true,
+        .code = "local s = subagent.start{kind=\"code\", task=\"code A\"}\nreturn \"A:\" .. s.summary",
+    }, .{});
+    const wf_a = try call_with_host(&host, &main_coord, arena, .workflow, wf_a_args);
+    try testing.expect(!wf_a.failed);
+    try testing.expect(std.mem.find(u8, wf_a.text, "stage 1 (code): code A") != null);
+
+    const wf_b_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .@"inline" = true,
+        .code = "local r = subagent.start{kind=\"review\", task=\"review B\"}\n" ++
+            "return \"B:\" .. r.verdict",
+    }, .{});
+    const wf_b = try call_with_host(&host, &main_coord, arena, .workflow, wf_b_args);
+    try testing.expect(!wf_b.failed);
+    try testing.expect(std.mem.find(u8, wf_b.text, "stage 1 (review): review B") != null);
+
+    // 1. Omitted verb refuses because multiple inline workflow stages are open.
+    const omitted = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"ambiguous\"}",
+    );
+    try testing.expect(omitted.failed);
+    try testing.expect(
+        std.mem.find(u8, omitted.text, "multiple inline workflow stages are open") != null,
+    );
+
+    // 2. Invalid verb falls back to DELIVER_FORM instead of echoing workflow A's verb.
+    const bad_verb = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"bogus\",\"status\":\"pass\",\"summary\":\"oops\"}",
+    );
+    try testing.expect(bad_verb.failed);
+    try testing.expect(
+        std.mem.find(u8, bad_verb.text, "Form: deliver{verb=\"code\"|\"fix\"|") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, bad_verb.text, "Form: deliver{verb=\"code\", status=") == null,
+    );
+
+    // 3. Valid verb matching 0 open stages refuses clearly.
+    const no_match = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"wrong verb\"}",
+    );
+    try testing.expect(no_match.failed);
+    try testing.expect(
+        std.mem.find(u8, no_match.text, "no open inline workflow stage for verb \"fix\"") != null,
+    );
+
+    // 4. verb="review" routes cleanly to workflow B (the second open workflow).
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(host.db, arena, "sup:s_wf_multi", 8201, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    const done_b = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"review\",\"status\":\"pass\",\"summary\":\"looks good\"," ++
+            "\"result\":{\"verdict\":\"approve\"}}",
+    );
+    errdefer std.debug.print("deliver workflow B failed: {s}\n", .{done_b.text});
+    try testing.expect(!done_b.failed);
+    try testing.expect(std.mem.find(u8, done_b.text, "done: B:approve") != null);
+
+    // 5. Only workflow A remains open; omitted verb now delivers cleanly to workflow A.
+    const done_a = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"coded A\"}",
+    );
+    errdefer std.debug.print("deliver workflow A failed: {s}\n", .{done_a.text});
+    try testing.expect(!done_a.failed);
+    try testing.expect(std.mem.find(u8, done_a.text, "done: A:coded A") != null);
+
+    // 6. Two open workflows on the same verb refuse clearly as ambiguous.
+    const wf_c = try call_with_host(&host, &main_coord, arena, .workflow, wf_a_args);
+    try testing.expect(!wf_c.failed);
+    const wf_d = try call_with_host(&host, &main_coord, arena, .workflow, wf_a_args);
+    try testing.expect(!wf_d.failed);
+    const dup_verb = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"which one\"}",
+    );
+    try testing.expect(dup_verb.failed);
+    try testing.expect(
+        std.mem.find(u8, dup_verb.text, "2 open inline workflow stages match verb \"code\"") != null,
+    );
+}
+
+test "deliver parity: host-enriched typed result fields win over conflicting raw args.result" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_wf_prio", .session = "s_wf_prio", .cwd = tree, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer main_coord.deinit();
+
+    const wf_code =
+        "local s = subagent.start{kind=\"code\", task=\"implement\"}\n" ++
+        "local r = subagent.start{kind=\"review\", task=\"review\"}\n" ++
+        "local commit_ok = (s.commit == s.sha and s.commit ~= \"0000000fake\") and \"ok\" or s.commit\n" ++
+        "local file_ok = (s.files[1] ~= \"bogus.zig\") and \"ok\" or s.files[1]\n" ++
+        "return commit_ok .. \"|\" .. file_ok .. \"|\" .. s.tests[1].name .. \"|\" .. " ++
+        "s.custom_tag .. \"|\" .. r.verdict .. \"|\" .. r.review_tag";
+    const start_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .@"inline" = true,
+        .code = wf_code,
+    }, .{});
+    const stage1 = try call_with_host(&host, &main_coord, arena, .workflow, start_args);
+    try testing.expect(!stage1.failed);
+
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(host.db, arena, "sup:s_wf_prio", 8300, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=host_wins'",
+        .names = &.{"host_wins"},
+        .state = "oldbase0000",
+        .ok = false,
+        .exit = 1,
+        .failed = &.{"runner.host_wins"},
+    });
+    try red_green.save(host.db, arena, "sup:s_wf_prio", 8301, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    try red_green.save(host.db, arena, "sup:s_wf_prio", 8302, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=host_wins'",
+        .names = &.{"host_wins"},
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+
+    // Pass conflicting commit/files/tests in args.result alongside custom_tag.
+    const stage2 = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"coded it\",\"result\":{" ++
+            "\"commit\":\"0000000fake\",\"files\":[\"bogus.zig\"]," ++
+            "\"tests\":[{\"name\":\"fake.test\",\"green\":false}],\"custom_tag\":\"keep_me\"}}",
+    );
+    errdefer std.debug.print("stage 1 deliver failed: {s}\n", .{stage2.text});
+    try testing.expect(!stage2.failed);
+
+    // Pass unnormalized whitespace verdict alongside custom review_tag; normalized typed wins.
+    const finished = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"reviewed\",\"result\":{" ++
+            "\"verdict\":\"  approve  \",\"review_tag\":\"rev99\"}}",
+    );
+    errdefer std.debug.print("stage 2 deliver failed: {s}\n", .{finished.text});
+    try testing.expect(!finished.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        finished.text,
+        "done: ok|ok|runner.host_wins|keep_me|approve|rev99",
+    ) != null);
 }

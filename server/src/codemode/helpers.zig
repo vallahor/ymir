@@ -460,7 +460,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
             "notes",        "criteria", "rework",
         },
-        .usage = "deliver{verb, status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, " ++
+        .usage = "deliver{verb?, status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, " ++
             "result?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
             "dirty, no_changes, at, line, red_green, kind, result}",
@@ -1253,7 +1253,7 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         else
             &.{.{ .field = "from", .choice = "entity/table/qid, or continue=/recall=/queries=" }},
         .done => &.{.{ .field = "status" }},
-        .deliver => &.{.{ .field = "verb" }},
+        .deliver => &.{},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
