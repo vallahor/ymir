@@ -12948,3 +12948,541 @@ test "agent core: resumed sessions emit distinct usage_ledger rows and preserve 
     const stored_key = stmt.column_text(0);
     try testing.expect(std.mem.startsWith(u8, stored_key, &long_session_b));
 }
+
+const RouteStubTools = struct {
+    reply_text: []const u8 = "ok",
+    reply_error: bool = false,
+
+    const SCHEMAS = [_]types.ToolSchema{
+        .{ .name = "edit", .description = "edit", .schema = "{}" },
+        .{ .name = "read", .description = "read", .schema = "{}" },
+        .{ .name = "done", .description = "done", .schema = "{}" },
+        .{ .name = "subagent.code", .description = "code", .schema = "{}" },
+        .{ .name = "subagent.fix", .description = "fix", .schema = "{}" },
+        .{ .name = "subagent.status", .description = "status", .schema = "{}" },
+        .{ .name = "subagent.cleanup", .description = "cleanup", .schema = "{}" },
+    };
+
+    fn tools(self: *RouteStubTools) tools_module.Tools {
+        return .{ .context = self, .vtable = &.{
+            .schemas = schemas_fn,
+            .lane = TestTools.lane,
+            .run = run_fn,
+        } };
+    }
+
+    fn schemas_fn(_: *anyopaque) []const types.ToolSchema {
+        return &SCHEMAS;
+    }
+
+    fn run_fn(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const self: *RouteStubTools = @ptrCast(@alignCast(context));
+        return .{ .text = self.reply_text, .is_error = self.reply_error };
+    }
+};
+
+fn write_two_calls(
+    writer: *std.Io.Writer,
+    first_name: []const u8,
+    first_args: []const u8,
+    second_name: []const u8,
+    second_args: []const u8,
+) !void {
+    try writer.writeAll(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+            "\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\"," ++
+            "\"function\":{\"name\":",
+    );
+    try std.json.Stringify.value(first_name, .{}, writer);
+    try writer.writeAll(",\"arguments\":");
+    try std.json.Stringify.value(first_args, .{}, writer);
+    try writer.writeAll("}}]},\"finish_reason\":null}]}\n\n");
+    try writer.writeAll(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1," ++
+            "\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":",
+    );
+    try std.json.Stringify.value(second_name, .{}, writer);
+    try writer.writeAll(",\"arguments\":");
+    try std.json.Stringify.value(second_args, .{}, writer);
+    try writer.writeAll("}}]},\"finish_reason\":null}]}\n\n");
+    try writer.writeAll(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+    );
+}
+
+fn run_one_route_batch(
+    recorded_call: []const u8,
+    route_state: Native.RouteState,
+    stub: *RouteStubTools,
+    gpa: std.mem.Allocator,
+) ![]u8 {
+    const replies = [_]fake.Reply{
+        .{ .recorded = recorded_call },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.tools = stub.tools();
+    h.native.route_state = route_state;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    const messages = h.native.history.items();
+    try testing.expect(messages.len >= 3);
+    const blocks = messages[2].blocks;
+    const last_text = blocks[blocks.len - 1].tool_result.parts[0].text;
+    const copy = try gpa.dupe(u8, last_text);
+    try h.finish();
+    return copy;
+}
+
+test "guide: live route_loose fires through prepare_finished_batch and silences in workflow" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 20_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_rl", .session = "s_rl", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+    var stub: RouteStubTools = .{};
+
+    // 1. Two loose subagent.code starts in one batch fire route_loose.
+    var two_codes: std.Io.Writer.Allocating = .init(gpa);
+    defer two_codes.deinit();
+    try write_two_calls(
+        &two_codes.writer,
+        "subagent.code",
+        "{\"task\":\"part a\"}",
+        "subagent.code",
+        "{\"task\":\"part b\"}",
+    );
+    const r1 = try run_one_route_batch(two_codes.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r1);
+    try testing.expect(std.mem.find(
+        u8,
+        r1,
+        "[ymir guide] These lanes depend on each other or run together: one workflow.start{}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, r1, "subagent.code{task=args.a") != null);
+
+    // 2. One loose subagent.fix start with a live child already running fires route_loose.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_live_1",
+        .parent = "sup:s_rl",
+        .kind = .code,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 19_000,
+        .started_ms = 19_500,
+    }, "s_rl", null);
+    var one_fix: std.Io.Writer.Allocating = .init(gpa);
+    defer one_fix.deinit();
+    try fake.write_script(&one_fix.writer, .{
+        .tool_name = "subagent.fix",
+        .tool_args = "{\"task\":\"fix bug\"}",
+    }, false);
+    const r2 = try run_one_route_batch(one_fix.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r2);
+    try testing.expect(std.mem.find(
+        u8,
+        r2,
+        "[ymir guide] These lanes depend on each other or run together: one workflow.start{}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, r2, "subagent.fix{task=args.a") != null);
+
+    // 3. With a live workflow child, route_loose stays silent.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "wf_live_1",
+        .parent = "sup:s_rl",
+        .kind = .code,
+        .role = .workflow,
+        .state = .running,
+        .created_ms = 19_800,
+        .started_ms = 19_900,
+    }, "s_rl", null);
+    const r3 = try run_one_route_batch(two_codes.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r3);
+    try testing.expect(std.mem.find(
+        u8,
+        r3,
+        "These lanes depend on each other or run together",
+    ) == null);
+}
+
+test "guide: live route_status fires on early poll and silences after mail" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const Guide = @import("guide.zig");
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 30_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_rs", .session = "s_rs", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    // Live child started 10 s ago; no mail since start -> early poll triggers route_status.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_stat_1",
+        .parent = "sup:s_rs",
+        .kind = .code,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 20_000,
+        .started_ms = 20_000,
+    }, "s_rs", null);
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+    var stub: RouteStubTools = .{};
+    var status_call: std.Io.Writer.Allocating = .init(gpa);
+    defer status_call.deinit();
+    try fake.write_script(&status_call.writer, .{
+        .tool_name = "subagent.status",
+        .tool_args = "{\"id\":\"w_stat_1\"}",
+    }, false);
+    const expected = comptime "[ymir guide] " ++ Guide.TEXT.get(.route_status);
+    const r1 = try run_one_route_batch(status_call.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r1);
+    try testing.expect(std.mem.find(u8, r1, expected) != null);
+
+    // Once mail arrives after start, a single status poll stays silent.
+    _ = try subagent_db.mail_send(coord.db, .{
+        .event_kind = .message,
+        .sender = "w_stat_1",
+        .recipient = "sup:s_rs",
+        .text = "progress update",
+    }, 25_000);
+    const r2 = try run_one_route_batch(status_call.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r2);
+    try testing.expect(std.mem.find(u8, r2, expected) == null);
+}
+
+test "guide: live route_inline fires on main edit and silences with open stage" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 20_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_ri", .session = "s_ri", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+    var stub: RouteStubTools = .{};
+    const inline_marker =
+        "[ymir guide] You are doing a code stage by hand: subagent.code{inline=true, task=...}";
+
+    // 1. Default `.none` route_state leaves route_inline inactive (zero prompt change).
+    const r_none = try run_one_route_batch(EDIT_CALL, .none, &stub, gpa);
+    defer gpa.free(r_none);
+    try testing.expect(std.mem.find(u8, r_none, inline_marker) == null);
+
+    // 2. Wired main route_state without an open inline stage fires route_inline.
+    const r_fire = try run_one_route_batch(EDIT_CALL, source.route_state(), &stub, gpa);
+    defer gpa.free(r_fire);
+    try testing.expect(std.mem.find(u8, r_fire, inline_marker) != null);
+
+    // 3. Opening an inline stage silences route_inline.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    _ = try subagent_db.inline_stage_open(
+        coord.db,
+        arena_state.allocator(),
+        "sup:s_ri",
+        .main,
+        .code,
+        20_000,
+        "",
+    );
+    const r_open = try run_one_route_batch(EDIT_CALL, source.route_state(), &stub, gpa);
+    defer gpa.free(r_open);
+    try testing.expect(std.mem.find(u8, r_open, inline_marker) == null);
+}
+
+test "guide: live route_review fires for unreviewed pass child and silences once reviewed" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 30_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_rr", .session = "s_rr", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_pass_1",
+        .parent = "sup:s_rr",
+        .kind = .code,
+        .role = .subagent,
+        .state = .done,
+        .report = .pass,
+        .created_ms = 20_000,
+        .started_ms = 20_500,
+        .ended_ms = 25_000,
+    }, "s_rr", null);
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+    var stub: RouteStubTools = .{};
+    var read_call: std.Io.Writer.Allocating = .init(gpa);
+    defer read_call.deinit();
+    try fake.write_script(&read_call.writer, .{
+        .tool_name = "read",
+        .tool_args = "{\"path\":\"a.zig\"}",
+    }, false);
+    const want =
+        "[ymir guide] w_pass_1 (code) passed its checks. A merge needs a review: " ++
+        "subagent.review{of=\"w_pass_1\"}; or put both in one workflow next time.";
+    const r1 = try run_one_route_batch(read_call.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r1);
+    try testing.expect(std.mem.find(u8, r1, want) != null);
+
+    // Once a review run targets w_pass_1, route_review stays silent.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_rev_1",
+        .parent = "sup:s_rr",
+        .kind = .review,
+        .role = .reviewer,
+        .of = "w_pass_1",
+        .state = .running,
+        .created_ms = 26_000,
+        .started_ms = 26_100,
+    }, "s_rr", null);
+    const r2 = try run_one_route_batch(read_call.written(), source.route_state(), &stub, gpa);
+    defer gpa.free(r2);
+    try testing.expect(std.mem.find(u8, r2, want) == null);
+}
+
+test "guide: live route_cleanup, route_result, route_refused, and route_children fire" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 30_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_rc", .session = "s_rc", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+
+    // 1. route_cleanup: failed subagent.cleanup with not_merged_not_saved.
+    var cleanup_call: std.Io.Writer.Allocating = .init(gpa);
+    defer cleanup_call.deinit();
+    try fake.write_script(&cleanup_call.writer, .{
+        .tool_name = "subagent.cleanup",
+        .tool_args = "{\"ids\":[\"w_dirty\"]}",
+    }, false);
+    var cleanup_stub: RouteStubTools = .{
+        .reply_text = "subagent.cleanup: w_dirty branch is not in main and has no verified " ++
+            "bundle; subagent.handoff{id=\"w_dirty\", save=true} or merge it first.",
+        .reply_error = true,
+    };
+    const r_cleanup = try run_one_route_batch(
+        cleanup_call.written(),
+        source.route_state(),
+        &cleanup_stub,
+        gpa,
+    );
+    defer gpa.free(r_cleanup);
+    try testing.expect(std.mem.find(
+        u8,
+        r_cleanup,
+        "[ymir guide] w_dirty holds commits that are not in main. Save first: " ++
+            "subagent.handoff{id=\"w_dirty\", save=true}",
+    ) != null);
+
+    // 2. route_refused: InputRefusal text from subagent.code.
+    var bad_start: std.Io.Writer.Allocating = .init(gpa);
+    defer bad_start.deinit();
+    try fake.write_script(&bad_start.writer, .{
+        .tool_name = "subagent.code",
+        .tool_args = "{\"task\":\"\"}",
+    }, false);
+    var refused_stub: RouteStubTools = .{
+        .reply_text = "subagent.code: task must be non-empty. " ++
+            "Form: subagent.code{task, accept, query|query_skip}.",
+        .reply_error = true,
+    };
+    const r_refused = try run_one_route_batch(
+        bad_start.written(),
+        source.route_state(),
+        &refused_stub,
+        gpa,
+    );
+    defer gpa.free(r_refused);
+    try testing.expect(std.mem.find(
+        u8,
+        r_refused,
+        "[ymir guide] Refused (subagent.code: task must be non-empty). " ++
+            "The allowed call: subagent.code{task, accept, query|query_skip}",
+    ) != null);
+
+    // 3. route_result: failed done{} missing required fields.
+    var done_call: std.Io.Writer.Allocating = .init(gpa);
+    defer done_call.deinit();
+    try fake.write_script(&done_call.writer, .{
+        .tool_name = "done",
+        .tool_args = "{\"status\":\"pass\",\"summary\":\"ok\"}",
+    }, false);
+    var result_stub: RouteStubTools = .{
+        .reply_text = "done{}: missing required field: files, checks. " ++
+            "Form: done{status=\"pass\", summary=\"ok\", result={files={\"...\"}}, " ++
+            "checks={{cmd=\"...\", exit=0}}}",
+        .reply_error = true,
+    };
+    const r_result = try run_one_route_batch(
+        done_call.written(),
+        source.route_state(),
+        &result_stub,
+        gpa,
+    );
+    defer gpa.free(r_result);
+    try testing.expect(std.mem.find(
+        u8,
+        r_result,
+        "[ymir guide] The code result needs: files, checks. Form: done{status=\"pass\", " ++
+            "summary=..., checks={{cmd=..., exit=0}}, result={files={\"...\"}}}.",
+    ) != null);
+
+    // 4. route_children: done{} while a live child runs.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_still_live",
+        .parent = "sup:s_rc",
+        .kind = .code,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 20_000,
+        .started_ms = 20_100,
+    }, "s_rc", null);
+    var live_done_stub: RouteStubTools = .{
+        .reply_text = "done{}: w_still_live still run. subagent.wait{ids={...}} or " ++
+            "subagent.cancel{id=...} first. Form: done{status=\"pass\"}",
+        .reply_error = true,
+    };
+    const r_children = try run_one_route_batch(
+        done_call.written(),
+        source.route_state(),
+        &live_done_stub,
+        gpa,
+    );
+    defer gpa.free(r_children);
+    try testing.expect(std.mem.find(
+        u8,
+        r_children,
+        "[ymir guide] Your subagents w_still_live still run; their ends come as mail. " ++
+            "Next: subagent.wait{ids={\"w_still_live\"}};",
+    ) != null);
+}
