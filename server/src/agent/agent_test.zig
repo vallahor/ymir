@@ -777,13 +777,11 @@ test "ledger worktree hint: only executed creation is noted once" {
 // reference: src/agent_core/tool_catalog_test.odin:253
 const REFERENCE_CATALOG_CALL =
     "\n" ++
-    "local raw=read{path='input.txt'}\n" ++
+    "local raw=read{path='input.txt',full=true}\n" ++
     "local found=false; for line in string.lines(raw) do if string.find(line,'value: " ++
     "string,',1,true) then found=true end end\n" ++
     "assert(found)\n" ++
-    "edit{path='input.txt',old=[=[Item :: struct {\n" ++
-    "  value: string,\n" ++
-    "}]=],new=[=[Item :: struct {\n" ++
+    "edit{path='input.txt',lines={1,3},replace=[=[Item :: struct {\n" ++
     "  value: int,\n" ++
     "}]=]}\n" ++
     "assert(string.find(read{path='input.txt'},'value: int,',1,true))\n" ++

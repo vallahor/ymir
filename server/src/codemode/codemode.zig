@@ -8888,6 +8888,292 @@ fn try_dedup_delegated_read(
     return try value.str_copy(&ev.o, ev.arena, combined);
 }
 
+const ShownFileMap = std.StringHashMapUnmanaged(std.ArrayList(unified_read.LineRange));
+
+fn add_shown_range(
+    scratch: Allocator,
+    map: *ShownFileMap,
+    path: []const u8,
+    first: u32,
+    last: u32,
+) Allocator.Error!void {
+    if (path.len == 0 or first == 0 or last < first) return;
+    const gop = try map.getOrPut(scratch, path);
+    if (!gop.found_existing) {
+        gop.key_ptr.* = try scratch.dupe(u8, path);
+        gop.value_ptr.* = .empty;
+    }
+    try gop.value_ptr.append(scratch, .{ .first = first, .last = last });
+}
+
+fn flush_shown_map(
+    runner: *Runner,
+    scratch: Allocator,
+    map: *ShownFileMap,
+) Allocator.Error!void {
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0 or map.count() == 0) return;
+    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const raw_path = entry.key_ptr.*;
+        const raw_ranges = entry.value_ptr.items;
+        if (raw_ranges.len == 0) continue;
+        const id = (try unified_read.load_file_identity(
+            scratch,
+            io,
+            runner.options.root,
+            raw_path,
+        )) orelse continue;
+        const total: u32 = @intCast(id.lines.len);
+        if (total == 0) continue;
+        var valid: std.ArrayList(unified_read.LineRange) = .empty;
+        for (raw_ranges) |r| {
+            if (r.first >= 1 and r.first <= total) {
+                try valid.append(scratch, .{ .first = r.first, .last = @min(r.last, total) });
+            }
+        }
+        if (valid.items.len == 0) continue;
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            call_num,
+            valid.items,
+        );
+    }
+}
+
+fn parse_body_header_path(line: []const u8) ?[]const u8 {
+    // Format from read_defs.write_head: `<name> · <path>:<first>-<last> · <N> line(s)...`
+    const sep = " \xc2\xb7 ";
+    const first_sep = std.mem.find(u8, line, sep) orelse return null;
+    const after_first = line[first_sep + sep.len ..];
+    const second_sep = std.mem.find(u8, after_first, sep) orelse return null;
+    const path_and_span = after_first[0..second_sep];
+    const colon = std.mem.findScalarLast(u8, path_and_span, ':') orelse return null;
+    if (colon == 0) return null;
+    const span = path_and_span[colon + 1 ..];
+    const dash = std.mem.findScalar(u8, span, '-') orelse return null;
+    _ = std.fmt.parseInt(u32, span[0..dash], 10) catch return null;
+    _ = std.fmt.parseInt(u32, span[dash + 1 ..], 10) catch return null;
+    return path_and_span[0..colon];
+}
+
+fn parse_body_numbered_line(line: []const u8) ?u32 {
+    // Format from read_defs.write_body_line: `{d:>6}\t{text}`
+    const tab = std.mem.findScalar(u8, line, '\t') orelse return null;
+    if (tab == 0 or tab > 12) return null;
+    const num_s = std.mem.trim(u8, line[0..tab], " ");
+    if (num_s.len == 0) return null;
+    const n = std.fmt.parseInt(u32, num_s, 10) catch return null;
+    return if (n >= 1) n else null;
+}
+
+fn parse_fx2_group_path(scratch: Allocator, line: []const u8) Allocator.Error!?[]const u8 {
+    if (line.len < 5 or line[0] != '"' or line[line.len - 1] != ':') return null;
+    const close = std.mem.find(u8, line[1..], "\"[") orelse return null;
+    const inner = line[1 .. 1 + close];
+    if (inner.len == 0) return null;
+    if (std.mem.findScalar(u8, inner, '\\') == null) return inner;
+    const quoted = line[0 .. 2 + close];
+    const parsed = std.json.parseFromSliceLeaky([]const u8, scratch, quoted, .{}) catch return null;
+    return parsed;
+}
+
+fn parse_fx2_row_line(line: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, line, "  ") or line.len < 4) return null;
+    if (line[2] < '0' or line[2] > '9') return null;
+    const comma = std.mem.findScalarPos(u8, line, 2, ',') orelse return null;
+    const n = std.fmt.parseInt(u32, line[2..comma], 10) catch return null;
+    return if (n >= 1) n else null;
+}
+
+fn parse_plain_grep_line(
+    line: []const u8,
+    default_path: []const u8,
+) ?struct { path: []const u8, line_num: u32 } {
+    if (line.len == 0) return null;
+    if (std.mem.eql(u8, line, "--") or line[0] == '[') return null;
+    if (std.mem.startsWith(u8, line, "hint: ") or std.mem.startsWith(u8, line, "summary: ") or
+        std.mem.startsWith(u8, line, "shown: ") or std.mem.startsWith(u8, line, "note: "))
+    {
+        return null;
+    }
+    // Single-file plain grep: `<digits>:<text>` or `<digits>-<text>`.
+    if (default_path.len > 0 and line[0] >= '0' and line[0] <= '9') {
+        var i: usize = 0;
+        while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {}
+        if (i > 0 and i < line.len and (line[i] == ':' or line[i] == '-')) {
+            const n = std.fmt.parseInt(u32, line[0..i], 10) catch return null;
+            if (n >= 1) return .{ .path = default_path, .line_num = n };
+        }
+    }
+    // Multi-file plain grep: `<path>:<digits>:<text>` or `<path>-<digits>-<text>`.
+    for ([_]u8{ ':', '-' }) |sep| {
+        var idx: usize = 1;
+        while (std.mem.findScalarPos(u8, line, idx, sep)) |at| {
+            const prefix = line[0..at];
+            if (std.mem.findAny(u8, prefix, " \t") != null) break;
+            var j = at + 1;
+            while (j < line.len and line[j] >= '0' and line[j] <= '9') : (j += 1) {}
+            if (j > at + 1 and j < line.len and line[j] == sep) {
+                const n = std.fmt.parseInt(u32, line[at + 1 .. j], 10) catch {
+                    idx = at + 1;
+                    continue;
+                };
+                if (n >= 1) return .{ .path = prefix, .line_num = n };
+            }
+            idx = at + 1;
+        }
+    }
+    return null;
+}
+
+fn record_shown_from_text(
+    runner: *Runner,
+    scratch: Allocator,
+    default_path: []const u8,
+    text: []const u8,
+    allow_plain_grep: bool,
+) Allocator.Error!void {
+    if (runner.options.session_store == null or runner.options.root.len == 0 or
+        runner.options.io == null) return;
+    const ParseMode = enum { none, fx2_grep, body };
+    var mode: ParseMode = .none;
+    var cur_path: []const u8 = "";
+    var map: ShownFileMap = .empty;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) {
+            mode = .none;
+            cur_path = "";
+            continue;
+        }
+        if (parse_body_header_path(line)) |p| {
+            mode = .body;
+            cur_path = p;
+            continue;
+        }
+        if (mode == .body) {
+            if (parse_body_numbered_line(line)) |ln| {
+                try add_shown_range(scratch, &map, cur_path, ln, ln);
+                continue;
+            }
+            mode = .none;
+            cur_path = "";
+        }
+        if (try parse_fx2_group_path(scratch, line)) |p| {
+            mode = .fx2_grep;
+            cur_path = p;
+            continue;
+        }
+        if (mode == .fx2_grep) {
+            if (parse_fx2_row_line(line)) |ln| {
+                try add_shown_range(scratch, &map, cur_path, ln, ln);
+                continue;
+            }
+            mode = .none;
+            cur_path = "";
+        }
+        if (allow_plain_grep) {
+            if (parse_plain_grep_line(line, default_path)) |hit| {
+                try add_shown_range(scratch, &map, hit.path, hit.line_num, hit.line_num);
+            }
+        }
+    }
+    try flush_shown_map(runner, scratch, &map);
+}
+
+fn record_shown_from_structured_table(
+    ev: *Eval,
+    runner: *Runner,
+    scratch: Allocator,
+    default_path: []const u8,
+    tbl: TableId,
+) Allocator.Error!void {
+    if (runner.options.session_store == null or runner.options.root.len == 0 or
+        runner.options.io == null) return;
+    var map: ShownFileMap = .empty;
+    const top_path_v = value.raw_get_str(&ev.o, tbl, "path");
+    const top_path = if (top_path_v.kind == .string)
+        value.as_str(&ev.o, top_path_v)
+    else
+        default_path;
+
+    // Structured read page: {path, first, last, lines}
+    const first_v = value.raw_get_str(&ev.o, tbl, "first");
+    const last_v = value.raw_get_str(&ev.o, tbl, "last");
+    const lines_v = value.raw_get_str(&ev.o, tbl, "lines");
+    if (first_v.kind == .int and last_v.kind == .int and lines_v.kind == .table and
+        first_v.u.i >= 1 and last_v.u.i >= first_v.u.i and last_v.u.i <= std.math.maxInt(u32))
+    {
+        try add_shown_range(
+            scratch,
+            &map,
+            top_path,
+            @intCast(first_v.u.i),
+            @intCast(last_v.u.i),
+        );
+    }
+
+    // Structured grep / read_defs items: {items={{path?, line?, first?, last?, text?, ...}}}
+    const items_v = value.raw_get_str(&ev.o, tbl, "items");
+    if (items_v.kind == .table) {
+        const n = value.raw_len(&ev.o, items_v.u.t);
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const it = value.raw_get(&ev.o, items_v.u.t, value.int_value(i));
+            if (it.kind != .table) continue;
+            const p_v = value.raw_get_str(&ev.o, it.u.t, "path");
+            const p = if (p_v.kind == .string) value.as_str(&ev.o, p_v) else top_path;
+            if (p.len == 0) continue;
+            const ln_v = value.raw_get_str(&ev.o, it.u.t, "line");
+            if (ln_v.kind == .int and ln_v.u.i >= 1 and ln_v.u.i <= std.math.maxInt(u32)) {
+                const ln: u32 = @intCast(ln_v.u.i);
+                try add_shown_range(scratch, &map, p, ln, ln);
+                for ([_][]const u8{ "before", "after" }) |ckey| {
+                    const cv = value.raw_get_str(&ev.o, it.u.t, ckey);
+                    if (cv.kind != .table) continue;
+                    const cn = value.raw_len(&ev.o, cv.u.t);
+                    var ci: i64 = 1;
+                    while (ci <= cn) : (ci += 1) {
+                        const ce = value.raw_get(&ev.o, cv.u.t, value.int_value(ci));
+                        if (ce.kind != .table) continue;
+                        const cl = value.raw_get_str(&ev.o, ce.u.t, "line");
+                        if (cl.kind == .int and cl.u.i >= 1 and cl.u.i <= std.math.maxInt(u32)) {
+                            const cln: u32 = @intCast(cl.u.i);
+                            try add_shown_range(scratch, &map, p, cln, cln);
+                        }
+                    }
+                }
+            }
+            const f_v = value.raw_get_str(&ev.o, it.u.t, "first");
+            const txt_v = value.raw_get_str(&ev.o, it.u.t, "text");
+            if (f_v.kind == .int and f_v.u.i >= 1 and f_v.u.i <= std.math.maxInt(u32) and
+                txt_v.kind == .string)
+            {
+                const txt = value.as_str(&ev.o, txt_v);
+                const cnt = count_new_lines_str(txt);
+                if (cnt > 0) {
+                    const f: u32 = @intCast(f_v.u.i);
+                    try add_shown_range(scratch, &map, p, f, f + cnt - 1);
+                }
+            }
+        }
+    }
+    try flush_shown_map(runner, scratch, &map);
+}
+
 fn record_delegated_read_text(
     runner: *Runner,
     arena: Allocator,
@@ -8899,27 +9185,30 @@ fn record_delegated_read_text(
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0 or runner.read_call_num == 0) return;
 
-    const range = parse_fx2_line_range(text) orelse return;
-    const id = (try unified_read.load_file_identity(
-        arena,
-        io,
-        runner.options.root,
-        raw_path,
-    )) orelse return;
-    const total: u32 = @intCast(id.lines.len);
-    if (total == 0) return;
+    if (parse_fx2_line_range(text)) |range| {
+        const id = (try unified_read.load_file_identity(
+            arena,
+            io,
+            runner.options.root,
+            raw_path,
+        )) orelse return;
+        const total: u32 = @intCast(id.lines.len);
+        if (total == 0) return;
 
-    store.mutex.lockUncancelable(io);
-    defer store.mutex.unlock(io);
-    try store.read_history.record_shown(
-        store_gpa,
-        id.canonical_path,
-        id.bytes,
-        id.mtime_ns,
-        total,
-        runner.read_call_num,
-        &.{range},
-    );
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            runner.read_call_num,
+            &.{range},
+        );
+        return;
+    }
+    try record_shown_from_text(runner, arena, raw_path, text, false);
 }
 
 fn record_unified_read_entries(
@@ -9100,14 +9389,38 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     }
                 }
                 const out_vals = try eval.call_value(ev, read_fn, fwd[0..n]);
-                if (track_dedup and out_vals.len > 0 and out_vals[0].kind == .string) {
-                    const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
-                    if (p_v.kind == .string) {
-                        try record_delegated_read_text(
+                const is_outline = fields_val.kind == .table and
+                    value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "outline"));
+                if (!is_outline and out_vals.len > 0) {
+                    const p_v = if (fields_val.kind == .table)
+                        value.raw_get_str(&ev.o, fields_val.u.t, "path")
+                    else
+                        NIL;
+                    const raw_p = if (p_v.kind == .string) value.as_str(&ev.o, p_v) else "";
+                    if (out_vals[0].kind == .string) {
+                        if (track_dedup and raw_p.len > 0) {
+                            try record_delegated_read_text(
+                                runner,
+                                ev.arena,
+                                raw_p,
+                                value.as_str(&ev.o, out_vals[0]),
+                            );
+                        } else {
+                            try record_shown_from_text(
+                                runner,
+                                ev.arena,
+                                raw_p,
+                                value.as_str(&ev.o, out_vals[0]),
+                                false,
+                            );
+                        }
+                    } else if (out_vals[0].kind == .table) {
+                        try record_shown_from_structured_table(
+                            ev,
                             runner,
                             ev.arena,
-                            value.as_str(&ev.o, p_v),
-                            value.as_str(&ev.o, out_vals[0]),
+                            raw_p,
+                            out_vals[0].u.t,
                         );
                     }
                 }
@@ -9505,8 +9818,40 @@ const PreparedEdit = struct {
     before_id: ?unified_read.FileIdentity = null,
     pos_hunks: []const unified_read.LineHunk = &.{},
     mapped_notes: []const []const u8 = &.{},
+    unshown_notes: []const []const u8 = &.{},
     has_position: bool = false,
 };
+
+const PosEditOp = enum { replace, before, after };
+
+fn format_unshown_note(
+    arena: Allocator,
+    id: unified_read.FileIdentity,
+    first: u32,
+    last: u32,
+    op: PosEditOp,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const kind_desc = switch (op) {
+        .replace => "replaced lines",
+        .before, .after => "anchor line(s)",
+    };
+    w.print(
+        "note: lines {d}-{d} of {s} were not previously read in this session " ++
+            "(verify the {s} below; undo with edit{{}} or revert):",
+        .{ first, last, id.display_path, kind_desc },
+    ) catch return error.OutOfMemory;
+    const cap_last = @min(last, first + 19);
+    var ln = first;
+    while (ln <= cap_last) : (ln += 1) {
+        w.print("\n  {d}\t{s}", .{ ln, id.lines[ln - 1] }) catch return error.OutOfMemory;
+    }
+    if (cap_last < last) {
+        w.print("\n  ... ({d} more lines)", .{last - cap_last}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
 
 fn lua_has_key(ev: *Eval, tbl: TableId, key: []const u8) bool {
     return value.raw_get_str(&ev.o, tbl, key).kind != .nil;
@@ -9635,6 +9980,7 @@ fn prepare_single_file_edit(
 
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
+    var unshown: std.ArrayList([]const u8) = .empty;
 
     for (item_tables.items, 1..) |it, item_idx| {
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
@@ -9727,12 +10073,13 @@ fn prepare_single_file_edit(
                 "edit: pass exactly one of replace=, before=, or after= with line=/lines=",
             );
         }
-        const op_name: []const u8 = if (rep_v.kind != .nil)
-            "replace"
+        const op: PosEditOp = if (rep_v.kind != .nil)
+            .replace
         else if (bef_v.kind != .nil)
-            "before"
+            .before
         else
-            "after";
+            .after;
+        const op_name: []const u8 = @tagName(op);
         const op_val = if (rep_v.kind != .nil) rep_v else if (bef_v.kind != .nil) bef_v else aft_v;
         if (op_val.kind != .string) {
             return eval.throw_at_caller(
@@ -9742,39 +10089,22 @@ fn prepare_single_file_edit(
         }
         const op_text = value.as_str(&ev.o, op_val);
 
-        // Guard: lines a-b must be shown in this session and unchanged (or safely mapped).
+        // Guard: hard-refuse out-of-bounds, earlier-edit overlap, and external changes;
+        // valid in-bounds unshown lines apply with a clear receipt notice naming original lines.
         const id = prep.before_id orelse continue;
         const total: u32 = @intCast(id.lines.len);
-        const store = runner.options.session_store orelse {
-            return eval.throw_at_caller(
-                ev,
-                try format_pos_refusal(
-                    ev.arena,
-                    try std.fmt.allocPrint(
-                        ev.arena,
-                        "edit: lines {d}-{d} of {s} have not been shown in this session",
-                        .{ first, last, id.display_path },
-                    ),
-                    raw_path,
-                    id,
+        const res: unified_read.EditRangeResolution =
+            if (runner.options.session_store) |store| blk: {
+                store.mutex.lockUncancelable(io.?);
+                defer store.mutex.unlock(io.?);
+                break :blk store.read_history.resolve_edit_range(
+                    id.canonical_path,
+                    id.bytes,
+                    id.mtime_ns,
                     first,
                     last,
-                    op_name,
-                    op_text,
-                ),
-            );
-        };
-        const res = blk: {
-            store.mutex.lockUncancelable(io.?);
-            defer store.mutex.unlock(io.?);
-            break :blk store.read_history.resolve_edit_range(
-                id.canonical_path,
-                id.bytes,
-                id.mtime_ns,
-                first,
-                last,
-            );
-        };
+                );
+            } else .not_shown;
         var eff_first = first;
         var eff_last = last;
         switch (res) {
@@ -9814,31 +10144,10 @@ fn prepare_single_file_edit(
                 );
             },
             .not_shown => {
-                if (first <= total and last <= total) {
-                    const reason = if (item_tables.items.len > 1)
-                        try std.fmt.allocPrint(
-                            ev.arena,
-                            "edit {d}: lines {d}-{d} of {s} have not been shown in this session",
-                            .{ item_idx, first, last, id.display_path },
-                        )
-                    else
-                        try std.fmt.allocPrint(
-                            ev.arena,
-                            "edit: lines {d}-{d} of {s} have not been shown in this session",
-                            .{ first, last, id.display_path },
-                        );
-                    return eval.throw_at_caller(
-                        ev,
-                        try format_pos_refusal(
-                            ev.arena,
-                            reason,
-                            raw_path,
-                            id,
-                            first,
-                            last,
-                            op_name,
-                            op_text,
-                        ),
+                if (first >= 1 and last <= total) {
+                    try unshown.append(
+                        scratch,
+                        try format_unshown_note(scratch, id, first, last, op),
                     );
                 }
             },
@@ -9934,6 +10243,7 @@ fn prepare_single_file_edit(
     std.mem.sort(unified_read.LineHunk, hunks.items, {}, hunk_desc);
     prep.pos_hunks = hunks.items;
     prep.mapped_notes = notes.items;
+    prep.unshown_notes = unshown.items;
     return prep;
 }
 
@@ -9974,31 +10284,79 @@ fn record_single_file_edit_map(
     }
     store.mutex.lockUncancelable(io);
     defer store.mutex.unlock(io);
-    try store.read_history.record_tool_edit(
-        store_gpa,
-        after_id.canonical_path,
-        after_id.bytes,
-        after_id.mtime_ns,
-        hunks,
-    );
+    if (store.read_history.has_file_state(after_id.canonical_path)) {
+        try store.read_history.record_tool_edit(
+            store_gpa,
+            after_id.canonical_path,
+            after_id.bytes,
+            after_id.mtime_ns,
+            hunks,
+        );
+    } else if (after_id.lines.len > 0 and hunks.len > 0) {
+        // File had no prior read_history entry: record the edited post-edit line spans so
+        // follow-up edits on this region do not warn again and external changes are caught.
+        const after_total: u32 = @intCast(after_id.lines.len);
+        const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+        var after_ranges: std.ArrayList(unified_read.LineRange) = .empty;
+        var shift: i64 = 0;
+        var ri: usize = hunks.len;
+        while (ri > 0) {
+            ri -= 1;
+            const h = hunks[ri];
+            const start_i = @as(i64, h.old_start) + shift;
+            const clamped_start: u32 = @intCast(std.math.clamp(start_i, 1, @as(i64, after_total)));
+            const span_end: u32 = if (h.new_count > 0)
+                @min(after_total, clamped_start + h.new_count - 1)
+            else
+                clamped_start;
+            const anchor_start: u32 = if (h.old_count == 0 and clamped_start > 1)
+                clamped_start - 1
+            else
+                clamped_start;
+            try after_ranges.append(scratch, .{ .first = anchor_start, .last = span_end });
+            shift += @as(i64, h.new_count) - @as(i64, h.old_count);
+        }
+        try store.read_history.record_shown(
+            store_gpa,
+            after_id.canonical_path,
+            after_id.bytes,
+            after_id.mtime_ns,
+            after_total,
+            call_num,
+            after_ranges.items,
+        );
+    }
 }
 
-fn append_mapped_notes(
+fn append_edit_notes(
     arena: Allocator,
     receipt: []const u8,
-    notes: []const []const u8,
+    mapped_notes: []const []const u8,
+    unshown_notes: []const []const u8,
 ) Allocator.Error![]const u8 {
-    if (notes.len == 0) return receipt;
+    if (mapped_notes.len == 0 and unshown_notes.len == 0) return receipt;
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    const nl = std.mem.findScalar(u8, receipt, '\n');
-    const head = if (nl) |i| receipt[0..i] else receipt;
-    const tail = if (nl) |i| receipt[i..] else "";
-    w.writeAll(head) catch return error.OutOfMemory;
-    for (notes) |note| {
-        w.print("; {s}", .{note}) catch return error.OutOfMemory;
+    if (mapped_notes.len > 0) {
+        const nl = std.mem.findScalar(u8, receipt, '\n');
+        const head = if (nl) |i| receipt[0..i] else receipt;
+        const tail = if (nl) |i| receipt[i..] else "";
+        w.writeAll(head) catch return error.OutOfMemory;
+        for (mapped_notes) |note| {
+            w.print("; {s}", .{note}) catch return error.OutOfMemory;
+        }
+        w.writeAll(tail) catch return error.OutOfMemory;
+    } else {
+        w.writeAll(receipt) catch return error.OutOfMemory;
     }
-    w.writeAll(tail) catch return error.OutOfMemory;
+    for (unshown_notes) |un| {
+        const written = out.written();
+        if (written.len > 0 and written[written.len - 1] != '\n') {
+            w.writeByte('\n') catch return error.OutOfMemory;
+        }
+        w.writeAll(un) catch return error.OutOfMemory;
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
     return out.written();
 }
 
@@ -10063,8 +10421,11 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     const why = try Link.claim(&link, ev.arena, &p_arr);
                     if (why.len > 0) return eval.throw_at_caller(ev, why);
                 }
+                const calls_before = runner.calls.items.len;
                 const out_vals = try eval.call_value(ev, edit_fn, args);
-                if (path_v.kind == .string) {
+                const edit_succeeded = runner.calls.items.len <= calls_before or
+                    !runner.calls.items[runner.calls.items.len - 1].failed;
+                if (edit_succeeded and path_v.kind == .string) {
                     try record_single_file_edit_map(
                         runner,
                         scratch,
@@ -10072,12 +10433,26 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         prep,
                     );
                 }
-                if (args.len > 1 or expect_v.kind != .nil) return out_vals;
+                if (args.len > 1 or expect_v.kind != .nil) {
+                    if (edit_succeeded and out_vals.len > 0 and out_vals[0].kind == .string and
+                        (prep.mapped_notes.len > 0 or prep.unshown_notes.len > 0))
+                    {
+                        const receipt_text = try append_edit_notes(
+                            ev.arena,
+                            value.as_str(&ev.o, out_vals[0]),
+                            prep.mapped_notes,
+                            prep.unshown_notes,
+                        );
+                        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, receipt_text));
+                    }
+                    return out_vals;
+                }
                 if (out_vals.len > 0 and out_vals[0].kind == .string) {
-                    const receipt_text = try append_mapped_notes(
+                    const receipt_text = try append_edit_notes(
                         ev.arena,
                         value.as_str(&ev.o, out_vals[0]),
                         prep.mapped_notes,
+                        prep.unshown_notes,
                     );
                     const receipt_val = try value.str_copy(&ev.o, ev.arena, receipt_text);
                     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
@@ -10268,7 +10643,40 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         fwd[n] = a;
                         n += 1;
                     }
-                    if (!native.count) return eval.call_value(ev, grep_fn, fwd[0..n]);
+                    if (!native.count) {
+                        const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
+                        const is_list = value.truthy(
+                            value.raw_get_str(&ev.o, fields_val.u.t, "list"),
+                        );
+                        if (!is_list and out.len > 0) {
+                            const gp_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
+                            const def_p = if (gp_v.kind == .string)
+                                value.as_str(&ev.o, gp_v)
+                            else
+                                "";
+                            const backing = runner.gpa orelse runner.arena;
+                            var g_scratch: std.heap.ArenaAllocator = .init(backing);
+                            defer g_scratch.deinit();
+                            if (out[0].kind == .string) {
+                                try record_shown_from_text(
+                                    runner,
+                                    g_scratch.allocator(),
+                                    def_p,
+                                    value.as_str(&ev.o, out[0]),
+                                    true,
+                                );
+                            } else if (out[0].kind == .table) {
+                                try record_shown_from_structured_table(
+                                    ev,
+                                    runner,
+                                    g_scratch.allocator(),
+                                    def_p,
+                                    out[0].u.t,
+                                );
+                            }
+                        }
+                        return out;
+                    }
                     // A count is a table on both routes: the native search gives its details
                     // when the call asks for them.
                     const options = lib.arg(args, 1);
@@ -10344,6 +10752,15 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 .refused = false,
                 .structured = false,
             });
+        }
+        if (res.mode == .content) {
+            try record_shown_from_text(
+                runner,
+                scratch_arena.allocator(),
+                req.path,
+                res.text,
+                false,
+            );
         }
         const store = runner.handle_store();
         const qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});

@@ -838,6 +838,7 @@ test "guide: a refused plugin call is neither a verification nor a mutation" {
 test "guide: the phase line reads a script's nested calls and is not sent twice in a row" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
+    guide.single_read_enabled = false;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .io = testing.io, .cwd = "/p" };

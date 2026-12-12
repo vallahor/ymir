@@ -67,7 +67,8 @@ const HEAD_FAILURES =
     "is not complete JSON; never repeat effects to recover output.\n\n" ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
     "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-    "tail?, region?, symbol?, outline?, paths?, qid?}; " ++
+    "tail?, region?, symbol?, outline?, paths?, qid?} (read{path} reads the whole file up to " ++
+    "800 lines by default; use lines={a,b} only for large files); " ++
     "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...} | " ++
     "edit{path, edits={{lines={a,b}, replace=...}, {line=N, before|after=...}}} and " ++
     "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
@@ -751,6 +752,12 @@ test "codemode description: Combos read example shows several files and ranges i
         "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...}",
     ) != null);
     try testing.expect(std.mem.find(u8, HEAD_FAILURES, "edit{path, old") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_FAILURES,
+        "read{path} reads the whole file up to 800 lines by default; " ++
+            "use lines={a,b} only for large files",
+    ) != null);
     try testing.expect(std.mem.find(
         u8,
         HEAD_SEARCH,

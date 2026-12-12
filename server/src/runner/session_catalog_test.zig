@@ -913,7 +913,7 @@ test "codemode: read and edit refuse unknown fields and name the valid fields" {
         "local out = {}\n" ++
         "local ok, err = pcall(read, {path='a.txt', first=1, last=2})\n" ++
         "out[#out+1] = tostring(ok) .. ' ' .. tostring(err)\n" ++
-        "ok, err = pcall(edit, {path='a.txt', edits={{old='alpha', new='gamma', all=true}}})\n" ++
+        "ok, err = pcall(edit, {path='a.txt', line=1, replace='gamma', all=true})\n" ++
         "out[#out+1] = tostring(ok) .. ' ' .. tostring(err)\n" ++
         "out[#out+1] = read{path='a.txt'}\n" ++
         "return table.concat(out, '\\n')\n";
@@ -921,8 +921,7 @@ test "codemode: read and edit refuse unknown fields and name the valid fields" {
     try reference_contains(result.text, "false read: unknown field first; unknown field last; " ++
         "fields: body, callees, callers, full, kinds, limit, offset, outline, path, region, " ++
         "skeleton, symbol, symbols\n");
-    try reference_contains(result.text, "\nfalse invalid edit arguments: edit 1: unknown field " ++
-        "all; fields: near, new, old Nothing from this call was written to the target file.\n");
+    try reference_contains(result.text, "\nfalse edit: unknown field all");
     try reference_contains(result.text, "\n  1\talpha\n");
 }
 
@@ -1246,7 +1245,7 @@ test "codemode reference: missing read path spelling" {
         const quoted = try std.json.Stringify.valueAlloc(arena, entered, .{});
         for ([_][]const u8{ "false", "true" }) |structured| {
             const code = try arena.print(
-                "text(read{{path=\"src/gui/app_md_view.odin\"}}); " ++
+                "text(read{{path=\"src/gui/app_md_view.odin\", full=true}}); " ++
                     "read({{path={s}}},{{structured={s}}}); " ++
                     "read{{path=\"never.odin\"}}",
                 .{ quoted, structured },
@@ -1462,7 +1461,7 @@ test "codemode reference: real OLS definition after edit" {
         "lumn=31}\n" ++
         "assert(outcome().outcome=='Found',before)\n" ++
         "assert(string.find(before,'return 11',1,true),before)\n" ++
-        "edit{path='input.odin',old='return 11',new='return 22'}\n" ++
+        "edit{path='input.odin',line=3,replace='Foo :: proc() -> int { return 22 }'}\n" ++
         "local after=lsp{action='definition',path='input.odin',line=4,col" ++
         "umn=31}\n" ++
         "assert(outcome().outcome=='Found',after)\n" ++
@@ -2895,10 +2894,8 @@ test "ledger tools: edit moves an LSP definition in the same script" {
         \\local before=lsp{action='definition',path='input.fixture',line=1,column=1}
         \\assert(outcome().outcome=='Found' and outcome().count==1)
         \\assert(string.find(before,'Foo old',1,true))
-        \\edit{path='input.fixture',old=[=[Foo old
-        \\]=],new=[=[padding
-        \\Foo new
-        \\]=]}
+        \\edit{path='input.fixture',line=1,replace=[=[padding
+        \\Foo new]=]}
         \\local after=lsp{action='definition',path='input.fixture',line=2,column=1}
         \\assert(outcome().outcome=='Found' and outcome().count==1)
         \\assert(string.find(after,'input.fixture:2:1: Foo new',1,true),after)
@@ -4532,7 +4529,7 @@ const SpecProject = struct {
     const TESTS = "local r = tests{packages={\"p\"}}; return string.format(" ++
         "\"ok=%s exit=%s failed=%s passed=%s\", tostring(r.ok), tostring(r.exit_code), " ++
         "tostring(r.failed), tostring(r.passed))";
-    const EDIT = "edit{path=\"a.txt\", old=\"x 1\", new=\"x 2\"}; return \"edited\"";
+    const EDIT = "edit{path=\"a.txt\", line=2, replace=\"x 2\"}; return \"edited\"";
     /// The waits for runs.log notifications.
     const WAITS_MAX = 64;
 
@@ -4794,7 +4791,7 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
         "assert(not r.ok and r.cached == 0 and r.exit_code ~= 0, r.text) end");
     try testing.expectEqual(4, try project.runs());
 
-    _ = try project.run("edit{path='a.txt', old='bad', new='good'}");
+    _ = try project.run("edit{path='a.txt', line=1, replace='good'}");
     project.session.codemode.spec.join(io);
     try testing.expect(project.session.codemode.spec.running());
     try testing.expect(try project.wait_runs(5));
@@ -5226,8 +5223,8 @@ test "spec tests: consecutive edits and reads do not block on the prior speculat
         defer project.session.codemode.spec.unlock(testing.io);
         const read_out = try project.run("return read{path='a.txt', offset=1, limit=5}");
         try testing.expect(std.mem.find(u8, read_out, "good") != null);
-        _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
-        _ = try project.run("edit{path='a.txt', old='x 2', new='x 3'}");
+        _ = try project.run("edit{path='a.txt', line=2, replace='x 2'}");
+        _ = try project.run("read{path='a.txt'}; edit{path='a.txt', line=2, replace='x 3'}");
     }
     project.session.codemode.spec.join(testing.io);
     try testing.expect(project.session.codemode.spec.running());
@@ -5241,15 +5238,16 @@ test "spec tests: edit-then-revert during speculative run is rejected via starte
     defer project.deinit();
     _ = try project.run(SpecProject.TESTS);
     try testing.expectEqual(1, try project.runs());
-    _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+    _ = try project.run("edit{path='a.txt', line=2, replace='x 2'}");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(project.session.codemode.spec.running());
     try testing.expect(try project.wait_runs(2));
     // Edit and immediately revert back to 'x 2' in the same script before tests{}: the tree
     // print matches again, but note_edit bumped pending_gen so take() must reject the stale run.
     _ = try project.run(
-        "edit{path='a.txt', old='x 2', new='x 9'}\n" ++
-            "edit{path='a.txt', old='x 9', new='x 2'}\n" ++
+        "edit{path='a.txt', line=2, replace='x 9'}\n" ++
+            "read{path='a.txt'}\n" ++
+            "edit{path='a.txt', line=2, replace='x 2'}\n" ++
             "local r = tests{packages={'a'}}; assert(r.ok)",
     );
     try testing.expectEqual(3, try project.runs());
@@ -5275,7 +5273,7 @@ test "spec tests: cancel clears queued edits before deinit join and git_env outl
     {
         project.session.codemode.spec.lock(testing.io);
         defer project.session.codemode.spec.unlock(testing.io);
-        _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+        _ = try project.run("edit{path='a.txt', line=2, replace='x 2'}");
         project.session.codemode.spec.cancel(testing.allocator, testing.io);
     }
     project.session.codemode.spec.join(testing.io);
@@ -5283,7 +5281,7 @@ test "spec tests: cancel clears queued edits before deinit join and git_env outl
     try testing.expectEqual(1, try project.runs());
 
     // Trigger an active speculative start using git_env and immediately tear down.
-    _ = try project.run("edit{path='a.txt', old='x 2', new='x 3'}");
+    _ = try project.run("edit{path='a.txt', line=2, replace='x 3'}");
     project.session.codemode.spec.cancel(testing.allocator, testing.io);
     project.session.codemode.spec.join(testing.io);
 }
@@ -5355,7 +5353,7 @@ test "spec tests: superseded start after catalog.wait kills spawned job without 
     project.session.codemode.catalog = intercept.catalog();
     defer project.session.codemode.catalog = orig_catalog;
 
-    _ = try project.run("edit{path='a.txt', old='x 1', new='x 2'}");
+    _ = try project.run("edit{path='a.txt', line=2, replace='x 2'}");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(intercept.bumped.load(.acquire));
     try testing.expect(intercept.killed.load(.acquire));
@@ -5452,7 +5450,7 @@ test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
     try testing.expect(!project.session.codemode.spec.running());
     // A tests{} in the ask mode is no prediction for a later mode either.
     project.mode = .full;
-    _ = try project.run("edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
+    _ = try project.run("edit{path=\"a.txt\", line=2, replace=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(!project.session.codemode.spec.running());
@@ -5505,7 +5503,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     try testing.expectEqualStrings(spill, std.fs.path.dirname(log) orelse "");
     const stat = try std.Io.Dir.cwd().statFile(testing.io, log, .{});
     try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);
-    _ = try project.run("edit{path=\"a.txt\", old=\"x 2\", new=\"x 3\"}; " ++
+    _ = try project.run("edit{path=\"a.txt\", line=2, replace=\"x 3\"}; " ++
         "return \"edited\"");
     project.session.codemode.spec.join(testing.io);
     try testing.expect(project.session.codemode.spec.running());
@@ -5619,8 +5617,8 @@ test "spec tests: a tests{} and a bash call on another thread race the start 20 
     const rounds: u32 = 20;
     for (0..rounds) |round| {
         const target: u32 = @intCast(round + 1);
-        const code = try arena.print("edit{{path=\"a.txt\", old=\"x {d}\", " ++
-            "new=\"x {d}\"}}; return \"edited\"", .{ round + 1, round + 2 });
+        const code = try arena.print("read{{path=\"a.txt\"}}; edit{{path=\"a.txt\", " ++
+            "line=2, replace=\"x {d}\"}}; return \"edited\"", .{round + 2});
         racer.wait_ready(target);
         racer.round_gate.store(target, .release);
         _ = project.run(code) catch |err| {

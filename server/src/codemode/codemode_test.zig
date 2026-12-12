@@ -4128,7 +4128,7 @@ test "codemode revert: e:revert() restores the file one edit changed; a second c
     defer disk.deinit();
     try disk.put("a.txt", "one\n");
     const result = try disk.go(arena_state.allocator(),
-        \\local e = edit({path="a.txt", old="one", new="two"}, {structured=true})
+        \\local e = edit({path="a.txt", line=1, replace="two"}, {structured=true})
         \\local first = e:revert()
         \\return first.text .. " | " .. e:revert().text
     , true);
@@ -7951,7 +7951,7 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
     );
     const git = try run_session_cm(arena, tools, &stop,
         \\text(git{})
-        \\text(read{path='b.zig'})
+        \\text(read{path='b.zig', full=true})
     );
     try testing.expect(whole.is_error);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "c.txt", .{}));
@@ -8086,8 +8086,8 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
         .{
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
-                "field zz; fields: pattern, path, glob, ext, regex, case, count, depth, max, " ++
-                "limit, context, expand, body",
+                "field zz; fields: pattern, patterns, path, glob, ext, regex, case, count, " ++
+                "depth, max, limit, context, expand, body",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -8974,25 +8974,34 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     defer tree.deinit();
     const io = testing.io;
 
-    // 1. Repeated lines: positional edit never trips on duplicate text, and refuses unread lines.
+    // 1. Repeated lines: positional edit never trips on duplicate text; valid in-bounds edit on
+    // unshown lines applies with a clear notice + original lines, while out-of-bounds fails.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "dup.txt",
         .data = "dup\ndup\ndup\ndup\n",
     });
-    const unread = try tree.run("edit{path='dup.txt', line=2, replace='TWO'}");
-    try testing.expect(unread.is_error);
+    const unread = try tree.run("text(edit{path='dup.txt', line=2, replace='TWO'})");
+    try testing.expect(!unread.is_error);
+    try expect_has(unread.text, "not previously read in this session");
     try expect_has(unread.text, "  2\tdup\n");
-    try expect_has(unread.text, "read{path=\"dup.txt\", lines={2, 2}}");
-
-    // Read lines 1-4, then edit line 2 by position (duplicate text on lines 1,2,3,4).
-    const rd_dup = try tree.run("text(read{path='dup.txt', lines={1, 4}})");
-    try testing.expect(!rd_dup.is_error);
-    const ed_dup = try tree.run("text(edit{path='dup.txt', line=2, replace='TWO'})");
-    try testing.expect(!ed_dup.is_error);
-    try expect_has(ed_dup.text, "lines 2-2 (1) -> 2-2 (1)");
-    try expect_has(ed_dup.text, "  2\tTWO\n");
+    try expect_has(unread.text, "lines 2-2 (1) -> 2-2 (1)");
+    try expect_has(unread.text, "  2\tTWO\n");
     const chk_dup = try tree.run("text(read{path='dup.txt', whole=true})");
     try testing.expectEqualStrings("dup\nTWO\ndup\ndup\n", chk_dup.text);
+
+    // Out-of-bounds edit fails closed.
+    const oob_dup = try tree.run("edit{path='dup.txt', lines={9, 10}, replace='BAD'}");
+    try testing.expect(oob_dup.is_error);
+    try expect_has(oob_dup.text, "exceed");
+
+    // Read lines 1-4, then edit line 3 by position with no unshown-lines warning.
+    const rd_dup = try tree.run("text(read{path='dup.txt', lines={1, 4}})");
+    try testing.expect(!rd_dup.is_error);
+    const ed_dup = try tree.run("text(edit{path='dup.txt', line=3, replace='THREE'})");
+    try testing.expect(!ed_dup.is_error);
+    try testing.expect(std.mem.find(u8, ed_dup.text, "not previously read") == null);
+    try expect_has(ed_dup.text, "lines 3-3 (1) -> 3-3 (1)");
+    try expect_has(ed_dup.text, "  3\tTHREE\n");
 
     // 2. Multi-item edits={} with lines={a,b}, line=N, line+last, before, after.
     try tree.tmp.dir.writeFile(io, .{
@@ -9097,7 +9106,8 @@ test "codemode resume: positional edit works inside resumed script" {
 
     // Resume with positional edit{lines=...} and verify helper_tools is restored.
     const res1 = try tree.run(
-        "resume{run=\"r1\", code=[[edit{path='pos_resume.txt', lines={2, 3}, replace='BETA\\nGAMMA'}]]}",
+        "resume{run=\"r1\", code=[[edit{path='pos_resume.txt', lines={2, 3}, " ++
+            "replace='BETA\\nGAMMA'}]]}",
     );
     try testing.expect(!res1.is_error);
     try expect_has(res1.text, "resumed|alpha\nBETA\nGAMMA\ndelta\n");
@@ -9163,4 +9173,122 @@ test "codemode resume: positional lines and line patch kept script and print num
     );
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 45");
+}
+
+test "codemode edit: grep shown lines and unshown notice behave per FT-2/FT-3" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    // 1. FT-3 (mail #11783): valid in-bounds edit on unshown lines applies with clear notice +
+    // original lines, records them so a follow-up edit warns no more, and out-of-bounds fails.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "unseen.txt",
+        .data = "one\ntwo\nthree\nfour\n",
+    });
+    const ed_unseen = try tree.run("text(edit{path='unseen.txt', line=2, replace='TWO'})");
+    try testing.expect(!ed_unseen.is_error);
+    try expect_has(ed_unseen.text, "not previously read in this session");
+    try expect_has(ed_unseen.text, "  2\ttwo\n");
+    const after1 = try tree.run("text(read{path='unseen.txt', whole=true})");
+    try testing.expectEqualStrings("one\nTWO\nthree\nfour\n", after1.text);
+
+    // Follow-up edit on the same line after an unshown edit (without reading first) has no warning.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "unseen2.txt",
+        .data = "a1\na2\na3\n",
+    });
+    const un1 = try tree.run("text(edit{path='unseen2.txt', line=2, replace='B2'})");
+    try testing.expect(!un1.is_error);
+    try expect_has(un1.text, "not previously read in this session");
+    const un2 = try tree.run("text(edit{path='unseen2.txt', line=2, replace='C2'})");
+    try testing.expect(!un2.is_error);
+    try testing.expect(std.mem.find(u8, un2.text, "not previously read") == null);
+
+    // Out-of-bounds still hard-refuses.
+    const oob = try tree.run("edit{path='unseen2.txt', lines={9, 10}, replace='NOPE'}");
+    try testing.expect(oob.is_error);
+    try expect_has(oob.text, "exceed");
+
+    // 2. FT-2: grep hits, context=N, body=true, auto-prefetch bodies, and read{symbol=...}
+    // record shown lines so edits apply cleanly without unshown warning, while unseen lines warn.
+    const zig_src =
+        \\pub fn alpha() u32 {
+        \\    const hit_here = 10;
+        \\    const next_line = 20;
+        \\    return hit_here + next_line;
+        \\}
+        \\
+        \\// spacer 7
+        \\// spacer 8
+        \\// spacer 9
+        \\
+        \\pub fn beta() u32 {
+        \\    const beta_mark = 1;
+        \\    const beta_mid = 2;
+        \\    return beta_mark + beta_mid;
+        \\}
+        \\
+        \\// tail 17
+        \\// tail 18
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "shown.zig", .data = zig_src });
+
+    // 2a. unified_grep hit records exact hit line (line 2), not unrelated line 18.
+    const g_hit = try tree.run("text(grep{pattern='hit_here', path='shown.zig'})");
+    try testing.expect(!g_hit.is_error);
+    const e_hit = try tree.run(
+        "text(edit{path='shown.zig', line=2, replace='    const hit_here = 11;'})",
+    );
+    try testing.expect(!e_hit.is_error);
+    try testing.expect(std.mem.find(u8, e_hit.text, "not previously read") == null);
+
+    // 2b. grep context=1 records hit + context lines (lines 1-3).
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "ctx.zig", .data = zig_src });
+    const g_ctx = try tree.run("text(grep{pattern='hit_here', path='ctx.zig', context=1})");
+    try testing.expect(!g_ctx.is_error);
+    const e_ctx = try tree.run(
+        "text(edit{path='ctx.zig', line=3, replace='    const next_line = 21;'})",
+    );
+    try testing.expect(!e_ctx.is_error);
+    try testing.expect(std.mem.find(u8, e_ctx.text, "not previously read") == null);
+
+    // 2c. grep body=true records definition lines (lines 11-15).
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "body.zig", .data = zig_src });
+    const g_body = try tree.run("text(grep{pattern='beta_mark', path='body.zig', body=true})");
+    try testing.expect(!g_body.is_error);
+    const e_body = try tree.run(
+        "text(edit{path='body.zig', line=13, replace='    const beta_mid = 3;'})",
+    );
+    try testing.expect(!e_body.is_error);
+    try testing.expect(std.mem.find(u8, e_body.text, "not previously read") == null);
+
+    // 2d. native grep auto-prefetch definitions (auto_bodies) records definition lines (11-15),
+    // while genuinely unseen line 18 still triggers the unshown-lines notice.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "auto.zig", .data = zig_src });
+    const g_auto = try tree.run(
+        "text(grep{pattern='beta_mark', path='auto.zig', ignoreCase=false})",
+    );
+    try testing.expect(!g_auto.is_error);
+    const e_auto = try tree.run(
+        "text(edit{path='auto.zig', line=13, replace='    const beta_mid = 4;'})",
+    );
+    try testing.expect(!e_auto.is_error);
+    try testing.expect(std.mem.find(u8, e_auto.text, "not previously read") == null);
+    const e_tail = try tree.run("text(edit{path='auto.zig', line=18, replace='// TAIL 18'})");
+    try testing.expect(!e_tail.is_error);
+    try expect_has(e_tail.text, "not previously read in this session");
+    try expect_has(e_tail.text, "  18\t// tail 18\n");
+
+    // 2e. read{symbol=...} records verbatim definition lines (lines 1-5).
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "sym.zig", .data = zig_src });
+    const r_sym = try tree.run("text(read{path='sym.zig', symbol='alpha'})");
+    try testing.expect(!r_sym.is_error);
+    const e_sym = try tree.run(
+        "text(edit{path='sym.zig', line=3, replace='    const next_line = 25;'})",
+    );
+    try testing.expect(!e_sym.is_error);
+    try testing.expect(std.mem.find(u8, e_sym.text, "not previously read") == null);
 }

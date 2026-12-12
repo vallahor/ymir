@@ -1349,32 +1349,31 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
         \\e(write, {path='victim.txt', content=17})
         \\e(write, {path='new.txt', content=false})
-        \\e(edit, {path='victim.txt', old='preserve sentinel', new=json.null})
-        \\e(edit, {path='victim.txt', edits={{old='preserve', new='changed'},
-        \\  {old='sentinel', new={}}}})
+        \\e(edit, {path='victim.txt', line=1, replace=json.null})
+        \\e(edit, {path='victim.txt', edits={{line=1, replace='changed'},
+        \\  {line=1, replace={}}}})
         \\e(edit, {path='victim.txt', edits={}})
         \\e(edit, {path='victim.txt', edits='x'})
         \\e(edit, {path='victim.txt', edits={'x'}})
         \\e(write, {path='a\0b', content='x'})
-        \\edit{path='victim.txt', edits={{old='preserve', new='kept'}},
-        \\  old='sentinel', new='lost'}
+        \\edit{path='victim.txt', edits={{line=1, replace='kept sentinel'}}}
         \\text(read{path='victim.txt', whole=true}.content)
-        \\edit{path='victim.txt', old='kept sentinel', new=''}
+        \\edit{path='victim.txt', line=1, replace=''}
         \\write{path='empty.txt', content=''}
         \\text('[' .. read{path='victim.txt', whole=true}.content .. read{path='empty.txt', whole=true}.content .. ']')
     , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
     errdefer std.debug.print("{s}\n", .{got.text});
-    const nothing = " Nothing from this call was written to the target file.\n";
     const expected = "invalid write arguments: content must be a string\n" ++
         "invalid write arguments: content must be a string\n" ++
-        "invalid edit arguments: new must be a string" ++ nothing ++
-        "invalid edit arguments: edit 2: new must be a string" ++ nothing ++
-        // edits={} is an empty object, as json.encode writes it.
-        "invalid edit arguments: edits must be an array" ++ nothing ++
-        "invalid edit arguments: edits must be an array" ++ nothing ++
-        "invalid edit arguments: edit 1 must be an object" ++ nothing ++
+        "[string \"codemode\"]:1: edit: replace must be a string\n" ++
+        "[string \"codemode\"]:1: edit: replace must be a string\n" ++
+        "[string \"codemode\"]:1: edit: edits must be a non-empty list of positional " ++
+        "{lines={a,b}|line=N, replace|before|after=...} tables\n" ++
+        "[string \"codemode\"]:1: edit: edits must be a table of positional " ++
+        "{lines={a,b}|line=N, replace|before|after=...} items\n" ++
+        "[string \"codemode\"]:1: edit 1: expected a positional edit table " ++
+        "{lines={a,b}|line=N, replace|before|after=...}\n" ++
         "invalid write arguments: path must not contain NUL bytes\n" ++
-        // edits wins over a top-level old.
         "kept sentinel\n" ++
         // Empty strings are valid: both files end empty.
         "[]\n";

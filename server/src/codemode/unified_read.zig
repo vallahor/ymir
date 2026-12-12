@@ -167,6 +167,12 @@ pub const ReadHistory = struct {
         return .{ .call_num = rec.call_num, .shown = rec.shown.items };
     }
 
+    /// True when `canonical_path` already has active shown or edit-mapped history.
+    pub fn has_file_state(self: *const ReadHistory, canonical_path: []const u8) bool {
+        const rec = self.files.getPtr(canonical_path) orelse return false;
+        return rec.valid or rec.has_edit_state;
+    }
+
     /// Checks whether lines `first..last` were shown and the file is unchanged since that read.
     pub fn has_shown_range(
         self: *ReadHistory,

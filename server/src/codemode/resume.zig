@@ -39,7 +39,8 @@ pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with con
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; " ++
     "resume{run=\"rN\", lines={a,b}, replace=[[...]]} or " ++
     "resume{run=\"rN\", line=N, before|after|replace=[[...]]} patches the kept script by line; " ++
-    "resume{run=\"rN\", edit=K, lines={a,b}|line=N, replace|before|after=[[...]]} patches edit item K";
+    "resume{run=\"rN\", edit=K, lines={a,b}|line=N, replace|before|after=[[...]]} " ++
+    "patches edit item K";
 pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
     "only statement";
 pub const CONTINUE_USAGE = "continue: send continue{run=\"rN\"} with a constant run id string";
@@ -715,7 +716,15 @@ pub fn prepare(
             }
         } else if (args.mode == .patch) {
             from = k.point;
-            switch (try patch_lines_source(arena, memory, old, spans[k.point], k.point, k.id, args)) {
+            switch (try patch_lines_source(
+                arena,
+                memory,
+                old,
+                spans[k.point],
+                k.point,
+                k.id,
+                args,
+            )) {
                 .source => |s| source = s,
                 .refused => |why| return .{ .refused = why },
             }
@@ -1334,7 +1343,13 @@ fn patch_edit_source(
         };
         patch_len += 1;
         // If item previously had `last=...`, drop it so lines={a,b} or line=N stays valid.
-        if (find_table_field_entry_tokens(stmt_src, tokens, target_open, target_close, "last")) |lt| {
+        if (find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "last",
+        )) |lt| {
             var rm_start = span.start + tokens[lt.key].start;
             var rm_end = span.start + tokens[lt.last].end;
             if (lt.last + 1 < target_close and

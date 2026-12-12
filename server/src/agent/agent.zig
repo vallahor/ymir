@@ -7298,7 +7298,7 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             .id = "root/with/slashes",
             .name = "codemode",
             .args_json =
-            \\{"code":"edit{path='owned.txt', old='old', new='new'}"}
+            \\{"code":"edit{path='owned.txt', line=1, replace='new'}"}
             ,
             .args_note = args_note,
         } },

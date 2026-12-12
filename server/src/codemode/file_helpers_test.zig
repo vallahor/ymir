@@ -375,7 +375,8 @@ test "unified_edit: negative cases and atomic rollback write no files" {
             .needle = "unknown kind \"prose\"",
         },
         .{
-            .json = "{\"mode\":\"bogus\",\"paths\":[\"src/a.zig\"],\"find\":\"old\",\"with\":\"n\"}",
+            .json = "{\"mode\":\"bogus\",\"paths\":[\"src/a.zig\"]," ++
+                "\"find\":\"old\",\"with\":\"n\"}",
             .needle = "unknown mode \"bogus\"",
         },
         .{
