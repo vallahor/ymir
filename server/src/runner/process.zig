@@ -18,6 +18,7 @@ const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const Native = @import("../agent/agent.zig");
+const Guide = @import("../agent/guide.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
@@ -1340,6 +1341,11 @@ pub fn run(
             .cwd = launch,
         };
     };
+    var route_state_source: RouteStateSource = .{
+        .coordination = &coordination,
+        .clock = system_clock.clock(),
+        .io = io,
+    };
     const bench_files: telemetry.Files = .of_env(init.environ_map);
     // The models read the provider keys of the shell and of ymir's env file.
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
@@ -1494,6 +1500,7 @@ pub fn run(
     models.fold_policy = &gate;
     models.set_gate(gate.agent_gate());
     models.notes = note_sources.sources();
+    if (coordinated) models.route_state = route_state_source.route_state();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = if (subagent_model.len > 0)
         subagent_model
@@ -3633,6 +3640,585 @@ const PoolRotator = struct {
     }
 };
 
+/// Builds `Guide.RouteContext` from live runner/session coordination state and batch results.
+/// Must not move after `route_state()` is handed to `Models` / `Native`.
+pub const RouteStateSource = struct {
+    coordination: *Coordination,
+    clock: Clock,
+    io: std.Io,
+    c17_enabled: bool = false,
+
+    pub fn route_state(source: *RouteStateSource) Native.RouteState {
+        return .{
+            .context = source,
+            .snapshot_fn = snapshot_cb,
+        };
+    }
+
+    fn snapshot_cb(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        calls: []const Guide.Call,
+    ) std.mem.Allocator.Error!Guide.RouteContext {
+        const source: *RouteStateSource = @ptrCast(@alignCast(context.?));
+        return source.snapshot(arena, calls);
+    }
+
+    pub fn snapshot(
+        source: *RouteStateSource,
+        arena: std.mem.Allocator,
+        calls: []const Guide.Call,
+    ) std.mem.Allocator.Error!Guide.RouteContext {
+        const coord = source.coordination;
+        const caller = coord.coordinator.caller;
+        const db = coord.db;
+
+        var route: Guide.RouteContext = .{
+            .role = route_role_of(caller.role),
+            .c17_enabled = source.c17_enabled,
+        };
+
+        var own_verb: Guide.RouteVerb = .code;
+        if (caller.role == .workflow) route.in_workflow = true;
+
+        if (caller.id.len > 0 and caller.role != .main and caller.role != .oracle) {
+            const own_opt = subagent_db.run_get(db, arena, caller.id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (own_opt) |own| {
+                if (route_verb_of(own.kind)) |verb| own_verb = verb;
+                if (own.parent.len > 0) {
+                    const parent_opt = subagent_db.run_get(
+                        db,
+                        arena,
+                        own.parent,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (parent_opt) |parent| {
+                        if (parent.role == .workflow and parent.state.live()) {
+                            route.in_workflow = true;
+                            if (caller.role == .subagent and
+                                parent.exec_mode == .inline_background and
+                                parent.inline_stage_seq != null)
+                            {
+                                route.inline_stage_open = true;
+                                if (parent.inline_stage_verb) |verb| {
+                                    if (route_verb_of(verb)) |rv| route.inline_verb = rv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const children: []const SubagentRun = if (caller.id.len > 0)
+            subagent_db.run_load_children(db, arena, caller.id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => &.{},
+            }
+        else
+            &.{};
+
+        var live_ids: std.ArrayList([]const u8) = .empty;
+        var latest_start_ms: i64 = 0;
+        var best_ended_ms: i64 = -1;
+
+        for (children) |child| {
+            if (child.state.live()) {
+                try live_ids.append(arena, child.id);
+                if (child.role == .workflow) {
+                    route.in_workflow = true;
+                    route.has_live_child_for_edit = true;
+                    if (child.inline_stage_seq != null) {
+                        route.inline_stage_open = true;
+                        if (child.inline_stage_verb) |verb| {
+                            if (route_verb_of(verb)) |rv| route.inline_verb = rv;
+                        }
+                    }
+                } else if (task_kind_edits(child.kind)) {
+                    route.has_live_child_for_edit = true;
+                }
+                const start_ms = if (child.started_ms > 0) child.started_ms else child.created_ms;
+                if (start_ms > latest_start_ms) latest_start_ms = start_ms;
+            } else if (child.state == .done and
+                child.report == .pass and
+                child.role != .workflow and
+                child.cleanup != .done and
+                child.cleanup != .deleted)
+            {
+                if (route_verb_of(child.kind)) |verb| {
+                    if (verb.needs_review() and !has_review_child(children, child.id)) {
+                        if (child.ended_ms >= best_ended_ms) {
+                            best_ended_ms = child.ended_ms;
+                            route.ended_pass = .{
+                                .id = child.id,
+                                .verb = verb,
+                                .has_review = false,
+                                .delivered_inline = false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        route.live_children = live_ids.items;
+
+        if (!route.inline_stage_open and caller.id.len > 0) {
+            const stage_opt = subagent_db.inline_stage_get(
+                db,
+                arena,
+                caller.id,
+                caller.role,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (stage_opt) |stage| {
+                route.inline_stage_open = true;
+                if (route_verb_of(stage.verb)) |rv| route.inline_verb = rv;
+            }
+        }
+
+        if (live_ids.items.len > 0 and latest_start_ms > 0) {
+            const elapsed_ms: i64 = @max(0, source.clock.wall_ms() - latest_start_ms);
+            route.seconds_since_start = @intCast(@divTrunc(elapsed_ms, std.time.ms_per_s));
+            route.mail_since_start = has_mail_since(db, caller.id, latest_start_ms);
+        }
+
+        route.turn_ending = coord.report_end.load(.acquire) != .none;
+        coord.wait_mutex.lockUncancelable(source.io);
+        route.batch_waits = coord.pending_wait != null;
+        coord.wait_mutex.unlock(source.io);
+
+        scan_batch_signals(arena, calls, own_verb, &route);
+        return route;
+    }
+
+    fn route_role_of(role: SubagentRole) Guide.RouteRole {
+        return switch (role) {
+            .main => .main,
+            .orchestrator => .orchestrator,
+            .subagent, .reviewer, .specialist => .subagent,
+            .oracle, .consultant, .workflow => .none,
+        };
+    }
+
+    fn route_verb_of(kind: SubagentTaskKind) ?Guide.RouteVerb {
+        return switch (kind) {
+            .code => .code,
+            .fix => .fix,
+            .investigate => .investigate,
+            .design => .design,
+            .docs => .docs,
+            .review => .review,
+            .eval => .eval,
+            .integrate => .integrate,
+            .summarize => null,
+        };
+    }
+
+    fn task_kind_edits(kind: SubagentTaskKind) bool {
+        return switch (kind) {
+            .code, .fix, .docs, .integrate => true,
+            .investigate, .design, .review, .eval, .summarize => false,
+        };
+    }
+
+    fn has_review_child(children: []const SubagentRun, target_id: []const u8) bool {
+        for (children) |other| {
+            if (other.of.len == 0 or !std.mem.eql(u8, other.of, target_id)) continue;
+            if (other.role == .reviewer or other.kind == .review or other.kind == .eval) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn has_mail_since(db: subagent_db.Db, recipient: []const u8, since_ms: i64) bool {
+        if (recipient.len == 0) return false;
+        var stmt = db.prepare(
+            "SELECT 1 FROM mail WHERE recipient = ?1 AND at >= ?2 LIMIT 1",
+        ) catch return false;
+        defer stmt.finalize();
+        stmt.bind_text(1, recipient) catch return false;
+        stmt.bind_int(2, since_ms) catch return false;
+        return stmt.step() catch false;
+    }
+
+    fn scan_batch_signals(
+        arena: std.mem.Allocator,
+        calls: []const Guide.Call,
+        own_verb: Guide.RouteVerb,
+        route: *Guide.RouteContext,
+    ) void {
+        for (calls) |call| {
+            for (call.nested) |nested| scan_one_call(arena, nested, own_verb, route);
+            scan_one_call(arena, call, own_verb, route);
+        }
+    }
+
+    fn scan_one_call(
+        arena: std.mem.Allocator,
+        call: Guide.Call,
+        own_verb: Guide.RouteVerb,
+        route: *Guide.RouteContext,
+    ) void {
+        const has_script_err = std.mem.find(u8, call.text, "[script error]\n") != null;
+        if (!call.failed and !has_script_err) return;
+        const text = strip_error_prefix(call.text);
+        if (text.len == 0) return;
+
+        if (route.cleanup_refusal == null) {
+            if (parse_cleanup_refusal(text)) |cleanup| {
+                route.cleanup_refusal = cleanup;
+                return;
+            }
+        }
+        const line = first_line(text);
+        if (std.mem.startsWith(u8, line, "done{}: ") and
+            std.mem.find(u8, line, " still run.") != null)
+        {
+            route.turn_ending = true;
+            return;
+        }
+        if (route.result_issue == null) {
+            if (parse_result_issue(arena, call, text, own_verb, route.inline_verb)) |issue| {
+                route.result_issue = issue;
+                return;
+            }
+        }
+        if (route.refusal == null) {
+            if (parse_route_or_input_refusal(text)) |refusal| {
+                route.refusal = refusal;
+            }
+        }
+    }
+
+    fn all_ascii_digits(s: []const u8) bool {
+        if (s.len == 0) return false;
+        for (s) |ch| {
+            if (!std.ascii.isDigit(ch)) return false;
+        }
+        return true;
+    }
+
+    fn first_line(s: []const u8) []const u8 {
+        const nl = std.mem.findScalar(u8, s, '\n') orelse s.len;
+        return s[0..nl];
+    }
+
+    fn strip_error_prefix(raw: []const u8) []const u8 {
+        var text = std.mem.trim(u8, raw, " \t\r\n");
+        const marker = "[script error]\n";
+        if (std.mem.find(u8, text, marker)) |at| {
+            text = std.mem.trim(u8, text[at + marker.len ..], " \t\r\n");
+        }
+        if (std.mem.startsWith(u8, text, "line ")) {
+            const after_line = text["line ".len..];
+            if (std.mem.find(u8, after_line, ": ")) |colon| {
+                if (all_ascii_digits(after_line[0..colon])) {
+                    text = std.mem.trim(u8, after_line[colon + 2 ..], " \t\r\n");
+                }
+            }
+        } else if (std.mem.startsWith(u8, text, "[string \"")) {
+            const after_head = text["[string \"".len..];
+            if (std.mem.findScalar(u8, after_head, '"')) |quote_at| {
+                const chunk = after_head[0..quote_at];
+                const after_quote = after_head[quote_at + 1 ..];
+                if (std.mem.findScalar(u8, chunk, '\n') == null and
+                    std.mem.startsWith(u8, after_quote, "]:"))
+                {
+                    const after_colon = after_quote["]:".len..];
+                    if (std.mem.find(u8, after_colon, ": ")) |colon| {
+                        if (all_ascii_digits(after_colon[0..colon])) {
+                            text = std.mem.trim(u8, after_colon[colon + 2 ..], " \t\r\n");
+                        }
+                    }
+                }
+            }
+        }
+        return text;
+    }
+
+    fn parse_cleanup_refusal(text: []const u8) ?Guide.RouteCleanupRefusal {
+        const line = first_line(text);
+        const head = "subagent.cleanup: ";
+        if (!std.mem.startsWith(u8, line, head)) return null;
+        const rest = line[head.len..];
+        const mid = " branch is not in ";
+        const at = std.mem.find(u8, rest, mid) orelse return null;
+        if (std.mem.find(u8, rest[at + mid.len ..], " and has no verified bundle") == null) {
+            return null;
+        }
+        const id = std.mem.trim(u8, rest[0..at], " \t\r\n");
+        if (id.len == 0) return null;
+        return .{ .id = id, .kind = .not_merged_not_saved };
+    }
+
+    fn parse_result_issue(
+        arena: std.mem.Allocator,
+        call: Guide.Call,
+        text: []const u8,
+        own_verb: Guide.RouteVerb,
+        inline_verb: Guide.RouteVerb,
+    ) ?Guide.RouteResultIssue {
+        const line = first_line(text);
+        const is_done_head = std.mem.startsWith(u8, line, "done{}: ");
+        const is_deliver_head = std.mem.startsWith(u8, line, "deliver{}: ");
+        if (!is_done_head and !is_deliver_head) return null;
+        const form_sep = ". Form: ";
+        const form_at = std.mem.find(u8, line, form_sep) orelse return null;
+        const body = line[if (is_done_head) "done{}: ".len else "deliver{}: ".len..form_at];
+        const raw_form = std.mem.trim(u8, line[form_at + form_sep.len ..], " \t\r\n.");
+        if (raw_form.len == 0) return null;
+
+        const CallKind = enum { deliver, codemode };
+        const call_kind = std.meta.stringToEnum(CallKind, call.name);
+        const is_deliver = is_deliver_head or
+            std.mem.startsWith(u8, raw_form, "deliver{") or
+            call_kind == .deliver;
+        const result_call: Guide.RouteResultCall = if (is_deliver) .deliver else .done;
+
+        const missing_fields: []const u8 = missing: {
+            if (std.mem.startsWith(u8, body, "missing required field: ")) {
+                break :missing body["missing required field: ".len..];
+            }
+            if (std.mem.startsWith(u8, body, "missing required field")) {
+                break :missing "required result fields";
+            }
+            if (std.mem.startsWith(u8, body, "invalid result value: ")) {
+                break :missing body["invalid result value: ".len..];
+            }
+            if (std.mem.startsWith(u8, body, "pass needs at least one passing check")) {
+                break :missing "at least one passing check";
+            }
+            if (std.mem.startsWith(u8, body, "pass needs a verified red_green test")) {
+                break :missing "a verified red_green test";
+            }
+            if (std.mem.find(u8, body, "is linked to this run") != null or
+                std.mem.find(u8, body, "linked request is unaccounted") != null)
+            {
+                break :missing "result.requests";
+            }
+            return null;
+        };
+
+        var result_form = extract_braced_field(raw_form, "result={") orelse raw_form;
+        if (result_form.ptr == raw_form.ptr) {
+            if (is_deliver and std.mem.startsWith(u8, result_form, "deliver{") and
+                std.mem.endsWith(u8, result_form, "}"))
+            {
+                result_form = result_form["deliver{".len .. result_form.len - 1];
+            } else if (!is_deliver and std.mem.startsWith(u8, result_form, "done{") and
+                std.mem.endsWith(u8, result_form, "}"))
+            {
+                result_form = result_form["done{".len .. result_form.len - 1];
+            }
+        }
+
+        var verb: Guide.RouteVerb = if (is_deliver) inline_verb else own_verb;
+        if (is_deliver) {
+            if (extract_quoted_field(raw_form, "verb=\"")) |v_name| {
+                if (Guide.RouteVerb.from_name(v_name)) |parsed| verb = parsed;
+            }
+        }
+        var status: Guide.RouteResultStatus = .pass;
+        var has_summary = false;
+        if (call.args.len > 0 and call_kind != .codemode) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args, .{})) |val| {
+                if (val == .object) {
+                    if (val.object.get("verb")) |v| if (v == .string) {
+                        if (Guide.RouteVerb.from_name(v.string)) |parsed| verb = parsed;
+                    };
+                    if (val.object.get("status")) |s| if (s == .string) {
+                        if (std.meta.stringToEnum(Guide.RouteResultStatus, s.string)) |parsed| {
+                            status = parsed;
+                        }
+                    };
+                    if (val.object.get("summary")) |s| if (s == .string) {
+                        has_summary = std.mem.trim(u8, s.string, " \t\r\n").len > 0;
+                    };
+                }
+            } else |_| {}
+        }
+
+        return .{
+            .verb = verb,
+            .call = result_call,
+            .missing_fields = missing_fields,
+            .result_form = result_form,
+            .status = status,
+            .has_summary = has_summary,
+            .validated = false,
+        };
+    }
+
+    fn extract_quoted_field(text: []const u8, prefix: []const u8) ?[]const u8 {
+        const at = std.mem.find(u8, text, prefix) orelse return null;
+        const rest = text[at + prefix.len ..];
+        const end = std.mem.findScalar(u8, rest, '"') orelse return null;
+        return rest[0..end];
+    }
+
+    fn extract_braced_field(text: []const u8, prefix: []const u8) ?[]const u8 {
+        const at = std.mem.find(u8, text, prefix) orelse return null;
+        const rest = text[at + prefix.len ..];
+        var depth: usize = 1;
+        var in_str = false;
+        var escaped = false;
+        for (rest, 0..) |ch, i| {
+            if (in_str) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                in_str = true;
+            } else if (ch == '{') {
+                depth += 1;
+            } else if (ch == '}') {
+                depth -= 1;
+                if (depth == 0) return rest[0..i];
+            }
+        }
+        return null;
+    }
+
+    fn parse_route_or_input_refusal(text: []const u8) ?Guide.RouteRefusal {
+        const line = first_line(text);
+        // InputRefusal: `subagent.<verb>: <reason> Form: <call>.`
+        if (std.mem.startsWith(u8, line, "subagent.")) {
+            if (std.mem.find(u8, line, " Form: ")) |form_at| {
+                const reason = std.mem.trimEnd(u8, line[0..form_at], " \t\r\n.");
+                const allowed = std.mem.trim(
+                    u8,
+                    line[form_at + " Form: ".len ..],
+                    " \t\r\n.",
+                );
+                if (reason.len > 0 and allowed.len > 0) {
+                    return .{ .kind = .input, .reason = reason, .allowed_call = allowed };
+                }
+            }
+        }
+        // RouteRefusal variants from `subagent/route.zig`.
+        if (std.mem.startsWith(u8, line, "a subagent starts nothing.")) {
+            return .{
+                .kind = .route,
+                .reason = "a subagent starts nothing",
+                .allowed_call = "msg{call=true, text=...}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "orchestrator: start subagents inside")) {
+            return .{
+                .kind = .route,
+                .reason = "orchestrator starts subagents only inside workflow.run{}",
+                .allowed_call = "workflow.run{...}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "workflow.run{} without inline")) {
+            return .{
+                .kind = .route,
+                .reason = "workflow.run{} without inline is the orchestrator's form",
+                .allowed_call = "workflow.start{...} or workflow.run{..., inline=true}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "workflow.start{} is the main")) {
+            return .{
+                .kind = .route,
+                .reason = "workflow.start{} is the main session's form",
+                .allowed_call = "workflow.run{...} or workflow.run{..., inline=true}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "start refused: a consultant starts no subagents")) {
+            return .{
+                .kind = .route,
+                .reason = "a consultant starts no subagents",
+                .allowed_call = "done{...}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "start refused: an oracle only answers")) {
+            return .{
+                .kind = .route,
+                .reason = "an oracle starts no subagents",
+                .allowed_call = "msg{reply=..., text=...}",
+            };
+        }
+        if (std.mem.startsWith(u8, line, "subagent.handoff: only main sets the tree limit")) {
+            return .{
+                .kind = .route,
+                .reason = "only main sets the tree limit",
+                .allowed_call = "msg{call=true}",
+            };
+        }
+        if (std.mem.find(u8, line, " is still running and cannot be targeted") != null) {
+            return .{
+                .kind = .route,
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
+                .allowed_call = "subagent.wait{ids={...}}",
+            };
+        }
+        if (std.mem.find(
+            u8,
+            line,
+            " is your own running run; a run cannot target itself.",
+        ) != null) {
+            return .{
+                .kind = .route,
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
+                .allowed_call = "subagent.list{}",
+            };
+        }
+        if (std.mem.find(u8, line, " is not in your session tree.") != null) {
+            return .{
+                .kind = .route,
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
+                .allowed_call = "subagent.list{}",
+            };
+        }
+        if (std.mem.find(u8, line, ": not a ") != null) {
+            if (std.mem.find(u8, line, " uses:")) |uses_at| {
+                const reason = std.mem.trimEnd(u8, line[0..uses_at], " \t\r\n.");
+                const allowed = std.mem.trim(
+                    u8,
+                    line[uses_at + " uses:".len ..],
+                    " \t\r\n.",
+                );
+                if (reason.len > 0 and allowed.len > 0) {
+                    return .{ .kind = .route, .reason = reason, .allowed_call = allowed };
+                }
+            }
+        }
+        if (std.mem.find(u8, line, " is removed. ")) |rem_at| {
+            const reason = std.mem.trim(u8, line[0 .. rem_at + " is removed".len], " \t\r\n.");
+            const allowed = std.mem.trim(
+                u8,
+                line[rem_at + " is removed. ".len ..],
+                " \t\r\n.",
+            );
+            if (reason.len > 0 and allowed.len > 0) {
+                return .{ .kind = .route, .reason = reason, .allowed_call = allowed };
+            }
+        }
+        if (std.mem.startsWith(u8, line, "workflow: the dry run failed, so nothing started: ")) {
+            return .{
+                .kind = .route,
+                .reason = std.mem.trimEnd(u8, line, " \t\r\n."),
+                .allowed_call = "workflow.start{...} or workflow.run{...}",
+            };
+        }
+        return null;
+    }
+};
+
 /// does. The runner gives the model before each turn. The native agent starts at the first
 /// usable model and keeps its history when the model changes.
 const Models = struct {
@@ -3679,6 +4265,8 @@ const Models = struct {
     log: transcript.Log = .none,
     /// The sources of the notes after a batch.
     notes: notes_module.Sources = .none,
+    /// Live coordination route state for `Guide.Context.route`.
+    route_state: Native.RouteState = .none,
     /// The turn loop's hooks: file undo.
     hooks: tools_module.Hooks = .none,
     fold_policy: ?*PolicyGate = null,
@@ -4101,6 +4689,7 @@ const Models = struct {
             models.native.pins = models.pins;
             models.native.log = models.log;
             models.native.notes = models.notes;
+            models.native.route_state = models.route_state;
             models.native.hooks = models.hooks;
             models.native.fold_policy = models.fold_policy;
             models.native.fold_plugins = models.fold_plugins;

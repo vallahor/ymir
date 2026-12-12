@@ -97,6 +97,29 @@ comptime {
     assert(CALLS_MAX <= std.math.maxInt(u8));
 }
 
+/// Host-supplied coordination route state for `Guide.Context.route`.
+/// `.none` leaves `Guide.Context.route` at its inactive default (`.role = .none`),
+/// adding zero cost and zero prompt changes for callers without coordination state.
+pub const RouteState = struct {
+    context: ?*anyopaque = null,
+    snapshot_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: Allocator,
+        calls: []const Guide.Call,
+    ) Allocator.Error!Guide.RouteContext = null,
+
+    pub const none: RouteState = .{};
+
+    pub fn snapshot(
+        self: RouteState,
+        arena: Allocator,
+        calls: []const Guide.Call,
+    ) Allocator.Error!Guide.RouteContext {
+        const read_fn = self.snapshot_fn orelse return .{};
+        return read_fn(self.context, arena, calls);
+    }
+};
+
 gpa: Allocator,
 io: std.Io,
 clock: Clock,
@@ -105,6 +128,8 @@ tools: Tools = .none,
 hooks: Hooks = .none,
 /// The notes and live task anchor. Their owner must outlive the native task.
 notes: notes_module.Sources = .none,
+/// Live coordination route state for `Guide.Context.route`. Owner must outlive the native task.
+route_state: RouteState = .none,
 gate: seam.Gate = .none,
 wake: seam.Wake = .none,
 pins: PinStore = .none,
@@ -3973,6 +3998,7 @@ fn prepare_finished_batch(
     for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
     const guide_schemas = native.tools.schemas();
     const plan_work = native.notes.vtable.plan_work(native.notes.context);
+    const route = try native.route_state.snapshot(arena, guide_calls[0..count_calls]);
     const context: Guide.Context = .{
         .schemas = guide_schemas,
         .io = native.io,
@@ -3989,6 +4015,7 @@ fn prepare_finished_batch(
         .answer = answer.items,
         .revert = offers_revert(guide_schemas),
         .results = texts,
+        .route = route,
     };
     // A result with the explore block holds the next script: the guide adds no hint.
     const explored = for (texts) |text| {
