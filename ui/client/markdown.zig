@@ -208,17 +208,92 @@ pub const TableCells = struct {
     }
 };
 
+/// Returns whether `bytes[index]` is preceded by an odd number of backslashes.
+fn is_escaped(bytes: []const u8, index: usize) bool {
+    assert(index < bytes.len);
+    var slashes: usize = 0;
+    var at = index;
+    while (at > 0 and bytes[at - 1] == '\\') {
+        slashes += 1;
+        at -= 1;
+    }
+    return slashes % 2 == 1;
+}
+
+/// Returns the index after the first maximal run of exactly `ticks` backticks at or after `start`.
+fn find_closing_backticks(bytes: []const u8, start: usize, ticks: usize) ?usize {
+    assert(ticks > 0);
+    var i = start;
+    while (i < bytes.len) {
+        if (bytes[i] != '`') {
+            i += 1;
+            continue;
+        }
+        const run_start = i;
+        while (i < bytes.len and bytes[i] == '`') i += 1;
+        if (i - run_start == ticks) return i;
+    }
+    return null;
+}
+
+/// Yields contiguous slices of `text` with escaped table pipes (`\|`) unescaped to `|`,
+/// keeping every slice pointing directly into `text`.
+pub const UnescapedPipeSlices = struct {
+    text: []const u8,
+    pos: usize = 0,
+
+    pub fn next(it: *UnescapedPipeSlices) ?[]const u8 {
+        while (it.pos < it.text.len) {
+            const start = it.pos;
+            if (it.text[start] == '\\' and start + 1 < it.text.len and
+                it.text[start + 1] == '|' and is_escaped(it.text, start + 1))
+            {
+                it.pos = start + 1;
+                continue;
+            }
+            var i = start + 1;
+            while (i < it.text.len) : (i += 1) {
+                if (it.text[i] == '|' and is_escaped(it.text, i)) {
+                    it.pos = i;
+                    return it.text[start .. i - 1];
+                }
+            }
+            it.pos = it.text.len;
+            return it.text[start..];
+        }
+        return null;
+    }
+};
+
 /// A row with more columns than the display limit stays ordinary text.
 pub fn table_cells(bytes: []const u8) TableCells {
     const row = std.mem.trim(u8, bytes, " \t\r");
     if (row.len < 2 or row[0] != '|' or row[row.len - 1] != '|') return .{};
+    if (is_escaped(row, row.len - 1)) return .{};
+    const inner = row[1 .. row.len - 1];
     var cells: TableCells = .{};
-    var it = std.mem.splitScalar(u8, row[1 .. row.len - 1], '|');
-    while (it.next()) |part| {
-        if (cells.count == TABLE_COLUMNS_MAX) return .{};
-        cells.values[cells.count] = std.mem.trim(u8, part, " \t");
-        cells.count += 1;
+    var cell_start: usize = 0;
+    var i: usize = 0;
+    while (i < inner.len) {
+        if (inner[i] == '`' and !is_escaped(inner, i)) {
+            var ticks: usize = 0;
+            while (i + ticks < inner.len and inner[i + ticks] == '`') ticks += 1;
+            i = find_closing_backticks(inner, i + ticks, ticks) orelse i + ticks;
+            continue;
+        }
+        if (inner[i] == '|' and !is_escaped(inner, i)) {
+            if (cells.count == TABLE_COLUMNS_MAX) return .{};
+            cells.values[cells.count] = std.mem.trim(u8, inner[cell_start..i], " \t");
+            cells.count += 1;
+            i += 1;
+            cell_start = i;
+            continue;
+        }
+        i += 1;
     }
+    if (cells.count == TABLE_COLUMNS_MAX) return .{};
+    cells.values[cells.count] = std.mem.trim(u8, inner[cell_start..], " \t");
+    cells.count += 1;
     return cells;
 }
 
@@ -265,14 +340,16 @@ fn write_csv_field(cell: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!vo
     if (quoted) try out.writeByte('"');
     var parts: Inline = .init(cell);
     while (parts.next()) |span| {
-        const text = cell[span.start..][0..span.len];
-        if (!quoted) {
-            try out.writeAll(text);
-            continue;
-        }
-        for (text) |byte| {
-            if (byte == '"') try out.writeByte('"');
-            try out.writeByte(byte);
+        var pieces: UnescapedPipeSlices = .{ .text = cell[span.start..][0..span.len] };
+        while (pieces.next()) |text| {
+            if (!quoted) {
+                try out.writeAll(text);
+                continue;
+            }
+            for (text) |byte| {
+                if (byte == '"') try out.writeByte('"');
+                try out.writeByte(byte);
+            }
         }
     }
     if (quoted) try out.writeByte('"');
@@ -927,6 +1004,18 @@ const Plain = struct {
             try plain.text(offset + span.start, offset + span.start + span.len, 0);
         }
     }
+
+    /// The inline parts of a table cell, with escaped pipes (`\|`) unescaped to `|`.
+    fn table_cell(plain: *Plain, content: []const u8) std.Io.Writer.Error!void {
+        var inline_parts: Inline = .init(content);
+        while (inline_parts.next()) |span| {
+            var pieces: UnescapedPipeSlices = .{ .text = content[span.start..][0..span.len] };
+            while (pieces.next()) |piece| {
+                const start: u32 = @intCast(piece.ptr - plain.source.ptr);
+                try plain.text(start, start + @as(u32, @intCast(piece.len)), 0);
+            }
+        }
+    }
 };
 
 /// The source bytes [lo, hi) of a reply as plain text: its drawn texts in order, joined by
@@ -956,7 +1045,7 @@ pub fn write_plain(
             .text => try plain.parts(std.mem.trimStart(u8, bytes, " \t")),
             .table_head, .table_body => {
                 const cells = table_cells(bytes);
-                for (cells.values[0..cells.count]) |cell| try plain.parts(cell);
+                for (cells.values[0..cells.count]) |cell| try plain.table_cell(cell);
             },
         }
     }
@@ -1476,6 +1565,109 @@ test "markdown: lists, chips, tables, quotes" {
         .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
         .{ .text, " ", "" },     .{ .italic, "two", "" },
     });
+}
+
+test "markdown: escaped pipes in table cells keep the table intact" {
+    const src =
+        "| Field | Spec |\n" ++
+        "|---|---|\n" ++
+        "| range | `line=N\\|lines={a,b}` |\n" ++
+        "| plain | a \\| b |\n" ++
+        "| tail | ok |";
+    try expect_lines(src, true, &.{
+        .{ .table_head, "| Field | Spec |" },
+        .{ .table_body, "| range | `line=N\\|lines={a,b}` |" },
+        .{ .table_body, "| plain | a \\| b |" },
+        .{ .table_body, "| tail | ok |" },
+    });
+    const cells = table_cells("| range | `line=N\\|lines={a,b}` |");
+    try testing.expectEqual(@as(u8, 2), cells.count);
+    try testing.expectEqualStrings("range", cells.values[0]);
+    try testing.expectEqualStrings("`line=N\\|lines={a,b}`", cells.values[1]);
+    try expect_plain(
+        "Field\tSpec\n\nrange\tline=N|lines={a,b}\nplain\ta | b\ntail\tok",
+        src,
+        0,
+        src.len,
+    );
+}
+
+test "markdown: pipes inside inline code spans keep the table intact" {
+    const src =
+        "| Key | Values |\n" ++
+        "|---|---|\n" ++
+        "| mode | `replace|before|after` |\n" ++
+        "| fence | ``a|`b`` |\n" ++
+        "| next | ok |";
+    try expect_lines(src, true, &.{
+        .{ .table_head, "| Key | Values |" },
+        .{ .table_body, "| mode | `replace|before|after` |" },
+        .{ .table_body, "| fence | ``a|`b`` |" },
+        .{ .table_body, "| next | ok |" },
+    });
+    const cells = table_cells("| mode | `replace|before|after` |");
+    try testing.expectEqual(@as(u8, 2), cells.count);
+    try testing.expectEqualStrings("mode", cells.values[0]);
+    try testing.expectEqualStrings("`replace|before|after`", cells.values[1]);
+    const fenced = table_cells("| fence | ``a|`b`` |");
+    try testing.expectEqual(@as(u8, 2), fenced.count);
+    try testing.expectEqualStrings("fence", fenced.values[0]);
+    try testing.expectEqualStrings("``a|`b``", fenced.values[1]);
+}
+
+test "markdown: escaped backslash before pipe still splits table columns" {
+    const even = table_cells("| a \\\\| b |");
+    try testing.expectEqual(@as(u8, 2), even.count);
+    try testing.expectEqualStrings("a \\\\", even.values[0]);
+    try testing.expectEqualStrings("b", even.values[1]);
+
+    const odd = table_cells("| a \\\\\\| b |");
+    try testing.expectEqual(@as(u8, 1), odd.count);
+    try testing.expectEqualStrings("a \\\\\\| b", odd.values[0]);
+
+    const open_tail = table_cells("| a \\|");
+    try testing.expectEqual(@as(u8, 0), open_tail.count);
+}
+
+test "markdown: unclosed backtick in a table cell does not swallow separators" {
+    const cells = table_cells("| `unclosed | col2 |");
+    try testing.expectEqual(@as(u8, 2), cells.count);
+    try testing.expectEqualStrings("`unclosed", cells.values[0]);
+    try testing.expectEqualStrings("col2", cells.values[1]);
+
+    const double_unclosed = table_cells("| ``unclosed | `a|b` |");
+    try testing.expectEqual(@as(u8, 2), double_unclosed.count);
+    try testing.expectEqualStrings("``unclosed", double_unclosed.values[0]);
+    try testing.expectEqualStrings("`a|b`", double_unclosed.values[1]);
+}
+
+test "markdown: write_table_csv and table_source handle escaped and code-span pipes" {
+    const src =
+        "intro\n" ++
+        "| Key | Spec |\n" ++
+        "|---|---|\n" ++
+        "| range | `line=N\\|lines={a,b}` |\n" ++
+        "| mode | `replace|before|after` |\n" ++
+        "| note | a \\| b |\n" ++
+        "after";
+    const expected_source =
+        "| Key | Spec |\n" ++
+        "|---|---|\n" ++
+        "| range | `line=N\\|lines={a,b}` |\n" ++
+        "| mode | `replace|before|after` |\n" ++
+        "| note | a \\| b |";
+    try testing.expectEqualStrings(expected_source, table_source(src, 6));
+
+    var buffer: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try write_table_csv(table_source(src, 6), &out);
+    try testing.expectEqualStrings(
+        "Key,Spec\r\n" ++
+            "range,\"line=N|lines={a,b}\"\r\n" ++
+            "mode,replace|before|after\r\n" ++
+            "note,a | b",
+        out.buffered(),
+    );
 }
 
 fn expect_link(text: []const u8, at: usize, expected: []const u8) !void {

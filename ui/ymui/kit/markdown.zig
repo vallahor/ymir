@@ -232,6 +232,8 @@ pub const LinkOptions = struct {
     list_clip: Id = .none,
     column_clip: Id = .none,
     record_runs: bool = false,
+    /// Unescape `\|` to `|` inside table cells (GFM table rule).
+    unescape_pipes: bool = false,
     /// Null: every `.path` span is a file chip. Otherwise bit `span_index` enables it.
     file_chip_mask: ?PathMask = null,
 };
@@ -718,6 +720,22 @@ fn emit_label(
     shown: []const u8,
     options: element.LabelOptions,
 ) Error!void {
+    if (link_opts.unescape_pipes and std.mem.find(u8, shown, "\\|") != null) {
+        var inner_opts = link_opts;
+        inner_opts.unescape_pipes = false;
+        const base: usize = switch (options.key) {
+            .number => |number| number * (2 * LABEL_TABS_MAX + 2),
+            else => 0,
+        };
+        var part = options;
+        var pieces: markdown.UnescapedPipeSlices = .{ .text = shown };
+        var index: usize = 0;
+        while (pieces.next()) |piece| : (index += 1) {
+            part.key = .{ .number = base + index };
+            try emit_label(ctx, src, marks, inner_opts, events, piece, part);
+        }
+        return;
+    }
     if (std.mem.findScalar(u8, shown, '\t') == null) {
         const id = try marks.label_id(ctx, src, shown, options);
         record_run(link_opts, events, id, shown, options.role);
@@ -1535,14 +1553,20 @@ fn draw_standalone_table(
             try cell_box.lower(ctx, Gap.w(pad_x));
             const shown = markdown.clip_utf8(cell, LINE_BYTES_MAX);
             if (is_head) {
-                try marks.label(ctx, @src(), shown, .{
-                    .role = .bold,
-                    .wrap = .none,
-                    .text_width = .advance,
-                });
+                var pieces: markdown.UnescapedPipeSlices = .{ .text = shown };
+                var piece_index: usize = 0;
+                while (pieces.next()) |piece| : (piece_index += 1) {
+                    try marks.label(ctx, @src(), piece, .{
+                        .key = .{ .number = piece_index },
+                        .role = .bold,
+                        .wrap = .none,
+                        .text_width = .advance,
+                    });
+                }
             } else {
                 var cell_opts = link_opts;
                 cell_opts.column_clip = col_id;
+                cell_opts.unescape_pipes = true;
                 var events: InlineEvents = .{};
                 try draw_inline(
                     ctx,
@@ -3117,20 +3141,25 @@ pub const Document = struct {
                         .h(.{ .fixed = ctx.metrics.chat.body_line }).items_center());
                     if (head) {
                         const cell_text = shown[piece.start..piece.end];
-                        const lbl = try marks.label_id(ctx, @src(), cell_text, .{
-                            .role = .bold,
-                            .wrap = .none,
-                            .text_width = .advance,
-                        });
-                        const addr = @intFromPtr(shown[piece.start..piece.end].ptr);
                         const base = @intFromPtr(doc.source.items.ptr);
-                        if (addr >= base and piece.end > piece.start) {
-                            doc.selection.add_run(.{
-                                .box = lbl,
-                                .start = @intCast(addr - base),
-                                .end = @intCast(addr - base + (piece.end - piece.start)),
+                        var slices: markdown.UnescapedPipeSlices = .{ .text = cell_text };
+                        var slice_index: usize = 0;
+                        while (slices.next()) |slice| : (slice_index += 1) {
+                            const lbl = try marks.label_id(ctx, @src(), slice, .{
+                                .key = .{ .number = slice_index },
                                 .role = .bold,
+                                .wrap = .none,
+                                .text_width = .advance,
                             });
+                            const addr = @intFromPtr(slice.ptr);
+                            if (addr >= base and slice.len > 0) {
+                                doc.selection.add_run(.{
+                                    .box = lbl,
+                                    .start = @intCast(addr - base),
+                                    .end = @intCast(addr - base + slice.len),
+                                    .role = .bold,
+                                });
+                            }
                         }
                     } else {
                         const mask = doc_path_mask(shown, piece.start, piece.end, options.paths);
@@ -3140,6 +3169,7 @@ pub const Document = struct {
                             .list_clip = doc.last_list,
                             .column_clip = col_id,
                             .record_runs = true,
+                            .unescape_pipes = true,
                             .file_chip_mask = mask,
                         };
                         var events: InlineEvents = .{};
