@@ -27,6 +27,9 @@ const RUNS =
 const ROSTER = "{\"subagents\":" ++ RUNS ++ "}";
 const SNAPSHOT = "{\"last_seq\":7,\"snapshot\":{\"snapshot_seq\":7,\"session\":" ++ ROOT ++
     ",\"subagents\":" ++ RUNS ++ "}}";
+const ROOT_8 = "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":8}";
+const SNAPSHOT_8 = "{\"last_seq\":8,\"snapshot\":{\"snapshot_seq\":8,\"session\":" ++ ROOT_8 ++
+    ",\"subagents\":" ++ RUNS ++ "}}";
 const PAGE =
     \\{"sessions":[{"id":"root","title":"Root work","status":"idle"},
     \\ {"id":"other","title":"Other work","status":"idle"},
@@ -43,6 +46,12 @@ const PARKED_RUNS =
     \\{"subagents":[{"session":"run-b","state":"running"}]}
 ;
 const PeerError = std.Io.Writer.Error;
+
+fn quiet_warnings() std.log.Level {
+    const previous = testing.log_level;
+    testing.log_level = .err;
+    return previous;
+}
 
 const Screen = struct {
     host: FakeHost,
@@ -268,6 +277,8 @@ fn name_subagent(s: *Screen, title: []const u8) !void {
 }
 
 test "reconnect receiver: draft bytes and image survive reconnect and full resubscribe" {
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -602,6 +613,8 @@ fn open_older(s: *Screen, id: []const u8, text: []const u8) !void {
 }
 
 test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -691,7 +704,8 @@ test "reconnect receiver: the rebuilt session tree keeps exact titles and unique
     try s.reconnect(NEW_PAGE);
     try s.frames(&.{ "Root work", "Fresh work", "Plan A Δ" });
     try s.expect_run("run-a");
-    try s.resubscribe(SNAPSHOT);
+    try s.resubscribe(SNAPSHOT_8);
+    try testing.expectEqualStrings("", s.app.composer.notice());
     try s.frames(&.{ "Root work", "Fresh work", "Plan A Δ" });
     try s.expect_run("run-a");
 }

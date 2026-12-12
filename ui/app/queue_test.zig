@@ -13,6 +13,12 @@ const mention = @import("mention.zig");
 const gpa = t.allocator;
 const io = t.io;
 const Testing = ymui.testing.Testing;
+
+fn quiet_warnings() std.log.Level {
+    const previous = t.log_level;
+    t.log_level = .err;
+    return previous;
+}
 const Screen = struct {
     app: App,
     ctx: *ymui.Context,
@@ -690,6 +696,8 @@ test "popup registry: a queue edit turns the session shortcuts off until it ends
 }
 
 test "queue controls: save in place; an edit holds automatic advance" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -715,6 +723,8 @@ test "queue controls: save in place; an edit holds automatic advance" {
 }
 
 test "queue controls: a refused middle row keeps its edit, id and position" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -786,6 +796,8 @@ test "queue controls: Send now after an Alt Up edit and Cancel steers the first 
 }
 
 test "queue controls: send now retains a refused row and steers only after acceptance" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -894,6 +906,8 @@ test "queue controls: Command Shift Enter steers the first item only with an emp
 }
 
 test "queue controls: pull a pending steer and retain its edited text on a failed reissue" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -912,6 +926,8 @@ test "queue controls: pull a pending steer and retain its edited text on a faile
 }
 
 test "queue controls: return only an acknowledged pending steer to local follow-ups" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -985,6 +1001,8 @@ test "queue controls: stop keeps local image ownership when it recovers withdraw
 }
 
 test "queue controls: a lost send reply holds the prompt for review instead of retrying" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -1003,6 +1021,8 @@ test "queue controls: a lost send reply holds the prompt for review instead of r
 }
 
 test "queue controls: commit followed by host internal error cannot make a prompt runnable" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -1031,6 +1051,8 @@ test "queue controls: commit followed by host internal error cannot make a promp
 }
 
 test "queue controls: unconfirmed cancel and clear never adopt or automatically resend text" {
+    const prev_log = quiet_warnings();
+    defer t.log_level = prev_log;
     for ([_]bool{ false, true }) |clear| {
         var s: Screen = undefined;
         try s.init();
@@ -1368,6 +1390,8 @@ test "queue controls: active disconnect reviews only the missing steer after rec
     var responder = try io.concurrent(serve_reconnect, .{&s.host.server});
     errdefer if (responder.cancel(io)) |_| {} else |_| {};
     try t.expect(try link.read_host(&s.app, &s.client, arena, .{ .id = "p" }));
+    // This peer has no Diff service: skip the vcs/diff load that reconnect open asks for.
+    s.app.diff_pending = false;
     try s.dispatch();
     s.client.close_link();
     try responder.await(io);

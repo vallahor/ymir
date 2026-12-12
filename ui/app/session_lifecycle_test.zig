@@ -67,10 +67,11 @@ test "session end: turn_runs, stop_turn, and row menu Stop turn / Close session"
     var peer = try host.server.accept(io);
     defer peer.close(io);
     var writer = peer.writer(io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":1}}\n");
 
     app.stop_turn(1, 500);
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
     var buf: [512]u8 = undefined;
     var reader = peer.reader(io, &buf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;

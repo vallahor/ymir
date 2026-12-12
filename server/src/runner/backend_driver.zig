@@ -2346,6 +2346,7 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
             resolve_max_response_bytes_cb
         else
             null,
+        .spill_dir = self.spill_dir_buf.items,
     };
 }
 
@@ -2357,6 +2358,7 @@ fn on_mcp_truncated_cb(ctx: ?*anyopaque) void {
 fn current_call_id_cb(ctx: ?*anyopaque, buf: []u8) []const u8 {
     const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
     self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
     if (!self.initialized) return "";
     const active = self.session.active_codemode_call_id();
     const n = @min(active.len, buf.len);

@@ -119,9 +119,12 @@ test "ctx meter: popup shows Compress for ymir, hides for claude-code, and sends
     var peer = try host.server.accept(io);
     defer peer.close(io);
     var writer = peer.writer(io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t_1\"}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"item\":\"i_1\",\"queued\":false,\"seq\":1}}\n",
+    );
 
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
     var buf: [512]u8 = undefined;
     var reader = peer.reader(io, &buf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
@@ -207,9 +210,12 @@ test "held mail: inbox.updated shows Continue button and sends /ymir-continue wi
     var peer = try host.server.accept(io);
     defer peer.close(io);
     var writer = peer.writer(io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t_2\"}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"item\":\"i_2\",\"queued\":false,\"seq\":2}}\n",
+    );
 
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
     var buf: [512]u8 = undefined;
     var reader = peer.reader(io, &buf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
@@ -284,9 +290,12 @@ test "continuation: banner renders state, first line, and runs /continue_at sile
     var peer = try host.server.accept(io);
     defer peer.close(io);
     var writer = peer.writer(io, &.{});
-    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t_3\"}}\n");
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"item\":\"i_3\",\"queued\":false,\"seq\":3}}\n",
+    );
 
     try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
     var buf: [512]u8 = undefined;
     var reader = peer.reader(io, &buf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;

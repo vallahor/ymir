@@ -19,6 +19,12 @@ const App = app_file.App;
 
 const TIMEOUT_MS: u32 = 10_000;
 
+fn quiet_warnings() std.log.Level {
+    const previous = testing.log_level;
+    testing.log_level = .err;
+    return previous;
+}
+
 test "link: a Context edit keeps the other members of the global object" {
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
     defer storage.deinit();
@@ -289,6 +295,8 @@ test "link: one read pass drains the ready messages within its time budget" {
 test "link: an error reply to project/sessions and to session/create is a notice; the app goes on" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host: FakeHost = try .init(io);
@@ -579,6 +587,8 @@ test "link: Settings > Plugins sends the chosen scope with trust, enable and dis
 test "link: a host that does not list project/sessions or settings/read gets neither; a new session is listed" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host: FakeHost = try .init(io);
@@ -675,7 +685,10 @@ test "subagent objective: session/read display title wins over the session name 
         "\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
         "\"status\":\"running\",\"last_seq\":0}," ++
         "\"settings\":[{\"key\":\"x-ymir/state\"," ++
-        "\"value\":{\"display_title\":\"Check the parser\"}}]}}\n");
+        "\"value\":{\"display_title\":\"Check the parser\"}}]}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+        "\"snapshot_seq\":0,\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
+        "\"status\":\"running\",\"last_seq\":0},\"items\":[]}}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
@@ -690,6 +703,7 @@ test "subagent objective: session/read display title wins over the session name 
     try app.subagents.update(subagent);
     app.open_subagent(0);
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("root", app.current().?);
     try testing.expectEqualStrings("Check the parser", app.subagent_tab_label(0));
     const roster: []const ymir_client.wire.SubagentInfo =
@@ -2031,7 +2045,7 @@ test "subagent objective: subagents/list name shows on tab and survives empty se
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session\":{\"id\":\"yw_n\"," ++
-            "\"title\":\"\",\"status\":\"running\"},\"settings\":[]}}\n" ++
+            "\"title\":\"\",\"status\":\"running\",\"last_seq\":1},\"settings\":[]}}\n" ++
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
             "\"snapshot_seq\":1,\"session\":{\"id\":\"yw_n\",\"title\":\"\"," ++
             "\"status\":\"running\",\"last_seq\":1},\"items\":[]}}}\n",
@@ -2047,6 +2061,7 @@ test "subagent objective: subagents/list name shows on tab and survives empty se
     try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
     // An empty session/read title must not wipe the run name back to "Unnamed subagent".
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try testing.expectEqualStrings("", app.composer.notice());
     try testing.expectEqualStrings("Refactor parser", app.subagent_tab_label(0));
     // A subagent that first saw an empty name adopts the run name once subagent.updated brings it.
     try app.subagents.update(.{ .session = "yw_late", .state = "running" });
@@ -2497,6 +2512,7 @@ test "link: session/create never sends backend for antigravity model or driver" 
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
+    client.served = .empty;
     client.served.insert(.@"session/create");
     client.served.insert(.@"session/subscribe");
     client.served.insert(.@"session/read");
@@ -2520,6 +2536,7 @@ test "link: session/create never sends backend for antigravity model or driver" 
     app.intent = .create;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.notice());
 
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
@@ -2547,7 +2564,7 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t2\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"item\":\"i_1\",\"queued\":false,\"seq\":1}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2569,6 +2586,7 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     app.intent = .{ .retry_turn = 0 };
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.notice());
 
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
@@ -2597,7 +2615,7 @@ test "diff comment prompt: send_prompt submits turn/start without altering compo
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t2\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"item\":\"i_1\",\"queued\":false,\"seq\":1}}\n",
     );
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2613,6 +2631,7 @@ test "diff comment prompt: send_prompt submits turn/start without altering compo
     app.intent = .send_prompt;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.notice());
 
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
@@ -2913,6 +2932,8 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
 
 test "link: failed older-page fetch retries on a timer with bounded backoff and a cap" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host: FakeHost = try .init(io);
@@ -3471,6 +3492,8 @@ test "link: palette_load reuses an in-flight project model/list without sending 
 test "link: list_paths retries root session when subagent files/find returns no such session" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host = try FakeHost.init(io);
@@ -3521,6 +3544,8 @@ test "link: list_paths retries root session when subagent files/find returns no 
 test "link: list_paths keeps remote refusal local on subagent and root and propagates closed link" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host = try FakeHost.init(io);
@@ -3570,6 +3595,8 @@ test "link: list_paths keeps remote refusal local on subagent and root and propa
 test "link: notice policy hides background errors in release and formats subagent origin" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     const io = testing.io;
     var host = try FakeHost.init(io);
@@ -3693,6 +3720,8 @@ test "link: notice policy hides background errors in release and formats subagen
 }
 
 test "link: switching subagent tabs or active session clears stale failure notices" {
+    const prev_log = quiet_warnings();
+    defer testing.log_level = prev_log;
     const gpa = testing.allocator;
     var app: App = .init(gpa);
     defer app.deinit();
