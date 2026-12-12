@@ -234,8 +234,24 @@ fn resolve_confined_workflow_path(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => {
+            if (is_symlink_or_loop(cwd, io, workflows_joined)) {
+                const detail = try gpa.print(
+                    "workflows folder is a dangling symlink under {s}",
+                    .{root_label},
+                );
+                gpa.free(real_root);
+                return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
+            }
             gpa.free(real_root);
             return .not_found;
+        },
+        error.SymLinkLoop => {
+            const detail = try gpa.print(
+                "workflows folder is a symlink loop under {s}",
+                .{root_label},
+            );
+            gpa.free(real_root);
+            return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
         },
         else => {
             const detail = try gpa.print(
@@ -266,8 +282,24 @@ fn resolve_confined_workflow_path(
     // Verify literal joined path through kernel lookup (Darwin realpath guard).
     const st = cwd.statFile(io, joined, .{}) catch |err| switch (err) {
         error.FileNotFound => {
+            if (is_symlink_or_loop(cwd, io, joined)) {
+                const detail = try gpa.print(
+                    "workflow file is a dangling symlink under {s}",
+                    .{display_dir},
+                );
+                gpa.free(real_root);
+                return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
+            }
             gpa.free(real_root);
             return .not_found;
+        },
+        error.SymLinkLoop => {
+            const detail = try gpa.print(
+                "workflow file is a symlink loop under {s}",
+                .{display_dir},
+            );
+            gpa.free(real_root);
+            return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
         },
         else => {
             const detail = try gpa.print("cannot stat workflow file: {s}", .{@errorName(err)});
@@ -284,8 +316,24 @@ fn resolve_confined_workflow_path(
     const real_target = cwd.realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => {
+            if (is_symlink_or_loop(cwd, io, joined)) {
+                const detail = try gpa.print(
+                    "workflow file is a dangling symlink under {s}",
+                    .{display_dir},
+                );
+                gpa.free(real_root);
+                return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
+            }
             gpa.free(real_root);
             return .not_found;
+        },
+        error.SymLinkLoop => {
+            const detail = try gpa.print(
+                "workflow file is a symlink loop under {s}",
+                .{display_dir},
+            );
+            gpa.free(real_root);
+            return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
         },
         else => {
             const detail = try gpa.print("cannot resolve workflow file: {s}", .{@errorName(err)});
@@ -561,7 +609,8 @@ fn append_workflows_in_root(
             }
         }
 
-        try names.append(gpa, try gpa.dupe(u8, stem));
+        try names.ensureUnusedCapacity(gpa, 1);
+        names.appendAssumeCapacity(try gpa.dupe(u8, stem));
         added += 1;
     }
 }
@@ -616,7 +665,8 @@ pub fn list_workflows(
     try append_workflows_in_root(gpa, io, workspace, &names);
     try append_workflows_in_root(gpa, io, home, &names);
     for (std.meta.fieldNames(native.NativeWorkflow)) |native_name| {
-        try names.append(gpa, try gpa.dupe(u8, native_name));
+        try names.ensureUnusedCapacity(gpa, 1);
+        names.appendAssumeCapacity(try gpa.dupe(u8, native_name));
     }
 
     std.mem.sort([]u8, names.items, {}, less_than_bytes);
@@ -636,6 +686,14 @@ fn is_name_start(c: u8) bool {
 
 fn is_name_rest(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn is_symlink_or_loop(cwd: std.Io.Dir, io: std.Io, path: []const u8) bool {
+    const st = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return true,
+        else => return false,
+    };
+    return st.kind == .sym_link;
 }
 
 fn is_strictly_inside(path: []const u8, folder: []const u8) bool {
@@ -1294,6 +1352,112 @@ test "project_workflows: list_workflows merges deduplicated sorted names across 
         }
         try testing.expect(found);
     }
+}
+
+test "project_workflows: dangling symlinks in tier 1 and tier 2 fail closed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/lane.lua", "return 'user'\n");
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+
+    // 1. Dangling file symlink in Tier 1 must fail closed (no fallback to Tier 2 or native).
+    try tmp.dir.symLink(io, "missing_tier1_target.lua", "ws/.ymir/workflows/lane.lua", .{});
+    var t1_file = try resolve_workflow(gpa, io, ws, home, "lane");
+    defer t1_file.deinit(gpa);
+    switch (t1_file) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Dangling file symlink in Tier 2 must fail closed (no fallback to Tier 3 native).
+    try tmp.dir.symLink(io, "missing_tier2_target.lua", "home/.ymir/workflows/docs.lua", .{});
+    var t2_file = try resolve_workflow(gpa, io, ws, home, "docs");
+    defer t2_file.deinit(gpa);
+    switch (t2_file) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. Dangling directory symlink in Tier 1 must fail closed (no fallback to Tier 2 or native).
+    try tmp.dir.createDirPath(io, "ws_dangling/.ymir");
+    try tmp.dir.symLink(
+        io,
+        "missing_tier1_dir",
+        "ws_dangling/.ymir/workflows",
+        .{ .is_directory = true },
+    );
+    const ws_dangling = try tmp.dir.realPathFileAlloc(io, "ws_dangling", gpa);
+    defer gpa.free(ws_dangling);
+    var t1_dir = try resolve_workflow(gpa, io, ws_dangling, home, "lane");
+    defer t1_dir.deinit(gpa);
+    switch (t1_dir) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. Dangling directory symlink in Tier 2 must fail closed (no fallback to Tier 3 native).
+    try tmp.dir.createDirPath(io, "ws_empty");
+    try tmp.dir.createDirPath(io, "home_dangling/.ymir");
+    try tmp.dir.symLink(
+        io,
+        "missing_tier2_dir",
+        "home_dangling/.ymir/workflows",
+        .{ .is_directory = true },
+    );
+    const ws_empty = try tmp.dir.realPathFileAlloc(io, "ws_empty", gpa);
+    defer gpa.free(ws_empty);
+    const home_dangling = try tmp.dir.realPathFileAlloc(io, "home_dangling", gpa);
+    defer gpa.free(home_dangling);
+    var t2_dir = try resolve_workflow(gpa, io, ws_empty, home_dangling, "docs");
+    defer t2_dir.deinit(gpa);
+    switch (t2_dir) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn list_workflows_oom_probe(
+    gpa: Allocator,
+    io: std.Io,
+    ws: []const u8,
+    home: []const u8,
+) error{OutOfMemory}!void {
+    const list = try list_workflows(gpa, io, ws, home);
+    defer free_workflow_list(gpa, list);
+}
+
+test "project_workflows: list_workflows does not leak under allocation failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/alpha.lua", "return 1\n");
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/lane.lua", "return 2\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/beta.lua", "return 3\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/lane.lua", "return 4\n");
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+
+    try testing.checkAllAllocationFailures(gpa, list_workflows_oom_probe, .{
+        io,
+        ws,
+        home,
+    });
 }
 
 test {
