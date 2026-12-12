@@ -27899,7 +27899,9 @@ test "runner coordination: telemetry events write and query via query{from=event
     );
     try testing.expect(!q_ref.failed);
     try testing.expect(std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"done\\\"") != null);
-    try testing.expect(std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"deliver\\\"") != null);
+    try testing.expect(
+        std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"deliver\\\"") != null,
+    );
     try testing.expect(
         std.mem.find(u8, q_ref.details_json, "\\\"tool\\\":\\\"workflow.start\\\"") != null,
     );

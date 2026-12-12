@@ -4288,7 +4288,7 @@ test "backend_integration: session/stats and stats.updated expose tree_cost" {
     try testing.expectEqual(@as(i64, 0), tc2.unknown);
 }
 
-test "backend_integration: antigravity turn holds completion until usage flush completes without double-counting non-ACP" {
+test "backend_integration: antigravity turn waits for usage flush without double-counting" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -4364,11 +4364,14 @@ test "backend_integration: antigravity turn holds completion until usage flush c
 
         const Feeder = struct {
             driver: *BackendDriver,
+            err: ?anyerror = null,
             fn run(self: *@This()) void {
                 self.driver.feed_line(
                     "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"," ++
                         "\"usage\":{\"inputTokens\":1500,\"outputTokens\":80}}}",
-                ) catch {};
+                ) catch |err| {
+                    self.err = err;
+                };
             }
         };
         var feeder: Feeder = .{ .driver = &driver };
@@ -4381,6 +4384,7 @@ test "backend_integration: antigravity turn holds completion until usage flush c
 
         gate.unblock();
         thread.join();
+        try testing.expectEqual(@as(?anyerror, null), feeder.err);
 
         // Once usage flush completes, `.done` arrives and calls/turns count is 1 (never 0).
         var saw_done = false;

@@ -286,6 +286,11 @@ fn check_v1_loose_fanout(
     }
 }
 
+const StatusTool = enum { subagent_status };
+const STATUS_TOOLS = std.StaticStringMap(StatusTool).initComptime(.{
+    .{ "subagent.status", .subagent_status },
+});
+
 fn is_status_poll_text(arena: Allocator, text: []const u8) bool {
     if (std.mem.startsWith(u8, text, "subagent.status")) return true;
     const parsed = std.json.parseFromSliceLeaky(
@@ -294,7 +299,7 @@ fn is_status_poll_text(arena: Allocator, text: []const u8) bool {
         text,
         .{ .ignore_unknown_fields = true },
     ) catch return false;
-    return std.mem.eql(u8, parsed.tool, "subagent.status");
+    return STATUS_TOOLS.get(parsed.tool) == .subagent_status;
 }
 
 fn first_arrival_for_caller(
@@ -638,7 +643,7 @@ fn insert_mail(db: Db, at_ms: i64, sender: []const u8, recipient: []const u8) !v
     _ = try stmt.step();
 }
 
-test "compliance V1 loose_fanout: flags >=2 loose main subagents and stays clean under workflow or orchestrator" {
+test "compliance V1 loose_fanout: flags >=2 loose subagents and clears workflow parent" {
     const gpa = testing.allocator;
 
     // Positive: main spawns 2 non-review subagent runs directly without workflow/orchestrator.
@@ -720,7 +725,7 @@ test "compliance V1 loose_fanout: flags >=2 loose main subagents and stays clean
     }
 }
 
-test "compliance V2 status_polling: flags >=2 status polls before mail/completion and stays clean after arrival" {
+test "compliance V2 status_polling: flags >=2 polls before mail and clears after arrival" {
     const gpa = testing.allocator;
 
     // Positive: 2 subagent.status calls before mail arrives at t=500.
@@ -751,7 +756,7 @@ test "compliance V2 status_polling: flags >=2 status polls before mail/completio
         try testing.expectEqual(@as(i64, 200), report.violations[0].at_ms);
     }
 
-    // Negative: only 1 status poll before mail arrival and 1 after; plus scheduler status rows ignored.
+    // Negative: 1 status poll before mail, 1 after; scheduler status rows are ignored.
     {
         var db = try open_test_db();
         defer db.close();
@@ -779,7 +784,7 @@ test "compliance V2 status_polling: flags >=2 status polls before mail/completio
     }
 }
 
-test "compliance V3 retry_churn: flags coord_refusal on done/deliver/workflow/orchestrator and ignores clean runs" {
+test "compliance V3 retry_churn: flags coord_refusal on coordination tools and clears clean" {
     const gpa = testing.allocator;
 
     // Positive: coord_refusal events on done and workflow.start.
@@ -839,7 +844,7 @@ test "compliance V3 retry_churn: flags coord_refusal on done/deliver/workflow/or
     }
 }
 
-test "compliance V4 unreviewed_risky_code: flags completed code/fix without review/eval and clears when reviewed" {
+test "compliance V4 unreviewed_risky_code: flags unreviewed code/fix and clears reviewed" {
     const gpa = testing.allocator;
 
     // Positive: ended code and fix runs with no targeting review/eval.
@@ -879,7 +884,7 @@ test "compliance V4 unreviewed_risky_code: flags completed code/fix without revi
         try testing.expectEqual(@as(u32, 2), report.total());
     }
 
-    // Negative: sibling review (`of`), child eval (`parent`), docs run, and live code run are clean.
+    // Negative: sibling review (of), child eval (parent), docs, and live code are clean.
     {
         var db = try open_test_db();
         defer db.close();
@@ -951,7 +956,7 @@ test "compliance V4 unreviewed_risky_code: flags completed code/fix without revi
     }
 }
 
-test "compliance V5 orphan_residue: flags ended runs with uncleaned worktree/branch and clears deleted or live" {
+test "compliance V5 orphan_residue: flags ended runs with worktree residue and clears clean" {
     const gpa = testing.allocator;
 
     // Positive: ended run still holding wt_path/wt_branch with cleanup != .deleted.

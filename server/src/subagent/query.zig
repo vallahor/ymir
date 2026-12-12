@@ -5236,7 +5236,7 @@ test "query: safe field aliases and where list sugar" {
     );
 }
 
-test "query runs: select and where project role, kind, parent, strategy, workflow_id, turns, retries" {
+test "query runs: select and where project role, kind, strategy, workflow_id, turns, retries" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
