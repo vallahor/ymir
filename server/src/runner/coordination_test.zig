@@ -12,6 +12,7 @@ const requests = @import("../subagent/requests.zig");
 const run_module = @import("../subagent/run.zig");
 const planner = @import("../subagent/planner.zig");
 const git_facts = @import("../subagent/git_facts.zig");
+const settings_layers = @import("../settings/layers.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 
 fn own_pid() i64 {
@@ -1846,13 +1847,19 @@ test "workflow 3-tier resolution: user tier, project override, fail-closed, and 
     try testing.expect(r_broken_user.failed);
     try testing.expect(std.mem.find(u8, r_broken_user.text, "built-in native") == null);
 
-    // 5. Built-in native name without project/user override gives explicit native refusal.
-    const r_native = try main_coord.workflow_call(
+    // 5. Built-in native name without project/user override dispatches Tier 3 native workflow.
+    const r_native = try call_with_host(
+        &host,
+        &main_coord,
         arena,
-        "{\"action\":\"start\",\"name\":\"lane\"}",
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"lane\",\"args\":{\"task\":\"tier3 lane task\"}}",
     );
-    try testing.expect(r_native.failed);
-    try testing.expect(std.mem.find(u8, r_native.text, "native workflow \"lane\"") != null);
+    try testing.expect(!r_native.failed);
+    const native_row = try workflow_run_of(arena, host.db, r_native.details_json);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), native_row.native_workflow);
+    try testing.expectEqualStrings("", native_row.workflow_code);
+    try testing.expectEqualStrings("lane", native_row.workflow_name);
 
     // 6. Unknown name lists available workflows across project, user, and built-in native tiers.
     const r_unknown = try main_coord.workflow_call(
@@ -1866,4 +1873,245 @@ test "workflow 3-tier resolution: user tier, project override, fail-closed, and 
     try testing.expect(std.mem.find(u8, r_unknown.text, "user_ship") != null);
     try testing.expect(std.mem.find(u8, r_unknown.text, "lane") != null);
     try testing.expect(std.mem.find(u8, r_unknown.text, "docs") != null);
+}
+
+test "coordination native workflow: args validation and workflow.patch refusal" {
+    // skip: requires POSIX (not supported on Windows), as the host fixtures above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ base, "project.db" });
+    const planner_db_path = try std.fs.path.joinZ(arena, &.{ base, "planner.db" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 60_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = base,
+        .project_root = base,
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = base,
+        .caller = .{ .id = "sup:s_nw_val", .session = "s_nw_val", .cwd = base, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main_coord.deinit();
+
+    // Invalid args shapes/types are refused cleanly at the edge.
+    const r_bad_args = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"plain\",\"args\":\"not-an-object\"}",
+    );
+    try testing.expect(r_bad_args.failed);
+    try testing.expect(std.mem.find(u8, r_bad_args.text, "args must be a JSON object") != null);
+
+    const r_bad_kind = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"plain\",\"args\":{\"task\":\"t\",\"kind\":\"bogus\"}}",
+    );
+    try testing.expect(r_bad_kind.failed);
+    try testing.expect(std.mem.find(u8, r_bad_kind.text, "args.kind") != null);
+
+    // Valid native workflow start succeeds, and workflow.patch refuses patching it.
+    const r_start = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"plain\",\"args\":{\"task\":\"build feature\"}}",
+    );
+    try testing.expect(!r_start.failed);
+    const wf_row = try workflow_run_of(arena, host.db, r_start.details_json);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .plain), wf_row.native_workflow);
+
+    const patch_json = try std.fmt.allocPrint(
+        arena,
+        "{{\"action\":\"patch\",\"run\":\"{s}\",\"code\":\"return 'ok'\"}}",
+        .{wf_row.id},
+    );
+    const r_patch = try call_with_host(&host, &main_coord, arena, .workflow, patch_json);
+    try testing.expect(r_patch.failed);
+    try testing.expect(std.mem.find(u8, r_patch.text, "native") != null);
+}
+
+test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, and backward compat" {
+    // skip: requires POSIX (not supported on Windows), as the host fixtures above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ base, "project.db" });
+    const planner_db_path = try std.fs.path.joinZ(arena, &.{ base, "planner.db" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 70_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = base,
+        .project_root = base,
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = base,
+        .caller = .{ .id = "sup:s_strat", .session = "s_strat", .cwd = base, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main_coord.deinit();
+
+    // 1. Unconfigured backward compatibility: spawns direct .subagent with no strategy line.
+    const r_compat = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"role\":\"subagent\",\"task\":\"legacy direct subagent\"," ++
+            "\"kind\":\"code\",\"accept\":[\"zig build check\"],\"query_skip\":\"unit test\"}",
+    );
+    try testing.expect(!r_compat.failed);
+    try testing.expect(std.mem.find(u8, r_compat.text, "strategy ") == null);
+    const compat_row = try workflow_run_of(arena, host.db, r_compat.details_json);
+    try testing.expectEqual(run_module.Role.subagent, compat_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), compat_row.native_workflow);
+
+    // 2. Explicit strategy="plain": starts direct .subagent and includes formatted strategy line.
+    const r_plain = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"role\":\"subagent\",\"task\":\"explicit plain task\",\"kind\":\"code\"," ++
+            "\"accept\":[\"zig build check\"],\"query_skip\":\"unit test\",\"strategy\":\"plain\"}",
+    );
+    try testing.expect(!r_plain.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_plain.text,
+        "strategy plain \xc2\xb7 kind code \xc2\xb7 from strategy=",
+    ) != null);
+    const plain_row = try workflow_run_of(arena, host.db, r_plain.details_json);
+    try testing.expectEqual(run_module.Role.subagent, plain_row.role);
+
+    // 3. Explicit strategy="lane": dispatches native .lane workflow with strategy line.
+    const r_lane = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"explicit lane task\",\"kind\":\"code\",\"strategy\":\"lane\"}",
+    );
+    try testing.expect(!r_lane.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_lane.text,
+        "strategy lane \xc2\xb7 kind code \xc2\xb7 from strategy=",
+    ) != null);
+    const lane_row = try workflow_run_of(arena, host.db, r_lane.details_json);
+    try testing.expectEqual(run_module.Role.workflow, lane_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), lane_row.native_workflow);
+
+    // 4. Unknown strategy refuses without starting any run.
+    const runs_before_unknown = host.scheduler.actor.entries.items.len;
+    const r_unknown = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"bad strat\",\"kind\":\"code\",\"strategy\":\"no_such_strat\"}",
+    );
+    try testing.expect(r_unknown.failed);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "unknown strategy") != null);
+    try testing.expectEqual(runs_before_unknown, host.scheduler.actor.entries.items.len);
+
+    // 5. Project/session mapping via settings_stack (session overrides project).
+    var stack = settings_layers.empty_stack();
+    stack.set(.project, .{ .members = &.{
+        .{ .key = "strategies", .value = "{\"code\":\"solo\",\"docs\":\"docs\"}" },
+    } });
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "strategies", .value = "{\"code\":\"lane\"}" },
+    } });
+    main_coord.settings_stack = &stack;
+
+    const r_mapped = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"mapped session lane\",\"kind\":\"code\"}",
+    );
+    try testing.expect(!r_mapped.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r_mapped.text,
+        "strategy lane \xc2\xb7 kind code \xc2\xb7 from session mapping",
+    ) != null);
+    const mapped_row = try workflow_run_of(arena, host.db, r_mapped.details_json);
+    try testing.expectEqual(run_module.Role.workflow, mapped_row.role);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), mapped_row.native_workflow);
+
+    // 6. strategy_skill configured with no mapping for kind -> needs_skill refusal, no run started.
+    var skill_stack = settings_layers.empty_stack();
+    skill_stack.set(.project, .{ .members = &.{
+        .{ .key = "strategy_skill", .value = "\"choose-strategy\"" },
+    } });
+    main_coord.settings_stack = &skill_stack;
+
+    const runs_before_skill = host.scheduler.actor.entries.items.len;
+    const r_skill = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .subagent,
+        "{\"task\":\"needs skill choice\",\"kind\":\"design\"}",
+    );
+    try testing.expect(r_skill.failed);
+    try testing.expect(std.mem.find(u8, r_skill.text, "strategy needed") != null);
+    try testing.expect(std.mem.find(u8, r_skill.text, "choose-strategy") != null);
+    try testing.expectEqual(runs_before_skill, host.scheduler.actor.entries.items.len);
 }
