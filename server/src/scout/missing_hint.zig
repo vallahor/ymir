@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tree_module = @import("tree.zig");
 const Tree = tree_module.Tree;
+const prompts = @import("../prompts/hints.zig").scout_missing;
 
 const ENTRIES_MAX: u32 = 10_000;
 const LISTED_MAX: u32 = 30;
@@ -23,7 +24,7 @@ const Close = struct {
     }
 };
 
-pub const PREFIX = "scout needs an existing non-symlink file or directory";
+pub const PREFIX = prompts.PREFIX;
 
 /// Formats the missing-root error together with close names from the nearest existing directory.
 /// When `shown_path` is non-empty, appends `: <shown_path>` to the base error line.
@@ -95,22 +96,19 @@ pub fn hint(
         const names = try arena.alloc([]const u8, @min(close.items.len, CLOSE_SHOWN_MAX));
         for (names, close.items[0..names.len]) |*dst, item| dst.* = item.name;
         return arena.print(
-            "\nNearest folder that exists: {s}. Close names there: {s}.",
+            prompts.NEAREST_CLOSE_FMT,
             .{ shown, try std.mem.join(arena, ", ", names) },
         );
     }
     if (visible_count == 0) {
-        return arena.print("\nNearest folder that exists: {s}.", .{shown});
+        return arena.print(prompts.NEAREST_EMPTY_FMT, .{shown});
     }
     if (visible_count > LISTED_MAX) {
-        return arena.print(
-            "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).",
-            .{ shown, visible_count },
-        );
+        return arena.print(prompts.NEAREST_MANY_FMT, .{ shown, visible_count });
     }
     std.mem.sort([]const u8, all.items, {}, name_less_than);
     return arena.print(
-        "\nNearest folder that exists: {s}. It has: {s}.",
+        prompts.NEAREST_LIST_FMT,
         .{ shown, try std.mem.join(arena, ", ", all.items) },
     );
 }

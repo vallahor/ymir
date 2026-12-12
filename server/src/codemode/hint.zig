@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const prompts = @import("../prompts/hints.zig").codemode;
 
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
@@ -49,45 +50,32 @@ pub fn hint_for(
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (has(msg, "git: unknown field ")) {
-        return "git{} includes a diff stat (for typed diff/show flags use git.diff{stat=true} " ++
-            "or git.show{stat=true}); git{staged=true, hunks=true} shows index-only changes; " ++
-            "git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use rev=\"HEAD\" for " ++
-            "one commit or range=\"A..B\" for a range; help(\"git\") or signature(\"git\") " ++
-            "lists all fields and typed verbs.";
+        return prompts.STATIC.get(.git_unknown_field);
     }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
     if (has(
         msg,
         "give A..B or A...B",
     ) or (has(msg, "git: show takes only") and has(msg, "(got log"))) {
-        return "git{paths={\"src/a.c\"}, hunks=true} is the uncommitted change against HEAD; " ++
-            "rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; log=N is its own call " ++
-            "(git{log=3}); show=\"REV:PATH\" reads a file at a commit.";
+        return prompts.STATIC.get(.git_range_or_show_log);
     }
     if (try query_hint(arena, code, msg)) |h| return h;
     const plan_error = has(msg, "plan: ") or has(msg, "plan.steps") or has(msg, "plan.checks");
     if (plan_error and (has(msg, "is not a supported field") or has(msg, "does not accept"))) {
-        return "signature(\"plan\") lists action-specific fields. A create step is " ++
-            "{title=\"...\" (required), summary?=\"...\", accept?={\"...\"} (a list)}, not " ++
-            "description/acceptance/check/verify; updating step=N uses brief, not summary. No " ++
-            "owner field: use who where supported. Entries do not close steps; the host " ++
-            "closes a step from the child's typed done{} result.";
+        return prompts.STATIC.get(.plan_unsupported_field);
     }
     // r.lines on a text result: lines is the string method there, not line data
     if (has(msg, "string.lines: a string is required") and (has(code, ".lines or") or has(
         code,
         ".lines)",
     ) or has(code, ".lines;") or has(code, ".lines\n"))) {
-        return "a text result's .lines is the string method (for l in r:lines() do); line data " ++
-            "takes a plain structured read: read({path=..., offset=N, limit=M}, " ++
-            "{structured=true}).lines (with symbol= its items give first and last).";
+        return prompts.STATIC.get(.text_result_lines);
     }
     // the syntax of other languages: const/let/var, // comments, Python def/import, JS => arrows
     if (has(msg, "near '/'") or has(msg, "near '//'")) {
         if (syntax_line(code, msg)) |named| {
             if (has(named.text, "//")) {
-                return "Error: Lua syntax error (// comment).\n" ++
-                    "Next step: replace // with -- for line comments in Lua.";
+                return prompts.STATIC.get(.syntax_slash_comment);
             }
         }
     }
@@ -100,32 +88,26 @@ pub fn hint_for(
                 std.mem.startsWith(u8, trimmed, "let ") or
                 std.mem.startsWith(u8, trimmed, "var "))
             {
-                return "Error: Lua syntax error (const/let/var declaration).\n" ++
-                    "Next step: declare variables with local x = ... in Lua.";
+                return prompts.STATIC.get(.syntax_js_decl);
             }
             if (std.mem.startsWith(u8, trimmed, "def ")) {
-                return "Error: Lua syntax error (Python def).\n" ++
-                    "Next step: define functions with local function name(args) ... end.";
+                return prompts.STATIC.get(.syntax_python_def);
             }
             if (std.mem.startsWith(u8, trimmed, "import ") or
                 std.mem.startsWith(u8, trimmed, "from "))
             {
-                return "Error: Lua syntax error (import is not Lua; no require/io/os).\n" ++
-                    "Next step: call built-in helpers " ++
-                    "(query{}, read{}, stat{}, disk_free{}) directly.";
+                return prompts.STATIC.get(.syntax_import);
             }
             if (has(trimmed, "=>")) {
-                return "Error: Lua syntax error (arrow function =>).\n" ++
-                    "Next step: write function(x) return ... end in Lua.";
+                return prompts.STATIC.get(.syntax_arrow);
             }
         }
     }
-    if (has(msg, "function arguments expected")) return "a method takes its call: s:trim(), not " ++
-        "s:trim (s.trim is the function, to test that it exists).";
-    if (has(msg, "unexpected symbol near '['")) return "a multi-line string opens with two " ++
-        "brackets and closes with the same level: [=[ ... ]=].";
-    if (has(msg, "invalid long string delimiter")) return "a long string opens with [, the =s, " ++
-        "then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.";
+    if (has(msg, "function arguments expected")) return prompts.STATIC.get(.method_args_expected);
+    if (has(msg, "unexpected symbol near '['")) return prompts.STATIC.get(.multiline_string_open);
+    if (has(msg, "invalid long string delimiter")) {
+        return prompts.STATIC.get(.invalid_long_string_delim);
+    }
     // a { or ( left open: the next statement (local, for, ...) or the end comes inside it
     if (has(msg, "unexpected symbol near '") or has(msg, "expected near '") or has(
         msg,
@@ -134,8 +116,7 @@ pub fn hint_for(
         if (open_bracket(code, msg)) |open| {
             const close: u8 = if (open.bracket == '{') '}' else ')';
             return arena.print(
-                "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
-                    "it with {c} (as in edit{{path=p, lines={{1, 2}}, replace=[=[b]=]}}).",
+                prompts.OPEN_BRACKET_FMT,
                 .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close },
             );
         }
@@ -145,11 +126,7 @@ pub fn hint_for(
     if (has(msg, "syntax error near")) {
         if (syntax_line(code, msg)) |named| {
             if (call_then_field(std.mem.trim(u8, named.text, " \t\r"))) {
-                return arena.print(
-                    "line {d}: a field of a call's result alone is no statement: put the field " ++
-                        "inside the call, text(f(x).text), not text(f(x)).text.",
-                    .{named.n},
-                );
+                return arena.print(prompts.CALL_THEN_FIELD_FMT, .{named.n});
             }
         }
     }
@@ -168,11 +145,7 @@ pub fn hint_for(
                     if (open.level == 0 and e < code.len and code[e] == ']' and
                         line_at(code, e) == named.n)
                     {
-                        return arena.print(
-                            "line {d}: [[...]] ends at the first ]]. If the final ] belongs to " ++
-                                "the pattern, use [=[...]=] so it stays inside the string.",
-                            .{named.n},
-                        );
+                        return arena.print(prompts.LONG_BRACKET_OVERLAP_FMT, .{named.n});
                     }
                 }
                 i = @max(i + 1, e);
@@ -187,9 +160,7 @@ pub fn hint_for(
         if (long_level(code)) |level| {
             const eq = try equals(arena, level + 1);
             return arena.print(
-                "a long string ends at the first closing bracket of its own level (]{s}]), so " ++
-                    "text that holds that bracket needs a higher level, one more = on both " ++
-                    "sides: [{s}[ ... ]{s}]. Check the commas between table fields too.",
+                prompts.LONG_STRING_CLOSED_EARLY_FMT,
                 .{ eq[1..], eq, eq },
             );
         }
@@ -205,8 +176,7 @@ pub fn hint_for(
                     if (opens > 0 and closes > opens) {
                         const up = try equals(arena, level + 1);
                         return arena.print(
-                            "line {d}: the long string ends at its first ]{s}], which its own " ++
-                                "text holds: use [{s}[ ... ]{s}].",
+                            prompts.LONG_STRING_EXTRA_CLOSE_FMT,
                             .{ named.n, eq, up, up },
                         );
                     }
@@ -221,18 +191,13 @@ pub fn hint_for(
                 named.text,
                 ",",
             )) {
-                return arena.print(
-                    "line {d}: one local takes the names, then the values: local a, b = x, y " ++
-                        "(or one local per line).",
-                    .{named.n},
-                );
+                return arena.print(prompts.LOCAL_MULTI_ASSIGN_FMT, .{named.n});
             }
         }
     }
     // text(x) .. "y": a join alone is no statement
     if (has(msg, "unexpected symbol near '..'")) {
-        return "a join alone is no statement: put the whole expression in the call, text(a .. " ++
-            "b), or in a local, local s = a .. b.";
+        return prompts.STATIC.get(.join_alone);
     }
     // text(f(x))): one ) too many on the line the parser names
     if (has(msg, "unexpected symbol near ')'") or has(msg, "syntax error near ')'")) {
@@ -240,7 +205,7 @@ pub fn hint_for(
             const opens = std.mem.count(u8, named.text, "(");
             const closes = std.mem.count(u8, named.text, ")");
             if (closes > opens) return arena.print(
-                "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).",
+                prompts.EXTRA_CLOSE_PAREN_FMT,
                 .{ named.n, closes - opens },
             );
         }
@@ -248,52 +213,41 @@ pub fn hint_for(
     // store(k, {1, 2, a = 3}), json.encode(t): JSON holds a list or named keys, and a list has no
     // holes
     if (has(msg, "object keys must be strings")) {
-        return "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named " ++
-            "keys {k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or " ++
-            "make number keys text (t[tostring(n)]).";
+        return prompts.STATIC.get(.json_object_keys);
     }
     if (has(msg, "sparse JSON array")) {
-        return "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, " ++
-            "or use text keys (t[tostring(i)]) for keys such as t[i + 10].";
+        return prompts.STATIC.get(.json_sparse_array);
     }
     if (has(msg, "attempt to index a function value") and has(code, "string.lines(")) {
-        return "string.lines(s) is an iterator, not a table, so it cannot be indexed. First " ++
-            "line: local root; for l in string.lines(r) do root = l; break end.";
+        return prompts.STATIC.get(.string_lines_index);
     }
     // #rows or rows[i] where rows = lines(p): an iterator is a function
     if (has(msg, "attempt to get length of a function value") or has(
         msg,
         "attempt to index a function value (local",
     ) or has(msg, "attempt to index a function value (global")) {
-        return "lines, string.lines and gmatch return an iterator (a function), not a " ++
-            "table: collect it first (local t = {}; for l in lines(p) do t[#t + 1] = l end), " ++
-            "then #t and t[i] work.";
+        return prompts.STATIC.get(.iterator_not_table);
     }
     // a loop of reads or edits over many files: one call does many (the call limit's message)
     if (has(msg, "tool call limit (")) {
-        return "a script has a tool call limit: do many files in one call (grep{} over a " ++
-            "folder, edit{find=..., with=..., glob=...}, one run{} with a loop), or " ++
-            "split the list over scripts with store(key, value) and load(key).";
+        return prompts.STATIC.get(.tool_call_limit);
     }
     // return x .. y, then more statements: return is the last statement of a block
     if (has(msg, "<eof>") and has(msg, "expected") and has(code, "return")) {
-        return "return must be the last statement of its block: emit a value with text(v) and " ++
-            "go on, or move the return to the end of the script.";
+        return prompts.STATIC.get(.return_last_statement);
     }
     // code pasted into a quoted string: its quotes and escapes end the string early
     if (has(msg, "expected") or has(msg, "unexpected symbol") or has(
         msg,
         "syntax error near",
     ) or has(msg, "unfinished string")) {
-        if (has(code, "\\\"") or has(code, "\\n")) return "text that holds quotes, backslashes " ++
-            "or several lines (code for replace, before, after or content) goes in long " ++
-            "brackets, not in quotes: replace=[=[...]=] keeps it as it is, with real line " ++
-            "breaks and no escapes.";
+        if (has(code, "\\\"") or has(code, "\\n")) {
+            return prompts.STATIC.get(.long_brackets_for_code);
+        }
     }
     // git log --format=%h|%s unquoted: the shell runs %s as a command
     if (has(msg, ": %") and has(msg, "command not found")) {
-        return "the shell split an unquoted format string: quote it, as in --format='%h %s' (| " ++
-            "; & and spaces end a word).";
+        return prompts.STATIC.get(.shell_unquoted_format);
     }
     for (
         [_][]const u8{
@@ -302,45 +256,32 @@ pub fn hint_for(
         },
     ) |t| {
         if (has(msg, try arena.print("{s}: command not found", .{t}))) {
-            return arena.print(
-                "{s} is a script call, not a shell command: write it in Lua ({s}{{...}}).",
-                .{ t, t },
-            );
+            return arena.print(prompts.SCRIPT_NOT_SHELL_FMT, .{ t, t });
         }
     }
     // read(l) for each line of run{} text reaches its last line, the facts line
     if (has(msg, "([exit ") and has(msg, "cannot read")) {
-        return "that path is the \"[exit 0 · N ms]\" line that ends run{} text: list " ++
-            "files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines " ++
-            "that start with \"[exit\".";
+        return prompts.STATIC.get(.read_exit_facts_line);
     }
     if (std.mem.startsWith(u8, msg, "[exit ") or has(msg, "\n[exit ")) {
         // cmd > build/x.log 2>&1 failed: its "(no output)" is in the file
         if (has(msg, "(no output)")) {
             const logs = try redirect_paths(arena, code);
-            if (logs.len > 0) return arena.print(
-                "the command sent its output to a file, so the error shows none: read why it " ++
-                    "failed with read{{path={s}, tail=30}} (or read{{path=..., tail=30, match=\"error\"}}).",
-                .{logs},
-            );
+            if (logs.len > 0) return arena.print(prompts.REDIRECT_OUTPUT_FMT, .{logs});
         }
-        if (has(code, "run{") or has(code, "run(")) return "a non-zero exit is an " ++
-            "error: use run({cmd=...}, {structured=true}) to inspect r.ok and r.exit, or " ++
-            "run{cmd=..., expect=\"any\"}.";
+        if (has(code, "run{") or has(code, "run(")) return prompts.STATIC.get(.run_nonzero_exit);
     }
     for ([_][]const u8{ "io", "os", "require" }) |g| {
-        if (has(msg, try arena.print("(global '{s}')", .{g}))) return "io, os and require do " ++
-            "not exist: use read{}, write{} or run{}.";
+        if (has(msg, try arena.print("(global '{s}')", .{g}))) {
+            return prompts.STATIC.get(.no_io_os_require);
+        }
     }
     // read{...}.lines: a text string's "lines" is string.lines, a function
     if (has(msg, "attempt to index a function value (field 'lines')") or has(
         msg,
         "attempt to index a nil value (field 'items')",
     )) {
-        return "read{} returns text by default; pass {structured=true} as the " ++
-            "second argument. Plain read has lines of strings, not {line,text} objects; " ++
-            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
-            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.";
+        return prompts.STATIC.get(.read_structured_default);
     }
 
     // s:trim_space(), s:startswith(x): string functions of other languages
@@ -359,45 +300,39 @@ pub fn hint_for(
             .trim_right,
             .lstrip,
             .rstrip,
-            => "Lua strings have string.trim(s) (both ends); one end: s:match('^%s*(.-)$') or " ++
-                "s:match('^(.-)%s*$').",
+            => prompts.STRING_HINT.get(.trim),
             .startswith,
             .starts_with,
             .has_prefix,
-            => "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
+            => prompts.STRING_HINT.get(.startswith),
             .endswith,
             .ends_with,
             .has_suffix,
-            => "Lua has no endswith: p == '' or s:sub(-#p) == p.",
+            => prompts.STRING_HINT.get(.endswith),
             .contains,
             .includes,
-            => "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
-            .split => SPLIT_HINT,
+            => prompts.STRING_HINT.get(.contains),
+            .split => prompts.STRING_HINT.get(.split),
         };
     }
     // for x in list do: a for-in loop takes an iterator
     if (has(msg, "attempt to call a table value") and has(msg, "for iterator")) {
-        return "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a " ++
-            "list) or for k, v in pairs(t) do (keys).";
+        return prompts.STATIC.get(.for_in_table);
     }
     // check{...}.text: check returns ok first, then the text
     if (has(msg, "attempt to index a boolean value") and has(code, "check{")) {
-        return "check{...} returns ok, report, items: local ok, report, items = check{...}; " ++
-            "text(report); text(items). report is text, not a table; tests{...} returns one " ++
-            "table with ok, text, failures and leaks.";
+        return prompts.STATIC.get(.check_returns_tuple);
     }
     // for i, l in string.lines(s): the iterator gives one value per line
     if (has(msg, "a nil value (local '") and has(
         code,
         "in string.lines(",
     ) and has_lines_pair(code)) {
-        return "string.lines(s) gives one value per line: for l in string.lines(s) do ... end " ++
-            "(count lines with your own n = n + 1).";
+        return prompts.STATIC.get(.string_lines_single_value);
     }
     // "x: " .. ok, where a call returned ok first (local ok, out = check{...})
     if (has(msg, "attempt to concatenate a boolean value")) {
-        return "a boolean cannot join text: tostring(v) does; a call that returns ok first " ++
-            "(local ok, out = check{...}, pcall) gives the text second.";
+        return prompts.STATIC.get(.concat_boolean);
     }
     // reprot{...}, grep{...}: a global that is no helper
     if (quoted_after(
@@ -406,10 +341,6 @@ pub fn hint_for(
     )) |name| return unknown_global_hint(arena, name, known);
     return "";
 }
-
-const SPLIT_HINT = "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++
-    "string.lines(s) for lines.";
-
 /// String functions of other languages a script calls as a method or a field.
 const StringFunction =
     enum {
@@ -441,15 +372,14 @@ fn unknown_global_hint(
     known: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (contains(known, name)) return arena.print(
-        "{s} is not bound in this script; call help(\"{s}\") or signature(\"{s}\") to inspect " ++
-            "available calls.",
+        prompts.UNKNOWN_KNOWN_TOOL_FMT,
         .{ name, name, name },
     );
     if (std.meta.stringToEnum(OtherGlobal, name)) |other| return switch (other) {
-        .append, .push => "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
-        .len => "Lua has no len: #t gives the length of a list or a string.",
-        .join => "Lua has no join: table.concat(list, sep).",
-        .split => SPLIT_HINT,
+        .append, .push => prompts.OTHER_GLOBAL_HINT.get(.append),
+        .len => prompts.OTHER_GLOBAL_HINT.get(.len),
+        .join => prompts.OTHER_GLOBAL_HINT.get(.join),
+        .split => prompts.OTHER_GLOBAL_HINT.get(.split),
     };
     var near: std.ArrayList(u8) = .empty;
     var count: u32 = 0;
@@ -477,12 +407,11 @@ fn unknown_global_hint(
         }
     }
     if (count > 0) return arena.print(
-        "there is no {s}; the closest: {s}. help(\"{s}\") or signature(name) shows a call's " ++
-            "fields.",
+        prompts.UNKNOWN_GLOBAL_NEAR_FMT,
         .{ name, near.items, name },
     );
     return arena.print(
-        "there is no {s}: built-in helpers include {s}; call help(\"...\") to search all calls.",
+        prompts.UNKNOWN_GLOBAL_HELPERS_FMT,
         .{ name, try std.mem.join(arena, ", ", &HELPERS) },
     );
 }
@@ -812,8 +741,7 @@ pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 
     const eq = try equals(arena, open.level);
     if (long_slip(code, open.body, open.level)) |slip| {
         return arena.print(
-            "line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] " ++
-                "(the same number of = on both sides).",
+            prompts.LONG_SLIP_FMT,
             .{
                 line_at(code, slip.start),
                 code[slip.start..slip.end],
@@ -824,8 +752,7 @@ pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 
         );
     }
     return arena.print(
-        "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
-            "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).",
+        prompts.LONG_UNFINISHED_FMT,
         .{ line_at(code, open.open), eq, eq, eq, eq },
     );
 }
@@ -905,15 +832,7 @@ fn quote(
 }
 
 /// What used the time of a run that timed out.
-pub const TimeoutKind = enum {
-    /// The script's own Lua ran out of time: a loop or a filter over too much data.
-    compute_lua,
-    /// A tool, bash or MCP call the script waited on ran past the deadline.
-    tool_hop,
-    /// The run used all its time, the time the calls added to it included.
-    wall_clock,
-};
-
+pub const TimeoutKind = prompts.TimeoutKind;
 /// The facts of a run that timed out.
 pub const TimeoutFacts = struct {
     /// A call ended after the run's deadline had passed.
@@ -935,18 +854,11 @@ pub fn timeout_advice(
     limit_s: u32,
 ) Allocator.Error![]const u8 {
     return switch (kind) {
-        .compute_lua => std.fmt.allocPrint(arena, "Error: the script's own Lua used the " ++
-            "{d} s limit (compute_lua).\nNext step: narrow the loop or filter in Lua: fewer " ++
-            "items (pick(r, {{...}}, 50)), an early break, or a narrower path or pattern in " ++
-            "the call.", .{limit_s}),
-        .tool_hop => std.fmt.allocPrint(arena, "Error: a call the script waited on ran past " ++
-            "the {d} s limit (tool_hop).\nNext step: give that call its own time " ++
-            "(timeout=N or seconds=N, up to 1 h), or start it with background=true and " ++
-            "wait_for{{...}} its log in a later call.", .{limit_s}),
-        .wall_clock => std.fmt.allocPrint(arena, "Error: the run used all its time, the " ++
-            "{d} s limit and the time its calls added (wall_clock).\nNext step: split the " ++
-            "work into more codemode calls, or run the long step with background=true and " ++
-            "wait_for{{...}}.", .{limit_s}),
+        inline else => |k| std.fmt.allocPrint(
+            arena,
+            comptime prompts.TIMEOUT_ADVICE_FMT.get(k),
+            .{limit_s},
+        ),
     };
 }
 
@@ -1885,21 +1797,17 @@ fn token_after_any(msg: []const u8, markers: []const []const u8) ?[]const u8 {
 
 fn query_example_for_field(field: QueryField) []const u8 {
     return switch (field) {
-        .from => "query{from=\"symbols\", path=\"src\", limit=20}",
-        .where => "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
-        .select => "query{from=\"symbols\", path=\"src\", " ++
-            "select={\"path\",\"name\",\"line\"}, limit=20}",
-        .order => "query{from=\"runs\", order=\"-created\", limit=10}",
-        .path, .paths, .files => "query{from=\"files\", path=\"src\", glob=\"*.zig\", limit=20}",
-        .limit, .offset => "query{from=\"files\", path=\"src\", limit=20, offset=0}",
-        .@"continue", .cursor => "local r = query{from=\"files\", path=\"src\"}; " ++
-            "query{continue=r.qid}",
-        .group, .agg, .having => "query{from=\"symbols\", path=\"src\", group=\"kind\", " ++
-            "agg={n=\"count\"}}",
-        .format => "query{from=\"files\", path=\"src\", format=\"table\", limit=20}",
-        .to, .pipe => "local s = query{from=\"symbols\", path=\"src\"}; " ++
-            "query{from=s.qid, to=\"callers\"}",
-        else => "query{from=\"symbols\", path=\"src\", limit=20}",
+        .from => prompts.QUERY_FIELD_EXAMPLE.get(.from),
+        .where => prompts.QUERY_FIELD_EXAMPLE.get(.where),
+        .select => prompts.QUERY_FIELD_EXAMPLE.get(.select),
+        .order => prompts.QUERY_FIELD_EXAMPLE.get(.order),
+        .path, .paths, .files => prompts.QUERY_FIELD_EXAMPLE.get(.path),
+        .limit, .offset => prompts.QUERY_FIELD_EXAMPLE.get(.limit),
+        .@"continue", .cursor => prompts.QUERY_FIELD_EXAMPLE.get(.@"continue"),
+        .group, .agg, .having => prompts.QUERY_FIELD_EXAMPLE.get(.group),
+        .format => prompts.QUERY_FIELD_EXAMPLE.get(.format),
+        .to, .pipe => prompts.QUERY_FIELD_EXAMPLE.get(.to),
+        else => prompts.QUERY_FIELD_EXAMPLE.get(.default),
     };
 }
 
@@ -1949,42 +1857,35 @@ fn query_example_for_entity(arena: Allocator, entity: []const u8) Allocator.Erro
     });
     const group = MAP.get(entity) orelse .plain;
     return switch (group) {
-        .repo => arena.print("query{{from=\"{s}\", path=\"src\", limit=20}}", .{entity}),
-        .ast => "query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
-            "match=\"(function_declaration name: (identifier) @name)\"}",
-        .file => arena.print("query{{from=\"{s}\", path=\"config\", limit=20}}", .{entity}),
-        .git_window => arena.print("query{{from=\"{s}\", window=50, limit=10}}", .{entity}),
-        .git_path => arena.print("query{{from=\"{s}\", path=\"src/main.zig\"}}", .{entity}),
-        .git_symbol_history => "query{from=\"symbol_history\", path=\"src/main.zig\", " ++
-            "symbol=\"main\"}",
-        .git_plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
-        .obs_logs => "query{from=\"logs\", path=\"run.log\", tail=100}",
-        .plain => arena.print("query{{from=\"{s}\", limit=20}}", .{entity}),
+        .repo => arena.print(prompts.QUERY_ENTITY_REPO_FMT, .{entity}),
+        .ast => prompts.QUERY_ENTITY_AST,
+        .file => arena.print(prompts.QUERY_ENTITY_FILE_FMT, .{entity}),
+        .git_window => arena.print(prompts.QUERY_ENTITY_GIT_WINDOW_FMT, .{entity}),
+        .git_path => arena.print(prompts.QUERY_ENTITY_GIT_PATH_FMT, .{entity}),
+        .git_symbol_history => prompts.QUERY_ENTITY_GIT_SYMBOL_HISTORY,
+        .git_plain => arena.print(prompts.QUERY_ENTITY_PLAIN_FMT, .{entity}),
+        .obs_logs => prompts.QUERY_ENTITY_OBS_LOGS,
+        .plain => arena.print(prompts.QUERY_ENTITY_PLAIN_FMT, .{entity}),
     };
 }
 
 fn query_example_for_op(op: QueryOp) []const u8 {
     return switch (op) {
-        .in => "query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, limit=10}",
-        .not_in => "query{from=\"runs\", where={state={not_in={\"done\"}}}, limit=10}",
-        .ne => "query{from=\"runs\", where={state={ne=\"done\"}}, limit=10}",
-        .ge => "query{from=\"files\", path=\"src\", where={lines={ge=100}}, limit=20}",
-        .le => "query{from=\"files\", path=\"src\", where={lines={le=200}}, limit=20}",
-        .gt => "query{from=\"files\", path=\"src\", where={lines={gt=50}}, limit=20}",
-        .lt => "query{from=\"files\", path=\"src\", where={lines={lt=50}}, limit=20}",
-        .like => "query{from=\"files\", path=\"src\", where={path={like=\"%.zig\"}}, limit=20}",
-        .contains => "query{from=\"refs\", path=\"src\", " ++
-            "where={text={contains=\"send\"}}, limit=20}",
-        .icontains => "query{from=\"refs\", path=\"src\", " ++
-            "where={text={icontains=\"error\"}}, limit=20}",
-        .prefix => "query{from=\"symbols\", path=\"src\", " ++
-            "where={name={prefix=\"parse_\"}}, limit=20}",
-        .suffix => "query{from=\"files\", path=\"src\", " ++
-            "where={path={suffix=\"_test.zig\"}}, limit=20}",
-        .between => "query{from=\"files\", path=\"src\", " ++
-            "where={lines={between={10,100}}}, limit=20}",
-        .null => "query{from=\"runs\", where={error={[\"null\"]=false}}, limit=10}",
-        .eq, .any, .not => "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+        .in => prompts.QUERY_OP_EXAMPLE.get(.in),
+        .not_in => prompts.QUERY_OP_EXAMPLE.get(.not_in),
+        .ne => prompts.QUERY_OP_EXAMPLE.get(.ne),
+        .ge => prompts.QUERY_OP_EXAMPLE.get(.ge),
+        .le => prompts.QUERY_OP_EXAMPLE.get(.le),
+        .gt => prompts.QUERY_OP_EXAMPLE.get(.gt),
+        .lt => prompts.QUERY_OP_EXAMPLE.get(.lt),
+        .like => prompts.QUERY_OP_EXAMPLE.get(.like),
+        .contains => prompts.QUERY_OP_EXAMPLE.get(.contains),
+        .icontains => prompts.QUERY_OP_EXAMPLE.get(.icontains),
+        .prefix => prompts.QUERY_OP_EXAMPLE.get(.prefix),
+        .suffix => prompts.QUERY_OP_EXAMPLE.get(.suffix),
+        .between => prompts.QUERY_OP_EXAMPLE.get(.between),
+        .null => prompts.QUERY_OP_EXAMPLE.get(.null),
+        .eq, .any, .not => prompts.QUERY_OP_EXAMPLE.get(.eq),
     };
 }
 
@@ -2010,30 +1911,17 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             "unknown source handle ",
         });
         if (handle) |id| {
-            return try arena.print(
-                "Error: query handle '{s}' is unknown or expired (qid handles are " ++
-                    "session-local and bounded).\n" ++
-                    "Next step: local r = query{{from=\"files\", path=\".\"}}; " ++
-                    "query{{continue=r.qid}} -- or query{{from=r.qid, to=\"callers\"}}",
-                .{id},
-            );
+            return try arena.print(prompts.QUERY_EXPIRED_QID_FMT, .{id});
         }
-        return "Error: query handle (qid) is unknown or expired (qid handles are " ++
-            "session-local and bounded).\n" ++
-            "Next step: local r = query{from=\"files\", path=\".\"}; " ++
-            "query{continue=r.qid} -- or query{from=r.qid, to=\"callers\"}";
+        return prompts.QUERY_STATIC.get(.expired_qid);
     }
 
     // 2. Mixed SQL/repo batch or virtual table batch.
     if (has(msg, "mixed SQL and repo items in queries batch")) {
-        return "Error: cannot mix SQL/Ymir and repo/AST items in one queries={} batch.\n" ++
-            "Next step: local a = query{from=\"runs\", limit=10}; " ++
-            "local b = query{from=\"symbols\", path=\"src\"} -- run separate query{} calls";
+        return prompts.QUERY_STATIC.get(.mixed_batch);
     }
     if (has(msg, "virtual tables (file/graph/git/obs) do not support")) {
-        return "Error: virtual tables do not support queries={} batching.\n" ++
-            "Next step: local d = query{from=\"diff\", base=\"main\"}; " ++
-            "query{from=d.qid, to=\"callers\"}";
+        return prompts.QUERY_STATIC.get(.virtual_table_batch);
     }
 
     // Detect Ymir entity column errors (`query: unknown field <col> in <entity>`)
@@ -2052,38 +1940,25 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             if (std.meta.stringToEnum(QueryFieldMistake, name)) |mistake| {
                 const canon = mistake.canonical();
                 return try arena.print(
-                    "Error: unknown query field '{s}' (use '{s}').\n" ++
-                        "Next step: {s} -- see contract(\"query\")",
+                    prompts.QUERY_UNKNOWN_FIELD_USE_FMT,
                     .{ name, @tagName(canon), query_example_for_field(canon) },
                 );
             }
             if (closest_name(name, &QUERY_FIELD_NAMES)) |near| {
                 const canon = std.meta.stringToEnum(QueryField, near) orelse .from;
                 return try arena.print(
-                    "Error: unknown query field '{s}' (closest: '{s}').\n" ++
-                        "Next step: {s} -- see contract(\"query\")",
+                    prompts.QUERY_UNKNOWN_FIELD_CLOSEST_FMT,
                     .{ name, near, query_example_for_field(canon) },
                 );
             }
-            return try arena.print(
-                "Error: unknown query field '{s}'.\n" ++
-                    "Next step: query{{from=\"symbols\", path=\"src\", where={{name=\"main\"}}, " ++
-                    "select={{\"path\",\"name\",\"line\"}}, order=\"line\", limit=20}} -- " ++
-                    "see contract(\"query\")",
-                .{name},
-            );
+            return try arena.print(prompts.QUERY_UNKNOWN_FIELD_NAME_FMT, .{name});
         }
-        return "Error: unknown query field.\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", where={name=\"main\"}, " ++
-            "select={\"path\",\"name\",\"line\"}, order=\"line\", limit=20} -- " ++
-            "see contract(\"query\")";
+        return prompts.QUERY_STATIC.get(.unknown_field);
     }
 
     // 4. Invalid order field or syntax.
     if (has(msg, "invalid order") or has(msg, "order must be") or has(msg, "unknown order")) {
-        return "Error: invalid order field or syntax in query{}.\n" ++
-            "Next step: query{from=\"runs\", order=\"-created\", limit=10} -- " ++
-            "use \"field\", \"-field\", or \"field desc\"; see contract(\"query\")";
+        return prompts.QUERY_STATIC.get(.invalid_order);
     }
 
     // 5. Unknown column or all selected fields unknown.
@@ -2100,19 +1975,9 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             token_after_any(msg, &.{ " on related table ", " on ", "unknown on " }) orelse
                 "runs";
         if (bad) |col| {
-            return try arena.print(
-                "Error: unknown column '{s}' on '{s}'.\n" ++
-                    "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
-                    "columns, or call contract(\"query\")",
-                .{ col, tbl, tbl },
-            );
+            return try arena.print(prompts.QUERY_UNKNOWN_COLUMN_FMT, .{ col, tbl, tbl });
         }
-        return try arena.print(
-            "Error: selected columns are unknown on '{s}'.\n" ++
-                "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
-                "columns, or call contract(\"query\")",
-            .{ tbl, tbl },
-        );
+        return try arena.print(prompts.QUERY_UNKNOWN_SELECTED_COLUMNS_FMT, .{ tbl, tbl });
     }
 
     // 6. Unknown entity or table.
@@ -2129,22 +1994,13 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
                 closest_name(name, &QUERY_ENTITY_NAMES);
             if (suggestion) |sugg| {
                 return try arena.print(
-                    "Error: unknown query entity '{s}' (closest: '{s}').\n" ++
-                        "Next step: {s} -- see contract(\"query\")",
+                    prompts.QUERY_UNKNOWN_ENTITY_CLOSEST_FMT,
                     .{ name, sugg, try query_example_for_entity(arena, sugg) },
                 );
             }
-            return try arena.print(
-                "Error: unknown query entity '{s}'.\n" ++
-                    "Next step: query{{from=\"symbols\", path=\"src\", limit=20}} -- valid: " ++
-                    "files/symbols/refs/calls/ast, json/zon/toml/sections, callers/imports, " ++
-                    "commits/diff/blame/git_churn, logs/procs/diagnostics, runs/plans/steps; " ++
-                    "see contract(\"query\")",
-                .{name},
-            );
+            return try arena.print(prompts.QUERY_UNKNOWN_ENTITY_NAME_FMT, .{name});
         }
-        return "Error: unknown query entity.\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")";
+        return prompts.QUERY_STATIC.get(.unknown_entity);
     }
 
     // 7. Unknown/invalid operator, aggregation, or format.
@@ -2170,46 +2026,27 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
                 null;
             if (matched) |canon| {
                 return try arena.print(
-                    "Error: unknown query operator '{s}' (closest: '{s}').\n" ++
-                        "Next step: {s} -- see contract(\"query\")",
+                    prompts.QUERY_UNKNOWN_OP_CLOSEST_FMT,
                     .{ op, @tagName(canon), query_example_for_op(canon) },
                 );
             }
-            return try arena.print(
-                "Error: unknown query operator '{s}' (valid: eq, ne, gt, lt, ge, le, like, " ++
-                    "in, not_in, null, contains, icontains, prefix, suffix, between, any, " ++
-                    "not).\n" ++
-                    "Next step: query{{from=\"runs\", where={{state={{[\"in\"]={{\"running\"," ++
-                    "\"failed\"}}}}}}, limit=10}}",
-                .{op},
-            );
+            return try arena.print(prompts.QUERY_UNKNOWN_OP_NAME_FMT, .{op});
         }
-        return "Error: unknown query operator (valid: eq, ne, gt, lt, ge, le, like, in, " ++
-            "not_in, null, contains, icontains, prefix, suffix, between, any, not).\n" ++
-            "Next step: query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, " ++
-            "limit=10}";
+        return prompts.QUERY_STATIC.get(.unknown_operator);
     }
     if (has(msg, "unknown agg") or has(msg, "invalid \"agg\"") or has(msg, "invalid agg")) {
-        return "Error: invalid query aggregation (valid: count, sum, avg, min, max).\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", group=\"kind\", agg={n=\"count\"}}";
+        return prompts.QUERY_STATIC.get(.invalid_agg);
     }
     if (has(msg, "unknown format")) {
-        return "Error: unknown query format (valid: table, rows, map, values, grouped, " ++
-            "summary).\nNext step: query{from=\"files\", path=\"src\", format=\"table\", " ++
-            "limit=20}";
+        return prompts.QUERY_STATIC.get(.unknown_format);
     }
 
     // 8. Missing `from`, invalid AST query, or parse/schema errors.
     if (has(msg, "query: from is required") or has(msg, "missing \"from\"")) {
-        return "Error: query{} requires from=\"...\" (or continue=r.qid / recall=r.qid / " ++
-            "queries={...}).\n" ++
-            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")";
+        return prompts.QUERY_STATIC.get(.missing_from);
     }
     if (is_ast_query_error(msg)) {
-        return "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
-            "Next step: query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
-            "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
-            "from=\"symbols\"; see contract(\"query\")";
+        return prompts.QUERY_STATIC.get(.invalid_ast);
     }
     if (has_query_prefix(msg)) {
         const line_end = std.mem.findScalar(u8, msg, '\n') orelse msg.len;
@@ -2218,11 +2055,7 @@ fn query_hint(arena: Allocator, code: []const u8, msg: []const u8) Allocator.Err
             first["Error: ".len..]
         else
             first;
-        return try arena.print(
-            "Error: {s}\nNext step: query{{from=\"files\", path=\"src\", limit=20}} -- " ++
-                "see contract(\"query\")",
-            .{clean},
-        );
+        return try arena.print(prompts.QUERY_FALLBACK_FMT, .{clean});
     }
     return null;
 }

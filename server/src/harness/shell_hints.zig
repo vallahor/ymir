@@ -10,6 +10,7 @@ const Io = std.Io;
 const line_finder = @import("../scout/line_finder.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const bash_known = @import("bash_known.zig");
+const prompts = @import("../prompts/hints.zig").shell;
 
 /// The files the last bash calls wrote with >, for a later call that reads one back.
 pub const LOGS_MAX: u32 = 8;
@@ -56,7 +57,7 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "git", .git },
 });
 
-pub const GitRead = enum { status, diff, log, show, blame };
+pub const GitRead = prompts.GitRead;
 
 const GIT_READ_COMMANDS = std.StaticStringMap(GitRead).initComptime(.{
     .{ "status", .status },
@@ -99,43 +100,16 @@ const GIT_DIFF_FLAGS = std.StaticStringMap(GitDiffFlag).initComptime(.{
     .{ "--", .end_options },
 });
 
-pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
-    .status = "hint: query{from=\"status\"} gives repo status without run{}",
-    .diff = "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
-        "gives diffs without run{}",
-    .log = "hint: query{from=\"commits\", limit=20} gives commit history without run{}",
-    .show = "hint: query{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
-        "reads commits without run{}",
-    .blame = "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols " ++
-        "without run{}",
-});
+pub const GIT_READ_TEXT = prompts.GIT_READ_TEXT;
 
 /// A shell wrapper a native call or helper covers without run{}.
-pub const NativeRead = enum { find, grep, json, stat, disk };
+pub const NativeRead = prompts.NativeRead;
 
-pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
-    .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without run{}",
-    .grep = "hint: query{from=\"refs\", path=..., where={text={contains=...}}} " ++
-        "searches without run{}",
-    .json = "hint: query{from=\"json\", path=...} queries JSON without run{}",
-    .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
-    .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
-});
+pub const NATIVE_READ_TEXT = prompts.NATIVE_READ_TEXT;
 
-pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
+pub const Habit = prompts.Habit;
 
-pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
-    .none = "",
-    .log_file = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
-        "gives r.exit, r.tail and r.spill (the whole output when cut: for l in lines(r.spill) " ++
-        "do ... end); a chain that stops at the first failure: steps{{name, command}, ...}",
-    .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
-        "it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
-        "lines) and r.spill (the whole output when cut)",
-    .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
-        "run(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
-        "that failed",
-});
+pub const HABIT_TEXT = prompts.HABIT_TEXT;
 
 /// The habit lines a harness showed and the files its bash calls wrote. Shared by the calls of
 /// one harness: the mutex keeps it.
@@ -303,26 +277,21 @@ fn runner_text(
     kind: checks_config.Kind,
     items: []const []const u8,
 ) Allocator.Error![]const u8 {
+    const runner_kind: prompts.RunnerKind = switch (kind) {
+        .tests => .tests,
+        .headless => .headless,
+    };
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, switch (kind) {
-        .tests => "hint: this is the project's tests runner: tests{",
-        .headless => "hint: this is the project's headless runner: headless{",
-    });
+    try out.appendSlice(arena, prompts.RUNNER_HEAD.get(runner_kind));
     if (items.len > 0) {
-        try out.appendSlice(arena, switch (kind) {
-            .tests => "packages={",
-            .headless => "scripts={",
-        });
+        try out.appendSlice(arena, prompts.RUNNER_ITEMS_FIELD.get(runner_kind));
         for (items, 0..) |item, index| {
             if (index > 0) try out.append(arena, ',');
             try out.print(arena, "{f}", .{std.json.fmt(item, .{})});
         }
         try out.append(arena, '}');
     }
-    try out.appendSlice(
-        arena,
-        "} runs it and returns the failures as data (name, path, line, message) with its exit",
-    );
+    try out.appendSlice(arena, prompts.RUNNER_TAIL);
     return out.items;
 }
 
@@ -365,13 +334,13 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 a;
             if (b < a) return "";
             return arena.print(
-                "hint: read{{path={f}, offset={d}, limit={d}}}",
+                prompts.NAV_SED_FMT,
                 .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
             );
         },
         .cat => {
             if (w.len != 2 or !code_file(w[1])) return "";
-            return arena.print("hint: read{{path={f}}}", .{std.json.fmt(w[1], .{})});
+            return arena.print(prompts.NAV_CAT_FMT, .{std.json.fmt(w[1], .{})});
         },
         .head, .tail => {
             var file: []const u8 = "";
@@ -390,11 +359,11 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             }
             if (file.len == 0 or !code_file(file)) return "";
             if (name == .head) return arena.print(
-                "hint: read{{path={f}, limit={d}}}",
+                prompts.NAV_HEAD_FMT,
                 .{ std.json.fmt(file, .{}), @max(n, 1) },
             );
             return arena.print(
-                "hint: read{{path={f}, offset=N, limit={d}}}",
+                prompts.NAV_TAIL_FMT,
                 .{ std.json.fmt(file, .{}), @max(n, 1) },
             );
         },
@@ -421,8 +390,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             if (!recursive or extension.len == 0 or !code_file(extension)) return "";
             if (dir.len == 0) dir = ".";
             return arena.print(
-                "hint: query{{from=\"refs\", path={f}, glob={f}, " ++
-                    "where={{text={{contains=...}}}}}} finds the same without run{{}}",
+                prompts.NAV_GREP_FMT,
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
@@ -516,39 +484,29 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
     if (w.len == 0) return "";
     if (is_inline_python_words(w, segment)) {
         if (std.mem.find(u8, segment, "json") != null) {
-            return "use Lua instead of inline Python: " ++
-                "local data = read{path=\"file.json\", json=true}.data; text(data)";
+            return prompts.INLINE_PYTHON_TEXT.get(.json);
         }
         if (std.mem.find(u8, segment, "import re") != null or
             std.mem.find(u8, segment, "re.") != null or
             std.mem.find(u8, segment, ".replace(") != null or
             std.mem.find(u8, segment, "re.sub") != null)
         {
-            return "use Lua instead of inline Python: " ++
-                "local s = read{path=\"file\", whole=true}.content; " ++
-                "text(re.gsub(s, [=[pattern]=], \"replacement\"))";
+            return prompts.INLINE_PYTHON_TEXT.get(.regex);
         }
         if (std.mem.find(u8, segment, "readlines") != null or
             std.mem.find(u8, segment, "splitlines") != null or
             std.mem.find(u8, segment, "open(") != null)
         {
-            return "use Lua instead of inline Python: " ++
-                "for line in string.lines(read{path=\"file\", whole=true}.content) do " ++
-                "text(line) end";
+            return prompts.INLINE_PYTHON_TEXT.get(.lines);
         }
-        return "use Lua instead of inline Python: " ++
-            "local data = read{path=\"file.json\", json=true}.data or " ++
-            "for line in string.lines(read{path=\"file\", whole=true}.content) do ... end";
+        return prompts.INLINE_PYTHON_TEXT.get(.generic);
     }
     const cmd = SHELL_COMMANDS.get(w[0]) orelse .other;
     switch (cmd) {
         .jq => {
             const path = first_file_arg(w, true);
             const target = if (path.len > 0) path else "file.json";
-            return arena.print(
-                "use Lua instead of jq: text(query{{from=\"json\", path={f}}})",
-                .{std.json.fmt(target, .{})},
-            );
+            return arena.print(prompts.INLINE_JQ_FMT, .{std.json.fmt(target, .{})});
         },
         .sed => {
             if (w.len >= 4 and SED_FLAGS.get(w[1]) == .quiet and std.mem.endsWith(u8, w[2], "p")) {
@@ -561,8 +519,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
                     a;
                 if (a >= 1 and b >= a) {
                     return arena.print(
-                        "use Lua instead of sed: " ++
-                            "text(read{{path={f}, offset={d}, limit={d}}})",
+                        prompts.INLINE_SED_RANGE_FMT,
                         .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
                     );
                 }
@@ -570,26 +527,14 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
             const path = first_file_arg(w, true);
             const target = if (path.len > 0) path else "file";
             if (std.mem.find(u8, segment, "s/") != null) {
-                return arena.print(
-                    "use Lua instead of sed: " ++
-                        "local s = read{{path={f}, whole=true}}.content; " ++
-                        "text(re.gsub(s, [=[old]=], \"new\"))",
-                    .{std.json.fmt(target, .{})},
-                );
+                return arena.print(prompts.INLINE_SED_SUB_FMT, .{std.json.fmt(target, .{})});
             }
-            return arena.print(
-                "use Lua instead of sed: text(read{{path={f}, offset=1, limit=50}})",
-                .{std.json.fmt(target, .{})},
-            );
+            return arena.print(prompts.INLINE_SED_DEFAULT_FMT, .{std.json.fmt(target, .{})});
         },
         .awk => {
             const path = first_file_arg(w, true);
             const target = if (path.len > 0) path else "file";
-            return arena.print(
-                "use Lua instead of awk: " ++
-                    "for line in string.lines(read{{path={f}, whole=true}}.content) do text(line) end",
-                .{std.json.fmt(target, .{})},
-            );
+            return arena.print(prompts.INLINE_AWK_FMT, .{std.json.fmt(target, .{})});
         },
         else => return "",
     }

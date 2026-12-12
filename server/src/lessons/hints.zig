@@ -13,6 +13,7 @@ const store = @import("store.zig");
 const match = @import("match.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
+const prompts = @import("../prompts/hints.zig").lessons;
 
 gpa: Allocator,
 io: std.Io,
@@ -161,12 +162,9 @@ pub fn line(
     const day = try lesson.day(arena, created);
     const preview = try fix_preview(arena, fix);
     if (preview.len == 0) {
-        return arena.print("lesson {d} ({s}): {s} · lessons{{id={d}}}", .{ id, day, title, id });
+        return arena.print(prompts.LINE_NO_FIX_FMT, .{ id, day, title, id });
     }
-    return arena.print(
-        "lesson {d} ({s}): {s} — {s} · lessons{{id={d}}}",
-        .{ id, day, title, preview, id },
-    );
+    return arena.print(prompts.LINE_WITH_FIX_FMT, .{ id, day, title, preview, id });
 }
 
 /// First non-empty line of `fix`, trimmed, collapsed to a single line and capped at

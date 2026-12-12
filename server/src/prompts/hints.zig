@@ -1,0 +1,527 @@
+//! Pure-data model-facing hint prose and templates for codemode errors, shell hints, root bash
+//! hints, lesson hints, and scout missing-path hints. Zero runtime or server dependencies.
+
+const std = @import("std");
+const guides = @import("guides.zig");
+
+pub const codemode = struct {
+    /// Static codemode error hints with no runtime format arguments.
+    pub const Static = enum {
+        git_unknown_field,
+        git_range_or_show_log,
+        plan_unsupported_field,
+        text_result_lines,
+        syntax_slash_comment,
+        syntax_js_decl,
+        syntax_python_def,
+        syntax_import,
+        syntax_arrow,
+        method_args_expected,
+        multiline_string_open,
+        invalid_long_string_delim,
+        join_alone,
+        json_object_keys,
+        json_sparse_array,
+        string_lines_index,
+        iterator_not_table,
+        tool_call_limit,
+        return_last_statement,
+        long_brackets_for_code,
+        shell_unquoted_format,
+        read_exit_facts_line,
+        run_nonzero_exit,
+        no_io_os_require,
+        read_structured_default,
+        for_in_table,
+        check_returns_tuple,
+        string_lines_single_value,
+        concat_boolean,
+    };
+
+    pub const STATIC = std.enums.EnumArray(Static, []const u8).init(.{
+        .git_unknown_field = "git{} includes a diff stat (for typed diff/show flags use " ++
+            "git.diff{stat=true} or git.show{stat=true}); git{staged=true, hunks=true} shows " ++
+            "index-only changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. " ++
+            "Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range; help(\"git\") or " ++
+            "signature(\"git\") lists all fields and typed verbs.",
+        .git_range_or_show_log = "git{paths={\"src/a.c\"}, hunks=true} is the uncommitted " ++
+            "change against HEAD; rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; " ++
+            "log=N is its own call (git{log=3}); show=\"REV:PATH\" reads a file at a commit.",
+        .plan_unsupported_field = "signature(\"plan\") lists action-specific fields. A create " ++
+            "step is {title=\"...\" (required), summary?=\"...\", accept?={\"...\"} (a list)}, " ++
+            "not description/acceptance/check/verify; updating step=N uses brief, not summary. " ++
+            "No owner field: use who where supported. Entries do not close steps; the host " ++
+            "closes a step from the child's typed done{} result.",
+        .text_result_lines = "a text result's .lines is the string method (for l in r:lines() " ++
+            "do); line data takes a plain structured read: read({path=..., offset=N, limit=M}, " ++
+            "{structured=true}).lines (with symbol= its items give first and last).",
+        .syntax_slash_comment = "Error: Lua syntax error (// comment).\n" ++
+            "Next step: replace // with -- for line comments in Lua.",
+        .syntax_js_decl = "Error: Lua syntax error (const/let/var declaration).\n" ++
+            "Next step: declare variables with local x = ... in Lua.",
+        .syntax_python_def = "Error: Lua syntax error (Python def).\n" ++
+            "Next step: define functions with local function name(args) ... end.",
+        .syntax_import = "Error: Lua syntax error (import is not Lua; no require/io/os).\n" ++
+            "Next step: call built-in helpers " ++
+            "(query{}, read{}, stat{}, disk_free{}) directly.",
+        .syntax_arrow = "Error: Lua syntax error (arrow function =>).\n" ++
+            "Next step: write function(x) return ... end in Lua.",
+        .method_args_expected = "a method takes its call: s:trim(), not " ++
+            "s:trim (s.trim is the function, to test that it exists).",
+        .multiline_string_open = "a multi-line string opens with two " ++
+            "brackets and closes with the same level: [=[ ... ]=].",
+        .invalid_long_string_delim = "a long string opens with [, the =s, " ++
+            "then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.",
+        .join_alone = "a join alone is no statement: put the whole expression in the call, " ++
+            "text(a .. b), or in a local, local s = a .. b.",
+        .json_object_keys = "a table for JSON (json.encode, store, tool arguments) is a list " ++
+            "{a, b} or named keys {k = v}, not both: put the list under a name " ++
+            "({items = {a, b}, k = v}) or make number keys text (t[tostring(n)]).",
+        .json_sparse_array = "a list for JSON has no holes (no nil between t[1] and t[#t]): " ++
+            "fill it in order, or use text keys (t[tostring(i)]) for keys such as t[i + 10].",
+        .string_lines_index = "string.lines(s) is an iterator, not a table, so it cannot be " ++
+            "indexed. First line: local root; for l in string.lines(r) do root = l; break end.",
+        .iterator_not_table = "lines, string.lines and gmatch return an iterator (a function), " ++
+            "not a table: collect it first " ++
+            "(local t = {}; for l in lines(p) do t[#t + 1] = l end), then #t and t[i] work.",
+        .tool_call_limit = "a script has a tool call limit: do many files in one call " ++
+            "(grep{} over a folder, edit{find=..., with=..., glob=...}, one run{} with a " ++
+            "loop), or split the list over scripts with store(key, value) and load(key).",
+        .return_last_statement = "return must be the last statement of its block: emit a value " ++
+            "with text(v) and go on, or move the return to the end of the script.",
+        .long_brackets_for_code = "text that holds quotes, backslashes " ++
+            "or several lines (code for replace, before, after or content) goes in long " ++
+            "brackets, not in quotes: replace=[=[...]=] keeps it as it is, with real line " ++
+            "breaks and no escapes.",
+        .shell_unquoted_format = "the shell split an unquoted format string: quote it, as in " ++
+            "--format='%h %s' (| ; & and spaces end a word).",
+        .read_exit_facts_line = "that path is the \"[exit 0 · N ms]\" line that ends run{} " ++
+            "text: list files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines " ++
+            "that start with \"[exit\".",
+        .run_nonzero_exit = "a non-zero exit is an " ++
+            "error: use run({cmd=...}, {structured=true}) to inspect r.ok and r.exit, or " ++
+            "run{cmd=..., expect=\"any\"}.",
+        .no_io_os_require = "io, os and require do not exist: use read{}, write{} or run{}.",
+        .read_structured_default = "read{} returns text by default; pass {structured=true} as " ++
+            "the second argument. Plain read has lines of strings, not {line,text} objects; " ++
+            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
+            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
+        .for_in_table = "a for-in loop takes an iterator, not a table: for _, v in " ++
+            "ipairs(list) do (a list) or for k, v in pairs(t) do (keys).",
+        .check_returns_tuple = "check{...} returns ok, report, items: local ok, report, " ++
+            "items = check{...}; text(report); text(items). report is text, not a table; " ++
+            "tests{...} returns one table with ok, text, failures and leaks.",
+        .string_lines_single_value = "string.lines(s) gives one value per line: for l in " ++
+            "string.lines(s) do ... end (count lines with your own n = n + 1).",
+        .concat_boolean = "a boolean cannot join text: tostring(v) does; a call that returns " ++
+            "ok first (local ok, out = check{...}, pcall) gives the text second.",
+    });
+    pub const SPLIT_HINT =
+        "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++
+        "string.lines(s) for lines.";
+
+    /// String method/field hint families for other-language names.
+    pub const StringHint = enum { trim, startswith, endswith, contains, split };
+
+    pub const STRING_HINT = std.enums.EnumArray(StringHint, []const u8).init(.{
+        .trim = "Lua strings have string.trim(s) (both ends); one end: s:match('^%s*(.-)$') or " ++
+            "s:match('^(.-)%s*$').",
+        .startswith = "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
+        .endswith = "Lua has no endswith: p == '' or s:sub(-#p) == p.",
+        .contains = "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
+        .split = SPLIT_HINT,
+    });
+
+    /// Global function hint families for other-language names.
+    pub const OtherGlobalHint = enum { append, len, join, split };
+
+    pub const OTHER_GLOBAL_HINT = std.enums.EnumArray(OtherGlobalHint, []const u8).init(.{
+        .append = "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+        .len = "Lua has no len: #t gives the length of a list or a string.",
+        .join = "Lua has no join: table.concat(list, sep).",
+        .split = SPLIT_HINT,
+    });
+
+    /// Format templates for codemode error hints with runtime arguments.
+    pub const OPEN_BRACKET_FMT =
+        "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
+        "it with {c} (as in edit{{path=p, lines={{1, 2}}, replace=[=[b]=]}}).";
+    pub const CALL_THEN_FIELD_FMT =
+        "line {d}: a field of a call's result alone is no statement: put the field " ++
+        "inside the call, text(f(x).text), not text(f(x)).text.";
+    pub const LONG_BRACKET_OVERLAP_FMT =
+        "line {d}: [[...]] ends at the first ]]. If the final ] belongs to " ++
+        "the pattern, use [=[...]=] so it stays inside the string.";
+    pub const LONG_STRING_CLOSED_EARLY_FMT =
+        "a long string ends at the first closing bracket of its own level (]{s}]), so " ++
+        "text that holds that bracket needs a higher level, one more = on both " ++
+        "sides: [{s}[ ... ]{s}]. Check the commas between table fields too.";
+    pub const LONG_STRING_EXTRA_CLOSE_FMT =
+        "line {d}: the long string ends at its first ]{s}], which its own " ++
+        "text holds: use [{s}[ ... ]{s}].";
+    pub const LOCAL_MULTI_ASSIGN_FMT =
+        "line {d}: one local takes the names, then the values: local a, b = x, y " ++
+        "(or one local per line).";
+    pub const EXTRA_CLOSE_PAREN_FMT =
+        "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).";
+    pub const SCRIPT_NOT_SHELL_FMT =
+        "{s} is a script call, not a shell command: write it in Lua ({s}{{...}}).";
+    pub const REDIRECT_OUTPUT_FMT =
+        "the command sent its output to a file, so the error shows none: read why it " ++
+        "failed with read{{path={s}, tail=30}} (or read{{path=..., tail=30, match=\"error\"}}).";
+    pub const UNKNOWN_KNOWN_TOOL_FMT =
+        "{s} is not bound in this script; call help(\"{s}\") or signature(\"{s}\") to inspect " ++
+        "available calls.";
+    pub const UNKNOWN_GLOBAL_NEAR_FMT =
+        "there is no {s}; the closest: {s}. help(\"{s}\") or signature(name) shows a call's " ++
+        "fields.";
+    pub const UNKNOWN_GLOBAL_HELPERS_FMT =
+        "there is no {s}: built-in helpers include {s}; call help(\"...\") to search all calls.";
+    pub const LONG_SLIP_FMT =
+        "line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] " ++
+        "(the same number of = on both sides).";
+    pub const LONG_UNFINISHED_FMT =
+        "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
+        "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).";
+
+    /// What used the time of a run that timed out.
+    pub const TimeoutKind = enum {
+        /// The script's own Lua ran out of time: a loop or a filter over too much data.
+        compute_lua,
+        /// A tool, bash or MCP call the script waited on ran past the deadline.
+        tool_hop,
+        /// The run used all its time, the time the calls added to it included.
+        wall_clock,
+    };
+
+    /// Format templates for timeout advice (`{d}` is `limit_s`).
+    pub const TIMEOUT_ADVICE_FMT = std.enums.EnumArray(TimeoutKind, []const u8).init(.{
+        .compute_lua = "Error: the script's own Lua used the " ++
+            "{d} s limit (compute_lua).\nNext step: narrow the loop or filter in Lua: fewer " ++
+            "items (pick(r, {{...}}, 50)), an early break, or a narrower path or pattern in " ++
+            "the call.",
+        .tool_hop = "Error: a call the script waited on ran past " ++
+            "the {d} s limit (tool_hop).\nNext step: give that call its own time " ++
+            "(timeout=N or seconds=N, up to 1 h), or start it with background=true and " ++
+            "wait_for{{...}} its log in a later call.",
+        .wall_clock = "Error: the run used all its time, the " ++
+            "{d} s limit and the time its calls added (wall_clock).\nNext step: split the " ++
+            "work into more codemode calls, or run the long step with background=true and " ++
+            "wait_for{{...}}.",
+    });
+
+    /// Static query{} error hints with no runtime format arguments.
+    pub const QueryStatic = enum {
+        expired_qid,
+        mixed_batch,
+        virtual_table_batch,
+        unknown_field,
+        invalid_order,
+        unknown_entity,
+        unknown_operator,
+        invalid_agg,
+        unknown_format,
+        missing_from,
+        invalid_ast,
+    };
+
+    pub const QUERY_STATIC = std.enums.EnumArray(QueryStatic, []const u8).init(.{
+        .expired_qid = "Error: query handle (qid) is unknown or expired (qid handles are " ++
+            "session-local and bounded).\n" ++
+            "Next step: local r = query{from=\"files\", path=\".\"}; " ++
+            "query{continue=r.qid} -- or query{from=r.qid, to=\"callers\"}",
+        .mixed_batch = "Error: cannot mix SQL/Ymir and repo/AST items in one queries={} batch.\n" ++
+            "Next step: local a = query{from=\"runs\", limit=10}; " ++
+            "local b = query{from=\"symbols\", path=\"src\"} -- run separate query{} calls",
+        .virtual_table_batch = "Error: virtual tables do not support queries={} batching.\n" ++
+            "Next step: local d = query{from=\"diff\", base=\"main\"}; " ++
+            "query{from=d.qid, to=\"callers\"}",
+        .unknown_field = "Error: unknown query field.\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", where={name=\"main\"}, " ++
+            "select={\"path\",\"name\",\"line\"}, order=\"line\", limit=20} -- " ++
+            "see contract(\"query\")",
+        .invalid_order = "Error: invalid order field or syntax in query{}.\n" ++
+            "Next step: query{from=\"runs\", order=\"-created\", limit=10} -- " ++
+            "use \"field\", \"-field\", or \"field desc\"; see contract(\"query\")",
+        .unknown_entity = "Error: unknown query entity.\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")",
+        .unknown_operator = "Error: unknown query operator (valid: eq, ne, gt, lt, ge, le, " ++
+            "like, in, not_in, null, contains, icontains, prefix, suffix, between, any, not).\n" ++
+            "Next step: query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, " ++
+            "limit=10}",
+        .invalid_agg = "Error: invalid query aggregation (valid: count, sum, avg, min, max).\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", group=\"kind\", agg={n=\"count\"}}",
+        .unknown_format = "Error: unknown query format (valid: table, rows, map, values, " ++
+            "grouped, summary).\nNext step: query{from=\"files\", path=\"src\", " ++
+            "format=\"table\", limit=20}",
+        .missing_from = "Error: query{} requires from=\"...\" (or continue=r.qid / " ++
+            "recall=r.qid / queries={...}).\n" ++
+            "Next step: query{from=\"symbols\", path=\"src\", limit=20} -- see contract(\"query\")",
+        .invalid_ast = "Error: invalid AST query or unknown tree-sitter node kind.\n" ++
+            "Next step: query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+            "match=\"(function_declaration name: (identifier) @name)\"} -- or use " ++
+            "from=\"symbols\"; see contract(\"query\")",
+    });
+
+    /// Format templates for query{} error hints with runtime arguments.
+    pub const QUERY_EXPIRED_QID_FMT =
+        "Error: query handle '{s}' is unknown or expired (qid handles are " ++
+        "session-local and bounded).\n" ++
+        "Next step: local r = query{{from=\"files\", path=\".\"}}; " ++
+        "query{{continue=r.qid}} -- or query{{from=r.qid, to=\"callers\"}}";
+    pub const QUERY_UNKNOWN_FIELD_USE_FMT =
+        "Error: unknown query field '{s}' (use '{s}').\n" ++
+        "Next step: {s} -- see contract(\"query\")";
+    pub const QUERY_UNKNOWN_FIELD_CLOSEST_FMT =
+        "Error: unknown query field '{s}' (closest: '{s}').\n" ++
+        "Next step: {s} -- see contract(\"query\")";
+    pub const QUERY_UNKNOWN_FIELD_NAME_FMT =
+        "Error: unknown query field '{s}'.\n" ++
+        "Next step: query{{from=\"symbols\", path=\"src\", where={{name=\"main\"}}, " ++
+        "select={{\"path\",\"name\",\"line\"}}, order=\"line\", limit=20}} -- " ++
+        "see contract(\"query\")";
+    pub const QUERY_UNKNOWN_COLUMN_FMT =
+        "Error: unknown column '{s}' on '{s}'.\n" ++
+        "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+        "columns, or call contract(\"query\")";
+    pub const QUERY_UNKNOWN_SELECTED_COLUMNS_FMT =
+        "Error: selected columns are unknown on '{s}'.\n" ++
+        "Next step: query{{from=\"{s}\", limit=5}} -- omit select to inspect " ++
+        "columns, or call contract(\"query\")";
+    pub const QUERY_UNKNOWN_ENTITY_CLOSEST_FMT =
+        "Error: unknown query entity '{s}' (closest: '{s}').\n" ++
+        "Next step: {s} -- see contract(\"query\")";
+    pub const QUERY_UNKNOWN_ENTITY_NAME_FMT =
+        "Error: unknown query entity '{s}'.\n" ++
+        "Next step: query{{from=\"symbols\", path=\"src\", limit=20}} -- valid: " ++
+        "files/symbols/refs/calls/ast, json/zon/toml/sections, callers/imports, " ++
+        "commits/diff/blame/git_churn, logs/procs/diagnostics, runs/plans/steps; " ++
+        "see contract(\"query\")";
+    pub const QUERY_UNKNOWN_OP_CLOSEST_FMT =
+        "Error: unknown query operator '{s}' (closest: '{s}').\n" ++
+        "Next step: {s} -- see contract(\"query\")";
+    pub const QUERY_UNKNOWN_OP_NAME_FMT =
+        "Error: unknown query operator '{s}' (valid: eq, ne, gt, lt, ge, le, like, " ++
+        "in, not_in, null, contains, icontains, prefix, suffix, between, any, " ++
+        "not).\n" ++
+        "Next step: query{{from=\"runs\", where={{state={{[\"in\"]={{\"running\"," ++
+        "\"failed\"}}}}}}, limit=10}}";
+    pub const QUERY_FALLBACK_FMT =
+        "Error: {s}\nNext step: query{{from=\"files\", path=\"src\", limit=20}} -- " ++
+        "see contract(\"query\")";
+
+    /// Example call shapes for query{} fields.
+    pub const QueryFieldExample = enum {
+        from,
+        where,
+        select,
+        order,
+        path,
+        limit,
+        @"continue",
+        group,
+        format,
+        to,
+        default,
+    };
+
+    pub const QUERY_FIELD_EXAMPLE = std.enums.EnumArray(QueryFieldExample, []const u8).init(.{
+        .from = "query{from=\"symbols\", path=\"src\", limit=20}",
+        .where = "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+        .select = "query{from=\"symbols\", path=\"src\", " ++
+            "select={\"path\",\"name\",\"line\"}, limit=20}",
+        .order = "query{from=\"runs\", order=\"-created\", limit=10}",
+        .path = "query{from=\"files\", path=\"src\", glob=\"*.zig\", limit=20}",
+        .limit = "query{from=\"files\", path=\"src\", limit=20, offset=0}",
+        .@"continue" = "local r = query{from=\"files\", path=\"src\"}; " ++
+            "query{continue=r.qid}",
+        .group = "query{from=\"symbols\", path=\"src\", group=\"kind\", " ++
+            "agg={n=\"count\"}}",
+        .format = "query{from=\"files\", path=\"src\", format=\"table\", limit=20}",
+        .to = "local s = query{from=\"symbols\", path=\"src\"}; " ++
+            "query{from=s.qid, to=\"callers\"}",
+        .default = "query{from=\"symbols\", path=\"src\", limit=20}",
+    });
+
+    /// Example call templates/literals for query{} entity groups.
+    pub const QUERY_ENTITY_REPO_FMT = "query{{from=\"{s}\", path=\"src\", limit=20}}";
+    pub const QUERY_ENTITY_AST =
+        "query{from=\"ast\", path=\"src\", lang=\"zig\", " ++
+        "match=\"(function_declaration name: (identifier) @name)\"}";
+    pub const QUERY_ENTITY_FILE_FMT = "query{{from=\"{s}\", path=\"config\", limit=20}}";
+    pub const QUERY_ENTITY_GIT_WINDOW_FMT = "query{{from=\"{s}\", window=50, limit=10}}";
+    pub const QUERY_ENTITY_GIT_PATH_FMT = "query{{from=\"{s}\", path=\"src/main.zig\"}}";
+    pub const QUERY_ENTITY_GIT_SYMBOL_HISTORY =
+        "query{from=\"symbol_history\", path=\"src/main.zig\", " ++
+        "symbol=\"main\"}";
+    pub const QUERY_ENTITY_PLAIN_FMT = "query{{from=\"{s}\", limit=20}}";
+    pub const QUERY_ENTITY_OBS_LOGS = "query{from=\"logs\", path=\"run.log\", tail=100}";
+
+    /// Example call shapes for query{} operators.
+    pub const QueryOpExample = enum {
+        in,
+        not_in,
+        ne,
+        ge,
+        le,
+        gt,
+        lt,
+        like,
+        contains,
+        icontains,
+        prefix,
+        suffix,
+        between,
+        null,
+        eq,
+    };
+
+    pub const QUERY_OP_EXAMPLE = std.enums.EnumArray(QueryOpExample, []const u8).init(.{
+        .in = "query{from=\"runs\", where={state={[\"in\"]={\"running\",\"failed\"}}}, limit=10}",
+        .not_in = "query{from=\"runs\", where={state={not_in={\"done\"}}}, limit=10}",
+        .ne = "query{from=\"runs\", where={state={ne=\"done\"}}, limit=10}",
+        .ge = "query{from=\"files\", path=\"src\", where={lines={ge=100}}, limit=20}",
+        .le = "query{from=\"files\", path=\"src\", where={lines={le=200}}, limit=20}",
+        .gt = "query{from=\"files\", path=\"src\", where={lines={gt=50}}, limit=20}",
+        .lt = "query{from=\"files\", path=\"src\", where={lines={lt=50}}, limit=20}",
+        .like = "query{from=\"files\", path=\"src\", where={path={like=\"%.zig\"}}, limit=20}",
+        .contains = "query{from=\"refs\", path=\"src\", " ++
+            "where={text={contains=\"send\"}}, limit=20}",
+        .icontains = "query{from=\"refs\", path=\"src\", " ++
+            "where={text={icontains=\"error\"}}, limit=20}",
+        .prefix = "query{from=\"symbols\", path=\"src\", " ++
+            "where={name={prefix=\"parse_\"}}, limit=20}",
+        .suffix = "query{from=\"files\", path=\"src\", " ++
+            "where={path={suffix=\"_test.zig\"}}, limit=20}",
+        .between = "query{from=\"files\", path=\"src\", " ++
+            "where={lines={between={10,100}}}, limit=20}",
+        .null = "query{from=\"runs\", where={error={[\"null\"]=false}}, limit=10}",
+        .eq = "query{from=\"runs\", where={state=\"failed\"}, limit=10}",
+    });
+};
+
+pub const shell = struct {
+    pub const GitRead = enum { status, diff, log, show, blame };
+
+    pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
+        .status = "hint: query{from=\"status\"} gives repo status without run{}",
+        .diff = "hint: query{from=\"diff\", base=\"HEAD\"} (or from=\"hunks\") " ++
+            "gives diffs without run{}",
+        .log = "hint: query{from=\"commits\", limit=20} gives commit history without run{}",
+        .show = "hint: query{from=\"commits\", rev=...} or git{show=\"REV:PATH\"} " ++
+            "reads commits without run{}",
+        .blame = "hint: query{from=\"blame\", path=...} gives blame with enclosing symbols " ++
+            "without run{}",
+    });
+
+    /// A shell wrapper a native call or helper covers without run{}.
+    pub const NativeRead = enum { find, grep, json, stat, disk };
+
+    pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
+        .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without run{}",
+        .grep = "hint: query{from=\"refs\", path=..., where={text={contains=...}}} " ++
+            "searches without run{}",
+        .json = "hint: query{from=\"json\", path=...} queries JSON without run{}",
+        .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
+        .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
+    });
+
+    pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
+
+    pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
+        .none = "",
+        .log_file = "hint: no log file needed: local r=run({cmd=...},{structured=true}) " ++
+            "gives r.exit, r.tail and r.spill (the whole output when cut: for l in " ++
+            "lines(r.spill) do ... end); a chain that stops at the first failure: " ++
+            "steps{{name, command}, ...}",
+        .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is " ++
+            "above it: run({cmd=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
+            "lines) and r.spill (the whole output when cut)",
+        .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit " ++
+            "with run(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
+            "that failed",
+    });
+
+    pub const RunnerKind = enum { tests, headless };
+
+    pub const RUNNER_HEAD = std.enums.EnumArray(RunnerKind, []const u8).init(.{
+        .tests = "hint: this is the project's tests runner: tests{",
+        .headless = "hint: this is the project's headless runner: headless{",
+    });
+
+    pub const RUNNER_ITEMS_FIELD = std.enums.EnumArray(RunnerKind, []const u8).init(.{
+        .tests = "packages={",
+        .headless = "scripts={",
+    });
+
+    pub const RUNNER_TAIL =
+        "} runs it and returns the failures as data (name, path, line, message) with its exit";
+
+    /// Format templates for shell-to-native read/grep navigation hints.
+    pub const NAV_SED_FMT = "hint: read{{path={f}, offset={d}, limit={d}}}";
+    pub const NAV_CAT_FMT = "hint: read{{path={f}}}";
+    pub const NAV_HEAD_FMT = "hint: read{{path={f}, limit={d}}}";
+    pub const NAV_TAIL_FMT = "hint: read{{path={f}, offset=N, limit={d}}}";
+    pub const NAV_GREP_FMT =
+        "hint: query{{from=\"refs\", path={f}, glob={f}, " ++
+        "where={{text={{contains=...}}}}}} finds the same without run{{}}";
+
+    /// Static copy-paste Lua snippets for blocked inline Python commands.
+    pub const InlinePython = enum { json, regex, lines, generic };
+
+    pub const INLINE_PYTHON_TEXT = std.enums.EnumArray(InlinePython, []const u8).init(.{
+        .json = "use Lua instead of inline Python: " ++
+            "local data = read{path=\"file.json\", json=true}.data; text(data)",
+        .regex = "use Lua instead of inline Python: " ++
+            "local s = read{path=\"file\", whole=true}.content; " ++
+            "text(re.gsub(s, [=[pattern]=], \"replacement\"))",
+        .lines = "use Lua instead of inline Python: " ++
+            "for line in string.lines(read{path=\"file\", whole=true}.content) do " ++
+            "text(line) end",
+        .generic = "use Lua instead of inline Python: " ++
+            "local data = read{path=\"file.json\", json=true}.data or " ++
+            "for line in string.lines(read{path=\"file\", whole=true}.content) do ... end",
+    });
+
+    /// Format templates for blocked inline jq, sed, and awk commands.
+    pub const INLINE_JQ_FMT =
+        "use Lua instead of jq: text(query{{from=\"json\", path={f}}})";
+    pub const INLINE_SED_RANGE_FMT =
+        "use Lua instead of sed: " ++
+        "text(read{{path={f}, offset={d}, limit={d}}})";
+    pub const INLINE_SED_SUB_FMT =
+        "use Lua instead of sed: " ++
+        "local s = read{{path={f}, whole=true}}.content; " ++
+        "text(re.gsub(s, [=[old]=], \"new\"))";
+    pub const INLINE_SED_DEFAULT_FMT =
+        "use Lua instead of sed: text(read{{path={f}, offset=1, limit=50}})";
+    pub const INLINE_AWK_FMT =
+        "use Lua instead of awk: " ++
+        "for line in string.lines(read{{path={f}, whole=true}}.content) do text(line) end";
+};
+
+pub const root_bash = struct {
+    /// Explanation line before the suggested root path tool call.
+    pub const INTRO = guides.TEXT.get(.root);
+};
+
+pub const lessons = struct {
+    /// Compact lesson hint line without a fix preview.
+    pub const LINE_NO_FIX_FMT = "lesson {d} ({s}): {s} · lessons{{id={d}}}";
+    /// Compact lesson hint line with a fix preview.
+    pub const LINE_WITH_FIX_FMT = "lesson {d} ({s}): {s} — {s} · lessons{{id={d}}}";
+};
+
+pub const scout_missing = struct {
+    /// Base error line when scout receives a missing or symlink path.
+    pub const PREFIX = "scout needs an existing non-symlink file or directory";
+    /// Suffix when the nearest existing ancestor directory has close-matching names.
+    pub const NEAREST_CLOSE_FMT = "\nNearest folder that exists: {s}. Close names there: {s}.";
+    /// Suffix when the nearest existing ancestor directory has no visible entries.
+    pub const NEAREST_EMPTY_FMT = "\nNearest folder that exists: {s}.";
+    /// Suffix when the nearest existing ancestor directory has too many entries to list.
+    pub const NEAREST_MANY_FMT =
+        "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).";
+    /// Suffix when the nearest existing ancestor directory lists all visible entries.
+    pub const NEAREST_LIST_FMT = "\nNearest folder that exists: {s}. It has: {s}.";
+};

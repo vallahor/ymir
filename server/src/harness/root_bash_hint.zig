@@ -2,6 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const prompts = @import("../prompts/hints.zig").root_bash;
 
 /// Resolve one dequoted path word against live roots, without evaluating shell text.
 /// A leading active shell expansion is passed through as written. Match its exact provenance
@@ -12,9 +13,7 @@ pub const Scope = struct {
     resolve: *const fn (*const anyopaque, Allocator, []const u8) Allocator.Error![]const u8,
 };
 
-const ROOT_TEXT = "If the shell command failed or you look into this library folder again: " ++
-    "this call does the same by its root path NAME:REL and needs no shell or absolute path. " ++
-    "It only reads.";
+const ROOT_TEXT = prompts.INTRO;
 const COMMAND_BYTES_MAX = 8 * 1024;
 const WORDS_MAX = 128;
 
@@ -501,7 +500,8 @@ fn render(arena: Allocator, scope: Scope, path: []const u8, form: Form) Allocato
 }
 
 fn write_form(writer: *Writer, root: []const u8, form: Form) Writer.Error!void {
-    try writer.writeAll(ROOT_TEXT ++ "\ntext(");
+    try writer.writeAll(ROOT_TEXT);
+    try writer.writeAll("\ntext(");
     switch (form) {
         .grep => |search| try writer.print("grep{{pattern=[=[{s}]=], ", .{search.pattern}),
         .find, .ls => try writer.writeAll("grep{"),
