@@ -202,7 +202,11 @@ fn regex_call(
     call.run(scratch, req, &res, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return .{
-            .err = try std.mem.concat(scratch, u8, &.{ prefix, call.describe(e, diagnostics) }),
+            .err = try std.mem.concat(
+                scratch,
+                u8,
+                &.{ prefix, try call.describe_with_pattern(scratch, e, diagnostics, pattern) },
+            ),
             .at_caller = true,
         },
     };

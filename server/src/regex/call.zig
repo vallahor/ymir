@@ -94,6 +94,47 @@ pub const LOOKAROUND_HELP = "match the neighbour too and put it back from a grou
     "(?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> " ++
     "([^A-Za-z])x with %1y (or \\bx when a word edge is enough)";
 
+/// The maximum raw bytes of a failing pattern included in a formatted error message.
+pub const PATTERN_SNIPPET_MAX: usize = 80;
+
+fn includes_pattern(err: Error) bool {
+    return switch (err) {
+        error.BadRegex,
+        error.Lookaround,
+        error.PosixClass,
+        error.NestTooDeep,
+        error.ProgramTooBig,
+        error.PatternTooLong,
+        => true,
+        else => false,
+    };
+}
+
+fn bounded_pattern(pattern: []const u8) []const u8 {
+    if (pattern.len <= PATTERN_SNIPPET_MAX) return pattern;
+    var end: usize = PATTERN_SNIPPET_MAX;
+    while (end > 0 and (pattern[end] & 0xC0) == 0x80) end -= 1;
+    return pattern[0..end];
+}
+
+/// Formats `describe(err, diagnostics)` with a bounded quoted snippet of `pattern` for regex
+/// compile/syntax failures so dynamic `re.*` callers see the offending pattern string.
+pub fn describe_with_pattern(
+    arena: Allocator,
+    err: Error,
+    diagnostics: Diagnostics,
+    pattern: []const u8,
+) Allocator.Error![]const u8 {
+    const base = describe(err, diagnostics);
+    if (!includes_pattern(err)) return base;
+    const snippet = bounded_pattern(pattern);
+    const ellipsis = if (snippet.len < pattern.len) "..." else "";
+    return arena.print("\"{f}{s}\": {s}", .{
+        std.zig.fmtString(snippet),
+        ellipsis,
+        base,
+    });
+}
 /// The script's text of a failed call.
 pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
     return switch (err) {
@@ -709,4 +750,47 @@ test "a gsub past one batch runs in two passes" {
     );
     try testing.expectEqual(s.len, res.count);
     try testing.expectEqual(2 * s.len, res.out.len);
+}
+
+test "describe_with_pattern includes bounded pattern snippet on bad regex errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Short dynamic bad regex prints the full quoted pattern before the syntax text.
+    const short = try describe_with_pattern(
+        arena,
+        error.BadRegex,
+        .{},
+        "^\\s*foo(bar :: proc",
+    );
+    try testing.expect(std.mem.startsWith(u8, short, "\"^\\\\s*foo(bar :: proc\": bad regex: "));
+
+    // Long pattern is bounded to PATTERN_SNIPPET_MAX bytes with trailing ellipsis.
+    var long_pat: [101]u8 = undefined;
+    long_pat[0] = '(';
+    @memset(long_pat[1..], 'a');
+    const long_msg = try describe_with_pattern(arena, error.BadRegex, .{}, &long_pat);
+    const suffix = "...\": bad regex: ";
+    var expected_prefix: [1 + PATTERN_SNIPPET_MAX + suffix.len]u8 = undefined;
+    expected_prefix[0] = '"';
+    expected_prefix[1] = '(';
+    @memset(expected_prefix[2 .. 1 + PATTERN_SNIPPET_MAX], 'a');
+    @memcpy(expected_prefix[1 + PATTERN_SNIPPET_MAX ..], suffix);
+    try testing.expect(std.mem.startsWith(u8, long_msg, &expected_prefix));
+
+    // UTF-8 multi-byte boundary does not split a codepoint at PATTERN_SNIPPET_MAX.
+    var utf8_pat: [PATTERN_SNIPPET_MAX + 5]u8 = undefined;
+    utf8_pat[0] = '(';
+    @memset(utf8_pat[1 .. PATTERN_SNIPPET_MAX - 1], 'a');
+    @memcpy(utf8_pat[PATTERN_SNIPPET_MAX - 1 .. PATTERN_SNIPPET_MAX + 1], "é");
+    @memcpy(utf8_pat[PATTERN_SNIPPET_MAX + 1 ..], "tail");
+    const utf8_msg = try describe_with_pattern(arena, error.BadRegex, .{}, &utf8_pat);
+    var utf8_prefix: [PATTERN_SNIPPET_MAX + suffix.len]u8 = undefined;
+    utf8_prefix[0] = '"';
+    utf8_prefix[1] = '(';
+    @memset(utf8_prefix[2..PATTERN_SNIPPET_MAX], 'a');
+    @memcpy(utf8_prefix[PATTERN_SNIPPET_MAX..], suffix);
+    try testing.expect(std.mem.startsWith(u8, utf8_msg, &utf8_prefix));
+    try testing.expect(std.mem.startsWith(u8, utf8_msg, &utf8_prefix));
 }

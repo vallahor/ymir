@@ -3985,11 +3985,13 @@ test "prompt variant: exact_anchor changes only the old sentence" {
 test "prompt variant: scout_at_search changes only the search line" {
     try expect_prompt_variant(
         "\"scout_at_search\"",
-        "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, " ++
-            "expand?, body?} -> {rows,paths,qid,text}",
-        "  Search (a count, a file list, or a pattern in a known file; an unknown place " ++
-            "goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, literal?, " ++
-            "limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
+        "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
+            "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, " ++
+            "context?, expand?, body?} -> {rows,paths,qid,total,text}",
+        "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
+            "place goes to query{}): grep{pattern?|patterns?, path?, glob?, ext?, " ++
+            "regex?, literal?, case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, " ++
+            "limit?, depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
     );
 }
 

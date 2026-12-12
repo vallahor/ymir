@@ -897,7 +897,9 @@ test "subagent shared decode enforces role, kind (subagent-only), of (reviewer),
     // Reviewer without of= -> refused with typed missing_field
     switch (try decode_start(arena, .reviewer, null, "{\"task\":\"check\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.review: of is required: of=\"<run id>\". " ++
+            "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
+                "To review main-checkout changes without a child, use " ++
+                "subagent.investigate{task=...}. " ++
                 "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),
@@ -1042,7 +1044,9 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     // review and eval inline=true still require of=.
     switch (try decode_start(arena, .reviewer, .review, "{\"inline\":true}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.review: of is required: of=\"<run id>\". " ++
+            "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
+                "To review main-checkout changes without a child, use " ++
+                "subagent.investigate{task=...}. " ++
                 "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),
@@ -1201,7 +1205,9 @@ test "S7 C8: decode_start enforces every InputRefusal value and preserves legiti
     // 2. missing_field (of on review/eval, name on specialist).
     switch (try decode_start(arena, .reviewer, .review, "{\"task\":\"check\"}")) {
         .refused => |msg| try testing.expectEqualStrings(
-            "subagent.review: of is required: of=\"<run id>\". " ++
+            "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
+                "To review main-checkout changes without a child, use " ++
+                "subagent.investigate{task=...}. " ++
                 "Form: subagent.review{task, of, query|query_skip}.",
             msg,
         ),

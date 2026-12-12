@@ -70,7 +70,7 @@ const Refuses = enum { plan, read, edit };
 /// The field names shown on a `read{}` field refusal (unified + catalog fields, primary first).
 pub const READ_FIELDS_TEXT =
     "path, lines, whole, paths, qid, json, jsonl, tail, match, match_regex, max_bytes, " ++
-    "region, symbol, symbols, outline, kinds, body, skeleton, callees, callers, full, " ++
+    "region, symbol, symbols, outline, kinds, body, skeleton, callees, callers, " ++
     "offset, limit";
 
 /// The field names shown on an `edit{}` field refusal (positional + multi-file fields).
@@ -109,16 +109,19 @@ const Unlisted = enum {
 /// Unambiguous safe aliases accepted on file tools when the canonical field is absent.
 const FieldAlias = enum {
     file,
+    full,
 
     fn canonical(alias: FieldAlias) []const u8 {
         return switch (alias) {
             .file => "path",
+            .full => "whole",
         };
     }
 };
 
 const FIELD_ALIASES = std.StaticStringMap(FieldAlias).initComptime(.{
     .{ "file", .file },
+    .{ "full", .full },
 });
 
 /// The call options every tool takes besides its schema fields.
@@ -685,4 +688,14 @@ test "typo_of: a swap, one edit, and no near field" {
     try std.testing.expectEqualStrings("", typo_of("tx", &valid, &.{}, true));
     try std.testing.expectEqualStrings("text", typo_of("tex", &valid, &.{}, true));
     try std.testing.expectEqualStrings("", typo_of("tsxx", &valid, &.{}, true));
+}
+
+test "tool_fields: READ_FIELDS_TEXT omits phantom full and typo_of maps full to whole" {
+    try std.testing.expect(std.mem.find(u8, READ_FIELDS_TEXT, "full") == null);
+    try std.testing.expect(std.mem.find(u8, READ_FIELDS_TEXT, "whole") != null);
+    const unified = [_][]const u8{ "path", "paths", "whole", "lines" };
+    try std.testing.expectEqualStrings("whole", typo_of("full", &unified, &.{}, true));
+    // When full is valid (legacy catalog read), typo_of does not rewrite it.
+    const legacy = [_][]const u8{ "path", "full", "whole" };
+    try std.testing.expectEqualStrings("", typo_of("full", &legacy, &.{}, true));
 }

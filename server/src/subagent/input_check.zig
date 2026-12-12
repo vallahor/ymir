@@ -387,10 +387,18 @@ pub fn validate_json(
 pub fn refusal_text(gpa: Allocator, detail: RefusalDetail) Allocator.Error![]u8 {
     const body = switch (detail.refusal) {
         .unknown_field => try gpa.print("unknown field {s}.", .{detail.field}),
-        .missing_field => try gpa.print(
-            "{s} is required: {s}={s}.",
-            .{ detail.field, detail.field, detail.allowed },
-        ),
+        .missing_field => switch (detail.verb) {
+            .review => try gpa.dupe(
+                u8,
+                "of is required: of=\"<child_id>\" reviews a finished child run. " ++
+                    "To review main-checkout changes without a child, use " ++
+                    "subagent.investigate{task=...}.",
+            ),
+            else => try gpa.print(
+                "{s} is required: {s}={s}.",
+                .{ detail.field, detail.field, detail.allowed },
+            ),
+        },
         .wrong_type => try gpa.print("{s} must be {s}.", .{ detail.field, detail.allowed }),
         .bad_enum => try gpa.print(
             "{s}={s} is not valid; allowed: {s}.",
@@ -521,9 +529,16 @@ test "input_check: refusal_text gives one exact text per refusal" {
         .{ .refusal = .unknown_field, .verb = .code, .field = "role" },
     );
     try expect_text(
-        "subagent.review: of is required: of=\"<run id>\". " ++
+        "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
+            "To review main-checkout changes without a child, use " ++
+            "subagent.investigate{task=...}. " ++
             "Form: subagent.review{task, of, query|query_skip}.",
         .{ .refusal = .missing_field, .verb = .review, .field = "of", .allowed = "\"<run id>\"" },
+    );
+    try expect_text(
+        "subagent.eval: of is required: of=\"<run id>\". " ++
+            "Form: subagent.eval{task, of, query|query_skip}.",
+        .{ .refusal = .missing_field, .verb = .eval, .field = "of", .allowed = "\"<run id>\"" },
     );
     try expect_text(
         "subagent.fix: inline must be a boolean. " ++

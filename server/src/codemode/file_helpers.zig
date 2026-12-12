@@ -437,7 +437,9 @@ pub fn replace_text_classified(
                 -1,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => |e| return .{ .err = regex_call.describe(e, .{}) },
+                else => |e| return .{
+                    .err = try regex_call.describe_with_pattern(arena, e, .{}, pattern),
+                },
             };
         } else literal_matches(arena, s, pattern, &ints) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -472,7 +474,9 @@ pub fn replace_text_classified(
             &diagnostics,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |e| return .{ .err = regex_call.describe(e, diagnostics) },
+            else => |e| return .{
+                .err = try regex_call.describe_with_pattern(arena, e, diagnostics, pattern),
+            },
         };
         groups = res.groups;
         out.count = @intCast(res.count);
@@ -509,7 +513,9 @@ fn line_matches(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.
         -1,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |e| return .{ .err = regex_call.describe(e, .{}) },
+        else => |e| return .{
+            .err = try regex_call.describe_with_pattern(arena, e, .{}, pattern),
+        },
     };
     return .{ .ints = ints.items, .per = 2 * groups };
 }

@@ -518,7 +518,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "tail?:integer|boolean, match?:string, match_regex?:boolean, max_bytes?:integer, " ++
         "region?:integer|{line:integer, context?:integer}, symbol?:string, " ++
         "symbols?:string[], outline?:boolean, kinds?:string[], body?:boolean, " ++
-        "skeleton?:boolean, callees?:boolean, callers?:boolean, full?:boolean, " ++
+        "skeleton?:boolean, callees?:boolean, callers?:boolean, " ++
         "paths?:string[]|qid, qid?:string} -> text (plain read; {structured=true} -> " ++
         "{path, first, last, total, lines} | {path, items}) or text-printable table " ++
         "{mode, entries, paths, content?, lines?, data?, json?, rows?, truncated, text} " ++
@@ -855,7 +855,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "path",      "paths",    "qid",     "offset",  "limit",   "whole",
                 "lines",     "json",     "jsonl",   "tail",    "match",   "match_regex",
                 "max_bytes", "region",   "symbol",  "symbols", "outline", "kinds",
-                "body",      "skeleton", "callees", "callers", "full",
+                "body",      "skeleton", "callees", "callers",
             },
             .required = &.{},
         },
@@ -1410,7 +1410,10 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\[
         \\    {"mode":"data","optional":["groups","qid","total","truncated"],"required":["rows","paths","mode","text"],"shape":"table","when":"default (without context, expand, or body)"},
         \\    {"mode":"text","shape":"string","when":"with context, expand, or body"},
-        \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],"required":["path","line","text"]},"mode":"lines","optional":["total","paths","note"],"required":["items","truncated"],"shape":"table","when":"structured=true"},
+        \\    {"item":{"optional":["col","symbol","kind","last","def","before","after"],
+        \\      "required":["path","line","text"]},"mode":"lines",
+        \\      "optional":["total","paths","note"],"required":["items","rows","truncated"],
+        \\      "shape":"table","when":"structured=true"},
         \\    {"item":{"optional":["line","label","signature","parent","depth","path","text"],"required":["name","kind","first","last"]},"mode":"bodies","optional":["more","outside","note"],"required":["items"],"shape":"table","when":"structured=true with body=true"}
         \\]
     },

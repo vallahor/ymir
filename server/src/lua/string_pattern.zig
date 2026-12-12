@@ -113,7 +113,10 @@ fn re_call(
     var diagnostics: call.Diagnostics = .{};
     call.run(ev.arena, req, &res, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |e| return eval.throw(ev, call.describe(e, diagnostics)),
+        else => |e| return eval.throw(
+            ev,
+            try call.describe_with_pattern(ev.arena, e, diagnostics, p),
+        ),
     };
     if (op == 's' or op == 'l') {
         const out = try ev.arena.alloc(Value, 3);

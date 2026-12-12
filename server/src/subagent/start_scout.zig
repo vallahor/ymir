@@ -23,6 +23,9 @@ const RECIPE_BYTES_MIN = 2048;
 const NAME_CHECKS_MAX = 64;
 const StartError = Allocator.Error || std.Io.Writer.Error;
 const Packet = union(enum) { clone: Store.Record, recipe: Value };
+const BAD_QUERY_HANDOFF =
+    "a query handoff takes query={{clone=\"<qid>\"}} " ++
+    "(omit query= when target paths are named in task)";
 
 pub const Context = struct {
     scout: *tool.Scout,
@@ -73,9 +76,9 @@ pub fn prepare_with(
         switch (qv) {
             .object => {
                 const clone_val = qv.object.get("clone") orelse
-                    return refusal("a query handoff takes query={{clone=\"<qid>\"}}");
+                    return refusal(BAD_QUERY_HANDOFF);
                 if (clone_val != .string or clone_val.string.len == 0 or qv.object.count() != 1) {
-                    return refusal("a query handoff takes query={{clone=\"<qid>\"}}");
+                    return refusal(BAD_QUERY_HANDOFF);
                 }
                 try combined_items.append(arena, qv);
                 has_query_clones = true;
@@ -84,17 +87,17 @@ pub fn prepare_with(
                 if (arr.items.len == 0 or arr.items.len > ITEMS_MAX) {
                     return refusal("query must contain 1..4 clone objects");
                 }
-                const bad_q = "a query handoff takes query={{clone=\"<qid>\"}}";
                 for (arr.items) |it| {
-                    if (it != .object) return refusal(bad_q);
-                    const clone_val = it.object.get("clone") orelse return refusal(bad_q);
+                    if (it != .object) return refusal(BAD_QUERY_HANDOFF);
+                    const clone_val = it.object.get("clone") orelse
+                        return refusal(BAD_QUERY_HANDOFF);
                     const bad_clone = clone_val != .string or clone_val.string.len == 0;
-                    if (bad_clone or it.object.count() != 1) return refusal(bad_q);
+                    if (bad_clone or it.object.count() != 1) return refusal(BAD_QUERY_HANDOFF);
                     try combined_items.append(arena, it);
                 }
                 has_query_clones = true;
             },
-            else => return refusal("a query handoff takes query={{clone=\"<qid>\"}}"),
+            else => return refusal(BAD_QUERY_HANDOFF),
         }
     }
 
@@ -1977,4 +1980,21 @@ test "start_scout: missing recipe path points to parent checkout or drops" {
         const link_frame = try receive_bounded(arena, receiver_ctx, link_seed.text, "", 0);
         try testing.expectEqualStrings("", link_frame);
     }
+}
+
+test "start_scout: non-clone query handoff tells caller to omit query= when paths are in task" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "[{\"paths\":[\"server/src/main.zig\"]}]",
+        .{},
+    );
+    const res = try prepare_with(arena, null, null, null, "inspect server/src/main.zig", .{
+        .query = bad,
+    });
+    try std.testing.expect(res.failed);
+    try std.testing.expectEqualStrings(BAD_QUERY_HANDOFF, res.text);
 }
