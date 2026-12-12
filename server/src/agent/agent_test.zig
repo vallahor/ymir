@@ -12952,6 +12952,7 @@ test "agent core: resumed sessions emit distinct usage_ledger rows and preserve 
 const RouteStubTools = struct {
     reply_text: []const u8 = "ok",
     reply_error: bool = false,
+    schemas: []const types.ToolSchema = &SCHEMAS,
 
     const SCHEMAS = [_]types.ToolSchema{
         .{ .name = "edit", .description = "edit", .schema = "{}" },
@@ -12963,6 +12964,10 @@ const RouteStubTools = struct {
         .{ .name = "subagent.cleanup", .description = "cleanup", .schema = "{}" },
     };
 
+    const CODEMODE_SCHEMAS = [_]types.ToolSchema{
+        .{ .name = "codemode", .description = "codemode", .schema = "{}" },
+    };
+
     fn tools(self: *RouteStubTools) tools_module.Tools {
         return .{ .context = self, .vtable = &.{
             .schemas = schemas_fn,
@@ -12971,8 +12976,9 @@ const RouteStubTools = struct {
         } };
     }
 
-    fn schemas_fn(_: *anyopaque) []const types.ToolSchema {
-        return &SCHEMAS;
+    fn schemas_fn(context: *anyopaque) []const types.ToolSchema {
+        const self: *RouteStubTools = @ptrCast(@alignCast(context));
+        return self.schemas;
     }
 
     fn run_fn(
@@ -13485,4 +13491,237 @@ test "guide: live route_cleanup, route_result, route_refused, and route_children
         "[ymir guide] Your subagents w_still_live still run; their ends come as mail. " ++
             "Next: subagent.wait{ids={\"w_still_live\"}};",
     ) != null);
+}
+
+test "guide: codemode Lua chunk prefix drives live route_result and route_children" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const subagent_db = @import("../subagent/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: FakeClock = .{ .wall = 30_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_cm", .session = "s_cm", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+
+    var cm_call: std.Io.Writer.Allocating = .init(gpa);
+    defer cm_call.deinit();
+    try fake.write_script(&cm_call.writer, .{
+        .tool_name = "codemode",
+        .tool_args = "{\"code\":\"done{status=\\\"pass\\\"}\"}",
+    }, false);
+
+    // 1. route_result from codemode [script error]\n[string "codemode"]:1: done{}: ...
+    var result_stub: RouteStubTools = .{
+        .schemas = &RouteStubTools.CODEMODE_SCHEMAS,
+        .reply_text = "[script error]\n[string \"codemode\"]:1: " ++
+            "done{}: missing required field: files, checks. " ++
+            "Form: done{status=\"pass\", summary=\"ok\", result={files={\"...\"}}, " ++
+            "checks={{cmd=\"...\", exit=0}}}.\n" ++
+            "hint: pass required fields\n" ++
+            ">    1 | done{status=\"pass\", summary=\"ok\"}\n" ++
+            "summary: the script failed at line 1",
+        .reply_error = true,
+    };
+    const r_result = try run_one_route_batch(
+        cm_call.written(),
+        source.route_state(),
+        &result_stub,
+        gpa,
+    );
+    defer gpa.free(r_result);
+    try testing.expect(std.mem.find(
+        u8,
+        r_result,
+        "[ymir guide] The code result needs: files, checks. Form: done{status=\"pass\", " ++
+            "summary=..., checks={{cmd=..., exit=0}}, result={files={\"...\"}}}.",
+    ) != null);
+
+    // 2. route_children from codemode [script error]\n[string "codemode"]:1: done{}: ...
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_cm_live",
+        .parent = "sup:s_cm",
+        .kind = .code,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 20_000,
+        .started_ms = 20_100,
+    }, "s_cm", null);
+    var live_stub: RouteStubTools = .{
+        .schemas = &RouteStubTools.CODEMODE_SCHEMAS,
+        .reply_text = "[script error]\n[string \"codemode\"]:1: " ++
+            "done{}: w_cm_live still run. " ++
+            "subagent.wait{ids={...}} or subagent.cancel{id=...} first. " ++
+            "Form: done{status=\"pass\"}\n" ++
+            "hint: wait for children\n" ++
+            ">    1 | done{status=\"pass\"}\n" ++
+            "summary: the script failed at line 1",
+        .reply_error = true,
+    };
+    const r_children = try run_one_route_batch(
+        cm_call.written(),
+        source.route_state(),
+        &live_stub,
+        gpa,
+    );
+    defer gpa.free(r_children);
+    try testing.expect(std.mem.find(
+        u8,
+        r_children,
+        "[ymir guide] Your subagents w_cm_live still run; their ends come as mail. " ++
+            "Next: subagent.wait{ids={\"w_cm_live\"}};",
+    ) != null);
+}
+
+test "guide: route parsing strips chunk prefixes and excludes codemode trailers" {
+    const Coordination = @import("../runner/coordination.zig");
+    const RouteStateSource = @import("../runner/process.zig").RouteStateSource;
+    const Guide = @import("guide.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: FakeClock = .{ .wall = 30_000 };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_tr", .session = "s_tr", .cwd = root, .role = .main },
+        .register_bell = false,
+    });
+    defer coord.deinit();
+
+    var source: RouteStateSource = .{
+        .coordination = &coord,
+        .clock = clock.clock(),
+        .io = io,
+    };
+
+    const trailer =
+        "\nhint: check the call form\n" ++
+        ">    1 | bad_call()\n" ++
+        "summary: the script failed at line 1";
+
+    // Arbitrary quoted chunk name + deliver{} without nested result={...}: raw_form excludes
+    // trailing hint, excerpt, and summary lines.
+    const deliver_calls = [_]Guide.Call{.{
+        .name = "codemode",
+        .text = "[script error]\n[string \"workflow\"]:42: " ++
+            "deliver{}: pass needs at least one passing check. " ++
+            "Form: deliver{verb=\"code\", status=\"pass\", summary=\"ok\", " ++
+            "checks={{cmd=\"...\", exit=0}}}." ++ trailer,
+        .failed = true,
+    }};
+    const deliver_route = try source.snapshot(arena, &deliver_calls);
+    const deliver_issue = deliver_route.result_issue orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Guide.RouteResultCall.deliver, deliver_issue.call);
+    try testing.expectEqualStrings(
+        "verb=\"code\", status=\"pass\", summary=\"ok\", checks={{cmd=\"...\", exit=0}}",
+        deliver_issue.result_form,
+    );
+
+    // Malformed chunk prefixes stay unstripped and do not match done{}.
+    const bad_prefix_calls = [_]Guide.Call{
+        .{
+            .name = "codemode",
+            .text = "[script error]\n[string \"codemode\"]:abc: " ++
+                "done{}: missing required field: files. Form: done{status=\"pass\"}",
+            .failed = true,
+        },
+        .{
+            .name = "codemode",
+            .text = "[script error]\n[string \"unclosed\n\"]:1: " ++
+                "done{}: missing required field: files. Form: done{status=\"pass\"}",
+            .failed = true,
+        },
+    };
+    const bad_route = try source.snapshot(arena, &bad_prefix_calls);
+    try testing.expect(bad_route.result_issue == null);
+
+    // Refusal cases: all multiline branches exclude trailing codemode lines from reason and
+    // allowed_call.
+    const RefusalCase = struct {
+        text: []const u8,
+        kind: Guide.RouteRefusalKind,
+        reason: []const u8,
+        allowed_call: []const u8,
+    };
+    const cases = [_]RefusalCase{
+        .{
+            .text = "[script error]\n[string \"codemode\"]:1: " ++
+                "subagent.code: task must be non-empty. " ++
+                "Form: subagent.code{task, accept, query|query_skip}." ++ trailer,
+            .kind = .input,
+            .reason = "subagent.code: task must be non-empty",
+            .allowed_call = "subagent.code{task, accept, query|query_skip}",
+        },
+        .{
+            .text = "[script error]\n[string \"codemode\"]:1: " ++
+                "subagent.eval: yw_other is not in your session tree." ++ trailer,
+            .kind = .route,
+            .reason = "subagent.eval: yw_other is not in your session tree",
+            .allowed_call = "subagent.list{}",
+        },
+        .{
+            .text = "[script error]\n[string \"my chunk\"]:7: " ++
+                "start: not a reviewer call. reviewer uses: agent_read, done." ++ trailer,
+            .kind = .route,
+            .reason = "start: not a reviewer call. reviewer",
+            .allowed_call = "agent_read, done",
+        },
+        .{
+            .text = "[script error]\n[string \"codemode\"]:1: " ++
+                "start_subagent{} is removed. Use subagent.code{task=...}." ++ trailer,
+            .kind = .route,
+            .reason = "start_subagent{} is removed",
+            .allowed_call = "Use subagent.code{task=...}",
+        },
+        .{
+            .text = "[script error]\n[string \"codemode\"]:1: " ++
+                "workflow: the dry run failed, so nothing started: workflow:2: boom" ++ trailer,
+            .kind = .route,
+            .reason = "workflow: the dry run failed, so nothing started: workflow:2: boom",
+            .allowed_call = "workflow.start{...} or workflow.run{...}",
+        },
+    };
+    for (cases) |c| {
+        const calls = [_]Guide.Call{.{ .name = "codemode", .text = c.text, .failed = true }};
+        const route = try source.snapshot(arena, &calls);
+        const ref = route.refusal orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c.kind, ref.kind);
+        try testing.expectEqualStrings(c.reason, ref.reason);
+        try testing.expectEqualStrings(c.allowed_call, ref.allowed_call);
+    }
 }
