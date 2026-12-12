@@ -470,8 +470,85 @@ fn path_for_name(
     });
 }
 
-/// The error for `fault`: it names the valid columns, and its Next step is `obj` with the
-/// column replaced by a close name, read from `path` when it is `name`, or removed.
+/// Suffixes of `<col>_<op>` in `where` that map directly to `where={<col>={<op>=val}}`.
+/// Longest suffixes come first so `path_starts_with` splits into `path` + `starts_with`.
+const WHERE_OP_SUFFIXES = [_][]const u8{
+    "starts_with",
+    "ends_with",
+    "icontains",
+    "contains",
+    "between",
+    "not_in",
+    "one_of",
+    "any_of",
+    "prefix",
+    "suffix",
+    "like",
+    "null",
+    "gte",
+    "lte",
+    "eq",
+    "ne",
+    "gt",
+    "lt",
+    "in",
+};
+
+/// `obj` with a flattened `<col>_<op>` key in `where` (such as `path_like` or `lines_gt`)
+/// rewritten to nested operator form (`path={like=...}`, `lines={gt=...}`) when `<col>` is
+/// a valid column. Null when `fault` is not a `<valid_col>_<where_op>` key in `where`.
+fn split_column_op(
+    arena: Allocator,
+    obj: ObjectMap,
+    fault: ColumnFault,
+    valid: []const []const u8,
+) Allocator.Error!?ObjectMap {
+    if (fault.clause != .where) return null;
+    const asked = obj.get("where") orelse return null;
+    if (asked != .object) return null;
+    const value = asked.object.get(fault.name) orelse return null;
+    for (WHERE_OP_SUFFIXES) |op| {
+        if (fault.name.len <= op.len + 1) continue;
+        if (!std.mem.endsWith(u8, fault.name, op)) continue;
+        const sep = fault.name.len - op.len - 1;
+        if (fault.name[sep] != '_') continue;
+        const col = fault.name[0..sep];
+        if (!contains(valid, col)) continue;
+        var filter: ObjectMap = .empty;
+        if (asked.object.get(col)) |existing| {
+            if (existing != .object) return null;
+            var eit = existing.object.iterator();
+            while (eit.next()) |e| try filter.put(arena, e.key_ptr.*, e.value_ptr.*);
+        }
+        try filter.put(arena, op, value);
+        var where: ObjectMap = .empty;
+        var wit = asked.object.iterator();
+        var placed = false;
+        while (wit.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, fault.name)) {
+                if (!placed) {
+                    try where.put(arena, col, .{ .object = filter });
+                    placed = true;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, e.key_ptr.*, col)) {
+                if (!placed) {
+                    try where.put(arena, col, .{ .object = filter });
+                    placed = true;
+                }
+                continue;
+            }
+            try where.put(arena, e.key_ptr.*, e.value_ptr.*);
+        }
+        return try with_arg(arena, obj, "where", .{ .object = where });
+    }
+    return null;
+}
+
+/// The error for `fault`: it names the valid columns, and its Next step is `obj` with
+/// `<col>_<op>` rewritten to nested `{col={op=...}}`, replaced by a close name, read from
+/// `path` when it is `name`, or removed.
 pub fn unknown_column_error(
     arena: Allocator,
     table: []const u8,
@@ -479,11 +556,12 @@ pub fn unknown_column_error(
     fault: ColumnFault,
     valid: []const []const u8,
 ) Allocator.Error![]const u8 {
-    const fixed = if (close_column(fault.name, valid)) |close|
-        try fix_column(arena, obj, fault.clause, fault.name, close)
-    else
-        try path_for_name(arena, obj, fault, valid) orelse
-            try fix_column(arena, obj, fault.clause, fault.name, null);
+    const fixed = try split_column_op(arena, obj, fault, valid) orelse
+        if (close_column(fault.name, valid)) |close|
+            try fix_column(arena, obj, fault.clause, fault.name, close)
+        else
+            try path_for_name(arena, obj, fault, valid) orelse
+                try fix_column(arena, obj, fault.clause, fault.name, null);
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.print("Error: query: unknown column \"{s}\" in {t} on {s}; valid columns: ", .{
@@ -523,4 +601,69 @@ test "query_next: render_call keeps the model's arguments and order" {
             "format=\"rows\", limit=3}",
         try render_call(arena, no_order),
     );
+}
+
+test "query_next: unknown_column_error rewrites flattened <col>_<op> predicates" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const valid = &[_][]const u8{ "path", "lang", "bytes", "lines", "ext", "kind" };
+
+    const like_parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"files\",\"where\":{\"path_like\":\"%bench%\"}}",
+        .{},
+    );
+    const like_err = try unknown_column_error(
+        arena,
+        "files",
+        like_parsed.object,
+        .{ .clause = .where, .name = "path_like" },
+        valid,
+    );
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        like_err,
+        "Next step: query{from=\"files\", where={path={like=\"%bench%\"}}}",
+    ) != null);
+
+    const sw_parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"files\",\"where\":{\"path_starts_with\":\"tools/\",\"lines_gt\":50}}",
+        .{},
+    );
+    const sw_err = try unknown_column_error(
+        arena,
+        "files",
+        sw_parsed.object,
+        .{ .clause = .where, .name = "path_starts_with" },
+        valid,
+    );
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        sw_err,
+        "Next step: query{from=\"files\", where={path={starts_with=\"tools/\"}, lines_gt=50}}",
+    ) != null);
+
+    // Merging when the column already has an operator object preserves both predicates.
+    const merge_parsed = try std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/\"},\"path_suffix\":\".zig\"}}",
+        .{},
+    );
+    const merge_err = try unknown_column_error(
+        arena,
+        "files",
+        merge_parsed.object,
+        .{ .clause = .where, .name = "path_suffix" },
+        valid,
+    );
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        merge_err,
+        "Next step: query{from=\"files\", where={path={prefix=\"src/\", suffix=\".zig\"}}}",
+    ) != null);
 }

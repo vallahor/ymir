@@ -141,10 +141,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 arena,
                 HEAD_SEARCH,
                 "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-                    "context?, expand?, body?} -> {rows,paths,qid,text}",
+                    "depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
                 "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
                     "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
-                    "literal?, limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
+                    "literal?, limit?, depth?, context?, expand?, body?} -> " ++
+                    "{rows,paths,qid,total,text}",
             ),
             .shell_pairs => try append_variant(
                 &out,
@@ -172,10 +173,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 arena,
                 HEAD_SEARCH_RO,
                 "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-                    "context?, expand?, body?} -> {rows,paths,qid,text}",
+                    "depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
                 "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
                     "place goes to query{}): grep{pattern?|patterns?, path?, glob?, regex?, " ++
-                    "literal?, limit?, context?, expand?, body?} -> {rows,paths,qid,text}",
+                    "literal?, limit?, depth?, context?, expand?, body?} -> " ++
+                    "{rows,paths,qid,total,text}",
             ),
             .shell_pairs => try append_variant(
                 &out,
@@ -342,8 +344,8 @@ test "reference: codemode payload failure contract" {
             "tail?, match?, region?, symbol?, symbols?, outline?, paths?, qid?}",
         "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}",
         "write{path, content|append}",
-        "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, expand?, " ++
-            "body?} -> {rows,paths,qid,text}",
+        "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, depth?, context?, " ++
+            "expand?, body?} -> {rows,paths,qid,total,text}",
         "body=true returns those definitions whole, in the same call",
         "run{cmd=..., argv?, timeout?, background?, job?, wait?}",
         "http{method?, url, headers?, body?, auth?, credential_bindings?}",
@@ -360,7 +362,7 @@ test "reference: codemode payload failure contract" {
         "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
             "lesson{topic, title?, symptom, cause, fix, cites?}",
         "long brackets [=[a\\.b]=]",
-        "print(a, b, ...) takes any types (no tostring)",
+        "text/print(a, b, ...) take any types (no tostring)",
         "fmt(\"%s %v\", ...)",
         "text_result works with ..",
         "git{staged=true,hunks=true}",
@@ -707,6 +709,16 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, oracle_text, "claim{") == null);
     try testing.expect(std.mem.find(u8, oracle_text, "Refactor:") == null);
     try testing.expect(std.mem.find(u8, oracle_text, "Explore+edit+check:") == null);
+    // Query filter ops, dirs->files pipe, grep total, and native facts helpers are documented.
+    try testing.expect(std.mem.find(u8, main_text, "where={col=val|{contains|icontains|like|") != null);
+    try testing.expect(std.mem.find(u8, main_text, "kind=\"dir\"") != null);
+    try testing.expect(std.mem.find(u8, main_text, "-> {rows,paths,qid,total,text}") != null);
+    try testing.expect(std.mem.find(u8, main_text, "stat{path=") != null);
+    try testing.expect(std.mem.find(u8, main_text, "disk_free{path?}") != null);
+    try testing.expect(std.mem.find(u8, main_text, "text/print(a, b, ...)") != null);
+    try testing.expect(std.mem.find(u8, main_text, "auto-converts bool") != null);
+    try testing.expect(std.mem.find(u8, ro_sub, "remove,") == null);
+    try testing.expect(std.mem.find(u8, main_text, "remove,") != null);
 }
 
 test "codemode description: deliver{} line shows inline stage form in main TAIL only" {

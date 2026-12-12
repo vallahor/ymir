@@ -74,14 +74,16 @@ const FILES_WRITE =
     "write{path, content|append}. Positional edits use inclusive line numbers from read{}; " ++
     "edits validates ordered edits before writing that file.\n";
 const QUERY_LINE =
-    "  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?, format?} " ++
-    "-> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, " ++
-    "comments, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, " ++
-    "jsonl, sections, zon, toml, csv, env), Graph (imports, callers), Git (commits, diff, " ++
-    "hunks, blame, status, branches, git_coupled, git_churn, symbol_history), Obs (logs, " ++
-    "procs, diagnostics), Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
-    "entries, lessons, settings), SQLite (db=). Pipe/page: continue=r.qid, from=r.qid, " ++
-    "to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
+    "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
+    "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: " ++
+    "where={col=val|{contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in=...}} " ++
+    "(files: kind=\"dir\" lists folders; paths=d.qid lists their files). Tables: Repo/AST " ++
+    "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
+    "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
+    "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
+    "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, plans, " ++
+    "steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: continue=r.qid, " ++
+    "from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
@@ -105,8 +107,8 @@ pub const TS_LINE =
     "grep{pattern=\"no such file\",regex=false,path=\"src\"}.\n";
 /// The head from the search line to the end of the `Helpers (` line.
 const SEARCH_PRE =
-    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, context?, " ++
-    "expand?, body?} -> {rows,paths,qid,text} (pipes to ";
+    "  Search: grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, depth?, " ++
+    "context?, expand?, body?} -> {rows,paths,qid,total,text} (pipes to ";
 const SEARCH_POST =
     " via paths=r.qid; omit pattern to list files). context=N adds N lines around each hit; " ++
     "expand=\"definition\" adds the signature of the definition a hit is in; body=true returns " ++
@@ -142,6 +144,8 @@ const SEARCH_POST =
     "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
     "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
     "text(read{paths=g.qid})\n" ++
+    "Dirs->files: local d=query{from=\"files\",where={kind=\"dir\",path={prefix=\"src\"}}}; " ++
+    "text(query{from=\"files\",paths=d.qid})\n" ++
     "Structured files (json/zon/toml/sections): text(query{from=\"json\",path=\"config\"," ++
     "where={key=\"port\"}})\n";
 const COMBOS_WRITE_1 =
@@ -169,7 +173,8 @@ const SHELL_AND_LUA_PRE =
     "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
     "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n" ++
     "  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|" ++
-    "\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
+    "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
+    "({exists,kind,size,is_dir,is_file}), disk_free{path?}; sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
@@ -183,21 +188,22 @@ const BULK_LINE =
     "instead of dry=true.\n";
 const LUA_BLOCK =
     "\nLua:\n" ++
-    "  Strings & output: long brackets [=[a\\.b]=] (or [==[...]==]). print(a, b, ...) takes " ++
-    "any types (no tostring); fmt(\"%s %v\", ...); text_result works with ..; re.* takes " ++
+    "  Strings & output: long brackets [=[a\\.b]=] (or [==[...]==]). text/print(a, b, ...) " ++
+    "take any types (no tostring); fmt(\"%s %v\", ...); text_result works with ..; re.* takes " ++
     "regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns. No " ++
-    "io/os/require/setmetatable; use string.lines(s), json.encode, store/load.\n" ++
-    "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for " ++
-    "bool/nil), nil, local a,b=f(); field inside call: text(f(x).text).\n";
+    "io/os/require/setmetatable; use lines(s)/string.lines(s), json.encode, store/load.\n" ++
+    "  Syntax: ipairs/pairs, for l in string.lines(s) do (1 val), #t, .. (auto-converts bool; " ++
+    "tostring for nil), nil, local a,b=f(); field inside call: text(f(x).text).\n";
 const HELPERS_RW =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, check, " ++
-    "claim (parallel lanes only), search, " ++
-    "stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
+    "issue, http, help, recipe, continue, resume, lsp, pick, lines, stat, disk_free, remove, " ++
+    "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
+    "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 const HELPERS_RO =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, check, search, " ++
-    "stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
+    "issue, http, help, recipe, continue, resume, lsp, pick, lines, stat, disk_free, " ++
+    "check, search, stacks, wait_for, procs, changes, " ++
+    "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
     SEARCH_PRE ++ "read/edit" ++ SEARCH_POST ++ COMBOS_WRITE_1 ++ COMBOS_MID ++
     COMBOS_WRITE_2 ++ SHELL_AND_LUA_PRE ++ BULK_LINE ++ LUA_BLOCK ++ HELPERS_RW;

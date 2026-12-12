@@ -97,11 +97,13 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "query",
         .kind = .builtin,
-        .summary = "Query files, symbols, AST, git, configs, logs, and sqlite tables.",
-        .signature = "query{from, path?, where?, select?, order?, limit?}",
-        .example = "local r = query{from=\"symbols\", path=\"src\", where={name=\"main\"}}",
-        .tags = &.{ "sql", "ast", "symbols", "files", "json", "git", "search", "pipeline" },
-        .args = &.{ "from", "path", "where", "select", "order", "limit", "db" },
+        .summary = "Query files, symbols, AST, git, configs, logs, and sqlite tables; " ++
+            "where ops: {contains|icontains|like|prefix|suffix|gt|gte|lt|lte|in=...}; " ++
+            "files supports kind=\"dir\" and paths=d.qid.",
+        .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?}",
+        .example = "local r = query{from=\"files\", where={path={contains=\"bench\"}}}",
+        .tags = &.{ "sql", "ast", "symbols", "files", "dirs", "json", "git", "search", "pipeline" },
+        .args = &.{ "from", "path", "paths", "glob", "where", "select", "order", "limit", "db" },
     },
     .{
         .name = "read",
@@ -110,7 +112,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "tails, or batch paths/qid.",
         .signature = "read{path|paths|qid, lines?, offset?, limit?, whole?, json?, jsonl?, " ++
             "tail?, match?, match_regex?, max_bytes?, region?, symbol?, symbols?, outline?, " ++
-            "kinds?, body?, full?}",
+            "kinds?, body?}",
         .example = "text(read{path=\"src/main.zig\", limit=80})",
         .tags = &.{
             "file",   "cat",  "head",  "tail",  "view", "source", "symbol", "outline",
@@ -119,7 +121,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{
             "path",   "paths",   "qid",     "offset", "limit",       "whole",     "lines",
             "json",   "jsonl",   "tail",    "match",  "match_regex", "max_bytes", "region",
-            "symbol", "symbols", "outline", "kinds",  "body",        "full",
+            "symbol", "symbols", "outline", "kinds",  "body",
         },
     },
     .{
@@ -166,9 +168,9 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "grep",
         .kind = .builtin,
         .summary = "Search literal or regex patterns across files, or omit pattern to list/find " ++
-            "files; returns {rows, paths, qid, text}.",
+            "files; returns {rows, paths, qid, total, text}.",
         .signature = "grep{pattern?|patterns?, path?, glob?, regex?, literal?, limit?, " ++
-            "context?, expand?, body?, depth?}",
+            "depth?, context?, expand?, body?}",
         .example = "local g = grep{pattern=\"fn main\", path=\"src\", glob=\"*.zig\"}; " ++
             "text(read{paths=g.qid})",
         .tags = &.{ "search", "rg", "find", "ls", "list", "match", "regex", "text", "files" },
