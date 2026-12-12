@@ -1163,6 +1163,16 @@ fn gate_start(scheduler: *Scheduler, gated: *Run) Error!void {
         scheduler.refused_len = @intCast(text.len);
         return error.LimitRefused;
     }
+    if (gated.workflow_id.len == 0 and gated.parent.len > 0) {
+        if (scheduler.actor.find(gated.parent)) |parent_idx| {
+            const parent = scheduler.actor.get(parent_idx);
+            const inherited = if (parent.role == .workflow)
+                parent.id
+            else
+                parent.workflow_id;
+            if (inherited.len > 0) try gated.set(scheduler.gpa, "workflow_id", inherited);
+        }
+    }
     if (gated.role == .workflow and gated.workflow_name.len > 0) {
         if (try scheduler.has_live_workflow_name(gated.workflow_name)) {
             const text = std.mem.print(
@@ -5279,4 +5289,62 @@ test "subagents scheduler: child end mail names cause and deterministic next ste
             try testing.expect(std.mem.find(u8, notice, "\nNext: ") == null);
         }
     }
+}
+
+test "subagents scheduler: gate_start inherits workflow_id for child and grandchild" {
+    const gpa = testing.allocator;
+    var test_db = try db_module.TestDb.init();
+    defer test_db.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+
+    const Noop = struct {
+        fn spawn(_: *anyopaque, _: *const Run) void {}
+        fn kill(_: *anyopaque, _: *const Run) void {}
+        fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
+    };
+    var dummy: u8 = 0;
+    var scheduler = Scheduler.init(gpa, test_db.db, fake_clock.clock(), .{
+        .runners = .{
+            .context = &dummy,
+            .vtable = &.{ .spawn = Noop.spawn, .kill = Noop.kill },
+        },
+        .preparer = .{ .context = &dummy, .begin_fn = Noop.begin },
+    });
+    defer scheduler.deinit();
+
+    const MakeRun = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            id: []const u8,
+            parent: []const u8,
+            role: run_module.Role,
+            kind: run_module.TaskKind,
+        ) !Run {
+            var r: Run = .{ .role = role, .kind = kind };
+            errdefer r.deinit(alloc);
+            try r.set(alloc, "id", id);
+            try r.set(alloc, "parent", parent);
+            return r;
+        }
+    };
+
+    const wf_idx = try scheduler.start(
+        try MakeRun.build(gpa, "yw_wf_root", "sup:s_wf", .workflow, .code),
+    );
+    try testing.expectEqualStrings("", scheduler.actor.get(wf_idx).workflow_id);
+
+    const child_idx = try scheduler.start(
+        try MakeRun.build(gpa, "yw_wf_child", "yw_wf_root", .subagent, .code),
+    );
+    try testing.expectEqualStrings("yw_wf_root", scheduler.actor.get(child_idx).workflow_id);
+
+    const grand_idx = try scheduler.start(
+        try MakeRun.build(gpa, "yw_wf_grand", "yw_wf_child", .subagent, .review),
+    );
+    try testing.expectEqualStrings("yw_wf_root", scheduler.actor.get(grand_idx).workflow_id);
+
+    const free_idx = try scheduler.start(
+        try MakeRun.build(gpa, "yw_free", "sup:s_wf", .subagent, .docs),
+    );
+    try testing.expectEqualStrings("", scheduler.actor.get(free_idx).workflow_id);
 }

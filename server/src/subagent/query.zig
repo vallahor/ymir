@@ -243,6 +243,9 @@ const Field = enum {
     mean_stall_ms,
     tokens,
     ready_for_comparison,
+    workflow_id,
+    turns,
+    retries,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -268,6 +271,12 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .task, .kind = .text, .column = "data", .path = "$.task" },
             .{ .name = .model, .kind = .text, .column = "data", .path = "$.model" },
             .{ .name = .agent, .kind = .text, .column = "data", .path = "$.role" },
+            .{ .name = .role, .kind = .text, .column = "data", .path = "$.role" },
+            .{ .name = .kind, .kind = .text, .column = "data", .path = "$.kind" },
+            .{ .name = .strategy, .kind = .text, .column = "data", .path = "$.strategy" },
+            .{ .name = .workflow_id, .kind = .text, .column = "data", .path = "$.workflow_id" },
+            .{ .name = .turns, .kind = .integer, .column = "data", .path = "$.turns" },
+            .{ .name = .retries, .kind = .integer, .column = "data", .path = "$.restarts" },
             .{ .name = .cost, .kind = .real, .column = "data", .path = "$.cost" },
             .{ .name = .cost_reported, .kind = .real },
             .{ .name = .cost_estimate, .kind = .real },
@@ -1022,7 +1031,7 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (ref.owner == .runs and column.name == .agent)
+        const value = if (ref.owner == .runs and (column.name == .agent or column.name == .role))
             try arena.print(
                 "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
                     "THEN json_extract({s}, '$.agent') " ++
@@ -1197,7 +1206,6 @@ const Builder = struct {
 };
 
 const FieldAlias = enum {
-    role,
     created_at,
     updated_at,
     state,
@@ -1208,7 +1216,6 @@ fn alias_field(from: From, name: []const u8) ?Field {
     const alias = std.meta.stringToEnum(FieldAlias, name) orelse return null;
     return switch (from) {
         .runs => switch (alias) {
-            .role => .agent,
             .created_at => .created,
             else => null,
         },
@@ -4649,8 +4656,8 @@ const BAD = [_][2][]const u8{
     .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
     .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
         "fields: id, name, state, cause, parent, orchestrator, created, ended, plan, step, " ++
-        "task, model, " ++
-        "agent, cost, cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
+        "task, model, agent, role, kind, strategy, workflow_id, turns, retries, cost, " ++
+        "cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
         "answer; relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
         "fields: key, value" },
@@ -5227,4 +5234,119 @@ test "query: safe field aliases and where list sugar" {
     try testing.expect(
         std.mem.find(u8, bad_elem.text, "query: runs.plan takes an integer") != null,
     );
+}
+
+test "query runs: select and where project role, kind, strategy, workflow_id, turns, retries" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const Run = run_module.Run;
+    try fixture.project.exec(
+        \\DROP TABLE run;
+        \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL DEFAULT '',
+        \\  name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'done',
+        \\  created INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0,
+        \\  data TEXT NOT NULL DEFAULT '{}', answer TEXT NOT NULL DEFAULT '',
+        \\  session TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
+        \\  step INTEGER NOT NULL DEFAULT 0, cost_reported REAL NOT NULL DEFAULT 0,
+        \\  cost_estimate REAL);
+    );
+
+    const wf_child: Run = .{
+        .id = "yw_child1",
+        .parent = "yw_wf1",
+        .name = "impl",
+        .state = .done,
+        .role = .subagent,
+        .kind = .code,
+        .strategy = .one_for_all,
+        .workflow_id = "yw_wf1",
+        .turns = 12,
+        .restarts = 2,
+        .created_ms = 100,
+    };
+    const rev_child: Run = .{
+        .id = "yw_rev1",
+        .parent = "yw_wf1",
+        .name = "rev",
+        .state = .done,
+        .role = .reviewer,
+        .kind = .review,
+        .strategy = .rest_for_one,
+        .workflow_id = "yw_wf1",
+        .turns = 4,
+        .restarts = 0,
+        .created_ms = 200,
+    };
+    const data1 = try wf_child.encode(arena);
+    const data2 = try rev_child.encode(arena);
+    {
+        var ins = try fixture.project.prepare(
+            "INSERT INTO run (id, parent, name, state, created, data, session) " ++
+                "VALUES (?1, ?2, ?3, 'done', ?4, ?5, 's1')",
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, wf_child.id);
+        try ins.bind_text(2, wf_child.parent);
+        try ins.bind_text(3, wf_child.name);
+        try ins.bind_int(4, wf_child.created_ms);
+        try ins.bind_text(5, data1);
+        _ = try ins.step();
+    }
+    {
+        var ins = try fixture.project.prepare(
+            "INSERT INTO run (id, parent, name, state, created, data, session) " ++
+                "VALUES (?1, ?2, ?3, 'done', ?4, ?5, 's1')",
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, rev_child.id);
+        try ins.bind_text(2, rev_child.parent);
+        try ins.bind_text(3, rev_child.name);
+        try ins.bind_int(4, rev_child.created_ms);
+        try ins.bind_text(5, data2);
+        _ = try ins.step();
+    }
+
+    const caller: Caller = .{ .id = "s1", .session = "s1", .cwd = "/p" };
+    const place = fixture.place(caller);
+
+    const res = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"role\",\"agent\",\"kind\",\"parent\"," ++
+            "\"strategy\",\"workflow_id\",\"turns\",\"retries\"]," ++
+            "\"where\":{\"role\":\"subagent\",\"kind\":\"code\",\"parent\":\"yw_wf1\"," ++
+            "\"strategy\":\"one_for_all\",\"workflow_id\":\"yw_wf1\"," ++
+            "\"turns\":{\"ge\":10},\"retries\":{\"gt\":0}}}",
+        .{},
+    ));
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"id\":\"yw_child1\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"role\":\"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"agent\":\"subagent\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"kind\":\"code\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"parent\":\"yw_wf1\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"strategy\":\"one_for_all\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"workflow_id\":\"yw_wf1\"") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"turns\":12") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"retries\":2") != null);
+    try testing.expect(std.mem.find(u8, res.details_json, "yw_rev1") == null);
+
+    // Filter on reviewer role and zero retries selects only yw_rev1.
+    const rev_res = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"role\",\"kind\",\"turns\",\"retries\"]," ++
+            "\"where\":{\"role\":\"reviewer\",\"kind\":\"review\",\"retries\":0}}",
+        .{},
+    ));
+    try testing.expect(!rev_res.failed);
+    try testing.expect(std.mem.find(u8, rev_res.details_json, "\"id\":\"yw_rev1\"") != null);
+    try testing.expect(std.mem.find(u8, rev_res.details_json, "\"turns\":4") != null);
+    try testing.expect(std.mem.find(u8, rev_res.details_json, "\"retries\":0") != null);
+    try testing.expect(std.mem.find(u8, rev_res.details_json, "yw_child1") == null);
 }

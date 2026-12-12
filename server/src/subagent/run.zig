@@ -1155,6 +1155,8 @@ pub const Run = struct {
     workflow_code: []const u8 = "",
     /// Durable workflow source path (empty for inline code).
     workflow_path: []const u8 = "",
+    /// Owning workflow run id when started by or under a workflow; empty otherwise.
+    workflow_id: []const u8 = "",
     /// Stable workflow reference name, unique among live workflows of a project.
     workflow_name: []const u8 = "",
     /// Durable workflow arguments as JSON (empty: none).
