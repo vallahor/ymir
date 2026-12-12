@@ -634,6 +634,7 @@ const Scan = struct {
     entries_out: bool = false,
     blocked: bool = false,
     generated: @import("inventory_rules.zig").Generated = .{},
+    path_prefix: []const u8 = "",
 
     fn expired(scan: *const Scan) bool {
         const started = scan.started orelse return false;
@@ -853,6 +854,18 @@ const Rules = struct {
 };
 
 const Pending = struct { path: []const u8, kind: tree_module.Kind, levels: Rules.Scope };
+/// True when `path` (or any descendant when `folder` is true) can start with `prefix`.
+/// Keeps sibling prefixes (e.g. `prefix = "src"` keeps both `"src"` and `"src_extra"`,
+/// and `prefix = "src/runner"` enters ancestor `"src"` while pruning `"docs"`).
+pub fn path_can_match_prefix(path: []const u8, folder: bool, prefix: []const u8) bool {
+    if (prefix.len == 0) return true;
+    if (folder and std.mem.eql(u8, path, ".")) return true;
+    if (std.mem.startsWith(u8, path, prefix)) return true;
+    if (!folder) return false;
+    return path.len < prefix.len and
+        std.mem.startsWith(u8, prefix, path) and
+        prefix[path.len] == '/';
+}
 
 /// `root` and the files and folders under it, depth first with names sorted in each folder,
 /// as the reference scan orders them. Hidden names (a leading `.`), ignored paths and the
@@ -889,6 +902,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
             const folder = entry.kind == .directory;
             if (folder and unentered(entry.name)) continue;
             const path = try join(scan.arena, pending.path, entry.name);
+            if (!path_can_match_prefix(path, folder, scan.path_prefix)) continue;
             if (!try scan.admit(path)) continue;
             if (rules.ignored(here.levels, path, folder)) continue;
             try stack.append(scan.arena, .{ .path = path, .kind = entry.kind, .levels = here });
@@ -1192,6 +1206,7 @@ pub fn collect_sources(
     bounds: Bounds,
     roots: []const []const u8,
     load_content: bool,
+    path_prefix: []const u8,
 ) Allocator.Error!Collected {
     var scan: Scan = .{
         .io = io,
@@ -1203,6 +1218,7 @@ pub fn collect_sources(
         .entries_left = bounds.entries_max,
         .source_left = bounds.source_bytes_max,
         .scan_left = bounds.scan_bytes_max,
+        .path_prefix = path_prefix,
     };
     const dummy = [_]Query{.{
         .id = "q",
@@ -1234,6 +1250,7 @@ fn collect(
             continue;
         };
         if (kind == .file) {
+            if (!path_can_match_prefix(root, false, scan.path_prefix)) continue;
             if (seen.contains(root)) continue;
             var rules: Rules = .{};
             const scope = try rules.above(scan, root);
@@ -1252,6 +1269,7 @@ fn collect(
             try sources.append(scan.arena, source);
             continue;
         }
+        if (!path_can_match_prefix(root, true, scan.path_prefix)) continue;
         const nodes = try walk(scan, root);
         const disk = scan.tree.disk_copy();
         for (0..TIERS) |t| {

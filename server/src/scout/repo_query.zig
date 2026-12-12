@@ -444,6 +444,7 @@ const ScanCache = struct {
     loaded_content: bool = false,
     collected: scout_query.Collected = .{ .sources = &.{} },
     roots: []const []const u8 = &.{},
+    path_prefix: []const u8 = "",
 
     fn ensure(
         self: *ScanCache,
@@ -451,9 +452,10 @@ const ScanCache = struct {
         arena: Allocator,
         roots: []const []const u8,
         need_content: bool,
+        path_prefix: []const u8,
     ) Allocator.Error!scout_query.Collected {
         if (self.loaded and (!need_content or self.loaded_content) and
-            same_roots(self.roots, roots))
+            same_roots(self.roots, roots) and std.mem.eql(u8, self.path_prefix, path_prefix))
         {
             return self.collected;
         }
@@ -467,8 +469,10 @@ const ScanCache = struct {
             bounds,
             roots,
             need_content,
+            path_prefix,
         );
         self.roots = roots;
+        self.path_prefix = path_prefix;
         self.loaded = true;
         self.loaded_content = need_content;
         return self.collected;
@@ -1044,8 +1048,13 @@ fn execute_single(
         if (obj.get("literal")) |v| {
             if (v == .string and v.string.len > 0) try literals.append(arena, v.string);
         }
-        if (obj.get("where")) |wv| try extract_where_literals(arena, wv, &literals);
-
+        if (entity != .files) {
+            if (obj.get("where")) |wv| try extract_where_literals(arena, wv, &literals);
+        }
+        const path_prefix: []const u8 = if (obj.get("where")) |wv|
+            extract_where_path_prefix(wv)
+        else
+            "";
         const scan_res = blk: {
             // Fast fff in-memory frecency path for `from="files"` when line counts are not needed.
             if (entity == .files and start_file_index == 0 and literals.items.len == 0 and
@@ -1095,6 +1104,7 @@ fn execute_single(
                                 lang_filter,
                                 literals.items,
                                 0,
+                                true,
                                 &prefilter_issues,
                                 opts,
                             );
@@ -1114,8 +1124,10 @@ fn execute_single(
                 }
             }
 
-            // Native walk fallback: load content for accurate `bytes`/`lines` on `files`.
-            const collected = try cache.ensure(scout, arena, roots, true);
+            // Native walk fallback: avoid reading file content eagerly for `from="files"`
+            // unless content literals (`contains`/`literal`) are present.
+            const need_content = entity != .files or literals.items.len > 0;
+            const collected = try cache.ensure(scout, arena, roots, need_content, path_prefix);
             // A `files` row measures a file the load bound left out, so only a walk
             // fault leaves its rows incomplete.
             if (collected.non_source_partial) {
@@ -1133,6 +1145,7 @@ fn execute_single(
                 lang_filter,
                 literals.items,
                 start_file_index,
+                true,
                 &issues,
                 opts,
             );
@@ -1142,7 +1155,7 @@ fn execute_single(
         if (entity == .files and start_file_index == 0 and scan_res.fatal_error.len == 0 and
             query_names_column(obj, "target"))
         {
-            const collected = try cache.ensure(scout, arena, roots, false);
+            const collected = try cache.ensure(scout, arena, roots, false, path_prefix);
             raw_rows = try with_link_rows(
                 scout,
                 arena,
@@ -1150,6 +1163,7 @@ fn execute_single(
                 roots,
                 glob_pat,
                 lang_filter,
+                path_prefix,
                 FilesView.of(obj),
                 raw_rows,
             );
@@ -1294,7 +1308,13 @@ fn execute_single(
                 if (!used_fff_fallback) {
                     var pool = raw_rows;
                     if (pool.len == 0 and roots.len > 0) {
-                        const collected = try cache.ensure(scout, arena, roots, true);
+                        const collected = try cache.ensure(
+                            scout,
+                            arena,
+                            roots,
+                            entity != .files,
+                            "",
+                        );
                         var dummy_issues: std.ArrayList(Issue) = .empty;
                         const rescan = try scan_entity(
                             scout,
@@ -1306,6 +1326,7 @@ fn execute_single(
                             lang_filter,
                             &.{},
                             start_file_index,
+                            false,
                             &dummy_issues,
                             opts,
                         );
@@ -1532,6 +1553,7 @@ fn scan_entity(
     lang_filter: []const u8,
     literals: []const []const u8,
     start_file_index: usize,
+    prefilter_where: bool,
     issues: *std.ArrayList(Issue),
     opts: RunOptions,
 ) Allocator.Error!ScanResult {
@@ -1544,9 +1566,18 @@ fn scan_entity(
     var fallback_notes: std.ArrayList([]const u8) = .empty;
     const parses_max = scout.effective_bounds().parses_max;
     const view: FilesView = if (entity == .files) .of(obj) else .{};
+    const where_prefilter: ?JsonValue = if (prefilter_where) obj.get("where") else null;
+    const path_prefix: []const u8 = if (where_prefilter) |wv|
+        extract_where_path_prefix(wv)
+    else
+        "";
+    const need_lines = if (entity == .files) query_needs_lines(obj) else false;
+    const need_tree_size = if (entity == .files and view.wide)
+        query_needs_tree_size(obj)
+    else
+        false;
     var unread: std.ArrayList([]const u8) = .empty;
     var tree_budget: TreeBudget = .{};
-
     // For `from="ast"`, extract match, inside, not_inside, and match literals upfront.
     var ast_match_src: []const u8 = "";
     var ast_inside: []const []const u8 = &.{};
@@ -1680,34 +1711,87 @@ fn scan_entity(
             if (src.kind == .directory) {
                 // The root is the scope, not a row; a folder holds no text to match.
                 if (std.mem.eql(u8, src.path, src.root) or all_literals.items.len > 0) continue;
-                try rows.append(arena, try folder_row(scout, arena, src.path, false, &tree_budget));
+                if (try maybe_folder_row(
+                    scout,
+                    arena,
+                    src.path,
+                    false,
+                    where_prefilter,
+                    need_tree_size,
+                    &tree_budget,
+                )) |row| {
+                    try rows.append(arena, row);
+                }
                 continue;
             }
-            files_scanned += 1;
+            var r: Row = .empty;
+            try r.put(arena, "path", .{ .string = src.path });
+            try r.put(arena, "lang", .{ .string = lang_info.id });
+            try r.put(arena, "bytes", .null);
+            try r.put(arena, "lines", .null);
+            try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
+            try r.put(arena, "frecency", .{ .int = 0 });
+            try r.put(arena, "mtime", .null);
+            if (view.wide) try put_wide_cells(arena, &r, .file, false, .null);
+            if (where_prefilter) |wv| {
+                if (try eval_where_partial(arena, r, wv, .{
+                    .bytes = true,
+                    .lines = true,
+                    .mtime = true,
+                }) == .no) {
+                    files_skipped_prefilter += 1;
+                    continue;
+                }
+            }
+
             if (all_literals.items.len > 0 and src.source_limit) {
+                files_scanned += 1;
                 try unread.append(arena, src.path);
                 continue;
             }
             if (all_literals.items.len > 0 and
                 !ast_query.file_passes_prefilter(src.data, all_literals.items))
             {
+                files_scanned += 1;
                 files_skipped_prefilter += 1;
                 continue;
             }
-            // The load bound or a binary probe leaves `data` empty: measure the file itself.
-            const size: FileSize = if (src.measured)
-                .{ .bytes = src.data.len, .lines = count_lines(src.data) }
-            else
-                try measure_file(scout, arena, src.path);
-            var r: Row = .empty;
-            try r.put(arena, "path", .{ .string = src.path });
-            try r.put(arena, "lang", .{ .string = lang_info.id });
-            try r.put(arena, "bytes", .{ .int = @intCast(size.bytes) });
-            try r.put(arena, "lines", .{ .int = @intCast(size.lines) });
-            try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
-            try r.put(arena, "frecency", .{ .int = 0 });
-            try r.put(arena, "mtime", mtime_cell(scout, src.path));
-            if (view.wide) try put_wide_cells(arena, &r, .file, false, .null);
+
+            const stat = stat_path(scout, src.path);
+            try r.put(arena, "mtime", if (stat) |st| .{ .int = st.mtime_s } else .null);
+            if (stat) |st| {
+                try r.put(arena, "bytes", .{
+                    .int = @intCast(@min(st.bytes, std.math.maxInt(i64))),
+                });
+            } else if (src.measured) {
+                try r.put(arena, "bytes", .{ .int = @intCast(src.data.len) });
+            }
+            if (where_prefilter) |wv| {
+                if (try eval_where_partial(arena, r, wv, .{
+                    .bytes = stat == null and !src.measured,
+                    .lines = true,
+                }) == .no) {
+                    files_skipped_prefilter += 1;
+                    continue;
+                }
+            }
+
+            files_scanned += 1;
+            // Measure file bytes/lines only when `lines` is needed or `stat` was unavailable.
+            if (src.measured) {
+                try r.put(arena, "bytes", .{ .int = @intCast(src.data.len) });
+                try r.put(arena, "lines", .{ .int = @intCast(count_lines(src.data)) });
+            } else if (need_lines or stat == null) {
+                const size = try measure_file(scout, arena, src.path);
+                try r.put(arena, "bytes", .{
+                    .int = @intCast(@min(size.bytes, std.math.maxInt(i64))),
+                });
+                try r.put(arena, "lines", .{
+                    .int = @intCast(@min(size.lines, std.math.maxInt(i64))),
+                });
+            } else {
+                try r.put(arena, "lines", .null);
+            }
             try rows.append(arena, r);
             continue;
         }
@@ -2070,7 +2154,17 @@ fn scan_entity(
 
     var partial: ?Partial = null;
     if (view.ignored and all_literals.items.len == 0) {
-        try append_ignored_rows(scout, arena, sources, glob_pat, &tree_budget, &rows);
+        try append_ignored_rows(
+            scout,
+            arena,
+            sources,
+            glob_pat,
+            path_prefix,
+            where_prefilter,
+            need_tree_size,
+            &tree_budget,
+            &rows,
+        );
     }
     if (tree_budget.cut) partial = .walk;
     if (unread.items.len > 0) {
@@ -2221,6 +2315,98 @@ fn eval_where(
         if (!try eval_field_pred(arena, cell, pred_val, issues)) return false;
     }
     return true;
+}
+const TriBool = enum { yes, no, unknown };
+
+const DeferredCols = struct {
+    bytes: bool = false,
+    lines: bool = false,
+    mtime: bool = false,
+    tree_size: bool = false,
+
+    const Col = enum { bytes, lines, mtime, tree_size };
+
+    fn has(self: DeferredCols, col: []const u8) bool {
+        const c = std.meta.stringToEnum(Col, col) orelse return false;
+        return switch (c) {
+            .bytes => self.bytes,
+            .lines => self.lines,
+            .mtime => self.mtime,
+            .tree_size => self.tree_size,
+        };
+    }
+};
+
+/// Sound 3-valued partial evaluation of `where` when `deferred` columns are not yet computed.
+/// Returns `.no` only when the full row is guaranteed to fail `eval_where`; never swallows
+/// operator validation issues.
+fn eval_where_partial(
+    arena: Allocator,
+    row: Row,
+    clause: JsonValue,
+    deferred: DeferredCols,
+) Allocator.Error!TriBool {
+    if (clause != .object) return .yes;
+    var has_unknown = false;
+    var it = clause.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.meta.stringToEnum(WhereLogic, key)) |logic| switch (logic) {
+            .any => {
+                if (val == .array) {
+                    var any_unknown = false;
+                    var matched = false;
+                    for (val.array.items) |sub| {
+                        switch (try eval_where_partial(arena, row, sub, deferred)) {
+                            .yes => {
+                                matched = true;
+                                break;
+                            },
+                            .no => {},
+                            .unknown => any_unknown = true,
+                        }
+                    }
+                    if (!matched) {
+                        if (any_unknown) {
+                            has_unknown = true;
+                        } else {
+                            return .no;
+                        }
+                    }
+                }
+                continue;
+            },
+            .not => {
+                switch (try eval_where_partial(arena, row, val, deferred)) {
+                    .yes => return .no,
+                    .no => {},
+                    .unknown => has_unknown = true,
+                }
+                continue;
+            },
+        };
+
+        if (deferred.has(key)) {
+            has_unknown = true;
+            continue;
+        }
+        const cell = row.get(key) orelse
+            (if (std.mem.eql(u8, key, "kind")) row.get("node_kind") else null) orelse
+            CellValue.null;
+        const pred_val = if (std.mem.eql(u8, key, "ext"))
+            try normalize_ext_pred(arena, val)
+        else
+            val;
+        var scratch_issues: std.ArrayList(Issue) = .empty;
+        const ok = try eval_field_pred(arena, cell, pred_val, &scratch_issues);
+        if (scratch_issues.items.len > 0) {
+            has_unknown = true;
+            continue;
+        }
+        if (!ok) return .no;
+    }
+    return if (has_unknown) .unknown else .yes;
 }
 
 fn is_ast_node_ident(s: []const u8) bool {
@@ -2526,6 +2712,89 @@ const SOURCE_TEXT_COLUMNS = std.StaticStringMap(void).initComptime(.{
 fn is_source_text_column(col: []const u8) bool {
     // Exclude transformed columns like `value` (unquoted multiline/escaped strings).
     return SOURCE_TEXT_COLUMNS.has(col);
+}
+fn like_static_prefix(pat: []const u8) []const u8 {
+    for (pat, 0..) |c, i| {
+        if (c == '%' or c == '_') return pat[0..i];
+    }
+    return pat;
+}
+
+fn common_prefix(a: []const u8, b: []const u8) []const u8 {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return a[0..i];
+}
+
+fn common_string_prefix(items: []const JsonValue) []const u8 {
+    if (items.len == 0 or items[0] != .string) return "";
+    var prefix = items[0].string;
+    for (items[1..]) |item| {
+        if (item != .string) return "";
+        prefix = common_prefix(prefix, item.string);
+        if (prefix.len == 0) return "";
+    }
+    return prefix;
+}
+
+fn extract_path_pred_prefix(pred: JsonValue) []const u8 {
+    return switch (pred) {
+        .string => |s| s,
+        .array => |arr| common_string_prefix(arr.items),
+        .object => |ops| blk: {
+            var best: []const u8 = "";
+            var it = ops.iterator();
+            while (it.next()) |entry| {
+                const op = std.meta.stringToEnum(WhereOp, entry.key_ptr.*) orelse return "";
+                const arg = entry.value_ptr.*;
+                const candidate: []const u8 = switch (op) {
+                    .eq, .prefix, .starts_with => if (arg == .string) arg.string else "",
+                    .like => if (arg == .string) like_static_prefix(arg.string) else "",
+                    .in, .one_of, .any_of => if (arg == .array)
+                        common_string_prefix(arg.array.items)
+                    else
+                        "",
+                    .any => if (arg == .array and arg.array.items.len > 0) any_blk: {
+                        var cp = extract_path_pred_prefix(arg.array.items[0]);
+                        if (cp.len == 0) break :any_blk "";
+                        for (arg.array.items[1..]) |sub| {
+                            cp = common_prefix(cp, extract_path_pred_prefix(sub));
+                            if (cp.len == 0) break :any_blk "";
+                        }
+                        break :any_blk cp;
+                    } else "",
+                    else => "",
+                };
+                if (candidate.len > best.len) best = candidate;
+            }
+            break :blk best;
+        },
+        else => "",
+    };
+}
+
+/// Extracts the longest required prefix of `path` from a `where` clause so the directory walk
+/// can prune subtrees that can never match.
+fn extract_where_path_prefix(where_val: JsonValue) []const u8 {
+    if (where_val != .object) return "";
+    var best: []const u8 = "";
+    if (where_val.object.get("path")) |pv| {
+        best = extract_path_pred_prefix(pv);
+    }
+    if (where_val.object.get("any")) |av| {
+        if (av == .array and av.array.items.len > 0) {
+            var cp = extract_where_path_prefix(av.array.items[0]);
+            if (cp.len > 0) {
+                for (av.array.items[1..]) |sub| {
+                    cp = common_prefix(cp, extract_where_path_prefix(sub));
+                    if (cp.len == 0) break;
+                }
+                if (cp.len > best.len) best = cp;
+            }
+        }
+    }
+    return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -3589,6 +3858,7 @@ fn with_link_rows(
     roots: []const []const u8,
     glob_pat: []const u8,
     lang_filter: []const u8,
+    path_prefix: []const u8,
     view: FilesView,
     rows: []Row,
 ) Allocator.Error![]Row {
@@ -3601,7 +3871,11 @@ fn with_link_rows(
     for (roots) |root| try folders.put(arena, root, {});
     for (sources) |source| {
         if (folders.count() >= LINK_FOLDERS_MAX) break;
-        try folders.put(arena, std.fs.path.dirname(source.path) orelse ".", {});
+        if (source.kind == .directory) {
+            try folders.put(arena, source.path, {});
+        } else {
+            try folders.put(arena, std.fs.path.dirname(source.path) orelse ".", {});
+        }
     }
     var out: std.ArrayList(Row) = .fromOwnedSlice(rows);
     var examined: u32 = 0;
@@ -3624,6 +3898,7 @@ fn with_link_rows(
                 try arena.dupe(u8, entry.name)
             else
                 try arena.print("{s}/{s}", .{ folder, entry.name });
+            if (path_prefix.len > 0 and !std.mem.startsWith(u8, path, path_prefix)) continue;
             if (glob_pat.len > 0 and !glob_match(glob_pat, path)) continue;
             const lang_info = universal.language_for_path(path);
             if (lang_filter.len > 0 and !lang_matches(lang_info, lang_filter)) continue;
@@ -4220,13 +4495,15 @@ fn tree_size(scout: *Scout, root: []const u8, budget: *TreeBudget) Allocator.Err
     return total;
 }
 
-fn folder_row(
+fn maybe_folder_row(
     scout: *Scout,
     arena: Allocator,
     path: []const u8,
     ignored: bool,
+    where_prefilter: ?JsonValue,
+    need_tree_size: bool,
     budget: *TreeBudget,
-) Allocator.Error!Row {
+) Allocator.Error!?Row {
     var r: Row = .empty;
     try r.put(arena, "path", .{ .string = path });
     try r.put(arena, "lang", .{ .string = "" });
@@ -4234,12 +4511,29 @@ fn folder_row(
     try r.put(arena, "lines", .null);
     try r.put(arena, "ext", .{ .string = "" });
     try r.put(arena, "frecency", .{ .int = 0 });
+    try r.put(arena, "mtime", .null);
+    try put_wide_cells(arena, &r, .dir, ignored, .null);
+    if (where_prefilter) |wv| {
+        if (try eval_where_partial(arena, r, wv, .{
+            .mtime = true,
+            .tree_size = true,
+        }) == .no) {
+            return null;
+        }
+    }
     try r.put(arena, "mtime", mtime_cell(scout, path));
-    const size: CellValue = if (try tree_size(scout, path, budget)) |bytes|
-        .{ .int = @intCast(@min(bytes, std.math.maxInt(i64))) }
-    else
-        .null;
-    try put_wide_cells(arena, &r, .dir, ignored, size);
+    if (where_prefilter) |wv| {
+        if (try eval_where_partial(arena, r, wv, .{ .tree_size = true }) == .no) {
+            return null;
+        }
+    }
+    if (need_tree_size) {
+        const size: CellValue = if (try tree_size(scout, path, budget)) |bytes|
+            .{ .int = @intCast(@min(bytes, std.math.maxInt(i64))) }
+        else
+            .null;
+        try r.put(arena, "tree_size", size);
+    }
     return r;
 }
 
@@ -4250,6 +4544,9 @@ fn append_ignored_rows(
     arena: Allocator,
     sources: []const scout_query.Source,
     glob_pat: []const u8,
+    path_prefix: []const u8,
+    where_prefilter: ?JsonValue,
+    need_tree_size: bool,
     budget: *TreeBudget,
     rows: *std.ArrayList(Row),
 ) Allocator.Error!void {
@@ -4263,27 +4560,47 @@ fn append_ignored_rows(
         for (listing.entries) |entry| {
             const path = try child_path(arena, src.path, entry.name);
             if (walked.contains(path)) continue;
+            if (path_prefix.len > 0 and !std.mem.startsWith(u8, path, path_prefix)) continue;
             if (glob_pat.len > 0 and !glob_match(glob_pat, path)) continue;
             if ((try tree.denied(arena, path)).len > 0) continue;
             switch (entry.kind) {
                 .directory => {
-                    const row = try folder_row(scout, arena, path, true, budget);
-                    try rows.append(arena, row);
+                    if (try maybe_folder_row(
+                        scout,
+                        arena,
+                        path,
+                        true,
+                        where_prefilter,
+                        need_tree_size,
+                        budget,
+                    )) |row| {
+                        try rows.append(arena, row);
+                    }
                 },
                 .file => {
-                    const stat = stat_path(scout, path);
                     var r: Row = .empty;
                     try r.put(arena, "path", .{ .string = path });
                     try r.put(arena, "lang", .{ .string = universal.language_for_path(path).id });
+                    try r.put(arena, "bytes", .null);
+                    try r.put(arena, "lines", .null);
+                    try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
+                    try r.put(arena, "frecency", .{ .int = 0 });
+                    try r.put(arena, "mtime", .null);
+                    try put_wide_cells(arena, &r, .file, true, .null);
+                    if (where_prefilter) |wv| {
+                        if (try eval_where_partial(arena, r, wv, .{
+                            .bytes = true,
+                            .mtime = true,
+                        }) == .no) {
+                            continue;
+                        }
+                    }
+                    const stat = stat_path(scout, path);
                     try r.put(arena, "bytes", if (stat) |s|
                         .{ .int = @intCast(@min(s.bytes, std.math.maxInt(i64))) }
                     else
                         .null);
-                    try r.put(arena, "lines", .null);
-                    try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
-                    try r.put(arena, "frecency", .{ .int = 0 });
                     try r.put(arena, "mtime", if (stat) |s| .{ .int = s.mtime_s } else .null);
-                    try put_wide_cells(arena, &r, .file, true, .null);
                     try rows.append(arena, r);
                 },
             }
@@ -4554,6 +4871,11 @@ fn query_needs_lines(obj: std.json.ObjectMap) bool {
     }
     return false;
 }
+fn query_needs_tree_size(obj: std.json.ObjectMap) bool {
+    const sel = obj.get("select") orelse return true;
+    if (!select_has_columns(sel)) return true;
+    return query_names_column(obj, "tree_size");
+}
 
 fn is_fff_path_hint(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -4626,6 +4948,12 @@ fn extract_path_query_hint(obj: std.json.ObjectMap) []const u8 {
             for (keys) |k| {
                 if (ops.get(k)) |v| {
                     if (v == .string and v.string.len > 0) break :blk v.string;
+                }
+            }
+            if (ops.get("like")) |v| {
+                if (v == .string) {
+                    const lit = like_static_prefix(v.string);
+                    if (lit.len > 0) break :blk lit;
                 }
             }
             break :blk "";

@@ -2088,3 +2088,312 @@ test "query: symbols line is the declaration line, after attributes and decorato
         }
     }
 }
+test "repo_query: from=files path prefix pushdown covers prefix, like, sibling prefix, and dir" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "src/runner/a.zig", "pub fn a() void {}\n");
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/runner/sub/b.zig",
+        "pub fn b() void {\n    return;\n}\n",
+    );
+    try TestFixture.write_file(fx.tmp.dir, "src/runner.zig", "pub const root = 1;\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/runner_extra/c.zig", "pub const c = 2;\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/api_events.zig", "pub const e = 1;\n");
+    try TestFixture.write_file(
+        fx.tmp.dir,
+        "src/agent/api_events_test.zig",
+        "test \"e\" {}\n// line 2\n",
+    );
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/api-events.zig", "pub const dash = 1;\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/other.zig", "pub const other = 1;\n");
+    try TestFixture.write_file(fx.tmp.dir, "src_extra/d.zig", "pub const d = 3;\n");
+
+    // 1. prefix without trailing slash includes exact dir, file, and sibling prefix matches
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/runner\"}}," ++
+                "\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expect(!parsed.object.get("partial").?.bool);
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 4), rows.len);
+        const expected = [_]struct { path: []const u8, lines: i64 }{
+            .{ .path = "src/runner.zig", .lines = 1 },
+            .{ .path = "src/runner/a.zig", .lines = 1 },
+            .{ .path = "src/runner/sub/b.zig", .lines = 3 },
+            .{ .path = "src/runner_extra/c.zig", .lines = 1 },
+        };
+        for (expected, rows) |exp, row| {
+            try std.testing.expectEqualStrings(exp.path, row.object.get("path").?.string);
+            try std.testing.expectEqual(exp.lines, row.object.get("lines").?.integer);
+        }
+        try std.testing.expectEqual(@as(i64, 4), parsed.object.get("files_scanned").?.integer);
+    }
+
+    // 2. prefix WITH trailing slash excludes sibling prefix and sibling file
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/runner/\"}}," ++
+                "\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqualStrings("src/runner/a.zig", rows[0].object.get("path").?.string);
+        try std.testing.expectEqualStrings(
+            "src/runner/sub/b.zig",
+            rows[1].object.get("path").?.string,
+        );
+    }
+
+    // 3. like with static directory prefix and `_` wildcard preserves wildcard semantics
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"like\":\"src/agent/api_events%\"}}," ++
+                "\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), rows.len);
+        try std.testing.expectEqualStrings(
+            "src/agent/api-events.zig",
+            rows[0].object.get("path").?.string,
+        );
+        try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("lines").?.integer);
+        try std.testing.expectEqualStrings(
+            "src/agent/api_events.zig",
+            rows[1].object.get("path").?.string,
+        );
+        try std.testing.expectEqual(@as(i64, 1), rows[1].object.get("lines").?.integer);
+        try std.testing.expectEqualStrings(
+            "src/agent/api_events_test.zig",
+            rows[2].object.get("path").?.string,
+        );
+        try std.testing.expectEqual(@as(i64, 2), rows[2].object.get("lines").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), parsed.object.get("files_scanned").?.integer);
+    }
+
+    // 4. kind="dir" with path prefix still includes `"src"`, nested dirs, and `"src_extra"`
+    {
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"kind\":\"dir\",\"path\":{\"prefix\":\"src\"}}," ++
+                "\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        const expected_dirs = [_][]const u8{
+            "src",
+            "src/agent",
+            "src/runner",
+            "src/runner/sub",
+            "src/runner_extra",
+            "src_extra",
+        };
+        try std.testing.expectEqual(expected_dirs.len, rows.len);
+        for (expected_dirs, rows) |exp, row| {
+            try std.testing.expectEqualStrings(exp, row.object.get("path").?.string);
+            try std.testing.expectEqualStrings("dir", row.object.get("kind").?.string);
+        }
+        // Regular files must not be measured when `where` restricts `kind="dir"`.
+        try std.testing.expectEqual(@as(i64, 0), parsed.object.get("files_scanned").?.integer);
+    }
+
+    // 5. symlink target with path prefix still finds links inside ancestor directory
+    {
+        try fx.tmp.dir.symLink(std.testing.io, "main.zig", "src/inside.zig", .{});
+        const r = try run_repo_query(
+            &fx.scout,
+            arena,
+            "{\"from\":\"files\",\"select\":[\"path\",\"target\"]," ++
+                "\"where\":{\"path\":{\"prefix\":\"src/inside\"},\"target\":{\"ne\":null}}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("src/inside.zig", rows[0].object.get("path").?.string);
+        try std.testing.expectEqualStrings("src/main.zig", rows[0].object.get("target").?.string);
+    }
+}
+
+const CountingTree = struct {
+    inner: tree_module.Tree,
+    listed: std.ArrayList([]const u8) = .empty,
+    read_files: std.ArrayList([]const u8) = .empty,
+    log_arena: Allocator,
+
+    const VTABLE: tree_module.Tree.VTable = .{
+        .kind = kind,
+        .list = list,
+        .read = read,
+    };
+
+    fn tree(self: *CountingTree) tree_module.Tree {
+        return .{
+            .context = self,
+            .vtable = &VTABLE,
+            .checkout = self.inner.checkout,
+            .read_scope = self.inner.read_scope,
+        };
+    }
+
+    fn kind(context: *anyopaque, path: []const u8) ?tree_module.Kind {
+        const self: *CountingTree = @ptrCast(@alignCast(context));
+        return self.inner.kind(path);
+    }
+
+    fn list(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        entries_max: u32,
+    ) Allocator.Error!tree_module.Listing {
+        const self: *CountingTree = @ptrCast(@alignCast(context));
+        try self.listed.append(self.log_arena, try self.log_arena.dupe(u8, path));
+        return self.inner.list(arena, path, entries_max);
+    }
+
+    fn read(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!tree_module.Read {
+        const self: *CountingTree = @ptrCast(@alignCast(context));
+        // Ignore dot-files read for ignore rules (`.gitignore`, `.ignore`, `.git/...`).
+        const base = std.fs.path.basename(path);
+        if (base.len == 0 or base[0] != '.') {
+            try self.read_files.append(self.log_arena, try self.log_arena.dupe(u8, path));
+        }
+        return self.inner.read(arena, path, bytes_max);
+    }
+
+    fn saw(paths: []const []const u8, target: []const u8) bool {
+        for (paths) |p| {
+            if (std.mem.eql(u8, p, target)) return true;
+        }
+        return false;
+    }
+};
+
+test "repo_query: from=files skips walking and reading files eliminated by prefix or metadata" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+
+    try TestFixture.write_file(fx.tmp.dir, "src/runner/job.zig", "pub fn job() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/runner/notes.md", "# notes\nline 2\nline 3\n");
+    try TestFixture.write_file(fx.tmp.dir, "unrelated/huge.txt", "a\nb\nc\nd\ne\n");
+
+    var counting: CountingTree = .{
+        .inner = fx.scout.tree,
+        .log_arena = arena,
+    };
+    var scout = fx.scout;
+    scout.tree = counting.tree();
+
+    // 1. Path prefix prunes unrelated folders and ext filter skips reading non-zig files.
+    {
+        const r = try run_repo_query(
+            &scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/runner\"}," ++
+                "\"ext\":\"zig\"}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings(
+            "src/runner/job.zig",
+            rows[0].object.get("path").?.string,
+        );
+        try std.testing.expectEqual(@as(i64, 1), rows[0].object.get("lines").?.integer);
+
+        // Unrelated directories must never be listed.
+        try std.testing.expect(!CountingTree.saw(counting.listed.items, "docs"));
+        try std.testing.expect(!CountingTree.saw(counting.listed.items, "config"));
+        try std.testing.expect(!CountingTree.saw(counting.listed.items, "unrelated"));
+        // Only the matched file is read; rejected sibling and outside files are never read.
+        try std.testing.expectEqual(@as(usize, 1), counting.read_files.items.len);
+        try std.testing.expectEqualStrings("src/runner/job.zig", counting.read_files.items[0]);
+    }
+
+    // 2. Three-valued partial evaluation preserves `any` mixing cheap `ext` with deferred `lines`.
+    {
+        counting.listed.clearRetainingCapacity();
+        counting.read_files.clearRetainingCapacity();
+        const r = try run_repo_query(
+            &scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/runner/\"}," ++
+                "\"any\":[{\"ext\":\"zig\"},{\"lines\":{\"gt\":2}}]},\"order\":\"path\"}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        const rows = parsed.object.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqualStrings(
+            "src/runner/job.zig",
+            rows[0].object.get("path").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            "src/runner/notes.md",
+            rows[1].object.get("path").?.string,
+        );
+        try std.testing.expect(!CountingTree.saw(counting.read_files.items, "unrelated/huge.txt"));
+    }
+
+    // 3. On DiskTree, an oversized/denied path outside the prefix is untouched and stays complete.
+    {
+        const DenyOutside = struct {
+            fn check(_: *anyopaque, _: Allocator, p: []const u8) Allocator.Error![]const u8 {
+                if (std.mem.find(u8, p, "unrelated") != null) return "denied unrelated";
+                return "";
+            }
+        };
+        var dummy: u8 = 0;
+        var disk_scout = fx.scout;
+        disk_scout.bounds.file_bytes_max = 8;
+        disk_scout.tree.read_scope = .{ .context = &dummy, .check = DenyOutside.check };
+        const r = try run_repo_query(
+            &disk_scout,
+            arena,
+            "{\"from\":\"files\",\"where\":{\"path\":{\"prefix\":\"src/runner/\"}}}",
+            true,
+        );
+        try std.testing.expect(!r.failed);
+        const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, r.details_json, .{});
+        try std.testing.expect(!parsed.object.get("partial").?.bool);
+        try std.testing.expectEqual(@as(i64, 2), parsed.object.get("files_scanned").?.integer);
+    }
+}
