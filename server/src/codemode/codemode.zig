@@ -696,6 +696,7 @@ const Runner = struct {
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
+    /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
     /// delayed by a wait loop.
@@ -2779,6 +2780,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_string_field = string_field;
     ev.on_soft_concat = record_soft_concat;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
+    // io and os: each effect is a tool call after its capability check (support/io.zig).
+    try io_lib.setup(ev);
     try os_lib.setup(ev);
     // Seed package.loaded with the installed tables, including io and os.
     try lua_load.setup_files(ev);
@@ -12591,6 +12594,7 @@ fn lua_recipe_list(ev: *Eval, _: []const Value, _: FuncId) LuaFailure![]const Va
 }
 
 fn lua_recipe_save(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const runner = runner_of(ev);
     const gpa = runner.gpa orelse ev.arena;
     const given = lib.arg(args, 0);

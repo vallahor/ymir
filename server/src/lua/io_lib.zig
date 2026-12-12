@@ -123,6 +123,9 @@ fn io_open(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     var mode: []const u8 = "r";
     if (lib.arg(args, 1).kind != .nil) mode = try check_path(ev, args, 1, "open");
     if (!cm_io.mode_ok(mode)) return lib.arg_error(ev, 1, "open", "invalid mode");
+    if (mode[0] != 'r' or std.mem.findScalar(u8, mode, '+') != null) {
+        try eval.check_tainted_args(ev, args);
+    }
     switch (try open_file(ev, path, mode)) {
         .fail => |fl| return result_fail(ev, fl),
         .t => |t| return lib.ret1(ev, value.table_value(t)),
@@ -187,6 +190,7 @@ fn write_to(
                 if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s,
             ),
             .disk => {
+                try eval.check_tainted_args(ev, &.{v});
                 if (try cm_io.write_disk(&ev.io.core, f, s)) |fl| {
                     return result_fail(ev, fl);
                 }
@@ -434,6 +438,7 @@ pub const POPEN_WRITE_LINE = "io.popen: mode \"w\" is not supported here: the co
     "through the bash tool at once; write its input to a file and redirect it (cmd < file)";
 
 fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    try eval.check_tainted_args(ev, args);
     const command = try check_path(ev, args, 0, "popen");
     const Mode = enum { r, w };
     const mode: Mode = if (lib.arg(args, 1).kind == .nil) .r else mode: {

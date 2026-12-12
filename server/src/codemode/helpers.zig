@@ -7096,6 +7096,7 @@ fn format_remove_cmd(
 }
 
 fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const c: Call = .of(ev, f);
     const given = lib.arg(args, 0);
     var dir_str: []const u8 = "";
@@ -9639,6 +9640,7 @@ fn lesson_text(c: Call, answer: Value, note: []const u8) LuaFailure![]const Valu
 /// lesson and gives its saved line. problem= is symptom, rule= fix (a list: its lines),
 /// files= and paths= cites (a string: one).
 fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    try eval.check_tainted_args(ev, args);
     const c: Call = .of(ev, f);
     const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), null, null));
     const t = named.table;

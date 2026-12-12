@@ -2763,7 +2763,7 @@ test "codemode helpers: an empty mail wait that changed nothing has no trace" {
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
             .source = "text(pcall(wait, {timeout = 1}))",
-            .text = "true",
+            .text = "true nil No mail after 1 s.",
         },
     };
     for (cases) |c| {

@@ -34,6 +34,7 @@ pub fn setup(ev: *Eval) Error!void {
 /// feed), then true or nil, "exit", the code. No command: true (a shell is there).
 fn os_execute(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (lib.arg(args, 0).kind == .nil) return lib.ret1(ev, value.TRUE);
+    try eval.check_tainted_args(ev, args);
     const command = try check_text(ev, args, 0, "execute");
     switch (try cm_io.os_execute(&ev.io.core, ev.arena, command)) {
         .fail => |fl| return result_fail(ev, fl),
@@ -68,12 +69,14 @@ fn result_fail(ev: *Eval, fl: cm_io.Fail) Error![]const Value {
 }
 
 fn os_remove(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    try eval.check_tainted_args(ev, args);
     const path = try check_text(ev, args, 0, "remove");
     if (try cm_io.os_remove(&ev.io.core, ev.arena, path)) |fl| return result_fail(ev, fl);
     return lib.ret1(ev, value.TRUE);
 }
 
 fn os_rename(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    try eval.check_tainted_args(ev, args);
     const from = try check_text(ev, args, 0, "rename");
     const to = try check_text(ev, args, 1, "rename");
     if (try cm_io.os_rename(&ev.io.core, ev.arena, from, to)) |fl| return result_fail(ev, fl);
