@@ -600,6 +600,8 @@ const Runner = struct {
 
     /// The calls the observer saw start.
     observed: u32 = 0,
+    /// Session-scoped 1-based codemode call number for read deduplication (0: no session store).
+    read_call_num: u32 = 0,
     /// The gate refused the last call.
     gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
@@ -810,6 +812,8 @@ pub const SessionStore = struct {
     brake: loop_brake.Brake = .{},
     /// The signature() and contract() texts the session's runs gave (discovery.zig).
     discovery: discovery.DiscoveryDedup = .{},
+    /// Session-scoped file lines already shown to the model and their exact file identity.
+    read_history: unified_read.ReadHistory = .{},
 
     /// A fold dropped the history: the brake's streak and the shown texts go with it.
     pub fn on_fold(store: *SessionStore, io: std.Io) void {
@@ -817,6 +821,7 @@ pub const SessionStore = struct {
         defer store.mutex.unlock(io);
         store.brake.reset();
         store.discovery.reset_on_fold();
+        store.read_history.reset_on_fold();
     }
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
@@ -825,6 +830,7 @@ pub const SessionStore = struct {
             gpa.free(entry.key_ptr.*);
             gpa.free(entry.value_ptr.*);
         }
+        store.read_history.deinit(gpa);
         store.parsers.deinit(gpa);
         store.values.deinit(gpa);
         store.* = undefined;
@@ -849,6 +855,38 @@ pub const SessionStore = struct {
         try store.values.put(gpa, kept_key, kept);
     }
 };
+/// Advances and returns the session's 1-based codemode call counter for `read_history`.
+fn begin_read_call(options: Options) u32 {
+    const store = options.session_store orelse return 0;
+    const io = options.io orelse return 0;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    return store.read_history.begin_call();
+}
+
+fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
+    if (raw_path.len == 0) return;
+    const store = runner.options.session_store orelse return;
+    const io = runner.options.io orelse return;
+    const canonical = try unified_read.resolve_canonical_path(
+        runner.arena,
+        io,
+        runner.options.root,
+        raw_path,
+    );
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    store.read_history.invalidate(canonical);
+}
+
+fn invalidate_all_reads(runner: *Runner) void {
+    const store = runner.options.session_store orelse return;
+    const io = runner.options.io orelse return;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    store.read_history.invalidate_all();
+}
+
 /// The session's signature() and contract() dedup for a new run; null: the run has no session.
 fn discovery_link(options: Options) ?discovery.Link {
     const store = options.session_store orelse return null;
@@ -1562,6 +1600,7 @@ fn resume_run(
         if (options.explore) |state| state.finder else null,
         options.stop,
     );
+    runner.read_call_num = begin_read_call(options);
     helpers.bind_discovery(&k.ev, discovery_link(options));
     rebind_forge_host(&k.ev, &runner);
     const resumed = engine.resume_tree(
@@ -2704,6 +2743,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
     );
+    runner.read_call_num = begin_read_call(runner.options);
     helpers.bind_discovery(ev, discovery_link(runner.options));
     // Mail and run waits share the router; subagent sessions also allow wait{} to end the turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
@@ -4451,6 +4491,9 @@ fn record_nested(
         .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
+    if (target.is_patch() and !result.failed) {
+        try invalidate_read_path(runner, call.path);
+    }
     const patch = if (target.is_patch() and !result.failed)
         try details_patch(arena, result.details_json)
     else
@@ -5088,6 +5131,7 @@ fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const got = try runner.revert.?.mark_targets(runner.arena, @intCast(id.u.i));
     var undone: Revert.Report = .{ .outside = got.outside };
     try run_revert(ev, runner, "revert", got.targets, &undone);
+    invalidate_all_reads(runner);
     return revert_value(ev, runner, &undone);
 }
 
@@ -5103,6 +5147,7 @@ fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
     if (runner.revert.?.change_target(index)) |target| {
         const label = try runner.arena.print("revert {s}", .{runner.revert.?.shown(target.path)});
         try run_revert(ev, runner, label, &.{target}, &undone);
+        try invalidate_read_path(runner, target.path);
     }
     return revert_value(ev, runner, &undone);
 }
@@ -8618,6 +8663,274 @@ fn lua_string_list(ev: *Eval, tbl: TableId) LuaFailure![]const []const u8 {
     return list.items;
 }
 
+fn is_structured_call(ev: *Eval, args: []const Value) bool {
+    if (args.len < 2 or args[1].kind != .table) return false;
+    return value.truthy(value.raw_get_str(&ev.o, args[1].u.t, "structured"));
+}
+
+fn is_dedup_delegated_read(ev: *Eval, tbl: TableId) bool {
+    if (value.raw_get_str(&ev.o, tbl, "path").kind != .string) return false;
+    const skip_keys = [_][]const u8{
+        "outline",
+        "symbol",
+        "symbols",
+        "region",
+        "raw",
+        "byte",
+        "bytes",
+        "body",
+        "kinds",
+        "callers",
+    };
+    for (skip_keys) |k| {
+        const v = value.raw_get_str(&ev.o, tbl, k);
+        if (v.kind != .nil and !(v.kind == .bool and !v.u.b)) return false;
+    }
+    return true;
+}
+
+fn parse_fx2_line_range(text: []const u8) ?unified_read.LineRange {
+    const marker = "\nlines: ";
+    const at = std.mem.find(u8, text, marker) orelse return null;
+    const rest = text[at + marker.len ..];
+    const of_pos = std.mem.find(u8, rest, " of ") orelse return null;
+    const span = rest[0..of_pos];
+    const dash = std.mem.findScalar(u8, span, '-') orelse return null;
+    const first = std.fmt.parseInt(u32, span[0..dash], 10) catch return null;
+    const last = std.fmt.parseInt(u32, span[dash + 1 ..], 10) catch return null;
+    if (first == 0 or last < first) return null;
+    return .{ .first = first, .last = last };
+}
+
+fn try_dedup_delegated_read(
+    ev: *Eval,
+    runner: *Runner,
+    tbl: TableId,
+) LuaFailure!?Value {
+    const store = runner.options.session_store orelse return null;
+    const store_gpa = runner.options.store_allocator orelse return null;
+    const io = runner.options.io orelse return null;
+    if (runner.options.root.len == 0 or runner.read_call_num == 0) return null;
+
+    const path_v = value.raw_get_str(&ev.o, tbl, "path");
+    if (path_v.kind != .string) return null;
+    const raw_path = value.as_str(&ev.o, path_v);
+
+    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = raw_path }, .{});
+    const checked = try gate_check_path(ev, "read", gate_json);
+    if (checked.refused) |why| return eval.throw(ev, why);
+
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
+        return null;
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) return null;
+
+    var shown_copy: []unified_read.LineRange = &.{};
+    var prev_call: u32 = 0;
+    {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        const info = store.read_history.check_unchanged(
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+        ) orelse return null;
+        prev_call = info.call_num;
+        shown_copy = try scratch.dupe(unified_read.LineRange, info.shown);
+    }
+
+    const off_v = value.raw_get_str(&ev.o, tbl, "offset");
+    const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
+    const off_raw: u32 = if (off_v.kind == .int and off_v.u.i > 0) @intCast(off_v.u.i) else 1;
+    const lim_raw: u32 = if (lim_v.kind == .int and lim_v.u.i > 0)
+        @intCast(lim_v.u.i)
+    else
+        @import("../harness/files.zig").READ_LINES_MAX;
+    const clamped = off_raw > total;
+    const first: u32 = if (clamped) (total -| @max(lim_raw, 1)) + 1 else off_raw;
+    const last: u32 = if (clamped) total else @min(total, first +| lim_raw -| 1);
+    const asked = [_]unified_read.LineRange{.{ .first = first, .last = last }};
+    const unseen = try unified_read.subtract_shown(scratch, &asked, shown_copy);
+
+    const header = try unified_read.format_unchanged_header(scratch, prev_call, shown_copy);
+    const rendered = try unified_read.render_unseen_ranges(
+        scratch,
+        id,
+        unseen,
+        @import("../harness/files.zig").READ_TEXT_MAX,
+    );
+    if (rendered.shown.len > 0) {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            runner.read_call_num,
+            rendered.shown,
+        );
+    }
+    const combined = if (rendered.text.len > 0)
+        try std.mem.concat(scratch, u8, &.{ header, rendered.text })
+    else
+        header;
+    const enc = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(tbl)}));
+    try nested_record(runner, .{
+        .name = "read",
+        .args_json = enc,
+        .text = "",
+        .failed = false,
+        .refused = false,
+        .structured = false,
+        .number = 0,
+    });
+    return try value.str_copy(&ev.o, ev.arena, combined);
+}
+
+fn record_delegated_read_text(
+    runner: *Runner,
+    arena: Allocator,
+    raw_path: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0 or runner.read_call_num == 0) return;
+
+    const range = parse_fx2_line_range(text) orelse return;
+    const id = (try unified_read.load_file_identity(arena, io, runner.options.root, raw_path)) orelse
+        return;
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) return;
+
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_shown(
+        store_gpa,
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        total,
+        runner.read_call_num,
+        &.{range},
+    );
+}
+
+fn record_unified_read_entries(
+    runner: *Runner,
+    scratch: Allocator,
+    raw_path: []const u8,
+    entries: []const unified_read.ReadEntry,
+) Allocator.Error!void {
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0 or runner.read_call_num == 0) return;
+
+    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
+        return;
+    var ranges: std.ArrayList(unified_read.LineRange) = .empty;
+    for (entries) |e| {
+        if (e.first > 0 and e.last >= e.first) {
+            try ranges.append(scratch, .{ .first = e.first, .last = e.last });
+        }
+    }
+    if (ranges.items.len == 0) return;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_shown(
+        store_gpa,
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        @intCast(id.lines.len),
+        runner.read_call_num,
+        ranges.items,
+    );
+}
+
+fn apply_unified_read_dedup(
+    runner: *Runner,
+    scratch: Allocator,
+    raw_path: []const u8,
+    entries: []const unified_read.ReadEntry,
+    original_text: []const u8,
+    max_bytes: ?usize,
+) Allocator.Error![]const u8 {
+    const store = runner.options.session_store orelse return original_text;
+    const store_gpa = runner.options.store_allocator orelse return original_text;
+    const io = runner.options.io orelse return original_text;
+    if (runner.options.root.len == 0 or runner.read_call_num == 0) return original_text;
+
+    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
+        return original_text;
+    const total: u32 = @intCast(id.lines.len);
+
+    var asked: std.ArrayList(unified_read.LineRange) = .empty;
+    for (entries) |e| {
+        if (e.first > 0 and e.last >= e.first) {
+            try asked.append(scratch, .{ .first = e.first, .last = e.last });
+        }
+    }
+    if (asked.items.len == 0) return original_text;
+
+    var shown_copy: []unified_read.LineRange = &.{};
+    var prev_call: u32 = 0;
+    var was_unchanged = false;
+    {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        if (store.read_history.check_unchanged(id.canonical_path, id.bytes, id.mtime_ns)) |info| {
+            was_unchanged = true;
+            prev_call = info.call_num;
+            shown_copy = try scratch.dupe(unified_read.LineRange, info.shown);
+        }
+    }
+
+    if (!was_unchanged) {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            runner.read_call_num,
+            asked.items,
+        );
+        return original_text;
+    }
+
+    const unseen = try unified_read.subtract_shown(scratch, asked.items, shown_copy);
+    const header = try unified_read.format_unchanged_header(scratch, prev_call, shown_copy);
+    const budget = max_bytes orelse unified_read.DEFAULT_OUTPUT_BYTES;
+    const rendered = try unified_read.render_unseen_ranges(scratch, id, unseen, budget);
+    if (rendered.shown.len > 0) {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            runner.read_call_num,
+            rendered.shown,
+        );
+    }
+    if (rendered.text.len == 0) return header;
+    return try std.mem.concat(scratch, u8, &.{ header, rendered.text });
+}
+
 fn has_unified_read_options(ev: *Eval, tbl: TableId) bool {
     const keys = [_][]const u8{
         "whole",
@@ -8650,11 +8963,20 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         fields_val = value.table_value(tbl);
     }
 
+    const is_structured = is_structured_call(ev, args);
+
     // Standard path/offset/limit/outline/symbol delegates cleanly to the catalog `read` tool.
     if (fields_val.kind != .table or !has_unified_read_options(ev, fields_val.u.t)) {
         if (runner.helper_tools) |ht| {
             const read_fn = value.raw_get_str(&ev.o, ht, "read");
             if (read_fn.kind == .function) {
+                const track_dedup = fields_val.kind == .table and !is_structured and
+                    is_dedup_delegated_read(ev, fields_val.u.t);
+                if (track_dedup and !value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"))) {
+                    if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
+                        return lib.ret1(ev, dedup_val);
+                    }
+                }
                 var fwd: [3]Value = undefined;
                 var n: usize = 0;
                 if (args.len > 0) {
@@ -8665,7 +8987,19 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         n += 1;
                     }
                 }
-                return eval.call_value(ev, read_fn, fwd[0..n]);
+                const out_vals = try eval.call_value(ev, read_fn, fwd[0..n]);
+                if (track_dedup and out_vals.len > 0 and out_vals[0].kind == .string) {
+                    const p_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
+                    if (p_v.kind == .string) {
+                        try record_delegated_read_text(
+                            runner,
+                            ev.arena,
+                            value.as_str(&ev.o, p_v),
+                            value.as_str(&ev.o, out_vals[0]),
+                        );
+                    }
+                }
+                return out_vals;
             }
         }
         return eval.throw(ev, "read: tool is not available");
@@ -8777,7 +9111,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             .finder = if (runner.options.explore) |ex| ex.finder else null,
             .max_output_bytes = req.max_bytes,
         };
-        const res = unified_read.execute(scratch_arena.allocator(), &ctx, req) catch |err|
+        var res = unified_read.execute(scratch_arena.allocator(), &ctx, req) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -8788,6 +9122,30 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     );
                 },
             };
+        if (req.path) |raw_path| {
+            if (res.mode == .whole) {
+                try record_unified_read_entries(runner, scratch_arena.allocator(), raw_path, res.entries);
+            } else if (res.mode == .ranges and !is_structured) {
+                res.text = try apply_unified_read_dedup(
+                    runner,
+                    scratch_arena.allocator(),
+                    raw_path,
+                    res.entries,
+                    res.text,
+                    req.max_bytes,
+                );
+            }
+        }
+        const enc = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+        try nested_record(runner, .{
+            .name = "read",
+            .args_json = enc,
+            .text = "",
+            .failed = false,
+            .refused = false,
+            .structured = is_structured,
+            .number = 0,
+        });
         return lib.ret1(ev, try read_result_to_lua(ev, res));
     }
 
@@ -9089,6 +9447,7 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (outcome.failed) {
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
+    invalidate_all_reads(runner);
     const details_str = try value.str_copy(&ev.o, ev.arena, outcome.details_json);
     const result = try json.decode(ev, details_str);
     if (result.kind != .table) return lib.ret1(ev, result);

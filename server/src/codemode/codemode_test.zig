@@ -8535,6 +8535,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
             "#r.lines..'|'..r.lines[1]..'|'..r.lines[3])",
     );
 
+    tree.session.codemode.session_store.on_fold(io);
     const multi_want =
         "path: lines.txt\nlines: 1-2, 5-6 of 6\ntext[4\t]{line\ttext:raw}:\n" ++
         "  1\tone\n  2\ttwo\n  5\tfive\n  6\tsix\n";
@@ -8548,6 +8549,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
     );
 
     // Clamp at EOF and past EOF
+    tree.session.codemode.session_store.on_fold(io);
     try tree.expect_text(
         "path: lines.txt\nlines: 5-6 of 6\ntext[2\t]{line\ttext:raw}:\n  5\tfive\n  6\tsix\n",
         "text(read{path='lines.txt', lines={5, 20}})",
@@ -8563,6 +8565,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
         "local r=read{path='lines.txt', lines=true}; " ++
             "text(#r.lines..'|'..r.lines[1]..'|'..r.lines[6])",
     );
+    tree.session.codemode.session_store.on_fold(io);
     try tree.expect_text(single_want, "text(read{path='lines.txt', offset=2, limit=3})");
 
     // Invalid ranges fail cleanly
@@ -8733,4 +8736,77 @@ test "codemode resume: edit=K patches the K-th edit item directly and hint shows
     const resumed2 = try tree.run("resume{run=\"r2\", edit=1, old=\"gamma = 3\"}");
     try testing.expect(!resumed2.is_error);
     try expect_has(resumed2.text, "one|alpha = 10\nbeta = 20 -- ]=] ok\ngamma = 30\n");
+}
+
+test "codemode read: unchanged re-read returns compact header plus only unseen lines and invalidates on change" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "re.txt",
+        .data = "one\ntwo\nthree\nfour\nfive\nsix\n",
+    });
+
+    // Call 1: initial read shows lines 1-3.
+    const want_1_3 =
+        "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\ttwo\n  3\tthree\n";
+    try tree.expect_text(want_1_3, "text(read{path='re.txt', lines={1, 3}})");
+
+    // Call 2: exact re-read returns one line, no duplicate text.
+    try tree.expect_text(
+        "unchanged since call 1; shown lines 1-3\n",
+        "text(read{path='re.txt', lines={1, 3}})",
+    );
+
+    // Call 3: overlapping range returns header + only unseen lines 4-5.
+    const want_unseen_4_5 =
+        "unchanged since call 1; shown lines 1-3\n" ++
+        "path: re.txt\nlines: 4-5 of 6\ntext[2\t]{line\ttext:raw}:\n" ++
+        "  4\tfour\n  5\tfive\n";
+    try tree.expect_text(want_unseen_4_5, "text(read{path='re.txt', lines={2, 5}})");
+
+    // Call 4: offset/limit covered by 1-5 returns one line referencing call 3.
+    try tree.expect_text(
+        "unchanged since call 3; shown lines 1-5\n",
+        "text(read{path='re.txt', offset=1, limit=5})",
+    );
+
+    // Call 5: whole=true always returns full text and records lines 1-6.
+    try tree.expect_text(
+        "one\ntwo\nthree\nfour\nfive\nsix\n",
+        "text(read{path='re.txt', whole=true})",
+    );
+
+    // Call 6: subsequent slice after whole=true is deduplicated.
+    try tree.expect_text(
+        "unchanged since call 5; shown lines 1-6\n",
+        "text(read{path='re.txt', lines={1, 6}})",
+    );
+
+    // Call 7 + 8: edit invalidates the file; next read returns full lines.
+    const edited = try tree.run("edit{path='re.txt', old='two', new='TWO'}");
+    try testing.expect(!edited.is_error);
+    const want_after_edit =
+        "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\tTWO\n  3\tthree\n";
+    try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
+
+    // Call 9 + 10: write invalidates even if content looks similar.
+    const wrote = try tree.run("write{path='re.txt', content='one\\nTWO\\nthree\\nfour\\nfive\\nsix\\n'}");
+    try testing.expect(!wrote.is_error);
+    try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
+
+    // Call 11 + 12: shell change invalidates the file.
+    const sh = try tree.run("run{cmd='printf \"ONE\\nTWO\\nthree\\nfour\\nfive\\nsix\\n\" > re.txt'}");
+    try testing.expect(!sh.is_error);
+    const want_after_shell =
+        "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
+        "  1\tONE\n  2\tTWO\n  3\tthree\n";
+    try tree.expect_text(want_after_shell, "text(read{path='re.txt', lines={1, 3}})");
+
+    // Fold clears shown history; next read returns full lines again.
+    tree.session.codemode.session_store.on_fold(io);
+    try tree.expect_text(want_after_shell, "text(read{path='re.txt', lines={1, 3}})");
 }

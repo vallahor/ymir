@@ -44,6 +44,353 @@ pub const LineRange = struct {
     last: u32,
 };
 
+/// File content identity loaded from disk for exact unchanged checks across session reads/edits.
+pub const FileIdentity = struct {
+    canonical_path: []const u8,
+    display_path: []const u8,
+    bytes: []const u8,
+    lines: []const []const u8,
+    mtime_ns: ?i96 = null,
+};
+
+/// Result of checking whether a line range of a file was shown to the model and is unchanged.
+pub const RangeStatus = enum { ok, not_shown, changed };
+
+/// Previously shown lines for an unchanged file in the current session.
+pub const UnchangedInfo = struct {
+    call_num: u32,
+    shown: []const LineRange,
+};
+
+/// Session-scoped record of file lines already shown to the model and their exact file identity.
+/// Shared by re-read deduplication and line-range edit guards.
+pub const ReadHistory = struct {
+    call_seq: u32 = 0,
+    files: std.StringHashMapUnmanaged(FileRecord) = .empty,
+
+    const FileRecord = struct {
+        valid: bool = false,
+        sha256: [32]u8 = undefined,
+        size: usize = 0,
+        mtime_ns: ?i96 = null,
+        total_lines: u32 = 0,
+        call_num: u32 = 0,
+        shown: std.ArrayList(LineRange) = .empty,
+    };
+
+    pub fn deinit(self: *ReadHistory, gpa: Allocator) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            entry.value_ptr.shown.deinit(gpa);
+        }
+        self.files.deinit(gpa);
+        self.* = .{};
+    }
+
+    /// Starts a new codemode call in this session and returns its 1-based call number.
+    pub fn begin_call(self: *ReadHistory) u32 {
+        self.call_seq += 1;
+        return self.call_seq;
+    }
+
+    /// Clears all shown state on fold without requiring allocation.
+    pub fn reset_on_fold(self: *ReadHistory) void {
+        self.invalidate_all();
+    }
+
+    /// Marks every tracked file stale (used on fold and broad reverts).
+    pub fn invalidate_all(self: *ReadHistory) void {
+        var it = self.files.valueIterator();
+        while (it.next()) |rec| {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+        }
+    }
+
+    /// Invalidates a single file's shown state immediately (on edit or write).
+    pub fn invalidate(self: *ReadHistory, canonical_path: []const u8) void {
+        if (self.files.getPtr(canonical_path)) |rec| {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+        }
+    }
+
+    /// Returns the unchanged shown summary when `bytes` and `mtime_ns` match the stored file;
+    /// invalidates the stored entry and returns null if the file changed.
+    pub fn check_unchanged(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+    ) ?UnchangedInfo {
+        const rec = self.files.getPtr(canonical_path) orelse return null;
+        if (!rec.valid or rec.shown.items.len == 0) return null;
+        if (!record_matches(rec, bytes, mtime_ns)) {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+            return null;
+        }
+        return .{ .call_num = rec.call_num, .shown = rec.shown.items };
+    }
+
+    /// Checks whether lines `first..last` were shown and the file is unchanged since that read.
+    pub fn has_shown_range(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        first: u32,
+        last: u32,
+    ) RangeStatus {
+        const rec = self.files.getPtr(canonical_path) orelse return .not_shown;
+        if (!rec.valid or rec.shown.items.len == 0) return .not_shown;
+        if (!record_matches(rec, bytes, mtime_ns)) {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+            return .changed;
+        }
+        for (rec.shown.items) |r| {
+            if (r.first <= first and last <= r.last) return .ok;
+        }
+        return .not_shown;
+    }
+
+    /// Records newly shown line ranges for `canonical_path` at `call_num`.
+    pub fn record_shown(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        total_lines: u32,
+        call_num: u32,
+        ranges: []const LineRange,
+    ) Allocator.Error!void {
+        var valid_count: usize = 0;
+        for (ranges) |r| {
+            if (r.first > 0 and r.last >= r.first) valid_count += 1;
+        }
+        if (valid_count == 0) return;
+
+        const digest = sha256_bytes(bytes);
+        if (self.files.getPtr(canonical_path)) |rec| {
+            const same = rec.valid and rec.size == bytes.len and
+                std.mem.eql(u8, &rec.sha256, &digest) and
+                (rec.mtime_ns == null or mtime_ns == null or rec.mtime_ns.? == mtime_ns.?);
+            if (!same) {
+                rec.shown.clearRetainingCapacity();
+                rec.valid = true;
+                rec.sha256 = digest;
+                rec.size = bytes.len;
+                rec.mtime_ns = mtime_ns;
+            }
+            rec.total_lines = total_lines;
+            rec.call_num = call_num;
+            for (ranges) |r| {
+                if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
+            }
+            coalesce_ranges(&rec.shown);
+            return;
+        }
+
+        const key = try gpa.dupe(u8, canonical_path);
+        errdefer gpa.free(key);
+        var rec: FileRecord = .{
+            .valid = true,
+            .sha256 = digest,
+            .size = bytes.len,
+            .mtime_ns = mtime_ns,
+            .total_lines = total_lines,
+            .call_num = call_num,
+        };
+        errdefer rec.shown.deinit(gpa);
+        for (ranges) |r| {
+            if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
+        }
+        coalesce_ranges(&rec.shown);
+        try self.files.put(gpa, key, rec);
+    }
+
+    fn record_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
+        if (rec.size != bytes.len) return false;
+        if (rec.mtime_ns != null and mtime_ns != null and rec.mtime_ns.? != mtime_ns.?) {
+            return false;
+        }
+        const digest = sha256_bytes(bytes);
+        return std.mem.eql(u8, &rec.sha256, &digest);
+    }
+};
+
+pub fn sha256_bytes(bytes: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn line_range_less(_: void, a: LineRange, b: LineRange) bool {
+    if (a.first != b.first) return a.first < b.first;
+    return a.last < b.last;
+}
+
+/// Sorts and merges overlapping or adjacent 1-based inclusive ranges in place.
+pub fn coalesce_ranges(list: *std.ArrayList(LineRange)) void {
+    if (list.items.len <= 1) return;
+    std.mem.sort(LineRange, list.items, {}, line_range_less);
+    var write: usize = 0;
+    for (list.items[1..]) |curr| {
+        var prev = &list.items[write];
+        if (curr.first <= prev.last +| 1) {
+            if (curr.last > prev.last) prev.last = curr.last;
+        } else {
+            write += 1;
+            list.items[write] = curr;
+        }
+    }
+    list.shrinkRetainingCapacity(write + 1);
+}
+
+/// Subtracts already-`shown` ranges from `asked` ranges, returning sorted coalesced unseen ranges.
+pub fn subtract_shown(
+    arena: Allocator,
+    asked: []const LineRange,
+    shown: []const LineRange,
+) Allocator.Error![]const LineRange {
+    var pending: std.ArrayList(LineRange) = .empty;
+    for (asked) |r| {
+        if (r.first > 0 and r.last >= r.first) try pending.append(arena, r);
+    }
+    if (pending.items.len == 0 or shown.len == 0) {
+        coalesce_ranges(&pending);
+        return pending.items;
+    }
+    coalesce_ranges(&pending);
+
+    var out: std.ArrayList(LineRange) = .empty;
+    for (pending.items) |req_r| {
+        var cur_first = req_r.first;
+        const cur_last = req_r.last;
+        for (shown) |s| {
+            if (s.last < cur_first) continue;
+            if (s.first > cur_last) break;
+            if (s.first > cur_first) {
+                try out.append(arena, .{ .first = cur_first, .last = s.first - 1 });
+            }
+            if (s.last >= cur_last) {
+                cur_first = cur_last +| 1;
+                break;
+            }
+            cur_first = s.last + 1;
+        }
+        if (cur_first <= cur_last) {
+            try out.append(arena, .{ .first = cur_first, .last = cur_last });
+        }
+    }
+    coalesce_ranges(&out);
+    return out.items;
+}
+
+/// Formats the one-line unchanged header: `unchanged since call N; shown lines a-b\n`.
+pub fn format_unchanged_header(
+    arena: Allocator,
+    call_num: u32,
+    shown: []const LineRange,
+) Allocator.Error![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("unchanged since call {d}; shown lines ", .{call_num}) catch return error.OutOfMemory;
+    for (shown, 0..) |r, idx| {
+        if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.print("{d}-{d}", .{ r.first, r.last }) catch return error.OutOfMemory;
+    }
+    w.writeByte('\n') catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Resolves a workspace-relative or absolute path to its canonical key for `ReadHistory`.
+pub fn resolve_canonical_path(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (raw_path.len == 0) return "";
+    const joined = if (std.fs.path.isAbsolute(raw_path) or root_path.len == 0)
+        raw_path
+    else
+        try std.fs.path.join(arena, &.{ root_path, raw_path });
+    return Io.Dir.cwd().realPathFileAlloc(io, joined, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.fs.path.resolve(arena, &.{joined}),
+    };
+}
+
+/// Loads a regular text file's bytes, mtime, lines, and canonical path; returns null if unreadable
+/// or binary.
+pub fn load_file_identity(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error!?FileIdentity {
+    if (raw_path.len == 0) return null;
+    const joined = if (std.fs.path.isAbsolute(raw_path) or root_path.len == 0)
+        raw_path
+    else
+        try std.fs.path.join(arena, &.{ root_path, raw_path });
+    var file = Io.Dir.cwd().openFile(io, joined, .{}) catch return null;
+    defer file.close(io);
+    const st = file.stat(io) catch return null;
+    if (st.kind != .file or st.size > FILE_BYTES_MAX) return null;
+
+    var reader_buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &reader_buf);
+    const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return null;
+
+    const canonical = Io.Dir.cwd().realPathFileAlloc(io, joined, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try std.fs.path.resolve(arena, &.{joined}),
+    };
+    const lines = try line_finder.split_lines(arena, bytes);
+    return .{
+        .canonical_path = canonical,
+        .display_path = clean_display_path(raw_path),
+        .bytes = bytes,
+        .lines = lines,
+        .mtime_ns = st.mtime.nanoseconds,
+    };
+}
+
+/// Renders only `unseen` ranges from `id` in fx2 format under `budget`, returning rendered text and
+/// the actual ranges rendered.
+pub fn render_unseen_ranges(
+    arena: Allocator,
+    id: FileIdentity,
+    unseen: []const LineRange,
+    budget: usize,
+) Allocator.Error!struct { text: []const u8, shown: []const LineRange } {
+    if (unseen.len == 0) return .{ .text = "", .shown = &.{} };
+    const loaded: LoadedFile = .{
+        .display_path = id.display_path,
+        .bytes = id.bytes,
+        .lines = id.lines,
+    };
+    const res = try run_ranges(arena, loaded, unseen, budget);
+    var actually_shown: std.ArrayList(LineRange) = .empty;
+    for (res.entries) |entry| {
+        if (entry.first > 0 and entry.last >= entry.first) {
+            try actually_shown.append(arena, .{ .first = entry.first, .last = entry.last });
+        }
+    }
+    return .{ .text = res.text, .shown = actually_shown.items };
+}
+
 /// Closed mode enum for unified `read{}`.
 pub const ReadMode = enum {
     slice,
