@@ -12188,7 +12188,7 @@ test "runner process: native subagent scratch writes stay in the run folder" {
         \\local tmp = base .. '/.ymir/local/tmp'
         \\local own = tmp .. '/s_1'
         \\write{path=own .. '/ok', content='first'}
-        \\edit{path=own .. '/ok', old='first', new='edited'}
+        \\edit{path=own .. '/ok', line=1, replace='edited'}
         \\for _, p in ipairs({tmp, tmp..'/shared', tmp..'/s_10/file', own..'/../s_10/file',
         \\    own..'/link/file', base..'/home/file'}) do
         \\    local ok, r = pcall(write,{path=p,content='bad'})

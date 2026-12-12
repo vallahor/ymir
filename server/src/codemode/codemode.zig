@@ -8890,6 +8890,11 @@ fn try_dedup_delegated_read(
     const store_gpa = runner.options.store_allocator orelse return null;
     const io = runner.options.io orelse return null;
     if (runner.options.root.len == 0 or runner.read_call_num == 0) return null;
+    {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        if (store.read_history.files.count() == 0) return null;
+    }
 
     const path_v = value.raw_get_str(&ev.o, tbl, "path");
     if (path_v.kind != .string) return null;

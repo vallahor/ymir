@@ -664,12 +664,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "claim", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "paths", "priority" },
-            .required = &.{"paths"},
-        },
-    } } },
     .{ "commitment", Arguments{ .variants = &.{
         .{
             .fields = &.{

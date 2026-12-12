@@ -82,11 +82,17 @@ pub fn cut_text(
     return mem.trim(u8, try mem.concat(arena, u8, &.{ head, after }), SPACE);
 }
 
+pub const LineSpan = struct {
+    first: usize,
+    last: usize,
+};
+
 pub const Use = struct {
     kind: Kind,
     path: []const u8 = "",
     olds: std.ArrayList([]const u8) = .empty,
     news: std.ArrayList([]const u8) = .empty,
+    ranges: std.ArrayList(LineSpan) = .empty,
     symbol: []const u8 = "",
     offset: i64 = 0,
     limit: i64 = 0,
@@ -179,6 +185,44 @@ fn parse_args(arena: Allocator, json: []const u8) Allocator.Error!Args {
     return .{ .object = if (value == .object) value.object else null };
 }
 
+fn edit_span(args: Args) ?LineSpan {
+    if (args.get("lines")) |lines| {
+        if (lines == .array and lines.array.items.len >= 2 and
+            lines.array.items[0] == .integer and lines.array.items[1] == .integer)
+        {
+            const a = lines.array.items[0].integer;
+            const b = lines.array.items[1].integer;
+            if (a > 0 and b >= a) return .{ .first = @intCast(a), .last = @intCast(b) };
+        }
+    }
+    if (args.int("line")) |line| {
+        if (line > 0) {
+            const first: usize = @intCast(line);
+            const last = if (args.int("last")) |l|
+                (if (l >= line) @as(usize, @intCast(l)) else first)
+            else
+                first;
+            return .{ .first = first, .last = last };
+        }
+    }
+    return null;
+}
+
+fn append_edit_item(arena: Allocator, use: *Use, item: Args) Allocator.Error!void {
+    const old = item.string("old") orelse "";
+    const new = item.string("new") orelse
+        item.string("replace") orelse
+        item.string("before") orelse
+        item.string("after") orelse
+        "";
+    const span = edit_span(item);
+    if (old.len > 0 or new.len > 0) {
+        try use.olds.append(arena, old);
+        try use.news.append(arena, new);
+    }
+    if (span) |s| try use.ranges.append(arena, s);
+}
+
 fn read_args(arena: Allocator, use: *Use, args: Args) Allocator.Error!void {
     use.symbol = args.string("symbol") orelse "";
     use.offset = args.int("offset") orelse 0;
@@ -187,17 +231,12 @@ fn read_args(arena: Allocator, use: *Use, args: Args) Allocator.Error!void {
         if (edits == .array) {
             for (edits.array.items) |item| {
                 const edit: Args = .{ .object = if (item == .object) item.object else null };
-                try use.olds.append(arena, edit.string("old") orelse "");
-                try use.news.append(arena, edit.string("new") orelse "");
+                try append_edit_item(arena, use, edit);
             }
             return;
         }
     }
-    if (args.string("old")) |old| {
-        if (old.len == 0) return;
-        try use.olds.append(arena, old);
-        try use.news.append(arena, args.string("new") orelse "");
-    }
+    try append_edit_item(arena, use, args);
 }
 
 test "fold file calls reject ambiguous ids" {

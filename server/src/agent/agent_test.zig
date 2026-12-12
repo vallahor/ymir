@@ -8170,8 +8170,8 @@ fn fold_turn(native: *Native, text: []const u8, id: []const u8) !void {
     try testing.expect(std.mem.endsWith(u8, output.written(), "done\n"));
     native.halt();
     const result = try fold_result(native, id);
-    try testing.expectEqual(1, result.file_calls.len);
-    const recorded = result.file_calls[0];
+    try testing.expect(result.file_calls.len >= 1);
+    const recorded = result.file_calls[result.file_calls.len - 1];
     try testing.expect(recorded == .tool_call);
     try testing.expectEqualStrings("edit", recorded.tool_call.name);
 }
@@ -8190,13 +8190,13 @@ test "fold regions reference: a second note replaces the previous regions" {
     const source = "repo/src/a.odin";
     try dir.writeFile(io, .{ .sub_path = source, .data = REGIONS_SOURCE });
     const replies = [_]fake.Reply{
-        try fold_script(arena, "c1", "edit{path=\"src/a.odin\", old=\"a\", " ++
-            "new=\"keep :: proc() {}\"}"),
+        try fold_script(arena, "c1", "edit{path=\"src/a.odin\", line=12, " ++
+            "replace=\"keep :: proc() {}\"}"),
         // End the turn without using the reply reserved for the fold.
         .{ .script = .{ .text = "done" } },
         .{ .script = .{ .text = "" } },
-        try fold_script(arena, "c2", "edit{path=\"src/a.odin\", old=\"a\", " ++
-            "new=\"\\tx := 1\"}"),
+        try fold_script(arena, "c2", "read{path=\"src/a.odin\", symbol=\"keep\"}; " ++
+            "edit{path=\"src/a.odin\", line=4, replace=\"\\tx := 1\"}"),
         .{ .script = .{ .text = "ok" } },
         .{ .script = .{ .text = "model summary: no block\n\n" ++ REGIONS_HEAD ++
             "\nbogus\n" ++ REGIONS_END } },

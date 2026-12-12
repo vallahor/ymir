@@ -79,11 +79,23 @@ pub fn regions_with(
         }
         const file = if (entry.value_ptr.*) |*file| file else continue;
         if (use.kind == .edit) {
+            var matched_any = false;
             for (use.olds.items, 0..) |old, at| {
                 const new = if (at < use.news.items.len) use.news.items[at] else "";
                 const range = find(file.text, new) orelse find(file.text, old) orelse
                     find_line(file.lines, old) orelse continue;
                 try retain(scratch, &retained, &left, file, path.shown, range);
+                matched_any = true;
+            }
+            if (!matched_any and file.lines.len > 0) {
+                for (use.ranges.items) |span_item| {
+                    const first = @min(span_item.first, file.lines.len);
+                    const last = @min(span_item.last, file.lines.len);
+                    try retain(scratch, &retained, &left, file, path.shown, .{
+                        .first = first,
+                        .last = @max(first, last),
+                    });
+                }
             }
         } else if (read_range(file, use)) |range| {
             try retain(scratch, &retained, &left, file, path.shown, range);
