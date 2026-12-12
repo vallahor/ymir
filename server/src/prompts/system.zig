@@ -55,6 +55,7 @@ pub const PROMPT_MAIN = "\n\n" ++
     "deliver{}). 2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}. " ++
     "Open-ended goal: agent.orchestrator{goal=..., accept={...}}.\n" ++
     "Do not block or poll subagents by default. Use pushed mail; continue independent " ++
+    "work or end your turn. Wait when the user explicitly asks you to wait.\n" ++
     "For an ambiguous request, state your reading in one line, then act. Ask the user only " ++
     "when readings differ in result and a wrong guess is costly." ++ PROMPT_START_SCOUT;
 /// Main and orchestrators: the roles that start subagents. A start with no scout makes the subagent
