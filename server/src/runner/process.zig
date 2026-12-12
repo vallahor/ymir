@@ -909,6 +909,15 @@ pub fn run(
         session_id,
         "the session runner did not open: no account home for hard locks",
     );
+    const spill_root = try spill_module.root_of(arena, io, init.environ_map, tmp);
+    const spill_root_real = if (spill_root.len > 0)
+        paths.real_path(arena, io, spill_root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => spill_root,
+        }
+    else
+        "";
+    const spill_dir = try spill_module.session_folder(arena, spill_root_real, session_id);
     const roots: PolicyGate.Roots = .{
         .home = folders.home,
         .account_home = account_home,
@@ -918,6 +927,7 @@ pub fn run(
         .tmp = tmp,
         .scratch = run_scratch,
         .run_dir = run_folder,
+        .spill = spill_dir,
     };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
@@ -1010,11 +1020,7 @@ pub fn run(
         .runner_env = init.environ_map,
         .policy = &gate.policy,
         .stack = &loaded.stack,
-        .spill_dir = try spill_module.session_folder(
-            arena,
-            try spill_module.root_of(arena, io, init.environ_map, tmp),
-            session_id,
-        ),
+        .spill_dir = spill_dir,
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
         .records_dir = init.environ_map.get(Procs.group_records.ENV) orelse "",
         .secrets = &secrets.known,

@@ -416,28 +416,28 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     if (run.of.len == 0) return;
     if (run.kind != .review) return;
     if (run.state != .done) return;
-    const verdict: branch_ledger.Verdict = switch (run.report) {
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const details = review_done_details(scheduler.db, arena, run);
+    const verdict: branch_ledger.Verdict = details.verdict orelse switch (run.report) {
         .pass => .approve,
         .issues => .changes,
         .none, .blocked => return,
     };
-    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const existing = (branch_ledger.get(scheduler.db, arena, run.of) catch |err| {
         std.log.warn("subagents: branch row for {s} was not read: {t}", .{ run.of, err });
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
     if (branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null != null) return;
-    const summary = review_summary(scheduler.db, arena, run);
     const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
     _ = branch_ledger.set_verdict_at(
         scheduler.db,
         run.of,
         verdict,
         run.id,
-        summary,
+        details.summary,
         now,
     ) catch |err| {
         std.log.warn("subagents: branch verdict for {s} by {s} failed: {t}", .{
@@ -446,20 +446,41 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     };
 }
 
-fn review_summary(db: db_module.Db, arena: std.mem.Allocator, run: *const Run) []const u8 {
+const ReviewDoneDetails = struct {
+    summary: []const u8,
+    verdict: ?branch_ledger.Verdict = null,
+};
+
+fn review_done_details(
+    db: db_module.Db,
+    arena: std.mem.Allocator,
+    run: *const Run,
+) ReviewDoneDetails {
     const raw_opt = db_module.result_get(db, arena, run) catch |err| {
         std.log.warn("subagents: result of {s} was not read: {t}", .{ run.id, err });
-        return run.result;
+        return .{ .summary = run.result };
     };
     if (raw_opt) |raw| {
-        const Fields = struct { summary: []const u8 = "" };
+        const Inner = struct { verdict: []const u8 = "" };
+        const Fields = struct {
+            summary: []const u8 = "",
+            result: ?Inner = null,
+        };
         if (std.json.parseFromSliceLeaky(Fields, arena, raw, .{
             .ignore_unknown_fields = true,
         })) |parsed| {
-            if (std.mem.trim(u8, parsed.summary, " \t\r\n").len > 0) return parsed.summary;
+            const summary = if (std.mem.trim(u8, parsed.summary, " \t\r\n").len > 0)
+                parsed.summary
+            else
+                run.result;
+            const verdict = if (parsed.result) |res|
+                std.meta.stringToEnum(branch_ledger.Verdict, res.verdict)
+            else
+                null;
+            return .{ .summary = summary, .verdict = verdict };
         } else |_| {}
     }
-    return run.result;
+    return .{ .summary = run.result };
 }
 
 fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {

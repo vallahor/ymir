@@ -1914,3 +1914,100 @@ test "policy gate: check_bound binds parent, writes through allowed leaf link, k
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
     try testing.expectEqualStrings("ok\n", try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf));
 }
+
+test "policy gate: role subagent allows own spill folder and denies other spill or outside" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.createDirPath(io, "runs/yw_own/out");
+    try tmp.dir.createDirPath(io, "ymir-out/yw_own");
+    try tmp.dir.createDirPath(io, "ymir-out/yw_other");
+    try tmp.dir.createDirPath(io, "outside");
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const scratch_root = try std.fs.path.join(arena, &.{ base, "scratch" });
+    const run_out = try std.fs.path.join(arena, &.{ base, "runs/yw_own/out" });
+    const own_spill = try std.fs.path.join(arena, &.{ base, "ymir-out/yw_own" });
+    const other_spill = try std.fs.path.join(arena, &.{ base, "ymir-out/yw_other" });
+    const spill_root = try std.fs.path.join(arena, &.{ base, "ymir-out" });
+    const outside_dir = try std.fs.path.join(arena, &.{ base, "outside" });
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .workspace = work_root,
+        .scratch = scratch_root,
+        .run_dir = run_out,
+        .spill = own_spill,
+    });
+    policy.role = .subagent;
+    var clock: FakeClock = .{};
+    var gate = PolicyGate.init(testing.allocator, io, policy, .subagent, clock.clock());
+    defer gate.deinit();
+
+    // 1. Write and bash redirect into the subagent's own session spill folder are allowed.
+    const own_file = try std.fs.path.join(arena, &.{ own_spill, "tests-1.txt" });
+    const write_own = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = own_file, .content = "ok" },
+        .{},
+    );
+    var own_bound = gate.agent_gate().check_bound(arena, .{
+        .id = "sp1",
+        .name = "write",
+        .args = write_own,
+    });
+    defer own_bound.deinit(io);
+    try testing.expect(own_bound.result == .allow);
+
+    const bash_own = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = try std.fmt.allocPrint(arena, "echo ok > '{s}'", .{own_file}) },
+        .{},
+    );
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "sp2",
+        .name = "bash",
+        .args = bash_own,
+    }) == .allow);
+
+    // 2. Another session's spill folder, the shared spill root, and outside paths are denied.
+    const denied_paths = [_][]const u8{
+        try std.fs.path.join(arena, &.{ other_spill, "tests-1.txt" }),
+        try std.fs.path.join(arena, &.{ spill_root, "loose.txt" }),
+        try std.fs.path.join(arena, &.{ outside_dir, "escape.txt" }),
+    };
+    for (denied_paths) |target| {
+        const write_denied = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = target, .content = "no" },
+            .{},
+        );
+        const write_res = gate.agent_gate().check(.{
+            .id = "sp_w",
+            .name = "write",
+            .args = write_denied,
+        });
+        try testing.expect(write_res == .deny);
+        try testing.expect(std.mem.find(u8, write_res.deny, "role subagent") != null);
+
+        const bash_denied = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .command = try std.fmt.allocPrint(arena, "echo no > '{s}'", .{target}) },
+            .{},
+        );
+        const bash_res = gate.agent_gate().check(.{
+            .id = "sp_b",
+            .name = "bash",
+            .args = bash_denied,
+        });
+        try testing.expect(bash_res == .deny);
+        try testing.expect(std.mem.find(u8, bash_res.deny, "role subagent") != null);
+    }
+}

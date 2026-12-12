@@ -446,6 +446,8 @@ pub const Policy = struct {
         if (descendant(path, scratch)) return true;
         const run_dir = policy.roots.run_dir;
         if (descendant(path, run_dir)) return true;
+        const spill = policy.roots.spill;
+        if (descendant(path, spill)) return true;
         const workspace = policy.roots.workspace;
         const paths = @import("../platform/paths.zig");
         if (workspace.len == 0) return false;

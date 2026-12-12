@@ -6281,6 +6281,7 @@ const ValidatedReport = union(enum) {
         at_ms: i64,
         data: []const u8,
         autofilled: std.EnumSet(AutofillField) = .{},
+        record_verdict: ?result_module.Verdict = null,
     },
     refused: catalog_module.Result,
 };
@@ -6655,7 +6656,7 @@ fn validate_and_build_report(
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and
-            task_kind != .eval and task_kind != .summarize)
+            task_kind != .eval and task_kind != .summarize and task_kind != .review)
         {
             const no_check_detail = if (accept_items.len > 0)
                 try arena.print(
@@ -6760,6 +6761,7 @@ fn validate_and_build_report(
         .at_ms = at_ms,
         .data = data,
         .autofilled = autofilled,
+        .record_verdict = built.record_verdict,
     } };
 }
 
@@ -6872,6 +6874,25 @@ fn done_inner(
             );
         }
     } else |err| std.log.warn("subagents: the result of {s} was not saved: {t}", .{ me, err });
+    if (built.record_verdict) |rv| {
+        const pverdict: planner.Verdict = switch (rv) {
+            .approve => .approve,
+            .changes => .changes,
+        };
+        const body = try planner.entry_clip(arena, built.summary);
+        if (body.len > 0) {
+            planner.add_run_verdict(
+                coordination.planner_db,
+                me,
+                pverdict,
+                body,
+                built.at_ms,
+            ) catch |err| std.log.warn(
+                "subagents: review verdict of {s} was not saved: {t}",
+                .{ me, err },
+            );
+        }
+    }
     if (built.status == .pass) if (caller_run) |row| {
         coordination.close_own_step(arena, row) catch |err| std.log.warn(
             "subagents: step {d} of {s} did not close: {t}",
@@ -7479,6 +7500,7 @@ const BuiltResult = union(enum) {
         result: result_module.Result,
         note: []const u8 = "",
         autofilled: std.EnumSet(AutofillField) = .{},
+        record_verdict: ?result_module.Verdict = null,
     },
     why: []const u8,
 };
@@ -7527,6 +7549,7 @@ fn build_typed_result(
     };
     var note: []const u8 = "";
     var autofilled: std.EnumSet(AutofillField) = .{};
+    var record_verdict: ?result_module.Verdict = null;
     const typed: result_module.Result = switch (kind) {
         .code => .{ .code = .{
             .commit = commit,
@@ -7759,6 +7782,7 @@ fn build_typed_result(
                     }
                 } else {
                     verdict = parsed;
+                    record_verdict = parsed;
                 }
             }
             break :blk .{ .review = .{
@@ -7962,7 +7986,12 @@ fn build_typed_result(
             return .{ .why = why };
         }
     }
-    return .{ .ok = .{ .result = typed, .note = note, .autofilled = autofilled } };
+    return .{ .ok = .{
+        .result = typed,
+        .note = note,
+        .autofilled = autofilled,
+        .record_verdict = record_verdict,
+    } };
 }
 
 fn parse_summarize_facts(
@@ -27957,6 +27986,235 @@ test "runner coordination: classify_refusal_kind and workflow_tool_name handle e
         .{&long_pad},
     );
     try testing.expectEqualStrings("workflow.start", workflow_tool_name(arena, long_args));
+}
+test "runner coordination: review run done{pass} succeeds in dirty repo without checks" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    // Dirty/untracked file in the repo must not block a read-only review run's done{pass}.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/untracked_dirty.txt", .data = "dirty\n" });
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var rev: run_module.Run = .{ .kind = .review, .role = .reviewer };
+    errdefer rev.deinit(gpa);
+    try rev.set(gpa, "id", "yw_rev_dirty");
+    try rev.set(gpa, "parent", "sup:s_dirty");
+    try rev.set(gpa, "task", "review dirty tree");
+    try rev.set(gpa, "of", "yw_work_dirty");
+    try rev.set(gpa, "wt_path", tree);
+    try rev.set(gpa, "wt_base", "main");
+    _ = try host.scheduler.start(rev);
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_rev_dirty", .session = "s_dirty", .cwd = tree, .role = .reviewer },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+    const res = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"verdict\":\"approve\",\"summary\":\"read-only review clean\"}",
+        &stop,
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.details_json, "\"verdict\":\"approve\"") != null);
+}
+
+test "runner coordination: review done{verdict} records verdict without branch row or plan" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = root,
+    });
+    defer host.scheduler.deinit();
+
+    // No branch_ledger row for yw_target and no plan step: reviewers still file via done{verdict}.
+    const ids = [_][]const u8{ "yw_rev_ok", "yw_rev_chg", "yw_rev_none" };
+    var handles: [ids.len]u32 = undefined;
+    for (ids, 0..) |id, i| {
+        var run: run_module.Run = .{ .kind = .review, .role = .reviewer };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", id);
+        try run.set(gpa, "parent", "sup:s_v");
+        try run.set(gpa, "task", "review target");
+        try run.set(gpa, "of", "yw_target");
+        handles[i] = try host.scheduler.start(run);
+    }
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Review run filing done{status="pass", verdict="approve"} records approve.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_rev_ok", .session = "s_v", .cwd = root, .role = .reviewer },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const res = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"verdict\":\"approve\",\"summary\":\"looks good\"}",
+            &stop,
+        );
+        try testing.expect(!res.failed);
+    }
+
+    // 2. Review run filing done{status="issues", verdict="changes"} records changes.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_rev_chg", .session = "s_v", .cwd = root, .role = .reviewer },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const res = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"verdict\":\"changes\",\"summary\":\"fix edge case\"}",
+            &stop,
+        );
+        try testing.expect(!res.failed);
+    }
+
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+
+    // End all three runs (yw_rev_none never filed done{} or review{}, so it ends after nudge).
+    for (handles) |h| {
+        try host.scheduler.send(.{ .turn_ended = .{ .run = h, .end = .{ .done = "finished" } } });
+    }
+    try host.scheduler.send(.{
+        .turn_ended = .{ .run = handles[2], .end = .{ .done = "finished" } },
+    });
+
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_v", .session = "s_v", .cwd = root, .role = .main },
+    });
+    defer parent_coord.deinit();
+
+    // Both judged review runs resolve their verdict with no "No verdict recorded" warning.
+    const ok_status = try parent_coord.subagent_control(arena, "{\"id\":\"yw_rev_ok\"}");
+    try testing.expect(!ok_status.failed);
+    try testing.expect(std.mem.find(u8, ok_status.text, "No verdict recorded") == null);
+    const ok_wait = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_ok\"]}", &stop);
+    try testing.expect(!ok_wait.failed);
+    try testing.expect(std.mem.find(u8, ok_wait.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, ok_wait.details_json, "\"verdict\":\"approve\"") != null);
+    try testing.expect(
+        std.mem.find(u8, ok_wait.details_json, "\"verdict_by\":\"yw_rev_ok\"") != null,
+    );
+
+    const chg_status = try parent_coord.subagent_control(arena, "{\"id\":\"yw_rev_chg\"}");
+    try testing.expect(!chg_status.failed);
+    try testing.expect(std.mem.find(u8, chg_status.text, "No verdict recorded") == null);
+    const chg_wait = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_chg\"]}", &stop);
+    try testing.expect(!chg_wait.failed);
+    try testing.expect(std.mem.find(u8, chg_wait.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, chg_wait.details_json, "\"verdict\":\"changes\"") != null);
+    try testing.expect(
+        std.mem.find(u8, chg_wait.details_json, "\"verdict_by\":\"yw_rev_chg\"") != null,
+    );
+
+    // KEEP-S6: review run ending without a verdict still reports "No verdict recorded".
+    const none_status = try parent_coord.subagent_control(arena, "{\"id\":\"yw_rev_none\"}");
+    try testing.expect(!none_status.failed);
+    try testing.expect(std.mem.find(u8, none_status.text, "No verdict recorded") != null);
+    const none_wait = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_none\"]}", &stop);
+    try testing.expect(!none_wait.failed);
+    try testing.expect(std.mem.find(u8, none_wait.text, "No verdict recorded") != null);
+    try testing.expect(std.mem.find(u8, none_wait.details_json, "\"verdict\":\"none\"") != null);
 }
 
 test {

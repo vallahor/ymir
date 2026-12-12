@@ -168,6 +168,8 @@ pub const Roots = struct {
     scratch: []const u8 = "",
     /// The subagent's own writable run output folder (`<project>/.ymir/local/runs/<own-id>/out`).
     run_dir: []const u8 = "",
+    /// The session's own spill folder (`<spill-root>/<session>`).
+    spill: []const u8 = "",
 };
 
 test "kind words parse back" {
