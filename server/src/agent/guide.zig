@@ -67,10 +67,10 @@ outcome: effort_escalate.Outcome = .none,
 pieces: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 /// The tests{} and headless{} runs of the session: each run's key is new.
 runner_runs: u32 = 0,
-/// Experimental prompt variant `guide_single_read` turns this hint on; off by default.
-single_read_enabled: bool = false,
-/// The previous batch was a read-only call with one read op.
-prev_single_read: bool = false,
+/// Consecutive read-only scripts hint; fires at most once per session.
+single_read_enabled: bool = true,
+/// Read specs from the immediately preceding read-only script (empty when streak is 0).
+prev_reads: std.ArrayList(ReadSpec) = .empty,
 /// The background jobs this session started, up to JOBS_MAX: a look that sees one end is the
 /// verification of its command.
 jobs: std.ArrayList(Job) = .empty,
@@ -81,6 +81,31 @@ const Job = struct {
     command: []u8,
     /// An edit ran after its start: its pass says nothing of that edit.
     stale: bool = false,
+};
+
+const PREV_READS_MAX: usize = 8;
+
+const ReadSpec = struct {
+    path: []u8,
+    first: u32 = 0,
+    last: u32 = 0,
+    whole: bool = false,
+    outline: bool = false,
+    symbol: []u8 = &.{},
+
+    fn deinit(spec: ReadSpec, gpa: Allocator) void {
+        gpa.free(spec.path);
+        gpa.free(spec.symbol);
+    }
+};
+
+const ReadSpecView = struct {
+    path: []const u8,
+    first: u32 = 0,
+    last: u32 = 0,
+    whole: bool = false,
+    outline: bool = false,
+    symbol: []const u8 = "",
 };
 
 pub const Kind = enum {
@@ -164,9 +189,7 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "definition it is in, so there are no offsets to work out. It only reads. Limit: the " ++
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.",
-    .single_read = "The last 2 calls each held one read. Next, one script: every read you " ++
-        "can name now, and the follow-up reads chosen in Lua from the first result " ++
-        "(for _,h in ipairs(r.items) do ... end).",
+    .single_read = "The last 2 scripts only read files. Put the reads you can name in one script:",
     .clone = "This start passes no code evidence, so the subagent begins from the brief " ++
         "only. %s (%s) is already in this session: a clone hands it to the next subagent " ++
         "without a " ++
@@ -286,6 +309,8 @@ pub fn deinit(guide: *Guide) void {
     free_list(gpa, &guide.rw_files);
     for (guide.jobs.items) |job| gpa.free(job.command);
     guide.jobs.deinit(gpa);
+    for (guide.prev_reads.items) |spec| spec.deinit(gpa);
+    guide.prev_reads.deinit(gpa);
     guide.route.deinit(gpa);
     guide.phase.deinit();
     guide.* = undefined;
@@ -581,16 +606,23 @@ pub fn hint(
     for (calls) |call| try guide.track(context, call);
     const route = try route_module.evaluate(guide, arena, context, calls);
     if (route.len > 0) {
-        guide.prev_single_read = false;
+        guide.clear_prev_reads();
         return route;
     }
     if (guide.phase.batch_edit or guide.failed or explored) {
-        guide.prev_single_read = false;
+        guide.clear_prev_reads();
         return "";
     }
-    const single_read = is_single_read(calls);
-    const consecutive_single_read = guide.prev_single_read and single_read;
-    guide.prev_single_read = single_read;
+    var combined_reads: []const u8 = "";
+    if (is_reads_only_script(calls)) {
+        const curr_specs = try extract_read_specs(arena, calls);
+        if (guide.prev_reads.items.len > 0 and curr_specs.len > 0) {
+            combined_reads = try format_combined_reads(arena, guide.prev_reads.items, curr_specs);
+        }
+        try guide.save_prev_reads(curr_specs);
+    } else {
+        guide.clear_prev_reads();
+    }
 
     // Subagents: one status call per id.
     var ids: [CALLS_MAX][]const u8 = undefined;
@@ -669,8 +701,8 @@ pub fn hint(
 
     const search = try guide.hint_search(arena, context, calls, explored);
     if (search.len > 0 and guide.pick(.search)) return search;
-    if (consecutive_single_read and guide.single_read_enabled and guide.pick(.single_read)) {
-        return TEXT.get(.single_read);
+    if (combined_reads.len > 0 and guide.single_read_enabled and guide.pick(.single_read)) {
+        return format_text(arena, "{s}\n{s}", .{ TEXT.get(.single_read), combined_reads });
     }
     const body = try hint_body(arena, calls);
     if (body.len > 0 and guide.pick(.body)) return body;
@@ -1353,17 +1385,14 @@ fn tool_of(call: Call) ?Tool {
     return std.meta.stringToEnum(Tool, call.name);
 }
 
-/// A read-only batch containing one read op (direct or inside one codemode script).
-fn is_single_read(calls: []const Call) bool {
+/// A single codemode script whose only nested calls are reads.
+fn is_reads_only_script(calls: []const Call) bool {
     var reads: usize = 0;
     var scripts: usize = 0;
     for (calls) |call| {
         if (call.refused) continue;
         if (tool_of(call)) |tool| switch (tool) {
-            .read => {
-                reads += 1;
-                if (reads > 1) return false;
-            },
+            .read => reads += 1,
             .codemode => {
                 scripts += 1;
                 if (scripts > 1) return false;
@@ -1371,7 +1400,194 @@ fn is_single_read(calls: []const Call) bool {
             else => return false,
         } else return false;
     }
-    return reads == 1;
+    return scripts == 1 and reads >= 1;
+}
+
+fn clear_prev_reads(guide: *Guide) void {
+    for (guide.prev_reads.items) |spec| spec.deinit(guide.gpa);
+    guide.prev_reads.clearRetainingCapacity();
+}
+
+fn save_prev_reads(guide: *Guide, specs: []const ReadSpecView) error{OutOfMemory}!void {
+    guide.clear_prev_reads();
+    const limit = @min(specs.len, PREV_READS_MAX);
+    for (specs[0..limit]) |s| {
+        const path = try guide.gpa.dupe(u8, s.path);
+        errdefer guide.gpa.free(path);
+        const symbol = try guide.gpa.dupe(u8, s.symbol);
+        errdefer guide.gpa.free(symbol);
+        try guide.prev_reads.append(guide.gpa, .{
+            .path = path,
+            .first = s.first,
+            .last = s.last,
+            .whole = s.whole,
+            .outline = s.outline,
+            .symbol = symbol,
+        });
+    }
+}
+
+fn int_of(args: Value, key: []const u8) ?u32 {
+    const v = field(args, key) orelse return null;
+    return switch (v) {
+        .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    };
+}
+
+fn json_u32(v: Value) ?u32 {
+    return switch (v) {
+        .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    };
+}
+
+fn extract_read_specs(
+    arena: Allocator,
+    calls: []const Call,
+) error{OutOfMemory}![]const ReadSpecView {
+    var out: std.ArrayList(ReadSpecView) = .empty;
+    for (calls) |call| {
+        if (call.refused or tool_of(call) != .read) continue;
+        const args = parse(arena, call.args) orelse continue;
+        const path = text_of(args, "path");
+        if (path.len == 0) continue;
+
+        const arr = array_of(args, "lines");
+        if (arr.len > 0) {
+            if (arr.len == 2) {
+                if (json_u32(arr[0])) |a| {
+                    if (json_u32(arr[1])) |b| {
+                        if (b >= a) {
+                            try out.append(arena, .{ .path = path, .first = a, .last = b });
+                            continue;
+                        }
+                    }
+                }
+            }
+            var added_multi = false;
+            for (arr) |item| {
+                if (item != .array or item.array.items.len != 2) continue;
+                const a = json_u32(item.array.items[0]) orelse continue;
+                const b = json_u32(item.array.items[1]) orelse continue;
+                if (b < a) continue;
+                try out.append(arena, .{ .path = path, .first = a, .last = b });
+                added_multi = true;
+            }
+            if (added_multi) continue;
+        }
+
+        const off = int_of(args, "offset");
+        const lim = int_of(args, "limit");
+        if (off != null or lim != null) {
+            const first = off orelse 1;
+            const last = if (lim) |l| first +| l -| 1 else 0;
+            try out.append(arena, .{ .path = path, .first = first, .last = last });
+            continue;
+        }
+
+        const sym = text_of(args, "symbol");
+        if (sym.len > 0) {
+            try out.append(arena, .{ .path = path, .symbol = sym });
+            continue;
+        }
+        if (bool_of(args, "outline")) {
+            try out.append(arena, .{ .path = path, .outline = true });
+            continue;
+        }
+        if (bool_of(args, "whole")) {
+            try out.append(arena, .{ .path = path, .whole = true });
+            continue;
+        }
+        try out.append(arena, .{ .path = path });
+    }
+    return out.items;
+}
+
+fn format_combined_reads(
+    arena: Allocator,
+    prev: []const ReadSpec,
+    curr: []const ReadSpecView,
+) error{OutOfMemory}![]const u8 {
+    var all: std.ArrayList(ReadSpecView) = .empty;
+    for (prev) |s| {
+        try all.append(arena, .{
+            .path = s.path,
+            .first = s.first,
+            .last = s.last,
+            .whole = s.whole,
+            .outline = s.outline,
+            .symbol = s.symbol,
+        });
+    }
+    for (curr) |s| try all.append(arena, s);
+    if (all.items.len == 0) return "";
+
+    // Group in first-seen path order; range-only reads of the same file merge into lines={{...}}.
+    var seen_paths: std.ArrayList([]const u8) = .empty;
+    for (all.items) |s| {
+        if (!contains(seen_paths.items, s.path)) try seen_paths.append(arena, s.path);
+    }
+
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var emitted: usize = 0;
+    for (seen_paths.items) |path| {
+        var ranges: std.ArrayList(struct { first: u32, last: u32 }) = .empty;
+        var has_other = false;
+        for (all.items) |s| {
+            if (!eql(s.path, path)) continue;
+            if (s.first > 0 and s.last >= s.first and !s.whole and !s.outline and s.symbol.len == 0) {
+                try ranges.append(arena, .{ .first = s.first, .last = s.last });
+            } else {
+                has_other = true;
+            }
+        }
+        if (!has_other and ranges.items.len > 0) {
+            if (emitted > 0) w.writeAll("; ") catch return error.OutOfMemory;
+            w.writeAll("text(read{path=") catch return error.OutOfMemory;
+            quote(w, path) catch return error.OutOfMemory;
+            if (ranges.items.len == 1) {
+                w.print(", lines={{{d}, {d}}}}})", .{
+                    ranges.items[0].first,
+                    ranges.items[0].last,
+                }) catch return error.OutOfMemory;
+            } else {
+                w.writeAll(", lines={") catch return error.OutOfMemory;
+                for (ranges.items, 0..) |r, idx| {
+                    if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                    w.print("{{{d}, {d}}}", .{ r.first, r.last }) catch return error.OutOfMemory;
+                }
+                w.writeAll("}})") catch return error.OutOfMemory;
+            }
+            emitted += 1;
+            continue;
+        }
+        for (all.items) |s| {
+            if (!eql(s.path, path)) continue;
+            if (emitted > 0) w.writeAll("; ") catch return error.OutOfMemory;
+            w.writeAll("text(read{path=") catch return error.OutOfMemory;
+            quote(w, path) catch return error.OutOfMemory;
+            if (s.first > 0 and s.last >= s.first) {
+                w.print(", lines={{{d}, {d}}}}})", .{ s.first, s.last }) catch
+                    return error.OutOfMemory;
+            } else if (s.first > 0) {
+                w.print(", offset={d}}})", .{s.first}) catch return error.OutOfMemory;
+            } else if (s.symbol.len > 0) {
+                w.writeAll(", symbol=") catch return error.OutOfMemory;
+                quote(w, s.symbol) catch return error.OutOfMemory;
+                w.writeAll("})") catch return error.OutOfMemory;
+            } else if (s.outline) {
+                w.writeAll(", outline=true})") catch return error.OutOfMemory;
+            } else if (s.whole) {
+                w.writeAll(", whole=true})") catch return error.OutOfMemory;
+            } else {
+                w.writeAll("})") catch return error.OutOfMemory;
+            }
+            emitted += 1;
+        }
+    }
+    return out.written();
 }
 
 /// The `action` arguments that the hints read.
