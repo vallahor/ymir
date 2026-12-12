@@ -2878,6 +2878,13 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     var items = try get_field(ev, r, "items");
     if (!is_table(ev, items)) items = try check_items_value(ev, parsed_items);
+    try record_step(c, .{
+        .kind = .check,
+        .cmd = "check",
+        .ok = ok,
+        .exit = if (ok) 0 else 1,
+        .ran = true,
+    });
     return lib.ret3(ev, bool_value(ok), report_value, items);
 }
 

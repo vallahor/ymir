@@ -978,12 +978,20 @@ fn validate_typed_fields(
                 }
             }
             if (!has_verified) {
+                const rg_detail = if (v.tests.len > 0)
+                    try arena.print(
+                        "red before the fix, green at HEAD; run tests{{names={{{s}}}}} red then " ++
+                            "green or pass red_green_verify=true",
+                        .{try link_module.quote_alloc(arena, v.tests[0].name)},
+                    )
+                else
+                    "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then " ++
+                        "green or pass red_green_verify=true";
                 break :blk try make_pass_refusal(
                     arena,
                     verb,
                     .no_red_green,
-                    "red before the fix, green at HEAD; run it red then green or pass " ++
-                        "red_green_verify=true",
+                    rg_detail,
                     .fix,
                     values,
                 );
@@ -1371,8 +1379,8 @@ test "orch-flow: pass_schema and validate_pass share rules for report and delive
         arena,
         .report,
         .no_red_green,
-        "red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true",
+        "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then green or " ++
+            "pass red_green_verify=true",
         .fix,
         .{},
     );
@@ -1380,8 +1388,8 @@ test "orch-flow: pass_schema and validate_pass share rules for report and delive
         arena,
         .deliver,
         .no_red_green,
-        "red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true",
+        "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then green or " ++
+            "pass red_green_verify=true",
         .fix,
         .{},
     );

@@ -5832,6 +5832,27 @@ fn validate_and_build_report(
             else => &.{},
         };
     const recorded = try red_green.recorded_checks(arena, raw_records);
+    const checkout_for_state: EvidenceCheckout = if (stage) |s|
+        .{ .path = coordination.coordinator.caller.cwd, .base = s.base_head }
+    else
+        try coordination.evidence_checkout(arena);
+    const now_state = try red_green.tree_state(arena, coordination.io, checkout_for_state.path);
+    const accept_items: []const []const u8 = if (stage == null) blk: {
+        const row = (db_module.run_get(coordination.db, arena, caller_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }) orelse break :blk &.{};
+        if (row.accept_checks.len == 0) break :blk &.{};
+        break :blk std.json.parseFromSliceLeaky(
+            []const []const u8,
+            arena,
+            row.accept_checks,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        };
+    } else &.{};
     const ChecksKeyword = enum { from_run };
     const ChecksMode = enum { none, from_run, steps_table, manual };
     var checks_mode: ChecksMode = .none;
@@ -5932,6 +5953,33 @@ fn validate_and_build_report(
             };
         }
     }
+    if (args.checks == null and recorded.ran.len > 0) {
+        var has_green_test_now = false;
+        if (now_state.len > 0) {
+            for (recorded.ran) |item| {
+                if ((item.kind == .tests or item.kind == .headless) and item.ok and
+                    std.mem.eql(u8, item.state, now_state))
+                {
+                    has_green_test_now = true;
+                    break;
+                }
+            }
+        }
+        for (recorded.ran) |item| {
+            if (checks.items.len >= RESULT_LIST_MAX) break;
+            if (!item.ok and (item.kind == .tests or item.kind == .headless) and
+                now_state.len > 0 and item.state.len > 0 and
+                !std.mem.eql(u8, item.state, now_state) and has_green_test_now)
+            {
+                continue;
+            }
+            try checks.append(arena, .{
+                .cmd = try clip(arena, item.cmd),
+                .exit = item.exit,
+                .origin = .recorded,
+            });
+        }
+    }
     call_values.checks = checks.items;
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
         return .{ .refused = try pass_refusal(
@@ -6026,20 +6074,26 @@ fn validate_and_build_report(
             },
         }
     }
-    const named = switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
-        .tests => |tests| tests,
-        .why => |why| {
-            if (status == .pass) return .{ .refused = try pass_refusal(
-                arena,
-                verb,
-                .bad_value,
-                why,
-                task_kind,
-                call_values,
-            ) };
-            return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
-        },
-    };
+    if (args.not_checked == null and (accept_items.len > 0 or recorded.not_run.len > 0)) {
+        lists[1] = try red_green.derive_not_checked(arena, accept_items, recorded, RESULT_LIST_MAX);
+    }
+    const named = if (args.red_green != null)
+        switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
+            .tests => |tests| tests,
+            .why => |why| {
+                if (status == .pass) return .{ .refused = try pass_refusal(
+                    arena,
+                    verb,
+                    .bad_value,
+                    why,
+                    task_kind,
+                    call_values,
+                ) };
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+            },
+        }
+    else
+        try red_green.inferred_tests(arena, raw_records, now_state, RESULT_LIST_MAX);
     const git = if (stage) |s|
         try coordination.git_read_inline(arena, s.base_head)
     else
@@ -6049,12 +6103,20 @@ fn validate_and_build_report(
         if (checks.items.len == 0 and !no_changes and
             task_kind != .eval and task_kind != .summarize)
         {
+            const no_check_detail = if (accept_items.len > 0)
+                try arena.print(
+                    "this run changed files and has no recorded check; run run{{cmd={s}}} " ++
+                        "(or steps{{}} / tests{{}}) first, or report status=\"issues\" with not_checked",
+                    .{try link_module.quote_alloc(arena, accept_items[0])},
+                )
+            else
+                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
+                    "or report status=\"issues\" with not_checked";
             return .{ .refused = try pass_refusal(
                 arena,
                 verb,
                 .no_checks,
-                "this run changed files; run steps{} or tests{} and pass checks=\"from_run\", " ++
-                    "or report status=\"issues\" with not_checked",
+                no_check_detail,
                 task_kind,
                 call_values,
             ) };
@@ -6869,7 +6931,10 @@ fn build_typed_result(
             .checks = checks,
             .text_changes = text_changes,
             .not_checked = not_checked,
-            .cause = try clip(arena, std.mem.trim(u8, args.cause, " \t\r\n")),
+            .cause = try clip(arena, blk_cause: {
+                const raw = std.mem.trim(u8, args.cause, " \t\r\n");
+                break :blk_cause if (raw.len > 0) raw else if (verb == .report) call_values.summary else "";
+            }),
         } },
         .investigate => blk: {
             const findings = switch (try result_findings(arena, args.findings)) {
@@ -6892,7 +6957,10 @@ fn build_typed_result(
             };
             break :blk .{ .investigate = .{
                 .findings = findings,
-                .answer = try clip(arena, std.mem.trim(u8, args.answer, " \t\r\n")),
+                .answer = try clip(arena, blk_ans: {
+                    const raw = std.mem.trim(u8, args.answer, " \t\r\n");
+                    break :blk_ans if (raw.len > 0) raw else if (verb == .report) call_values.summary else "";
+                }),
                 .open_questions = open_q,
             } };
         },
@@ -6920,7 +6988,22 @@ fn build_typed_result(
                 },
             };
             break :blk .{ .design = .{
-                .doc_path = try clip(arena, std.mem.trim(u8, args.doc_path, " \t\r\n")),
+                .doc_path = try clip(arena, blk_doc: {
+                    const raw = std.mem.trim(u8, args.doc_path, " \t\r\n");
+                    if (raw.len > 0) break :blk_doc raw;
+                    if (verb == .report and call_values.summary.len > 0) {
+                        var md: []const u8 = "";
+                        var md_count: u32 = 0;
+                        for (files) |f| {
+                            if (std.mem.endsWith(u8, f, ".md")) {
+                                md = f;
+                                md_count += 1;
+                            }
+                        }
+                        if (md_count == 1) break :blk_doc md;
+                    }
+                    break :blk_doc "";
+                }),
                 .slices = slices,
                 .decisions_needed = decisions_needed,
             } };
@@ -15266,7 +15349,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
     try testing.expect(!report.is_error);
-    const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: " ++
+    const want = try arena.print("issues · {s} · 2 checks, 1 failed · uncommitted · red_green: " ++
         "1 verified, 2 not_red_at_base, 1 not_green_at_head, 1 could_not_run", .{history.head});
     try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
@@ -23379,8 +23462,8 @@ test "orch-result-b2: pin all new model-visible refusals, close hints, and verdi
                 arena,
                 .report,
                 .no_red_green,
-                "red before the fix, green at HEAD; run it red then green or pass " ++
-                    "red_green_verify=true",
+                "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then " ++
+                    "green or pass red_green_verify=true",
                 .fix,
                 b2_vals,
             ),
@@ -23729,12 +23812,21 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     defer coord.deinit();
 
     const b3_make = [_]ResultCheck{.{ .cmd = "make exit 0", .exit = 0 }};
-    const want = try result_module.refusal_text_for(
+    const want_missing = try result_module.refusal_text_for(
         arena,
         .report,
         .no_red_green,
-        "red before the fix, green at HEAD; run it red then green or pass " ++
-            "red_green_verify=true",
+        "red before the fix, green at HEAD; run tests{names={\"pk.missing\"}} red then " ++
+            "green or pass red_green_verify=true",
+        .fix,
+        .{ .status = "pass", .checks = &b3_make },
+    );
+    const want_always = try result_module.refusal_text_for(
+        arena,
+        .report,
+        .no_red_green,
+        "red before the fix, green at HEAD; run tests{names={\"pk.always\"}} red then " ++
+            "green or pass red_green_verify=true",
         .fix,
         .{ .status = "pass", .checks = &b3_make },
     );
@@ -23750,7 +23842,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
         &stop,
     );
     try testing.expect(no_rec.failed);
-    try testing.expectEqualStrings(want, no_rec.text);
+    try testing.expectEqualStrings(want_missing, no_rec.text);
 
     // Wire red_green_runtime so base_run produces not_red_at_base and verified.
     var shell: ReportHarness = undefined;
@@ -23772,7 +23864,7 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
         &stop,
     );
     try testing.expect(not_red.failed);
-    try testing.expectEqualStrings(want, not_red.text);
+    try testing.expectEqualStrings(want_always, not_red.text);
 
     // Positive: pk.red fails at base and passes at head -> verified -> accepted.
     const verified = try Coordination.helper_call(
@@ -24345,8 +24437,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
             arena,
             .deliver,
             .no_red_green,
-            "red before the fix, green at HEAD; run it red then green or pass " ++
-                "red_green_verify=true",
+            "red before the fix, green at HEAD; run tests{names={\"<test>\"}} red then " ++
+                "green or pass red_green_verify=true",
             .fix,
             .{ .status = "pass", .summary = "fixed", .checks = &make_chk },
         ),
@@ -24806,8 +24898,8 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
             arena,
             .deliver,
             .no_red_green,
-            "red before the fix, green at HEAD; run it red then green or pass " ++
-                "red_green_verify=true",
+            "red before the fix, green at HEAD; run tests{names={\"pkg.ng\"}} red then " ++
+                "green or pass red_green_verify=true",
             .fix,
             .{ .status = "pass", .summary = "fixed nogit", .checks = &ng_chk },
         ),

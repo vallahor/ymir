@@ -763,3 +763,152 @@ test "workflow plan: workflow.start writes plan steps with kind and child done{}
     try testing.expectEqual(planner.StepState.done, br_plan.steps[0].state);
     try testing.expectEqual(planner.StepState.skipped, br_plan.steps[1].state);
 }
+
+test "done auto-fill: minimal done{status, summary} fills checks, red_green, git, not_checked; explicit overrides" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // Create a fix lane with named accept checks.
+    const fix_draft: run_module.Run = blk: {
+        var r: run_module.Run = .{ .kind = .fix, .role = .subagent };
+        errdefer r.deinit(gpa);
+        try r.set(gpa, "id", "yw_autofill");
+        try r.set(gpa, "parent", "sup:s_af");
+        try r.set(gpa, "task", "fix parser");
+        try r.set(gpa, "wt_path", tree);
+        try r.set(gpa, "wt_base", "main");
+        try r.set(gpa, "accept_checks", "[\"zig build check\",\"zig build gui_test\"]");
+        break :blk r;
+    };
+    _ = try host.scheduler.start(fix_draft);
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_autofill", .session = "s_af", .cwd = tree, .role = .subagent },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+
+    // 1. Without any records, minimal done{} refuses and names the exact call to create the record.
+    const no_rec = try call_with_host(
+        &host,
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"fixed parser\"}",
+    );
+    try testing.expect(no_rec.failed);
+    try testing.expect(std.mem.find(u8, no_rec.text, "zig build check") != null);
+
+    // 2. Record a red test before fix, a check, and a green test at current tree state.
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(host.db, arena, "yw_autofill", 1000, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=parser handles empty'",
+        .names = &.{"parser handles empty"},
+        .state = "oldbase0000",
+        .ok = false,
+        .exit = 1,
+        .failed = &.{"parser.parser handles empty"},
+    });
+    try red_green.save(host.db, arena, "yw_autofill", 1001, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    try red_green.save(host.db, arena, "yw_autofill", 1002, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=parser handles empty'",
+        .names = &.{"parser handles empty"},
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+
+    // 3. Minimal done{status="pass", summary="fixed parser"} succeeds!
+    const ok_res = try call_with_host(
+        &host,
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"fixed parser\"}",
+    );
+    errdefer std.debug.print("auto-fill done failed: {s}\n", .{ok_res.text});
+    try testing.expect(!ok_res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, ok_res.details_json, .{});
+    const obj = parsed.object;
+    try testing.expectEqual(@as(usize, 2), obj.get("checks").?.array.items.len);
+    try testing.expectEqual(@as(usize, 1), obj.get("red_green").?.array.items.len);
+    try testing.expectEqualStrings(
+        "verified",
+        obj.get("red_green").?.array.items[0].object.get("verdict").?.string,
+    );
+    try testing.expectEqual(@as(usize, 1), obj.get("not_checked").?.array.items.len);
+    try testing.expectEqualStrings(
+        "zig build gui_test",
+        obj.get("not_checked").?.array.items[0].string,
+    );
+    try testing.expect(obj.get("sha").?.string.len > 0);
+    try testing.expect(obj.get("result").?.object.get("files").?.array.items.len > 0);
+
+    // 4. Explicit fields override host-filled values.
+    const override_res = try call_with_host(
+        &host,
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"fixed parser\",\"cause\":\"explicit cause\"," ++
+            "\"checks\":[{\"cmd\":\"custom check\",\"exit\":0}],\"not_checked\":[\"manual gap\"]}",
+    );
+    try testing.expect(!override_res.failed);
+    const ov = (try std.json.parseFromSliceLeaky(std.json.Value, arena, override_res.details_json, .{})).object;
+    try testing.expectEqual(@as(usize, 1), ov.get("checks").?.array.items.len);
+    try testing.expectEqualStrings(
+        "custom check",
+        ov.get("checks").?.array.items[0].object.get("cmd").?.string,
+    );
+    try testing.expectEqual(@as(usize, 1), ov.get("not_checked").?.array.items.len);
+    try testing.expectEqualStrings(
+        "manual gap",
+        ov.get("not_checked").?.array.items[0].string,
+    );
+}

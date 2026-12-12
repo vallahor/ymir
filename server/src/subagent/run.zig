@@ -1088,6 +1088,8 @@ pub const Run = struct {
     of_tip: []const u8 = "",
     /// Host-recorded summarize facts (`SummarizeFacts` as JSON); empty: none.
     summarize_facts: []const u8 = "",
+    /// Named acceptance checks passed at start (`accept={...}` as JSON string array); empty: none.
+    accept_checks: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
