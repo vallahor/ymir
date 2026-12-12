@@ -5752,6 +5752,36 @@ fn merge_deliver_args(d: DeliverArgs) MergedDeliverArgs {
     return .{ .ok = out };
 }
 
+fn deliver_call_values(args: DeliverArgs) result_module.CallValues {
+    var status = std.mem.trim(u8, args.status, " \t\r\n");
+    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
+    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    if (args.result) |res| if (res == .object) {
+        if (status.len == 0) if (res.object.get("status")) |v| if (v == .string) {
+            status = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+        if (summary.len == 0) if (res.object.get("summary")) |v| if (v == .string) {
+            summary = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+        if (summary.len == 0) if (res.object.get("text")) |v| if (v == .string) {
+            summary = std.mem.trim(u8, v.string, " \t\r\n");
+        };
+    };
+    return .{ .status = status, .summary = summary };
+}
+
+fn refusal_form(
+    arena: Allocator,
+    verb: result_module.ReportVerb,
+    task_kind: run_module.TaskKind,
+    values: result_module.CallValues,
+) Allocator.Error![]const u8 {
+    return switch (verb) {
+        .report => REPORT_FORM,
+        .deliver => result_module.call_hint(arena, .deliver, task_kind, values),
+    };
+}
+
 const ValidatedReport = union(enum) {
     ok: struct {
         status: run_module.Report,
@@ -5795,10 +5825,8 @@ fn validate_and_build_report(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!ValidatedReport {
     const pfx = verb.prefix();
-    const form = switch (verb) {
-        .report => REPORT_FORM,
-        .deliver => DELIVER_FORM,
-    };
+    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
+    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     const word = std.mem.trim(u8, args.status, " \t\r\n");
     const status = STATUS_WORDS.get(std.ascii.lowerString(
         try arena.alloc(u8, word.len),
@@ -5806,10 +5834,12 @@ fn validate_and_build_report(
     )) orelse return .{ .refused = try refused(
         arena,
         "{s}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
-        .{ pfx, try link_module.quote_alloc(arena, args.status), form },
+        .{
+            pfx,
+            try link_module.quote_alloc(arena, args.status),
+            try refusal_form(arena, verb, task_kind, .{ .summary = summary }),
+        },
     ) };
-    var summary = std.mem.trim(u8, args.summary, " \t\r\n");
-    if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     var call_values: result_module.CallValues = .{
         .status = @tagName(status),
         .summary = summary,
@@ -5877,6 +5907,12 @@ fn validate_and_build_report(
                     task_kind,
                     call_values,
                 ) };
+                if (verb == .deliver) return .{ .refused = try refused(
+                    arena,
+                    "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
+                        "run steps{{}} or tests{{}} first. Form: {s}",
+                    .{ pfx, try refusal_form(arena, verb, task_kind, call_values) },
+                ) };
                 return .{ .refused = try refused(
                     arena,
                     "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
@@ -5905,7 +5941,8 @@ fn validate_and_build_report(
                         task_kind,
                         call_values,
                     ) };
-                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                    const hint = try refusal_form(arena, verb, task_kind, call_values);
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, hint }) };
                 },
             };
             if (status == .pass) {
@@ -5948,7 +5985,8 @@ fn validate_and_build_report(
                         task_kind,
                         call_values,
                     ) };
-                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, form }) };
+                    const hint = try refusal_form(arena, verb, task_kind, call_values);
+                    return .{ .refused = try refused(arena, "{s} Form: {s}", .{ desc, hint }) };
                 },
             };
         }
@@ -6018,6 +6056,11 @@ fn validate_and_build_report(
                     task_kind,
                     call_values,
                 ) };
+                if (verb == .deliver) return .{ .refused = try refused(
+                    arena,
+                    "{s}: {s}. Form: {s}",
+                    .{ pfx, detail, try refusal_form(arena, verb, task_kind, call_values) },
+                ) };
                 return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
             }
             const detail = try arena.print(
@@ -6034,6 +6077,11 @@ fn validate_and_build_report(
                 task_kind,
                 call_values,
             ) };
+            if (verb == .deliver) return .{ .refused = try refused(
+                arena,
+                "{s}: {s}. Form: {s}",
+                .{ pfx, detail, try refusal_form(arena, verb, task_kind, call_values) },
+            ) };
             return .{ .refused = try refused(arena, "{s}: {s}.", .{ pfx, detail }) };
         }
     }
@@ -6048,12 +6096,20 @@ fn validate_and_build_report(
     const summary_cut = summary.len > RESULT_TEXT_MAX;
     summary = try clip(arena, summary);
     call_values.summary = summary;
-    if (status == .blocked and summary.len == 0) return .{ .refused = try refused(
-        arena,
-        "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
-            "what stops you and what you need.",
-        .{pfx},
-    ) };
+    if (status == .blocked and summary.len == 0) {
+        if (verb == .deliver) return .{ .refused = try refused(
+            arena,
+            "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
+                "what stops you and what you need. Form: {s}",
+            .{ pfx, try refusal_form(arena, verb, task_kind, call_values) },
+        ) };
+        return .{ .refused = try refused(
+            arena,
+            "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
+                "what stops you and what you need.",
+            .{pfx},
+        ) };
+    }
     var lists: [2][]const []const u8 = undefined;
     for ([_]?std.json.Value{
         args.issues,
@@ -6070,7 +6126,8 @@ fn validate_and_build_report(
                     task_kind,
                     call_values,
                 ) };
-                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+                const hint = try refusal_form(arena, verb, task_kind, call_values);
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, hint }) };
             },
         }
     }
@@ -6089,15 +6146,20 @@ fn validate_and_build_report(
                     task_kind,
                     call_values,
                 ) };
-                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) };
+                const hint = try refusal_form(arena, verb, task_kind, call_values);
+                return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, hint }) };
             },
         }
     else
         try red_green.inferred_tests(arena, raw_records, now_state, RESULT_LIST_MAX);
     const git = if (stage) |s|
         try coordination.git_read_inline(arena, s.base_head)
+    else if (try coordination.git_read(arena)) |facts|
+        facts
+    else if (verb == .deliver)
+        try coordination.git_read_inline(arena, "")
     else
-        try coordination.git_read(arena);
+        null;
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and
@@ -6355,8 +6417,8 @@ fn deliver(
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
-    if (try coordination.open_workflow_stage(arena)) |workflow_id| {
-        return coordination.deliver_workflow_stage(arena, workflow_id, args_json, stop);
+    if (try coordination.open_workflow_stage(arena)) |wf_stage| {
+        return coordination.deliver_workflow_stage(arena, wf_stage, args_json, stop);
     }
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => {},
@@ -6373,12 +6435,6 @@ fn deliver(
     };
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
-    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
-    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
-        arena,
-        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
-    );
     const stage_opt = db_module.inline_stage_get(
         coordination.db,
         arena,
@@ -6388,21 +6444,57 @@ fn deliver(
         error.OutOfMemory => return error.OutOfMemory,
         else => return refused(arena, "deliver{{}}: could not read inline stage ({t}).", .{err}),
     };
-    const stage = stage_opt orelse return refused(
-        arena,
-        "deliver{{}}: no open inline stage for verb \"{s}\"; " ++
-            "call subagent.{s}{{inline=true}} first.",
-        .{ @tagName(task_kind), @tagName(task_kind) },
-    );
-    if (stage.verb != task_kind) return refused(
-        arena,
-        "deliver{{}}: open inline stage is \"{s}\", not \"{s}\"; " ++
-            "call subagent.{s}{{inline=true}} first.",
-        .{ @tagName(stage.verb), @tagName(task_kind), @tagName(task_kind) },
-    );
+    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
+    const stage: db_module.InlineStageRow, const task_kind: run_module.TaskKind =
+        if (verb_word.len == 0) blk: {
+            const open_stage = stage_opt orelse return refused(
+                arena,
+                "deliver{{}}: no open inline stage; call subagent.<verb>{{inline=true}} first.",
+                .{},
+            );
+            break :blk .{ open_stage, open_stage.verb };
+        } else blk: {
+            const parsed = run_module.TaskKind.parse(verb_word) catch {
+                const hint = if (stage_opt) |open_stage|
+                    try result_module.call_hint(
+                        arena,
+                        .deliver,
+                        open_stage.verb,
+                        deliver_call_values(args),
+                    )
+                else
+                    DELIVER_FORM;
+                return refused(
+                    arena,
+                    "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+                    .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, hint },
+                );
+            };
+            const open_stage = stage_opt orelse return refused(
+                arena,
+                "deliver{{}}: no open inline stage for verb \"{s}\"; " ++
+                    "call subagent.{s}{{inline=true}} first.",
+                .{ @tagName(parsed), @tagName(parsed) },
+            );
+            if (open_stage.verb != parsed) return refused(
+                arena,
+                "deliver{{}}: open inline stage is \"{s}\", not \"{s}\"; " ++
+                    "call subagent.{s}{{inline=true}} first.",
+                .{ @tagName(open_stage.verb), @tagName(parsed), @tagName(parsed) },
+            );
+            break :blk .{ open_stage, parsed };
+        };
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
-        .refused => |why| return .{ .text = why, .failed = true },
+        .refused => |why| {
+            const hint = try result_module.call_hint(
+                arena,
+                .deliver,
+                task_kind,
+                deliver_call_values(args),
+            );
+            return refused(arena, "{s} Form: {s}", .{ why, hint });
+        },
     };
     const built = switch (try coordination.validate_and_build_report(
         arena,
@@ -6887,10 +6979,6 @@ fn build_typed_result(
 ) Allocator.Error!BuiltResult {
     const pfx = verb.prefix();
     const call_name = verb.call_name();
-    const form = switch (verb) {
-        .report => REPORT_FORM,
-        .deliver => DELIVER_FORM,
-    };
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
     const files_cut = facts.files_cut or facts.files.len > RESULT_LIST_MAX;
@@ -6968,7 +7056,10 @@ fn build_typed_result(
                             call_values,
                         )
                     else
-                        try arena.print("{s} Form: {s}", .{ why, form }),
+                        try arena.print(
+                            "{s} Form: {s}",
+                            .{ why, try refusal_form(arena, verb, kind, call_values) },
+                        ),
                 },
             };
             break :blk .{ .investigate = .{
@@ -7015,7 +7106,10 @@ fn build_typed_result(
                             call_values,
                         )
                     else
-                        try arena.print("{s} Form: {s}", .{ why, form }),
+                        try arena.print(
+                            "{s} Form: {s}",
+                            .{ why, try refusal_form(arena, verb, kind, call_values) },
+                        ),
                 },
             };
             break :blk .{ .design = .{
@@ -13169,7 +13263,16 @@ fn workflow_inline_result(
 /// The live workflow whose open inline stage the caller ends with `deliver{}`: a child
 /// workflow of main, an oracle or an orchestrator, or the parent workflow of the solo actor
 /// of an `inline_background` workflow. Null when there is none.
-fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.Error!?[]const u8 {
+const OpenWorkflowStage = struct {
+    workflow_id: []const u8,
+    verb: ?run_module.TaskKind,
+    count: usize = 1,
+};
+
+fn open_workflow_stage(
+    coordination: *Coordination,
+    arena: Allocator,
+) Allocator.Error!?OpenWorkflowStage {
     const caller = coordination.coordinator.caller;
     if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return null;
     switch (caller.role) {
@@ -13182,11 +13285,21 @@ fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
+            var found: ?OpenWorkflowStage = null;
             for (children) |child| {
                 if (child.role != .workflow or !child.state.live()) continue;
-                if (child.inline_stage_seq != null) return child.id;
+                if (child.inline_stage_seq == null) continue;
+                if (found) |*f| {
+                    f.count += 1;
+                } else {
+                    found = .{
+                        .workflow_id = child.id,
+                        .verb = child.inline_stage_verb,
+                        .count = 1,
+                    };
+                }
             }
-            return null;
+            return found;
         },
         .subagent => {
             const own = (db_module.run_get(coordination.db, arena, caller.id) catch |err|
@@ -13202,34 +13315,131 @@ fn open_workflow_stage(coordination: *Coordination, arena: Allocator) Allocator.
             if (parent.role != .workflow or !parent.state.live()) return null;
             if (parent.exec_mode != .inline_background) return null;
             if (parent.inline_stage_seq == null) return null;
-            return parent.id;
+            return .{
+                .workflow_id = parent.id,
+                .verb = parent.inline_stage_verb,
+                .count = 1,
+            };
         },
         .reviewer, .specialist, .consultant, .workflow => return null,
     }
 }
 
-/// `deliver{}` for the open stage of workflow `workflow_id`: validates the result as a report
-/// of the stage verb, then the scheduler journals it and advances the workflow.
+/// Merges host-enriched `built.data` fields (`status`, `summary`, `checks`, `red_green`,
+/// `not_checked`, git facts, typed `result`, etc.) with caller custom fields in `args_result`.
+fn build_workflow_stage_outcome(
+    arena: Allocator,
+    built_data: []const u8,
+    args_result: ?std.json.Value,
+    merged: DoneArgs,
+) Allocator.Error![]const u8 {
+    var result: std.json.ObjectMap = .empty;
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        built_data,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.json.Value{ .object = .empty },
+    };
+    if (parsed == .object) {
+        var it = parsed.object.iterator();
+        while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    if (args_result) |value| if (value == .object) {
+        var it = value.object.iterator();
+        while (it.next()) |entry| {
+            if (!result.contains(entry.key_ptr.*)) {
+                try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+    };
+    if (parsed == .object) {
+        if (parsed.object.get("result")) |typed| if (typed == .object) {
+            var it = typed.object.iterator();
+            while (it.next()) |entry| {
+                if (!result.contains(entry.key_ptr.*)) {
+                    try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+        };
+    }
+    if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
+    if (!result.contains("summary")) {
+        try result.put(arena, "summary", .{ .string = merged.summary });
+    }
+    return std.json.Stringify.valueAlloc(
+        arena,
+        std.json.Value{ .object = result },
+        .{},
+    );
+}
+
+/// `deliver{}` for the open stage of workflow `wf_stage.workflow_id`: validates the result as a
+/// report of the stage verb, then the scheduler journals it and advances the workflow.
 fn deliver_workflow_stage(
     coordination: *Coordination,
     arena: Allocator,
-    workflow_id: []const u8,
+    wf_stage: OpenWorkflowStage,
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
+    const workflow_id = wf_stage.workflow_id;
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
     const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
-    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
-        arena,
-        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
-        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
-    );
+    const task_kind: run_module.TaskKind = if (verb_word.len == 0) blk: {
+        if (wf_stage.count > 1) return refused(
+            arena,
+            "deliver{{}}: multiple inline workflow stages are open; pass verb=\"...\".",
+            .{},
+        );
+        break :blk wf_stage.verb orelse return refused(
+            arena,
+            "deliver{{}}: no open inline workflow stage.",
+            .{},
+        );
+    } else blk: {
+        const parsed = run_module.TaskKind.parse(verb_word) catch {
+            const hint = if (wf_stage.verb) |expected|
+                try result_module.call_hint(arena, .deliver, expected, deliver_call_values(args))
+            else
+                DELIVER_FORM;
+            return refused(
+                arena,
+                "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+                .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, hint },
+            );
+        };
+        if (wf_stage.count == 1) if (wf_stage.verb) |expected| if (expected != parsed) {
+            const hint = try result_module.call_hint(
+                arena,
+                .deliver,
+                expected,
+                deliver_call_values(args),
+            );
+            return refused(
+                arena,
+                "deliver{{}}: open inline stage is \"{s}\", not \"{s}\". Form: {s}",
+                .{ @tagName(expected), @tagName(parsed), hint },
+            );
+        };
+        break :blk parsed;
+    };
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
-        .refused => |why| return .{ .text = why, .failed = true },
+        .refused => |why| {
+            const hint = try result_module.call_hint(
+                arena,
+                .deliver,
+                task_kind,
+                deliver_call_values(args),
+            );
+            return refused(arena, "{s} Form: {s}", .{ why, hint });
+        },
     };
-    switch (try coordination.validate_and_build_report(
+    const built = switch (try coordination.validate_and_build_report(
         arena,
         .deliver,
         task_kind,
@@ -13239,24 +13449,10 @@ fn deliver_workflow_stage(
         null,
         stop,
     )) {
-        .ok => {},
+        .ok => |v| v,
         .refused => |r| return r,
-    }
-    // The stage result that the workflow reads: the result table with status and summary.
-    var result: std.json.ObjectMap = .empty;
-    if (args.result) |value| if (value == .object) {
-        var it = value.object.iterator();
-        while (it.next()) |entry| try result.put(arena, entry.key_ptr.*, entry.value_ptr.*);
     };
-    if (!result.contains("status")) try result.put(arena, "status", .{ .string = merged.status });
-    if (!result.contains("summary")) {
-        try result.put(arena, "summary", .{ .string = merged.summary });
-    }
-    const outcome = try std.json.Stringify.valueAlloc(
-        arena,
-        std.json.Value{ .object = result },
-        .{},
-    );
+    const outcome = try build_workflow_stage_outcome(arena, built.data, args.result, merged);
     const reply = request(coordination, arena, .{
         .kind = .workflow_deliver,
         .id = workflow_id,

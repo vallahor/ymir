@@ -922,3 +922,385 @@ test "done auto-fill: minimal done fills checks, red_green, git, not_checked" {
         ov.get("not_checked").?.array.items[0].string,
     );
 }
+
+test "deliver parity: omitted verb on standalone inline stage infers verb and auto-fills host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var clock: clock_module.FakeClock = .{ .wall = 6000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_del_auto", .session = "s_del_auto", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+
+    // 1. Omitted verb with no open stage returns a clear refusal.
+    const no_open = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"nothing open\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(no_open.failed);
+    try testing.expect(std.mem.find(u8, no_open.text, "no open inline stage") != null);
+
+    // 2. Open an inline code stage, record a check and a skipped step, then omit verb and checks.
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(main_coord.db, arena, "sup:s_del_auto", 6001, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    try red_green.save(main_coord.db, arena, "sup:s_del_auto", 6002, .{
+        .kind = .step,
+        .cmd = "zig build gui_test",
+        .state = now_state,
+        .ok = false,
+        .exit = 0,
+        .ran = false,
+        .from_steps = true,
+    });
+
+    // Explicit mismatched verb is still refused.
+    const wrong_verb = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"wrong\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(wrong_verb.failed);
+    try testing.expect(std.mem.find(u8, wrong_verb.text, "open inline stage is \"code\"") != null);
+
+    // Omitted verb succeeds and host-fills checks, git facts, and not_checked.
+    const ok_res = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"implemented feature\"}",
+        &stop,
+        null,
+    );
+    errdefer std.debug.print("standalone deliver failed: {s}\n", .{ok_res.text});
+    try testing.expect(!ok_res.failed);
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        ok_res.details_json,
+        .{},
+    )).object;
+    try testing.expectEqualStrings("code", obj.get("kind").?.string);
+    try testing.expectEqualStrings("pass", obj.get("status").?.string);
+    try testing.expectEqualStrings("implemented feature", obj.get("summary").?.string);
+    try testing.expectEqual(@as(usize, 1), obj.get("checks").?.array.items.len);
+    try testing.expectEqualStrings(
+        "zig build check -Dui=none",
+        obj.get("checks").?.array.items[0].object.get("cmd").?.string,
+    );
+    try testing.expectEqual(@as(usize, 1), obj.get("not_checked").?.array.items.len);
+    try testing.expectEqualStrings(
+        "zig build gui_test",
+        obj.get("not_checked").?.array.items[0].string,
+    );
+    try testing.expect(obj.get("sha").?.string.len > 0);
+}
+
+test "deliver parity: inline workflow stage infers omitted verb and journals host-enriched result" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_wf_del", .session = "s_wf_del", .cwd = tree, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer main_coord.deinit();
+
+    const wf_code =
+        "local s = subagent.start{kind=\"code\", task=\"implement\"}\n" ++
+        "local r = subagent.start{kind=\"review\", task=\"review \" .. s.custom_tag}\n" ++
+        "local has_sha = (s.sha and #s.sha > 0) and \"yes\" or \"no\"\n" ++
+        "local has_file = (s.files and #s.files > 0) and \"yes\" or \"no\"\n" ++
+        "return s.checks[1].cmd .. \"|\" .. s.not_checked[1] .. \"|\" .. " ++
+        "s.red_green[1].verdict .. \"|\" .. has_sha .. \"|\" .. has_file .. \"|\" .. " ++
+        "s.custom_tag .. \"|\" .. r.verdict";
+    const start_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "run",
+        .@"inline" = true,
+        .code = wf_code,
+    }, .{});
+    const stage1 = try call_with_host(&host, &main_coord, arena, .workflow, start_args);
+    errdefer std.debug.print("workflow start failed: {s}\n", .{stage1.text});
+    try testing.expect(!stage1.failed);
+    try testing.expect(std.mem.find(u8, stage1.text, "stage 1 (code): implement") != null);
+
+    // Record red test before fix, passing check, green test at HEAD, and a skipped step.
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(host.db, arena, "sup:s_wf_del", 7000, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=deliver_wf'",
+        .names = &.{"deliver_wf"},
+        .state = "oldbase0000",
+        .ok = false,
+        .exit = 1,
+        .failed = &.{"runner.deliver_wf"},
+    });
+    try red_green.save(host.db, arena, "sup:s_wf_del", 7001, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    try red_green.save(host.db, arena, "sup:s_wf_del", 7002, .{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none '-Dfilter=deliver_wf'",
+        .names = &.{"deliver_wf"},
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+    try red_green.save(host.db, arena, "sup:s_wf_del", 7003, .{
+        .kind = .step,
+        .cmd = "zig build gui_test",
+        .state = now_state,
+        .ok = false,
+        .exit = 0,
+        .ran = false,
+        .from_steps = true,
+    });
+
+    // Explicit wrong verb on workflow stage refuses with echo-back showing open stage verb.
+    const wrong_wf_verb = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"review\",\"status\":\"pass\",\"summary\":\"coded it\"}",
+    );
+    try testing.expect(wrong_wf_verb.failed);
+    try testing.expect(
+        std.mem.find(u8, wrong_wf_verb.text, "open inline stage is \"code\"") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        wrong_wf_verb.text,
+        "Form: deliver{verb=\"code\", status=\"pass\", summary=\"coded it\"",
+    ) != null);
+
+    // Deliver stage 1 with omitted verb and custom result field; host fills checks/git/red_green.
+    const stage2 = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"coded it\",\"result\":{\"custom_tag\":\"ok42\"}}",
+    );
+    errdefer std.debug.print("workflow stage 1 deliver failed: {s}\n", .{stage2.text});
+    try testing.expect(!stage2.failed);
+    try testing.expect(std.mem.find(u8, stage2.text, "stage 2 (review): review ok42") != null);
+
+    // Deliver stage 2 with omitted verb as well.
+    const finished = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"looks good\",\"result\":{\"verdict\":\"approve\"}}",
+    );
+    errdefer std.debug.print("workflow stage 2 deliver failed: {s}\n", .{finished.text});
+    try testing.expect(!finished.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        finished.text,
+        "done: zig build check -Dui=none|zig build gui_test|verified|yes|yes|ok42|approve",
+    ) != null);
+}
+
+test "deliver parity: refusals echo caller values, open stage verb, and missing-field template" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const red_green = @import("../subagent/red_green.zig");
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var clock: clock_module.FakeClock = .{ .wall = 8000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_del_ref", .session = "s_del_ref", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .fix)) == null);
+
+    // 1. Bad status preserves caller summary, open stage verb, and fix missing-field template.
+    const bad_status = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"maybe\",\"summary\":\"fixed parser\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(bad_status.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_status.text,
+        "Form: deliver{verb=\"fix\", status=\"pass\", summary=\"fixed parser\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}",
+    ) != null);
+
+    // 2. Missing summary on blocked echoes verb and status="blocked".
+    const blocked_no_sum = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"blocked\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(blocked_no_sum.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        blocked_no_sum.text,
+        "Form: deliver{verb=\"fix\", status=\"blocked\", summary=\"...\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}",
+    ) != null);
+
+    // 3. Non-table result echoes caller values and open stage verb.
+    const bad_result = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"fixed parser\",\"result\":\"oops\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(bad_result.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_result.text,
+        "Form: deliver{verb=\"fix\", status=\"pass\", summary=\"fixed parser\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}",
+    ) != null);
+
+    // 4. Invalid verb while stage is open echoes open stage verb and caller values.
+    const bad_verb = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"verb\":\"bogus\",\"status\":\"pass\",\"summary\":\"fixed parser\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(bad_verb.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        bad_verb.text,
+        "Form: deliver{verb=\"fix\", status=\"pass\", summary=\"fixed parser\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}",
+    ) != null);
+
+    // 5. Missing typed pass field with recorded check echoes checks, summary, verb, and template.
+    const now_state = try red_green.tree_state(arena, io, tree);
+    try red_green.save(main_coord.db, arena, "sup:s_del_ref", 8001, .{
+        .kind = .check,
+        .cmd = "zig build check -Dui=none",
+        .state = now_state,
+        .ok = true,
+        .exit = 0,
+    });
+    const missing_cause = try h.call(
+        h.context,
+        arena,
+        .deliver,
+        "{\"status\":\"pass\",\"summary\":\"fixed parser\"}",
+        &stop,
+        null,
+    );
+    try testing.expect(missing_cause.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        missing_cause.text,
+        "Form: deliver{verb=\"fix\", status=\"pass\", summary=\"fixed parser\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}, " ++
+            "checks={{cmd=\"zig build check -Dui=none\", exit=0}}}",
+    ) != null);
+}

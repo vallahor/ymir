@@ -190,7 +190,8 @@ pub const TAIL =
     "ends each stage (signature(\"workflow\")).\n" ++
     "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
     "host fills checks, red_green, git, not_checked). " ++
-    "deliver{verb,status,summary,checks?,result?}: ends inline stage.\n" ++
+    "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
+    "(verb optional when 1 stage is open; host fills checks, git, not_checked).\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
     ++ " agent.status{}, decisions, ask_user; checkpoint/rewind act after script.";
@@ -757,4 +758,20 @@ test "codemode description: done{} line shows minimal MUST form in main and suba
     try testing.expect(std.mem.find(u8, main_text, want) != null);
     try testing.expect(std.mem.find(u8, sub_text, want) != null);
     try testing.expect(std.mem.find(u8, sub_text, want_report) != null);
+}
+
+test "codemode description: deliver{} line shows minimal MUST form in main TAIL" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const want = "MUST end inline stage with deliver{status=\"pass\", summary=\"...\"} " ++
+        "(verb optional when 1 stage is open; host fills checks, git, not_checked).";
+    try testing.expect(std.mem.find(u8, TAIL, want) != null);
+    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) == null);
+
+    const main_text = try build(arena, .{ .form = .main });
+    const sub_text = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(std.mem.find(u8, main_text, want) != null);
+    try testing.expect(std.mem.find(u8, sub_text, want) == null);
 }
