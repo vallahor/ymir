@@ -1728,3 +1728,142 @@ test "deliver parity: host-enriched typed result fields win over conflicting raw
         "done: ok|ok|runner.host_wins|keep_me|approve|rev99",
     ) != null);
 }
+
+test "workflow 3-tier resolution: user tier, project override, fail-closed, and listing" {
+    // skip: requires POSIX (not supported on Windows), as the host fixtures above.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/workflows/user_ship.lua",
+        .data = "return 'from user'\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/workflows/override_me.lua",
+        .data = "return 'user version'\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.ymir/workflows/override_me.lua",
+        .data = "return 'project version'\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/workflows/broken_proj.lua",
+        .data = "return 'valid user fallback'\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.ymir/workflows/broken_proj.lua",
+        .data = "local syntax_err =",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/workflows/docs.lua",
+        .data = "function bad_user(",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", arena);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ base, "project.db" });
+    const planner_db_path = try std.fs.path.joinZ(arena, &.{ base, "planner.db" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 50_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+        .state_root = base,
+        .project_root = ws,
+    });
+    defer host.scheduler.deinit();
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db_path,
+        .root = ws,
+        .home = home,
+        .caller = .{ .id = "sup:s_wf_3tier", .session = "s_wf_3tier", .cwd = ws, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer main_coord.deinit();
+
+    // 1. Resolves `<home>/.ymir/workflows/user_ship.lua` when absent in project.
+    const r_user = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"user_ship\"}",
+    );
+    try testing.expect(!r_user.failed);
+    const user_row = try workflow_run_of(arena, host.db, r_user.details_json);
+    try testing.expectEqualStrings("~/.ymir/workflows/user_ship.lua", user_row.workflow_path);
+    try testing.expectEqualStrings("return 'from user'\n", user_row.workflow_code);
+
+    // 2. Project workflow overrides user workflow of the same name.
+    const r_proj = try call_with_host(
+        &host,
+        &main_coord,
+        arena,
+        .workflow,
+        "{\"action\":\"start\",\"name\":\"override_me\"}",
+    );
+    try testing.expect(!r_proj.failed);
+    const proj_row = try workflow_run_of(arena, host.db, r_proj.details_json);
+    try testing.expectEqualStrings(".ymir/workflows/override_me.lua", proj_row.workflow_path);
+    try testing.expectEqualStrings("return 'project version'\n", proj_row.workflow_code);
+
+    // 3. Broken project file fails closed without falling back to valid user file.
+    const r_broken_proj = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"broken_proj\"}",
+    );
+    try testing.expect(r_broken_proj.failed);
+
+    // 4. Broken user file fails closed without falling back to native `docs`.
+    const r_broken_user = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"docs\"}",
+    );
+    try testing.expect(r_broken_user.failed);
+    try testing.expect(std.mem.find(u8, r_broken_user.text, "built-in native") == null);
+
+    // 5. Built-in native name without project/user override gives explicit native refusal.
+    const r_native = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"lane\"}",
+    );
+    try testing.expect(r_native.failed);
+    try testing.expect(std.mem.find(u8, r_native.text, "native workflow \"lane\"") != null);
+
+    // 6. Unknown name lists available workflows across project, user, and built-in native tiers.
+    const r_unknown = try main_coord.workflow_call(
+        arena,
+        "{\"action\":\"start\",\"name\":\"no_such_wf\"}",
+    );
+    try testing.expect(r_unknown.failed);
+    try testing.expect(std.mem.find(u8, r_unknown.text, ".ymir/workflows/") != null);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "~/.ymir/workflows/") != null);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "override_me") != null);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "user_ship") != null);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "lane") != null);
+    try testing.expect(std.mem.find(u8, r_unknown.text, "docs") != null);
+}

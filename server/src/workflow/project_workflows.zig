@@ -1,4 +1,5 @@
-//! Project workflow discovery and loading from `.ymir/workflows/<name>.lua`.
+//! 3-tier workflow discovery and loading:
+//! `<workspace>/.ymir/workflows/<name>.lua` > `<home>/.ymir/workflows/<name>.lua` > native.
 //!
 //! Workflows are executable Lua programs validated with the native Zig Lua 5.4 parser
 //! without executing them. Skills remain `.md` files and are refused as workflow names.
@@ -12,8 +13,10 @@ const paths = @import("../platform/paths.zig");
 const run_module = @import("../subagent/run.zig");
 const native = @import("native.zig");
 
-/// Workspace-relative folder that stores saved project workflows.
+/// Workspace- or home-relative folder that stores saved Lua workflows.
 pub const WORKFLOWS_REL_DIR = ".ymir/workflows";
+/// Display prefix for user-tier workflows under `<home>/.ymir/workflows/`.
+pub const USER_WORKFLOWS_DISPLAY_DIR = "~/.ymir/workflows";
 /// File extension required for saved project workflows.
 pub const WORKFLOW_EXT = ".lua";
 /// Maximum length in bytes for a workflow name.
@@ -108,16 +111,17 @@ pub const LoadResult = union(enum) {
     }
 };
 
-/// Outcome of resolving a workflow name across saved project workflows and built-in strategies.
+/// Outcome of resolving a workflow name across project, user, and built-in native tiers.
 pub const ResolvedWorkflow = union(enum) {
     project_lua: LoadedWorkflow,
+    user_lua: LoadedWorkflow,
     native: native.NativeWorkflow,
     not_found,
     refused: Refusal,
 
     pub fn deinit(self: *ResolvedWorkflow, gpa: Allocator) void {
         switch (self.*) {
-            .project_lua => |*loaded| loaded.deinit(gpa),
+            .project_lua, .user_lua => |*loaded| loaded.deinit(gpa),
             .native, .not_found => {},
             .refused => |*refusal| refusal.deinit(gpa),
         }
@@ -160,13 +164,17 @@ pub fn validate_lua_syntax(gpa: Allocator, code: []const u8) error{OutOfMemory}!
     return try gpa.dupe(u8, msg);
 }
 
-/// Validates `name` and confines `<workspace>/.ymir/workflows/<name>.lua` inside the workspace
-/// without reading file bytes or parsing Lua.
-pub fn resolve_project_workflow_path(
+const WorkflowTier = enum {
+    project,
+    user,
+};
+
+fn resolve_confined_workflow_path(
     gpa: Allocator,
     io: std.Io,
-    workspace: []const u8,
+    root: []const u8,
     name: []const u8,
+    tier: WorkflowTier,
 ) error{OutOfMemory}!ResolvePathResult {
     if (validate_name(name)) |kind| {
         return .{ .refused = .{
@@ -174,24 +182,49 @@ pub fn resolve_project_workflow_path(
             .detail = try name_refusal_detail(gpa, kind, name),
         } };
     }
-    if (workspace.len == 0) {
-        return .{ .refused = .{
-            .kind = .outside_root,
-            .detail = try gpa.dupe(u8, "workspace root path is empty"),
-        } };
+    if (root.len == 0) {
+        return switch (tier) {
+            .project => .{ .refused = .{
+                .kind = .outside_root,
+                .detail = try gpa.dupe(u8, "workspace root path is empty"),
+            } },
+            .user => .not_found,
+        };
     }
 
+    const root_label = switch (tier) {
+        .project => "workspace",
+        .user => "home",
+    };
+    const display_dir = switch (tier) {
+        .project => WORKFLOWS_REL_DIR,
+        .user => USER_WORKFLOWS_DISPLAY_DIR,
+    };
+
     const cwd = std.Io.Dir.cwd();
-    const real_ws = cwd.realPathFileAlloc(io, workspace, gpa) catch |err| switch (err) {
+    const real_root = cwd.realPathFileAlloc(io, root, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => switch (tier) {
+            .user => return .not_found,
+            .project => return .{ .refused = .{
+                .kind = .io_error,
+                .detail = try gpa.print(
+                    "cannot resolve {s} root: {s}",
+                    .{ root_label, @errorName(err) },
+                ),
+            } },
+        },
         else => return .{ .refused = .{
             .kind = .io_error,
-            .detail = try gpa.print("cannot resolve workspace root: {s}", .{@errorName(err)}),
+            .detail = try gpa.print(
+                "cannot resolve {s} root: {s}",
+                .{ root_label, @errorName(err) },
+            ),
         } },
     };
-    errdefer gpa.free(real_ws);
+    errdefer gpa.free(real_root);
 
-    const workflows_joined = try std.fs.path.join(gpa, &.{ real_ws, WORKFLOWS_REL_DIR });
+    const workflows_joined = try std.fs.path.join(gpa, &.{ real_root, WORKFLOWS_REL_DIR });
     defer gpa.free(workflows_joined);
 
     const real_workflows_dir = cwd.realPathFileAlloc(
@@ -201,7 +234,7 @@ pub fn resolve_project_workflow_path(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => {
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .not_found;
         },
         else => {
@@ -209,15 +242,18 @@ pub fn resolve_project_workflow_path(
                 "cannot resolve workflows folder: {s}",
                 .{@errorName(err)},
             );
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .{ .refused = .{ .kind = .io_error, .detail = detail } };
         },
     };
     defer gpa.free(real_workflows_dir);
 
-    if (!is_strictly_inside(real_workflows_dir, real_ws)) {
-        const detail = try gpa.dupe(u8, "workflows folder resolves outside the workspace root");
-        gpa.free(real_ws);
+    if (!is_strictly_inside(real_workflows_dir, real_root)) {
+        const detail = try gpa.print(
+            "workflows folder resolves outside the {s} root",
+            .{root_label},
+        );
+        gpa.free(real_root);
         return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
 
@@ -230,60 +266,90 @@ pub fn resolve_project_workflow_path(
     // Verify literal joined path through kernel lookup (Darwin realpath guard).
     const st = cwd.statFile(io, joined, .{}) catch |err| switch (err) {
         error.FileNotFound => {
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .not_found;
         },
         else => {
             const detail = try gpa.print("cannot stat workflow file: {s}", .{@errorName(err)});
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .{ .refused = .{ .kind = .io_error, .detail = detail } };
         },
     };
     if (st.kind != .file) {
         const detail = try gpa.dupe(u8, "workflow path is not a regular file");
-        gpa.free(real_ws);
+        gpa.free(real_root);
         return .{ .refused = .{ .kind = .io_error, .detail = detail } };
     }
 
     const real_target = cwd.realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => {
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .not_found;
         },
         else => {
             const detail = try gpa.print("cannot resolve workflow file: {s}", .{@errorName(err)});
-            gpa.free(real_ws);
+            gpa.free(real_root);
             return .{ .refused = .{ .kind = .io_error, .detail = detail } };
         },
     };
     errdefer gpa.free(real_target);
 
     if (!is_strictly_inside(real_target, real_workflows_dir)) {
-        const detail = try gpa.dupe(u8, "workflow file resolves outside .ymir/workflows");
+        const detail = try gpa.print("workflow file resolves outside {s}", .{display_dir});
         gpa.free(real_target);
-        gpa.free(real_ws);
+        gpa.free(real_root);
         return .{ .refused = .{ .kind = .symlink_escape, .detail = detail } };
     }
-    if (!is_strictly_inside(real_target, real_ws)) {
-        const detail = try gpa.dupe(u8, "workflow file resolves outside the workspace root");
+    if (!is_strictly_inside(real_target, real_root)) {
+        const detail = try gpa.print(
+            "workflow file resolves outside the {s} root",
+            .{root_label},
+        );
+        const kind: RefusalKind = switch (tier) {
+            .project => .outside_root,
+            .user => .symlink_escape,
+        };
         gpa.free(real_target);
-        gpa.free(real_ws);
-        return .{ .refused = .{ .kind = .outside_root, .detail = detail } };
+        gpa.free(real_root);
+        return .{ .refused = .{ .kind = kind, .detail = detail } };
     }
 
     const owned_name = try gpa.dupe(u8, name);
     errdefer gpa.free(owned_name);
 
-    const rel_path = try gpa.print("{s}/{s}{s}", .{ WORKFLOWS_REL_DIR, name, WORKFLOW_EXT });
+    const rel_path = try gpa.print("{s}/{s}{s}", .{ display_dir, name, WORKFLOW_EXT });
     errdefer gpa.free(rel_path);
 
     return .{ .ok = .{
         .name = owned_name,
         .rel_path = rel_path,
-        .real_ws = real_ws,
+        .real_ws = real_root,
         .real_target = real_target,
     } };
+}
+
+/// Validates `name` and confines `<workspace>/.ymir/workflows/<name>.lua` inside the workspace
+/// without reading file bytes or parsing Lua.
+pub fn resolve_project_workflow_path(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!ResolvePathResult {
+    return resolve_confined_workflow_path(gpa, io, workspace, name, .project);
+}
+
+/// Validates `name` and confines `<home>/.ymir/workflows/<name>.lua` inside the user's home
+/// workflows folder without reading file bytes or parsing Lua.
+/// Returns `.not_found` when `home` is empty or `<home>/.ymir/workflows` does not exist.
+pub fn resolve_user_workflow_path(
+    gpa: Allocator,
+    io: std.Io,
+    home: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!ResolvePathResult {
+    return resolve_confined_workflow_path(gpa, io, home, name, .user);
 }
 
 /// Reads bytes from an already-confined workflow file path and validates size, non-empty content,
@@ -378,12 +444,40 @@ pub fn load_project_workflow(
     }
 }
 
-/// Resolves a workflow name: saved project `.lua` workflows override built-in native strategies.
-/// Invalid names and malformed/refused project files return `.refused` without silent fallback.
+/// Loads and validates `<home>/.ymir/workflows/<name>.lua`.
+/// Validates the name before touching the filesystem and enforces strict symlink containment.
+/// Returns `.not_found` when `home` is empty or `<home>/.ymir/workflows` does not exist.
+pub fn load_user_workflow(
+    gpa: Allocator,
+    io: std.Io,
+    home: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!LoadResult {
+    var resolved = try resolve_user_workflow_path(gpa, io, home, name);
+    switch (resolved) {
+        .not_found => return .not_found,
+        .refused => |ref| return .{ .refused = ref },
+        .ok => |*path_info| {
+            defer path_info.deinit(gpa);
+            return read_and_validate_workflow(
+                gpa,
+                io,
+                path_info.real_target,
+                path_info.name,
+                path_info.rel_path,
+            );
+        },
+    }
+}
+
+/// Resolves a workflow name across 3 tiers:
+/// `<workspace>/.ymir/workflows/<name>.lua` > `<home>/.ymir/workflows/<name>.lua` > native.
+/// Invalid names and malformed/refused tier files return `.refused` without silent fallback.
 pub fn resolve_workflow(
     gpa: Allocator,
     io: std.Io,
     workspace: []const u8,
+    home: []const u8,
     name: []const u8,
 ) error{OutOfMemory}!ResolvedWorkflow {
     if (validate_name(name)) |kind| {
@@ -393,41 +487,40 @@ pub fn resolve_workflow(
         } };
     }
 
-    const loaded = try load_project_workflow(gpa, io, workspace, name);
-    return switch (loaded) {
-        .ok => |wf| .{ .project_lua = wf },
-        .refused => |ref| .{ .refused = ref },
-        .not_found => if (native.NativeWorkflow.parse(name)) |nw|
-            .{ .native = nw }
-        else
-            .not_found,
-    };
-}
-
-/// Lists valid `.lua` project workflow names (without `.lua` extension) sorted lexicographically.
-/// Ignores `.md` files, invalid names, and entries escaping `.ymir/workflows`.
-/// Returns an empty slice when `.ymir/workflows` does not exist.
-pub fn list_project_workflows(
-    gpa: Allocator,
-    io: std.Io,
-    workspace: []const u8,
-) error{OutOfMemory}![][]u8 {
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |item| gpa.free(item);
-        names.deinit(gpa);
+    switch (try load_project_workflow(gpa, io, workspace, name)) {
+        .ok => |wf| return .{ .project_lua = wf },
+        .refused => |ref| return .{ .refused = ref },
+        .not_found => {},
     }
 
-    if (workspace.len == 0) return names.toOwnedSlice(gpa);
+    switch (try load_user_workflow(gpa, io, home, name)) {
+        .ok => |wf| return .{ .user_lua = wf },
+        .refused => |ref| return .{ .refused = ref },
+        .not_found => {},
+    }
+
+    if (native.NativeWorkflow.parse(name)) |nw| {
+        return .{ .native = nw };
+    }
+    return .not_found;
+}
+
+fn append_workflows_in_root(
+    gpa: Allocator,
+    io: std.Io,
+    root: []const u8,
+    names: *std.ArrayList([]u8),
+) error{OutOfMemory}!void {
+    if (root.len == 0) return;
 
     const cwd = std.Io.Dir.cwd();
-    const real_ws = cwd.realPathFileAlloc(io, workspace, gpa) catch |err| switch (err) {
+    const real_root = cwd.realPathFileAlloc(io, root, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return names.toOwnedSlice(gpa),
+        else => return,
     };
-    defer gpa.free(real_ws);
+    defer gpa.free(real_root);
 
-    const workflows_joined = try std.fs.path.join(gpa, &.{ real_ws, WORKFLOWS_REL_DIR });
+    const workflows_joined = try std.fs.path.join(gpa, &.{ real_root, WORKFLOWS_REL_DIR });
     defer gpa.free(workflows_joined);
 
     const real_workflows_dir = cwd.realPathFileAlloc(
@@ -436,21 +529,20 @@ pub fn list_project_workflows(
         gpa,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return names.toOwnedSlice(gpa),
+        else => return,
     };
     defer gpa.free(real_workflows_dir);
 
-    if (!is_strictly_inside(real_workflows_dir, real_ws)) {
-        return names.toOwnedSlice(gpa);
+    if (!is_strictly_inside(real_workflows_dir, real_root)) {
+        return;
     }
 
-    var dir = cwd.openDir(io, real_workflows_dir, .{ .iterate = true }) catch {
-        return names.toOwnedSlice(gpa);
-    };
+    var dir = cwd.openDir(io, real_workflows_dir, .{ .iterate = true }) catch return;
     defer dir.close(io);
 
     var iter = dir.iterate();
-    while (names.items.len < LIST_MAX) {
+    var added: usize = 0;
+    while (added < LIST_MAX) {
         const maybe_entry = iter.next(io) catch break;
         const entry = maybe_entry orelse break;
 
@@ -470,13 +562,69 @@ pub fn list_project_workflows(
         }
 
         try names.append(gpa, try gpa.dupe(u8, stem));
+        added += 1;
+    }
+}
+
+fn dedup_sorted_names(gpa: Allocator, names: *std.ArrayList([]u8)) void {
+    if (names.items.len <= 1) return;
+    var write_idx: usize = 1;
+    for (names.items[1..]) |item| {
+        if (std.mem.eql(u8, names.items[write_idx - 1], item)) {
+            gpa.free(item);
+        } else {
+            names.items[write_idx] = item;
+            write_idx += 1;
+        }
+    }
+    names.items.len = write_idx;
+}
+
+/// Lists valid `.lua` project workflow names (without `.lua` extension) sorted lexicographically.
+/// Ignores `.md` files, invalid names, and entries escaping `.ymir/workflows`.
+/// Returns an empty slice when `.ymir/workflows` does not exist.
+pub fn list_project_workflows(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+) error{OutOfMemory}![][]u8 {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |item| gpa.free(item);
+        names.deinit(gpa);
     }
 
+    try append_workflows_in_root(gpa, io, workspace, &names);
     std.mem.sort([]u8, names.items, {}, less_than_bytes);
     return names.toOwnedSlice(gpa);
 }
 
-/// Frees a slice of workflow names returned by `list_project_workflows`.
+/// Lists sorted deduplicated available workflow names across all 3 tiers:
+/// project `.lua`, user `~/.ymir/workflows/*.lua`, and built-in `native.NativeWorkflow` tags.
+pub fn list_workflows(
+    gpa: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home: []const u8,
+) error{OutOfMemory}![][]u8 {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |item| gpa.free(item);
+        names.deinit(gpa);
+    }
+
+    try append_workflows_in_root(gpa, io, workspace, &names);
+    try append_workflows_in_root(gpa, io, home, &names);
+    for (std.meta.fieldNames(native.NativeWorkflow)) |native_name| {
+        try names.append(gpa, try gpa.dupe(u8, native_name));
+    }
+
+    std.mem.sort([]u8, names.items, {}, less_than_bytes);
+    dedup_sorted_names(gpa, &names);
+    return names.toOwnedSlice(gpa);
+}
+
+/// Frees a slice of workflow names returned by `list_project_workflows` or `list_workflows`.
 pub fn free_workflow_list(gpa: Allocator, list: [][]u8) void {
     for (list) |item| gpa.free(item);
     gpa.free(list);
@@ -748,23 +896,23 @@ test "project_workflows: resolve_workflow overrides native and refuses malformed
     defer gpa.free(ws);
 
     // Rejects invalid / .md / traversal names before native lookup.
-    var md_res = try resolve_workflow(gpa, io, ws, "solo.md");
+    var md_res = try resolve_workflow(gpa, io, ws, "", "solo.md");
     defer md_res.deinit(gpa);
     switch (md_res) {
         .refused => |ref| try testing.expectEqual(RefusalKind.markdown_not_workflow, ref.kind),
         else => return error.TestUnexpectedResult,
     }
 
-    // Falls back to built-in native workflow when no project file exists.
-    var native_res = try resolve_workflow(gpa, io, ws, "solo");
+    // Without a project or user file, native workflow name resolves to .native.
+    var native_res = try resolve_workflow(gpa, io, ws, "", "solo");
     defer native_res.deinit(gpa);
     switch (native_res) {
         .native => |nw| try testing.expectEqual(native.NativeWorkflow.solo, nw),
         else => return error.TestUnexpectedResult,
     }
 
-    // Unknown name with no project file returns .not_found.
-    var unknown_res = try resolve_workflow(gpa, io, ws, "nonexistent");
+    // Unknown name without a project or user file returns .not_found.
+    var unknown_res = try resolve_workflow(gpa, io, ws, "", "nonexistent");
     defer unknown_res.deinit(gpa);
     try testing.expectEqual(
         std.meta.Tag(ResolvedWorkflow).not_found,
@@ -773,7 +921,7 @@ test "project_workflows: resolve_workflow overrides native and refuses malformed
 
     // Valid project file overrides built-in native strategy of the same name.
     try create_file(tmp.dir, io, ".ymir/workflows/solo.lua", "return 'custom solo'\n");
-    var override_res = try resolve_workflow(gpa, io, ws, "solo");
+    var override_res = try resolve_workflow(gpa, io, ws, "", "solo");
     defer override_res.deinit(gpa);
     switch (override_res) {
         .project_lua => |wf| {
@@ -785,7 +933,7 @@ test "project_workflows: resolve_workflow overrides native and refuses malformed
 
     // Malformed project override is refused and does NOT silently fall back to native.
     try create_file(tmp.dir, io, ".ymir/workflows/review.lua", "function broken(");
-    var bad_override = try resolve_workflow(gpa, io, ws, "review");
+    var bad_override = try resolve_workflow(gpa, io, ws, "", "review");
     defer bad_override.deinit(gpa);
     switch (bad_override) {
         .refused => |ref| try testing.expectEqual(RefusalKind.syntax_error, ref.kind),
@@ -893,13 +1041,13 @@ test "project_workflows: exact size boundary, sibling symlink, and markdown isol
 
     // Skill .md file in .ymir/workflows is never loaded as a workflow.
     try create_file(tmp.dir, io, ".ymir/workflows/my_skill.md", "# Not a workflow\n");
-    var by_stem = try resolve_workflow(gpa, io, ws, "my_skill");
+    var by_stem = try resolve_workflow(gpa, io, ws, "", "my_skill");
     defer by_stem.deinit(gpa);
     try testing.expectEqual(
         std.meta.Tag(ResolvedWorkflow).not_found,
         std.meta.activeTag(by_stem),
     );
-    var by_md = try resolve_workflow(gpa, io, ws, "my_skill.md");
+    var by_md = try resolve_workflow(gpa, io, ws, "", "my_skill.md");
     defer by_md.deinit(gpa);
     switch (by_md) {
         .refused => |ref| try testing.expectEqual(RefusalKind.markdown_not_workflow, ref.kind),
@@ -943,6 +1091,209 @@ test "project_workflows: load_project_workflow handles OOM on all paths without 
     defer gpa.free(ws);
 
     try testing.checkAllAllocationFailures(gpa, load_oom_probe, .{ io, ws });
+}
+
+test "project_workflows: 3-tier precedence project > user > native" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "home");
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+
+    // Empty home or missing ~/.ymir/workflows returns .not_found without error.
+    var empty_home = try load_user_workflow(gpa, io, "", "lane");
+    defer empty_home.deinit(gpa);
+    try testing.expectEqual(LoadResult.not_found, empty_home);
+
+    var missing_dir = try load_user_workflow(gpa, io, home, "lane");
+    defer missing_dir.deinit(gpa);
+    try testing.expectEqual(LoadResult.not_found, missing_dir);
+
+    // Tier 3: native `lane` resolves when neither project nor user file exists.
+    var t3 = try resolve_workflow(gpa, io, ws, home, "lane");
+    defer t3.deinit(gpa);
+    switch (t3) {
+        .native => |nw| try testing.expectEqual(native.NativeWorkflow.lane, nw),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Tier 2: user `.lua` overrides native `lane` when project `.lua` is absent.
+    try create_file(tmp.dir, io, "home/.ymir/workflows/lane.lua", "return 'user lane'\n");
+    var t2 = try resolve_workflow(gpa, io, ws, home, "lane");
+    defer t2.deinit(gpa);
+    switch (t2) {
+        .user_lua => |wf| {
+            try testing.expectEqualStrings("lane", wf.name);
+            try testing.expectEqualStrings("~/.ymir/workflows/lane.lua", wf.path);
+            try testing.expectEqualStrings("return 'user lane'\n", wf.code);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Tier 1: project `.lua` overrides both user `.lua` and native `lane`.
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/lane.lua", "return 'project lane'\n");
+    var t1 = try resolve_workflow(gpa, io, ws, home, "lane");
+    defer t1.deinit(gpa);
+    switch (t1) {
+        .project_lua => |wf| {
+            try testing.expectEqualStrings("lane", wf.name);
+            try testing.expectEqualStrings(".ymir/workflows/lane.lua", wf.path);
+            try testing.expectEqualStrings("return 'project lane'\n", wf.code);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "project_workflows: fail-closed on broken syntax or symlink escape across tiers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    try create_file(tmp.dir, io, "outside.lua", "return 'escaped'\n");
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+    const outside = try tmp.dir.realPathFileAlloc(io, "outside.lua", gpa);
+    defer gpa.free(outside);
+
+    // Valid user `lane` exists, plus native `lane`.
+    try create_file(tmp.dir, io, "home/.ymir/workflows/lane.lua", "return 'valid user'\n");
+
+    // 1. Broken syntax in project `lane` -> .refused (does NOT fall back to user or native).
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/lane.lua", "local broken =");
+    var proj_syn = try resolve_workflow(gpa, io, ws, home, "lane");
+    defer proj_syn.deinit(gpa);
+    switch (proj_syn) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.syntax_error, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Symlink escape in project `solo` -> .refused (does NOT fall back to user or native).
+    try create_file(tmp.dir, io, "home/.ymir/workflows/solo.lua", "return 'valid user solo'\n");
+    try tmp.dir.symLink(io, outside, "ws/.ymir/workflows/solo.lua", .{});
+    var proj_sym = try resolve_workflow(gpa, io, ws, home, "solo");
+    defer proj_sym.deinit(gpa);
+    switch (proj_sym) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. Broken syntax in user `review` -> .refused (does NOT fall back to native).
+    try create_file(tmp.dir, io, "home/.ymir/workflows/review.lua", "function broken(");
+    var user_syn = try resolve_workflow(gpa, io, ws, home, "review");
+    defer user_syn.deinit(gpa);
+    switch (user_syn) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.syntax_error, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. Symlink escape in user `design` -> .refused (does NOT fall back to native).
+    try tmp.dir.symLink(io, outside, "home/.ymir/workflows/design.lua", .{});
+    var user_sym = try resolve_workflow(gpa, io, ws, home, "design");
+    defer user_sym.deinit(gpa);
+    switch (user_sym) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 5. User symlink to a file inside home but outside ~/.ymir/workflows -> .symlink_escape.
+    try create_file(tmp.dir, io, "home/sibling.lua", "return 1\n");
+    const home_sib = try tmp.dir.realPathFileAlloc(io, "home/sibling.lua", gpa);
+    defer gpa.free(home_sib);
+    try tmp.dir.symLink(io, home_sib, "home/.ymir/workflows/docs.lua", .{});
+    var user_sib = try resolve_workflow(gpa, io, ws, home, "docs");
+    defer user_sib.deinit(gpa);
+    switch (user_sib) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 6. Symlinked `<home>/.ymir/workflows` directory escaping home -> .symlink_escape.
+    try tmp.dir.createDirPath(io, "home_esc/.ymir");
+    try tmp.dir.createDirPath(io, "ext_user_dir");
+    try create_file(tmp.dir, io, "ext_user_dir/plain.lua", "return 9\n");
+    const home_esc = try tmp.dir.realPathFileAlloc(io, "home_esc", gpa);
+    defer gpa.free(home_esc);
+    const ext_user_dir = try tmp.dir.realPathFileAlloc(io, "ext_user_dir", gpa);
+    defer gpa.free(ext_user_dir);
+    try tmp.dir.symLink(io, ext_user_dir, "home_esc/.ymir/workflows", .{ .is_directory = true });
+    var user_dir_esc = try resolve_workflow(gpa, io, ws, home_esc, "plain");
+    defer user_dir_esc.deinit(gpa);
+    switch (user_dir_esc) {
+        .refused => |ref| try testing.expectEqual(RefusalKind.symlink_escape, ref.kind),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "project_workflows: list_workflows merges deduplicated sorted names across 3 tiers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.ymir/workflows");
+    try tmp.dir.createDirPath(io, "home/.ymir/workflows");
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home);
+
+    // Duplicates across tiers (`lane` in all 3, `shared` in project+user) plus unique entries.
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/lane.lua", "return 1\n");
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/shared.lua", "return 2\n");
+    try create_file(tmp.dir, io, "ws/.ymir/workflows/proj_only.lua", "return 3\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/lane.lua", "return 4\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/shared.lua", "return 5\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/user_only.lua", "return 6\n");
+    try create_file(tmp.dir, io, "home/.ymir/workflows/skill.md", "# ignore\n");
+
+    const list = try list_workflows(gpa, io, ws, home);
+    defer free_workflow_list(gpa, list);
+
+    // Strictly sorted with zero duplicates.
+    for (list[1..], 0..) |item, i| {
+        try testing.expectEqual(std.math.Order.lt, std.mem.order(u8, list[i], item));
+    }
+
+    // Contains project, user, shared, and every built-in native tag.
+    var found_proj = false;
+    var found_user = false;
+    var found_shared = false;
+    var found_skill = false;
+    for (list) |item| {
+        if (std.mem.eql(u8, item, "proj_only")) found_proj = true;
+        if (std.mem.eql(u8, item, "user_only")) found_user = true;
+        if (std.mem.eql(u8, item, "shared")) found_shared = true;
+        if (std.mem.eql(u8, item, "skill")) found_skill = true;
+    }
+    try testing.expect(found_proj);
+    try testing.expect(found_user);
+    try testing.expect(found_shared);
+    try testing.expect(!found_skill);
+
+    const native_names = std.meta.fieldNames(native.NativeWorkflow);
+    try testing.expectEqual(native_names.len + 3, list.len);
+    for (native_names) |native_name| {
+        var found = false;
+        for (list) |item| {
+            if (std.mem.eql(u8, item, native_name)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
 }
 
 test {
