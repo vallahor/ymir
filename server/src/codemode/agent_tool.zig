@@ -160,6 +160,7 @@ const VTABLE: agent_tools.Tools.VTable = .{
     .settle_stream = settle_stream,
     .folded = folded,
     .request = request,
+    .tracks_codemode_tree = tracks_codemode_tree,
 };
 
 pub fn tools(tool: *AgentTool) agent_tools.Tools {
@@ -281,6 +282,12 @@ fn folded(context: *anyopaque) void {
     tool.kept.drop(.fold);
     tool.session_store.on_fold(tool.io);
     tool.invalidate_tests();
+}
+
+fn tracks_codemode_tree(context: *anyopaque) bool {
+    const tool: *const AgentTool = @ptrCast(@alignCast(context));
+    const workspace = tool.workspace orelse return false;
+    return workspace.root.len > 0 and tool.outcome.contains(.guide);
 }
 
 fn end_stream(tool: *AgentTool, slot: *Streaming) void {

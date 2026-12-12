@@ -3122,7 +3122,7 @@ test "codemode stream on: a main-block return ends the run; the rest is not run 
 test "codemode stream on: a stop with no effect yet runs the call whole" {
     const cases = [_]struct { code: []const u8, head: []const u8 }{
         // A statement ran with no effect, then a syntax error: the whole run refuses it.
-        .{ .code = "local x = 1\\nx += 1\\n", .head = "[syntax error: no code ran]\n" },
+        .{ .code = "local x = 1\\nx = = 1\\n", .head = "[syntax error: no code ran]\n" },
         // The check before the run refuses the end: no code ran.
         .{ .code = "local y = 1\\nmissingz()\\n", .head = "[script error]\n" },
         // The whole source came before the write ran: the check sees the last line first.
