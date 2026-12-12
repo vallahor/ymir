@@ -65,7 +65,7 @@ test "strategy: baked defaults cover every TaskKind (section 4.4)" {
     try testing.expectEqual(BakedStrategy.review, BakedStrategy.default_for(.review));
     try testing.expectEqual(BakedStrategy.finding, BakedStrategy.default_for(.investigate));
     try testing.expectEqual(BakedStrategy.design, BakedStrategy.default_for(.design));
-    try testing.expectEqual(BakedStrategy.solo, BakedStrategy.default_for(.docs));
+    try testing.expectEqual(BakedStrategy.docs, BakedStrategy.default_for(.docs));
     try testing.expectEqual(BakedStrategy.integrate, BakedStrategy.default_for(.integrate));
     try testing.expectEqual(BakedStrategy.review, BakedStrategy.default_for(.eval));
     try testing.expectEqual(BakedStrategy.plain, BakedStrategy.default_for(.summarize));

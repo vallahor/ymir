@@ -88,6 +88,8 @@ bell: Bell,
 bell_registered: bool = false,
 reply_timeout_ms: i64,
 root: []const u8,
+/// The user's home directory, where `~/.ymir/workflows/` lives; empty: none.
+home: []const u8 = "",
 session_db: []const u8,
 coordinator: Coordinator,
 coord: Coordinator.CoordCatalog = undefined,
@@ -145,6 +147,8 @@ pub const Options = struct {
     ymir_db: ?[:0]const u8 = null,
     /// The project root, where a run's folder is made (consult `context=full`).
     root: []const u8 = "",
+    /// The user's home directory, where `~/.ymir/workflows/` lives; empty: none.
+    home: []const u8 = "",
     /// The caller's session.db: its context for a consult with `context=full`; empty: none.
     session_db: []const u8 = "",
     /// Global settings file path for cross-session lock checks; null: none.
@@ -201,6 +205,7 @@ pub fn open(
         .bell_registered = options.register_bell,
         .reply_timeout_ms = options.reply_timeout_ms,
         .root = options.root,
+        .home = options.home,
         .session_db = options.session_db,
         .handoff_on_resume = options.handoff_on_resume,
         .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
@@ -12534,6 +12539,7 @@ const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const project_workflows = @import("../workflow/project_workflows.zig");
+const workflow_native = @import("../workflow/native.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 
@@ -12860,6 +12866,9 @@ pub fn workflow_call(
                     .text = try arena.print("{s}: name must be a non-empty string", .{fn_name}),
                     .failed = true,
                 };
+                var resolved_lua = false;
+
+                // Tier 1: `<workspace>/.ymir/workflows/<name>.lua` (with workspace policy_gate).
                 const path_res = try project_workflows.resolve_project_workflow_path(
                     arena,
                     coordination.io,
@@ -12871,13 +12880,7 @@ pub fn workflow_call(
                         .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
                         .failed = true,
                     },
-                    .not_found => return .{
-                        .text = try arena.print(
-                            "{s}: workflow \"{s}\" not found in .ymir/workflows/",
-                            .{ fn_name, name_val.string },
-                        ),
-                        .failed = true,
-                    },
+                    .not_found => {},
                     .ok => |resolved| {
                         var approved_path: []const u8 = resolved.real_target;
                         if (coordination.policy_gate) |gate| {
@@ -12939,19 +12942,69 @@ pub fn workflow_call(
                                 .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
                                 .failed = true,
                             },
-                            .not_found => return .{
-                                .text = try arena.print(
-                                    "{s}: workflow \"{s}\" not found in .ymir/workflows/",
-                                    .{ fn_name, name_val.string },
-                                ),
-                                .failed = true,
-                            },
+                            .not_found => {},
                             .ok => |loaded| {
                                 wf_code = loaded.code;
                                 wf_path = loaded.path;
+                                resolved_lua = true;
                             },
                         }
                     },
+                }
+
+                // Tier 2: `<home>/.ymir/workflows/<name>.lua` (host-level user config).
+                if (!resolved_lua) {
+                    const user_res = try project_workflows.load_user_workflow(
+                        arena,
+                        coordination.io,
+                        coordination.home,
+                        name_val.string,
+                    );
+                    switch (user_res) {
+                        .refused => |ref| return .{
+                            .text = try arena.print("{s}: {s}", .{ fn_name, ref.detail }),
+                            .failed = true,
+                        },
+                        .not_found => {},
+                        .ok => |loaded| {
+                            wf_code = loaded.code;
+                            wf_path = loaded.path;
+                            resolved_lua = true;
+                        },
+                    }
+                }
+
+                // Tier 3: built-in `native.NativeWorkflow`, else `.not_found` listing all tiers.
+                if (!resolved_lua) {
+                    if (workflow_native.NativeWorkflow.parse(name_val.string)) |native_wf| {
+                        return .{
+                            .text = try arena.print(
+                                "{s}: workflow \"{s}\" resolved to built-in native workflow " ++
+                                    "\"{s}\", which is not yet wired for direct workflow dispatch",
+                                .{ fn_name, name_val.string, @tagName(native_wf) },
+                            ),
+                            .failed = true,
+                        };
+                    }
+                    const available = try project_workflows.list_workflows(
+                        arena,
+                        coordination.io,
+                        workspace,
+                        coordination.home,
+                    );
+                    var list_buf: std.ArrayList(u8) = .empty;
+                    for (available, 0..) |item, i| {
+                        if (i > 0) try list_buf.appendSlice(arena, ", ");
+                        try list_buf.appendSlice(arena, item);
+                    }
+                    return .{
+                        .text = try arena.print(
+                            "{s}: workflow \"{s}\" not found in .ymir/workflows/, " ++
+                                "~/.ymir/workflows/, or built-in native workflows (available: {s})",
+                            .{ fn_name, name_val.string, list_buf.items },
+                        ),
+                        .failed = true,
+                    };
                 }
             }
             // C7: main starts with workflow.start{} or runs inline; an orchestrator runs.
