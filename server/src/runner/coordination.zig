@@ -5996,7 +5996,9 @@ fn validate_and_build_report(
             };
         }
     }
-    if (args.checks == null and recorded.ran.len > 0) {
+    if (args.checks == null and recorded.ran.len > 0 and
+        task_kind != .eval and task_kind != .summarize)
+    {
         var has_green_test_now = false;
         if (now_state.len > 0) {
             for (recorded.ran) |item| {
