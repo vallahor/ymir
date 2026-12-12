@@ -8810,3 +8810,49 @@ test "codemode read: unchanged re-read returns compact header plus only unseen l
     tree.session.codemode.session_store.on_fold(io);
     try tree.expect_text(want_after_shell, "text(read{path='re.txt', lines={1, 3}})");
 }
+
+test "codemode read: default read returns whole file up to cap and cut line names one-call rest" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+    const arena = tree.memory.allocator();
+
+    // Medium source file: 600 lines, ~36 KB (above the old 32 KB outline cutoff, under 800-line / 48 KB cap).
+    var med: std.ArrayList(u8) = .empty;
+    try med.appendSlice(arena, "pub fn alpha() u32 { return 1; }\n");
+    for (2..601) |ln| {
+        try med.print(
+            arena,
+            "// line {d:0>4}: medium source body padding to cross thirty two kilobytes\n",
+            .{ln},
+        );
+    }
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "med.zig", .data = med.items });
+
+    const r_med = try tree.run("text(read{path='med.zig'})");
+    try testing.expect(!r_med.is_error);
+    try expect_has(r_med.text, "lines: 1-600 of 600\n");
+    try expect_has(r_med.text, "  600\t// line 0600:");
+    try testing.expect(std.mem.find(u8, r_med.text, "its outline;") == null);
+
+    // Large file: 1000 lines (above 800-line cap) cuts at 800 with exact one-call continuation.
+    var big: std.ArrayList(u8) = .empty;
+    for (1..1001) |ln| {
+        try big.print(arena, "row {d}\n", .{ln});
+    }
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big.items });
+
+    const r_big = try tree.run("text(read{path='big.txt'})");
+    try testing.expect(!r_big.is_error);
+    try expect_has(r_big.text, "lines: 1-800 of 1000\n");
+    try expect_has(r_big.text, "  800\trow 800\n");
+    try expect_has(r_big.text, "read{path=\"big.txt\", lines={801, 1000}}");
+
+    // Following the cut line's one-call suggestion reads the remaining 200 lines cleanly.
+    const r_rest = try tree.run("text(read{path='big.txt', lines={801, 1000}})");
+    try testing.expect(!r_rest.is_error);
+    try expect_has(r_rest.text, "unchanged since call 2; shown lines 1-800\n");
+    try expect_has(r_rest.text, "lines: 801-1000 of 1000\n");
+    try expect_has(r_rest.text, "  1000\trow 1000\n");
+}

@@ -8668,6 +8668,82 @@ fn is_structured_call(ev: *Eval, args: []const Value) bool {
     return value.truthy(value.raw_get_str(&ev.o, args[1].u.t, "structured"));
 }
 
+fn is_bare_default_read(ev: *Eval, tbl: TableId) bool {
+    if (!is_dedup_delegated_read(ev, tbl)) return false;
+    const range_keys = [_][]const u8{ "offset", "limit", "full" };
+    for (range_keys) |k| {
+        const v = value.raw_get_str(&ev.o, tbl, k);
+        if (v.kind != .nil and !(v.kind == .bool and !v.u.b)) return false;
+    }
+    return true;
+}
+
+fn try_default_capped_read(
+    ev: *Eval,
+    runner: *Runner,
+    tbl: TableId,
+) LuaFailure!?Value {
+    const io = runner.options.io orelse return null;
+    if (runner.options.root.len == 0) return null;
+    const path_v = value.raw_get_str(&ev.o, tbl, "path");
+    if (path_v.kind != .string) return null;
+    const raw_path = value.as_str(&ev.o, path_v);
+
+    const backing = runner.gpa orelse runner.arena;
+    var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    const id = (try unified_read.load_file_identity(scratch, io, runner.options.root, raw_path)) orelse
+        return null;
+    const total: u32 = @intCast(id.lines.len);
+    // Small files <= 32 KiB and <= DEFAULT_SLICE_LINES stay on harness files.read (keeps long-line
+    // cutting and goldens intact). Larger files render whole up to DEFAULT_SLICE_LINES / 48 KiB
+    // instead of cutting at 32 KiB to an outline.
+    if (total <= unified_read.DEFAULT_SLICE_LINES and id.bytes.len <= 32 * 1024) return null;
+
+    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = raw_path }, .{});
+    const checked = try gate_check_path(ev, "read", gate_json);
+    if (checked.refused) |why| return eval.throw(ev, why);
+
+    const rendered = try unified_read.render_default_read(
+        scratch,
+        id,
+        unified_read.DEFAULT_SLICE_LINES,
+        unified_read.DEFAULT_OUTPUT_BYTES,
+    );
+    if (rendered.last > 0) {
+        if (runner.options.session_store) |store| {
+            if (runner.options.store_allocator) |store_gpa| {
+                if (runner.read_call_num > 0) {
+                    store.mutex.lockUncancelable(io);
+                    defer store.mutex.unlock(io);
+                    try store.read_history.record_shown(
+                        store_gpa,
+                        id.canonical_path,
+                        id.bytes,
+                        id.mtime_ns,
+                        total,
+                        runner.read_call_num,
+                        &.{.{ .first = 1, .last = rendered.last }},
+                    );
+                }
+            }
+        }
+    }
+    const enc = try ev.arena.dupe(u8, try json.encode(ev, &.{value.table_value(tbl)}));
+    try nested_record(runner, .{
+        .name = "read",
+        .args_json = enc,
+        .text = "",
+        .failed = false,
+        .refused = false,
+        .structured = false,
+        .number = 0,
+    });
+    return try value.str_copy(&ev.o, ev.arena, rendered.text);
+}
+
 fn is_dedup_delegated_read(ev: *Eval, tbl: TableId) bool {
     if (value.raw_get_str(&ev.o, tbl, "path").kind != .string) return false;
     const skip_keys = [_][]const u8{
@@ -8749,6 +8825,8 @@ fn try_dedup_delegated_read(
     const off_raw: u32 = if (off_v.kind == .int and off_v.u.i > 0) @intCast(off_v.u.i) else 1;
     const lim_raw: u32 = if (lim_v.kind == .int and lim_v.u.i > 0)
         @intCast(lim_v.u.i)
+    else if (off_v.kind == .nil)
+        unified_read.DEFAULT_SLICE_LINES
     else
         @import("../harness/files.zig").READ_LINES_MAX;
     const clamped = off_raw > total;
@@ -8975,6 +9053,11 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 if (track_dedup and !value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"))) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
                         return lib.ret1(ev, dedup_val);
+                    }
+                    if (is_bare_default_read(ev, fields_val.u.t)) {
+                        if (try try_default_capped_read(ev, runner, fields_val.u.t)) |capped_val| {
+                            return lib.ret1(ev, capped_val);
+                        }
                     }
                 }
                 var fwd: [3]Value = undefined;

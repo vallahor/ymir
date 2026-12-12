@@ -19,10 +19,11 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
 const query_session = @import("../runner/query_session.zig");
 
-/// Default line limit for `.slice` reads when `limit` is omitted.
-pub const DEFAULT_SLICE_LINES: u32 = 200;
+/// Default line limit for `.slice` and bare `read{path}` reads when `limit` is omitted.
+/// Chosen from the bench files (189-739 lines / up to 36 KiB fit whole; 1244+ lines cut cleanly).
+pub const DEFAULT_SLICE_LINES: u32 = 800;
 /// Default line limit per file in `.batch` mode when `limit` is omitted.
-pub const DEFAULT_BATCH_LINES: u32 = 120;
+pub const DEFAULT_BATCH_LINES: u32 = 400;
 /// Default context radius around `region.line` when no enclosing definition is found.
 pub const DEFAULT_REGION_CONTEXT: u32 = 10;
 /// Maximum file size read into memory (8 MiB).
@@ -31,8 +32,8 @@ pub const FILE_BYTES_MAX: usize = 8 << 20;
 pub const BINARY_PROBE_BYTES: usize = 8192;
 /// Maximum files processed in a single `.batch` call.
 pub const BATCH_FILES_MAX: usize = 64;
-/// Default total rendered output byte cap when no `ContextBudget` is active.
-pub const DEFAULT_OUTPUT_BYTES: usize = 24 * 1024;
+/// Default total rendered output byte cap when no `ContextBudget` is active (under 50 KiB OUT_MAX).
+pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
 /// Maximum lines returned by a single `tail` call.
 pub const TAIL_LINES_MAX: u32 = 2000;
 /// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
@@ -389,6 +390,47 @@ pub fn render_unseen_ranges(
         }
     }
     return .{ .text = res.text, .shown = actually_shown.items };
+}
+
+/// Renders a bare default `read{path}` (whole file up to `line_cap` lines and `byte_cap` bytes)
+/// in fx2 format. When cut, appends a single cut line naming the exact one-call read for the rest.
+pub fn render_default_read(
+    arena: Allocator,
+    id: FileIdentity,
+    line_cap: u32,
+    byte_cap: usize,
+) Allocator.Error!struct { text: []const u8, last: u32, truncated: bool } {
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) {
+        return .{
+            .text = try std.fmt.allocPrint(arena, "({s} is empty)", .{id.display_path}),
+            .last = 0,
+            .truncated = false,
+        };
+    }
+    const max_lines: u32 = @min(total, line_cap);
+    const reserve: usize = 200;
+    const budget = byte_cap -| reserve;
+    var used: usize = 0;
+    var count: u32 = 0;
+    while (count < max_lines) : (count += 1) {
+        const row_bytes = 8 + id.lines[count].len;
+        if (count > 0 and used + row_bytes > budget) break;
+        used += row_bytes;
+    }
+    const last: u32 = count;
+    const truncated = last < total;
+    var out: Io.Writer.Allocating = .init(arena);
+    model_text.read(&out.writer, id.display_path, 1, total, id.lines[0..last]) catch {
+        return error.OutOfMemory;
+    };
+    if (truncated) {
+        out.writer.print(
+            "[cut at line {d} of {d}; read{{path=\"{s}\", lines={{{d}, {d}}}}} reads the rest]\n",
+            .{ last, total, id.display_path, last + 1, total },
+        ) catch return error.OutOfMemory;
+    }
+    return .{ .text = out.written(), .last = last, .truncated = truncated };
 }
 
 /// Closed mode enum for unified `read{}`.
@@ -876,8 +918,8 @@ fn run_whole(
         try std.fmt.allocPrint(
             arena,
             "{s}\n[truncated whole read at {d} of {d} bytes]\n" ++
-                "Next step: use read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
-            .{ content, content.len, loaded.bytes.len, loaded.display_path, last + 1 },
+                "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} to read the rest.\n",
+            .{ content, content.len, loaded.bytes.len, loaded.display_path, last + 1, total },
         )
     else
         content;
@@ -1636,8 +1678,8 @@ fn render_single_header(
     return std.fmt.allocPrint(
         arena,
         "{s}:{d}-{d} of {d}\n{s}[truncated]\n" ++
-            "Next step: read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
-        .{ display_path, first, last, total, body, display_path, last + 1 },
+            "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} to read the rest.\n",
+        .{ display_path, first, last, total, body, display_path, last + 1, total },
     );
 }
 
