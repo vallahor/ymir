@@ -13099,7 +13099,7 @@ test "guide: live route_loose fires through prepare_finished_batch and silences 
     try testing.expect(std.mem.find(
         u8,
         r1,
-        "[ymir guide] These lanes depend on each other or run together: one workflow.start{}",
+        "[ymir guide] These lanes belong together: use workflow.start{name=\"lane\"",
     ) != null);
     try testing.expect(std.mem.find(u8, r1, "subagent.code{task=args.a") != null);
 
@@ -13124,7 +13124,7 @@ test "guide: live route_loose fires through prepare_finished_batch and silences 
     try testing.expect(std.mem.find(
         u8,
         r2,
-        "[ymir guide] These lanes depend on each other or run together: one workflow.start{}",
+        "[ymir guide] These lanes belong together: use workflow.start{name=\"lane\"",
     ) != null);
     try testing.expect(std.mem.find(u8, r2, "subagent.fix{task=args.a") != null);
 
@@ -13143,7 +13143,7 @@ test "guide: live route_loose fires through prepare_finished_batch and silences 
     try testing.expect(std.mem.find(
         u8,
         r3,
-        "These lanes depend on each other or run together",
+        "These lanes belong together",
     ) == null);
 }
 
