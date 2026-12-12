@@ -57,6 +57,23 @@ pub const FileIdentity = struct {
 /// Result of checking whether a line range of a file was shown to the model and is unchanged.
 pub const RangeStatus = enum { ok, not_shown, changed };
 
+/// One line-count transformation applied by the edit tool since the last read view.
+/// `old_start` is 1-based in the pre-edit file; `old_count == 0` is an insertion before `old_start`.
+pub const LineHunk = struct {
+    old_start: u32,
+    old_count: u32,
+    new_count: u32,
+};
+
+/// Result of resolving a line-range edit against the session's shown history and line map.
+pub const EditRangeResolution = union(enum) {
+    exact: LineRange,
+    mapped: struct { orig: LineRange, mapped: LineRange },
+    not_shown,
+    touched,
+    changed,
+};
+
 /// Previously shown lines for an unchanged file in the current session.
 pub const UnchangedInfo = struct {
     call_num: u32,
@@ -71,12 +88,19 @@ pub const ReadHistory = struct {
 
     const FileRecord = struct {
         valid: bool = false,
+        has_edit_state: bool = false,
+        ever_shown: bool = false,
         sha256: [32]u8 = undefined,
         size: usize = 0,
         mtime_ns: ?i96 = null,
+        edit_sha256: [32]u8 = undefined,
+        edit_size: usize = 0,
+        edit_mtime_ns: ?i96 = null,
         total_lines: u32 = 0,
         call_num: u32 = 0,
         shown: std.ArrayList(LineRange) = .empty,
+        view_shown: std.ArrayList(LineRange) = .empty,
+        edit_hunks: std.ArrayList(LineHunk) = .empty,
     };
 
     pub fn deinit(self: *ReadHistory, gpa: Allocator) void {
@@ -84,6 +108,8 @@ pub const ReadHistory = struct {
         while (it.next()) |entry| {
             gpa.free(entry.key_ptr.*);
             entry.value_ptr.shown.deinit(gpa);
+            entry.value_ptr.view_shown.deinit(gpa);
+            entry.value_ptr.edit_hunks.deinit(gpa);
         }
         self.files.deinit(gpa);
         self.* = .{};
@@ -105,15 +131,21 @@ pub const ReadHistory = struct {
         var it = self.files.valueIterator();
         while (it.next()) |rec| {
             rec.valid = false;
+            rec.has_edit_state = false;
             rec.shown.clearRetainingCapacity();
+            rec.view_shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
         }
     }
 
-    /// Invalidates a single file's shown state immediately (on edit or write).
+    /// Invalidates a single file's shown state immediately (on write or external invalidation).
     pub fn invalidate(self: *ReadHistory, canonical_path: []const u8) void {
         if (self.files.getPtr(canonical_path)) |rec| {
             rec.valid = false;
+            rec.has_edit_state = false;
             rec.shown.clearRetainingCapacity();
+            rec.view_shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
         }
     }
 
@@ -181,11 +213,15 @@ pub const ReadHistory = struct {
                 (rec.mtime_ns == null or mtime_ns == null or rec.mtime_ns.? == mtime_ns.?);
             if (!same) {
                 rec.shown.clearRetainingCapacity();
+                rec.view_shown.clearRetainingCapacity();
+                rec.edit_hunks.clearRetainingCapacity();
+                rec.has_edit_state = false;
                 rec.valid = true;
                 rec.sha256 = digest;
                 rec.size = bytes.len;
                 rec.mtime_ns = mtime_ns;
             }
+            rec.ever_shown = true;
             rec.total_lines = total_lines;
             rec.call_num = call_num;
             for (ranges) |r| {
@@ -199,6 +235,7 @@ pub const ReadHistory = struct {
         errdefer gpa.free(key);
         var rec: FileRecord = .{
             .valid = true,
+            .ever_shown = true,
             .sha256 = digest,
             .size = bytes.len,
             .mtime_ns = mtime_ns,
@@ -213,6 +250,106 @@ pub const ReadHistory = struct {
         try self.files.put(gpa, key, rec);
     }
 
+    /// Records a tool-applied edit on `canonical_path`: invalidates `valid` (so re-reads always
+    /// fetch fresh text), while preserving `view_shown` and appending `hunks` to map untouched
+    /// ranges in later scripts.
+    pub fn record_tool_edit(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        new_bytes: []const u8,
+        new_mtime_ns: ?i96,
+        hunks: []const LineHunk,
+    ) Allocator.Error!void {
+        const rec = self.files.getPtr(canonical_path) orelse return;
+        if (!rec.valid and !rec.has_edit_state) return;
+        if (rec.valid) {
+            rec.view_shown.clearRetainingCapacity();
+            try rec.view_shown.appendSlice(gpa, rec.shown.items);
+            rec.shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
+            rec.valid = false;
+            rec.has_edit_state = true;
+        }
+        try rec.edit_hunks.appendSlice(gpa, hunks);
+        rec.edit_sha256 = sha256_bytes(new_bytes);
+        rec.edit_size = new_bytes.len;
+        rec.edit_mtime_ns = new_mtime_ns;
+    }
+
+    /// Resolves `first..last` against the current file on disk, mapping untouched ranges from
+    /// earlier read views through tool-applied `edit_hunks` and refusing touched or externally
+    /// modified files.
+    pub fn resolve_edit_range(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        first: u32,
+        last: u32,
+    ) EditRangeResolution {
+        const rec = self.files.getPtr(canonical_path) orelse return .not_shown;
+        if (rec.valid and rec.shown.items.len > 0) {
+            if (!record_matches(rec, bytes, mtime_ns)) {
+                rec.valid = false;
+                rec.has_edit_state = false;
+                rec.shown.clearRetainingCapacity();
+                return .changed;
+            }
+            for (rec.shown.items) |r| {
+                if (r.first <= first and last <= r.last) {
+                    return .{ .exact = .{ .first = first, .last = last } };
+                }
+            }
+            return .not_shown;
+        }
+        if (rec.has_edit_state and rec.view_shown.items.len > 0) {
+            if (!edit_matches(rec, bytes, mtime_ns)) {
+                rec.has_edit_state = false;
+                rec.view_shown.clearRetainingCapacity();
+                rec.edit_hunks.clearRetainingCapacity();
+                return .changed;
+            }
+            var covered = false;
+            for (rec.view_shown.items) |r| {
+                if (r.first <= first and last <= r.last) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) return .not_shown;
+            var cur_first: u32 = first;
+            var cur_last: u32 = last;
+            for (rec.edit_hunks.items) |h| {
+                if (h.old_count == 0) {
+                    if (h.old_start <= cur_first) {
+                        cur_first += h.new_count;
+                        cur_last += h.new_count;
+                    } else if (h.old_start <= cur_last) {
+                        return .touched;
+                    }
+                } else {
+                    const h_end = h.old_start + h.old_count - 1;
+                    if (h_end < cur_first) {
+                        const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
+                        cur_first = @intCast(@as(i64, cur_first) + delta);
+                        cur_last = @intCast(@as(i64, cur_last) + delta);
+                    } else if (h.old_start <= cur_last) {
+                        return .touched;
+                    }
+                }
+            }
+            if (cur_first == first and cur_last == last) {
+                return .{ .exact = .{ .first = cur_first, .last = cur_last } };
+            }
+            return .{ .mapped = .{
+                .orig = .{ .first = first, .last = last },
+                .mapped = .{ .first = cur_first, .last = cur_last },
+            } };
+        }
+        return if (rec.ever_shown) .changed else .not_shown;
+    }
+
     fn record_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
         if (rec.size != bytes.len) return false;
         if (rec.mtime_ns != null and mtime_ns != null and rec.mtime_ns.? != mtime_ns.?) {
@@ -221,7 +358,45 @@ pub const ReadHistory = struct {
         const digest = sha256_bytes(bytes);
         return std.mem.eql(u8, &rec.sha256, &digest);
     }
+
+    fn edit_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
+        if (rec.edit_size != bytes.len) return false;
+        if (rec.edit_mtime_ns != null and mtime_ns != null and
+            rec.edit_mtime_ns.? != mtime_ns.?)
+        {
+            return false;
+        }
+        const digest = sha256_bytes(bytes);
+        return std.mem.eql(u8, &rec.edit_sha256, &digest);
+    }
 };
+
+/// Computes a single bounding `LineHunk` transforming `before_lines` into `after_lines`.
+pub fn compute_diff_hunk(
+    before_lines: []const []const u8,
+    after_lines: []const []const u8,
+) ?LineHunk {
+    var prefix: usize = 0;
+    while (prefix < before_lines.len and prefix < after_lines.len and
+        std.mem.eql(u8, before_lines[prefix], after_lines[prefix])) : (prefix += 1)
+    {}
+    var b_end: usize = before_lines.len;
+    var a_end: usize = after_lines.len;
+    while (b_end > prefix and a_end > prefix and
+        std.mem.eql(u8, before_lines[b_end - 1], after_lines[a_end - 1]))
+    {
+        b_end -= 1;
+        a_end -= 1;
+    }
+    const old_count: u32 = @intCast(b_end - prefix);
+    const new_count: u32 = @intCast(a_end - prefix);
+    if (old_count == 0 and new_count == 0) return null;
+    return .{
+        .old_start = @intCast(prefix + 1),
+        .old_count = old_count,
+        .new_count = new_count,
+    };
+}
 
 pub fn sha256_bytes(bytes: []const u8) [32]u8 {
     var out: [32]u8 = undefined;

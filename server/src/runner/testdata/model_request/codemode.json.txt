@@ -113,51 +113,51 @@ re={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; t
 son\",path=\"config\",where={key=\"port\"}})\nExplore+edit+check: local q=query{from=\"symbols\"
 ,path=\"src\",where={name=\"foo\"}}; local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); 
 claim{paths={p}}; edit{path=p,old=...,new=...}; local ok,r=check{paths={p}}; text(r)\nEdit and c
-heck: local p=\"src/a.c\"; claim{paths={p}}; edit{path=p,edits={{old=\"a = 1\",new=\"a = 2\"},{o
-ld=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); if not ok then re
-turn end; text(run{cmd=\"<test>\"})\nSmall projection: local r=query{from=\"refs\",path=\"src\",
-where={name=\"main\"}}; text(pick(r,{\"path\",\"line\"}))\nRefactor: text(edit{glob=\"src/**/*.c
-\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#i
-nclude <new.h>\",after=\"^[#]include \",last=true}}})\nRepo state: text(git{})\n\nShell to codem
-ode (run{} stays for builds and project scripts; inline interpreter one-liners are blocked in ru
-n{}, use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; wc -l -> read({path=\"sr
-c/a.c\",limit=1},{structured=true}).total\n  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"r
-efs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",f
-rom=\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\
-"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n  Bg: local j=ru
-n({cmd=\"sleep 9; make\",background=true},{structured=true}).job; ...; local r=run({job=j,wait=1
-20},{structured=true}). Foreground run: 120s (timeout=N).\n  Checks/tests: steps{filters={\"name
-\"}, base?=\"main\"} (pass checks=\"from_run\" to done{}); tests{packages={\"pkg\"}}.\n  Bulk: p
-review paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true
-.\n\nLua:\n  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. r
-e.* takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; fmt is string.f
-ormat. No io/os/require/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax: i
-pairs/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for bool/nil), nil, local a,b
-=f(); field inside call: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): query, grep, rea
-d, edit, write, run, git, pr, issue, http, help, recipe, continue, lsp, pick, check, claim, sear
-ch, stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsolate edits in s
-ubagent.code{} (managed worktree; no manual git worktree add).\nGitHub auto-hydration: subagent.
-fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR detail
-s, checks, and comments automatically.\nHandoff: local r=query{from=\"symbols\",path=\"src\",whe
-re={name=\"send\"}}; text(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2-5 word
-s>\",accept={\"<check>\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; qu
-ery_skip=\"<why>\" only without checkout source. Use pushed mail; wait only when blocked or aske
-d; no polling.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan
-{}. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,ro
-le,text} (inline=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\
-nworkflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each 
-stage (signature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,
-pass}}}: ends your work. deliver{verb,status,summary,checks?,result?}: ends inline stage.\nmsg{t
-o?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: query{from=
-\"steps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisions, ask
-_user; checkpoint/rewind act after script.\nOutcomes: every call and helper takes expect=\"ok\" 
-(default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) st
-ops the run before the next call with effects; reads still run. A read that raises stops only th
-e calls with effects after it and the statements that use its value: the other reads still run. 
-Any other uncaught error stops the whole script. Give a read that can miss expect=\"any\". expec
-t=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs ev
-en after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string
-","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=
-[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":fals
-e}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"p
-rompt_cache_key":"s_request","reasoning":{"summary":"auto"}}
+heck: local p=\"src/a.c\"; claim{paths={p}}; edit{path=p,edits={{lines={10,30},replace=\"...\"},
+{line=50,after=\"...\"}}}; local ok,report=check{paths={p}}; text(report); if not ok then return
+ end; text(run{cmd=\"<test>\"})\nSmall projection: local r=query{from=\"refs\",path=\"src\",wher
+e={name=\"main\"}}; text(pick(r,{\"path\",\"line\"}))\nRefactor: text(edit{glob=\"src/**/*.c\",s
+teps={{find=[=[\\bold_name\\b]=],with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#inclu
+de <new.h>\",after=\"^[#]include \",last=true}}})\nRepo state: text(git{})\n\nShell to codemode 
+(run{} stays for builds and project scripts; inline interpreter one-liners are blocked in run{},
+ use Lua):\n  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; wc -l -> read({path=\"src/a.
+c\",limit=1},{structured=true}).total\n  rg/grep/find/ls/jq/git -> grep{...}, query{from=\"refs\
+"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\",...}, git{}; sqlite3 -> query{db=\"F\",from=
+\"...\"}; transcript{id=\"ID\"}.\n  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; 
+wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\"}.\n  Bg: local j=run({c
+md=\"sleep 9; make\",background=true},{structured=true}).job; ...; local r=run({job=j,wait=120},
+{structured=true}). Foreground run: 120s (timeout=N).\n  Checks/tests: steps{filters={\"name\"},
+ base?=\"main\"} (pass checks=\"from_run\" to done{}); tests{packages={\"pkg\"}}.\n  Bulk: previ
+ew paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true.\n\
+nLua:\n  Strings: long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.* 
+takes regex (RE2-like, no lookaround/backrefs); string.* takes Lua patterns; fmt is string.forma
+t. No io/os/require/setmetatable; use string.lines(s), json.encode, store/load.\n  Syntax: ipair
+s/pairs, for l in string.lines(s) do (1 val), #t, .. (tostring for bool/nil), nil, local a,b=f()
+; field inside call: text(f(x).text).\nHelpers (\"-> a, b\": multi-return): query, grep, read, e
+dit, write, run, git, pr, issue, http, help, recipe, continue, lsp, pick, check, claim, search, 
+stacks, wait_for, procs, me(), parent(), siblings(), db, transcript{id}.\nIsolate edits in subag
+ent.code{} (managed worktree; no manual git worktree add).\nGitHub auto-hydration: subagent.fix{
+issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or subagent.code{fix=\"#N\"} hydrate issue/PR details, c
+hecks, and comments automatically.\nHandoff: local r=query{from=\"symbols\",path=\"src\",where={
+name=\"send\"}}; text(subagent.code{task=[=[<goal, scope, check, report>]=],name=\"<2-5 words>\"
+,accept={\"<check>\"},query={{clone=r.qid}}})\nNo qid: name the target files in the task; query_
+skip=\"<why>\" only without checkout source. Use pushed mail; wait only when blocked or asked; n
+o polling.\nCoordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. 
+subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,t
+ext} (inline=true: checklist+schema); subagent.list|status|msg|cancel|wait|handoff|cleanup.\nwor
+kflow.start (main: async)|run (orchestrator)|resume|patch; inline=true: deliver{} ends each stag
+e (signature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass
+}}}: ends your work. deliver{verb,status,summary,checks?,result?}: ends inline stage.\nmsg{to?=p
+arent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. Reads: query{from=\"st
+eps\"|\"runs\"|\"mail\"|...}; agent.oracle{question,handoff}, agent.status{}, decisions, ask_use
+r; checkpoint/rewind act after script.\nOutcomes: every call and helper takes expect=\"ok\" (def
+ault), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops 
+the run before the next call with effects; reads still run. A read that raises stops only the ca
+lls with effects after it and the statements that use its value: the other reads still run. Any 
+other uncaught error stops the whole script. Give a read that can miss expect=\"any\". expect=\"
+fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs even a
+fter a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","d
+escription":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usa
+ge\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],
+"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"promp
+t_cache_key":"s_request","reasoning":{"summary":"auto"}}

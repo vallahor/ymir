@@ -66,10 +66,12 @@ const Refuses = enum { plan, read, edit };
 /// text and stays as it is; grep{} of a script sends these on the native search route.
 const Unlisted = enum {
     grep,
+    edit,
 
     fn fields(tool: Unlisted) []const []const u8 {
         return switch (tool) {
             .grep => &.{ "ext", "depth", "count" },
+            .edit => &.{ "lines", "line", "last", "replace", "before", "after" },
         };
     }
 };

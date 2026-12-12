@@ -8856,3 +8856,101 @@ test "codemode read: default read returns whole file up to cap and cut line name
     try expect_has(r_rest.text, "lines: 801-1000 of 1000\n");
     try expect_has(r_rest.text, "  1000\trow 1000\n");
 }
+
+test "codemode edit: line and lines forms apply by position with guards, mapping, and refusals" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    // 1. Repeated lines: positional edit never trips on duplicate text, and refuses unread lines.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "dup.txt",
+        .data = "dup\ndup\ndup\ndup\n",
+    });
+    const unread = try tree.run("edit{path='dup.txt', line=2, replace='TWO'}");
+    try testing.expect(unread.is_error);
+    try expect_has(unread.text, "  2\tdup\n");
+    try expect_has(unread.text, "read{path=\"dup.txt\", lines={2, 2}}");
+
+    // Read lines 1-4, then edit line 2 by position (duplicate text on lines 1,2,3,4).
+    const rd_dup = try tree.run("text(read{path='dup.txt', lines={1, 4}})");
+    try testing.expect(!rd_dup.is_error);
+    const ed_dup = try tree.run("text(edit{path='dup.txt', line=2, replace='TWO'})");
+    try testing.expect(!ed_dup.is_error);
+    try expect_has(ed_dup.text, "lines 2-2 (1) -> 2-2 (1)");
+    try expect_has(ed_dup.text, "  2\tTWO\n");
+    const chk_dup = try tree.run("text(read{path='dup.txt', whole=true})");
+    try testing.expectEqualStrings("dup\nTWO\ndup\ndup\n", chk_dup.text);
+
+    // 2. Multi-item edits={} with lines={a,b}, line=N, line+last, before, after, and mixed old/new.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "multi.txt",
+        .data = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nTAIL\n",
+    });
+    _ = try tree.run("text(read{path='multi.txt', lines={1, 8}})");
+    const ed_multi = try tree.run(
+        \\text(edit{path='multi.txt', edits={
+        \\  {line=1, before='HEAD'},
+        \\  {lines={2, 3}, replace='R23'},
+        \\  {line=5, last=6, after='AFTER6'},
+        \\  {old='TAIL', new='END'}
+        \\}})
+    );
+    try testing.expect(!ed_multi.is_error);
+    const chk_multi = try tree.run("text(read{path='multi.txt', whole=true})");
+    try testing.expectEqualStrings("HEAD\nL1\nR23\nL4\nL5\nL6\nAFTER6\nL7\nEND\n", chk_multi.text);
+
+    // 3. Overlapping ranges in one edits={} list are refused.
+    const ov_same = try tree.run(
+        \\edit{path='multi.txt', edits={
+        \\  {lines={2, 4}, replace='a'},
+        \\  {lines={4, 5}, replace='b'}
+        \\}}
+    );
+    try testing.expect(ov_same.is_error);
+    try expect_has(ov_same.text, "overlap");
+
+    // 4. Forbidden spellings: prepend/append and mixing line/lines with old/between/insert.
+    const bad_pre = try tree.run("edit{path='multi.txt', line=2, prepend='x'}");
+    try testing.expect(bad_pre.is_error);
+    try expect_has(bad_pre.text, "before");
+    const bad_app = try tree.run("edit{path='multi.txt', line=2, append='x'}");
+    try testing.expect(bad_app.is_error);
+    try expect_has(bad_app.text, "after");
+    const bad_mix = try tree.run("edit{path='multi.txt', line=2, old='a', new='b'}");
+    try testing.expect(bad_mix.is_error);
+    try expect_has(bad_mix.text, "replace");
+
+    // 5. Cross-script line mapping: edit above range in script 1, then lines= in script 2 (mapped);
+    // cross-script overlap (refused); outside shell change (refused).
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "map.txt",
+        .data = "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n",
+    });
+    _ = try tree.run("text(read{path='map.txt', lines={1, 10}})");
+    // Script 1: replace lines 2-3 (2 lines) with 4 lines (+2 shift below line 3).
+    const s1 = try tree.run("text(edit{path='map.txt', lines={2, 3}, replace='b1\\nb2\\nb3\\nb4'})");
+    try testing.expect(!s1.is_error);
+    try expect_has(s1.text, "lines 2-3 (2) -> 2-5 (4)");
+
+    // Script 2: edit lines 7-8 using original read numbers -> mapped to 9-10!
+    const s2 = try tree.run("text(edit{path='map.txt', lines={7, 8}, replace='C78'})");
+    try testing.expect(!s2.is_error);
+    try expect_has(s2.text, "lines 7-8 are now 9-10");
+    try expect_has(s2.text, "lines 9-10 (2) -> 9-9 (1)");
+
+    // Script 3: cross-script overlap touching lines 2-3 -> refused with current text and numbers!
+    const s3 = try tree.run("edit{path='map.txt', lines={3, 4}, replace='NOPE'}");
+    try testing.expect(s3.is_error);
+    try expect_has(s3.text, "  3\tb2\n");
+    try expect_has(s3.text, "read{path=\"map.txt\"");
+
+    // Script 4: outside shell change invalidates line map -> refused with current text!
+    const sh = try tree.run("run{cmd='printf \"X1\\nX2\\nX3\\nX4\\nX5\\nX6\\nX7\\nX8\\nX9\\nX10\\n\" > map.txt'}");
+    try testing.expect(!sh.is_error);
+    const s4 = try tree.run("edit{path='map.txt', lines={9, 10}, replace='NOPE'}");
+    try testing.expect(s4.is_error);
+    try expect_has(s4.text, "  9\tX9\n");
+    try expect_has(s4.text, "read{path=\"map.txt\"");
+}

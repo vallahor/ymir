@@ -132,8 +132,8 @@ const HEAD_SEARCH =
     "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); claim{paths={p}}; " ++
     "edit{path=p,old=...,new=...}; local ok,r=check{paths={p}}; text(r)\n" ++
     "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; " ++
-    "edit{path=p,edits={{old=\"a = 1\",new=\"a = 2\"}," ++
-    "{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); " ++
+    "edit{path=p,edits={{lines={10,30},replace=\"...\"}," ++
+    "{line=50,after=\"...\"}}}; local ok,report=check{paths={p}}; text(report); " ++
     "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
     "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
     "text(pick(r,{\"path\",\"line\"}))\n" ++
@@ -745,5 +745,10 @@ test "codemode description: Combos read example shows several files and ranges i
         HEAD_SEARCH,
         "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
             "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_SEARCH,
+        "edit{path=p,edits={{lines={10,30},replace=\"...\"},{line=50,after=\"...\"}}}",
     ) != null);
 }

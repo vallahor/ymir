@@ -1396,10 +1396,7 @@ fn write_edit_problem(
         .edit => {},
     }
     const edits = object.get("edits") orelse {
-        for (keys) |key| {
-            if (args.string(key) == null) return try arena.print("{s} must be a string", .{key});
-        }
-        return null;
+        return edit_item_problem(arena, args, null, keys);
     };
     const items = switch (edits) {
         .array => |array| array.items,
@@ -1413,24 +1410,183 @@ fn write_edit_problem(
         };
         // A dropped key would change the edit (all=true, a near typo): refuse it.
         for (one.object.?.keys()) |key| {
+            if (std.mem.eql(u8, key, "prepend") or std.mem.eql(u8, key, "append")) {
+                return try arena.print(
+                    "edit {d}: use before= or after= with line=/lines= (not {s})",
+                    .{ number, key },
+                );
+            }
             if (std.meta.stringToEnum(EditItemField, key) == null) return try arena.print(
-                "edit {d}: unknown field {s}; fields: near, new, old",
+                "edit {d}: unknown field {s}; fields: after, before, last, line, lines, near, new, old, replace",
                 .{ number, key },
             );
         }
-        for (keys) |key| {
-            if (one.string(key) == null)
-                return try arena.print("edit {d}: {s} must be a string", .{ number, key });
-        }
+        if (try edit_item_problem(arena, one, number, keys)) |problem| return problem;
     }
     return null;
 }
 
+fn edit_item_problem(
+    arena: std.mem.Allocator,
+    one: Args,
+    number: ?usize,
+    keys: [2][]const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const obj = one.object orelse return "edit must be an object";
+    if (obj.get("prepend") != null or obj.get("append") != null) {
+        const bad = if (obj.get("prepend") != null) "prepend" else "append";
+        return if (number) |n|
+            try arena.print(
+                "edit {d}: use before= or after= with line=/lines= (not {s})",
+                .{ n, bad },
+            )
+        else
+            try arena.print("use before= or after= with line=/lines= (not {s})", .{bad});
+    }
+    const has_lines = obj.get("lines") != null;
+    const has_line = obj.get("line") != null;
+    const has_last = obj.get("last") != null;
+    const has_pos = has_lines or has_line or has_last;
+    const has_replace = obj.get("replace") != null;
+    const has_before = obj.get("before") != null;
+    const has_after = obj.get("after") != null;
+    const has_pos_op = has_replace or has_before or has_after;
+
+    if (!has_pos and !has_pos_op) {
+        for (keys) |key| {
+            if (one.string(key) == null) return if (number) |n|
+                try arena.print("edit {d}: {s} must be a string", .{ n, key })
+            else
+                try arena.print("{s} must be a string", .{key});
+        }
+        return null;
+    }
+
+    if (!has_pos) {
+        return if (number) |n|
+            try arena.print("edit {d}: replace/before/after requires line= or lines={{a, b}}", .{n})
+        else
+            "replace/before/after requires line= or lines={a, b}";
+    }
+    if (obj.get("old") != null or obj.get("new") != null or
+        obj.get("between") != null or obj.get("insert") != null)
+    {
+        return if (number) |n|
+            try arena.print(
+                "edit {d}: line/lines cannot be combined with old, new, between, or insert; " ++
+                    "use replace=, before=, or after=",
+                .{n},
+            )
+        else
+            "line/lines cannot be combined with old, new, between, or insert; " ++
+                "use replace=, before=, or after=";
+    }
+    if (has_lines and (has_line or has_last)) {
+        return if (number) |n|
+            try arena.print("edit {d}: pass lines={{a, b}} or line=N, not both", .{n})
+        else
+            "pass lines={a, b} or line=N, not both";
+    }
+    if (has_last and !has_line) {
+        return if (number) |n|
+            try arena.print("edit {d}: last= requires line=", .{n})
+        else
+            "last= requires line=";
+    }
+    if (parse_pos_range(one) == null) {
+        return if (number) |n|
+            try arena.print("edit {d}: lines={{a, b}} / line=N requires integers with 1 <= a <= b", .{n})
+        else
+            "lines={a, b} / line=N requires integers with 1 <= a <= b";
+    }
+    const ops: u8 = @as(u8, @intFromBool(has_replace)) +
+        @as(u8, @intFromBool(has_before)) +
+        @as(u8, @intFromBool(has_after));
+    if (ops != 1) {
+        return if (number) |n|
+            try arena.print("edit {d}: pass exactly one of replace=, before=, or after=", .{n})
+        else
+            "pass exactly one of replace=, before=, or after=";
+    }
+    if (has_replace and one.string("replace") == null) return "replace must be a string";
+    if (has_before) {
+        const s = one.string("before") orelse return "before must be a string";
+        if (s.len == 0) return "before must not be empty";
+    }
+    if (has_after) {
+        const s = one.string("after") orelse return "after must be a string";
+        if (s.len == 0) return "after must not be empty";
+    }
+    return null;
+}
+
+const PosOp = enum { replace, before, after };
+
+const PosRange = struct { first: u32, last: u32 };
+
+fn parse_pos_range(one: Args) ?PosRange {
+    if (one.get("lines")) |lv| {
+        const arr = switch (lv) {
+            .array => |a| a.items,
+            else => return null,
+        };
+        if (arr.len != 2) return null;
+        const a = switch (arr[0]) {
+            .integer => |n| n,
+            else => return null,
+        };
+        const b = switch (arr[1]) {
+            .integer => |n| n,
+            else => return null,
+        };
+        if (a < 1 or b < a or b > std.math.maxInt(u32)) return null;
+        return .{ .first = @intCast(a), .last = @intCast(b) };
+    }
+    const a = one.int("line") orelse return null;
+    const b = one.int("last") orelse a;
+    if (a < 1 or b < a or b > std.math.maxInt(u32)) return null;
+    return .{ .first = @intCast(a), .last = @intCast(b) };
+}
+
 /// The keys of one `edits` item.
-const EditItemField = enum { old, new, near };
+const EditItemField = enum { old, new, near, lines, line, last, replace, before, after };
 
 /// One replacement; `near`: the line of the wanted match when old repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };
+
+const PositionEdit = struct {
+    first: u32,
+    last: u32,
+    op: PosOp,
+    text: []const u8,
+};
+
+const EditItem = union(enum) {
+    text: Replacement,
+    position: PositionEdit,
+};
+
+fn parse_edit_item(one: Args) EditItem {
+    if (parse_pos_range(one)) |r| {
+        if (one.string("replace")) |s| {
+            return .{ .position = .{ .first = r.first, .last = r.last, .op = .replace, .text = s } };
+        }
+        if (one.string("before")) |s| {
+            return .{ .position = .{ .first = r.first, .last = r.last, .op = .before, .text = s } };
+        }
+        return .{ .position = .{
+            .first = r.first,
+            .last = r.last,
+            .op = .after,
+            .text = one.string("after").?,
+        } };
+    }
+    return .{ .text = .{
+        .old = one.string("old").?,
+        .new = one.string("new").?,
+        .near = near_of(one),
+    } };
+}
 
 /// The line an edit's near= names; 0 when absent or not a line.
 fn near_of(args: Args) u64 {
@@ -1508,29 +1664,31 @@ fn edit_batch(
     if (try write_edit_problem(arena, args, .edit)) |problem|
         return fail(arena, "invalid edit arguments: {s}", .{problem});
     const path = args.string("path").?;
-    var replacements: std.ArrayList(Replacement) = .empty;
+    var plan_items: std.ArrayList(EditItem) = .empty;
+    var has_position = false;
     if (args.get("edits")) |edits| {
         const items = edits.array.items;
         if (items.len > EDITS_MAX)
             return fail(arena, "at most {d} edits in one call", .{EDITS_MAX});
         for (items) |item| {
             const one: Args = .{ .object = item.object };
-            try replacements.append(arena, .{
-                .old = one.string("old").?,
-                .new = one.string("new").?,
-                .near = near_of(one),
-            });
+            const parsed_item = parse_edit_item(one);
+            if (parsed_item == .position) has_position = true;
+            try plan_items.append(arena, parsed_item);
         }
     } else {
-        try replacements.append(arena, .{
-            .old = args.string("old").?,
-            .new = args.string("new").?,
-            .near = near_of(args),
-        });
+        const parsed_item = parse_edit_item(args);
+        if (parsed_item == .position) has_position = true;
+        try plan_items.append(arena, parsed_item);
     }
-    if (!context.outcome.contains(.near)) for (replacements.items) |*replacement| {
-        replacement.near = 0;
-    };
+    var replacements: std.ArrayList(Replacement) = .empty;
+    if (!has_position) {
+        for (plan_items.items) |item| {
+            var rep = item.text;
+            if (!context.outcome.contains(.near)) rep.near = 0;
+            try replacements.append(arena, rep);
+        }
+    }
     const staging = context.outcome.contains(.staged);
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
@@ -1566,6 +1724,19 @@ fn edit_batch(
         ) catch |err| return open_error(arena, context, "read", full, err);
     };
     if (original.len > FILE_BYTES_MAX) return file_error(arena, shown_path, error.FileTooBig);
+    if (has_position) {
+        return apply_position_edits(
+            arena,
+            context,
+            &active,
+            full,
+            shown_path,
+            path,
+            original,
+            plan_items.items,
+            form,
+        );
+    }
     const single = replacements.items.len == 1;
     var content = original;
     var first_line: u32 = 0;
@@ -1692,6 +1863,350 @@ fn edit_batch(
         }),
     };
     return .{ .text = text.items, .details_json = details };
+}
+
+const LineBound = struct {
+    start: usize,
+    end_no_nl: usize,
+    end_with_nl: usize,
+    has_nl: bool,
+};
+
+fn compute_line_bounds(arena: std.mem.Allocator, data: []const u8) error{OutOfMemory}![]LineBound {
+    var bounds: std.ArrayList(LineBound) = .empty;
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const nl = std.mem.findScalarPos(u8, data, pos, '\n');
+        if (nl) |idx| {
+            const end_no_nl = if (idx > pos and data[idx - 1] == '\r') idx - 1 else idx;
+            try bounds.append(arena, .{
+                .start = pos,
+                .end_no_nl = end_no_nl,
+                .end_with_nl = idx + 1,
+                .has_nl = true,
+            });
+            pos = idx + 1;
+        } else {
+            try bounds.append(arena, .{
+                .start = pos,
+                .end_no_nl = data.len,
+                .end_with_nl = data.len,
+                .has_nl = false,
+            });
+            pos = data.len;
+        }
+    }
+    return bounds.items;
+}
+
+fn count_lines_written(text: []const u8) u32 {
+    if (text.len == 0) return 0;
+    var count: u32 = 1;
+    for (text) |c| if (c == '\n') {
+        count += 1;
+    };
+    if (text[text.len - 1] == '\n') count -= 1;
+    return count;
+}
+
+const ResolvedSplice = struct {
+    start: usize,
+    end: usize,
+    replacement: []const u8,
+    number: usize,
+    is_position: bool,
+    op: PosOp = .replace,
+    line_first: u32 = 0,
+    line_last: u32 = 0,
+    old_count: u32 = 0,
+    new_count: u32 = 0,
+};
+
+fn splice_asc(_: void, a: ResolvedSplice, b: ResolvedSplice) bool {
+    if (a.start != b.start) return a.start < b.start;
+    if (a.end != b.end) return a.end < b.end;
+    return a.number < b.number;
+}
+
+fn apply_position_edits(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    active: *ActiveTarget,
+    full: []const u8,
+    shown_path: []const u8,
+    raw_path: []const u8,
+    original: []const u8,
+    items: []const EditItem,
+    form: EditForm,
+) error{OutOfMemory}!Result {
+    const bounds = try compute_line_bounds(arena, original);
+    const total_lines: u32 = @intCast(bounds.len);
+    const use_near = context.outcome.contains(.near);
+
+    var splices: std.ArrayList(ResolvedSplice) = .empty;
+    for (items, 1..) |item, number| {
+        switch (item) {
+            .position => |p| {
+                if (p.first == 0 or p.last < p.first or p.last > total_lines) {
+                    return fail(
+                        arena,
+                        "edit {d}: lines {d}-{d} out of range ({s} has {d} lines)",
+                        .{ number, p.first, p.last, shown_path, total_lines },
+                    );
+                }
+                const first_b = bounds[p.first - 1];
+                const last_b = bounds[p.last - 1];
+                var start: usize = 0;
+                var end: usize = 0;
+                var repl: []const u8 = p.text;
+                var old_count: u32 = 0;
+                var new_count: u32 = 0;
+                switch (p.op) {
+                    .replace => {
+                        old_count = p.last - p.first + 1;
+                        start = first_b.start;
+                        if (p.text.len == 0) {
+                            end = last_b.end_with_nl;
+                            repl = "";
+                            new_count = 0;
+                        } else if (last_b.has_nl and p.text[p.text.len - 1] == '\n') {
+                            end = last_b.end_with_nl;
+                            repl = p.text;
+                            new_count = count_lines_written(p.text);
+                        } else {
+                            end = last_b.end_no_nl;
+                            repl = p.text;
+                            new_count = count_lines_written(p.text);
+                        }
+                    },
+                    .before => {
+                        old_count = 0;
+                        start = first_b.start;
+                        end = first_b.start;
+                        repl = if (p.text[p.text.len - 1] == '\n')
+                            p.text
+                        else
+                            try std.mem.concat(arena, u8, &.{ p.text, "\n" });
+                        new_count = count_lines_written(repl);
+                    },
+                    .after => {
+                        old_count = 0;
+                        if (last_b.has_nl) {
+                            start = last_b.end_with_nl;
+                            end = last_b.end_with_nl;
+                            repl = if (p.text[p.text.len - 1] == '\n')
+                                p.text
+                            else
+                                try std.mem.concat(arena, u8, &.{ p.text, "\n" });
+                        } else {
+                            start = original.len;
+                            end = original.len;
+                            repl = try std.mem.concat(arena, u8, &.{ "\n", p.text });
+                        }
+                        new_count = count_lines_written(p.text);
+                    },
+                }
+                try splices.append(arena, .{
+                    .start = start,
+                    .end = end,
+                    .replacement = repl,
+                    .number = number,
+                    .is_position = true,
+                    .op = p.op,
+                    .line_first = p.first,
+                    .line_last = p.last,
+                    .old_count = old_count,
+                    .new_count = new_count,
+                });
+            },
+            .text => |t| {
+                if (t.old.len == 0) return fail(arena, "edit {d}: old is empty", .{number});
+                const found = std.mem.find(u8, original, t.old) orelse {
+                    return .{ .text = try edit_match.missing(
+                        arena,
+                        original,
+                        t.old,
+                        t.new,
+                        number,
+                        shown_path,
+                        raw_path,
+                        .{ .offer_retry = false, .exact_span = null },
+                    ), .failed = true };
+                };
+                var at = found;
+                if (std.mem.findPos(u8, original, found + 1, t.old) != null) {
+                    const near = if (use_near) t.near else 0;
+                    const pick = if (near > 0) edit_match.pick_near(original, t.old, near) else null;
+                    at = pick orelse return .{ .text = try edit_match.repeated(
+                        arena,
+                        original,
+                        t.old,
+                        number,
+                        shown_path,
+                        false,
+                    ), .failed = true };
+                }
+                const old_nl = std.mem.countScalar(u8, t.old, '\n');
+                const new_nl = std.mem.countScalar(u8, t.new, '\n');
+                try splices.append(arena, .{
+                    .start = at,
+                    .end = at + t.old.len,
+                    .replacement = t.new,
+                    .number = number,
+                    .is_position = false,
+                    .old_count = @intCast(old_nl + 1),
+                    .new_count = @intCast(new_nl + 1),
+                });
+            },
+        }
+    }
+
+    // Sort ascending to verify disjointness (refuse any overlapping byte or line ranges).
+    std.mem.sort(ResolvedSplice, splices.items, {}, splice_asc);
+    for (splices.items, 0..) |prev, i| {
+        if (i + 1 >= splices.items.len) break;
+        const curr = splices.items[i + 1];
+        const byte_overlap = prev.end > curr.start or
+            (prev.start == curr.start and (prev.start == prev.end or curr.start == curr.end));
+        const line_overlap = prev.is_position and curr.is_position and
+            prev.line_first <= curr.line_last and curr.line_first <= prev.line_last;
+        if (byte_overlap or line_overlap) {
+            return fail(
+                arena,
+                "edits {d} and {d} overlap in {s}; combine or make ranges disjoint",
+                .{ prev.number, curr.number, shown_path },
+            );
+        }
+    }
+
+    // Apply descending (from end of file to start) via edit_match.splice.
+    var content = original;
+    var rev = splices.items.len;
+    while (rev > 0) {
+        rev -= 1;
+        const s = splices.items[rev];
+        content = try edit_match.splice(arena, content, s.start, s.end, s.replacement);
+    }
+
+    if (content.len > FILE_BYTES_MAX) return fail(
+        arena,
+        "the edited {s} would be larger than {d} MiB",
+        .{ shown_path, FILE_BYTES_MAX >> 20 },
+    );
+    active.target.write_atomic(context.io, content) catch |err|
+        return file_error(arena, shown_path, err);
+    if (context.write_observer) |observer| observer.record(full, content);
+
+    // Build concise position receipt + new changed regions with new line numbers.
+    const new_bounds = try compute_line_bounds(arena, content);
+    const new_total: u32 = @intCast(new_bounds.len);
+    const new_lines = try arena.alloc([]const u8, new_bounds.len);
+    for (new_bounds, new_lines) |b, *dst| dst.* = content[b.start..b.end_no_nl];
+
+    var out: Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const count = splices.items.len;
+    w.print("Edited {s} ({d} {s})", .{
+        shown_path,
+        count,
+        if (count == 1) "change" else "changes",
+    }) catch return error.OutOfMemory;
+
+    var delta: i64 = 0;
+    var shown_regions: std.ArrayList(model_text.ReadRange) = .empty;
+    var receipt_lines_used: usize = 0;
+    const RECEIPT_LINES_MAX: usize = 40;
+    var pos_shown: usize = 0;
+    var first_line: u32 = 1;
+    for (splices.items, 0..) |s, idx| {
+        if (idx == 0) {
+            first_line = if (s.is_position) s.line_first else @intCast(
+                std.mem.count(u8, original[0..s.start], "\n") + 1,
+            );
+        }
+        const item_delta: i64 = @as(i64, s.new_count) - @as(i64, s.old_count);
+        if (s.is_position) {
+            w.writeAll(if (pos_shown == 0) ": " else ", ") catch return error.OutOfMemory;
+            pos_shown += 1;
+            const shifted_first: u32 = @intCast(@max(@as(i64, 1), @as(i64, s.line_first) + delta));
+            const new_first: u32 = switch (s.op) {
+                .replace, .before => shifted_first,
+                .after => @intCast(@max(@as(i64, 1), @as(i64, s.line_last) + delta + 1)),
+            };
+            const new_last: u32 = if (s.new_count > 0) new_first + s.new_count - 1 else 0;
+            switch (s.op) {
+                .replace => {
+                    if (s.new_count > 0) {
+                        w.print("lines {d}-{d} ({d}) -> {d}-{d} ({d})", .{
+                            s.line_first,
+                            s.line_last,
+                            s.old_count,
+                            new_first,
+                            new_last,
+                            s.new_count,
+                        }) catch return error.OutOfMemory;
+                    } else {
+                        w.print("lines {d}-{d} ({d}) -> deleted (0)", .{
+                            s.line_first,
+                            s.line_last,
+                            s.old_count,
+                        }) catch return error.OutOfMemory;
+                    }
+                },
+                .before => {
+                    w.print("before line {d} -> {d}-{d} ({d})", .{
+                        s.line_first,
+                        new_first,
+                        new_last,
+                        s.new_count,
+                    }) catch return error.OutOfMemory;
+                },
+                .after => {
+                    w.print("after line {d} -> {d}-{d} ({d})", .{
+                        s.line_last,
+                        new_first,
+                        new_last,
+                        s.new_count,
+                    }) catch return error.OutOfMemory;
+                },
+            }
+            if (s.new_count > 0 and new_first >= 1 and new_first <= new_total and
+                receipt_lines_used < RECEIPT_LINES_MAX)
+            {
+                const capped_end = @min(
+                    new_total,
+                    @min(new_last, new_first + @as(u32, @intCast(RECEIPT_LINES_MAX - receipt_lines_used)) - 1),
+                );
+                if (capped_end >= new_first) {
+                    const slice = new_lines[new_first - 1 .. capped_end];
+                    try shown_regions.append(arena, .{ .first = new_first, .lines = slice });
+                    receipt_lines_used += slice.len;
+                }
+            }
+        }
+        delta += item_delta;
+    }
+    if (shown_regions.items.len > 0) {
+        w.writeByte('\n') catch return error.OutOfMemory;
+        model_text.read_ranges(w, shown_path, new_total, shown_regions.items) catch
+            return error.OutOfMemory;
+    }
+
+    const change = if (form == .text) ChangePatch{} else try change_patch(arena, original, content);
+    const details = switch (form) {
+        .text => "",
+        .patch => try change_details(arena, struct { patch: []const u8 }, .{
+            .patch = change.patch orelse "",
+        }),
+        .structured => try change_details(arena, EditDetails, .{
+            .path = shown_path,
+            .edits = count,
+            .line = first_line,
+            .patch = change.patch,
+            .patch_coarse = change.patch_coarse,
+        }),
+    };
+    return .{ .text = out.written(), .details_json = details };
 }
 
 // walks --------------------------------------------------------------------------------------

@@ -4491,7 +4491,7 @@ fn record_nested(
         .mcp => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
-    if (target.is_patch() and !result.failed) {
+    if (target.is_patch() and !result.failed and std.mem.eql(u8, name, "write")) {
         try invalidate_read_path(runner, call.path);
     }
     const patch = if (target.is_patch() and !result.failed)
@@ -9468,6 +9468,463 @@ fn is_single_file_exact_edit(ev: *Eval, tbl: TableId) bool {
     return true;
 }
 
+const PreparedEdit = struct {
+    before_id: ?unified_read.FileIdentity = null,
+    pos_hunks: []const unified_read.LineHunk = &.{},
+    mapped_notes: []const []const u8 = &.{},
+    has_position: bool = false,
+};
+
+fn lua_has_key(ev: *Eval, tbl: TableId, key: []const u8) bool {
+    return value.raw_get_str(&ev.o, tbl, key).kind != .nil;
+}
+
+fn lua_item_has_pos_fields(ev: *Eval, tbl: TableId) bool {
+    const keys = [_][]const u8{
+        "lines", "line", "last", "replace", "before", "after", "prepend", "append",
+    };
+    for (keys) |k| if (lua_has_key(ev, tbl, k)) return true;
+    return false;
+}
+
+fn format_lua_quoted(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (std.mem.find(u8, text, "\n") == null and std.mem.find(u8, text, "\"") == null and
+        std.mem.find(u8, text, "\\") == null and text.len <= 80)
+    {
+        w.print("\"{s}\"", .{text}) catch return error.OutOfMemory;
+        return out.written();
+    }
+    const delim = if (std.mem.find(u8, text, "]=]") == null) "=" else "==";
+    w.print("[{s}[{s}]{s}]", .{ delim, text, delim }) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn count_new_lines_str(text: []const u8) u32 {
+    if (text.len == 0) return 0;
+    var count: u32 = 1;
+    for (text) |c| if (c == '\n') {
+        count += 1;
+    };
+    if (text[text.len - 1] == '\n') count -= 1;
+    return count;
+}
+
+fn format_pos_refusal(
+    arena: Allocator,
+    reason: []const u8,
+    raw_path: []const u8,
+    id: unified_read.FileIdentity,
+    req_first: u32,
+    req_last: u32,
+    op_name: []const u8,
+    op_text: []const u8,
+) Allocator.Error![]const u8 {
+    const total: u32 = @intCast(id.lines.len);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("{s}\n", .{reason}) catch return error.OutOfMemory;
+    const clamped_first: u32 = if (total == 0) 0 else @min(req_first, total);
+    const clamped_last: u32 = if (total == 0) 0 else @min(@max(req_last, clamped_first), total);
+    if (clamped_first > 0 and clamped_last >= clamped_first) {
+        const cap_last = @min(clamped_last, clamped_first + 39);
+        const slice = id.lines[clamped_first - 1 .. cap_last];
+        @import("../harness/model_text.zig").read(w, id.display_path, clamped_first, total, slice) catch
+            return error.OutOfMemory;
+    }
+    const quoted = try format_lua_quoted(arena, op_text);
+    const retry_a = if (clamped_first > 0) clamped_first else 1;
+    const retry_b = if (clamped_last >= retry_a) clamped_last else retry_a;
+    w.print(
+        "Retry: text(read{{path=\"{s}\", lines={{{d}, {d}}}}}); " ++
+            "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
+        .{ raw_path, retry_a, retry_b, raw_path, retry_a, retry_b, op_name, quoted },
+    ) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn hunk_desc(_: void, a: unified_read.LineHunk, b: unified_read.LineHunk) bool {
+    return a.old_start > b.old_start;
+}
+
+fn prepare_single_file_edit(
+    ev: *Eval,
+    runner: *Runner,
+    scratch: Allocator,
+    tbl: TableId,
+) LuaFailure!PreparedEdit {
+    var prep: PreparedEdit = .{};
+    const path_v = value.raw_get_str(&ev.o, tbl, "path");
+    if (path_v.kind != .string) return prep;
+    const raw_path = value.as_str(&ev.o, path_v);
+
+    const io = runner.options.io;
+    if (io != null and runner.options.root.len > 0) {
+        prep.before_id = try unified_read.load_file_identity(
+            scratch,
+            io.?,
+            runner.options.root,
+            raw_path,
+        );
+    }
+
+    var item_tables: std.ArrayList(TableId) = .empty;
+    const edits_v = value.raw_get_str(&ev.o, tbl, "edits");
+    if (edits_v.kind == .table) {
+        const n = value.raw_len(&ev.o, edits_v.u.t);
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const it = value.raw_get(&ev.o, edits_v.u.t, value.int_value(i));
+            if (it.kind == .table) try item_tables.append(scratch, it.u.t);
+        }
+    } else {
+        try item_tables.append(scratch, tbl);
+    }
+
+    for (item_tables.items) |it| {
+        if (lua_item_has_pos_fields(ev, it)) {
+            prep.has_position = true;
+            break;
+        }
+    }
+    if (!prep.has_position) return prep;
+
+    var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
+    var notes: std.ArrayList([]const u8) = .empty;
+
+    for (item_tables.items) |it| {
+        if (!lua_item_has_pos_fields(ev, it)) continue;
+
+        if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
+            const bad = if (lua_has_key(ev, it, "prepend")) "prepend" else "append";
+            const good = if (std.mem.eql(u8, bad, "prepend")) "before" else "after";
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: use {s}= (not {s}=) with line=/lines=. " ++
+                        "Form: edit{{path=\"{s}\", lines={{a, b}}, {s}=TEXT}}",
+                    .{ good, bad, raw_path, good },
+                ),
+            );
+        }
+
+        const has_lines = lua_has_key(ev, it, "lines");
+        const has_line = lua_has_key(ev, it, "line");
+        const has_last = lua_has_key(ev, it, "last");
+        if (!has_lines and !has_line and !has_last) {
+            return eval.throw_at_caller(
+                ev,
+                "edit: replace=/before=/after= requires line=N or lines={a, b}",
+            );
+        }
+        if (lua_has_key(ev, it, "old") or lua_has_key(ev, it, "new") or
+            lua_has_key(ev, it, "between") or lua_has_key(ev, it, "insert"))
+        {
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "edit: line/lines cannot be combined with old, new, between, or insert. " ++
+                        "Form: edit{{path=\"{s}\", lines={{a, b}}, replace=...|before=...|after=...}}",
+                    .{raw_path},
+                ),
+            );
+        }
+        if (has_lines and (has_line or has_last)) {
+            return eval.throw_at_caller(ev, "edit: pass lines={a, b} or line=N, not both");
+        }
+        if (has_last and !has_line) {
+            return eval.throw_at_caller(ev, "edit: last= requires line=");
+        }
+
+        var first: u32 = 0;
+        var last: u32 = 0;
+        if (has_lines) {
+            const lv = value.raw_get_str(&ev.o, it, "lines");
+            if (lv.kind != .table) {
+                return eval.throw_at_caller(ev, "edit: lines must be {start, end}");
+            }
+            const r = try parse_one_line_range(ev, lv.u.t);
+            first = r.first;
+            last = r.last;
+        } else {
+            const lv = value.raw_get_str(&ev.o, it, "line");
+            if (lv.kind != .int or lv.u.i < 1 or lv.u.i > std.math.maxInt(u32)) {
+                return eval.throw_at_caller(ev, "edit: line must be a positive integer");
+            }
+            first = @intCast(lv.u.i);
+            if (has_last) {
+                const ev_last = value.raw_get_str(&ev.o, it, "last");
+                if (ev_last.kind != .int or ev_last.u.i < lv.u.i or
+                    ev_last.u.i > std.math.maxInt(u32))
+                {
+                    return eval.throw_at_caller(ev, "edit: last must be an integer >= line");
+                }
+                last = @intCast(ev_last.u.i);
+            } else {
+                last = first;
+            }
+        }
+
+        const rep_v = value.raw_get_str(&ev.o, it, "replace");
+        const bef_v = value.raw_get_str(&ev.o, it, "before");
+        const aft_v = value.raw_get_str(&ev.o, it, "after");
+        const op_count: u8 = @as(u8, @intFromBool(rep_v.kind != .nil)) +
+            @as(u8, @intFromBool(bef_v.kind != .nil)) +
+            @as(u8, @intFromBool(aft_v.kind != .nil));
+        if (op_count != 1) {
+            return eval.throw_at_caller(
+                ev,
+                "edit: pass exactly one of replace=, before=, or after= with line=/lines=",
+            );
+        }
+        const op_name: []const u8 = if (rep_v.kind != .nil)
+            "replace"
+        else if (bef_v.kind != .nil)
+            "before"
+        else
+            "after";
+        const op_val = if (rep_v.kind != .nil) rep_v else if (bef_v.kind != .nil) bef_v else aft_v;
+        if (op_val.kind != .string) {
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(ev.arena, "edit: {s} must be a string", .{op_name}),
+            );
+        }
+        const op_text = value.as_str(&ev.o, op_val);
+
+        // Guard: lines a-b must have been shown in this session and file unchanged (or safely mapped).
+        const id = prep.before_id orelse continue;
+        const total: u32 = @intCast(id.lines.len);
+        const store = runner.options.session_store orelse {
+            return eval.throw_at_caller(
+                ev,
+                try format_pos_refusal(
+                    ev.arena,
+                    try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit: lines {d}-{d} of {s} have not been shown in this session",
+                        .{ first, last, id.display_path },
+                    ),
+                    raw_path,
+                    id,
+                    first,
+                    last,
+                    op_name,
+                    op_text,
+                ),
+            );
+        };
+        const res = blk: {
+            store.mutex.lockUncancelable(io.?);
+            defer store.mutex.unlock(io.?);
+            break :blk store.read_history.resolve_edit_range(
+                id.canonical_path,
+                id.bytes,
+                id.mtime_ns,
+                first,
+                last,
+            );
+        };
+        var eff_first = first;
+        var eff_last = last;
+        switch (res) {
+            .exact => |r| {
+                eff_first = r.first;
+                eff_last = r.last;
+            },
+            .mapped => |m| {
+                eff_first = m.mapped.first;
+                eff_last = m.mapped.last;
+                // Rewrite Lua table to the mapped range so harness/files.zig splices at the new lines.
+                const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
+                try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), value.int_value(eff_first));
+                try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), value.int_value(eff_last));
+                try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
+                try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
+                try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
+                try notes.append(
+                    scratch,
+                    try std.fmt.allocPrint(
+                        scratch,
+                        "lines {d}-{d} are now {d}-{d}",
+                        .{ m.orig.first, m.orig.last, eff_first, eff_last },
+                    ),
+                );
+            },
+            .not_shown => {
+                return eval.throw_at_caller(
+                    ev,
+                    try format_pos_refusal(
+                        ev.arena,
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit: lines {d}-{d} of {s} have not been shown in this session",
+                            .{ first, last, id.display_path },
+                        ),
+                        raw_path,
+                        id,
+                        first,
+                        last,
+                        op_name,
+                        op_text,
+                    ),
+                );
+            },
+            .touched => {
+                return eval.throw_at_caller(
+                    ev,
+                    try format_pos_refusal(
+                        ev.arena,
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit: lines {d}-{d} of {s} were modified by an earlier edit",
+                            .{ first, last, id.display_path },
+                        ),
+                        raw_path,
+                        id,
+                        first,
+                        last,
+                        op_name,
+                        op_text,
+                    ),
+                );
+            },
+            .changed => {
+                return eval.throw_at_caller(
+                    ev,
+                    try format_pos_refusal(
+                        ev.arena,
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit: {s} changed since last read",
+                            .{id.display_path},
+                        ),
+                        raw_path,
+                        id,
+                        first,
+                        last,
+                        op_name,
+                        op_text,
+                    ),
+                );
+            },
+        }
+        if (eff_last > total) {
+            return eval.throw_at_caller(
+                ev,
+                try format_pos_refusal(
+                    ev.arena,
+                    try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit: lines {d}-{d} exceed {s} ({d} lines)",
+                        .{ eff_first, eff_last, id.display_path, total },
+                    ),
+                    raw_path,
+                    id,
+                    eff_first,
+                    eff_last,
+                    op_name,
+                    op_text,
+                ),
+            );
+        }
+
+        const new_cnt = count_new_lines_str(op_text);
+        if (rep_v.kind != .nil) {
+            try hunks.append(scratch, .{
+                .old_start = eff_first,
+                .old_count = eff_last - eff_first + 1,
+                .new_count = new_cnt,
+            });
+        } else if (bef_v.kind != .nil) {
+            try hunks.append(scratch, .{
+                .old_start = eff_first,
+                .old_count = 0,
+                .new_count = new_cnt,
+            });
+        } else {
+            try hunks.append(scratch, .{
+                .old_start = eff_last + 1,
+                .old_count = 0,
+                .new_count = new_cnt,
+            });
+        }
+    }
+
+    std.mem.sort(unified_read.LineHunk, hunks.items, {}, hunk_desc);
+    prep.pos_hunks = hunks.items;
+    prep.mapped_notes = notes.items;
+    return prep;
+}
+
+fn record_single_file_edit_map(
+    runner: *Runner,
+    scratch: Allocator,
+    raw_path: []const u8,
+    prep: PreparedEdit,
+) Allocator.Error!void {
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0) return;
+
+    const after_id = (try unified_read.load_file_identity(
+        scratch,
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse {
+        try invalidate_read_path(runner, raw_path);
+        return;
+    };
+    const before_id = prep.before_id orelse {
+        try invalidate_read_path(runner, raw_path);
+        return;
+    };
+
+    var hunks: []const unified_read.LineHunk = prep.pos_hunks;
+    var single_buf: [1]unified_read.LineHunk = undefined;
+    if (!prep.has_position or prep.pos_hunks.len == 0) {
+        if (unified_read.compute_diff_hunk(before_id.lines, after_id.lines)) |h| {
+            single_buf[0] = h;
+            hunks = &single_buf;
+        } else {
+            hunks = &.{};
+        }
+    }
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_tool_edit(
+        store_gpa,
+        after_id.canonical_path,
+        after_id.bytes,
+        after_id.mtime_ns,
+        hunks,
+    );
+}
+
+fn append_mapped_notes(
+    arena: Allocator,
+    receipt: []const u8,
+    notes: []const []const u8,
+) Allocator.Error![]const u8 {
+    if (notes.len == 0) return receipt;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const nl = std.mem.findScalar(u8, receipt, '\n');
+    const head = if (nl) |i| receipt[0..i] else receipt;
+    const tail = if (nl) |i| receipt[i..] else "";
+    w.writeAll(head) catch return error.OutOfMemory;
+    for (notes) |note| {
+        w.print("; {s}", .{note}) catch return error.OutOfMemory;
+    }
+    w.writeAll(tail) catch return error.OutOfMemory;
+    return out.written();
+}
+
 fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const fields = lib.arg(args, 0);
     if (fields.kind != .table) return eval.throw_at_caller(ev, unified_edit.EDIT_USAGE);
@@ -9478,6 +9935,11 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             if (edit_fn.kind == .function) {
                 const path_v = value.raw_get_str(&ev.o, fields.u.t, "path");
                 const expect_v = value.raw_get_str(&ev.o, fields.u.t, "expect");
+                const backing = runner.gpa orelse runner.arena;
+                var scratch_arena: std.heap.ArenaAllocator = .init(backing);
+                defer scratch_arena.deinit();
+                const scratch = scratch_arena.allocator();
+                const prep = try prepare_single_file_edit(ev, runner, scratch, fields.u.t);
                 if (path_v.kind == .string and expect_v.kind == .nil and
                     runner.catalog.find("claim") != null)
                 {
@@ -9487,8 +9949,22 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     if (why.len > 0) return eval.throw_at_caller(ev, why);
                 }
                 const out_vals = try eval.call_value(ev, edit_fn, args);
+                if (path_v.kind == .string) {
+                    try record_single_file_edit_map(
+                        runner,
+                        scratch,
+                        value.as_str(&ev.o, path_v),
+                        prep,
+                    );
+                }
                 if (args.len > 1 or expect_v.kind != .nil) return out_vals;
                 if (out_vals.len > 0 and out_vals[0].kind == .string) {
+                    const receipt_text = try append_mapped_notes(
+                        ev.arena,
+                        value.as_str(&ev.o, out_vals[0]),
+                        prep.mapped_notes,
+                    );
+                    const receipt_val = try value.str_copy(&ev.o, ev.arena, receipt_text);
                     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
                     try set_val(ev, out, "ok", value.bool_value(true));
                     try set_str(ev, out, "mode", "exact");
@@ -9505,7 +9981,7 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     }
                     try set_val(ev, out, "changed_paths", value.table_value(paths_tbl));
                     try set_val(ev, out, "written", value.bool_value(true));
-                    try set_val(ev, out, "text", out_vals[0]);
+                    try set_val(ev, out, "text", receipt_val);
                     return lib.ret1(ev, helpers.text_result(ev, out));
                 }
                 return out_vals;
