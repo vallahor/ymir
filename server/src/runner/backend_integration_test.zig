@@ -1018,7 +1018,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
     try driver.feed_line(
         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"," ++
             "\"id\":\"call-1\",\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":" ++
-            "\"edit{path='owned.txt', old='old', new='new'}\"}}]," ++
+            "\"edit{path='owned.txt', line=1, replace='new'}\"}}]," ++
             "\"stop_reason\":\"tool_use\"}}",
     );
     while (driver.agent().next()) |ev| if (ev == .pending) break;
@@ -1027,7 +1027,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         sock_path,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" ++
             "\"codemode\",\"arguments\":{\"code\":" ++
-            "\"edit{path='owned.txt', old='old', new='new'}\"}}}",
+            "\"edit{path='owned.txt', line=1, replace='new'}\"}}}",
         gpa,
     );
     defer gpa.free(reply);

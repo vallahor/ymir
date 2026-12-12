@@ -963,7 +963,7 @@ pub fn rebind(
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
-) void {
+) ?TableId {
     const states = ev.o.natives.items(.state);
     const builtins = ev.o.natives.items(.builtin);
     // All helpers share one context: the first helper native has it.
@@ -982,8 +982,9 @@ pub fn rebind(
         context.coordination = coordination;
         context.git_finder = git_finder;
         context.stop = stop;
-        return;
+        return context.tools;
     }
+    return null;
 }
 
 /// Gives the helpers' context the session's signature() and contract() dedup of this run.

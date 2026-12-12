@@ -19,10 +19,11 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
 const query_session = @import("../runner/query_session.zig");
 
-/// Default line limit for `.slice` reads when `limit` is omitted.
-pub const DEFAULT_SLICE_LINES: u32 = 200;
+/// Default line limit for `.slice` and bare `read{path}` reads when `limit` is omitted.
+/// Chosen from the bench files (189-739 lines / up to 36 KiB fit whole; 1244+ lines cut cleanly).
+pub const DEFAULT_SLICE_LINES: u32 = 800;
 /// Default line limit per file in `.batch` mode when `limit` is omitted.
-pub const DEFAULT_BATCH_LINES: u32 = 120;
+pub const DEFAULT_BATCH_LINES: u32 = 400;
 /// Default context radius around `region.line` when no enclosing definition is found.
 pub const DEFAULT_REGION_CONTEXT: u32 = 10;
 /// Maximum file size read into memory (8 MiB).
@@ -31,8 +32,8 @@ pub const FILE_BYTES_MAX: usize = 8 << 20;
 pub const BINARY_PROBE_BYTES: usize = 8192;
 /// Maximum files processed in a single `.batch` call.
 pub const BATCH_FILES_MAX: usize = 64;
-/// Default total rendered output byte cap when no `ContextBudget` is active.
-pub const DEFAULT_OUTPUT_BYTES: usize = 24 * 1024;
+/// Default total rendered output byte cap when no `ContextBudget` is active (under 50 KiB OUT_MAX).
+pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
 /// Maximum lines returned by a single `tail` call.
 pub const TAIL_LINES_MAX: u32 = 2000;
 /// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
@@ -43,6 +44,575 @@ pub const LineRange = struct {
     first: u32,
     last: u32,
 };
+
+/// File content identity loaded from disk for exact unchanged checks across session reads/edits.
+pub const FileIdentity = struct {
+    canonical_path: []const u8,
+    display_path: []const u8,
+    bytes: []const u8,
+    lines: []const []const u8,
+    mtime_ns: ?i96 = null,
+};
+
+/// Result of checking whether a line range of a file was shown to the model and is unchanged.
+pub const RangeStatus = enum { ok, not_shown, changed };
+
+/// One line-count transformation applied by the edit tool since the last read view.
+/// `old_start` is 1-based in the pre-edit file (`old_count == 0`: insertion before `old_start`).
+pub const LineHunk = struct {
+    old_start: u32,
+    old_count: u32,
+    new_count: u32,
+};
+
+/// Result of resolving a line-range edit against the session's shown history and line map.
+pub const EditRangeResolution = union(enum) {
+    exact: LineRange,
+    mapped: struct { orig: LineRange, mapped: LineRange },
+    not_shown,
+    touched,
+    changed,
+};
+
+/// Previously shown lines for an unchanged file in the current session.
+pub const UnchangedInfo = struct {
+    call_num: u32,
+    shown: []const LineRange,
+};
+
+/// Session-scoped record of file lines already shown to the model and their exact file identity.
+/// Shared by re-read deduplication and line-range edit guards.
+pub const ReadHistory = struct {
+    call_seq: u32 = 0,
+    files: std.StringHashMapUnmanaged(FileRecord) = .empty,
+
+    const FileRecord = struct {
+        valid: bool = false,
+        has_edit_state: bool = false,
+        ever_shown: bool = false,
+        sha256: [32]u8 = undefined,
+        size: usize = 0,
+        mtime_ns: ?i96 = null,
+        edit_sha256: [32]u8 = undefined,
+        edit_size: usize = 0,
+        edit_mtime_ns: ?i96 = null,
+        total_lines: u32 = 0,
+        call_num: u32 = 0,
+        shown: std.ArrayList(LineRange) = .empty,
+        view_shown: std.ArrayList(LineRange) = .empty,
+        edit_hunks: std.ArrayList(LineHunk) = .empty,
+    };
+
+    pub fn deinit(self: *ReadHistory, gpa: Allocator) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            entry.value_ptr.shown.deinit(gpa);
+            entry.value_ptr.view_shown.deinit(gpa);
+            entry.value_ptr.edit_hunks.deinit(gpa);
+        }
+        self.files.deinit(gpa);
+        self.* = .{};
+    }
+
+    /// Starts a new codemode call in this session and returns its 1-based call number.
+    pub fn begin_call(self: *ReadHistory) u32 {
+        self.call_seq += 1;
+        return self.call_seq;
+    }
+
+    /// Clears all shown state on fold without requiring allocation.
+    pub fn reset_on_fold(self: *ReadHistory) void {
+        self.invalidate_all();
+    }
+
+    /// Marks every tracked file stale (used on fold and broad reverts).
+    pub fn invalidate_all(self: *ReadHistory) void {
+        var it = self.files.valueIterator();
+        while (it.next()) |rec| {
+            rec.valid = false;
+            rec.has_edit_state = false;
+            rec.shown.clearRetainingCapacity();
+            rec.view_shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
+        }
+    }
+
+    /// Invalidates a single file's shown state immediately (on write or external invalidation).
+    pub fn invalidate(self: *ReadHistory, canonical_path: []const u8) void {
+        if (self.files.getPtr(canonical_path)) |rec| {
+            rec.valid = false;
+            rec.has_edit_state = false;
+            rec.shown.clearRetainingCapacity();
+            rec.view_shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
+        }
+    }
+
+    /// Returns the unchanged shown summary when `bytes` and `mtime_ns` match the stored file;
+    /// invalidates the stored entry and returns null if the file changed.
+    pub fn check_unchanged(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+    ) ?UnchangedInfo {
+        const rec = self.files.getPtr(canonical_path) orelse return null;
+        if (!rec.valid or rec.shown.items.len == 0) return null;
+        if (!record_matches(rec, bytes, mtime_ns)) {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+            return null;
+        }
+        return .{ .call_num = rec.call_num, .shown = rec.shown.items };
+    }
+
+    /// True when `canonical_path` already has active shown or edit-mapped history.
+    pub fn has_file_state(self: *const ReadHistory, canonical_path: []const u8) bool {
+        const rec = self.files.getPtr(canonical_path) orelse return false;
+        return rec.valid or rec.has_edit_state;
+    }
+
+    /// Checks whether lines `first..last` were shown and the file is unchanged since that read.
+    pub fn has_shown_range(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        first: u32,
+        last: u32,
+    ) RangeStatus {
+        const rec = self.files.getPtr(canonical_path) orelse return .not_shown;
+        if (!rec.valid or rec.shown.items.len == 0) return .not_shown;
+        if (!record_matches(rec, bytes, mtime_ns)) {
+            rec.valid = false;
+            rec.shown.clearRetainingCapacity();
+            return .changed;
+        }
+        for (rec.shown.items) |r| {
+            if (r.first <= first and last <= r.last) return .ok;
+        }
+        return .not_shown;
+    }
+
+    /// Records newly shown line ranges for `canonical_path` at `call_num`.
+    pub fn record_shown(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        total_lines: u32,
+        call_num: u32,
+        ranges: []const LineRange,
+    ) Allocator.Error!void {
+        var valid_count: usize = 0;
+        for (ranges) |r| {
+            if (r.first > 0 and r.last >= r.first) valid_count += 1;
+        }
+        if (valid_count == 0) return;
+
+        const digest = sha256_bytes(bytes);
+        if (self.files.getPtr(canonical_path)) |rec| {
+            const same = rec.valid and rec.size == bytes.len and
+                std.mem.eql(u8, &rec.sha256, &digest) and
+                (rec.mtime_ns == null or mtime_ns == null or rec.mtime_ns.? == mtime_ns.?);
+            if (!same) {
+                rec.shown.clearRetainingCapacity();
+                rec.view_shown.clearRetainingCapacity();
+                rec.edit_hunks.clearRetainingCapacity();
+                rec.has_edit_state = false;
+                rec.valid = true;
+                rec.sha256 = digest;
+                rec.size = bytes.len;
+                rec.mtime_ns = mtime_ns;
+            }
+            rec.ever_shown = true;
+            rec.total_lines = total_lines;
+            rec.call_num = call_num;
+            for (ranges) |r| {
+                if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
+            }
+            coalesce_ranges(&rec.shown);
+            return;
+        }
+
+        const key = try gpa.dupe(u8, canonical_path);
+        errdefer gpa.free(key);
+        var rec: FileRecord = .{
+            .valid = true,
+            .ever_shown = true,
+            .sha256 = digest,
+            .size = bytes.len,
+            .mtime_ns = mtime_ns,
+            .total_lines = total_lines,
+            .call_num = call_num,
+        };
+        errdefer rec.shown.deinit(gpa);
+        for (ranges) |r| {
+            if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
+        }
+        coalesce_ranges(&rec.shown);
+        try self.files.put(gpa, key, rec);
+    }
+
+    /// Records a tool-applied edit on `canonical_path`: invalidates `valid` (so re-reads always
+    /// fetch fresh text), while preserving `view_shown` and appending `hunks` to map untouched
+    /// ranges in later scripts.
+    pub fn record_tool_edit(
+        self: *ReadHistory,
+        gpa: Allocator,
+        canonical_path: []const u8,
+        new_bytes: []const u8,
+        new_mtime_ns: ?i96,
+        hunks: []const LineHunk,
+    ) Allocator.Error!void {
+        const rec = self.files.getPtr(canonical_path) orelse return;
+        if (!rec.valid and !rec.has_edit_state) return;
+        if (rec.valid) {
+            rec.view_shown.clearRetainingCapacity();
+            try rec.view_shown.appendSlice(gpa, rec.shown.items);
+            rec.shown.clearRetainingCapacity();
+            rec.edit_hunks.clearRetainingCapacity();
+            rec.valid = false;
+            rec.has_edit_state = true;
+        }
+        try rec.edit_hunks.appendSlice(gpa, hunks);
+        rec.edit_sha256 = sha256_bytes(new_bytes);
+        rec.edit_size = new_bytes.len;
+        rec.edit_mtime_ns = new_mtime_ns;
+    }
+
+    /// Resolves `first..last` against the current file on disk, mapping untouched ranges from
+    /// earlier read views through tool-applied `edit_hunks` and refusing touched or externally
+    /// modified files.
+    pub fn resolve_edit_range(
+        self: *ReadHistory,
+        canonical_path: []const u8,
+        bytes: []const u8,
+        mtime_ns: ?i96,
+        first: u32,
+        last: u32,
+    ) EditRangeResolution {
+        const rec = self.files.getPtr(canonical_path) orelse return .not_shown;
+        if (rec.valid and rec.shown.items.len > 0) {
+            if (!record_matches(rec, bytes, mtime_ns)) {
+                rec.valid = false;
+                rec.has_edit_state = false;
+                rec.shown.clearRetainingCapacity();
+                return .changed;
+            }
+            for (rec.shown.items) |r| {
+                if (r.first <= first and last <= r.last) {
+                    return .{ .exact = .{ .first = first, .last = last } };
+                }
+            }
+            return .not_shown;
+        }
+        if (rec.has_edit_state and rec.view_shown.items.len > 0) {
+            if (!edit_matches(rec, bytes, mtime_ns)) {
+                rec.has_edit_state = false;
+                rec.view_shown.clearRetainingCapacity();
+                rec.edit_hunks.clearRetainingCapacity();
+                return .changed;
+            }
+            var covered = false;
+            for (rec.view_shown.items) |r| {
+                if (r.first <= first and last <= r.last) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) return .not_shown;
+            var cur_first: u32 = first;
+            var cur_last: u32 = last;
+            for (rec.edit_hunks.items) |h| {
+                if (h.old_count == 0) {
+                    if (h.old_start <= cur_first) {
+                        cur_first += h.new_count;
+                        cur_last += h.new_count;
+                    } else if (h.old_start <= cur_last) {
+                        return .touched;
+                    }
+                } else {
+                    const h_end = h.old_start + h.old_count - 1;
+                    if (h_end < cur_first) {
+                        const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
+                        cur_first = @intCast(@as(i64, cur_first) + delta);
+                        cur_last = @intCast(@as(i64, cur_last) + delta);
+                    } else if (h.old_start <= cur_last) {
+                        return .touched;
+                    }
+                }
+            }
+            if (cur_first == first and cur_last == last) {
+                return .{ .exact = .{ .first = cur_first, .last = cur_last } };
+            }
+            return .{ .mapped = .{
+                .orig = .{ .first = first, .last = last },
+                .mapped = .{ .first = cur_first, .last = cur_last },
+            } };
+        }
+        return if (rec.ever_shown) .changed else .not_shown;
+    }
+
+    fn record_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
+        if (rec.size != bytes.len) return false;
+        if (rec.mtime_ns != null and mtime_ns != null and rec.mtime_ns.? != mtime_ns.?) {
+            return false;
+        }
+        const digest = sha256_bytes(bytes);
+        return std.mem.eql(u8, &rec.sha256, &digest);
+    }
+
+    fn edit_matches(rec: *const FileRecord, bytes: []const u8, mtime_ns: ?i96) bool {
+        if (rec.edit_size != bytes.len) return false;
+        if (rec.edit_mtime_ns != null and mtime_ns != null and
+            rec.edit_mtime_ns.? != mtime_ns.?)
+        {
+            return false;
+        }
+        const digest = sha256_bytes(bytes);
+        return std.mem.eql(u8, &rec.edit_sha256, &digest);
+    }
+};
+
+/// Computes a single bounding `LineHunk` transforming `before_lines` into `after_lines`.
+pub fn compute_diff_hunk(
+    before_lines: []const []const u8,
+    after_lines: []const []const u8,
+) ?LineHunk {
+    var prefix: usize = 0;
+    while (prefix < before_lines.len and prefix < after_lines.len and
+        std.mem.eql(u8, before_lines[prefix], after_lines[prefix])) : (prefix += 1)
+    {}
+    var b_end: usize = before_lines.len;
+    var a_end: usize = after_lines.len;
+    while (b_end > prefix and a_end > prefix and
+        std.mem.eql(u8, before_lines[b_end - 1], after_lines[a_end - 1]))
+    {
+        b_end -= 1;
+        a_end -= 1;
+    }
+    const old_count: u32 = @intCast(b_end - prefix);
+    const new_count: u32 = @intCast(a_end - prefix);
+    if (old_count == 0 and new_count == 0) return null;
+    return .{
+        .old_start = @intCast(prefix + 1),
+        .old_count = old_count,
+        .new_count = new_count,
+    };
+}
+
+pub fn sha256_bytes(bytes: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn line_range_less(_: void, a: LineRange, b: LineRange) bool {
+    if (a.first != b.first) return a.first < b.first;
+    return a.last < b.last;
+}
+
+/// Sorts and merges overlapping or adjacent 1-based inclusive ranges in place.
+pub fn coalesce_ranges(list: *std.ArrayList(LineRange)) void {
+    if (list.items.len <= 1) return;
+    std.mem.sort(LineRange, list.items, {}, line_range_less);
+    var write: usize = 0;
+    for (list.items[1..]) |curr| {
+        var prev = &list.items[write];
+        if (curr.first <= prev.last +| 1) {
+            if (curr.last > prev.last) prev.last = curr.last;
+        } else {
+            write += 1;
+            list.items[write] = curr;
+        }
+    }
+    list.shrinkRetainingCapacity(write + 1);
+}
+
+/// Subtracts already-`shown` ranges from `asked` ranges, returning sorted coalesced unseen ranges.
+pub fn subtract_shown(
+    arena: Allocator,
+    asked: []const LineRange,
+    shown: []const LineRange,
+) Allocator.Error![]const LineRange {
+    var pending: std.ArrayList(LineRange) = .empty;
+    for (asked) |r| {
+        if (r.first > 0 and r.last >= r.first) try pending.append(arena, r);
+    }
+    if (pending.items.len == 0 or shown.len == 0) {
+        coalesce_ranges(&pending);
+        return pending.items;
+    }
+    coalesce_ranges(&pending);
+
+    var out: std.ArrayList(LineRange) = .empty;
+    for (pending.items) |req_r| {
+        var cur_first = req_r.first;
+        const cur_last = req_r.last;
+        for (shown) |s| {
+            if (s.last < cur_first) continue;
+            if (s.first > cur_last) break;
+            if (s.first > cur_first) {
+                try out.append(arena, .{ .first = cur_first, .last = s.first - 1 });
+            }
+            if (s.last >= cur_last) {
+                cur_first = cur_last +| 1;
+                break;
+            }
+            cur_first = s.last + 1;
+        }
+        if (cur_first <= cur_last) {
+            try out.append(arena, .{ .first = cur_first, .last = cur_last });
+        }
+    }
+    coalesce_ranges(&out);
+    return out.items;
+}
+
+/// Formats the one-line unchanged header: `unchanged since call N; shown lines a-b\n`.
+pub fn format_unchanged_header(
+    arena: Allocator,
+    call_num: u32,
+    shown: []const LineRange,
+) Allocator.Error![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("unchanged since call {d}; shown lines ", .{call_num}) catch return error.OutOfMemory;
+    for (shown, 0..) |r, idx| {
+        if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.print("{d}-{d}", .{ r.first, r.last }) catch return error.OutOfMemory;
+    }
+    w.writeByte('\n') catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Resolves a workspace-relative or absolute path to its canonical key for `ReadHistory`.
+pub fn resolve_canonical_path(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (raw_path.len == 0) return "";
+    const joined = if (std.fs.path.isAbsolute(raw_path) or root_path.len == 0)
+        raw_path
+    else
+        try std.fs.path.join(arena, &.{ root_path, raw_path });
+    return Io.Dir.cwd().realPathFileAlloc(io, joined, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.fs.path.resolve(arena, &.{joined}),
+    };
+}
+
+/// Loads a regular text file's bytes, mtime, lines, and canonical path; returns null if unreadable
+/// or binary.
+pub fn load_file_identity(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error!?FileIdentity {
+    if (raw_path.len == 0) return null;
+    const joined = if (std.fs.path.isAbsolute(raw_path) or root_path.len == 0)
+        raw_path
+    else
+        try std.fs.path.join(arena, &.{ root_path, raw_path });
+    var file = Io.Dir.cwd().openFile(io, joined, .{}) catch return null;
+    defer file.close(io);
+    const st = file.stat(io) catch return null;
+    if (st.kind != .file or st.size > FILE_BYTES_MAX) return null;
+
+    var reader_buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &reader_buf);
+    const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return null;
+
+    const canonical = Io.Dir.cwd().realPathFileAlloc(io, joined, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try std.fs.path.resolve(arena, &.{joined}),
+    };
+    const lines = try line_finder.split_lines(arena, bytes);
+    return .{
+        .canonical_path = canonical,
+        .display_path = clean_display_path(raw_path),
+        .bytes = bytes,
+        .lines = lines,
+        .mtime_ns = st.mtime.nanoseconds,
+    };
+}
+
+/// Renders only `unseen` ranges from `id` in fx2 format under `budget`, returning rendered text and
+/// the actual ranges rendered.
+pub fn render_unseen_ranges(
+    arena: Allocator,
+    id: FileIdentity,
+    unseen: []const LineRange,
+    budget: usize,
+) Allocator.Error!struct { text: []const u8, shown: []const LineRange } {
+    if (unseen.len == 0) return .{ .text = "", .shown = &.{} };
+    const loaded: LoadedFile = .{
+        .display_path = id.display_path,
+        .bytes = id.bytes,
+        .lines = id.lines,
+    };
+    const res = try run_ranges(arena, loaded, unseen, budget);
+    var actually_shown: std.ArrayList(LineRange) = .empty;
+    for (res.entries) |entry| {
+        if (entry.first > 0 and entry.last >= entry.first) {
+            try actually_shown.append(arena, .{ .first = entry.first, .last = entry.last });
+        }
+    }
+    return .{ .text = res.text, .shown = actually_shown.items };
+}
+
+/// Renders a bare default `read{path}` (whole file up to `line_cap` lines and `byte_cap` bytes)
+/// in fx2 format. When cut, appends a single cut line naming the exact one-call read for the rest.
+pub fn render_default_read(
+    arena: Allocator,
+    id: FileIdentity,
+    line_cap: u32,
+    byte_cap: usize,
+) Allocator.Error!struct { text: []const u8, last: u32, truncated: bool } {
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) {
+        return .{
+            .text = try std.fmt.allocPrint(arena, "({s} is empty)", .{id.display_path}),
+            .last = 0,
+            .truncated = false,
+        };
+    }
+    const max_lines: u32 = @min(total, line_cap);
+    const reserve: usize = 200;
+    const budget = byte_cap -| reserve;
+    var used: usize = 0;
+    var count: u32 = 0;
+    while (count < max_lines) : (count += 1) {
+        const row_bytes = 8 + id.lines[count].len;
+        if (count > 0 and used + row_bytes > budget) break;
+        used += row_bytes;
+    }
+    const last: u32 = count;
+    const truncated = last < total;
+    var out: Io.Writer.Allocating = .init(arena);
+    model_text.read(&out.writer, id.display_path, 1, total, id.lines[0..last]) catch {
+        return error.OutOfMemory;
+    };
+    if (truncated) {
+        out.writer.print(
+            "[cut at line {d} of {d}; read{{path=\"{s}\", lines={{{d}, {d}}}}} reads the rest]\n",
+            .{ last, total, id.display_path, last + 1, total },
+        ) catch return error.OutOfMemory;
+    }
+    return .{ .text = out.written(), .last = last, .truncated = truncated };
+}
 
 /// Closed mode enum for unified `read{}`.
 pub const ReadMode = enum {
@@ -542,8 +1112,8 @@ fn run_whole(
         try std.fmt.allocPrint(
             arena,
             "{s}\n[truncated whole read at {d} of {d} bytes]\n" ++
-                "Next step: use read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
-            .{ content, content.len, loaded.bytes.len, loaded.display_path, last + 1 },
+                "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} to read the rest.\n",
+            .{ content, content.len, loaded.bytes.len, loaded.display_path, last + 1, total },
         )
     else
         content;
@@ -1302,8 +1872,8 @@ fn render_single_header(
     return std.fmt.allocPrint(
         arena,
         "{s}:{d}-{d} of {d}\n{s}[truncated]\n" ++
-            "Next step: read{{path=\"{s}\", offset={d}, limit=200}} to continue.\n",
-        .{ display_path, first, last, total, body, display_path, last + 1 },
+            "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} to read the rest.\n",
+        .{ display_path, first, last, total, body, display_path, last + 1, total },
     );
 }
 

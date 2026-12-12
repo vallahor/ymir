@@ -1294,17 +1294,20 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
     var code = try std.mem.replaceOwned(u8, arena, example, "src/a.c", "src/a.fixture");
     code = try std.mem.replaceOwned(u8, arena, code, "claim{paths={p}}; ", "");
     code = try std.mem.replaceOwned(u8, arena, code, "<test>", "printf tested > tested");
-    // The example ends the chunk on a failed check: it runs in a function, then the disk shows.
+    // The example ends the chunk on a failed check: read first so lines 1-50 are shown, then run.
     const script = try arena.print(
+        \\read{{path="src/a.fixture"}};
         \\(function() {s} end)()
         \\text(read{{path="src/a.fixture", whole=true}}.content)
         \\text("tested=" .. tostring((pcall(read, {{path="tested", whole=true}}))))
     , .{code});
+    var fixture_body: std.ArrayList(u8) = .empty;
+    for (1..51) |ln| try fixture_body.print(arena, "line {d}\n", .{ln});
     for ([_]bool{ true, false }) |pass| {
         var tree: std.json.ObjectMap = .empty;
         try tree.put(arena, ".ymir/checks.json", .{ .string = "{checks:[{id:'fixture-check'," ++
             " include:['*.fixture'], run:['cat','check-result'], per:'root'}]}" });
-        try tree.put(arena, "src/a.fixture", .{ .string = "a = 1\n" });
+        try tree.put(arena, "src/a.fixture", .{ .string = fixture_body.items });
         try tree.put(arena, "check-result", .{
             .string = if (pass) "" else "src/a.fixture:1:1: error: fixture failure\n",
         });
@@ -1314,7 +1317,8 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
         try testing.expect(std.mem.find(u8, got.text, "fixture-check") != null);
         try testing.expectEqual(!pass, std.mem.find(u8, got.text, "fixture failure") != null);
         // A failed check does not roll back the edit, and it skips the test command.
-        try testing.expect(std.mem.find(u8, got.text, "a = 3\n") != null);
+        try testing.expect(std.mem.find(u8, got.text, "line 9\n...\nline 31\n") != null);
+        try testing.expect(std.mem.find(u8, got.text, "line 50\n...\n") != null);
         const tested = if (pass) "tested=true" else "tested=false";
         try testing.expect(std.mem.find(u8, got.text, tested) != null);
         // Reading items from check's first value: both correction clauses, no older advice.
@@ -1345,32 +1349,31 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
         \\e(write, {path='victim.txt', content=17})
         \\e(write, {path='new.txt', content=false})
-        \\e(edit, {path='victim.txt', old='preserve sentinel', new=json.null})
-        \\e(edit, {path='victim.txt', edits={{old='preserve', new='changed'},
-        \\  {old='sentinel', new={}}}})
+        \\e(edit, {path='victim.txt', line=1, replace=json.null})
+        \\e(edit, {path='victim.txt', edits={{line=1, replace='changed'},
+        \\  {line=1, replace={}}}})
         \\e(edit, {path='victim.txt', edits={}})
         \\e(edit, {path='victim.txt', edits='x'})
         \\e(edit, {path='victim.txt', edits={'x'}})
         \\e(write, {path='a\0b', content='x'})
-        \\edit{path='victim.txt', edits={{old='preserve', new='kept'}},
-        \\  old='sentinel', new='lost'}
+        \\edit{path='victim.txt', edits={{line=1, replace='kept sentinel'}}}
         \\text(read{path='victim.txt', whole=true}.content)
-        \\edit{path='victim.txt', old='kept sentinel', new=''}
+        \\edit{path='victim.txt', line=1, replace=''}
         \\write{path='empty.txt', content=''}
         \\text('[' .. read{path='victim.txt', whole=true}.content .. read{path='empty.txt', whole=true}.content .. ']')
     , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
     errdefer std.debug.print("{s}\n", .{got.text});
-    const nothing = " Nothing from this call was written to the target file.\n";
     const expected = "invalid write arguments: content must be a string\n" ++
         "invalid write arguments: content must be a string\n" ++
-        "invalid edit arguments: new must be a string" ++ nothing ++
-        "invalid edit arguments: edit 2: new must be a string" ++ nothing ++
-        // edits={} is an empty object, as json.encode writes it.
-        "invalid edit arguments: edits must be an array" ++ nothing ++
-        "invalid edit arguments: edits must be an array" ++ nothing ++
-        "invalid edit arguments: edit 1 must be an object" ++ nothing ++
+        "[string \"codemode\"]:1: edit: replace must be a string\n" ++
+        "[string \"codemode\"]:1: edit: replace must be a string\n" ++
+        "[string \"codemode\"]:1: edit: edits must be a non-empty list of positional " ++
+        "{lines={a,b}|line=N, replace|before|after=...} tables\n" ++
+        "[string \"codemode\"]:1: edit: edits must be a table of positional " ++
+        "{lines={a,b}|line=N, replace|before|after=...} items\n" ++
+        "[string \"codemode\"]:1: edit 1: expected a positional edit table " ++
+        "{lines={a,b}|line=N, replace|before|after=...}\n" ++
         "invalid write arguments: path must not contain NUL bytes\n" ++
-        // edits wins over a top-level old.
         "kept sentinel\n" ++
         // Empty strings are valid: both files end empty.
         "[]\n";

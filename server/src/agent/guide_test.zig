@@ -838,6 +838,7 @@ test "guide: a refused plugin call is neither a verification nor a mutation" {
 test "guide: the phase line reads a script's nested calls and is not sent twice in a row" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
+    guide.single_read_enabled = false;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .io = testing.io, .cwd = "/p" };
@@ -1969,7 +1970,7 @@ test "guide: a passed check, then a tests{} report that failed: the latest verif
     try testing.expect(guide.phase.phase == .checked or guide.phase.phase == .done);
 }
 
-test "guide single_read: off by default, fires once after two consecutive single reads" {
+test "guide single_read: fires once per session after two read-only scripts with combined call" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -1977,45 +1978,86 @@ test "guide single_read: off by default, fires once after two consecutive single
     const read_a: Call = .{ .name = "read", .args = "{\"path\":\"src/a.zig\"}", .text = "a" };
     const read_b: Call = .{ .name = "read", .args = "{\"path\":\"src/b.zig\"}", .text = "b" };
     const grep_c: Call = .{ .name = "grep", .args = "{\"pattern\":\"foo\"}", .text = "0 hits" };
-    const expected = PREFIX ++
-        "The last 2 calls each held one read. Next, one script: every read you can name now, " ++
-        "and the follow-up reads chosen in Lua from the first result " ++
-        "(for _,h in ipairs(r.items) do ... end).";
 
-    // Off by default: two single reads in a row do not trigger single_read.
+    // On by default: two consecutive read-only scripts fire once with combined call.
     {
-        var off: Guide = .init(testing.allocator);
-        defer off.deinit();
-        _ = try off.turn(arena, context, &.{script_of(&.{read_a})}, false);
-        const second = try off.turn(arena, context, &.{script_of(&.{read_b})}, false);
-        try testing.expect(std.mem.find(u8, second, "The last 2 calls") == null);
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const first = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
+        try testing.expect(std.mem.find(u8, first, "The last 2 scripts") == null);
+        // Mixed read + grep breaks the streak.
+        const mixed = try guide.turn(arena, context, &.{script_of(&.{ read_a, grep_c })}, false);
+        try testing.expect(std.mem.find(u8, mixed, "The last 2 scripts") == null);
+        // Two consecutive read-only scripts fire with the combined script.
+        _ = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
+        const fired = try guide.turn(arena, context, &.{script_of(&.{read_b})}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+        try testing.expectEqualStrings(
+            head ++ "text(read{path=\"src/a.zig\"}); text(read{path=\"src/b.zig\"})",
+            fired,
+        );
+        // At most once per session.
+        const third = try guide.turn(arena, context, &.{script_of(&.{read_a})}, false);
+        try testing.expect(std.mem.find(u8, third, "The last 2 scripts") == null);
+        const fourth = try guide.turn(arena, context, &.{script_of(&.{read_b})}, false);
+        try testing.expect(std.mem.find(u8, fourth, "The last 2 scripts") == null);
     }
 
-    // Enabled: two single reads separated by a multi-read or mixed call do not fire;
-    // two consecutive single reads fire once with the exact PP4 text, then never again.
-    var on: Guide = .init(testing.allocator);
-    defer on.deinit();
-    on.single_read_enabled = true;
-    const first = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
-    try testing.expect(std.mem.find(u8, first, "The last 2 calls") == null);
-    // Multi-read batch breaks the streak.
-    const batched = try on.turn(arena, context, &.{script_of(&.{ read_a, read_b })}, false);
-    try testing.expect(std.mem.find(u8, batched, "The last 2 calls") == null);
-    // Single read after multi-read starts a new streak of 1.
-    const after_batch = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
-    try testing.expect(std.mem.find(u8, after_batch, "The last 2 calls") == null);
-    // Mixed read + grep breaks the streak.
-    const mixed = try on.turn(arena, context, &.{script_of(&.{ read_a, grep_c })}, false);
-    try testing.expect(std.mem.find(u8, mixed, "The last 2 calls") == null);
-    // Direct consecutive pair: read_a then read_b fires exact PP4 text.
-    _ = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
-    const fired = try on.turn(arena, context, &.{script_of(&.{read_b})}, false);
-    try testing.expectEqualStrings(expected, fired);
-    // Limit is 1 firing per session: a third and fourth consecutive single read do not fire.
-    const third = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
-    try testing.expect(std.mem.find(u8, third, "The last 2 calls") == null);
-    const fourth = try on.turn(arena, context, &.{script_of(&.{read_b})}, false);
-    try testing.expect(std.mem.find(u8, fourth, "The last 2 calls") == null);
+    // Same file with offset/limit ranges in consecutive scripts combines into lines={{a,b},{c,d}}.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const r1: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/agent/adapter.odin\",\"offset\":1530,\"limit\":60}",
+            .text = "x",
+        };
+        const r2: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/agent/adapter.odin\",\"offset\":1589,\"limit\":14}",
+            .text = "y",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
+        const fired = try guide.turn(arena, context, &.{script_of(&.{r2})}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+        try testing.expectEqualStrings(
+            head ++ "text(read{path=\"src/agent/adapter.odin\", " ++
+                "lines={{1530, 1589}, {1589, 1602}}})",
+            fired,
+        );
+    }
+
+    // Two multi-read scripts in a row also trigger and combine all named ranges.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const r1: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/t.zig\",\"lines\":[[1,20],[40,60]]}",
+            .text = "x",
+        };
+        const r2: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/t.zig\",\"lines\":[70,90]}",
+            .text = "y",
+        };
+        const r3: Call = .{
+            .name = "read",
+            .args = "{\"path\":\"src/u.zig\"}",
+            .text = "z",
+        };
+        _ = try guide.turn(arena, context, &.{script_of(&.{r1})}, false);
+        const fired = try guide.turn(arena, context, &.{script_of(&.{ r2, r3 })}, false);
+        const head = PREFIX ++
+            "The last 2 scripts only read files. Put the reads you can name in one script:\n";
+        try testing.expectEqualStrings(
+            head ++ "text(read{path=\"src/t.zig\", lines={{1, 20}, {40, 60}, {70, 90}}}); " ++
+                "text(read{path=\"src/u.zig\"})",
+            fired,
+        );
+    }
 }
 
 test "guide TR-7: read-only or outside-cwd bash after another writer gives no changed line" {

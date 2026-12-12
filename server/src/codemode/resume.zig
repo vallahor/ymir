@@ -37,8 +37,10 @@ pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", co
     "the only statement";
 pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; " ++
-    "resume{run=\"rN\", edit=K, old=..., new=...} patches edit item K; or " ++
-    "resume{run=\"rN\", old=[[...]], new=[[...]]} in place of code (no replace)";
+    "resume{run=\"rN\", lines={a,b}, replace=[[...]]} or " ++
+    "resume{run=\"rN\", line=N, before|after|replace=[[...]]} patches the kept script by line; " ++
+    "resume{run=\"rN\", edit=K, lines={a,b}|line=N, replace|before|after=[[...]]} " ++
+    "patches edit item K";
 pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
     "only statement";
 pub const CONTINUE_USAGE = "continue: send continue{run=\"rN\"} with a constant run id string";
@@ -72,10 +74,11 @@ const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement)
 const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d}). If a fix " ++
     "lets {s} run unchanged: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code, then " ++
     "{s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
-const PATCH_LINE = "For a long s{d}, old=[[...]], new=[[...]] in place of code patches " ++
-    "its text (it must match once from s{d} on), so s{d} is not sent again.";
+const PATCH_LINE = "For a long s{d}, lines={{a, b}}, replace=[[...]] or " ++
+    "line=N, before|after|replace=[[...]] in place of code patches its text by line number, " ++
+    "so s{d} is not sent again.";
 const EDIT_PATCH_LINE = "To fix edit {d} directly: resume{{run=\"r{d}\", edit={d}, " ++
-    "old=..., new=...}} (omit old or new to keep it).";
+    "lines={{a, b}}, replace=[[...]]}} (or line=N, before|after; omit range or text to keep it).";
 const ELSE_LINE = "If {s}, send a whole script{s}.";
 const END_LINE = "A script that only reads keeps the run; one with effects drops it.";
 
@@ -261,13 +264,16 @@ pub const CallKind = enum {
     continue_call,
 };
 
+/// Positional patch operation for `resume{}`.
+pub const PosOp = enum { replace, before, after };
+
 /// How a resumed run executes against the kept script.
 pub const ResumeMode = enum {
     /// Replace statements with `code`.
     replace,
-    /// Patch text from the failed statement on with `old`/`new`.
+    /// Patch kept script text by 1-based line numbers (`lines`/`line` + `replace|before|after`).
     patch,
-    /// Patch the K-th edit item of the failed edit call directly.
+    /// Patch the K-th edit item of the failed edit call directly by position.
     patch_edit,
     /// Re-execute the kept waiting statement verbatim with preserved locals.
     continue_wait,
@@ -278,15 +284,19 @@ pub const Args = struct {
     mode: ResumeMode = .replace,
     call: CallKind = .resume_call,
     code: []const u8 = "",
+    /// Statement range ("s4", "s4-s6", "s4-") when mode == .replace.
     replace: []const u8 = "",
     /// 1-based edit item index when mode == .patch_edit.
     edit_index: u32 = 0,
-    /// old and new in place of code.
-    patch: bool = false,
-    has_old: bool = false,
-    has_new: bool = false,
-    old: []const u8 = "",
-    new: []const u8 = "",
+    /// Positional line range when mode == .patch or .patch_edit.
+    has_pos_range: bool = false,
+    /// True when `lines={a, b}` was given; false when `line=N` (and optional `last=M`) was given.
+    pos_is_lines: bool = false,
+    pos_first: u32 = 0,
+    pos_last: u32 = 0,
+    /// Positional operation (`replace`, `before`, `after`) when mode == .patch or .patch_edit.
+    pos_op: ?PosOp = null,
+    pos_text: []const u8 = "",
 };
 
 pub const Form = union(enum) {
@@ -343,14 +353,17 @@ const CALLS = std.StaticStringMap(CallKind).initComptime(.{
     .{ "continue", .continue_call },
 });
 
-const Field = enum { run, code, replace, edit, old, new };
+const Field = enum { run, code, replace, edit, lines, line, last, before, after };
 const FIELDS = std.StaticStringMap(Field).initComptime(.{
     .{ "run", .run },
     .{ "code", .code },
     .{ "replace", .replace },
     .{ "edit", .edit },
-    .{ "old", .old },
-    .{ "new", .new },
+    .{ "lines", .lines },
+    .{ "line", .line },
+    .{ "last", .last },
+    .{ "before", .before },
+    .{ "after", .after },
 });
 
 const SingleCall = struct {
@@ -441,6 +454,25 @@ fn parse_run_id(run: []const u8) ?u32 {
     return id;
 }
 
+fn parse_pos_u32(tree: *const Ast, item: NodeId) ?u32 {
+    if (tree.nodes.items(.kind)[item] != .int) return null;
+    const iv: i64 = @bitCast(tree.get(item, .v));
+    if (iv < 1 or iv > std.math.maxInt(u32)) return null;
+    return @intCast(iv);
+}
+
+fn parse_lines_pair(tree: *const Ast, tbl: NodeId) ?[2]u32 {
+    if (tree.nodes.items(.kind)[tbl] != .table) return null;
+    const values = tree.span_ids(tree.get(tbl, .list));
+    const keys = tree.span_ids(tree.get(tbl, .list2));
+    if (values.len != 2 or keys.len != 2) return null;
+    if (keys[0] != 0 or keys[1] != 0) return null;
+    const a = parse_pos_u32(tree, values[0]) orelse return null;
+    const b = parse_pos_u32(tree, values[1]) orelse return null;
+    if (b < a) return null;
+    return .{ a, b };
+}
+
 fn args_of(
     arena: Allocator,
     tree: *const Ast,
@@ -459,67 +491,136 @@ fn args_of(
     var args: Args = .{ .id = 0, .call = call_kind };
     var has_code = false;
     var has_edit = false;
+    var has_lines = false;
+    var has_line = false;
+    var has_last = false;
+    var line_num: u32 = 0;
+    var last_num: u32 = 0;
+    var lines_pair: [2]u32 = .{ 0, 0 };
+    var has_replace = false;
+    var replace_text: []const u8 = "";
+    var has_before = false;
+    var before_text: []const u8 = "";
+    var has_after = false;
+    var after_text: []const u8 = "";
     for (keys, values) |key, item| {
         if (key == 0 or kinds[key] != .string) return .usage;
         const field = FIELDS.get(tree.str_text(@intCast(tree.get(key, .v)))) orelse return .usage;
-        if (field == .edit) {
-            if (kinds[item] != .int) return .usage;
-            const iv: i64 = @bitCast(tree.get(item, .v));
-            if (iv < 1 or iv > std.math.maxInt(u32)) return .usage;
-            args.edit_index = @intCast(iv);
-            has_edit = true;
-            continue;
-        }
-        if (kinds[item] != .string) return .usage;
-        const text = try arena.dupe(u8, tree.str_text(@intCast(tree.get(item, .v))));
         switch (field) {
-            .run => run = text,
-            .code => {
-                args.code = text;
-                has_code = true;
+            .edit => {
+                args.edit_index = parse_pos_u32(tree, item) orelse return .usage;
+                has_edit = true;
             },
-            .replace => args.replace = text,
-            .edit => unreachable,
-            .old => {
-                args.old = text;
-                args.has_old = true;
-                args.patch = true;
+            .lines => {
+                lines_pair = parse_lines_pair(tree, item) orelse return .usage;
+                has_lines = true;
             },
-            .new => {
-                args.new = text;
-                args.has_new = true;
+            .line => {
+                line_num = parse_pos_u32(tree, item) orelse return .usage;
+                has_line = true;
+            },
+            .last => {
+                last_num = parse_pos_u32(tree, item) orelse return .usage;
+                has_last = true;
+            },
+            .run, .code, .replace, .before, .after => {
+                if (kinds[item] != .string) return .usage;
+                const text = try arena.dupe(u8, tree.str_text(@intCast(tree.get(item, .v))));
+                switch (field) {
+                    .run => run = text,
+                    .code => {
+                        args.code = text;
+                        has_code = true;
+                    },
+                    .replace => {
+                        replace_text = text;
+                        has_replace = true;
+                    },
+                    .before => {
+                        before_text = text;
+                        has_before = true;
+                    },
+                    .after => {
+                        after_text = text;
+                        has_after = true;
+                    },
+                    else => unreachable,
+                }
             },
         }
     }
     args.id = parse_run_id(run) orelse return .usage;
     switch (call_kind) {
         .continue_call => {
-            if (has_code or has_edit or args.has_old or args.has_new or args.replace.len > 0) {
+            if (has_code or has_edit or has_lines or has_line or has_last or
+                has_replace or has_before or has_after)
+            {
                 return .usage;
             }
             args.mode = .continue_wait;
             return .{ .args = args };
         },
         .resume_call => {
+            if (has_lines and (has_line or has_last)) return .usage;
+            if (has_last and (!has_line or last_num < line_num)) return .usage;
+            const has_pos_range = has_lines or has_line;
+            if (has_lines) {
+                args.has_pos_range = true;
+                args.pos_is_lines = true;
+                args.pos_first = lines_pair[0];
+                args.pos_last = lines_pair[1];
+            } else if (has_line) {
+                args.has_pos_range = true;
+                args.pos_is_lines = false;
+                args.pos_first = line_num;
+                args.pos_last = if (has_last) last_num else line_num;
+            }
+            const op_count: u8 = @as(u8, @intFromBool(has_replace)) +
+                @as(u8, @intFromBool(has_before)) +
+                @as(u8, @intFromBool(has_after));
+
             if (has_edit) {
-                if (has_code or args.replace.len > 0) return .usage;
-                if (!args.has_old and !args.has_new) return .usage;
-                if (args.has_old and args.old.len == 0) return .usage;
-                args.patch = false;
+                if (has_code or op_count > 1) return .usage;
+                if (!has_pos_range and op_count == 0) return .usage;
+                if (has_before and before_text.len == 0) return .usage;
+                if (has_after and after_text.len == 0) return .usage;
+                if (has_replace) {
+                    args.pos_op = .replace;
+                    args.pos_text = replace_text;
+                } else if (has_before) {
+                    args.pos_op = .before;
+                    args.pos_text = before_text;
+                } else if (has_after) {
+                    args.pos_op = .after;
+                    args.pos_text = after_text;
+                }
                 args.mode = .patch_edit;
                 return .{ .args = args };
             }
-            if (!has_code and !args.patch) {
-                if (args.has_new or args.replace.len > 0) return .usage;
+            if (has_pos_range or has_before or has_after) {
+                if (has_code or !has_pos_range or op_count != 1) return .usage;
+                if (has_before and before_text.len == 0) return .usage;
+                if (has_after and after_text.len == 0) return .usage;
+                if (has_replace) {
+                    args.pos_op = .replace;
+                    args.pos_text = replace_text;
+                } else if (has_before) {
+                    args.pos_op = .before;
+                    args.pos_text = before_text;
+                } else {
+                    args.pos_op = .after;
+                    args.pos_text = after_text;
+                }
+                args.mode = .patch;
+                return .{ .args = args };
+            }
+            if (!has_code) {
+                if (has_replace) return .usage;
                 args.mode = .continue_wait;
                 return .{ .args = args };
             }
-            if (has_code and args.patch) return .usage;
-            if (args.patch and (!args.has_new or args.replace.len > 0 or args.old.len == 0)) {
-                return .usage;
-            }
-            if (!args.patch and args.has_new) return .usage;
-            args.mode = if (args.patch) .patch else .replace;
+            if (has_replace) args.replace = replace_text;
+            args.mode = .replace;
             return .{ .args = args };
         },
     }
@@ -582,7 +683,8 @@ pub fn prepare(
                 .continue_call => .{
                     .refused = try arena.print(
                         "continue: run r{d} is a failed run, not a waiting run; send " ++
-                            "resume{{run=\"r{d}\", code=[[...]]}} or old/new",
+                            "resume{{run=\"r{d}\", code=[[...]]}} or " ++
+                            "lines={{a, b}}, replace=[[...]]",
                         .{ k.id, k.id },
                     ),
                 },
@@ -612,25 +714,20 @@ pub fn prepare(
                 .source => |s| source = s,
                 .refused => |why| return .{ .refused = why },
             }
-        } else if (args.patch) {
-            // One text patch of the stopped statement and the rest: a long statement is not sent
-            // again.
+        } else if (args.mode == .patch) {
             from = k.point;
-            const tail = old[spans[k.point].start..];
-            const count = std.mem.count(u8, tail, args.old);
-            if (count != 1) return .{
-                .refused = try arena.print(
-                    "resume: old matches {d} times in s{d}-s{d} (the text from the failed " ++
-                        "statement on); run r{d} is kept: send an old that matches once there",
-                    .{ count, k.point + 1, n, k.id },
-                ),
-            };
-            const i = spans[k.point].start + std.mem.find(u8, tail, args.old).?;
-            source = try std.mem.concat(
+            switch (try patch_lines_source(
+                arena,
                 memory,
-                u8,
-                &.{ old[0..i], args.new, old[i + args.old.len ..] },
-            );
+                old,
+                spans[k.point],
+                k.point,
+                k.id,
+                args,
+            )) {
+                .source => |s| source = s,
+                .refused => |why| return .{ .refused = why },
+            }
         } else {
             const pre = if (a < n) spans[a].start else old.len;
             const post = if (b < n) spans[b].start else old.len;
@@ -825,25 +922,28 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
         ) else ", then the run ends";
         try w.print(arena, REPLACE_LINE, .{ id, a, id, a, then, done, a });
         try w.append(arena, ' ');
+        const stmt_lines = line_range_of_span(tree.source, spans[stop.point]);
         if (stop.failed_edit) |edit_k| {
             try w.print(arena, EDIT_PATCH_LINE, .{ edit_k, id, edit_k });
             try w.append(arena, ' ');
             try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
             try w.print(arena, " {s}", .{END_LINE});
+            try write_numbered_snippet(arena, &w, tree.source, a, stmt_lines);
             try w.print(
                 arena,
-                "\nresume{{run=\"r{d}\", edit={d}, old=[[<fixed old>]], new=[[<fixed new>]]}}",
+                "\nresume{{run=\"r{d}\", edit={d}, lines={{a, b}}, replace=[[<fixed text>]]}}",
                 .{ id, edit_k },
             );
         } else {
-            try w.print(arena, PATCH_LINE, .{ a, a, a });
+            try w.print(arena, PATCH_LINE, .{ a, a });
             try w.append(arena, ' ');
             try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
             try w.print(arena, " {s}", .{END_LINE});
+            try write_numbered_snippet(arena, &w, tree.source, a, stmt_lines);
             try w.print(
                 arena,
-                "\nresume{{run=\"r{d}\", old=[[<the wrong part of s{d}>]], new=[[<its fix>]]}}",
-                .{ id, a },
+                "\nresume{{run=\"r{d}\", lines={{{d}, {d}}}, replace=[[<its fix>]]}}",
+                .{ id, stmt_lines[0], stmt_lines[1] },
             );
         }
     }
@@ -952,6 +1052,50 @@ fn find_edit_table(
     return null;
 }
 
+fn find_table_field_entry_tokens(
+    src: []const u8,
+    tokens: []const Lexer.Token,
+    open: usize,
+    close: usize,
+    field_name: []const u8,
+) ?struct { key: usize, first: usize, last: usize } {
+    var depth: u32 = 0;
+    var i = open + 1;
+    while (i < close) : (i += 1) {
+        const k = tokens[i].kind;
+        if (k == Lexer.ch('{') or k == Lexer.ch('(') or k == Lexer.ch('[')) {
+            depth += 1;
+            continue;
+        }
+        if (k == Lexer.ch('}') or k == Lexer.ch(')') or k == Lexer.ch(']')) {
+            depth -|= 1;
+            continue;
+        }
+        if (depth != 0) continue;
+        if (k == .name and std.mem.eql(u8, src[tokens[i].start..tokens[i].end], field_name) and
+            i + 2 < close and tokens[i + 1].kind == Lexer.ch('='))
+        {
+            const val_first = i + 2;
+            var j = val_first;
+            var vdepth: u32 = 0;
+            while (j < close) : (j += 1) {
+                const tk = tokens[j].kind;
+                if (tk == Lexer.ch('{') or tk == Lexer.ch('(') or tk == Lexer.ch('[')) {
+                    vdepth += 1;
+                } else if (tk == Lexer.ch('}') or tk == Lexer.ch(')') or tk == Lexer.ch(']')) {
+                    if (vdepth == 0) break;
+                    vdepth -= 1;
+                } else if (vdepth == 0 and (tk == Lexer.ch(',') or tk == Lexer.ch(';'))) {
+                    break;
+                }
+            }
+            if (j > val_first) return .{ .key = i, .first = val_first, .last = j - 1 };
+            return null;
+        }
+    }
+    return null;
+}
+
 fn find_table_field_value_tokens(
     src: []const u8,
     tokens: []const Lexer.Token,
@@ -1023,12 +1167,23 @@ pub fn failed_edit_index(
     err_text: []const u8,
     stmt_src: []const u8,
 ) Allocator.Error!?u32 {
-    if (harness_catalog.kind_of(failed_tool) != .edit) return null;
+    const is_edit_tool = harness_catalog.kind_of(failed_tool) == .edit;
+    if (!is_edit_tool and failed_tool.len > 0) return null;
+    const tokens = (try tokenize_stmt(arena, stmt_src)) orelse return null;
+    const edit_tbl = find_edit_table(stmt_src, tokens) orelse return null;
+
+    var stripped = err_text;
+    const lua_loc = "[string \"codemode\"]:";
+    if (std.mem.startsWith(u8, stripped, lua_loc)) {
+        if (std.mem.find(u8, stripped[lua_loc.len..], ": ")) |sep| {
+            stripped = stripped[lua_loc.len + sep + 2 ..];
+        }
+    }
     const prefix = "invalid edit arguments: ";
-    const trimmed = if (std.mem.startsWith(u8, err_text, prefix))
-        err_text[prefix.len..]
+    const trimmed = if (std.mem.startsWith(u8, stripped, prefix))
+        stripped[prefix.len..]
     else
-        err_text;
+        stripped;
     if (std.mem.startsWith(u8, trimmed, "edit ")) {
         const rest = trimmed["edit ".len..];
         var digits_end: usize = 0;
@@ -1043,8 +1198,6 @@ pub fn failed_edit_index(
         }
     }
     // Single-edit call (no `edits=` field): item 1 failed.
-    const tokens = (try tokenize_stmt(arena, stmt_src)) orelse return null;
-    const edit_tbl = find_edit_table(stmt_src, tokens) orelse return null;
     if (find_table_field_value_tokens(stmt_src, tokens, edit_tbl.open, edit_tbl.close, "edits") !=
         null)
     {
@@ -1155,56 +1308,116 @@ fn patch_edit_source(
     }
 
     const Patch = struct { span: ByteSpan, text: []const u8 };
-    var patches: [2]Patch = undefined;
+    var patches: [3]Patch = undefined;
     var patch_len: usize = 0;
-    if (args.has_old) {
-        const val_toks = find_table_field_value_tokens(
+
+    if (args.has_pos_range) {
+        const range_toks = find_table_field_entry_tokens(
             stmt_src,
             tokens,
             target_open,
             target_close,
-            "old",
-        ) orelse return .{
-            .refused = try arena.print(
-                "resume: edit={d} has no old field to patch; run r{d} is kept",
-                .{ args.edit_index, run_id },
-            ),
-        };
-        patches[patch_len] = .{
-            .span = .{
-                .start = span.start + tokens[val_toks.first].start,
-                .end = span.start + tokens[val_toks.last].end,
-            },
-            .text = try format_lua_literal(arena, args.old),
-        };
-        patch_len += 1;
-    }
-    if (args.has_new) {
-        const val_toks = find_table_field_value_tokens(
+            "lines",
+        ) orelse find_table_field_entry_tokens(
             stmt_src,
             tokens,
             target_open,
             target_close,
-            "new",
+            "line",
         ) orelse return .{
             .refused = try arena.print(
-                "resume: edit={d} has no new field to patch; run r{d} is kept",
+                "resume: edit={d} has no line/lines field to patch; run r{d} is kept",
                 .{ args.edit_index, run_id },
             ),
         };
+        const range_text = if (args.pos_is_lines or args.pos_first != args.pos_last)
+            try arena.print("lines={{{d}, {d}}}", .{ args.pos_first, args.pos_last })
+        else
+            try arena.print("line={d}", .{args.pos_first});
         patches[patch_len] = .{
             .span = .{
-                .start = span.start + tokens[val_toks.first].start,
-                .end = span.start + tokens[val_toks.last].end,
+                .start = span.start + tokens[range_toks.key].start,
+                .end = span.start + tokens[range_toks.last].end,
             },
-            .text = try format_lua_literal(arena, args.new),
+            .text = range_text,
+        };
+        patch_len += 1;
+        // If item previously had `last=...`, drop it so lines={a,b} or line=N stays valid.
+        if (find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "last",
+        )) |lt| {
+            var rm_start = span.start + tokens[lt.key].start;
+            var rm_end = span.start + tokens[lt.last].end;
+            if (lt.last + 1 < target_close and
+                (tokens[lt.last + 1].kind == Lexer.ch(',') or
+                    tokens[lt.last + 1].kind == Lexer.ch(';')))
+            {
+                rm_end = span.start + tokens[lt.last + 1].end;
+            } else if (lt.key > target_open + 1 and
+                (tokens[lt.key - 1].kind == Lexer.ch(',') or
+                    tokens[lt.key - 1].kind == Lexer.ch(';')))
+            {
+                rm_start = span.start + tokens[lt.key - 1].start;
+            }
+            patches[patch_len] = .{
+                .span = .{ .start = rm_start, .end = rm_end },
+                .text = "",
+            };
+            patch_len += 1;
+        }
+    }
+
+    if (args.pos_op) |op| {
+        const op_toks = find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "replace",
+        ) orelse find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "before",
+        ) orelse find_table_field_entry_tokens(
+            stmt_src,
+            tokens,
+            target_open,
+            target_close,
+            "after",
+        ) orelse return .{
+            .refused = try arena.print(
+                "resume: edit={d} has no replace/before/after field to patch; run r{d} is kept",
+                .{ args.edit_index, run_id },
+            ),
+        };
+        const lit = try format_lua_literal(arena, args.pos_text);
+        patches[patch_len] = .{
+            .span = .{
+                .start = span.start + tokens[op_toks.key].start,
+                .end = span.start + tokens[op_toks.last].end,
+            },
+            .text = try arena.print("{s}={s}", .{ @tagName(op), lit }),
         };
         patch_len += 1;
     }
-    if (patch_len == 2 and patches[0].span.start > patches[1].span.start) {
-        const tmp = patches[0];
-        patches[0] = patches[1];
-        patches[1] = tmp;
+
+    // Sort patches by start byte offset ascending (at most 3 items).
+    var i: usize = 0;
+    while (i < patch_len) : (i += 1) {
+        var j: usize = i + 1;
+        while (j < patch_len) : (j += 1) {
+            if (patches[i].span.start > patches[j].span.start) {
+                const tmp = patches[i];
+                patches[i] = patches[j];
+                patches[j] = tmp;
+            }
+        }
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -1217,6 +1430,137 @@ fn patch_edit_source(
     }
     try out.appendSlice(memory, old[cursor..]);
     return .{ .source = out.items };
+}
+
+const SNIPPET_LINES_MAX: u32 = 20;
+
+const LineSpan = struct {
+    start: usize,
+    end_no_nl: usize,
+    end_with_nl: usize,
+};
+
+fn collect_line_spans(arena: Allocator, src: []const u8) Allocator.Error![]LineSpan {
+    var list: std.ArrayList(LineSpan) = .empty;
+    var pos: usize = 0;
+    while (pos < src.len) {
+        const nl = std.mem.findScalarPos(u8, src, pos, '\n');
+        const end_with_nl = if (nl) |k| k + 1 else src.len;
+        var end_no_nl = if (nl) |k| k else src.len;
+        if (end_no_nl > pos and src[end_no_nl - 1] == '\r') end_no_nl -= 1;
+        try list.append(arena, .{
+            .start = pos,
+            .end_no_nl = end_no_nl,
+            .end_with_nl = end_with_nl,
+        });
+        pos = end_with_nl;
+    }
+    return list.items;
+}
+
+fn line_range_of_span(src: []const u8, span: ast_module.TopSpan) [2]u32 {
+    const start = @min(span.start, src.len);
+    var end = @min(span.end, src.len);
+    while (end > start and (src[end - 1] == '\n' or src[end - 1] == '\r' or
+        src[end - 1] == ' ' or src[end - 1] == '\t'))
+    {
+        end -= 1;
+    }
+    const first: u32 = @intCast(1 + std.mem.count(u8, src[0..start], "\n"));
+    const last: u32 = if (end > start)
+        @intCast(first + std.mem.count(u8, src[start..end], "\n"))
+    else
+        first;
+    return .{ first, last };
+}
+
+fn write_numbered_snippet(
+    arena: Allocator,
+    w: *std.ArrayList(u8),
+    src: []const u8,
+    stmt_num: u32,
+    lines_range: [2]u32,
+) Allocator.Error!void {
+    const spans = try collect_line_spans(arena, src);
+    if (spans.len == 0) return;
+    const total: u32 = @intCast(spans.len);
+    const first = @min(lines_range[0], total);
+    const last = @min(@max(lines_range[1], first), total);
+    const cap_last = @min(last, first + SNIPPET_LINES_MAX - 1);
+    if (first == last) {
+        try w.print(arena, "\ns{d} (line {d}):", .{ stmt_num, first });
+    } else {
+        try w.print(arena, "\ns{d} (lines {d}-{d}):", .{ stmt_num, first, last });
+    }
+    var ln = first;
+    while (ln <= cap_last) : (ln += 1) {
+        const sp = spans[ln - 1];
+        try w.print(arena, "\n  {d}\t{s}", .{ ln, src[sp.start..sp.end_no_nl] });
+    }
+    if (cap_last < last) {
+        try w.print(arena, "\n  ... ({d} more lines)", .{last - cap_last});
+    }
+}
+
+fn patch_lines_source(
+    arena: Allocator,
+    memory: Allocator,
+    old: []const u8,
+    point_span: ast_module.TopSpan,
+    point: u32,
+    run_id: u32,
+    args: Args,
+) Allocator.Error!EditPatchResult {
+    const line_spans = try collect_line_spans(arena, old);
+    const total: u32 = @intCast(line_spans.len);
+    if (args.pos_first < 1 or args.pos_last > total) {
+        return .{
+            .refused = try arena.print(
+                "resume: lines {d}-{d} are out of range (kept script has {d} lines); " ++
+                    "run r{d} is kept",
+                .{ args.pos_first, args.pos_last, total, run_id },
+            ),
+        };
+    }
+    const min_line = line_range_of_span(old, point_span)[0];
+    if (args.pos_first < min_line) {
+        return .{
+            .refused = try arena.print(
+                "resume: lines {d}-{d} are before failed statement s{d} (starts at line {d}); " ++
+                    "run r{d} is kept: patch line {d}+ or send code=[[...]] with replace=",
+                .{ args.pos_first, args.pos_last, point + 1, min_line, run_id, min_line },
+            ),
+        };
+    }
+    const first_sp = line_spans[args.pos_first - 1];
+    const last_sp = line_spans[args.pos_last - 1];
+    const op = args.pos_op.?;
+    const raw_text = args.pos_text;
+    const trimmed_nl = if (raw_text.len > 0 and raw_text[raw_text.len - 1] == '\n')
+        raw_text[0 .. raw_text.len - 1]
+    else
+        raw_text;
+    const source = switch (op) {
+        .replace => if (raw_text.len == 0)
+            try std.mem.concat(memory, u8, &.{ old[0..first_sp.start], old[last_sp.end_with_nl..] })
+        else
+            try std.mem.concat(
+                memory,
+                u8,
+                &.{ old[0..first_sp.start], trimmed_nl, old[last_sp.end_no_nl..] },
+            ),
+        .before => try std.mem.concat(
+            memory,
+            u8,
+            &.{ old[0..first_sp.start], trimmed_nl, "\n", old[first_sp.start..] },
+        ),
+        .after => try std.mem.concat(
+            memory,
+            u8,
+            &.{ old[0..last_sp.end_no_nl], "\n", trimmed_nl, old[last_sp.end_no_nl..] },
+        ),
+    };
+    return .{ .source = source };
 }
 
 test {
@@ -1260,11 +1604,39 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
     try testing.expectEqual(2, code.id);
     try testing.expectEqualStrings("print(1)", code.code);
     try testing.expectEqualStrings("s3-", code.replace);
-    const patch = (try form(gpa, arena, "resume{run=\"r1\", old=[[a]], new=[[b]]}")).args;
-    try testing.expect(patch.patch);
-    try testing.expectEqualStrings("a", patch.old);
-    try testing.expectEqualStrings("b", patch.new);
-    // Unknown fields are rejected; only run, code, replace, old, and new are accepted.
+    const patch = (try form(
+        gpa,
+        arena,
+        "resume{run=\"r1\", lines={3, 4}, replace=[[b]]}",
+    )).args;
+    try testing.expectEqual(ResumeMode.patch, patch.mode);
+    try testing.expectEqual(@as(u32, 3), patch.pos_first);
+    try testing.expectEqual(@as(u32, 4), patch.pos_last);
+    try testing.expectEqual(@as(?PosOp, .replace), patch.pos_op);
+    try testing.expectEqualStrings("b", patch.pos_text);
+
+    const line_patch = (try form(
+        gpa,
+        arena,
+        "resume{run=\"r1\", line=5, after=[[c]]}",
+    )).args;
+    try testing.expectEqual(ResumeMode.patch, line_patch.mode);
+    try testing.expectEqual(@as(u32, 5), line_patch.pos_first);
+    try testing.expectEqual(@as(u32, 5), line_patch.pos_last);
+    try testing.expectEqual(@as(?PosOp, .after), line_patch.pos_op);
+    try testing.expectEqualStrings("c", line_patch.pos_text);
+
+    const edit_patch = (try form(
+        gpa,
+        arena,
+        "resume{run=\"r1\", edit=2, lines={1, 2}, replace=[[d]]}",
+    )).args;
+    try testing.expectEqual(ResumeMode.patch_edit, edit_patch.mode);
+    try testing.expectEqual(@as(u32, 2), edit_patch.edit_index);
+    try testing.expect(edit_patch.has_pos_range);
+    try testing.expectEqual(@as(?PosOp, .replace), edit_patch.pos_op);
+
+    // Unknown fields are rejected.
     try testing.expect(
         try form(
             gpa,
@@ -1272,19 +1644,26 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
             "resume{run=\"r1\", bogus=[[a]]}",
         ) == .usage,
     );
-    // Both code and old, a patch with replace, a variable, a bad id, no table.
+    // Mixing code with positional fields, missing op, bad range, a variable, a bad id, no table.
     try testing.expect(
         try form(
             gpa,
             arena,
-            "resume{run=\"r1\", code=[[x]], old=[[a]], new=[[b]]}",
+            "resume{run=\"r1\", code=[[x]], lines={1, 2}, replace=[[b]]}",
         ) == .usage,
     );
     try testing.expect(
         try form(
             gpa,
             arena,
-            "resume{run=\"r1\", old=[[a]], new=[[b]], replace=\"s1\"}",
+            "resume{run=\"r1\", lines={4, 2}, replace=[[b]]}",
+        ) == .usage,
+    );
+    try testing.expect(
+        try form(
+            gpa,
+            arena,
+            "resume{run=\"r1\", lines={1, 2}}",
         ) == .usage,
     );
     try testing.expect(try form(gpa, arena, "local c = 'x' resume{run=\"r1\", code=c}") == .alone);

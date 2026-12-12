@@ -12594,22 +12594,20 @@ test "runner process: staged edits and replace_all previews keep the disk when t
     };
     const cases = [_]Case{
         .{
-            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
-                "{old='a = 2',new='a = 3'}}}",
+            .code = "edit{path='a.txt',edits={{line=1,replace='a = 3'}}}",
             .want = "",
             .disk = "a = 3\n",
             .failed = false,
         },
         .{
-            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
-                "{old='missing',new='a = 3'}}}",
-            .want = "Nothing from this call was written",
+            .code = "edit{path='a.txt',edits={{line=1,replace='a = 2'}," ++
+                "{lines={9,10},replace='a = 3'}}}",
+            .want = "exceed",
             .disk = "a = 1\n",
             .failed = true,
         },
         .{
-            .code = "edit{path='a.txt',edits={{old='a = 1',new='a = 2'}," ++
-                "{old='a = 2',new='a = 3'}}}",
+            .code = "edit{path='a.txt',edits={{line=1,replace='a = 3'}}}",
             .read_only = true,
             .want = "read-only",
             .disk = "a = 1\n",

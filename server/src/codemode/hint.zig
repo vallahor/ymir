@@ -127,7 +127,7 @@ pub fn hint_for(
             const close: u8 = if (open.bracket == '{') '}' else ')';
             return arena.print(
                 "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
-                    "it with {c} (as in edit{{path=p, old=[=[a]=], new=[=[b]=]}}).",
+                    "it with {c} (as in edit{{path=p, lines={{1, 2}}, replace=[=[b]=]}}).",
                 .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close },
             );
         }
@@ -954,7 +954,7 @@ test "codemode hint: a bracket left open names its line and its close" {
     try testing.expectEqualStrings(
         "the " ++
             "{ that opens at line 1 (edit{) is not closed before the error: close it with " ++
-            "} (as in edit{path=p, old=[=[a]=], new=[=[b]=]}).",
+            "} (as in edit{path=p, lines={1, 2}, replace=[=[b]=]}).",
         try hint(
             arena,
             "edit{path='a',\nlocal x = 1",
@@ -963,7 +963,7 @@ test "codemode hint: a bracket left open names its line and its close" {
     );
     try testing.expectEqualStrings(
         "the ( that opens at line 1 (text() is not closed before the error: close it with ) (as " ++
-            "in edit{path=p, old=[=[a]=], new=[=[b]=]}).",
+            "in edit{path=p, lines={1, 2}, replace=[=[b]=]}).",
         try hint(arena, "text(\"a\"", "[string \"codemode\"]:1: ')' expected near <eof>"),
     );
     try testing.expect(
