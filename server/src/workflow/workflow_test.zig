@@ -6,6 +6,8 @@ const testing = std.testing;
 const clock_module = @import("../clock.zig");
 const subagents_db = @import("../subagent/db.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
+const git_exec = @import("../subagent/git_exec.zig");
+const prep_module = @import("../subagent/prep.zig");
 const run_module = @import("../subagent/run.zig");
 const Scheduler = @import("../subagent/scheduler.zig");
 const lifetime = @import("../subagent/lifetime.zig");
@@ -13,6 +15,7 @@ const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const store = @import("../store/store.zig");
 const journal = @import("journal.zig");
+const native = @import("native.zig");
 const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
 
@@ -4969,4 +4972,918 @@ test "workflow starter blueprints: fanout_impl runs parallel slices and fan-in r
     try testing.expectEqual(@as(usize, 2), slices.items.len);
     try testing.expectEqualStrings(s0_id, slices.items[0].string);
     try testing.expectEqualStrings(s1_id, slices.items[1].string);
+}
+
+fn make_native_workflow(
+    id: []const u8,
+    parent: []const u8,
+    name: []const u8,
+    wf: run_module.NativeWorkflow,
+    args_json: []const u8,
+) !Run {
+    const gpa = testing.allocator;
+    var r: Run = .{
+        .role = .workflow,
+        .worktree = false,
+        .native_workflow = wf,
+    };
+    errdefer r.deinit(gpa);
+    try r.set(gpa, "id", id);
+    try r.set(gpa, "parent", parent);
+    try r.set(gpa, "task", "workflow");
+    try r.set(gpa, "workflow_name", name);
+    try r.set(gpa, "workflow_args", args_json);
+    return r;
+}
+
+const NativeTestHooks = struct {
+    branch: []const u8 = "feat/native-test",
+    dirty: bool = false,
+    check_ok: bool = true,
+    fast_checks_ok: bool = true,
+    merge_called: u32 = 0,
+    fast_checks_called: u32 = 0,
+
+    fn hooks(self: *NativeTestHooks) Scheduler.NativeHooks {
+        return .{
+            .ctx = self,
+            .inspect_tree = on_inspect_tree,
+            .run_check = on_run_check,
+            .check_red_green = on_check_red_green,
+            .classify_risk = on_classify_risk,
+            .merge_tips = on_merge_tips,
+            .run_fast_checks = on_run_fast_checks,
+        };
+    }
+
+    fn on_inspect_tree(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.CheckTarget,
+    ) runtime.CallbackError!native.TreeState {
+        const self: *NativeTestHooks = @ptrCast(@alignCast(raw));
+        return .{ .branch = self.branch, .dirty = self.dirty };
+    }
+
+    fn on_run_check(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.CheckTarget,
+    ) runtime.CallbackError!native.CheckResult {
+        const self: *NativeTestHooks = @ptrCast(@alignCast(raw));
+        return if (self.check_ok) .passed else .{ .failed = .{ .exit_code = 1, .output = "fail" } };
+    }
+
+    fn on_check_red_green(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.CheckTarget,
+    ) runtime.CallbackError!native.RedGreenProof {
+        return .{ .not_checked_reason = "pure unit verification" };
+    }
+
+    fn on_classify_risk(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.CheckTarget,
+    ) runtime.CallbackError!native.RiskClassification {
+        return .{};
+    }
+
+    fn on_merge_tips(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.MergeRequest,
+    ) runtime.CallbackError!native.MergeResult {
+        const self: *NativeTestHooks = @ptrCast(@alignCast(raw));
+        self.merge_called += 1;
+        return .{ .merged = .{ .candidate = "cafebabe", .base = "deadbeef" } };
+    }
+
+    fn on_run_fast_checks(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: native.CandidateTarget,
+    ) runtime.CallbackError!native.CheckResult {
+        const self: *NativeTestHooks = @ptrCast(@alignCast(raw));
+        self.fast_checks_called += 1;
+        return if (self.fast_checks_ok)
+            .passed
+        else
+            .{ .failed = .{ .exit_code = 1, .output = "fast check failed" } };
+    }
+};
+
+fn scheduler_with_hooks(rig: *Rig, slots_max: u32, hooks: *NativeTestHooks) Scheduler {
+    return .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .config = .{ .slots_max = slots_max, .session_slots_max = slots_max },
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .native_hooks = hooks.hooks(),
+    });
+}
+
+fn prepare_child_of(s: *Scheduler, parent_id: []const u8) !u32 {
+    for (s.actor.entries.items, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.run.parent, parent_id) and
+            entry.run.worktree and entry.run.wt_path.len == 0)
+        {
+            const idx: u32 = @intCast(i);
+            try s.send(.{ .prepared = .{
+                .run = idx,
+                .outcome = .{ .ready = .{
+                    .path = "/wt/native",
+                    .branch = "feat/native-test",
+                    .base = "main",
+                    .notice = "",
+                } },
+            } });
+            return idx;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "native workflow scheduler: Run JSON round-trip and legacy null default" {
+    const gpa = testing.allocator;
+    var r = try make_native_workflow("yw_nw000000000001", "sup:s1", "lane-run", .lane, "{}");
+    defer r.deinit(gpa);
+    const encoded = try r.encode(gpa);
+    defer gpa.free(encoded);
+    try testing.expect(std.mem.find(u8, encoded, "\"native_workflow\":\"lane\"") != null);
+    var back = try Run.decode(gpa, encoded);
+    defer back.deinit(gpa);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, .lane), back.native_workflow);
+
+    // Legacy JSON row omitting `native_workflow` decodes cleanly as `null`.
+    var legacy = try Run.decode(gpa, "{\"id\":\"yw_old00000000001\",\"role\":\"workflow\"}");
+    defer legacy.deinit(gpa);
+    try testing.expectEqual(@as(?run_module.NativeWorkflow, null), legacy.native_workflow);
+}
+
+test "native workflow scheduler: plain, lane, patch refusal, and dry_run safety" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 4, &hooks);
+    defer s.deinit();
+
+    // 1. plain: start -> suspend -> child pass -> replay -> done with Outcome.passed.
+    const plain_wf = try make_native_workflow(
+        "yw_nw000000000010",
+        "sup:s1",
+        "nw-plain",
+        .plain,
+        "{\"task\":\"implement plain helper\",\"kind\":\"code\"}",
+    );
+    const plain_idx = try s.start(plain_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(plain_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // dry_run_workflow on empty code is safe; patch_workflow refuses native workflow runs.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try s.dry_run_workflow(arena, "yw_nw000000000010", "", "{}", .subagents),
+    );
+    const patch_res = try s.patch_workflow(arena, plain_idx, "return 'patched'");
+    switch (patch_res) {
+        .refused => |why| try testing.expect(std.mem.find(u8, why, "native") != null),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const p_child_id = rig.runners.spawned.items[0];
+    const p_child_idx = s.actor.find(p_child_id).?;
+    try s.send(.{ .report = .{ .run = p_child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = p_child_idx, .end = .{ .done = "plain ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(plain_idx).state);
+    var p_out = try native.Outcome.decode_json(gpa, s.actor.get(plain_idx).result);
+    defer p_out.deinit(gpa);
+    switch (p_out) {
+        .passed => |summary| try testing.expectEqualStrings("plain ok", summary),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. lane: start -> child pass -> tree/check/prove/classify -> done.
+    const lane_wf = try make_native_workflow(
+        "yw_nw000000000011",
+        "sup:s1",
+        "nw-lane",
+        .lane,
+        "{\"task\":\"implement lane feature\",\"kind\":\"code\",\"effort\":\"medium\"}",
+    );
+    const lane_idx = try s.start(lane_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(lane_idx).state);
+    const l_child_idx = try prepare_child_of(&s, "yw_nw000000000011");
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    try s.actor.get(l_child_idx).set(gpa, "wt_branch", "feat/native-test");
+    try s.actor.get(l_child_idx).set(gpa, "wt_tip", "abc12345");
+    try s.send(.{ .report = .{ .run = l_child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = l_child_idx, .end = .{ .done = "lane ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(lane_idx).state);
+    var l_out = try native.Outcome.decode_json(gpa, s.actor.get(lane_idx).result);
+    defer l_out.deinit(gpa);
+    switch (l_out) {
+        .passed => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "native workflow scheduler: review, review_panel, finding, finding_fan, design, docs" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 8, &hooks);
+    defer s.deinit();
+
+    // 1. review
+    const rev_wf = try make_native_workflow(
+        "yw_nw000000000020",
+        "sup:s1",
+        "nw-review",
+        .review,
+        "{\"task\":\"review diff\",\"kind\":\"review\",\"review_tip\":\"abc123\"}",
+    );
+    const rev_idx = try s.start(rev_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(rev_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const rev_c_id = rig.runners.spawned.items[0];
+    const rev_c_idx = s.actor.find(rev_c_id).?;
+    _ = try branch_ledger.record_review(rig.t.db, "yw_target", rev_c_id, .approve, "ok", 10_100);
+    try s.send(.{ .report = .{ .run = rev_c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = rev_c_idx, .end = .{ .done = "approved" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(rev_idx).state);
+    var rev_out = try native.Outcome.decode_json(gpa, s.actor.get(rev_idx).result);
+    defer rev_out.deinit(gpa);
+    switch (rev_out) {
+        .reviewed => |r| try testing.expectEqual(branch_ledger.Verdict.approve, r.verdict),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. review_panel (2 scopes)
+    const panel_wf = try make_native_workflow(
+        "yw_nw000000000021",
+        "sup:s1",
+        "nw-panel",
+        .review_panel,
+        "{\"task\":\"panel review\",\"kind\":\"review\",\"review_tip\":\"abc123\"," ++
+            "\"review_scopes\":[\"policy\",\"tests\"]}",
+    );
+    const panel_idx = try s.start(panel_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(panel_idx).state);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+    for (rig.runners.spawned.items[1..3]) |cid| {
+        const cidx = s.actor.find(cid).?;
+        _ = try branch_ledger.record_review(rig.t.db, "yw_target", cid, .approve, "ok", 10_200);
+        try s.send(.{ .report = .{ .run = cidx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = cidx, .end = .{ .done = "ok" } } });
+    }
+    try testing.expectEqual(run_module.State.done, s.actor.get(panel_idx).state);
+    var panel_out = try native.Outcome.decode_json(gpa, s.actor.get(panel_idx).result);
+    defer panel_out.deinit(gpa);
+    switch (panel_out) {
+        .reviewed => |r| try testing.expectEqual(branch_ledger.Verdict.approve, r.verdict),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. finding
+    const find_wf = try make_native_workflow(
+        "yw_nw000000000022",
+        "sup:s1",
+        "nw-finding",
+        .finding,
+        "{\"task\":\"investigate latency\",\"kind\":\"investigate\"}",
+    );
+    const find_idx = try s.start(find_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(find_idx).state);
+    const find_c_idx = s.actor.find(rig.runners.spawned.items[3]).?;
+    try s.send(.{ .report = .{ .run = find_c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = find_c_idx, .end = .{ .done = "root cause found" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(find_idx).state);
+
+    // 4. finding_fan (2 sub_questions -> synthesis)
+    const fan_wf = try make_native_workflow(
+        "yw_nw000000000023",
+        "sup:s1",
+        "nw-finding-fan",
+        .finding_fan,
+        "{\"task\":\"investigate both\",\"kind\":\"investigate\"," ++
+            "\"sub_questions\":[\"check cpu\",\"check io\"]}",
+    );
+    const fan_idx = try s.start(fan_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(fan_idx).state);
+    try testing.expectEqual(@as(usize, 6), rig.runners.spawned.items.len);
+    for (rig.runners.spawned.items[4..6]) |cid| {
+        const cidx = s.actor.find(cid).?;
+        try s.send(.{ .report = .{ .run = cidx, .status = .pass } });
+        try s.send(.{ .turn_ended = .{ .run = cidx, .end = .{ .done = "answer" } } });
+    }
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(fan_idx).state);
+    try testing.expectEqual(@as(usize, 7), rig.runners.spawned.items.len);
+    const synth_idx = s.actor.find(rig.runners.spawned.items[6]).?;
+    try s.send(.{ .report = .{ .run = synth_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = synth_idx, .end = .{ .done = "synthesized" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(fan_idx).state);
+
+    // 5. design
+    const des_wf = try make_native_workflow(
+        "yw_nw000000000024",
+        "sup:s1",
+        "nw-design",
+        .design,
+        "{\"task\":\"design schema\",\"kind\":\"design\"}",
+    );
+    const des_idx = try s.start(des_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(des_idx).state);
+    const des_c_idx = try prepare_child_of(&s, "yw_nw000000000024");
+    try s.send(.{ .report = .{ .run = des_c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = des_c_idx, .end = .{ .done = "design ready" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(des_idx).state);
+    const des_rev_id = rig.runners.spawned.items[rig.runners.spawned.items.len - 1];
+    const des_rev_idx = s.actor.find(des_rev_id).?;
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        s.actor.get(des_c_idx).id,
+        des_rev_id,
+        .approve,
+        "design approved",
+        10_400,
+    );
+    try s.send(.{ .report = .{ .run = des_rev_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = des_rev_idx, .end = .{ .done = "design approved" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(des_idx).state);
+
+    // 6. docs
+    const docs_wf = try make_native_workflow(
+        "yw_nw000000000025",
+        "sup:s1",
+        "nw-docs",
+        .docs,
+        "{\"task\":\"update docs\",\"kind\":\"docs\"}",
+    );
+    const docs_idx = try s.start(docs_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(docs_idx).state);
+    const docs_c_idx = try prepare_child_of(&s, "yw_nw000000000025");
+    try s.send(.{ .report = .{ .run = docs_c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = docs_c_idx, .end = .{ .done = "docs updated" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(docs_idx).state);
+}
+
+test "native workflow scheduler: integrate and lane_merge stop at ready without delegation" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 4, &hooks);
+    defer s.deinit();
+
+    // 1. integrate without publish_delegated runs merge + fast checks and stops at passed/ready.
+    const int_wf = try make_native_workflow(
+        "yw_nw000000000030",
+        "sup:s1",
+        "nw-integrate",
+        .integrate,
+        "{\"task\":\"integrate tips\",\"kind\":\"integrate\"," ++
+            "\"merge_tips\":[{\"branch\":\"feat/a\",\"head\":\"1111aaaa\"}]," ++
+            "\"publish_delegated\":false}",
+    );
+    const int_idx = try s.start(int_wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(int_idx).state);
+    try testing.expectEqual(@as(u32, 1), hooks.merge_called);
+    try testing.expectEqual(@as(u32, 1), hooks.fast_checks_called);
+    var int_out = try native.Outcome.decode_json(gpa, s.actor.get(int_idx).result);
+    defer int_out.deinit(gpa);
+    switch (int_out) {
+        .passed => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. lane_merge without delegation runs lane work child -> checks -> stops at ready.
+    const lm_wf = try make_native_workflow(
+        "yw_nw000000000031",
+        "sup:s1",
+        "nw-lane-merge",
+        .lane_merge,
+        "{\"task\":\"lane and merge\",\"kind\":\"code\",\"publish_delegated\":false}",
+    );
+    const lm_idx = try s.start(lm_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(lm_idx).state);
+    const lm_c_idx = try prepare_child_of(&s, "yw_nw000000000031");
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    try s.actor.get(lm_c_idx).set(gpa, "wt_branch", "feat/native-test");
+    try s.actor.get(lm_c_idx).set(gpa, "wt_tip", "2222bbbb");
+    try s.send(.{ .report = .{ .run = lm_c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = lm_c_idx, .end = .{ .done = "lane_merge ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(lm_idx).state);
+    try testing.expectEqual(@as(u32, 1), hooks.merge_called);
+    try testing.expectEqual(@as(u32, 1), hooks.fast_checks_called);
+    var lm_out = try native.Outcome.decode_json(gpa, s.actor.get(lm_idx).result);
+    defer lm_out.deinit(gpa);
+    switch (lm_out) {
+        .passed => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "native workflow scheduler: solo end-to-end" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 4, &hooks);
+    defer s.deinit();
+
+    const solo_wf = try make_native_workflow(
+        "yw_nw000000000040",
+        "sup:s1",
+        "nw-solo",
+        .solo,
+        "{\"task\":\"solo quick fix\",\"kind\":\"code\"}",
+    );
+    const solo_idx = try s.start(solo_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(solo_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "solo fixed" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(solo_idx).state);
+    var out = try native.Outcome.decode_json(gpa, s.actor.get(solo_idx).result);
+    defer out.deinit(gpa);
+    switch (out) {
+        .passed => |summary| try testing.expect(std.mem.find(u8, summary, "solo fixed") != null),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "native workflow scheduler: resume_child rework path and refusal guards" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{ .check_ok = false };
+    var s = scheduler_with_hooks(&rig, 4, &hooks);
+    defer s.deinit();
+
+    // 1. Happy rework path: check fails on turn 1 -> lane resumes SAME child -> turn 2 passes.
+    const lane_wf = try make_native_workflow(
+        "yw_nw000000000050",
+        "sup:s1",
+        "nw-rework",
+        .lane,
+        "{\"task\":\"fix with rework\",\"kind\":\"code\"}",
+    );
+    const lane_idx = try s.start(lane_wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(lane_idx).state);
+    const child_idx = try prepare_child_of(&s, "yw_nw000000000050");
+    const child_id = try gpa.dupe(u8, s.actor.get(child_idx).id);
+    defer gpa.free(child_id);
+    try s.actor.get(child_idx).set(gpa, "wt_branch", "feat/rework-test");
+    try s.actor.get(child_idx).set(gpa, "wt_tip", "aaa11111");
+
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "first attempt" } } });
+
+    // Check failed -> workflow resumed the same child run instead of completing with stale .done.
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(lane_idx).state);
+    try testing.expect(s.actor.get(child_idx).state.live());
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    try testing.expectEqualStrings(child_id, rig.runners.spawned.items[1]);
+    try testing.expect(s.actor.get(child_idx).resume_text.len > 0);
+
+    // Turn 2 succeeds and check now passes.
+    hooks.check_ok = true;
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "reworked ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(lane_idx).state);
+    var ok_out = try native.Outcome.decode_json(gpa, s.actor.get(lane_idx).result);
+    defer ok_out.deinit(gpa);
+    switch (ok_out) {
+        .passed => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Empty message refused directly without making child live.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const empty_res = try s.resume_workflow_child(
+        "yw_nw000000000050",
+        arena_state.allocator(),
+        .{ .id = child_id, .message = "", .step_key = "wf.rework.empty" },
+    );
+    switch (empty_res) {
+        .refused => |why| try testing.expect(std.mem.find(u8, why, "non-empty") != null),
+        .ok => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(run_module.State.done, s.actor.get(child_idx).state);
+
+    // 3. Cleanup-held child: resume_child refuses with CLEANUP_BUSY and never holds a resume.
+    var rig_held = try Rig.init();
+    defer rig_held.deinit();
+    var hooks_held: NativeTestHooks = .{ .check_ok = false };
+    const Pool = @import("../loop/pool.zig");
+    const noop_exec: prep_module.Executor = .{
+        .context = &rig_held,
+        .submit_fn = struct {
+            fn f(_: *anyopaque, _: Pool.Job) error{ QueueFull, Stopping }!void {}
+        }.f,
+    };
+    const cleanup_mod = @import("../subagent/cleanup.zig");
+    var cleaner = try cleanup_mod.Cleaner.init(gpa, testing.io, noop_exec, "", 1000);
+    defer cleaner.deinit();
+    var s_held: Scheduler = .init(gpa, rig_held.t.db, rig_held.fake_clock.clock(), .{
+        .config = .{ .slots_max = 4, .session_slots_max = 4 },
+        .runners = rig_held.runners.runners(),
+        .preparer = rig_held.preparer.preparer(),
+        .cleaner = &cleaner,
+        .native_hooks = hooks_held.hooks(),
+    });
+    defer s_held.deinit();
+
+    const held_wf = try make_native_workflow(
+        "yw_nw000000000051",
+        "sup:s1",
+        "nw-rework-held",
+        .lane,
+        "{\"task\":\"rework held\",\"kind\":\"code\"}",
+    );
+    const held_idx = try s_held.start(held_wf);
+    const held_c_idx = try prepare_child_of(&s_held, "yw_nw000000000051");
+    try s_held.actor.get(held_c_idx).set(gpa, "wt_branch", "feat/held-test");
+    try s_held.actor.get(held_c_idx).set(gpa, "wt_tip", "bbb22222");
+    cleaner.jobs[0].used = true;
+    cleaner.jobs[0].index = held_c_idx;
+
+    try s_held.send(.{ .report = .{ .run = held_c_idx, .status = .pass } });
+    try s_held.send(.{ .turn_ended = .{ .run = held_c_idx, .end = .{ .done = "done1" } } });
+    try testing.expect(!s_held.resume_waits(held_c_idx));
+    try testing.expectEqual(run_module.State.done, s_held.actor.get(held_c_idx).state);
+    try testing.expectEqual(run_module.State.done, s_held.actor.get(held_idx).state);
+    var held_out = try native.Outcome.decode_json(gpa, s_held.actor.get(held_idx).result);
+    defer held_out.deinit(gpa);
+    switch (held_out) {
+        .blocked => |b| try testing.expect(std.mem.find(u8, b.detail, "cleanup") != null),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. Deleted child: resume_child refuses and lane blocks instead of treating stale .done as ok.
+    var rig_del = try Rig.init();
+    defer rig_del.deinit();
+    var hooks_del: NativeTestHooks = .{ .check_ok = false };
+    var s_del = scheduler_with_hooks(&rig_del, 4, &hooks_del);
+    defer s_del.deinit();
+
+    const del_wf = try make_native_workflow(
+        "yw_nw000000000052",
+        "sup:s1",
+        "nw-rework-del",
+        .lane,
+        "{\"task\":\"rework deleted\",\"kind\":\"code\"}",
+    );
+    const del_idx = try s_del.start(del_wf);
+    const del_c_idx = try prepare_child_of(&s_del, "yw_nw000000000052");
+    try s_del.actor.get(del_c_idx).set(gpa, "wt_branch", "feat/del-test");
+    try s_del.actor.get(del_c_idx).set(gpa, "wt_tip", "ccc33333");
+    s_del.actor.get(del_c_idx).cleanup = .deleted;
+
+    try s_del.send(.{ .report = .{ .run = del_c_idx, .status = .pass } });
+    try s_del.send(.{ .turn_ended = .{ .run = del_c_idx, .end = .{ .done = "done1" } } });
+    try testing.expectEqual(run_module.State.done, s_del.actor.get(del_c_idx).state);
+    try testing.expectEqual(run_module.State.done, s_del.actor.get(del_idx).state);
+    var del_out = try native.Outcome.decode_json(gpa, s_del.actor.get(del_idx).result);
+    defer del_out.deinit(gpa);
+    switch (del_out) {
+        .blocked => |b| try testing.expect(std.mem.find(u8, b.detail, "deleted") != null),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "native workflow scheduler: cancel_child one_for_all and rest_for_one" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 8, &hooks);
+    defer s.deinit();
+
+    // 1. one_for_all (review_panel): member 1 failure cancels BOTH member 0 and member 2.
+    const panel_wf = try make_native_workflow(
+        "yw_nw000000000060",
+        "sup:s1",
+        "nw-cancel-all",
+        .review_panel,
+        "{\"task\":\"panel cancel\",\"kind\":\"review\",\"review_tip\":\"abc123\"," ++
+            "\"review_scopes\":[\"policy\",\"tests\",\"behavior\"]}",
+    );
+    const panel_idx = try s.start(panel_wf);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+    const r0 = s.actor.find(rig.runners.spawned.items[0]).?;
+    const r1 = s.actor.find(rig.runners.spawned.items[1]).?;
+    const r2 = s.actor.find(rig.runners.spawned.items[2]).?;
+
+    try s.send(.{ .turn_ended = .{
+        .run = r1,
+        .end = .{ .failed = .{ .cause = .other, .@"error" = "reviewer crashed" } },
+    } });
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(r0).state);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(r2).state);
+    try testing.expectEqual(run_module.State.done, s.actor.get(panel_idx).state);
+    var panel_out = try native.Outcome.decode_json(gpa, s.actor.get(panel_idx).result);
+    defer panel_out.deinit(gpa);
+    switch (panel_out) {
+        .blocked => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. rest_for_one (finding_fan): member 1 failure cancels member 2, leaving member 0 live.
+    const fan_wf = try make_native_workflow(
+        "yw_nw000000000061",
+        "sup:s1",
+        "nw-cancel-rest",
+        .finding_fan,
+        "{\"task\":\"fan cancel\",\"kind\":\"investigate\"," ++
+            "\"sub_questions\":[\"q0\",\"q1\",\"q2\"]}",
+    );
+    const fan_idx = try s.start(fan_wf);
+    try testing.expectEqual(@as(usize, 6), rig.runners.spawned.items.len);
+    const f0 = s.actor.find(rig.runners.spawned.items[3]).?;
+    const f1 = s.actor.find(rig.runners.spawned.items[4]).?;
+    const f2 = s.actor.find(rig.runners.spawned.items[5]).?;
+
+    try s.send(.{ .turn_ended = .{
+        .run = f1,
+        .end = .{ .failed = .{ .cause = .other, .@"error" = "worker failed" } },
+    } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(f0).state);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(f2).state);
+    try testing.expectEqual(run_module.State.done, s.actor.get(fan_idx).state);
+}
+
+test "native workflow scheduler: send_steer delivers level 1 to child and level 2 to parent" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hooks: NativeTestHooks = .{};
+    var s = scheduler_with_hooks(&rig, 4, &hooks);
+    defer s.deinit();
+
+    const lane_wf = try make_native_workflow(
+        "yw_nw000000000070",
+        "sup:s1",
+        "nw-steer",
+        .lane,
+        "{\"task\":\"steer task\",\"kind\":\"code\"}",
+    );
+    const lane_idx = try s.start(lane_wf);
+    const child_idx = try prepare_child_of(&s, "yw_nw000000000070");
+    const child_id = try gpa.dupe(u8, s.actor.get(child_idx).id);
+    defer gpa.free(child_id);
+
+    // Level 1 drift -> steer mail delivered to the child run.
+    try s.send(.{ .drift = .{
+        .run = child_idx,
+        .signal = .reread,
+        .level = 1,
+        .text = "repeating edit",
+    } });
+    try s.send(.{ .@"resume" = .{ .run = lane_idx, .text = "check drift 1" } });
+
+    var stmt1 = try rig.t.db.prepare(
+        "SELECT COUNT(*) FROM mail WHERE kind = 'steer' AND sender = ?1 AND recipient = ?2",
+    );
+    defer stmt1.finalize();
+    try stmt1.bind_text(1, "yw_nw000000000070");
+    try stmt1.bind_text(2, child_id);
+    try testing.expect(try stmt1.step());
+    try testing.expectEqual(@as(i64, 1), stmt1.column_int(0));
+
+    // Level 2 drift -> focus steer mail delivered to the parent session.
+    try s.send(.{ .drift = .{
+        .run = child_idx,
+        .signal = .reread,
+        .level = 2,
+        .text = "still looping",
+    } });
+    try s.send(.{ .@"resume" = .{ .run = lane_idx, .text = "check drift 2" } });
+
+    var stmt2 = try rig.t.db.prepare(
+        "SELECT text FROM mail WHERE kind = 'steer' AND sender = ?1 AND recipient = 'sup:s1'",
+    );
+    defer stmt2.finalize();
+    try stmt2.bind_text(1, "yw_nw000000000070");
+    try testing.expect(try stmt2.step());
+    try testing.expect(std.mem.find(u8, stmt2.column_text(0), "[ymir focus]") != null);
+}
+
+test "native workflow scheduler: S4 fallback commit_wip guards and handoff propagation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const two_routes = "\"route_table\":{\"exec\":[\"openai/gpt-5.4@medium\"," ++
+        "\"anthropic/claude-opus-4-6@high\"]}";
+
+    // 1. Non-worktree run (.plain): real commit_wip refuses without touching any git repo.
+    {
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+            .io = io,
+            .config = .{ .slots_max = 4, .session_slots_max = 4 },
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+        });
+        defer s.deinit();
+
+        const wf = try make_native_workflow(
+            "yw_nw000000000080",
+            "sup:s1",
+            "nw-s4-nowt",
+            .plain,
+            "{\"task\":\"plain fallback\",\"kind\":\"code\"," ++ two_routes ++ "}",
+        );
+        const wf_idx = try s.start(wf);
+        try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+        const c0 = s.actor.find(rig.runners.spawned.items[0]).?;
+
+        try s.send(.{ .turn_ended = .{
+            .run = c0,
+            .end = .{ .failed = .{ .cause = .quota, .@"error" = "quota hit" } },
+        } });
+        try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+        try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+        var out = try native.Outcome.decode_json(gpa, s.actor.get(wf_idx).result);
+        defer out.deinit(gpa);
+        switch (out) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.wip_commit_failed, b.cause);
+                try testing.expect(std.mem.find(u8, b.detail, "isolated child worktree") != null);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // 2. Worktree checked out on `main`: real commit_wip refuses and creates no commit on `main`.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const repo_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+        _ = (try git_exec.git(arena, io, repo_dir, &.{ "init", "-b", "main" })) orelse
+            return error.TestUnexpectedResult;
+        _ = (try git_exec.git(arena, io, repo_dir, &.{ "config", "user.name", "Test" })) orelse
+            return error.TestUnexpectedResult;
+        _ = (try git_exec.git(
+            arena,
+            io,
+            repo_dir,
+            &.{ "config", "user.email", "test@example.com" },
+        )) orelse return error.TestUnexpectedResult;
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+        _ = (try git_exec.git(arena, io, repo_dir, &.{ "add", "a.txt" })) orelse
+            return error.TestUnexpectedResult;
+        _ = (try git_exec.git(arena, io, repo_dir, &.{ "commit", "-m", "init" })) orelse
+            return error.TestUnexpectedResult;
+        const head_before = std.mem.trim(
+            u8,
+            (try git_exec.git(arena, io, repo_dir, &.{ "rev-parse", "HEAD" })) orelse
+                return error.TestUnexpectedResult,
+            " \t\r\n",
+        );
+        // Make working tree dirty on `main`.
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "dirty\n" });
+
+        var rig = try Rig.init();
+        defer rig.deinit();
+        var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+            .io = io,
+            .config = .{ .slots_max = 4, .session_slots_max = 4 },
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+        });
+        defer s.deinit();
+
+        const wf = try make_native_workflow(
+            "yw_nw000000000081",
+            "sup:s1",
+            "nw-s4-main",
+            .lane,
+            "{\"task\":\"lane main guard\",\"kind\":\"code\"," ++ two_routes ++ "}",
+        );
+        const wf_idx = try s.start(wf);
+        const c0_idx: u32 = blk: {
+            for (s.actor.entries.items, 0..) |entry, i| {
+                if (std.mem.eql(u8, entry.run.parent, "yw_nw000000000081")) {
+                    const idx: u32 = @intCast(i);
+                    try s.send(.{ .prepared = .{
+                        .run = idx,
+                        .outcome = .{ .ready = .{
+                            .path = repo_dir,
+                            .branch = "main",
+                            .base = "main",
+                            .notice = "",
+                        } },
+                    } });
+                    break :blk idx;
+                }
+            }
+            return error.TestUnexpectedResult;
+        };
+
+        try s.send(.{ .turn_ended = .{
+            .run = c0_idx,
+            .end = .{ .failed = .{ .cause = .quota, .@"error" = "quota hit" } },
+        } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+        var out = try native.Outcome.decode_json(gpa, s.actor.get(wf_idx).result);
+        defer out.deinit(gpa);
+        switch (out) {
+            .blocked => |b| {
+                try testing.expectEqual(native.BlockCause.wip_commit_failed, b.cause);
+                try testing.expect(std.mem.find(u8, b.detail, "main branch") != null);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        const head_after = std.mem.trim(
+            u8,
+            (try git_exec.git(arena, io, repo_dir, &.{ "rev-parse", "HEAD" })) orelse
+                return error.TestUnexpectedResult,
+            " \t\r\n",
+        );
+        try testing.expectEqualStrings(head_before, head_after);
+    }
+
+    // 3. Successful S4 fallback propagates `base_branch` -> `Run.worktree_base` and `handoff`
+    // into the fallback child's `Run.task`.
+    {
+        var rig = try Rig.init();
+        defer rig.deinit();
+        const WipHooks = struct {
+            base: NativeTestHooks = .{},
+
+            fn hooks(self: *@This()) Scheduler.NativeHooks {
+                var h = self.base.hooks();
+                h.commit_wip = on_commit_wip;
+                return h;
+            }
+
+            fn on_commit_wip(
+                _: *anyopaque,
+                _: std.mem.Allocator,
+                _: native.CheckTarget,
+            ) runtime.CallbackError!native.WipCommitResult {
+                return .{ .committed = .{ .branch = "feat/wip-saved", .head = "cafebabe" } };
+            }
+        };
+        var wip_hooks: WipHooks = .{};
+        var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+            .io = io,
+            .config = .{ .slots_max = 4, .session_slots_max = 4 },
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+            .native_hooks = wip_hooks.hooks(),
+        });
+        defer s.deinit();
+
+        const wf = try make_native_workflow(
+            "yw_nw000000000082",
+            "sup:s1",
+            "nw-s4-prop",
+            .lane,
+            "{\"task\":\"implement feature\",\"kind\":\"code\"," ++ two_routes ++ "}",
+        );
+        const wf_idx = try s.start(wf);
+        const c0_idx = try prepare_child_of(&s, "yw_nw000000000082");
+        try subagents_db.run_answer_put(
+            rig.t.db,
+            s.actor.get(c0_idx).id,
+            "step 1 done; finish step 2",
+        );
+
+        try s.send(.{ .turn_ended = .{
+            .run = c0_idx,
+            .end = .{ .failed = .{ .cause = .quota, .@"error" = "quota hit" } },
+        } });
+        try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+        // Locate the newly spawned fallback child (not c0_idx).
+        const c1_idx: u32 = blk: {
+            for (s.actor.entries.items, 0..) |entry, i| {
+                const idx: u32 = @intCast(i);
+                if (idx != c0_idx and std.mem.eql(u8, entry.run.parent, "yw_nw000000000082")) {
+                    break :blk idx;
+                }
+            }
+            return error.TestUnexpectedResult;
+        };
+        const c1 = s.actor.get(c1_idx);
+        try testing.expect(c1.worktree);
+        try testing.expectEqualStrings("feat/wip-saved", c1.worktree_base);
+        try testing.expect(std.mem.find(u8, c1.task, "implement feature") != null);
+        try testing.expect(std.mem.find(u8, c1.task, "step 1 done; finish step 2") != null);
+    }
 }

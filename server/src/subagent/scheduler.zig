@@ -34,7 +34,9 @@ const planner = @import("planner.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
+const strategy_module = @import("strategy.zig");
 const workflow_journal = @import("../workflow/journal.zig");
+const workflow_native = @import("../workflow/native.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
 const workflow_return_format = @import("../workflow/return_format.zig");
@@ -277,6 +279,85 @@ pub const Options = struct {
     pricer: prices.Pricer = .none,
     /// Optional git revision resolver for workflows; null uses `git rev-parse HEAD`.
     revision_resolver: ?RevisionResolver = null,
+    /// Optional host callbacks for native workflows (checks, git, approval, gate).
+    native_hooks: ?NativeHooks = null,
+};
+
+/// Optional host callbacks injected into `workflow_native.NativeCallbacks` for native workflows.
+/// Absent hooks fall back to built-in host helpers (`git_facts`, `red_green`) or `null` where
+/// headless/non-git runs have no external check, approval, or gate backend.
+pub const NativeHooks = struct {
+    ctx: *anyopaque,
+    inspect_tree: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError!workflow_native.TreeState = null,
+    run_check: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError!workflow_native.CheckResult = null,
+    commit_wip: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError!workflow_native.WipCommitResult = null,
+    check_red_green: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError!workflow_native.RedGreenProof = null,
+    classify_risk: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError!workflow_native.RiskClassification = null,
+    run_verifier: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        req: workflow_native.VerifierRequest,
+    ) workflow_runtime.CallbackError!workflow_native.VerifierResult = null,
+    collect_open_decisions: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CheckTarget,
+    ) workflow_runtime.CallbackError![]const []const u8 = null,
+    merge_tips: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        req: workflow_native.MergeRequest,
+    ) workflow_runtime.CallbackError!workflow_native.MergeResult = null,
+    run_fast_checks: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        target: workflow_native.CandidateTarget,
+    ) workflow_runtime.CallbackError!workflow_native.CheckResult = null,
+    send_approval: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        req: workflow_native.ApprovalRequest,
+    ) workflow_runtime.CallbackError!i64 = null,
+    lookup_approval: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        call_id: i64,
+    ) workflow_runtime.CallbackError!?workflow_native.ApprovalReply = null,
+    update_main: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        update: workflow_native.RefUpdate,
+    ) workflow_runtime.CallbackError!workflow_native.RefUpdateResult = null,
+    run_gate: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        sha: []const u8,
+    ) workflow_runtime.CallbackError!workflow_native.GateResult = null,
+    write_green_tag: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        sha: []const u8,
+    ) workflow_runtime.CallbackError!workflow_native.TagResult = null,
 };
 
 pub const CancelMode = enum { guarded, forced, internal };
@@ -3265,9 +3346,253 @@ pub fn deliver_inline_stage(
 }
 
 /// Runs one replay turn of a workflow run in the host process and feeds `.turn_ended` back.
+fn parse_route_entries(
+    arena: std.mem.Allocator,
+    items: []const std.json.Value,
+) error{ OutOfMemory, InvalidNativeArgs }![]const strategy_module.RouteEntry {
+    if (items.len == 0) return &.{};
+    const out = try arena.alloc(strategy_module.RouteEntry, items.len);
+    for (items, out) |item, *slot| {
+        switch (item) {
+            .string => |raw| {
+                const parsed = strategy_module.RouteEntry.parse(raw) catch
+                    return error.InvalidNativeArgs;
+                slot.* = .{
+                    .model = try arena.dupe(u8, parsed.model),
+                    .effort = parsed.effort,
+                };
+            },
+            .object => |obj| {
+                const mv = obj.get("model") orelse return error.InvalidNativeArgs;
+                if (mv != .string or mv.string.len == 0) return error.InvalidNativeArgs;
+                const ev = obj.get("effort") orelse return error.InvalidNativeArgs;
+                if (ev != .string) return error.InvalidNativeArgs;
+                const effort = std.meta.stringToEnum(strategy_module.Effort, ev.string) orelse
+                    return error.InvalidNativeArgs;
+                slot.* = .{
+                    .model = try arena.dupe(u8, mv.string),
+                    .effort = effort,
+                };
+            },
+            else => return error.InvalidNativeArgs,
+        }
+    }
+    return out;
+}
+
+fn parse_string_list(
+    arena: std.mem.Allocator,
+    val: std.json.Value,
+) error{ OutOfMemory, InvalidNativeArgs }![]const []const u8 {
+    if (val != .array) return error.InvalidNativeArgs;
+    if (val.array.items.len == 0) return &.{};
+    const out = try arena.alloc([]const u8, val.array.items.len);
+    for (val.array.items, out) |item, *slot| {
+        if (item != .string) return error.InvalidNativeArgs;
+        slot.* = item.string;
+    }
+    return out;
+}
+
+fn decode_native_options(
+    arena: std.mem.Allocator,
+    db: Db,
+    owner: []const u8,
+    parent: []const u8,
+    workflow: run_module.NativeWorkflow,
+    run_task: []const u8,
+    run_model: []const u8,
+    args_json: []const u8,
+    meta: ?workflow_journal.RunMeta,
+    default_now_ms: i64,
+    callbacks: workflow_native.NativeCallbacks,
+) error{ OutOfMemory, InvalidNativeArgs }!workflow_native.Options {
+    var opts: workflow_native.Options = .{
+        .db = db,
+        .owner = owner,
+        .parent = parent,
+        .workflow = workflow,
+        .task = run_task,
+        .model = run_model,
+        .source_revision = if (meta) |m| m.source_revision else .latest,
+        .enqueued_commit = if (meta) |m| m.enqueued_commit else "",
+        .now_ms = default_now_ms,
+        .callbacks = callbacks,
+    };
+    if (args_json.len == 0) return opts;
+
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidNativeArgs,
+    };
+    if (parsed == .null) return opts;
+    if (parsed != .object) return error.InvalidNativeArgs;
+    const obj = parsed.object;
+
+    if (obj.get("task")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.task = v.string;
+    }
+    if (obj.get("kind")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.kind = run_module.TaskKind.parse(v.string) catch return error.InvalidNativeArgs;
+    }
+    if (obj.get("name")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.name = v.string;
+    }
+    if (obj.get("model")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        if (v.string.len > 0) opts.model = v.string;
+    }
+    if (obj.get("effort")) |v| {
+        if (v != .null) {
+            if (v != .string) return error.InvalidNativeArgs;
+            if (v.string.len > 0) {
+                opts.effort = std.meta.stringToEnum(strategy_module.Effort, v.string) orelse
+                    return error.InvalidNativeArgs;
+            }
+        }
+    }
+    if (obj.get("route_role")) |v| {
+        if (v != .null) {
+            if (v != .string) return error.InvalidNativeArgs;
+            if (v.string.len > 0) {
+                opts.route_role = strategy_module.RouteRole.parse(v.string) catch
+                    return error.InvalidNativeArgs;
+            }
+        }
+    }
+    if (obj.get("subagent_routes")) |v| {
+        switch (v) {
+            .null => {},
+            .array => |arr| opts.subagent_routes = try parse_route_entries(arena, arr.items),
+            .object => {
+                const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
+                opts.route_table = strategy_module.parse_subagent_routes(arena, raw) catch |err|
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidNativeArgs,
+                    };
+            },
+            else => return error.InvalidNativeArgs,
+        }
+    }
+    if (obj.get("route_table")) |v| {
+        if (v != .null) {
+            if (v != .object) return error.InvalidNativeArgs;
+            const raw = try std.json.Stringify.valueAlloc(arena, v, .{});
+            opts.route_table = strategy_module.parse_subagent_routes(arena, raw) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidNativeArgs,
+                };
+        }
+    }
+    if (obj.get("worktree")) |v| {
+        if (v != .bool) return error.InvalidNativeArgs;
+        opts.worktree = v.bool;
+    }
+    if (obj.get("group")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.group = v.string;
+    }
+    if (obj.get("rework_max")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) {
+            return error.InvalidNativeArgs;
+        }
+        opts.rework_max = @intCast(v.integer);
+    }
+    if (obj.get("turn_budget")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) {
+            return error.InvalidNativeArgs;
+        }
+        opts.turn_budget = @intCast(v.integer);
+    }
+    if (obj.get("review_scopes")) |v| {
+        if (v != .array) return error.InvalidNativeArgs;
+        if (v.array.items.len > 0) {
+            const scopes = try arena.alloc(workflow_native.ReviewScope, v.array.items.len);
+            for (v.array.items, scopes) |item, *slot| {
+                if (item != .string) return error.InvalidNativeArgs;
+                slot.* = workflow_native.ReviewScope.parse(item.string) orelse
+                    return error.InvalidNativeArgs;
+            }
+            opts.review_scopes = scopes;
+        }
+    }
+    if (obj.get("review_tip")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.review_tip = v.string;
+    }
+    if (obj.get("verifier_command")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.verifier_command = v.string;
+    }
+    if (obj.get("sub_questions")) |v| {
+        opts.sub_questions = try parse_string_list(arena, v);
+    }
+    if (obj.get("open_decisions")) |v| {
+        opts.open_decisions = try parse_string_list(arena, v);
+    }
+    if (obj.get("merge_tips")) |v| {
+        if (v != .array) return error.InvalidNativeArgs;
+        if (v.array.items.len > 0) {
+            const tips = try arena.alloc(workflow_native.MergeTip, v.array.items.len);
+            for (v.array.items, tips) |item, *slot| {
+                switch (item) {
+                    .string => |s| {
+                        if (s.len == 0) return error.InvalidNativeArgs;
+                        slot.* = .{ .head = s };
+                    },
+                    .object => |tip_obj| {
+                        const hv = tip_obj.get("head") orelse return error.InvalidNativeArgs;
+                        if (hv != .string or hv.string.len == 0) return error.InvalidNativeArgs;
+                        const bv = if (tip_obj.get("branch")) |b| blk: {
+                            if (b != .string) return error.InvalidNativeArgs;
+                            break :blk b.string;
+                        } else "";
+                        slot.* = .{ .branch = bv, .head = hv.string };
+                    },
+                    else => return error.InvalidNativeArgs,
+                }
+            }
+            opts.merge_tips = tips;
+        }
+    }
+    if (obj.get("publish_delegated")) |v| {
+        if (v != .bool) return error.InvalidNativeArgs;
+        opts.publish_delegated = v.bool;
+    }
+    if (obj.get("source_revision")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.source_revision = workflow_journal.SourceRevision.parse(v.string) catch
+            return error.InvalidNativeArgs;
+    }
+    if (obj.get("enqueued_commit")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        if (v.string.len > 0) opts.enqueued_commit = v.string;
+    }
+    if (obj.get("current_commit")) |v| {
+        if (v != .string) return error.InvalidNativeArgs;
+        opts.current_commit = v.string;
+    }
+    if (obj.get("now_ms")) |v| {
+        if (v != .integer) return error.InvalidNativeArgs;
+        opts.now_ms = v.integer;
+    }
+    return opts;
+}
+
 fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const gpa = scheduler.gpa;
     const exec_mode = scheduler.actor.get(index).exec_mode;
+    const native_wf = scheduler.actor.get(index).native_workflow;
     const owner = gpa.dupe(u8, scheduler.actor.get(index).id) catch return;
     defer gpa.free(owner);
     const parent = gpa.dupe(u8, scheduler.actor.get(index).parent) catch return;
@@ -3286,6 +3611,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     defer gpa.free(skills);
     const model = gpa.dupe(u8, scheduler.actor.get(index).model) catch return;
     defer gpa.free(model);
+    const run_task = gpa.dupe(u8, scheduler.actor.get(index).task) catch return;
+    defer gpa.free(run_task);
     const plan_id = scheduler.actor.get(index).plan;
 
     const Ctx = struct {
@@ -3298,6 +3625,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         skills: []const u8,
         model: []const u8,
         plan_id: i64,
+        is_native: bool = false,
+        pending_base_branch: []const u8 = "",
 
         const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
@@ -3329,7 +3658,17 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 }
                 return .{ .ok = true, .id = run.id };
             }
-            const owned = try run.clone(self.scheduler.gpa);
+            var owned = try run.clone(self.scheduler.gpa);
+            if (owned.worktree and self.pending_base_branch.len > 0) {
+                owned.set(
+                    self.scheduler.gpa,
+                    "worktree_base",
+                    self.pending_base_branch,
+                ) catch |err| {
+                    owned.deinit(self.scheduler.gpa);
+                    return err;
+                };
+            }
             _ = self.scheduler.start(owned) catch |err| switch (err) {
                 error.LimitRefused => return .{
                     .ok = false,
@@ -3444,14 +3783,94 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 },
                 .seed = 0,
             };
+            const child_args = try normalize_child_args(arena, spec, self.is_native);
+            self.pending_base_branch = spec.base_branch;
+            defer self.pending_base_branch = "";
             const res = try coord.start_child_json(
                 arena,
-                spec.args_json,
+                child_args,
                 spec.request_id,
                 stage_step,
             );
             if (res.failed) return .{ .refused = res.text };
             return .{ .ok = try arena.dupe(u8, spec.id) };
+        }
+
+        fn normalize_child_args(
+            arena: std.mem.Allocator,
+            spec: workflow_runtime.ChildSpec,
+            is_native: bool,
+        ) std.mem.Allocator.Error![]const u8 {
+            var obj: std.json.ObjectMap = .empty;
+            if (spec.args_json.len > 0) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    arena,
+                    spec.args_json,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => std.json.Value.null,
+                };
+                if (parsed == .object) obj = parsed.object;
+            }
+            if (spec.task.len > 0) {
+                const has_task = if (obj.get("task")) |v|
+                    v == .string and v.string.len > 0
+                else
+                    false;
+                if (!has_task) try obj.put(arena, "task", .{ .string = spec.task });
+            }
+            if (spec.handoff.len > 0) {
+                const current_task: []const u8 = if (obj.get("task")) |v| switch (v) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                const merged_task = if (current_task.len > 0)
+                    try std.fmt.allocPrint(
+                        arena,
+                        "{s}\n\nHandoff:\n{s}",
+                        .{ current_task, spec.handoff },
+                    )
+                else
+                    spec.handoff;
+                try obj.put(arena, "task", .{ .string = merged_task });
+            }
+            if (!obj.contains("kind")) {
+                try obj.put(arena, "kind", .{ .string = @tagName(spec.kind) });
+            }
+            if (spec.name.len > 0 and !obj.contains("name")) {
+                try obj.put(arena, "name", .{ .string = spec.name });
+            }
+            if (spec.model.len > 0) {
+                try obj.put(arena, "model", .{ .string = spec.model });
+            } else if (obj.get("model")) |v| {
+                if (v == .string and v.string.len == 0) _ = obj.swapRemove("model");
+            }
+            if (spec.effort) |eff| {
+                try obj.put(arena, "effort", .{ .string = @tagName(eff) });
+            } else if (obj.get("effort")) |v| {
+                if (v == .string and v.string.len == 0) _ = obj.swapRemove("effort");
+            }
+            if (!obj.contains("worktree")) {
+                try obj.put(arena, "worktree", .{ .bool = spec.worktree });
+            }
+            if (spec.group.len > 0 and !obj.contains("group")) {
+                try obj.put(arena, "group", .{ .string = spec.group });
+            } else if (obj.get("group")) |v| {
+                if (v == .string and v.string.len == 0) _ = obj.swapRemove("group");
+            }
+            if (obj.get("of")) |v| {
+                if (v == .string and v.string.len == 0) _ = obj.swapRemove("of");
+            }
+            if (is_native and !obj.contains("query") and !obj.contains("query_skip")) {
+                try obj.put(arena, "query_skip", .{ .string = "native workflow stage" });
+            }
+            return std.json.Stringify.valueAlloc(
+                arena,
+                std.json.Value{ .object = obj },
+                .{},
+            );
         }
 
         fn build_child_status(
@@ -3486,15 +3905,27 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 ) catch |e| return map_err(e);
             };
 
+            const stored_answer: []const u8 = if (self.scheduler.actor.find(r.id)) |ci|
+                (self.scheduler.answer_read(arena, ci) catch |e| return map_err(e)) orelse ""
+            else
+                (db_module.run_answer(self.scheduler.db, arena, r.id) catch |e|
+                    return map_err(e)) orelse "";
+            const result_copy = try arena.dupe(u8, r.result);
+
             return .{
                 .id = try arena.dupe(u8, r.id),
                 .state = r.state,
-                .result = try arena.dupe(u8, r.result),
+                .result = result_copy,
                 .@"error" = try arena.dupe(u8, r.@"error"),
                 .status = r.report,
                 .branch = try arena.dupe(u8, branch_src),
                 .head = try arena.dupe(u8, head_src),
                 .verdict = verdict,
+                .end_cause = r.cause,
+                .answer = if (stored_answer.len > 0) stored_answer else result_copy,
+                .drift = r.drift,
+                .drift_level = r.drift_level,
+                .turn_count = r.turns,
             };
         }
 
@@ -3631,6 +4062,392 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.scheduler.resolve_workflow_revision(arena, self.cwd);
         }
+
+        fn resume_child(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            spec: workflow_native.ResumeSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.scheduler.resume_workflow_child(self.owner, arena, spec);
+        }
+
+        fn send_steer(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            steer: workflow_native.SteerMessage,
+        ) workflow_runtime.CallbackError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const recipient = switch (steer.recipient) {
+                .subagent => steer.target_run,
+                .parent => if (steer.target_run.len > 0) steer.target_run else self.parent,
+            };
+            if (recipient.len == 0) return;
+            const now = self.scheduler.clock.wall_ms();
+            _ = db_module.mail_send(self.scheduler.db, .{
+                .event_kind = .steer,
+                .priority = .interrupt,
+                .sender = self.owner,
+                .recipient = recipient,
+                .urgent = true,
+                .text = steer.text,
+            }, now) catch |e| return map_err(e);
+            if (self.scheduler.options.ring) |r| r.ring(recipient);
+            if (self.scheduler.actor.find(recipient)) |ci| {
+                self.scheduler.send(.{ .mail = .{
+                    .run = ci,
+                    .sender = self.owner,
+                } }) catch |e| return map_err(e);
+            }
+        }
+
+        fn cancel_child(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            id: []const u8,
+            reason: []const u8,
+        ) workflow_runtime.CallbackError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const idx = (self.scheduler.find_or_adopt(id) catch |e|
+                return map_err(e)) orelse return;
+            const child = self.scheduler.actor.get(idx);
+            if (!std.mem.eql(u8, child.parent, self.owner)) return;
+            if (!child.state.live()) return;
+            const why = if (reason.len > 0) reason else "cancelled by workflow";
+            self.scheduler.send(.{ .cancel = .{ .run = idx, .reason = why } }) catch |e|
+                return map_err(e);
+        }
+
+        fn child_work_dir(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            child_id: []const u8,
+        ) workflow_runtime.CallbackError![]const u8 {
+            if (child_id.len > 0) {
+                if (self.scheduler.actor.find(child_id)) |ci| {
+                    const r = self.scheduler.actor.get(ci);
+                    if (r.wt_path.len > 0) return arena.dupe(u8, r.wt_path);
+                    if (r.cwd.len > 0) return arena.dupe(u8, r.cwd);
+                }
+                const persisted = db_module.run_get(
+                    self.scheduler.db,
+                    self.scheduler.gpa,
+                    child_id,
+                ) catch |e| return map_err(e);
+                if (persisted) |found| {
+                    var r = found;
+                    defer r.deinit(self.scheduler.gpa);
+                    if (r.wt_path.len > 0) return arena.dupe(u8, r.wt_path);
+                    if (r.cwd.len > 0) return arena.dupe(u8, r.cwd);
+                }
+            }
+            return arena.dupe(u8, self.cwd);
+        }
+
+        fn child_isolated_worktree(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            child_id: []const u8,
+        ) workflow_runtime.CallbackError!?[]const u8 {
+            if (child_id.len == 0) return null;
+            if (self.scheduler.actor.find(child_id)) |ci| {
+                const r = self.scheduler.actor.get(ci);
+                if (!r.worktree or r.wt_path.len == 0) return null;
+                return try arena.dupe(u8, r.wt_path);
+            }
+            const persisted = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                child_id,
+            ) catch |e| return map_err(e);
+            if (persisted) |found| {
+                var r = found;
+                defer r.deinit(self.scheduler.gpa);
+                if (!r.worktree or r.wt_path.len == 0) return null;
+                return try arena.dupe(u8, r.wt_path);
+            }
+            return null;
+        }
+
+        fn inspect_tree(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError!workflow_native.TreeState {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.inspect_tree) |f| return f(hooks.ctx, arena, target);
+            }
+            const dir = try self.child_work_dir(arena, target.child_id);
+            if (dir.len > 0) {
+                const io = self.scheduler.options.io orelse
+                    std.Io.Threaded.global_single_threaded.io();
+                if (try git_facts.read(arena, io, dir)) |facts| {
+                    return .{
+                        .branch = if (facts.branch.len > 0)
+                            facts.branch
+                        else if (target.branch.len > 0)
+                            target.branch
+                        else
+                            "detached",
+                        .dirty = (facts.dirty orelse 0) > 0,
+                    };
+                }
+            }
+            return .{
+                .branch = if (target.branch.len > 0) target.branch else "detached",
+                .dirty = false,
+            };
+        }
+
+        fn run_check(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError!workflow_native.CheckResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.run_check) |f| return f(hooks.ctx, arena, target);
+            }
+            return .missing_config;
+        }
+
+        fn commit_wip(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError!workflow_native.WipCommitResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.commit_wip) |f| return f(hooks.ctx, arena, target);
+            }
+            const dir = (try self.child_isolated_worktree(arena, target.child_id)) orelse
+                return .{ .failed = "WIP commit requires an isolated child worktree" };
+            const io = self.scheduler.options.io orelse
+                std.Io.Threaded.global_single_threaded.io();
+            const facts = (try git_facts.read(arena, io, dir)) orelse
+                return .{ .failed = "not a git checkout" };
+            const branch = if (facts.branch.len > 0) facts.branch else target.branch;
+            if (workflow_native.is_main_branch(branch)) {
+                return .{ .failed = "WIP commit refused on main branch" };
+            }
+            if ((facts.dirty orelse 0) == 0) {
+                return .{ .clean = .{ .branch = branch, .head = facts.head } };
+            }
+            _ = (try git_exec.git(arena, io, dir, &.{ "add", "-A" })) orelse
+                return .{ .failed = "git add -A failed" };
+            _ = (try git_exec.git(
+                arena,
+                io,
+                dir,
+                &.{ "commit", "-m", "wip: checkpoint before route fallback" },
+            )) orelse return .{ .failed = "git commit failed" };
+            const after = (try git_facts.read(arena, io, dir)) orelse
+                return .{ .failed = "git status after commit failed" };
+            return .{ .committed = .{
+                .branch = if (after.branch.len > 0) after.branch else branch,
+                .head = after.head,
+            } };
+        }
+
+        fn check_red_green(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError!workflow_native.RedGreenProof {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.check_red_green) |f| return f(hooks.ctx, arena, target);
+            }
+            var report_json: []const u8 = "";
+            if (target.child_id.len > 0) {
+                if (self.scheduler.actor.find(target.child_id)) |ci| {
+                    report_json = try arena.dupe(
+                        u8,
+                        self.scheduler.actor.get(ci).report_red_green,
+                    );
+                } else if (db_module.run_get(
+                    self.scheduler.db,
+                    self.scheduler.gpa,
+                    target.child_id,
+                ) catch |e| return map_err(e)) |found| {
+                    var r = found;
+                    defer r.deinit(self.scheduler.gpa);
+                    report_json = try arena.dupe(u8, r.report_red_green);
+                }
+            }
+            if (report_json.len == 0) return .{};
+            const parsed = std.json.parseFromSliceLeaky(
+                red_green.Report,
+                arena,
+                report_json,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{},
+            };
+            return .{
+                .evidence = parsed.evidence,
+                .not_checked_reason = if (parsed.evidence.len == 0) parsed.line else "",
+            };
+        }
+
+        fn classify_risk(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError!workflow_native.RiskClassification {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.classify_risk) |f| return f(hooks.ctx, arena, target);
+            }
+            return .{};
+        }
+
+        fn run_verifier(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            req: workflow_native.VerifierRequest,
+        ) workflow_runtime.CallbackError!workflow_native.VerifierResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.run_verifier.?(hooks.ctx, arena, req);
+        }
+
+        fn collect_open_decisions(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CheckTarget,
+        ) workflow_runtime.CallbackError![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.collect_open_decisions.?(hooks.ctx, arena, target);
+        }
+
+        fn merge_tips(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            req: workflow_native.MergeRequest,
+        ) workflow_runtime.CallbackError!workflow_native.MergeResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.merge_tips.?(hooks.ctx, arena, req);
+        }
+
+        fn run_fast_checks(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            target: workflow_native.CandidateTarget,
+        ) workflow_runtime.CallbackError!workflow_native.CheckResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.run_fast_checks.?(hooks.ctx, arena, target);
+        }
+
+        fn send_approval(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            req: workflow_native.ApprovalRequest,
+        ) workflow_runtime.CallbackError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.send_approval.?(hooks.ctx, arena, req);
+        }
+
+        fn lookup_approval(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call_id: i64,
+        ) workflow_runtime.CallbackError!?workflow_native.ApprovalReply {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.lookup_approval.?(hooks.ctx, arena, call_id);
+        }
+
+        fn update_main(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            update: workflow_native.RefUpdate,
+        ) workflow_runtime.CallbackError!workflow_native.RefUpdateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.update_main.?(hooks.ctx, arena, update);
+        }
+
+        fn run_gate(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            sha: []const u8,
+        ) workflow_runtime.CallbackError!workflow_native.GateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.run_gate.?(hooks.ctx, arena, sha);
+        }
+
+        fn write_green_tag(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            sha: []const u8,
+        ) workflow_runtime.CallbackError!workflow_native.TagResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hooks = self.scheduler.options.native_hooks orelse unreachable;
+            return hooks.write_green_tag.?(hooks.ctx, arena, sha);
+        }
+
+        fn native_callbacks(self: *@This()) workflow_native.NativeCallbacks {
+            const hooks = self.scheduler.options.native_hooks;
+            return .{
+                .ctx = self,
+                .start_child = start_child,
+                .lookup_child = lookup_child,
+                .inspect_tree = inspect_tree,
+                .run_check = run_check,
+                .commit_wip = commit_wip,
+                .resume_child = resume_child,
+                .send_steer = send_steer,
+                .check_red_green = check_red_green,
+                .classify_risk = classify_risk,
+                .cancel_child = cancel_child,
+                .run_verifier = if (hooks != null and hooks.?.run_verifier != null)
+                    run_verifier
+                else
+                    null,
+                .collect_open_decisions = if (hooks != null and
+                    hooks.?.collect_open_decisions != null)
+                    collect_open_decisions
+                else
+                    null,
+                .merge_tips = if (hooks != null and hooks.?.merge_tips != null)
+                    merge_tips
+                else
+                    null,
+                .run_fast_checks = if (hooks != null and hooks.?.run_fast_checks != null)
+                    run_fast_checks
+                else
+                    null,
+                .send_approval = if (hooks != null and hooks.?.send_approval != null)
+                    send_approval
+                else
+                    null,
+                .lookup_approval = if (hooks != null and hooks.?.lookup_approval != null)
+                    lookup_approval
+                else
+                    null,
+                .update_main = if (hooks != null and hooks.?.update_main != null)
+                    update_main
+                else
+                    null,
+                .run_gate = if (hooks != null and hooks.?.run_gate != null)
+                    run_gate
+                else
+                    null,
+                .write_green_tag = if (hooks != null and hooks.?.write_green_tag != null)
+                    write_green_tag
+                else
+                    null,
+                .current_revision = current_revision,
+            };
+        }
     };
 
     const verb_cleanup = struct {
@@ -3739,6 +4556,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .skills = skills,
         .model = model,
         .plan_id = plan_id,
+        .is_native = native_wf != null,
     };
     var meta_arena: std.heap.ArenaAllocator = .init(gpa);
     defer meta_arena.deinit();
@@ -3768,7 +4586,25 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .ctx = &ctx,
         },
     };
-    var outcome = workflow_runtime.replay(gpa, .{
+    var outcome = (if (native_wf) |nw| native_blk: {
+        const native_opts = decode_native_options(
+            meta_arena.allocator(),
+            scheduler.db,
+            owner,
+            parent,
+            nw,
+            run_task,
+            model,
+            args_json,
+            meta,
+            scheduler.clock.wall_ms(),
+            ctx.native_callbacks(),
+        ) catch |err| break :native_blk @as(
+            (error{ OutOfMemory, InvalidNativeArgs })!workflow_runtime.Result,
+            err,
+        );
+        break :native_blk workflow_native.replay(gpa, native_opts);
+    } else workflow_runtime.replay(gpa, .{
         .db = scheduler.db,
         .owner = owner,
         .code = code,
@@ -3789,7 +4625,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .exec_mode = runtime_exec_mode(exec_mode),
         .source_revision = if (meta) |m| m.source_revision else .latest,
         .enqueued_commit = if (meta) |m| m.enqueued_commit else "",
-    }) catch |err| {
+    })) catch |err| {
         var buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
@@ -3874,6 +4710,18 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
         std.log.warn("subagents: workflow turn_ended for {s} failed: {t}", .{ owner, err });
     };
+    if (native_wf != null and outcome == .wait and outcome.wait.kind == .children) {
+        const wf = scheduler.actor.get(index);
+        if (wf.state == .sleeping and wf.wait_kind == .children) {
+            wf.wait_any_child = true;
+            scheduler.persist(index) catch |err| {
+                std.log.warn(
+                    "subagents: workflow wait_any_child persist for {s} failed: {t}",
+                    .{ owner, err },
+                );
+            };
+        }
+    }
 }
 
 fn fail_inline_stage(
@@ -4018,6 +4866,7 @@ pub fn dry_run_workflow(
     args_json: []const u8,
     exec_mode: run_module.ExecMode,
 ) Error!?[]const u8 {
+    if (code.len == 0) return null;
     const gpa = scheduler.gpa;
     var ctx: DryReplayContext = .{ .scheduler = scheduler, .owner = owner };
     const verbs = [_]workflow_runtime.VerbHandler{
@@ -4057,6 +4906,53 @@ pub fn dry_run_workflow(
     };
 }
 
+/// Resumes one child run on behalf of a native workflow rework step.
+/// Refuses empty messages, deleted runs, cleanup-reserved/held runs, and any resume that
+/// leaves the child non-live so rework cannot read stale terminal status from the prior turn.
+pub fn resume_workflow_child(
+    scheduler: *Scheduler,
+    owner: []const u8,
+    arena: std.mem.Allocator,
+    spec: workflow_native.ResumeSpec,
+) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+    if (spec.message.len == 0) {
+        return .{ .refused = "resume requires a non-empty message" };
+    }
+    const idx = (scheduler.find_for_resume(spec.id) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed) orelse
+        return .{ .refused = "no such child run" };
+    const child = scheduler.actor.get(idx);
+    if (!std.mem.eql(u8, child.parent, owner)) {
+        return .{ .refused = "run id belongs to another parent" };
+    }
+    if (child.cleanup == .deleted) {
+        return .{ .refused = "child run was deleted and cannot be resumed" };
+    }
+    if (scheduler.resume_waits(idx)) {
+        return .{ .refused = CLEANUP_BUSY };
+    }
+    if (scheduler.options.cleaner) |cleaner| {
+        if (cleaner.reserves(idx)) {
+            return .{ .refused = CLEANUP_BUSY };
+        }
+    }
+    scheduler.send(.{ .@"resume" = .{
+        .run = idx,
+        .text = spec.message,
+    } }) catch |e| switch (e) {
+        error.CleanupBusy => return .{ .refused = CLEANUP_BUSY },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Failed,
+    };
+    if (scheduler.resume_waits(idx)) {
+        return .{ .refused = CLEANUP_BUSY };
+    }
+    if (!scheduler.actor.get(idx).state.live()) {
+        return .{ .refused = "child run did not resume" };
+    }
+    return .{ .ok = try arena.dupe(u8, spec.id) };
+}
+
 /// What a patch of a workflow's code did.
 pub const Patch = union(enum) {
     /// The new code is saved and the run resumed.
@@ -4083,6 +4979,11 @@ pub fn patch_workflow(
 ) Error!Patch {
     const gpa = scheduler.gpa;
     const run = scheduler.actor.get(index);
+    if (run.native_workflow != null) {
+        return .{
+            .refused = "workflow.patch: native workflows are built-in Zig and cannot be patched",
+        };
+    }
     const owner = try gpa.dupe(u8, run.id);
     defer gpa.free(owner);
     const args_json = try gpa.dupe(u8, run.workflow_args);
