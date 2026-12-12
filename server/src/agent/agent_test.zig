@@ -10399,6 +10399,7 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
             "first_delta_ms",
             "stream_ms",
             "post_ms",
+            "script_ms",
             "after_ms",
             "tool_ms",
             "ymir_ms",
@@ -10418,6 +10419,8 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
         try testing.expect(call.get("ttfb_ms").?.float >= 0);
         try testing.expectEqual(@as(i64, 0), call.get("cacheWhyBytes").?.integer);
     }
+    try testing.expectEqual(@as(f64, 0), stats[0].get("script_ms").?.float);
+    try testing.expectEqual(@as(f64, 0), stats[1].get("script_ms").?.float);
     // The first call of a run has no previous call: no after, tool or emit-after time.
     try testing.expectEqual(@as(f64, -1), stats[0].get("after_ms").?.float);
     try testing.expectEqual(@as(f64, -1), stats[0].get("tool_ms").?.float);
@@ -10539,6 +10542,54 @@ fn wait_agent_clock(context: ?*anyopaque, ms: u32) void {
     testing.io.sleep(.fromMilliseconds(RETRY_REAL_WAIT_MS), .awake) catch |err| switch (err) {
         error.Canceled => {},
     };
+}
+
+test "agent core: streamed codemode call_stats reports script_ms from settle_stream join" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const replies = try proof_frames(arena, .responses);
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    var clock: @import("../clock.zig").SystemClock = .init(testing.io);
+    h.native.clock = clock.clock();
+    h.native.config.run_stats = try arena.print(
+        ".zig-cache/tmp/{s}/run_stats.jsonl",
+        .{tmp.sub_path},
+    );
+    var proof: StreamProof = .{ .wait_ms = 50 };
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.all);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(@as(usize, 3), stats.len);
+    const first = stats[0];
+    try testing.expectEqualStrings("call_stats", first.get("type").?.string);
+    const script_ms = first.get("script_ms").?.float;
+    const post_ms = first.get("post_ms").?.float;
+    try testing.expect(script_ms > 0);
+    try testing.expect(post_ms >= script_ms);
+    const second = stats[1];
+    try testing.expectEqualStrings("call_stats", second.get("type").?.string);
+    try testing.expectEqual(@as(f64, 0), second.get("script_ms").?.float);
 }
 
 test "agent core: bench telemetry: a call_stats line per attempt; the wait is in the next line" {

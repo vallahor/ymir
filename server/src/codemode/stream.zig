@@ -884,23 +884,118 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     stream.changed.broadcast(io);
 }
 
-/// The script names `params` as a whole name (a string that holds it counts too): its run needs
+/// The script names `params` as a Lua identifier outside strings and comments: its run needs
 /// the call's `params`, which come after the code.
 pub fn names_params(code: []const u8) bool {
-    const word = "params";
-    var from: usize = 0;
-    while (std.mem.findPos(u8, code, from, word)) |at| {
-        const end = at + word.len;
-        const starts = at == 0 or !is_name_byte(code[at - 1]);
-        const ends = end == code.len or !is_name_byte(code[end]);
-        if (starts and ends) return true;
-        from = end;
+    var i: usize = 0;
+    // Each step advances `i` by at least one byte.
+    while (i < code.len) {
+        const byte = code[i];
+        switch (byte) {
+            '\'', '"' => i = skip_short_string(code, i, byte),
+            '-' => {
+                if (i + 1 < code.len and code[i + 1] == '-') {
+                    i = skip_comment(code, i + 2);
+                } else {
+                    i += 1;
+                }
+            },
+            '[' => {
+                if (long_bracket_level(code, i)) |level| {
+                    i = skip_long_bracket(code, i + level + 2, level);
+                } else {
+                    i += 1;
+                }
+            },
+            else => {
+                if (is_ident_start(byte)) {
+                    const start = i;
+                    i += 1;
+                    while (i < code.len and is_name_byte(code[i])) : (i += 1) {}
+                    if (std.mem.eql(u8, code[start..i], "params")) return true;
+                } else if (std.ascii.isDigit(byte)) {
+                    i += 1;
+                    while (i < code.len and is_name_byte(code[i])) : (i += 1) {}
+                } else {
+                    i += 1;
+                }
+            },
+        }
     }
     return false;
 }
 
+fn is_ident_start(byte: u8) bool {
+    return std.ascii.isAlphabetic(byte) or byte == '_';
+}
+
 fn is_name_byte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+fn skip_short_string(code: []const u8, start: usize, quote: u8) usize {
+    var i = start + 1;
+    while (i < code.len) {
+        const byte = code[i];
+        if (byte == quote) return i + 1;
+        if (byte == '\\') {
+            i += 1;
+            if (i < code.len) {
+                const esc = code[i];
+                if ((esc == '\r' or esc == '\n') and i + 1 < code.len and
+                    (code[i + 1] == '\r' or code[i + 1] == '\n') and code[i + 1] != esc)
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (byte == '\n' or byte == '\r') return i;
+        i += 1;
+    }
+    return code.len;
+}
+
+fn skip_comment(code: []const u8, start: usize) usize {
+    if (start < code.len and code[start] == '[') {
+        if (long_bracket_level(code, start)) |level| {
+            return skip_long_bracket(code, start + level + 2, level);
+        }
+    }
+    var i = start;
+    while (i < code.len and code[i] != '\n' and code[i] != '\r') : (i += 1) {}
+    return i;
+}
+
+/// Number of `=` in a Lua long bracket `[=*[` starting at `at`; null if not a long bracket.
+fn long_bracket_level(code: []const u8, at: usize) ?usize {
+    assert(at < code.len and code[at] == '[');
+    var i = at + 1;
+    while (i < code.len and code[i] == '=') : (i += 1) {}
+    if (i < code.len and code[i] == '[') return i - at - 1;
+    return null;
+}
+
+fn skip_long_bracket(code: []const u8, start: usize, level: usize) usize {
+    var i = start;
+    while (i < code.len) {
+        if (code[i] != ']') {
+            i += 1;
+            continue;
+        }
+        var j = i + 1;
+        while (j < code.len and code[j] == '=') : (j += 1) {}
+        if (j < code.len and code[j] == ']') {
+            if (j - i - 1 == level) return j + 1;
+            // The trailing `]` may itself open the real closing bracket (e.g. `]]=]`).
+            i = j;
+        } else {
+            i = j;
+        }
+    }
+    return code.len;
 }
 
 /// Starts literal reads up to the latest complete line, if this delta added one.
@@ -1241,5 +1336,39 @@ fn expect_prefetch_sites(parser: *Parser, source: []const u8, want: []const []co
         var buffer: [256]u8 = undefined;
         const got = try std.mem.print(&buffer, "{t} {s}", .{ site.tool, site.args });
         try testing.expectEqualStrings(expected, got);
+    }
+}
+
+test "codemode stream: names_params ignores strings and comments and catches real identifiers" {
+    for ([_][]const u8{
+        "local s = \"params\"",
+        "local s = 'params'",
+        "local s = \"escaped \\\"params\\\" quote\"",
+        "local s = \"line\\\nparams\"",
+        "local s = [[params]]",
+        "local s = [=[a ]] params]=]",
+        "local s = [==[json-rpc \"params\" payload]==]\ntests{}\n",
+        "local s = [=[unclosed params",
+        "-- params\nlocal x = 1",
+        "--[[ multi\nparams\nline ]] local x = 1",
+        "--[=[ nested ]] params ]=] local x = 1",
+        "--[= short comment params\nlocal x = 1",
+        "local my_params = params1 + 0params",
+    }) |source| {
+        errdefer std.debug.print("unexpected params hit: {s}\n", .{source});
+        try testing.expect(!names_params(source));
+    }
+    for ([_][]const u8{
+        "return params",
+        "local x = params.a",
+        "local s = \"a\\\\\" .. params",
+        "local s = [=[a ]]=] .. params.x",
+        "-- comment\nlocal x = params",
+        "--[[ comment ]] return params.k",
+        "--[=\nreturn params",
+        "local s = \"unclosed\nreturn params",
+    }) |source| {
+        errdefer std.debug.print("missed real params: {s}\n", .{source});
+        try testing.expect(names_params(source));
     }
 }

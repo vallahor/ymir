@@ -2923,7 +2923,9 @@ fn request_answer(
                 var script_calls: ScriptCalls = .{ .native = native, .parent = streamed.id };
                 streamed.observer = script_calls.observer();
                 native.stream_shown = false;
+                const settle_start_ns = native.clock.monotonic_ns();
                 _ = native.tools.settle_stream(arena, streamed, &native.stop, true);
+                call.script_ns += native.clock.monotonic_ns() -| settle_start_ns;
             }
         },
     }
@@ -5547,7 +5549,11 @@ const Collect = struct {
         collect.early = false;
         const native = collect.native;
         const call = collect.stream_call("{}");
+        const settle_start_ns = native.clock.monotonic_ns();
         const result = native.tools.settle_stream(collect.arena, call, &native.stop, false);
+        if (collect.lines) |lines| {
+            lines.call.script_ns += native.clock.monotonic_ns() -| settle_start_ns;
+        }
         native.hooks.vtable.after_writes(native.hooks.context, &.{call});
         return result;
     }
