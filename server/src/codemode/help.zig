@@ -391,13 +391,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "under the list policy; raises where statvfs is not available." },
     .{ "params", "params: the codemode call's optional \"params\" JSON value (object, array " ++
         "or scalar), decoded to Lua before the code runs; nil without one." },
-    .{ "edit", "edit{path:string, old:string, new:string, near?:integer, dry?:boolean} | " ++
-        "edit{path:string, edits:{{old:string, new:string, near?:integer}, ...}, " ++
-        "dry?:boolean} | edit{glob|paths|qid, find:string, with:string, regex?:boolean, " ++
+    .{ "edit", "edit{path:string, lines:{a,b}, replace:string, dry?:boolean} | " ++
+        "edit{path:string, line:integer, before|after|replace:string, dry?:boolean} | " ++
+        "edit{path:string, edits:{{lines:{a,b}, replace:string} | " ++
+        "{line:integer, before|after|replace:string}, ...}, dry?:boolean} | " ++
+        "edit{glob|paths|qid, find:string, with:string, regex?:boolean, " ++
         "kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
         "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, expect?:integer, " ++
         "dry?:boolean} -> {ok, files_changed, edits_applied, changed_paths, mode, text}. " ++
-        "Atomic per call; old must match once (add context or near=LINE)." },
+        "Atomic per call; positional edits use inclusive line numbers from read{}." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
         "regex?:boolean, limit?:integer, context?:integer, kind?:string} -> " ++
         "{rows, paths, groups?, qid, text}. Omit pattern to list files. Pipes directly via " ++
@@ -497,8 +499,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "edit", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "path", "old", "new", "near", "dry" },
-            .required = &.{ "path", "old", "new" },
+            .fields = &.{ "path", "lines", "replace", "before", "after", "dry" },
+            .required = &.{ "path", "lines" },
+        },
+        .{
+            .fields = &.{ "path", "line", "before", "after", "replace", "dry" },
+            .required = &.{ "path", "line" },
         },
         .{
             .fields = &.{ "path", "edits", "dry" },

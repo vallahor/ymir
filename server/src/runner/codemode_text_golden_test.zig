@@ -1294,17 +1294,20 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
     var code = try std.mem.replaceOwned(u8, arena, example, "src/a.c", "src/a.fixture");
     code = try std.mem.replaceOwned(u8, arena, code, "claim{paths={p}}; ", "");
     code = try std.mem.replaceOwned(u8, arena, code, "<test>", "printf tested > tested");
-    // The example ends the chunk on a failed check: it runs in a function, then the disk shows.
+    // The example ends the chunk on a failed check: read first so lines 1-50 are shown, then run.
     const script = try arena.print(
+        \\read{{path="src/a.fixture"}};
         \\(function() {s} end)()
         \\text(read{{path="src/a.fixture", whole=true}}.content)
         \\text("tested=" .. tostring((pcall(read, {{path="tested", whole=true}}))))
     , .{code});
+    var fixture_body: std.ArrayList(u8) = .empty;
+    for (1..51) |ln| try fixture_body.print(arena, "line {d}\n", .{ln});
     for ([_]bool{ true, false }) |pass| {
         var tree: std.json.ObjectMap = .empty;
         try tree.put(arena, ".ymir/checks.json", .{ .string = "{checks:[{id:'fixture-check'," ++
             " include:['*.fixture'], run:['cat','check-result'], per:'root'}]}" });
-        try tree.put(arena, "src/a.fixture", .{ .string = "a = 1\n" });
+        try tree.put(arena, "src/a.fixture", .{ .string = fixture_body.items });
         try tree.put(arena, "check-result", .{
             .string = if (pass) "" else "src/a.fixture:1:1: error: fixture failure\n",
         });
@@ -1314,7 +1317,8 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
         try testing.expect(std.mem.find(u8, got.text, "fixture-check") != null);
         try testing.expectEqual(!pass, std.mem.find(u8, got.text, "fixture failure") != null);
         // A failed check does not roll back the edit, and it skips the test command.
-        try testing.expect(std.mem.find(u8, got.text, "a = 3\n") != null);
+        try testing.expect(std.mem.find(u8, got.text, "line 9\n...\nline 31\n") != null);
+        try testing.expect(std.mem.find(u8, got.text, "line 50\n...\n") != null);
         const tested = if (pass) "tested=true" else "tested=false";
         try testing.expect(std.mem.find(u8, got.text, tested) != null);
         // Reading items from check's first value: both correction clauses, no older advice.

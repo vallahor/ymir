@@ -67,12 +67,12 @@ const HEAD_FAILURES =
     "is not complete JSON; never repeat effects to recover output.\n\n" ++
     "Workflow: query{} / grep{} -> read{} -> edit{} -> check{}.\n" ++
     "  Files: read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
-    "tail?, region?, " ++
-    "symbol?, outline?, paths?, qid?}; edit{path, old, new} or edit{path, edits} and " ++
+    "tail?, region?, symbol?, outline?, paths?, qid?}; " ++
+    "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...} | " ++
+    "edit{path, edits={{lines={a,b}, replace=...}, {line=N, before|after=...}}} and " ++
     "multi-file edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
-    "write{path, content|append}. old must match once; include enough exact surrounding " ++
-    "context. " ++
-    "edits={{old,new},...} validates ordered edits before writing that file.\n" ++
+    "write{path, content|append}. Positional edits use inclusive line numbers from read{}; " ++
+    "edits validates ordered edits before writing that file.\n" ++
     "  Query: query{from=..., path?, where?, select?, agg?, group?, order?, limit?, format?} " ++
     "-> {rows,count,more,qid,text}. Tables: Repo/AST (files, symbols, calls, strings, " ++
     "comments, imports, refs, headings, code_blocks, links, pairs, ast), Files (json, " ++
@@ -119,6 +119,8 @@ const HEAD_SEARCH =
     "built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
     "continue{run=\"rN\"} resumes paused wait scripts with locals intact.\n\n" ++
     "Combos:\n" ++
+    "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+    "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})\n" ++
     "Pipeline (symbols->callers->git_churn): local s=query{from=\"symbols\",path=\"src\"," ++
     "where={name=\"send\"}}; local c=query{from=s.qid,to=\"callers\",callee=\"send\"}; " ++
     "text(query{from=c.qid,to=\"git_churn\",window=50})\n" ++
@@ -128,10 +130,10 @@ const HEAD_SEARCH =
     "where={key=\"port\"}})\n" ++
     "Explore+edit+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; " ++
     "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); claim{paths={p}}; " ++
-    "edit{path=p,old=...,new=...}; local ok,r=check{paths={p}}; text(r)\n" ++
+    "edit{path=p,lines={a,b},replace=\"...\"}; local ok,r=check{paths={p}}; text(r)\n" ++
     "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; " ++
-    "edit{path=p,edits={{old=\"a = 1\",new=\"a = 2\"}," ++
-    "{old=\"a = 2\",new=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); " ++
+    "edit{path=p,edits={{lines={10,30},replace=\"...\"}," ++
+    "{line=50,after=\"...\"}}}; local ok,report=check{paths={p}}; text(report); " ++
     "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
     "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
     "text(pick(r,{\"path\",\"line\"}))\n" ++
@@ -293,7 +295,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             &out,
             arena,
             HEAD_FAILURES,
-            "old must match once; include enough exact surrounding context.",
+            "Positional edits use inclusive line numbers from read{};",
             "Build old from the exact file bytes (including tabs and spaces), " ++
                 "with enough unchanged context to match once.",
         );
@@ -457,7 +459,7 @@ test "reference: codemode payload failure contract" {
         "check/tests/headless can return diagnostics/test failures without " ++
             "raising: inspect results before dependent actions",
         "check returns ok, report, items: emit report, not only ok",
-        "old must match once; include enough exact surrounding context.",
+        "Positional edits use inclusive line numbers from read{};",
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
         "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
@@ -489,8 +491,7 @@ test "reference: codemode payload failure contract" {
         "issue{} / issue.<verb>{}",
         "text containing ]=] needs [==[...]==]",
         "text(pick(r,{\"path\",\"line\"}))",
-        "edits={{old,new},...} validates ordered edits before writing " ++
-            "that file",
+        "edits validates ordered edits before writing that file",
         "dry=true",
         "expect=N justified by scope, not copied from total",
         "\nHelpers (",
@@ -735,4 +736,30 @@ test "codemode description: inline interpreter clause, accept field, and catalog
         try testing.expect(std.mem.find(u8, text, "done{status=") != null);
         try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
     }
+}
+
+test "codemode description: Combos read example shows several files and ranges in one call" {
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_SEARCH,
+        "Read files & ranges: text(read{path=\"src/a.c\"}); " ++
+            "text(read{path=\"src/b.c\",lines={{10,40},{90,120}}})",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_FAILURES,
+        "edit{path, lines={a,b}, replace=...} | edit{path, line=N, before|after=...}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, HEAD_FAILURES, "edit{path, old") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_SEARCH,
+        "edit{path=p,lines={a,b},replace=\"...\"}",
+    ) != null);
+    try testing.expect(std.mem.find(u8, HEAD_SEARCH, "old=...,new=...") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_SEARCH,
+        "edit{path=p,edits={{lines={10,30},replace=\"...\"},{line=50,after=\"...\"}}}",
+    ) != null);
 }

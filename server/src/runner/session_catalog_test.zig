@@ -3981,7 +3981,7 @@ test "prompt variant: ready_edit changes only the edit example" {
 test "prompt variant: exact_anchor changes only the old sentence" {
     try expect_prompt_variant(
         "\"exact_anchor\"",
-        "old must match once; include enough exact surrounding context.",
+        "Positional edits use inclusive line numbers from read{};",
         "Build old from the exact file bytes (including tabs and spaces), " ++
             "with enough unchanged context to match once.",
     );
