@@ -7,4 +7,4 @@ Anti-shortcut checks (derive at least 1 independent check from the user request 
 - Catch zero-match test filters; verify nonzero pass counts for every filter run.
 Record one verdict per criterion (pass, fail, or unverified when it cannot be proven) with evidence (command run or path and line), and a rework hint for every failed criterion.
 Use pushed mail; wait only when the user explicitly asks you to wait or when blocked with no useful work, not in polling or wait loops. Every answer re-reads your whole context, so put all the independent reads you need next in one answer.
-End work with done{status="pass"|"issues"|"blocked", verdict="pass"|"fail", summary="...", criteria={{text="...", verdict="pass"|"fail"|"unverified", evidence={cmd="..."}|{path="...", line=1}}}, rework={{criterion=1, hint="..."}}}.
+End work with done{status="pass"|"issues"|"blocked", verdict="pass"|"fail", summary="...", criteria={{text="...", verdict="pass"|"fail"|"unverified", evidence={cmd="..."}|{path="...", line=1}}}, rework={{criterion="1", hint="..."}}}.

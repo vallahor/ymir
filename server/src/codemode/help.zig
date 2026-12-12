@@ -139,7 +139,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "notes?:{text:string, owner:string}[], " ++
         "criteria?:{text:string, verdict:\"pass\"|\"fail\"|\"unverified\", " ++
         "evidence?:{cmd:string, exit?:integer, log?:string}|{path:string, line:integer}}[], " ++
-        "rework?:{criterion:integer|string, hint:string}[], doing?:string, " ++
+        "rework?:{criterion:string, hint:string}[], doing?:string, " ++
         "done_since?:{item:string, evidence:string}[], next?:string[], cursor?:string} -> " ++
         "{status:string, summary:string, summary_cut?:boolean, checks:{cmd, exit, origin}[], " ++
         "issues:string[], not_checked:string[], sha:string, branch:string, base:string, " ++
@@ -769,7 +769,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "{text:string, verdict:\"pass\"|\"fail\"|\"unverified\", " ++
                     "evidence?:{cmd:string, exit?:integer, log?:string}|" ++
                     "{path:string, line:integer}}[]",
-                "{criterion:integer|string, hint:string}[]",
+                "{criterion:string, hint:string}[]",
                 "string",
                 "{item:string, evidence:string}[]",
                 "string[]",

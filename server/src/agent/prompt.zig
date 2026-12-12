@@ -874,7 +874,7 @@ test "orch-verbs eval: eval role prompt text is pinned" {
         "context, so put all the independent reads you need next in one answer.\n" ++
         "End work with done{status=\"pass\"|\"issues\"|\"blocked\", verdict=\"pass\"|\"fail\", " ++
         "summary=\"...\", criteria={{text=\"...\", verdict=\"pass\"|\"fail\"|\"unverified\", " ++
-        "evidence={cmd=\"...\"}|{path=\"...\", line=1}}}, rework={{criterion=1, hint=\"...\"}}}." ++
+        "evidence={cmd=\"...\"}|{path=\"...\", line=1}}}, rework={{criterion=\"1\", hint=\"...\"}}}." ++
         PROMPT_SCRATCH;
     try testing.expectEqualStrings(want_role, PROMPT_EVAL);
     const head = head_of(role, .empty);
