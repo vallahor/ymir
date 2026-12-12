@@ -13,6 +13,7 @@ const requests = @import("../subagent/requests.zig");
 const Coordinator = @import("../subagent/tools.zig");
 const store = @import("../store/store.zig");
 const journal = @import("journal.zig");
+const project_workflows = @import("project_workflows.zig");
 const runtime = @import("runtime.zig");
 
 const Run = run_module.Run;
@@ -4768,4 +4769,345 @@ test "workflow subagent verb aliases: conflicting kind is rejected" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+fn load_starter_workflow(
+    gpa: std.mem.Allocator,
+    name: []const u8,
+) !project_workflows.LoadedWorkflow {
+    for ([_][]const u8{ ".", ".." }) |root| {
+        var res = try project_workflows.load_project_workflow(gpa, testing.io, root, name);
+        switch (res) {
+            .ok => |wf| return wf,
+            .not_found => continue,
+            .refused => {
+                res.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    return error.FileNotFound;
+}
+
+const BlueprintChild = struct {
+    id: []u8,
+    kind: run_module.TaskKind,
+    name: []u8,
+    task: []u8,
+    args_json: []u8,
+    state: run_module.State = .running,
+    status: run_module.Report = .none,
+    verdict: ?branch_ledger.Verdict = null,
+    result: []u8,
+
+    fn deinit(self: *BlueprintChild, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.name);
+        gpa.free(self.task);
+        gpa.free(self.args_json);
+        gpa.free(self.result);
+    }
+};
+
+const BlueprintStub = struct {
+    gpa: std.mem.Allocator,
+    children: std.ArrayList(BlueprintChild) = .empty,
+
+    fn deinit(self: *BlueprintStub) void {
+        for (self.children.items) |*c| c.deinit(self.gpa);
+        self.children.deinit(self.gpa);
+    }
+
+    fn callbacks(self: *BlueprintStub) runtime.Callbacks {
+        return .{
+            .ctx = self,
+            .start_child = start_child,
+            .lookup_child = lookup_child,
+            .list_children = list_children,
+            .read_mail = read_mail,
+        };
+    }
+
+    fn finish(
+        self: *BlueprintStub,
+        idx: usize,
+        status: run_module.Report,
+        verdict: ?branch_ledger.Verdict,
+        result_text: []const u8,
+    ) !void {
+        const c = &self.children.items[idx];
+        c.state = .done;
+        c.status = status;
+        c.verdict = verdict;
+        self.gpa.free(c.result);
+        c.result = try self.gpa.dupe(u8, result_text);
+    }
+
+    fn start_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        spec: runtime.ChildSpec,
+    ) runtime.CallbackError!runtime.StartResult {
+        const self: *BlueprintStub = @ptrCast(@alignCast(ctx));
+        try self.children.append(self.gpa, .{
+            .id = try self.gpa.dupe(u8, spec.id),
+            .kind = spec.kind,
+            .name = try self.gpa.dupe(u8, spec.name),
+            .task = try self.gpa.dupe(u8, spec.task),
+            .args_json = try self.gpa.dupe(u8, spec.args_json),
+            .result = try self.gpa.dupe(u8, ""),
+        });
+        return .{ .ok = try arena.dupe(u8, spec.id) };
+    }
+
+    fn lookup_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        id: []const u8,
+    ) runtime.CallbackError!?runtime.ChildStatus {
+        const self: *BlueprintStub = @ptrCast(@alignCast(ctx));
+        for (self.children.items) |c| {
+            if (!std.mem.eql(u8, c.id, id)) continue;
+            return .{
+                .id = try arena.dupe(u8, c.id),
+                .state = c.state,
+                .status = c.status,
+                .verdict = c.verdict,
+                .result = try arena.dupe(u8, c.result),
+            };
+        }
+        return null;
+    }
+
+    fn list_children(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.ChildStatus {
+        const self: *BlueprintStub = @ptrCast(@alignCast(ctx));
+        const out = try arena.alloc(runtime.ChildStatus, self.children.items.len);
+        for (self.children.items, 0..) |c, i| {
+            out[i] = .{
+                .id = try arena.dupe(u8, c.id),
+                .state = c.state,
+                .status = c.status,
+                .verdict = c.verdict,
+                .result = try arena.dupe(u8, c.result),
+            };
+        }
+        return out;
+    }
+
+    fn read_mail(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.MailItem {
+        return &.{};
+    }
+};
+
+test "workflow starter blueprints: code_review loads and replays code, rework, and re-review" {
+    const gpa = testing.allocator;
+    var wf = try load_starter_workflow(gpa, "code_review");
+    defer wf.deinit(gpa);
+    try testing.expect(std.mem.count(u8, wf.code, "\n") <= 25);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var stub: BlueprintStub = .{ .gpa = gpa };
+    defer stub.deinit();
+
+    const owner = "yw_bp_code_review_1";
+    const args_json = "{\"task\":\"add widget\",\"max_rounds\":2}";
+
+    // 1. Starts initial code child and suspends waiting for it.
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 30_000,
+        .callbacks = stub.callbacks(),
+    });
+    defer r1.deinit(gpa);
+    try testing.expect(r1 == .wait);
+    try testing.expectEqual(@as(usize, 1), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.code, stub.children.items[0].kind);
+
+    // 2. Code finishes -> starts review-1 and suspends.
+    try stub.finish(0, .pass, null, "implemented widget");
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 30_100,
+        .callbacks = stub.callbacks(),
+    });
+    defer r2.deinit(gpa);
+    try testing.expect(r2 == .wait);
+    try testing.expectEqual(@as(usize, 2), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.review, stub.children.items[1].kind);
+
+    // 3. Review-1 requests changes -> starts rework-1 with feedback and suspends.
+    try stub.finish(1, .issues, .changes, "missing edge-case test");
+    var r3 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 30_200,
+        .callbacks = stub.callbacks(),
+    });
+    defer r3.deinit(gpa);
+    try testing.expect(r3 == .wait);
+    try testing.expectEqual(@as(usize, 3), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.code, stub.children.items[2].kind);
+    try testing.expect(
+        std.mem.find(u8, stub.children.items[2].task, "missing edge-case test") != null,
+    );
+
+    // 4. Rework-1 finishes -> starts review-2 targeting rework-1 and suspends.
+    try stub.finish(2, .pass, null, "added edge-case test");
+    var r4 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 30_300,
+        .callbacks = stub.callbacks(),
+    });
+    defer r4.deinit(gpa);
+    try testing.expect(r4 == .wait);
+    try testing.expectEqual(@as(usize, 4), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.review, stub.children.items[3].kind);
+    try testing.expect(
+        std.mem.find(u8, stub.children.items[3].args_json, stub.children.items[2].id) != null,
+    );
+
+    // 5. Review-2 approves -> workflow completes with ok=true, rounds=2.
+    try stub.finish(3, .pass, .approve, "looks good");
+    var r5 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 30_400,
+        .callbacks = stub.callbacks(),
+    });
+    defer r5.deinit(gpa);
+    const done_text = switch (r5) {
+        .done => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        parse_arena.allocator(),
+        done_text,
+        .{},
+    );
+    try testing.expect(parsed == .object);
+    try testing.expect(parsed.object.get("ok").?.bool);
+    try testing.expectEqual(@as(i64, 2), parsed.object.get("rounds").?.integer);
+    try testing.expectEqualStrings(
+        stub.children.items[2].id,
+        parsed.object.get("code_run").?.string,
+    );
+    try testing.expectEqualStrings(
+        stub.children.items[3].id,
+        parsed.object.get("review_run").?.string,
+    );
+}
+
+test "workflow starter blueprints: fanout_impl loads and replays parallel fan-out and review" {
+    const gpa = testing.allocator;
+    var wf = try load_starter_workflow(gpa, "fanout_impl");
+    defer wf.deinit(gpa);
+    try testing.expect(std.mem.count(u8, wf.code, "\n") <= 25);
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var stub: BlueprintStub = .{ .gpa = gpa };
+    defer stub.deinit();
+
+    const owner = "yw_bp_fanout_impl_1";
+    const args_json =
+        "{\"slices\":[{\"name\":\"api\",\"task\":\"build api\"}," ++
+        "{\"name\":\"ui\",\"task\":\"build ui\"}],\"review_task\":\"check integration\"}";
+
+    // 1. Starts both slice children in parallel before suspending on wait.
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 40_000,
+        .callbacks = stub.callbacks(),
+    });
+    defer r1.deinit(gpa);
+    try testing.expect(r1 == .wait);
+    try testing.expectEqual(@as(usize, 2), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.code, stub.children.items[0].kind);
+    try testing.expectEqual(run_module.TaskKind.code, stub.children.items[1].kind);
+    try testing.expectEqualStrings("api", stub.children.items[0].name);
+    try testing.expectEqualStrings("ui", stub.children.items[1].name);
+
+    // 2. Both slices finish -> starts fan-in review referencing both slice IDs and suspends.
+    try stub.finish(0, .pass, null, "api ready");
+    try stub.finish(1, .pass, null, "ui ready");
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 40_100,
+        .callbacks = stub.callbacks(),
+    });
+    defer r2.deinit(gpa);
+    try testing.expect(r2 == .wait);
+    try testing.expectEqual(@as(usize, 3), stub.children.items.len);
+    try testing.expectEqual(run_module.TaskKind.review, stub.children.items[2].kind);
+    try testing.expectEqualStrings("fanin-review", stub.children.items[2].name);
+    try testing.expect(
+        std.mem.find(u8, stub.children.items[2].task, stub.children.items[0].id) != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, stub.children.items[2].task, stub.children.items[1].id) != null,
+    );
+
+    // 3. Fan-in review approves -> workflow finishes with ok=true and both slice IDs.
+    try stub.finish(2, .pass, .approve, "all slices clean");
+    var r3 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = wf.code,
+        .args_json = args_json,
+        .now_ms = 40_200,
+        .callbacks = stub.callbacks(),
+    });
+    defer r3.deinit(gpa);
+    const done_text = switch (r3) {
+        .done => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    var parse_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer parse_arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        parse_arena.allocator(),
+        done_text,
+        .{},
+    );
+    try testing.expect(parsed == .object);
+    try testing.expect(parsed.object.get("ok").?.bool);
+    try testing.expectEqualStrings("approve", parsed.object.get("verdict").?.string);
+    try testing.expectEqualStrings(
+        stub.children.items[2].id,
+        parsed.object.get("review_run").?.string,
+    );
+    const slices = parsed.object.get("slices").?.array;
+    try testing.expectEqual(@as(usize, 2), slices.items.len);
+    try testing.expectEqualStrings(stub.children.items[0].id, slices.items[0].string);
+    try testing.expectEqualStrings(stub.children.items[1].id, slices.items[1].string);
 }
