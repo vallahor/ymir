@@ -83,6 +83,7 @@ pub const HARD_LOCKS = [_][]const u8{
 /// Client-side settings edited directly in Settings pages and persisted via state_bridge.zig.
 pub const StartAt = enum(u8) { cwd, git_root, home };
 
+pub const SpeechEngine = enum(u8) { sherpa, apple_speech };
 pub const Model = enum(u8) { @"parakeet-v3", @"whisper-turbo" };
 pub const Language = enum(u8) { auto, en, pt, de, es, fr, it, ja, zh };
 pub const Device = enum(u32) { default = 0, _ };
@@ -96,6 +97,7 @@ pub const Devices = struct {
 };
 pub const ClientSettings = struct {
     mic_enabled: bool = true,
+    mic_engine: SpeechEngine = .sherpa,
     mic_model: Model = .@"parakeet-v3",
     mic_language: Language = .auto,
     mic_device: Device = .default,
@@ -201,6 +203,15 @@ pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
     if (try ymui.Toggle.draw(ctx, @src(), "", &cs.mic_enabled, .{ .tag = "mic_enabled" }))
         ctx.refresh(@src());
     SettingsRow.end(ctx);
+    _ = try SettingsRow.new("Dictation engine")
+        .description("Local sherpa-onnx (default) or on-device macOS Speech.").begin(ctx, @src());
+    var engine: u32 = @backingInt(cs.mic_engine);
+    const engines = [_][]const u8{ "sherpa-onnx", "Apple Speech" };
+    if ((try Select.new(&engine, &engines).tag("mic_engine").show(ctx, @src())).changed) {
+        cs.mic_engine = @fromBackingInt(@as(u8, @intCast(engine)));
+        ctx.refresh(@src());
+    }
+    SettingsRow.end(ctx);
 
     _ = try SettingsRow.new("Transcription model")
         .description("Uses the local sherpa-onnx engine and models in ~/.ymir.").begin(ctx, @src());
@@ -211,7 +222,6 @@ pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx.refresh(@src());
     }
     SettingsRow.end(ctx);
-
     const inputs = &cs.inputs;
     var labels: [Devices.MAX + 1][]const u8 = undefined;
     labels[0] = "System default";
@@ -536,9 +546,8 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx,
         @src(),
         "A symbol at the start of a word opens a menu while you type: files (@), commands and " ++
-            "prompt templates (/, only at the start of the text), skills ($, inserted as " ++
-            "/skill:name), or a shell command (!, sent on Enter; !! keeps its output out of the " ++
-            "model's context).",
+            "prompt templates (/, only at the start of the text), or skills ($, inserted as " ++
+            "/skill:name).",
         .{},
     );
     const action_labels = [_][]const u8{ "Off", "Files", "Commands", "Skills", "Bash" };

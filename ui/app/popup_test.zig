@@ -2675,28 +2675,6 @@ test "app skills menu: Skills (N) opens it; Available opens the others; Enter pu
     try testing.expect(!app.skills.shown);
 }
 
-/// `!!cmd` shows its tag before Enter; Enter asks for the send.
-fn shell_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
-    var screen: Screen = .{};
-    try screen.init(frame_metrics);
-    defer screen.deinit();
-    const app = &screen.app;
-    try screen.t.write_text("!!ls -la");
-    try screen.settle();
-    try testing.expect(screen.ctx.find_tag("shell_tag") != null);
-    try testing.expectEqual(.bypass, app.composer.shell().?);
-    try testing.expectEqualStrings("ls -la", app.composer.shell_command());
-    try expect_golden(golden, screen.t.recorded());
-    try screen.t.press_key(.enter, .{});
-    try screen.settle();
-    try testing.expectEqual(Intent{ .submit = .queue }, app.take_intent());
-}
-
-test "app shell line: !! shows its tag before Enter, in cells and pixels" {
-    try shell_frames(cells, "shell_cells.txt");
-    try shell_frames(pixels, "shell_pixels.txt");
-}
-
 /// The status row of a running turn; the spinner stops while the terminal has no focus.
 fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     var screen: Screen = .{};

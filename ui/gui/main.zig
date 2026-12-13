@@ -180,7 +180,8 @@ const Arguments = struct {
     /// The script of `--headless`, and the session it starts in.
     script: []const u8 = "",
     startup: Startup = .normal,
-
+    /// Use direct local SQLite WAL observation and ephemeral `ymir-server --run` over stdio.
+    ephemeral: bool = false,
     fn set_startup(options: *Arguments, startup: Startup) error{Usage}!void {
         if (options.startup != .normal) {
             if (std.meta.activeTag(options.startup) != std.meta.activeTag(startup)) {
@@ -314,6 +315,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.metrics = true;
         } else if (std.mem.eql(u8, arg, "--full-paint")) {
             options.paint_mode = .full;
+        } else if (std.mem.eql(u8, arg, "--ephemeral")) {
+            options.ephemeral = true;
         } else if (std.mem.eql(u8, arg, "--hover-fades")) {
             options.display.hover_fades = true;
         } else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
@@ -714,7 +717,10 @@ fn app_screen(
     };
     const connection = try gpa.create(HostConnection);
     defer gpa.destroy(connection);
-    connection.* = try HostConnection.init(gpa, io, root, project_folder, options.startup);
+    connection.* = if (options.ephemeral)
+        try HostConnection.init_ephemeral(gpa, io, root, project_folder, options.startup, null)
+    else
+        try HostConnection.init(gpa, io, root, project_folder, options.startup);
     defer connection.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -986,13 +992,18 @@ fn app_loop(
     // A frame is due at once: the host or the last intent changed the app.
     var pending: ?gui.frame_stats.Reason = .initial;
     var frames: u32 = 0;
+    var last_input_ms: u64 = renderer.now_ms();
+    var pressure_monitor: gui.memory_pressure.Monitor = .{};
+    pressure_monitor.start();
+    defer pressure_monitor.stop();
+    var proc_sampler: gui.process_metrics.Sampler = .{};
+    var proc_next_ms: u64 = 0;
     var image_jobs: @import("ImageJobs.zig") = .{};
     defer image_jobs.deinit(renderer.gpa, renderer.io);
     var storage_job: ?StorageJob = null;
     defer if (storage_job) |*job| job.deinit(renderer.io);
     // The open folder chooser is for Settings > Plugins, not for a project.
     var picking_plugin = false;
-    // A frame over its budget is logged once; the window keeps its last frame.
     var budget_logged = false;
     var floats: @import("float_windows.zig") = .{
         .display = renderer.display,
@@ -1225,17 +1236,43 @@ fn app_loop(
         })) pending = .intent;
         const voice_home = home orelse loop.environ.get("USERPROFILE");
         if (mic.pump(app, renderer.io, voice_home, renderer.now_ms())) pending = .intent;
+        const loop_now = renderer.now_ms();
+        if (pressure_monitor.take_pressure()) |level| {
+            _ = renderer.trim_caches(level);
+            pending = .forced;
+        }
+        const visibility = renderer.window_visibility();
+        const activity = gui.pacing.activity_of(visibility, last_input_ms, loop_now);
+        const throttled = visibility != .focused and activity == .idle;
+        connection.set_throttled(throttled);
+        if (loop_now >= proc_next_ms) {
+            proc_next_ms = loop_now + if (throttled) @as(u64, 10_000) else @as(u64, 2_000);
+            if (connection.active_runner_pid()) |pid| {
+                if (proc_sampler.update(pid, loop_now)) |metric| {
+                    var metric_buf: [gui.process_metrics.FORMATTED_BYTES_MAX]u8 = undefined;
+                    const formatted = gui.process_metrics.format_metric(metric, &metric_buf);
+                    app.status.set_runner_metrics(formatted);
+                }
+            } else {
+                proc_sampler.reset();
+                app.status.set_runner_metrics("");
+            }
+        }
         const clock = ymir_app.ProviderUsage.Clock.read(renderer.io);
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
-        if (HostConnection.online(app)) {
-            if (ymir_app.link.wait_handle(app, &connection.client)) |handle| {
-                handles[0] = handle;
-                handle_count = 1;
-            }
+        if (connection.wait_handle(app)) |handle| {
+            handles[0] = handle;
+            handle_count = 1;
         }
-        const due = renderer.frame_delay(schedule, .of(pending));
-        const poll_ms = @TypeOf(terminals).POLL_MS;
+        const due = renderer.frame_delay_with_activity(schedule, .of(pending), activity);
+        const active_poll_ms = @TypeOf(terminals).POLL_MS;
+        const poll_ms: u32 = @intCast(gui.pacing.poll_interval(
+            active_poll_ms,
+            gui.pacing.BACKGROUND_IDLE_INTERVAL_MS,
+            visibility,
+            activity,
+        ));
         var timeout_ms = if (github.future != null or terminals.running() or
             mic.stream != null or mic.future != null or app.composer.voice == .permission)
             @min(due orelse poll_ms, poll_ms)
@@ -1244,13 +1281,15 @@ fn app_loop(
         if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };
-        if (HostConnection.online(app)) if (connection.client.diff_wait_ms()) |delay| {
-            timeout_ms = @min(timeout_ms orelse delay, delay);
-        };
-        if (HostConnection.online(app)) if (connection.client.catalog_wait_ms()) |delay| {
-            timeout_ms = @min(timeout_ms orelse delay, delay);
-        };
-        if (connection.wait_ms(app, renderer.now_ms())) |delay| {
+        if (connection.mode == .host and HostConnection.online(app)) {
+            if (connection.client.diff_wait_ms()) |delay| {
+                timeout_ms = @min(timeout_ms orelse delay, delay);
+            }
+            if (connection.client.catalog_wait_ms()) |delay| {
+                timeout_ms = @min(timeout_ms orelse delay, delay);
+            }
+        }
+        if (connection.wait_ms(app, loop_now)) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         }
         if (floats.delay()) |delay| timeout_ms = @min(timeout_ms orelse delay, delay);
@@ -1265,7 +1304,10 @@ fn app_loop(
         };
         const wake = try live.wait_with(timeout_ms, handles[0..handle_count], &others);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
-        if (wake == .input and renderer.input_due(ctx)) schedule.input = true;
+        if (wake == .input) {
+            last_input_ms = renderer.now_ms();
+            if (renderer.input_due(ctx)) schedule.input = true;
+        }
     }
 }
 

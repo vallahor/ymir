@@ -52,7 +52,7 @@ pub const Fold = struct {
     add: u32 = 0,
     /// On a head row: deleted lines summed across successful edits and writes.
     del: u32 = 0,
-    /// On a head row: bash commands run (excluding read/search/list forms and `!cmd`).
+    /// On a head row: bash commands run (excluding read/search/list forms).
     cmds: u32 = 0,
 };
 

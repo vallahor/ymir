@@ -5,12 +5,45 @@ const Schedule = ymui.renderer.Schedule;
 const frame_stats = @import("frame_stats.zig");
 
 pub const Visibility = enum { focused, background, hidden };
+pub const Activity = enum { active, idle };
 const BACKGROUND_INTERVAL_MS = 33;
+/// Unfocused idle window redraw floor (4 Hz) to keep background CPU near zero.
+pub const BACKGROUND_IDLE_INTERVAL_MS = 250;
+/// Milliseconds without input before an unfocused window transitions to idle throttling.
+pub const IDLE_THRESHOLD_MS: u64 = 5_000;
 /// The least time between two frames that only host messages cause, while focused: one refresh
 /// of a 60 Hz display. A model streams faster than that; the frames between two refreshes are
 /// never seen, so one burst of deltas lands in one frame.
 const HOST_INTERVAL_MS = ymui.renderer.FRAME_INTERVAL_MS;
 
+/// Computes idle activity state. Focused windows are always active; unfocused windows enter
+/// `.idle` after `IDLE_THRESHOLD_MS` without input and return to `.active` immediately on input.
+pub fn activity_of(visibility: Visibility, last_input_ms: u64, now_ms: u64) Activity {
+    return switch (visibility) {
+        .focused => .active,
+        .background, .hidden => if (now_ms -| last_input_ms >= IDLE_THRESHOLD_MS)
+            .idle
+        else
+            .active,
+    };
+}
+
+/// Selects between active and throttled background poll intervals based on visibility and activity.
+pub fn poll_interval(
+    active_ms: u64,
+    idle_ms: u64,
+    visibility: Visibility,
+    activity: Activity,
+) u64 {
+    return switch (visibility) {
+        .focused => active_ms,
+        .hidden => idle_ms,
+        .background => switch (activity) {
+            .active => active_ms,
+            .idle => idle_ms,
+        },
+    };
+}
 /// The work that waits to be drawn beside the schedule.
 pub const Pending = enum {
     none,
@@ -37,6 +70,19 @@ pub fn delay(
     schedule: Schedule,
     pending: Pending,
 ) ?u32 {
+    return delay_with_activity(visibility, .active, last_present_ms, now_ms, schedule, pending);
+}
+
+/// Activity-aware frame pacing: throttles unfocused idle redraws and resumes immediately on focus
+/// or input.
+pub fn delay_with_activity(
+    visibility: Visibility,
+    activity: Activity,
+    last_present_ms: ?u64,
+    now_ms: u64,
+    schedule: Schedule,
+    pending: Pending,
+) ?u32 {
     if (visibility == .hidden) return null;
     const timer = schedule.timeout_ms(now_ms);
     const work: u32 = if (schedule.input) 0 else switch (pending) {
@@ -49,9 +95,12 @@ pub fn delay(
         .none => timer orelse return null,
     };
     if (visibility == .focused) return work;
-    return @max(work, since_present(last_present_ms, now_ms, BACKGROUND_INTERVAL_MS));
+    const interval: u64 = switch (activity) {
+        .active => BACKGROUND_INTERVAL_MS,
+        .idle => BACKGROUND_IDLE_INTERVAL_MS,
+    };
+    return @max(work, since_present(last_present_ms, now_ms, interval));
 }
-
 /// The milliseconds until `interval_ms` has passed since the last present; 0 before the first.
 fn since_present(last_present_ms: ?u64, now_ms: u64, interval_ms: u64) u32 {
     const last = last_present_ms orelse return 0;
@@ -92,4 +141,32 @@ test "window pacing: hidden suppresses input, work and animation until restored"
     try expect(@as(?u32, 0), delay(.background, 0, 200, timer, .none));
     try expect(@as(?u32, 70), delay(.background, 40, 50, timer, .none));
     try expect(@as(?u32, 23), delay(.background, 40, 50, .{ .wake_at_ms = 54 }, .none));
+}
+
+test "window pacing: idle background throttles and resumes on focus or input" {
+    const expect = std.testing.expectEqual;
+    try expect(Activity.active, activity_of(.focused, 0, 100_000));
+    try expect(Activity.active, activity_of(.background, 1_000, 5_999));
+    try expect(Activity.idle, activity_of(.background, 1_000, 6_000));
+    try expect(Activity.idle, activity_of(.hidden, 0, IDLE_THRESHOLD_MS));
+
+    try expect(@as(u64, 250), poll_interval(250, 2000, .focused, .idle));
+    try expect(@as(u64, 250), poll_interval(250, 2000, .background, .active));
+    try expect(@as(u64, 2000), poll_interval(250, 2000, .background, .idle));
+    try expect(@as(u64, 2000), poll_interval(250, 2000, .hidden, .active));
+
+    // Background + idle paces host deltas to BACKGROUND_IDLE_INTERVAL_MS (250 ms).
+    try expect(
+        @as(?u32, BACKGROUND_IDLE_INTERVAL_MS),
+        delay_with_activity(.background, .idle, 100, 100, .{}, .host),
+    );
+    try expect(
+        @as(?u32, 0),
+        delay_with_activity(.background, .idle, 100, 350, .{}, .host),
+    );
+    // Focus restores immediate response.
+    try expect(
+        @as(?u32, 0),
+        delay_with_activity(.focused, .idle, 100, 110, .{ .input = true }, .now),
+    );
 }

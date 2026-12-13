@@ -5,6 +5,8 @@ const builtin = @import("builtin");
 const ymir_client = @import("ymir_client");
 const ymir_app = @import("ymir_app");
 const discover = ymir_client.discover;
+const local_store = ymir_client.local_store;
+const ephemeral_mod = ymir_client.ephemeral;
 const wire = ymir_client.wire;
 const Client = ymir_client.Client;
 const App = ymir_app.App;
@@ -19,9 +21,19 @@ const Allocator = std.mem.Allocator;
 
 const POLL_MS = 25;
 const SUBAGENT_DIFF_POLL_MIN_MS: u64 = 250;
+const SUBAGENT_DIFF_POLL_IDLE_MS: u64 = 2_000;
+const WAL_POLL_ACTIVE_MS: u64 = 250;
+const WAL_POLL_IDLE_MS: u64 = 1_500;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 2000;
-/// One deadline for the whole attach: the handshake and replay, then the activation's reads.
+
+/// Closed set of GUI session connection modes.
+pub const Mode = enum {
+    /// Attach to or start the local `--host` daemon (default; remote/hosted workflows).
+    host,
+    /// Direct local SQLite WAL observation plus ephemeral `ymir-server --run` over stdio.
+    ephemeral,
+};
 /// The reference waits up to 30 s for each reply of its first attach
 /// (src/host_conn/host_conn_unix.odin:23); a host on Windows answers settings/read in up to
 /// 370 ms, because its trust check starts `git rev-parse`.
@@ -45,7 +57,16 @@ const Attached = struct {
     groups: []const link.GroupFetch = &.{},
 };
 
+mode: Mode = .host,
+backend: ?ephemeral_mod.Backend = null,
 client: Client,
+ephemeral: ?ephemeral_mod.EphemeralSession = null,
+observer: ?local_store.SessionObserver = null,
+observed_id_buf: [local_store.SESSION_ID_BYTES_MAX]u8 = undefined,
+observed_id_len: u8 = 0,
+wal_poll_next_ms: u64 = 0,
+fork_counter: u32 = 0,
+throttled: bool = false,
 arena: std.heap.ArenaAllocator,
 root: ?[]const u8,
 folder: []const u8,
@@ -66,10 +87,9 @@ subagent_diff_next_ms: u64 = 0,
 server_build: [64]u8 = undefined,
 server_build_len: u8 = 0,
 server_pid: i64 = 0,
-/// The ymir-server that starts a host; "" is the one next to this program. The reference
-/// connect takes its exe and env the same way (src/host_conn/host_conn_unix.odin:32).
+/// The ymir-server that starts a host or ephemeral runner; "" is the one next to this program.
 server_path: []const u8 = "",
-/// The started host's environment; null is this process's.
+/// The started host or runner's environment; null is this process's.
 host_environ: ?*const std.process.Environ.Map = null,
 
 pub fn init(
@@ -80,6 +100,27 @@ pub fn init(
     startup: Startup,
 ) Allocator.Error!HostConnection {
     return .{
+        .mode = .host,
+        .client = try .init(gpa, io, .{ .name = "ymir" }),
+        .arena = .init(gpa),
+        .root = root,
+        .folder = folder,
+        .startup = startup,
+    };
+}
+
+/// Initializes a zero-host local-WAL + ephemeral stdio runner connection.
+pub fn init_ephemeral(
+    gpa: Allocator,
+    io: Io,
+    root: ?[]const u8,
+    folder: []const u8,
+    startup: Startup,
+    backend: ?ephemeral_mod.Backend,
+) Allocator.Error!HostConnection {
+    return .{
+        .mode = .ephemeral,
+        .backend = backend,
         .client = try .init(gpa, io, .{ .name = "ymir" }),
         .arena = .init(gpa),
         .root = root,
@@ -95,12 +136,87 @@ pub fn deinit(connection: *HostConnection) void {
             else => std.log.debug("Host attach ended: {t}", .{err}),
         }
     }
+    connection.close_ephemeral_handles();
     connection.client.deinit();
     connection.arena.deinit();
     connection.* = undefined;
 }
 
+fn close_ephemeral_handles(connection: *HostConnection) void {
+    if (connection.observer) |*obs| {
+        obs.close();
+        connection.observer = null;
+    }
+    connection.observed_id_len = 0;
+    if (connection.ephemeral) |*eph| {
+        eph.deinit();
+        connection.ephemeral = null;
+    }
+}
+/// Updates idle activity throttle state. Resuming from throttled resets poll timers immediately.
+pub fn set_throttled(connection: *HostConnection, throttled: bool) void {
+    const resuming = connection.throttled and !throttled;
+    connection.throttled = throttled;
+    if (resuming) {
+        connection.subagent_diff_next_ms = 0;
+        connection.wal_poll_next_ms = 0;
+    }
+}
+
+pub fn subagent_diff_interval_ms(connection: *const HostConnection) u64 {
+    return if (connection.throttled) SUBAGENT_DIFF_POLL_IDLE_MS else SUBAGENT_DIFF_POLL_MIN_MS;
+}
+
+pub fn wal_poll_interval_ms(connection: *const HostConnection) u64 {
+    return if (connection.throttled) WAL_POLL_IDLE_MS else WAL_POLL_ACTIVE_MS;
+}
+
+/// Active runner PID for native CPU/RSS monitoring (ephemeral child PID or attached host PID).
+pub fn active_runner_pid(connection: *const HostConnection) ?u32 {
+    switch (connection.mode) {
+        .ephemeral => {
+            if (connection.ephemeral) |*eph| {
+                if (eph.child.id) |pid| {
+                    if (pid > 0) return @intCast(pid);
+                }
+            }
+            return null;
+        },
+        .host => {
+            if (connection.server_pid > 0) return @intCast(connection.server_pid);
+            return null;
+        },
+    }
+}
+
+/// Active wait handle for the window event loop.
+pub fn wait_handle(connection: *const HostConnection, app: *const App) ?u32 {
+    return switch (connection.mode) {
+        .host => if (online(app)) link.wait_handle(app, &connection.client) else null,
+        .ephemeral => if (connection.ephemeral) |*eph| eph.client.wait_handle() else null,
+    };
+}
+
+pub fn observed_session_id(connection: *const HostConnection) []const u8 {
+    return connection.observed_id_buf[0..connection.observed_id_len];
+}
+
+fn set_observed_session_id(connection: *HostConnection, id: []const u8) void {
+    const len = @min(id.len, connection.observed_id_buf.len);
+    @memcpy(connection.observed_id_buf[0..len], id[0..len]);
+    connection.observed_id_len = @intCast(len);
+}
+
 pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u32 {
+    if (connection.mode == .ephemeral) {
+        if (connection.observer != null) {
+            return @intCast(connection.wal_poll_next_ms -| now);
+        }
+        if (connection.ephemeral) |*eph| {
+            return eph.client.async_wait_ms();
+        }
+        return null;
+    }
     if (connection.future != null) return POLL_MS;
     if (app.host_status.state == .retrying) return @intCast(connection.retry_at_ms -| now);
     if (online(app)) return connection.client.async_wait_ms();
@@ -144,6 +260,10 @@ fn follow_folder(connection: *HostConnection, app: *const App) void {
 
 /// Only the frame thread changes App. Discard offline intents, never replay them as commands.
 pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u64) void {
+    if (connection.mode == .ephemeral) {
+        connection.perform_ephemeral(app, arena, now);
+        return;
+    }
     const action = app.host_status.action;
     app.host_status.action = .none;
     if (connection.future != null) {
@@ -160,6 +280,9 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             _ = app.take_intent();
             connection.begin(app, .start, now);
         },
+        .fork => {
+            _ = app.take_intent();
+        },
         .none => if (online(app)) {
             // A project's New session moved the app to that project's folder first.
             connection.follow_folder(app);
@@ -171,7 +294,8 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
                     link.poll_subagent_diffs(app, &connection.client, arena) catch
                         connection.lost(app, now);
                     if (app.subagents.count > 0) {
-                        connection.subagent_diff_next_ms = now + SUBAGENT_DIFF_POLL_MIN_MS;
+                        const interval = connection.subagent_diff_interval_ms();
+                        connection.subagent_diff_next_ms = now + interval;
                     }
                 }
             } else |_| connection.lost(app, now);
@@ -184,6 +308,9 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
 }
 
 pub fn pump(connection: *HostConnection, app: *App, arena: Allocator, now: u64) bool {
+    if (connection.mode == .ephemeral) {
+        return connection.pump_ephemeral(app, arena, now);
+    }
     const client = &connection.client;
     if (connection.future) |*future| {
         if (!connection.ready.isSet()) return false;
@@ -209,6 +336,299 @@ pub fn pump(connection: *HostConnection, app: *App, arena: Allocator, now: u64) 
     const usage = link.update_usage(app, client, clock) catch |err|
         return connection.read_error(app, now, err);
     return changed or usage;
+}
+
+/// Refreshes local project sessions directly via read-only SQLite WAL (`local_store`).
+pub fn refresh_local_sessions(
+    connection: *HostConnection,
+    app: *App,
+    arena: Allocator,
+) !usize {
+    return link.load_local_sessions(app, connection.client.io, arena, connection.folder);
+}
+
+/// Opens a local session in ephemeral mode: enters passive WAL observation when `.held`,
+/// otherwise spawns a direct stdio `ymir-server --run` child via `EphemeralSession`.
+pub fn open_local_session(
+    connection: *HostConnection,
+    app: *App,
+    arena: Allocator,
+    id: []const u8,
+    now: u64,
+) !void {
+    const gpa = connection.client.gpa;
+    const io = connection.client.io;
+    connection.close_ephemeral_handles();
+    connection.server_pid = 0;
+
+    // Probe writer lock non-creatingly first to detect held sessions immediately.
+    if (local_store.session_db_path(arena, connection.folder, id)) |db_path| {
+        if (local_store.probe_session_lock(gpa, io, db_path)) |probe| {
+            if (probe.status == .held) {
+                try connection.enter_passive_observation(app, arena, id, probe.holder_pid, now);
+                return;
+            }
+        } else |_| {}
+    } else |_| {}
+    const outcome = try ephemeral_mod.EphemeralSession.spawn(gpa, io, .{
+        .server_path = if (connection.server_path.len > 0) connection.server_path else null,
+        .root = connection.folder,
+        .session_id = id,
+        .backend = connection.backend,
+        .state_dir = connection.root,
+        .environ_map = connection.host_environ,
+        .client_config = .{ .name = "ymir", .timeout_ms = 15_000 },
+    });
+    switch (outcome) {
+        .busy => |busy| {
+            try connection.enter_passive_observation(app, arena, id, busy.holder_pid, now);
+        },
+        .ready => |session| {
+            connection.ephemeral = session;
+            connection.server_pid = if (session.child.id) |pid| @intCast(pid) else 0;
+            app.host_status.state = .online;
+            app.host_status.detail_len = 0;
+            app.host_status.confirm = false;
+            try app.set_current(id);
+            app.timeline.clear();
+            // Hydrate any prior WAL history via a quick read-only pass, then read live metadata.
+            if (local_store.SessionObserver.open(gpa, io, connection.folder, id)) |obs_val| {
+                var obs = obs_val;
+                defer obs.close();
+                if (obs.poll_events(arena, 0, local_store.DEFAULT_POLL_LIMIT)) |events| {
+                    _ = link.apply_local_events(app, arena, id, events) catch |err| {
+                        std.log.debug("WAL hydrate failed: {t}", .{err});
+                    };
+                } else |_| {}
+            } else |_| {}
+            if (connection.ephemeral.?.client.call(arena, .@"session/read", .{
+                .session = id,
+            })) |read_res| {
+                if (read_res.session.title.len > 0) {
+                    app.set_session_title(id, read_res.session.title);
+                }
+            } else |_| {}
+            _ = connection.refresh_local_sessions(app, arena) catch |err| {
+                std.log.debug("Local session list refresh failed: {t}", .{err});
+            };
+        },
+    }
+}
+
+fn enter_passive_observation(
+    connection: *HostConnection,
+    app: *App,
+    arena: Allocator,
+    id: []const u8,
+    holder_pid: ?u32,
+    now: u64,
+) !void {
+    const gpa = connection.client.gpa;
+    const io = connection.client.io;
+    var observer = try local_store.SessionObserver.open(gpa, io, connection.folder, id);
+    errdefer observer.close();
+
+    try app.set_current(id);
+    app.timeline.clear();
+    if (try observer.read_meta(arena)) |meta| {
+        if (meta.title.len > 0) app.set_session_title(id, meta.title);
+    }
+    const initial = try observer.poll_events(arena, 0, local_store.DEFAULT_POLL_LIMIT);
+    _ = try link.apply_local_events(app, arena, id, initial);
+
+    connection.observer = observer;
+    connection.set_observed_session_id(id);
+    connection.wal_poll_next_ms = now + connection.wal_poll_interval_ms();
+    app.host_status.state = .observing;
+    app.host_status.confirm = false;
+    var detail_buf: [256]u8 = undefined;
+    const detail = if (holder_pid) |pid|
+        std.fmt.bufPrint(
+            &detail_buf,
+            "Open in another window (pid {d}). Fork to edit a writable copy.",
+            .{pid},
+        ) catch "Open in another window. Fork to edit a writable copy."
+    else
+        "Open in another window. Fork to edit a writable copy.";
+    app.host_status.set_detail(detail);
+    app.set_session_lock(id, .{ .status = .held, .holder_pid = holder_pid });
+}
+
+/// Forks an observed or held session into a fresh writable ephemeral session over stdio.
+pub fn fork_observed_session(
+    connection: *HostConnection,
+    app: *App,
+    arena: Allocator,
+    source_id: []const u8,
+    now: u64,
+) ![]const u8 {
+    const gpa = connection.client.gpa;
+    const io = connection.client.io;
+    connection.fork_counter += 1;
+    var id_buf: [local_store.SESSION_ID_BYTES_MAX]u8 = undefined;
+    const hash: u32 = @truncate(std.hash.Wyhash.hash(now ^ connection.fork_counter, source_id));
+    const fork_id = try std.fmt.bufPrint(
+        &id_buf,
+        "s_fork_{d}_{x:0>8}",
+        .{ connection.fork_counter, hash },
+    );
+
+    // Snapshot any observed events from the source session before closing observer.
+    var source_events: []const local_store.StoredEvent = &.{};
+    if (local_store.SessionObserver.open(gpa, io, connection.folder, source_id)) |obs_val| {
+        var obs = obs_val;
+        defer obs.close();
+        source_events = obs.poll_events(arena, 0, local_store.DEFAULT_POLL_LIMIT) catch &.{};
+    } else |_| {}
+
+    connection.close_ephemeral_handles();
+    const outcome = try ephemeral_mod.EphemeralSession.spawn(gpa, io, .{
+        .server_path = if (connection.server_path.len > 0) connection.server_path else null,
+        .root = connection.folder,
+        .session_id = fork_id,
+        .backend = connection.backend,
+        .state_dir = connection.root,
+        .environ_map = connection.host_environ,
+        .client_config = .{ .name = "ymir", .timeout_ms = 15_000 },
+    });
+    switch (outcome) {
+        .busy => return error.StopFailed,
+        .ready => |session| {
+            connection.ephemeral = session;
+            connection.server_pid = if (session.child.id) |pid| @intCast(pid) else 0;
+            app.host_status.state = .online;
+            app.host_status.detail_len = 0;
+            app.host_status.confirm = false;
+            try app.set_current(fork_id);
+            app.timeline.clear();
+            if (source_events.len > 0) {
+                _ = link.apply_local_events(app, arena, fork_id, source_events) catch |err| {
+                    std.log.debug("Fork WAL replay failed: {t}", .{err});
+                };
+            }
+            _ = connection.refresh_local_sessions(app, arena) catch |err| {
+                std.log.debug("Local session list refresh failed: {t}", .{err});
+            };
+            return try arena.dupe(u8, fork_id);
+        },
+    }
+}
+
+fn pump_ephemeral(connection: *HostConnection, app: *App, arena: Allocator, now: u64) bool {
+    if (!connection.started) {
+        connection.started = true;
+        _ = connection.refresh_local_sessions(app, arena) catch |err| {
+            std.log.debug("Initial local session list failed: {t}", .{err});
+        };
+        if (app.host_status.state == .starting) app.host_status.state = .hidden;
+        return true;
+    }
+    var changed = false;
+    if (connection.observer) |*obs| {
+        if (now >= connection.wal_poll_next_ms) {
+            connection.wal_poll_next_ms = now + connection.wal_poll_interval_ms();
+            const id = connection.observed_session_id();
+            if (obs.poll_next(arena, local_store.DEFAULT_POLL_LIMIT)) |events| {
+                if (events.len > 0) {
+                    if (link.apply_local_events(app, arena, id, events) catch false) {
+                        changed = true;
+                    }
+                }
+            } else |_| {}
+            if (obs.probe_lock()) |probe| {
+                app.set_session_lock(id, probe);
+            } else |_| {}
+        }
+    }
+    if (connection.ephemeral) |*eph| {
+        for (0..64) |_| {
+            const msg = eph.client.poll_message(arena) catch break;
+            const message = msg orelse break;
+            if ((link.apply(app, arena, message) catch .ignored) == .applied) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fn perform_ephemeral(connection: *HostConnection, app: *App, arena: Allocator, now: u64) void {
+    const action = app.host_status.action;
+    app.host_status.action = .none;
+    if (action == .fork) {
+        _ = app.take_intent();
+        const source = if (connection.observed_id_len > 0)
+            connection.observed_session_id()
+        else
+            app.current() orelse return;
+        const source_copy = arena.dupe(u8, source) catch return;
+        _ = connection.fork_observed_session(app, arena, source_copy, now) catch |err| {
+            app.composer.set_notice(.failure, "Fork failed: {t}", .{err});
+        };
+        return;
+    }
+    const intent = app.take_intent();
+    switch (intent) {
+        .none => {},
+        .open => |index| {
+            if (index >= app.session_count()) return;
+            const id = arena.dupe(u8, app.session_id(index)) catch return;
+            connection.open_local_session(app, arena, id, now) catch |err| {
+                app.composer.set_notice(.failure, "Open session failed: {t}", .{err});
+            };
+        },
+        .fork_session => |index| {
+            if (index >= app.session_count()) return;
+            const id = arena.dupe(u8, app.session_id(index)) catch return;
+            _ = connection.fork_observed_session(app, arena, id, now) catch |err| {
+                app.composer.set_notice(.failure, "Fork failed: {t}", .{err});
+            };
+        },
+        .create, .start_chat => {
+            connection.fork_counter += 1;
+            var id_buf: [local_store.SESSION_ID_BYTES_MAX]u8 = undefined;
+            const new_id = std.fmt.bufPrint(
+                &id_buf,
+                "s_local_{d}_{d}",
+                .{ now, connection.fork_counter },
+            ) catch return;
+            connection.open_local_session(app, arena, new_id, now) catch |err| {
+                app.composer.set_notice(.failure, "Start session failed: {t}", .{err});
+            };
+        },
+        .submit => |mode| {
+            if (connection.observer != null) {
+                app.composer.set_notice(
+                    .info,
+                    "Read-only session: click Fork to take over a writable copy.",
+                    .{},
+                );
+                return;
+            }
+            const eph = &(connection.ephemeral orelse return);
+            const session = app.current() orelse return;
+            const body = std.mem.trim(u8, app.composer.text(), " \t\r\n");
+            if (body.len == 0) return;
+            const input = app.composer.input_for(arena, body) catch return;
+            _ = eph.client.call(arena, .@"turn/start", .{
+                .session = session,
+                .input = input,
+                .mode = mode,
+            }) catch |err| {
+                app.composer.set_notice(.failure, "Send failed: {t}", .{err});
+                return;
+            };
+            app.composer.sent();
+        },
+        .interrupt => {
+            const eph = &(connection.ephemeral orelse return);
+            const session = app.current() orelse return;
+            _ = eph.client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| {
+                std.log.debug("Ephemeral turn interrupt failed: {t}", .{err});
+            };
+        },
+        else => {},
+    }
 }
 
 fn read_error(connection: *HostConnection, app: *App, now: u64, err: link.Error) bool {
@@ -988,4 +1408,169 @@ fn peer_pid(fd: Io.net.Socket.Handle) ?std.posix.pid_t {
         },
         else => return null,
     }
+}
+
+test "host connection: idle activity throttle slows background polls and resumes immediately" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var connection: HostConnection = try .init_ephemeral(gpa, io, null, ".", .normal, .fake);
+    defer connection.deinit();
+
+    try std.testing.expectEqual(SUBAGENT_DIFF_POLL_MIN_MS, connection.subagent_diff_interval_ms());
+    try std.testing.expectEqual(WAL_POLL_ACTIVE_MS, connection.wal_poll_interval_ms());
+
+    connection.subagent_diff_next_ms = 5_000;
+    connection.wal_poll_next_ms = 5_000;
+    connection.set_throttled(true);
+    try std.testing.expectEqual(SUBAGENT_DIFF_POLL_IDLE_MS, connection.subagent_diff_interval_ms());
+    try std.testing.expectEqual(WAL_POLL_IDLE_MS, connection.wal_poll_interval_ms());
+    try std.testing.expectEqual(@as(u64, 5_000), connection.subagent_diff_next_ms);
+    try std.testing.expectEqual(@as(u64, 5_000), connection.wal_poll_next_ms);
+
+    // Resuming from throttled resets background poll deadlines immediately.
+    connection.set_throttled(false);
+    try std.testing.expectEqual(SUBAGENT_DIFF_POLL_MIN_MS, connection.subagent_diff_interval_ms());
+    try std.testing.expectEqual(WAL_POLL_ACTIVE_MS, connection.wal_poll_interval_ms());
+    try std.testing.expectEqual(@as(u64, 0), connection.subagent_diff_next_ms);
+    try std.testing.expectEqual(@as(u64, 0), connection.wal_poll_next_ms);
+}
+
+test "host connection: ephemeral stdio, WAL listing, passive held observation, and Fork" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Borrow only the built server path and an isolated workspace directory; zero --host daemon
+    // is used for the project tested here.
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+
+    var dir_buf: [256]u8 = undefined;
+    const project_raw = try std.fmt.bufPrint(&dir_buf, "{s}/eph_proj", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), project_raw);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_dir = try discover.real_folder(io, project_raw, &real_buf);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("HOME", fixture.root());
+    try env_map.put("YMIR_STATE_DIR", fixture.state_dir());
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Window 1 spawns an ephemeral stdio runner directly (no --host daemon) on session `s_held`.
+    const session_id = "s_held";
+    const outcome1 = try ephemeral_mod.EphemeralSession.spawn(gpa, io, .{
+        .server_path = fixture.server_path(),
+        .root = project_dir,
+        .session_id = session_id,
+        .backend = .fake,
+        .state_dir = fixture.state_dir(),
+        .environ_map = &env_map,
+        .client_config = .{ .name = "gui-eph-owner", .timeout_ms = 15_000 },
+    });
+    var owner = switch (outcome1) {
+        .ready => |session| session,
+        .busy => return error.UnexpectedBusy,
+    };
+    defer owner.deinit();
+    const owner_pid: u32 = @intCast(owner.child.id orelse return error.MissingOwnerPid);
+
+    // Run a turn on Window 1 so WAL session.db has real persisted events.
+    _ = try owner.client.call(arena, .@"turn/start", .{
+        .session = session_id,
+        .input = .{ .text = "hello from owner" },
+    });
+    var saw_done = false;
+    for (0..128) |_| {
+        const msg = try owner.client.next_message(arena);
+        if (msg == .event and msg.event.type == .@"turn.completed") {
+            saw_done = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_done);
+
+    // 2. Window 2 initializes HostConnection in .ephemeral mode and lists local WAL sessions.
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init_ephemeral(
+        gpa,
+        io,
+        fixture.state_dir(),
+        project_dir,
+        .normal,
+        .fake,
+    );
+    defer connection.deinit();
+    connection.server_path = fixture.server_path();
+    connection.host_environ = &env_map;
+
+    var now: u64 = 1_000;
+    try std.testing.expect(connection.pump(&app, arena, now));
+    try std.testing.expectEqual(@as(u32, 1), app.session_count());
+    try std.testing.expectEqualStrings(session_id, app.session_id(0));
+    const listed_lock = app.session_lock(0);
+    try std.testing.expectEqual(local_store.LockStatus.held, listed_lock.status);
+    try std.testing.expectEqual(@as(?u32, owner_pid), listed_lock.holder_pid);
+
+    // 3. Opening the .held session transitions Window 2 into passive read-only WAL observation.
+    app.ask(.{ .open = 0 });
+    connection.perform(&app, arena, now);
+    try std.testing.expectEqual(.observing, app.host_status.state);
+    try std.testing.expect(connection.ephemeral == null);
+    try std.testing.expectEqualStrings(session_id, app.current().?);
+    const initial_rows = app.timeline.row_count();
+    try std.testing.expect(initial_rows > 0);
+    app.composer.set_text("should not write");
+    app.ask(.{ .submit = .queue });
+    connection.perform(&app, arena, now);
+    try std.testing.expectEqualStrings("should not write", app.composer.text());
+    try std.testing.expect(app.composer.notice_len > 0);
+
+    // 4. Window 1 runs a second turn; Window 2 passively observes the new WAL events live.
+    _ = try owner.client.call(arena, .@"turn/start", .{
+        .session = session_id,
+        .input = .{ .text = "live wal update" },
+    });
+    saw_done = false;
+    for (0..128) |_| {
+        const msg = try owner.client.next_message(arena);
+        if (msg == .event and msg.event.type == .@"turn.completed") {
+            saw_done = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_done);
+    now += WAL_POLL_ACTIVE_MS + 1;
+    try std.testing.expect(connection.pump(&app, arena, now));
+    try std.testing.expect(app.timeline.row_count() > initial_rows);
+    app.host_status.action = .fork;
+    connection.perform(&app, arena, now);
+    try std.testing.expectEqual(.online, app.host_status.state);
+    try std.testing.expect(connection.observer == null);
+    try std.testing.expect(connection.ephemeral != null);
+    const forked_id = app.current().?;
+    try std.testing.expect(!std.mem.eql(u8, session_id, forked_id));
+    const forked_pid = connection.active_runner_pid() orelse return error.MissingForkPid;
+    try std.testing.expect(forked_pid != owner_pid);
+
+    // Writable forked session accepts a real turn over direct stdio without disturbing owner.
+    app.composer.set_text("hello on fork");
+    app.ask(.{ .submit = .queue });
+    connection.perform(&app, arena, now);
+    try std.testing.expectEqualStrings("", app.composer.text());
+    var fork_done = false;
+    for (0..128) |_| {
+        const msg = try connection.ephemeral.?.client.next_message(arena);
+        if (msg == .event and msg.event.type == .@"turn.completed") {
+            fork_done = true;
+            break;
+        }
+    }
+    try std.testing.expect(fork_done);
 }

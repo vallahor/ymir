@@ -283,6 +283,18 @@ fn cache(store: *ImageStore, gpa: std.mem.Allocator, ready: *Ready, texture: Tex
     store.touch(ready);
 }
 
+/// Frees cached decoded textures under memory pressure; returns bytes released.
+/// When `aggressive` is true, evicts all textures; otherwise trims down to half budget.
+pub fn trim_textures(store: *ImageStore, gpa: std.mem.Allocator, aggressive: bool) u64 {
+    const before = store.texture_bytes;
+    const target: u64 = if (aggressive) 0 else store.limits.texture_bytes_max / 2;
+    for (0..ENTRIES_MAX) |_| {
+        if (store.texture_bytes <= target) break;
+        store.evict(gpa);
+    }
+    return before -| store.texture_bytes;
+}
+
 fn evict(store: *ImageStore, gpa: std.mem.Allocator) void {
     const entries = store.entries.slice();
     assert(entries.len <= ENTRIES_MAX);
@@ -302,7 +314,6 @@ fn evict(store: *ImageStore, gpa: std.mem.Allocator) void {
     ready.texture = null;
     store.texture_bytes -= ready.bytes;
 }
-
 /// Decodes `bytes` within `limits`. It touches no store: a worker thread calls it.
 pub fn decode(
     limits: Limits,

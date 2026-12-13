@@ -363,10 +363,23 @@ pub const Status = struct {
     cost_popover: CostPopover = .{},
     cost: ?f64 = null,
     tree_cost: ?wire.TreeCost = null,
+    /// Concise live runner CPU/RSS metric sampled natively from the active runner PID.
+    runner_metrics_bytes: [64]u8 = undefined,
+    runner_metrics_len: u8 = 0,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
     /// The kind of front end: it gives the themes it lists and its default theme.
     host: themes.Host = .window,
+
+    pub fn set_runner_metrics(status: *Status, text: []const u8) void {
+        const len = @min(text.len, status.runner_metrics_bytes.len);
+        @memcpy(status.runner_metrics_bytes[0..len], text[0..len]);
+        status.runner_metrics_len = @intCast(len);
+    }
+
+    pub fn runner_metrics(status: *const Status) []const u8 {
+        return status.runner_metrics_bytes[0..status.runner_metrics_len];
+    }
 
     /// Forgets the session's values; the terminal's focus and the host stay.
     pub fn clear(status: *Status) void {
@@ -381,8 +394,6 @@ pub const Status = struct {
             .full_access_highlight_s = status.full_access_highlight_s,
         };
     }
-
-    /// The theme that shows: the setting's preset when this front end lists it, else the
     /// front end's default.
     pub fn theme(status: *const Status) themes.ThemeId {
         const default = themes.default_of(status.host);

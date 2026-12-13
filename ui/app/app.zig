@@ -111,6 +111,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Fork the session at this index of the list into a writable copy.
+    fork_session: u32,
     /// Re-subscribe and restart the current session when it is not in the sidebar list.
     restart_session,
     /// Fetch the next server page of the open project.
@@ -240,6 +242,9 @@ pub const SessionEntry = struct {
     active_s: i64 = 0,
     /// The session's project: an index of `App.side.projects`.
     project: u8 = 0,
+    /// Writer lock status observed from local SQLite WAL (`local_store.probe_session_lock`).
+    lock_status: ymir_client.local_store.LockStatus = .free,
+    lock_holder_pid: ?u32 = null,
     /// Written since the user last opened it.
     unread: bool = false,
     failed: bool = false,
@@ -1632,6 +1637,25 @@ pub const App = struct {
         return app.sessions.items[index].status;
     }
 
+    pub fn session_lock(app: *const App, index: u32) ymir_client.local_store.LockProbe {
+        const entry = app.sessions.items[index];
+        return .{ .status = entry.lock_status, .holder_pid = entry.lock_holder_pid };
+    }
+
+    pub fn set_session_lock(
+        app: *App,
+        id: []const u8,
+        lock: ymir_client.local_store.LockProbe,
+    ) void {
+        const index = app.find_session(id) orelse return;
+        app.sessions.items[index].lock_status = lock.status;
+        app.sessions.items[index].lock_holder_pid = lock.holder_pid;
+    }
+
+    pub fn request_fork(app: *App, index: u32) void {
+        if (index >= app.sessions.items.len) return;
+        app.ask(.{ .fork_session = index });
+    }
     /// The project folder's name in the breadcrumb; a longer one keeps its start.
     pub fn set_project(app: *App, name: []const u8) void {
         const len = @min(name.len, PROJECT_NAME_BYTES_MAX);
@@ -1645,6 +1669,26 @@ pub const App = struct {
         @memcpy(app.project_root_bytes[0..path.len], path);
         app.project_root_len = @intCast(path.len);
         app.composer.set_project_root(path);
+    }
+
+    /// Replaces the composer's non-blocking ghost prompt suggestion.
+    pub fn set_prompt_suggestion(app: *App, value: []const u8) void {
+        app.composer.set_suggestion(value);
+    }
+
+    /// Appends a streaming prompt suggestion delta without interrupting typing.
+    pub fn append_prompt_suggestion(app: *App, delta: []const u8) void {
+        app.composer.append_suggestion(delta);
+    }
+
+    /// Marks the active prompt suggestion stream complete.
+    pub fn finish_prompt_suggestion(app: *App) void {
+        app.composer.finish_suggestion();
+    }
+
+    /// Clears the active prompt suggestion.
+    pub fn clear_prompt_suggestion(app: *App) void {
+        app.composer.clear_suggestion();
     }
 
     pub fn project_root(app: *const App) []const u8 {
@@ -7982,19 +8026,19 @@ pub const App = struct {
                 },
                 .toggle_right => app.toggle_side(.right),
                 .switch_pane => {
-                    if (pane == .composer and !app.composer.exclude_focused(ctx) and
+                    if (pane == .composer and app.composer.has_ghost_suggestion()) {
+                        if (try app.composer.accept_suggestion(app.gpa, ctx.now_ms)) {
+                            ctx.refresh(@src());
+                        }
+                    } else if (pane == .composer and
                         app.composer.next_chip_focus(ctx.focus) != null)
                     {
                         ctx.focus_from_keyboard(
                             app.composer.next_chip_focus(ctx.focus).?,
                             @src(),
                         );
-                    } else if (pane == .composer and app.composer.shell() != null and
-                        app.composer.exclude_id != .none and !app.composer.exclude_focused(ctx))
-                    {
-                        ctx.focus_from_keyboard(app.composer.exclude_id, @src());
                     } else {
-                        if (app.composer.exclude_focused(ctx) or app.composer.chip_focused(ctx) or
+                        if (app.composer.chip_focused(ctx) or
                             app.status.more.focused(ctx))
                         {
                             ctx.focus = .none;

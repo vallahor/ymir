@@ -39,6 +39,13 @@ pub const Cache = struct {
     bytes: [SLOTS][RUN_BYTES_MAX]u8 = undefined,
     sizes: [SLOTS]metrics.Size = undefined,
 
+    /// Evicts every cached run measurement without heap allocation.
+    pub fn clear(cache: *Cache) void {
+        cache.table = @splat(EMPTY_SLOT);
+        cache.lengths = @splat(EMPTY);
+        cache.next_victim = 0;
+    }
+
     /// Supply the window's MeasureState after its frame update. A resize alone retains entries.
     pub fn measure(
         cache: *Cache,
@@ -49,9 +56,7 @@ pub const Cache = struct {
         scale: paint.Scale,
     ) Result {
         if (cache.generation != state.generation) {
-            cache.table = @splat(EMPTY_SLOT);
-            cache.lengths = @splat(EMPTY);
-            cache.next_victim = 0;
+            cache.clear();
             cache.generation = state.generation;
         }
         if (text.len > RUN_BYTES_MAX) return .{

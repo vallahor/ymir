@@ -292,8 +292,7 @@ pub fn restore_with_images(
         const value = restored orelse
             screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
         const caret: u32 = if (restored != null) @intCast(value.len) else @intCast(@max(0, draft.caret));
-        // A stored draft has no typed prefix: a leading "!" stays prompt text, not a shell line.
-        try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret, 0);
+        try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret);
     }
     app.composer.arrive(app.new_draft_key);
     if (state.dock) |d| app.ui_state.docks = d.docks;

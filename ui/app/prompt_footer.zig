@@ -20,19 +20,15 @@ pub const Action = enum { none, model, access, send, steer, stop, mic, pick_file
 pub const Voice = enum(u8) { off, idle, permission, recording, decoding };
 pub const Submission = enum(u8) {
     empty,
-    missing_command,
     send,
     queue,
-    command,
     stop,
 
     fn tip(state: Submission) []const u8 {
         return switch (state) {
             .empty => "Type a prompt to send it",
-            .missing_command => "Type a command after the prefix",
             .send => "Send prompt",
             .queue => "Queue prompt for the running turn",
-            .command => "Run shell command",
             .stop => "Stop",
         };
     }
@@ -237,12 +233,11 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     const enabled = if (stop)
         !footer.stopping
     else
-        submission != .empty and submission != .missing_command;
+        submission != .empty;
     const tip = if (stop and footer.stopping)
         "Stopping — waiting for the agent to end the run"
     else
         submission.tip();
-    // A running turn queues the typed prompt: the clock tells it apart from Send.
     const icon: Icon = if (stop) .square else if (submission == .queue) .clock else .arrow_up;
     const fill: ColorToken = if (enabled) .text else if (pixels) .off else .border;
     const action: Action = if (stop) .stop else .send;
