@@ -471,10 +471,10 @@ pub const shell = struct {
         "} runs it and returns the failures as data (name, path, line, message) with its exit";
 
     /// Format templates for shell-to-native read/grep navigation hints.
-    pub const NAV_SED_FMT = "hint: read{{path={f}, offset={d}, limit={d}}}";
+    pub const NAV_SED_FMT = "hint: read{{path={f}, lines={{{d}, {d}}}}}";
     pub const NAV_CAT_FMT = "hint: read{{path={f}}}";
-    pub const NAV_HEAD_FMT = "hint: read{{path={f}, limit={d}}}";
-    pub const NAV_TAIL_FMT = "hint: read{{path={f}, offset=N, limit={d}}}";
+    pub const NAV_HEAD_FMT = "hint: read{{path={f}, lines={{1, {d}}}}}";
+    pub const NAV_TAIL_FMT = "hint: read{{path={f}, tail={d}}}";
     pub const NAV_GREP_FMT =
         "hint: query{{from=\"refs\", path={f}, glob={f}, " ++
         "where={{text={{contains=...}}}}}} finds the same without run{{}}";
@@ -501,13 +501,13 @@ pub const shell = struct {
         "use Lua instead of jq: text(query{{from=\"json\", path={f}}})";
     pub const INLINE_SED_RANGE_FMT =
         "use Lua instead of sed: " ++
-        "text(read{{path={f}, offset={d}, limit={d}}})";
+        "text(read{{path={f}, lines={{{d}, {d}}}}})";
     pub const INLINE_SED_SUB_FMT =
         "use Lua instead of sed: " ++
         "local s = read{{path={f}, whole=true}}.content; " ++
         "text(re.gsub(s, [=[old]=], \"new\"))";
     pub const INLINE_SED_DEFAULT_FMT =
-        "use Lua instead of sed: text(read{{path={f}, offset=1, limit=50}})";
+        "use Lua instead of sed: text(read{{path={f}, lines={{1, 50}}}})";
     pub const INLINE_AWK_FMT =
         "use Lua instead of awk: " ++
         "for line in string.lines(read{{path={f}, whole=true}}.content) do text(line) end";

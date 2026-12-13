@@ -28,6 +28,10 @@ const subagent_tools = @import("../subagent/tools.zig");
 const input_check = @import("../subagent/input_check.zig");
 const lsp_tool = @import("../lsp/tool.zig");
 const skill_session = @import("../runner/skill_session.zig");
+const prompt_hints = @import("../prompts/hints.zig");
+const prompt_guides = @import("../prompts/guides.zig");
+const prompt_codemode = @import("../prompts/codemode.zig");
+const prompt_system = @import("../prompts/system.zig");
 const query_sql = @import("../runner/query_sql.zig");
 const workflow_root = @import("../workflow/root.zig");
 const check_tool = @import("../checks/Check.zig");
@@ -719,4 +723,59 @@ test "contract parity 8: done help matches validator and help(subagent) omits su
     try testing.expect(std.mem.indexOf(u8, res.text, "subagent.review{") != null);
     try testing.expect(std.mem.indexOf(u8, res.text, "ex: subagent{}") == null);
     try testing.expect(std.mem.indexOf(u8, res.text, "ex:  subagent{}") == null);
+}
+
+fn expect_no_stale_codemode_api(text: []const u8) !void {
+    const legacy_tools = [_][]const u8{
+        "tools.read", "tools.edit",  "tools.write", "tools.grep",
+        "tools.bash", "tools.scout", "tools.query", "tools.run",
+    };
+    for (legacy_tools) |pat| {
+        try testing.expect(std.mem.find(u8, text, pat) == null);
+    }
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, "read{")) |at| {
+        const end = std.mem.findScalarPos(u8, text, at, '}') orelse text.len;
+        const call = text[at..end];
+        try testing.expect(std.mem.find(u8, call, "offset=") == null);
+        pos = at + 5;
+    }
+    pos = 0;
+    while (std.mem.findPos(u8, text, pos, "edit{")) |at| {
+        const end = std.mem.findScalarPos(u8, text, at, '}') orelse text.len;
+        const call = text[at..end];
+        try testing.expect(std.mem.find(u8, call, "old=") == null);
+        try testing.expect(std.mem.find(u8, call, "new=") == null);
+        try testing.expect(std.mem.find(u8, call, "near=") == null);
+        pos = at + 5;
+    }
+}
+
+test "contract parity 8: prompts emit no stale codemode API shapes" {
+    const sh = prompt_hints.shell;
+    const shell_templates = [_][]const u8{
+        sh.NAV_SED_FMT,
+        sh.NAV_CAT_FMT,
+        sh.NAV_HEAD_FMT,
+        sh.NAV_TAIL_FMT,
+        sh.NAV_GREP_FMT,
+        sh.INLINE_JQ_FMT,
+        sh.INLINE_SED_RANGE_FMT,
+        sh.INLINE_SED_SUB_FMT,
+        sh.INLINE_SED_DEFAULT_FMT,
+        sh.INLINE_AWK_FMT,
+    };
+    for (shell_templates) |t| try expect_no_stale_codemode_api(t);
+    for (sh.INLINE_PYTHON_TEXT.values) |t| try expect_no_stale_codemode_api(t);
+    for (prompt_guides.TEXT.values) |t| try expect_no_stale_codemode_api(t);
+    for (prompt_guides.PHASE_TEXT.values) |t| try expect_no_stale_codemode_api(t);
+    for (prompt_guides.COMPOSITE_TEXT.values) |t| try expect_no_stale_codemode_api(t);
+
+    try expect_no_stale_codemode_api(prompt_codemode.DESC_HEAD);
+    try expect_no_stale_codemode_api(prompt_codemode.TAIL);
+    try expect_no_stale_codemode_api(prompt_codemode.ORCHESTRATOR_TAIL);
+    try expect_no_stale_codemode_api(prompt_codemode.SUBAGENT_TAIL_REPORT);
+    try expect_no_stale_codemode_api(prompt_codemode.ORACLE_TAIL);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_HEAD);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_MAIN);
 }

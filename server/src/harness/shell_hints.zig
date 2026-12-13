@@ -335,7 +335,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             if (b < a) return "";
             return arena.print(
                 prompts.NAV_SED_FMT,
-                .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
+                .{ std.json.fmt(w[3], .{}), a, b },
             );
         },
         .cat => {
@@ -520,7 +520,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
                 if (a >= 1 and b >= a) {
                     return arena.print(
                         prompts.INLINE_SED_RANGE_FMT,
-                        .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
+                        .{ std.json.fmt(w[3], .{}), a, b },
                     );
                 }
             }
@@ -849,20 +849,20 @@ test "reference read and explore: shell navigation hints" {
     const cases = [_]struct { command: []const u8, want: []const u8 }{
         .{
             .command = "sed -n 3,8p src/a.odin",
-            .want = "hint: read{path=\"src/a.odin\", offset=3, limit=6}",
+            .want = "hint: read{path=\"src/a.odin\", lines={3, 8}}",
         },
         .{
             .command = "sed -n '3,8p' py/b.py 2>/dev/null",
-            .want = "read{path=\"py/b.py\", offset=3, limit=6}",
+            .want = "read{path=\"py/b.py\", lines={3, 8}}",
         },
         .{ .command = "cat py/b.py", .want = "hint: read{path=\"py/b.py\"}" },
         .{
             .command = "ls src; head -20 src/a.odin",
-            .want = "hint: read{path=\"src/a.odin\", limit=20}",
+            .want = "hint: read{path=\"src/a.odin\", lines={1, 20}}",
         },
         .{
             .command = "tail -n 5 py/b.py",
-            .want = "hint: read{path=\"py/b.py\", offset=N, limit=5}",
+            .want = "hint: read{path=\"py/b.py\", tail=5}",
         },
         .{
             .command = "grep -rn 'foo' src --include=*.odin | head",
@@ -893,7 +893,7 @@ test "shell hints: a bash read or search of code files names its read or grep ca
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "hint: read{path=\"src/a.zig\", offset=10, limit=11}",
+        "hint: read{path=\"src/a.zig\", lines={10, 20}}",
         try bash_nav(arena, "sed -n 10,20p src/a.zig"),
     );
     try testing.expectEqualStrings(
@@ -901,11 +901,11 @@ test "shell hints: a bash read or search of code files names its read or grep ca
         try bash_nav(arena, "cd x && cat src/a.zig"),
     );
     try testing.expectEqualStrings(
-        "hint: read{path=\"a.go\", limit=40}",
+        "hint: read{path=\"a.go\", lines={1, 40}}",
         try bash_nav(arena, "head -n 40 a.go"),
     );
     try testing.expectEqualStrings(
-        "hint: read{path=\"a.go\", offset=N, limit=10}",
+        "hint: read{path=\"a.go\", tail=10}",
         try bash_nav(arena, "tail a.go"),
     );
     try testing.expectEqualStrings(
@@ -1375,9 +1375,8 @@ test "shell hints: inline_lua_snippet gives Lua equivalents for python, jq, sed,
 
     const sed_r = try inline_lua_snippet(arena, "sed -n '10,20p' src/main.zig");
     try testing.expect(
-        std.mem.find(u8, sed_r, "read{path=\"src/main.zig\", offset=10, limit=11}") != null,
+        std.mem.find(u8, sed_r, "read{path=\"src/main.zig\", lines={10, 20}}") != null,
     );
-
     const sed_s = try inline_lua_snippet(arena, "sed 's/foo/bar/g' src/a.zig");
     try testing.expect(std.mem.find(u8, sed_s, "re.gsub(s,") != null);
 

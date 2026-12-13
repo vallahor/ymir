@@ -42,6 +42,9 @@ const Rule = enum {
     /// Decision #343: a changed `_test.zig` file removed more `testing.expect*` calls than it
     /// added.
     assertion_removed,
+    /// Stale codemode API shape in a string literal (`tools.*`, `read{...offset=`, `edit{...old=`,
+    /// or JSON edit fixtures with both `\"old\"` and `\"new\"`).
+    stale_codemode_api,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
@@ -56,6 +59,7 @@ const Rule = enum {
             .todo_stub,
             .skipped_test,
             .assertion_removed,
+            .stale_codemode_api,
             => .review,
         };
     }
@@ -138,6 +142,7 @@ fn scan_line(line: []const u8) Hits {
                 if (compare_depth != null) hits.insert(.text_compare);
                 if (panic_depth != null and is_stub_panic_literal(text)) hits.insert(.todo_stub);
                 if (before[1] == .keyword_test) hits.insert(.inline_test_large_file);
+                if (has_stale_codemode_api(text)) hits.insert(.stale_codemode_api);
             },
             else => {},
         }
@@ -158,6 +163,33 @@ const TESTING_IDENT = std.StaticStringMap(void).initComptime(.{
     .{ "testing", {} },
 });
 
+const LEGACY_TOOLS_PREFIXES = [_][]const u8{
+    "tools.read{", "tools.edit{",  "tools.write{", "tools.grep{",
+    "tools.bash{", "tools.scout{", "tools.query{", "tools.run{",
+};
+
+fn has_stale_codemode_api(literal: []const u8) bool {
+    for (LEGACY_TOOLS_PREFIXES) |pat| {
+        if (std.mem.find(u8, literal, pat) != null) return true;
+    }
+    if (std.mem.find(u8, literal, "read{") != null and
+        std.mem.find(u8, literal, "offset=") != null)
+    {
+        return true;
+    }
+    if (std.mem.find(u8, literal, "edit{") != null and
+        (std.mem.find(u8, literal, "old=") != null or
+            std.mem.find(u8, literal, "near=") != null))
+    {
+        return true;
+    }
+    if (std.mem.find(u8, literal, "\\\"old\\\"") != null and
+        std.mem.find(u8, literal, "\\\"new\\\"") != null)
+    {
+        return true;
+    }
+    return false;
+}
 fn is_word_byte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
@@ -1185,4 +1217,37 @@ test "diff lint: assertion_removed flags net assertion loss in _test.zig files o
     , null);
     try std.testing.expectEqual(0, strengthened.counts.get(.assertion_removed));
     try std.testing.expectEqual(.review, Rule.assertion_removed.level());
+}
+
+test "diff lint: stale_codemode_api flags legacy codemode call shapes in literals" {
+    try expect_hits(
+        "    const a = \"{\\\"path\\\":\\\"a.zig\\\",\\\"old\\\":\\\"a\\\",\\\"new\\\":\\\"b\\\"}\";",
+        &.{.stale_codemode_api},
+    );
+    try expect_hits(
+        "    const h = \"hint: read{path=\\\"a.zig\\\", offset=1, limit=50}\";",
+        &.{.stale_codemode_api},
+    );
+    try expect_hits(
+        "    const e = \"edit{path=\\\"a.zig\\\", old=\\\"x\\\", new=\\\"y\\\"}\";",
+        &.{.stale_codemode_api},
+    );
+    try expect_hits(
+        "    const t = \"tools.read{path=\\\"a.zig\\\"}\";",
+        &.{.stale_codemode_api},
+    );
+    // Current positional/range shapes and query{offset=} stay clean.
+    try expect_hits(
+        "    const ok1 = \"{\\\"path\\\":\\\"a.zig\\\",\\\"lines\\\":[1,1],\\\"replace\\\":\\\"b\\\"}\";",
+        &.{},
+    );
+    try expect_hits(
+        "    const ok2 = \"hint: read{path=\\\"a.zig\\\", lines={1, 50}}\";",
+        &.{},
+    );
+    try expect_hits(
+        "    const ok3 = \"query{from=\\\"files\\\", limit=20, offset=0}\";",
+        &.{},
+    );
+    try std.testing.expectEqual(.review, Rule.stale_codemode_api.level());
 }

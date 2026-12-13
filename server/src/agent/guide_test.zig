@@ -417,7 +417,7 @@ test "guide hint reference tests" {
     // An edit of a file with no test file: the batch edits, and only the reads name a source.
     const edit_n: Call = .{
         .name = "edit",
-        .args = "{\"path\":\"src/n.odin\",\"old\":\"a\",\"new\":\"b\"}",
+        .args = "{\"path\":\"src/n.odin\",\"lines\":[1,1],\"replace\":\"b\"}",
     };
     const hint = "\n" ++ PREFIX ++ "If you will change";
     // A script that only reads gets no tests hint: a question needs none.
@@ -442,7 +442,7 @@ test "guide hint reference tests" {
     // A file the batch changed is no "If you will change": its read or edit names no tests.
     const edit_b: Call = .{
         .name = "edit",
-        .args = "{\"path\":\"src/b.odin\",\"old\":\"a\",\"new\":\"b\"}",
+        .args = "{\"path\":\"src/b.odin\",\"lines\":[1,1],\"replace\":\"b\"}",
     };
     for ([_][]const Call{ &.{edit_b}, &.{ read_b, edit_b } }) |calls| {
         var edited: Guide = .init(testing.allocator);
@@ -791,7 +791,7 @@ test "guide: a refused call is neither a verification nor a mutation" {
         },
         .{
             .name = "edit",
-            .args = "{\"path\":\"a.zig\",\"old\":\"a\",\"new\":\"b\"}",
+            .args = "{\"path\":\"a.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
             .text = "Blocked",
             .failed = true,
             .refused = true,
@@ -853,7 +853,7 @@ test "guide: the phase line reads a script's nested calls and is not sent twice 
     const edit = [_]Call{
         .{
             .name = "edit",
-            .args = "{\"path\":\"/p/src/b.zig\",\"old\":\"a\",\"new\":\"b\"}",
+            .args = "{\"path\":\"/p/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
         },
     };
     const change = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .nested = &edit }};
@@ -890,7 +890,7 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
     try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several subagents"));
     const refused = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"a.zig\",\"old\":\"a\",\"new\":\"b\"}",
+        .args = "{\"path\":\"a.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
         .failed = true,
         .refused = true,
     }};
@@ -3201,9 +3201,8 @@ test "guide: route bench replay produces no route guide line" {
         .{
             .name = "edit",
             .args = "{\"path\":\"/w/server/src/agent/guide.zig\"," ++
-                "\"old\":\"a\",\"new\":\"b\"}",
+                "\"lines\":[1,1],\"replace\":\"b\"}",
         },
-        .{ .name = "bash", .args = "{\"command\":\"zig build check\"}", .text = "ok" },
     };
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
@@ -3258,16 +3257,17 @@ test "guide: route classifies bare globals and detects nested edits" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
+    const live = [_][]const u8{"yw_inv"};
     const ctx: Context = .{
         .io = testing.io,
         .cwd = "/w",
-        .route = .{ .role = .main, .inline_verb = .code },
+        .route = .{ .role = .main, .inline_verb = .code, .live_children = &live },
     };
 
     // Bare edit and nested codemode bare write fire route_inline identically.
     const bare_edit = [_]Call{.{
         .name = "edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
+        .args = "{\"path\":\"/w/src/app.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
     }};
     var g1: Guide = .init(testing.allocator);
     defer g1.deinit();
