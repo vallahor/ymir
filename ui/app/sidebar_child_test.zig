@@ -1634,7 +1634,7 @@ test "sidebar: dismissing 64 ended subagents then launching 3 live ones shows no
 
 // Regression test: even at the full roster ceiling, dismissing all ended subagents and launching
 // 3 new live subagents evicts dismissed slots without creating any phantom "+N more" row.
-test "sidebar: dismissing full-ceiling ended subagents then launching 3 live ones shows no +N more" {
+test "sidebar: dismissing ceiling ended subagents then launching 3 live shows no +N more" {
     const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
     var s = try Screen.init();
     defer s.deinit();

@@ -1932,9 +1932,8 @@ pub const Tabs = struct {
             },
         }
     }
-
-    /// Picks the oldest ended slot with no open tab, no pending cleanup, and no live dependent,
-    /// preferring already-dismissed ended slots first so reusing them does not inflate `counts.more`.
+    /// Picks the oldest ended slot with no open tab, no pending cleanup, and no live dependent.
+    /// Prefers already-dismissed ended slots so reusing them does not inflate `counts.more`.
     fn evict_ended_slot(self: *const Tabs, dismissed: ?*const Dismissals) Eviction {
         var first_listed: ?u32 = null;
         for (0..self.count) |idx| {
@@ -2913,10 +2912,8 @@ test "subagent_tabs: running subagents take the slots before ended ones past ros
 }
 
 // no reference test: the reference cut the roster with no "+N more" row (user shots
-//   2026-12-05: "+6 more" and no row while 6 subagents ran).
-test "subagent_tabs: a background owner's running subagents take the slots before ended ones past ceiling" {
+test "subagent_tabs: background running subagents take slots before ended past ceiling" {
     const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX + 12);
-    defer testing.allocator.free(rows);
     const ids = try testing.allocator.alloc([16]u8, rows.len);
     defer testing.allocator.free(ids);
     try roster_live_first(rows, ids, 6);

@@ -1433,7 +1433,15 @@ fn side_subagents(
             top_count += 1;
         }
     }
-    const nested = try nest_reviews(&bg_cache, arena, arena, all[0..n], tops[0..top_count], &.{}, null);
+    const nested = try nest_reviews(
+        &bg_cache,
+        arena,
+        arena,
+        all[0..n],
+        tops[0..top_count],
+        &.{},
+        null,
+    );
     // Remap relative offsets back to background indices in app.side.forest_cache.
     app.side.forest_cache.valid = false;
     app.side.forest_cache.rows.clearRetainingCapacity();
@@ -5123,7 +5131,15 @@ test "sidebar: nest_reviews nests reviews, flattens cycles, and subagent_depth c
         .{ .id = "yw_cyc2", .spawn_parent = "yw_cyc1", .running = true },
     };
     const tops = [_]u32{ 0, 1, 2, 3 };
-    const forest = try nest_reviews(&cache, testing.allocator, testing.allocator, &inputs, &tops, &.{}, null);
+    const forest = try nest_reviews(
+        &cache,
+        testing.allocator,
+        testing.allocator,
+        &inputs,
+        &tops,
+        &.{},
+        null,
+    );
     // yw_rev nests under yw_a at depth 1.
     try testing.expectEqual(@as(u32, 0), forest[0].index);
     try testing.expectEqual(@as(u8, 0), forest[0].depth);
