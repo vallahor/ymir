@@ -1176,7 +1176,12 @@ fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Erro
                     },
                     .diff => {
                         if (out.items.len > 0) {
-                            try append_capped_utf8(&out, arena, "\n", SESSION_UPDATE_TEXT_MAX_BYTES);
+                            try append_capped_utf8(
+                                &out,
+                                arena,
+                                "\n",
+                                SESSION_UPDATE_TEXT_MAX_BYTES,
+                            );
                         }
                         try append_capped_utf8(
                             &out,
