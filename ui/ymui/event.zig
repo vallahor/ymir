@@ -389,10 +389,15 @@ test "the event list coalesces consecutive wheel events with matching modifiers"
     const gpa = testing.allocator;
     var list: EventList = .empty;
     defer list.deinit(gpa);
-    try list.append_wheel(gpa, .{ .position = .{ .x = 1, .y = 2 }, .delta = .{ .x = 0.5, .y = 1.5 } });
-    try list.append_wheel(gpa, .{ .position = .{ .x = 3, .y = 4 }, .delta = .{ .x = -0.25, .y = 2.0 } });
     try list.append_wheel(gpa, .{
-        .position = .{ .x = 5, .y = 6 },
+        .position = .{ .x = 1, .y = 2 },
+        .delta = .{ .x = 0.5, .y = 1.5 },
+    });
+    try list.append_wheel(gpa, .{
+        .position = .{ .x = 3, .y = 4 },
+        .delta = .{ .x = -0.25, .y = 2.0 },
+    });
+    try list.append_wheel(gpa, .{
         .mods = .{ .shift = true },
         .delta = .{ .x = 1.0, .y = -3.0 },
     });

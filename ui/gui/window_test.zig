@@ -122,7 +122,7 @@ fn push_motion(window: *sdl.SDL_Window, x: f32, y: f32, state: sdl.SDL_MouseButt
     try testing.expect(sdl.SDL_PushEvent(&ev));
 }
 
-test "window: hover-rect motion filter suppresses static background wake and wakes on crossings, drag, or menu" {
+test "window: hover-rect filter drops background wake and wakes on crossings, drag, or menu" {
     const ymui = @import("ymui");
     const gpa = testing.allocator;
 
@@ -147,7 +147,7 @@ test "window: hover-rect motion filter suppresses static background wake and wak
     const Screen = struct {
         menu: bool = false,
         hover_box: ymui.metrics.Rect = .{},
-        pub fn run(self: *@This(), c: *ymui.Context) !void {
+        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
             if (self.menu) c.menu_open_now = true;
             _ = try ymui.box_begin(c, @src(), .{
                 .width = .grow,
@@ -220,7 +220,7 @@ test "window: hover-rect motion filter suppresses static background wake and wak
     try testing.expectEqual(ymui.renderer.Wake.input, menu_wake);
 }
 
-test "window: dense 40K-glyph command frame hashes tiles without OPS_MAX fallback and skips clean tiles" {
+test "window: dense 40K-glyph frame hashes tiles without OPS_MAX fallback and skips clean" {
     const ymui = @import("ymui");
     const gpa = testing.allocator;
     const Command = ymui.command.Command;
@@ -270,8 +270,7 @@ test "window: dense 40K-glyph command frame hashes tiles without OPS_MAX fallbac
     try testing.expect(!r.last_paint.fallback);
     try testing.expectEqual(@as(u32, 100), r.last_paint.total_tiles);
     try testing.expectEqual(@as(u32, 100), r.last_paint.dirty_tiles);
-
-    // Frame 1: identical 40K-glyph frame has 0 dirty tiles and skips painting/presenting completely.
+    // Frame 1: identical 40K-glyph frame has 0 dirty tiles and skips paint and present.
     try r.begin_frame();
     try r.end_frame(&.{
         .metrics = r.metrics(),

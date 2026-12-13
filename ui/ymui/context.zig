@@ -1794,7 +1794,10 @@ fn export_motion_filter(ctx: *Context) void {
     if (!all) {
         for (ctx.probes.items) |item| switch (item) {
             .target => |target| {
-                const box = if (target.clip) |clip| rect_intersect(target.box, clip) else target.box;
+                const box = if (target.clip) |clip|
+                    rect_intersect(target.box, clip)
+                else
+                    target.box;
                 if (box.width > 0 and box.height > 0) {
                     if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
                         all = true;

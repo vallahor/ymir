@@ -184,12 +184,12 @@ pub const Renderer = struct {
     sample: frame_stats.Sample = .{},
     presents: u64 = 0,
     last_present_ms: ?u64 = null,
-    /// Display refresh interval in milliseconds (clamped 4..16 ms), synced on init and display change.
+    /// Display refresh interval in ms (clamped 4..16 ms), synced on init and display change.
     refresh_ms: u64 = ymui.renderer.FRAME_INTERVAL_MS,
-    /// Latest pointer coordinates in logical window units (always updated even on filtered motion).
+    /// Latest logical pointer coordinates (always updated even on filtered motion).
     pointer_position: ymui.metrics.Point = .{ .x = -1, .y = -1 },
     has_pointer: bool = false,
-    /// Exported hover and tracking rectangles from the previous frame for OS mouse-motion filtering.
+    /// Exported hover and tracking rects from the last frame for mouse-motion filtering.
     hover_rects: std.ArrayList(ymui.metrics.Rect) = .empty,
     track_rects: std.ArrayList(ymui.metrics.Rect) = .empty,
     motion_all: bool = true,
@@ -1312,7 +1312,8 @@ pub const Renderer = struct {
             if (r.event_list.events.items.len > 0 or r.quit_request != null) return .input;
             for (others) |other| {
                 const item = other orelse continue;
-                if (item.event_list.events.items.len > 0 or item.quit_request != null) return .input;
+                if (item.event_list.events.items.len > 0 or item.quit_request != null)
+                    return .input;
                 if (item.expose_pending) return .input;
             }
             if (!got or woke or exposed or r.expose_pending) break;
