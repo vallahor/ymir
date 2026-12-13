@@ -291,8 +291,10 @@ pub const TextBuffer = struct {
     /// Leading bytes known to come from typing. A paste cannot extend this prefix.
     typed_prefix: u32 = 0,
     /// A caret the caller set with the text: the input moves its caret there (and drops its
-    /// selection) in its next frame. `set` puts it at the end.
+    /// selection unless `anchor_to` is also set) in its next frame. `set` puts it at the end.
     caret_to: ?u32 = null,
+    /// Optional selection anchor set alongside `caret_to`.
+    anchor_to: ?u32 = null,
     /// The caller recorded its change of the text as an undo step: with `caret_to` the undo
     /// steps stay.
     undo_kept: bool = false,
@@ -1151,8 +1153,14 @@ pub fn draw_field(
     const masked = options.presentation != .plain and !frame.revealed;
     const edit = try ctx.state(Edit, id, 0, .{ .caret = buffer.len, .anchor = buffer.len });
     if (buffer.caret_to) |at| {
-        edit.move(@min(at, buffer.len), false);
+        if (buffer.anchor_to) |anchor_at| {
+            edit.move(@min(anchor_at, buffer.len), false);
+            edit.move(@min(at, buffer.len), true);
+        } else {
+            edit.move(@min(at, buffer.len), false);
+        }
         buffer.caret_to = null;
+        buffer.anchor_to = null;
         if (options.undo) |steps| {
             if (!buffer.undo_kept) steps.clear();
         }

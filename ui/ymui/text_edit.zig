@@ -542,6 +542,28 @@ pub const Undo = struct {
         }
     };
 
+    /// Compact owned copy of an undo/redo history (only used steps and bytes, no reserved slack).
+    pub const Saved = struct {
+        undo_steps: []Snapshot = &.{},
+        undo_bytes: []u8 = &.{},
+        redo_steps: []Snapshot = &.{},
+        redo_bytes: []u8 = &.{},
+        kind: Kind = .none,
+        kind_ms: u64 = 0,
+
+        pub fn is_empty(saved: Saved) bool {
+            return saved.undo_steps.len == 0 and saved.redo_steps.len == 0;
+        }
+
+        pub fn deinit(saved: *Saved, gpa: std.mem.Allocator) void {
+            if (saved.undo_steps.len != 0) gpa.free(saved.undo_steps);
+            if (saved.undo_bytes.len != 0) gpa.free(saved.undo_bytes);
+            if (saved.redo_steps.len != 0) gpa.free(saved.redo_steps);
+            if (saved.redo_bytes.len != 0) gpa.free(saved.redo_bytes);
+            saved.* = .{};
+        }
+    };
+
     undo_stack: Stack = .{},
     redo_stack: Stack = .{},
     kind: Kind = .none,
@@ -553,6 +575,71 @@ pub const Undo = struct {
         undo.* = undefined;
     }
 
+    fn save_stack(
+        stack: *const Stack,
+        gpa: std.mem.Allocator,
+        max_bytes: u32,
+    ) std.mem.Allocator.Error!struct { steps: []Snapshot, bytes: []u8 } {
+        const count = stack.steps.items.len;
+        if (count == 0 or max_bytes == 0) return .{ .steps = &.{}, .bytes = &.{} };
+        const total = stack.bytes.items.len;
+        var first: usize = count;
+        while (first > 0) {
+            const start = stack.start_of(first - 1);
+            if (total - start > max_bytes) break;
+            first -= 1;
+        }
+        if (first == count) return .{ .steps = &.{}, .bytes = &.{} };
+        const base = stack.start_of(first);
+        const bytes = try gpa.dupe(u8, stack.bytes.items[base..total]);
+        errdefer gpa.free(bytes);
+        const steps = try gpa.dupe(Snapshot, stack.steps.items[first..count]);
+        for (steps) |*step| step.end -= base;
+        return .{ .steps = steps, .bytes = bytes };
+    }
+
+    /// Saves a compact copy of the newest undo and redo steps within `max_bytes` per stack.
+    pub fn save(
+        undo: *const Undo,
+        gpa: std.mem.Allocator,
+        max_bytes: u32,
+    ) std.mem.Allocator.Error!Saved {
+        const u = try save_stack(&undo.undo_stack, gpa, max_bytes);
+        errdefer {
+            if (u.steps.len != 0) gpa.free(u.steps);
+            if (u.bytes.len != 0) gpa.free(u.bytes);
+        }
+        const r = try save_stack(&undo.redo_stack, gpa, max_bytes);
+        return .{
+            .undo_steps = u.steps,
+            .undo_bytes = u.bytes,
+            .redo_steps = r.steps,
+            .redo_bytes = r.bytes,
+            .kind = undo.kind,
+            .kind_ms = undo.kind_ms,
+        };
+    }
+
+    /// Replaces this history with a previously saved snapshot.
+    pub fn restore(
+        undo: *Undo,
+        gpa: std.mem.Allocator,
+        saved: Saved,
+    ) std.mem.Allocator.Error!void {
+        undo.clear();
+        if (saved.is_empty()) return;
+        try undo.reserve(gpa);
+        if (saved.undo_steps.len <= STEPS_MAX and saved.undo_bytes.len <= BYTES_MAX) {
+            undo.undo_stack.steps.appendSliceAssumeCapacity(saved.undo_steps);
+            undo.undo_stack.bytes.appendSliceAssumeCapacity(saved.undo_bytes);
+        }
+        if (saved.redo_steps.len <= STEPS_MAX and saved.redo_bytes.len <= BYTES_MAX) {
+            undo.redo_stack.steps.appendSliceAssumeCapacity(saved.redo_steps);
+            undo.redo_stack.bytes.appendSliceAssumeCapacity(saved.redo_bytes);
+        }
+        undo.kind = saved.kind;
+        undo.kind_ms = saved.kind_ms;
+    }
     /// Takes the memory of both stacks; later calls take nothing.
     pub fn reserve(undo: *Undo, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
         try undo.undo_stack.reserve(gpa);
@@ -788,4 +875,38 @@ test "ymui text edit: undo drops the oldest steps at the byte limit" {
     undo.record(.{ .text = big, .caret = 1, .anchor = 0 }, .step, true, 0);
     try testing.expectEqual(2, undo.undo_count());
     try testing.expectEqual(1, undo.undo_step(.{ .text = "", .caret = 0, .anchor = 0 }).?.caret);
+}
+
+test "ymui text edit: undo save and restore preserves newest steps compactly" {
+    const gpa = testing.allocator;
+    var src: Undo = .{};
+    defer src.deinit(gpa);
+    try src.reserve(gpa);
+    src.record(.{ .text = "first", .caret = 5, .anchor = 5 }, .step, true, 100);
+    src.record(.{ .text = "second", .caret = 6, .anchor = 2 }, .step, true, 200);
+    src.record(.{ .text = "third", .caret = 5, .anchor = 5 }, .step, true, 300);
+    _ = src.undo_step(.{ .text = "fourth", .caret = 6, .anchor = 6 }).?;
+
+    var saved = try src.save(gpa, 64);
+    defer saved.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), saved.undo_steps.len);
+    try testing.expectEqual(@as(usize, 1), saved.redo_steps.len);
+
+    var dst: Undo = .{};
+    defer dst.deinit(gpa);
+    try dst.restore(gpa, saved);
+    try testing.expectEqual(@as(u32, 2), dst.undo_count());
+    try testing.expectEqual(@as(u32, 1), dst.redo_count());
+    const step = dst.undo_step(.{ .text = "third", .caret = 5, .anchor = 5 }).?;
+    try testing.expectEqualStrings("second", step.text);
+    try testing.expectEqual(@as(u32, 6), step.caret);
+    try testing.expectEqual(@as(u32, 2), step.anchor);
+    // Byte bound keeps only the newest steps that fit.
+    var small = try src.save(gpa, 6);
+    defer small.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), small.undo_steps.len);
+    var dst_small: Undo = .{};
+    defer dst_small.deinit(gpa);
+    try dst_small.restore(gpa, small);
+    try testing.expectEqualStrings("second", dst_small.undo_step(.{ .text = "x", .caret = 1, .anchor = 1 }).?.text);
 }

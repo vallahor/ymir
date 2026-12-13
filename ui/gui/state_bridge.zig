@@ -294,7 +294,7 @@ pub fn restore_with_images(
         const caret: u32 = if (restored != null) @intCast(value.len) else @intCast(@max(0, draft.caret));
         try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret);
     }
-    app.composer.arrive(app.new_draft_key);
+    app.composer.arrive(app.gpa, app.new_draft_key);
     if (state.dock) |d| app.ui_state.docks = d.docks;
 }
 

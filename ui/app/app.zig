@@ -2667,7 +2667,7 @@ pub const App = struct {
             app.order_pending = view.order.items.len != 0;
             app.shell_item_len = 0;
             app.composer.clear_failure_notice();
-            app.composer.arrive(id);
+            app.composer.arrive(app.gpa, id);
             if (app.queues.slot_for(id)) |slot| {
                 slot.watching = false;
                 app.set_shell_item(slot.shell[0..slot.shell_len]);
@@ -8273,6 +8273,11 @@ pub const App = struct {
                         if (try app.composer.accept_suggestion(app.gpa, ctx.now_ms)) {
                             ctx.refresh(@src());
                         }
+                    } else if (pane == .composer and !app.composer.chip_focused(ctx) and
+                        app.composer.editing == .none and
+                        try app.composer.indent_list_lines(app.gpa, false, ctx.now_ms))
+                    {
+                        ctx.refresh(@src());
                     } else if (pane == .composer and
                         app.composer.next_chip_focus(ctx.focus) != null)
                     {

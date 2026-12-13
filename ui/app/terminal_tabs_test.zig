@@ -174,3 +174,47 @@ test "terminal: first unlaid frame leaves grid null and settled frame computes r
     try testing.expect(grid.columns > 2);
     try testing.expect(grid.rows > 1);
 }
+
+test "terminal: Cmd+F opens search, counts and steps matches without sending keys to PTY, Esc closes" {
+    var screen: Screen = undefined;
+    try screen.init(1);
+    defer screen.deinit();
+    gpa.free(screen.tab().screen.?);
+    screen.tab().screen = try gpa.dupe(u8, "error: first\nok line\nERROR: second\nerror: third");
+    try screen.settle();
+
+    // Cmd+F opens and focuses the find bar; typing goes to the query, never to PTY input.
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = .{ .super = true } } });
+    try screen.settle();
+    try testing.expect(screen.tab().find.shown);
+    try testing.expect(screen.ctx.find_tag("terminal_find") != null);
+
+    screen.tab().input.clearRetainingCapacity();
+    try screen.t.write_text("error");
+    try screen.settle();
+    try testing.expectEqualStrings("", screen.tab().input.items);
+    try testing.expectEqualStrings("error", screen.tab().find.query_text());
+    try testing.expectEqual(@as(u32, 3), screen.tab().find.count);
+    try testing.expectEqual(@as(u32, 0), screen.tab().find.current);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "1/3") != null);
+
+    // Enter advances to next match; Shift+Enter steps back.
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(@as(u32, 1), screen.tab().find.current);
+    try testing.expectEqualStrings("", screen.tab().input.items);
+
+    try screen.t.press_key(.enter, .{ .shift = true });
+    try screen.settle();
+    try testing.expectEqual(@as(u32, 0), screen.tab().find.current);
+
+    // Esc closes the find bar and returns keyboard input to the terminal.
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.tab().find.shown);
+    try testing.expect(screen.ctx.find_tag("terminal_find") == null);
+
+    try screen.t.write_text("ls");
+    try screen.settle();
+    try testing.expectEqualStrings("ls", screen.tab().input.items);
+}

@@ -54,13 +54,16 @@ pub const Span = struct {
     len: u32,
 };
 
-/// The text of a session the box left: its session id and its text in `draft_bytes`.
+/// Maximum undo/redo bytes retained per saved session draft.
+pub const DRAFT_UNDO_BYTES_MAX: u32 = 64 * 1024;
+
+/// The text of a session the box left: its session id, text in `draft_bytes`, and saved undo.
 pub const Draft = struct {
     key: Span,
     text: Span,
     caret: u32,
+    undo: ymui.Editor.Undo.Saved = .{},
 };
-
 const footer = @import("prompt_footer.zig");
 
 pub const DrawOptions = struct {
@@ -245,9 +248,9 @@ pub const Composer = struct {
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     caret_to: ?u32 = null,
+    anchor_to: ?u32 = null,
     /// The change from outside is an undo step (`apply`): the undo steps stay.
     undo_kept: bool = false,
-    /// The chips of the run (big pastes, diffs, quotes, files) and the texts they stand for.
     tokens: mention_file.Tokens = .{},
     /// Composer trigger table for drawing inline `@path`, symbol and subagent chips.
     triggers: @import("state.zig").TriggerTable = @import("state.zig").TRIGGERS_DEFAULT,
@@ -262,9 +265,9 @@ pub const Composer = struct {
     chip_target_count: u8 = 0,
     next_chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
     next_chip_target_count: u8 = 0,
-    /// The caret of the box after the last frame.
+    /// The caret and selection anchor of the box after the last frame.
     caret: u32 = 0,
-    /// The prompts of the open session, oldest first.
+    anchor: u32 = 0,
     history: std.ArrayList(Span) = .empty,
     history_bytes: std.ArrayList(u8) = .empty,
     /// The history entry in the box; null: the user's own text.
@@ -293,13 +296,13 @@ pub const Composer = struct {
         composer.history.deinit(gpa);
         composer.history_bytes.deinit(gpa);
         composer.draft.deinit(gpa);
+        for (composer.drafts.items) |*saved| saved.undo.deinit(gpa);
         composer.drafts.deinit(gpa);
         composer.draft_bytes.deinit(gpa);
         composer.undo.deinit(gpa);
         composer.tokens.deinit(gpa);
         composer.images.deinit(gpa);
         composer.inline_chips.deinit(gpa);
-        composer.* = undefined;
     }
 
     pub fn set_paste_dir(composer: *Composer, dir: []const u8) void {
@@ -520,6 +523,7 @@ pub const Composer = struct {
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
         composer.caret_to = composer.len;
+        composer.anchor_to = null;
         composer.undo_kept = false;
         composer.chip_target_count = 0;
     }
@@ -1489,24 +1493,30 @@ pub const Composer = struct {
         composer.draft.clearRetainingCapacity();
     }
 
-    /// The box leaves the session `key`: the user's own text waits in the session's draft, and
-    /// the box empties. A blank text keeps no draft.
+    /// The box leaves the session `key`: the user's own text and undo history wait in the
+    /// session's draft, and the box empties. A blank text keeps no draft.
     pub fn leave(composer: *Composer, gpa: Allocator, key: []const u8) Allocator.Error!void {
         const browsing = composer.history_cursor != null;
         const own = if (browsing) composer.draft.items else composer.text();
         const caret = if (browsing) composer.draft_caret else composer.caret;
-        if (composer.find_draft(key)) |index| composer.drop_draft(index);
+        if (composer.find_draft(key)) |index| composer.drop_draft(gpa, index);
         if (std.mem.trim(u8, own, " \t\r\n").len > 0) {
-            try composer.put_draft(gpa, key, own, caret);
+            var saved_undo: ymui.Editor.Undo.Saved = if (!browsing)
+                try composer.undo.save(gpa, DRAFT_UNDO_BYTES_MAX)
+            else
+                .{};
+            errdefer saved_undo.deinit(gpa);
+            try composer.put_draft_with_undo(gpa, key, own, caret, saved_undo);
         }
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
         composer.clear_suggestion();
+        composer.undo.clear();
         composer.set_text("");
     }
-    /// The box comes to the session `key`: its draft comes back, unless the box got a text
-    /// meanwhile; that text belongs to the session now.
-    pub fn arrive(composer: *Composer, key: []const u8) void {
+    /// The box comes to the session `key`: its draft and undo history come back, unless the box
+    /// got a text meanwhile; that text belongs to the session now.
+    pub fn arrive(composer: *Composer, gpa: Allocator, key: []const u8) void {
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
         const index = composer.find_draft(key) orelse return;
@@ -1514,8 +1524,17 @@ pub const Composer = struct {
             const found = composer.drafts.items[index];
             composer.set_text(composer.draft_bytes.items[found.text.start..][0..found.text.len]);
             composer.caret_to = @min(found.caret, composer.len);
+            if (!found.undo.is_empty()) {
+                if (composer.undo.restore(gpa, found.undo)) {
+                    composer.undo_kept = true;
+                } else |_| {
+                    composer.undo.clear();
+                }
+            } else {
+                composer.undo.clear();
+            }
         }
-        composer.drop_draft(index);
+        composer.drop_draft(gpa, index);
     }
 
     pub fn draft_count(composer: *const Composer) u32 {
@@ -1538,6 +1557,17 @@ pub const Composer = struct {
         value: []const u8,
         caret: u32,
     ) Allocator.Error!void {
+        return composer.put_draft_with_undo(gpa, key, value, caret, .{});
+    }
+
+    fn put_draft_with_undo(
+        composer: *Composer,
+        gpa: Allocator,
+        key: []const u8,
+        value: []const u8,
+        caret: u32,
+        saved_undo: ymui.Editor.Undo.Saved,
+    ) Allocator.Error!void {
         const need = key.len + value.len;
         assert(need <= DRAFTS_BYTES_MAX);
         try composer.drafts.ensureUnusedCapacity(gpa, 1);
@@ -1547,7 +1577,7 @@ pub const Composer = struct {
             const full_count = composer.drafts.items.len >= DRAFTS_MAX;
             const full_bytes = composer.draft_bytes.items.len + need > DRAFTS_BYTES_MAX;
             if (!full_count and !full_bytes) break;
-            composer.drop_draft(0);
+            composer.drop_draft(gpa, 0);
         }
         const start: u32 = @intCast(composer.draft_bytes.items.len);
         composer.draft_bytes.appendSliceAssumeCapacity(key);
@@ -1556,11 +1586,13 @@ pub const Composer = struct {
             .key = .{ .start = start, .len = @intCast(key.len) },
             .text = .{ .start = start + @as(u32, @intCast(key.len)), .len = @intCast(value.len) },
             .caret = caret,
+            .undo = saved_undo,
         });
     }
-    fn drop_draft(composer: *Composer, index: u32) void {
+    fn drop_draft(composer: *Composer, gpa: Allocator, index: u32) void {
         assert(index < composer.drafts.items.len);
-        const dropped = composer.drafts.orderedRemove(index);
+        var dropped = composer.drafts.orderedRemove(index);
+        dropped.undo.deinit(gpa);
         const start = dropped.key.start;
         const len = dropped.key.len + dropped.text.len;
         const bytes = composer.draft_bytes.items;
@@ -1572,6 +1604,167 @@ pub const Composer = struct {
             found.key.start -= len;
             found.text.start -= len;
         }
+    }
+
+    fn is_markdown_list_line(line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+        if (i + 1 >= line.len) return false;
+        const ch = line[i];
+        if (ch == '-' or ch == '*' or ch == '+') {
+            return line[i + 1] == ' ' or line[i + 1] == '\t';
+        }
+        if (std.ascii.isDigit(ch)) {
+            var j = i;
+            while (j < line.len and std.ascii.isDigit(line[j])) : (j += 1) {}
+            if (j + 1 < line.len and (line[j] == '.' or line[j] == ')') and
+                (line[j + 1] == ' ' or line[j + 1] == '\t'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Indents (`outdent == false`) or outdents (`outdent == true`) Markdown list lines covered by
+    /// the caret or selection as one undo step. Returns false when the covered lines are not list
+    /// items so Tab / Shift+Tab can fall through to normal focus handling.
+    pub fn indent_list_lines(
+        composer: *Composer,
+        gpa: Allocator,
+        outdent: bool,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        if (composer.len == 0) return false;
+        const src = composer.text();
+        const cur_caret = @min(composer.caret_to orelse composer.caret, composer.len);
+        const cur_anchor = @min(composer.anchor_to orelse composer.anchor, composer.len);
+        const had_selection = cur_anchor != cur_caret;
+        const lo = @min(cur_anchor, cur_caret);
+        var hi = @max(cur_anchor, cur_caret);
+        // A multi-line selection ending at column 0 of the next line excludes that trailing line.
+        if (had_selection and hi > lo and src[hi - 1] == '\n') hi -= 1;
+
+        var range_start: usize = lo;
+        while (range_start > 0 and src[range_start - 1] != '\n') : (range_start -= 1) {}
+        var range_end: usize = hi;
+        while (range_end < src.len and src[range_end] != '\n') : (range_end += 1) {}
+
+        // Every non-empty line in the range must be a Markdown list item (and at least one exists).
+        var list_lines: u32 = 0;
+        var scan: usize = range_start;
+        while (scan <= range_end) {
+            const line_end = std.mem.indexOfScalarPos(u8, src[0..range_end], scan, '\n') orelse range_end;
+            const line = src[scan..line_end];
+            if (std.mem.trim(u8, line, " \t\r").len != 0) {
+                if (!is_markdown_list_line(line)) return false;
+                list_lines += 1;
+            }
+            if (line_end >= range_end) break;
+            scan = line_end + 1;
+        }
+        if (list_lines == 0) return false;
+
+        var out: [TEXT_BYTES_MAX]u8 = undefined;
+        var out_len: usize = 0;
+        @memcpy(out[0..range_start], src[0..range_start]);
+        out_len = range_start;
+
+        var new_caret: u32 = cur_caret;
+        var new_anchor: u32 = cur_anchor;
+        var changed = false;
+
+        scan = range_start;
+        while (scan <= range_end) {
+            const line_end = std.mem.indexOfScalarPos(u8, src[0..range_end], scan, '\n') orelse range_end;
+            const line = src[scan..line_end];
+            const non_empty = std.mem.trim(u8, line, " \t\r").len != 0;
+            const has_nl = line_end < range_end;
+            const suffix_len: usize = if (has_nl) 1 else 0;
+            const delta_signed: i64 = if (!non_empty)
+                0
+            else if (!outdent) blk: {
+                if (out_len + 2 + line.len + suffix_len > TEXT_BYTES_MAX) return false;
+                out[out_len] = ' ';
+                out[out_len + 1] = ' ';
+                @memcpy(out[out_len + 2 ..][0..line.len], line);
+                out_len += 2 + line.len;
+                changed = true;
+                break :blk 2;
+            } else blk: {
+                var strip: usize = 0;
+                if (line.len > 0 and line[0] == '\t') {
+                    strip = 1;
+                } else {
+                    while (strip < 2 and strip < line.len and line[strip] == ' ') : (strip += 1) {}
+                }
+                const kept = line[strip..];
+                if (out_len + kept.len + suffix_len > TEXT_BYTES_MAX) return false;
+                @memcpy(out[out_len..][0..kept.len], kept);
+                out_len += kept.len;
+                if (strip > 0) changed = true;
+                break :blk -@as(i64, @intCast(strip));
+            };
+            if (!non_empty) {
+                if (out_len + line.len + suffix_len > TEXT_BYTES_MAX) return false;
+                @memcpy(out[out_len..][0..line.len], line);
+                out_len += line.len;
+            }
+            if (has_nl) {
+                out[out_len] = '\n';
+                out_len += 1;
+            }
+
+            if (delta_signed != 0) {
+                new_caret = adjust_indent_pos(new_caret, cur_caret, scan, line_end, delta_signed, had_selection and cur_caret == lo);
+                new_anchor = adjust_indent_pos(new_anchor, cur_anchor, scan, line_end, delta_signed, had_selection and cur_anchor == lo);
+            }
+            if (!has_nl) break;
+            scan = line_end + 1;
+        }
+        const tail = src[range_end..];
+        if (out_len + tail.len > TEXT_BYTES_MAX) return false;
+        @memcpy(out[out_len..][0..tail.len], tail);
+        out_len += tail.len;
+
+        if (!changed) return true;
+        if (composer.history_cursor != null) composer.history_cancel();
+        try composer.undo.reserve(gpa);
+        composer.undo.record(.{
+            .text = src,
+            .caret = cur_caret,
+            .anchor = cur_anchor,
+        }, .step, true, now_ms);
+        @memcpy(composer.bytes[0..out_len], out[0..out_len]);
+        composer.len = @intCast(out_len);
+        composer.caret = @min(new_caret, composer.len);
+        composer.anchor = @min(new_anchor, composer.len);
+        composer.caret_to = composer.caret;
+        composer.anchor_to = if (had_selection) composer.anchor else null;
+        composer.undo_kept = true;
+        return true;
+    }
+
+    fn adjust_indent_pos(
+        current: u32,
+        orig: u32,
+        line_start: usize,
+        line_end: usize,
+        delta: i64,
+        pin_start: bool,
+    ) u32 {
+        if (orig < line_start) return current;
+        if (delta > 0) {
+            if (pin_start and orig == line_start) return current;
+            return @intCast(@as(i64, current) + delta);
+        }
+        const strip: usize = @intCast(-delta);
+        if (orig <= line_end) {
+            const offset = orig - line_start;
+            const removed = @min(offset, strip);
+            return @intCast(@as(i64, current) - @as(i64, @intCast(removed)));
+        }
+        return @intCast(@as(i64, current) - @as(i64, @intCast(strip)));
     }
 
     /// The lines of text the box shows: one per line of the text, at most LINES_MAX.
@@ -1907,6 +2100,7 @@ pub const Composer = struct {
             .bytes = &composer.bytes,
             .len = composer.len,
             .caret_to = composer.caret_to,
+            .anchor_to = composer.anchor_to,
             .undo_kept = composer.undo_kept,
         };
         var drop: Drop = .{
@@ -1996,8 +2190,10 @@ pub const Composer = struct {
         );
         card.end(ctx);
         composer.caret_to = buffer.caret_to;
+        composer.anchor_to = buffer.anchor_to;
         composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;
+        composer.anchor = input.anchor;
         if (input.changed) {
             composer.own_text();
             // Clear the suggestion once user typing diverges from its prefix.
@@ -2032,6 +2228,19 @@ pub const Composer = struct {
                         break;
                     },
                     else => {},
+                }
+            }
+        }
+        if (input.focused and composer.editing == .none and !composer.has_ghost_suggestion()) {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action != .press or key.code != .tab) continue;
+                if (key.mods.ctrl or key.mods.alt or key.mods.super) continue;
+                if (try composer.indent_list_lines(gpa, key.mods.shift, ctx.now_ms)) {
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                    break;
                 }
             }
         }
@@ -2143,18 +2352,18 @@ test "composer: each session keeps its draft, with its caret" {
     const gpa = testing.allocator;
     var composer: Composer = .{};
     defer composer.deinit(gpa);
-    composer.arrive("s_a");
+    composer.arrive(gpa, "s_a");
     composer.set_text("for a");
     composer.caret = 3;
     try composer.leave(gpa, "s_a");
     try testing.expectEqualStrings("", composer.text());
-    composer.arrive("s_b");
+    composer.arrive(gpa, "s_b");
     try testing.expectEqualStrings("", composer.text());
     composer.set_text("   ");
     try composer.leave(gpa, "s_b");
     // A blank text keeps no draft.
     try testing.expectEqual(1, composer.draft_count());
-    composer.arrive("s_a");
+    composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("for a", composer.text());
     try testing.expectEqual(@as(?u32, 3), composer.caret_to);
     try testing.expectEqual(0, composer.draft_count());
@@ -2164,15 +2373,45 @@ test "composer: each session keeps its draft, with its caret" {
     composer.caret = 1;
     try composer.history_up(gpa);
     try composer.leave(gpa, "s_a");
-    composer.arrive("s_a");
+    composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("for a", composer.text());
     try testing.expectEqual(@as(?u32, 1), composer.caret_to);
 
     // A text that came in meanwhile wins over the draft.
     try composer.leave(gpa, "s_a");
     composer.set_text("new");
-    composer.arrive("s_a");
+    composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("new", composer.text());
+}
+
+test "composer: draft preserves undo history across session switches" {
+    const gpa = testing.allocator;
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    try composer.undo.reserve(gpa);
+    composer.set_text("hello");
+    composer.caret = 5;
+    _ = try composer.insert_at_caret(gpa, " world", 100);
+    try testing.expectEqualStrings("hello world", composer.text());
+    try testing.expectEqual(@as(u32, 1), composer.undo.undo_count());
+
+    // Switch to session B, type something else, then return to session A.
+    try composer.leave(gpa, "s_a");
+    try testing.expectEqual(@as(u32, 0), composer.undo.undo_count());
+    composer.arrive(gpa, "s_b");
+    composer.set_text("other");
+    try composer.leave(gpa, "s_b");
+
+    composer.arrive(gpa, "s_a");
+    try testing.expectEqualStrings("hello world", composer.text());
+    try testing.expect(composer.undo_kept);
+    try testing.expectEqual(@as(u32, 1), composer.undo.undo_count());
+    const undone = composer.undo.undo_step(.{
+        .text = composer.text(),
+        .caret = composer.caret,
+        .anchor = composer.caret,
+    }).?;
+    try testing.expectEqualStrings("hello", undone.text);
 }
 
 test "composer: the drafts keep their count and byte limits; the oldest go" {
@@ -2186,9 +2425,9 @@ test "composer: the drafts keep their count and byte limits; the oldest go" {
         try composer.leave(gpa, key);
     }
     try testing.expectEqual(DRAFTS_MAX, composer.draft_count());
-    composer.arrive("s_0");
+    composer.arrive(gpa, "s_0");
     try testing.expectEqualStrings("", composer.text());
-    composer.arrive("s_2");
+    composer.arrive(gpa, "s_2");
     try testing.expectEqualStrings("text", composer.text());
 
     const long: [TEXT_BYTES_MAX]u8 = @splat('x');
@@ -2198,7 +2437,7 @@ test "composer: the drafts keep their count and byte limits; the oldest go" {
         try composer.leave(gpa, try std.mem.print(&buffer, "l_{d}", .{index}));
     }
     try testing.expect(composer.draft_bytes.items.len <= DRAFTS_BYTES_MAX);
-    composer.arrive("l_8");
+    composer.arrive(gpa, "l_8");
     try testing.expectEqual(TEXT_BYTES_MAX, composer.len);
 }
 

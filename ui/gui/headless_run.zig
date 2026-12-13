@@ -942,7 +942,7 @@ const Runner = struct {
         const has_draft = composer.editing == .none and
             std.mem.trim(u8, composer.text(), " \t\r\n").len != 0;
         if (has_draft) try composer.leave(runner.gpa, id);
-        defer if (has_draft) composer.arrive(id);
+        defer if (has_draft) composer.arrive(runner.gpa, id);
         if (runner.simulated_host_wire) {
             runner.app.host_status.state = .stale;
             runner.app.host_status.confirm = false;

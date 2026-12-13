@@ -2,10 +2,13 @@
 const TerminalTabs = @This();
 const std = @import("std");
 const ymui = @import("ymui");
+const elements = ymui.elements;
+const div = elements.div;
 const field_menu = @import("field_menu.zig");
+const search = @import("timeline_find_index.zig");
+const timeline_find = @import("timeline_find.zig");
 const Error = ymui.context.Error || Allocator.Error;
 const Allocator = std.mem.Allocator;
-
 pub const TABS_MAX = 3;
 const INPUT_BYTES_MAX = 16 << 10;
 const COLUMNS_MAX = 240;
@@ -21,6 +24,172 @@ pub const State = union(enum) {
     signaled: u8,
     failed,
 };
+pub const Find = struct {
+    shown: bool = false,
+    focus: bool = false,
+    query: [search.QUERY_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+    hits: [search.HITS_MAX]search.Hit = undefined,
+    count: u32 = 0,
+    current: u32 = 0,
+    field: ymui.Id = .none,
+
+    pub fn query_text(find: *const Find) []const u8 {
+        return find.query[0..find.len];
+    }
+
+    pub fn active_focus(find: *const Find, ctx: *const ymui.Context) bool {
+        return find.shown and (find.focus or (find.field != .none and ctx.focus == find.field));
+    }
+
+    pub fn sync(find: *Find, text: []const u8) void {
+        find.count = 0;
+        const query = find.query_text();
+        if (!find.shown or query.len == 0 or text.len == 0) {
+            find.current = 0;
+            return;
+        }
+        var at: usize = 0;
+        while (find.count < search.HITS_MAX) {
+            const start = std.ascii.findIgnoreCasePos(text, at, query) orelse break;
+            at = start + query.len;
+            find.hits[find.count] = .{
+                .row = .none,
+                .start = @intCast(start),
+                .end = @intCast(at),
+            };
+            find.count += 1;
+        }
+        if (find.count == 0) {
+            find.current = 0;
+        } else if (find.current >= find.count) {
+            find.current = find.count - 1;
+        }
+    }
+
+    fn step(find: *Find, ctx: *ymui.Context, direction: i2) void {
+        if (find.count == 0) return;
+        const count: i64 = find.count;
+        find.current = @intCast(@mod(@as(i64, find.current) + direction, count));
+        ctx.refresh(@src());
+    }
+
+    fn close(find: *Find, ctx: *ymui.Context, view: ymui.Id) void {
+        if (find.field != .none and ctx.focus == find.field) ctx.focus = view;
+        find.shown = false;
+        find.focus = false;
+        find.field = .none;
+        find.count = 0;
+        find.current = 0;
+        ctx.refresh(@src());
+    }
+
+    fn keys(find: *Find, ctx: *ymui.Context) i2 {
+        if (find.field == .none or ctx.focus != find.field) return 0;
+        var direction: i2 = 0;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            switch (key.code) {
+                .escape => if (key.mods.is_none()) {
+                    find.shown = false;
+                } else continue,
+                .enter => if (key.action != .press) {
+                    continue;
+                } else if (key.mods.is_none()) {
+                    direction = 1;
+                } else if (key.mods.eql(.{ .shift = true })) {
+                    direction = -1;
+                } else continue,
+                .down => if (key.mods.is_none()) {
+                    direction = 1;
+                } else continue,
+                .up => if (key.mods.is_none()) {
+                    direction = -1;
+                } else continue,
+                else => continue,
+            }
+            ctx.handle(event, @src());
+        }
+        return direction;
+    }
+
+    fn draw_bar(
+        find: *Find,
+        ctx: *ymui.Context,
+        text: []const u8,
+        view: ymui.Id,
+    ) ymui.context.Error!void {
+        if (!find.shown) return;
+        var direction = find.keys(ctx);
+        if (!find.shown) return find.close(ctx, view);
+        const pixels = ctx.metrics.unit == .pixel;
+        const bar = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .tag("terminal_find")
+            .w(.grow)
+            .items_center()
+            .gap(.xs)
+            .p(if (pixels) .xs else .none)
+            .bg(if (pixels) .surface else .raised)
+            .border(if (pixels) .thin else .none)
+            .border_color(.border_focus)
+            .rounded(.card));
+        defer bar.end(ctx);
+        const icon: ymui.command.Icon = .oct_search;
+        _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
+        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const edited = try ymui.TextField.new(.none).value(&buffer)
+            .tag("terminal_find_query")
+            .placeholder("Find in terminal")
+            .placeholder_focused(true)
+            .embedded(true)
+            .height(.grow)
+            .focus(if (find.focus) true else null)
+            .show(ctx, @src());
+        find.focus = false;
+        find.field = edited.id;
+        find.len = buffer.len;
+        if (edited.changed) find.current = 0;
+        find.sync(text);
+        var bytes: [32]u8 = undefined;
+        const count_text = std.mem.print(&bytes, "{d}/{d}{s}", .{
+            find.current + 1,
+            find.count,
+            if (find.count >= search.HITS_MAX) "+" else "",
+        }) catch unreachable;
+        const label = if (find.len == 0) "" else if (find.count == 0) "No results" else count_text;
+        if (label.len > 0) _ = try ymui.label(ctx, @src(), label, .{
+            .tag = "terminal_find_count",
+            .role = .small,
+            .color = if (find.count == 0) .danger else .muted,
+            .wrap = .none,
+        });
+        const Button = struct { icon: ymui.command.Icon, tag: []const u8, tip: []const u8 };
+        const buttons = [_]Button{
+            .{ .icon = .chevron_up, .tag = "terminal_find_up", .tip = "Previous match (⇧↩)" },
+            .{ .icon = .chevron_down, .tag = "terminal_find_dn", .tip = "Next match (↩)" },
+            .{ .icon = .close, .tag = "terminal_find_x", .tip = "Close (Esc)" },
+        };
+        var closed = false;
+        for (buttons, 0..) |button, i| {
+            const clicked = try ymui.IconButton.button(ctx, @src(), button.icon, .{
+                .key = .{ .number = i },
+                .tag = button.tag,
+                .tooltip_text = button.tip,
+            });
+            if (!clicked) continue;
+            switch (i) {
+                0 => direction = -1,
+                1 => direction = 1,
+                else => closed = true,
+            }
+        }
+        if (closed) return find.close(ctx, view);
+        if (edited.changed) ctx.refresh(@src());
+        if (direction != 0) find.step(ctx, direction);
+    }
+};
+
 pub const Tab = struct {
     id: Id,
     grid: ?Grid = null,
@@ -33,13 +202,13 @@ pub const Tab = struct {
     anchor: u32 = 0,
     caret: u32 = 0,
     menu: ymui.components.EditMenu = .{},
+    find: Find = .{},
 
     pub fn clear_selection(tab: *Tab) void {
         tab.anchor = 0;
         tab.caret = 0;
         tab.menu.close();
     }
-
     fn text(tab: *const Tab) []const u8 {
         return tab.screen orelse "";
     }
@@ -165,12 +334,17 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
         _ = tab.menu.take_input(ctx);
         return;
     }
+    const find_focused = tab.find.active_focus(ctx);
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
             .mouse => |mouse| {
                 if (mouse.action == .press) {
                     if (ctx.match_point(mouse.position, target) != .yes) continue;
+                    // Clicking in the terminal body returns keyboard focus from the find bar.
+                    if (tab.find.field != .none and ctx.focus == tab.find.field) {
+                        ctx.focus = tab.view;
+                    }
                 } else if (ctx.capture != tab.view or mouse.button != .left) continue;
                 if (mouse.button == .right and mouse.action == .press) {
                     tab.menu.open_at(mouse.position);
@@ -208,11 +382,24 @@ pub fn input(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator) Error!void
                 continue;
             },
             .focus_lost => ctx.capture_release(tab.view),
-            .key => |key| if (key.mods.super and key.code == .codepoint and key.codepoint == 'c') {
-                try tab.copy(ctx);
-                ctx.handle(event, @src());
-                continue;
+            .key => |key| {
+                if (key.code == .codepoint and key.codepoint == 'f' and key.mods.is_command()) {
+                    ctx.handle(event, @src());
+                    if (key.action == .press) {
+                        tab.find.shown = true;
+                        tab.find.focus = true;
+                        ctx.refresh(@src());
+                    }
+                    continue;
+                }
+                if (find_focused) continue;
+                if (key.mods.super and key.code == .codepoint and key.codepoint == 'c') {
+                    try tab.copy(ctx);
+                    ctx.handle(event, @src());
+                    continue;
+                }
             },
+            .paste, .compose => if (find_focused) continue,
             else => {},
         }
         var control: [1]u8 = undefined;
@@ -334,7 +521,8 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
     const cell = ctx.text_size(.mono, "M");
     const pitch = @max(1, cell.height);
     const advance = @max(1, ctx.text_advance(.mono, "M"));
-    if (ctx.box_of(view)) |box| {
+    const area_box = ctx.box_of(view);
+    if (area_box) |box| {
         if (box.width > 0 and box.height > 0) {
             tab.grid = .{
                 .columns = grid_count(box.width - 2 * inset, advance, 2, COLUMNS_MAX),
@@ -342,7 +530,9 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
             };
         } else ctx.refresh(@src());
     } else ctx.refresh(@src());
-    if (focused and tab.state == .running) {
+    tab.find.sync(tab.text());
+    if (tab.find.shown) try tab.find.draw_bar(ctx, tab.text(), view);
+    if (focused and tab.state == .running and !tab.find.active_focus(ctx)) {
         if (tab.cursor) |cursor| ctx.set_caret(view, .{
             .box = .{
                 .x = inset + advance * @as(f32, @floatFromInt(cursor.column)),
@@ -369,9 +559,8 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
         .restored => "Shell closed when the app exited",
         .running => if (tab.input_lost) "Some terminal input was not sent" else return,
         .failed => "Cannot start shell",
-        .exited => |code| std.mem.print(&status, "[process exited {d}]", .{code}) catch unreachable,
-        .signaled => |sig| std.mem.print(&status, "[process killed by signal {d}]", .{sig}) catch
-            unreachable,
+        .exited => |code| std.mem.print(&status, "Shell exited ({d})", .{code}) catch unreachable,
+        .signaled => |sig| std.mem.print(&status, "Shell stopped ({d})", .{sig}) catch unreachable,
     };
     _ = try ymui.label(ctx, @src(), message, .{ .role = .mono, .color = .muted, .wrap = .none });
 }
@@ -379,8 +568,10 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
 fn draw_rows(ctx: *ymui.Context, tab: *const Tab, pitch: f32) ymui.context.Error!void {
     var lines = std.mem.splitScalar(u8, tab.screen orelse return, '\n');
     const count = if (tab.grid) |grid| grid.rows else ROWS_MAX;
-    const marks: @import("timeline_find.zig").Marks = .{
+    const marks: timeline_find.Marks = .{
         .body = tab.screen.?,
+        .hits = if (tab.find.shown) tab.find.hits[0..tab.find.count] else &.{},
+        .current = if (tab.find.shown and tab.find.count > 0) tab.find.current else null,
         .selected = .{ .start = @min(tab.anchor, tab.caret), .end = @max(tab.anchor, tab.caret) },
     };
     for (0..count) |row| {

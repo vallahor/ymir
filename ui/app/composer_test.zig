@@ -2229,9 +2229,14 @@ test "app composer: each session keeps its draft when another one opens" {
     try app.set_current("s_alpha");
     try screen.settle();
     try testing.expectEqualStrings("for alpha", app.composer.text());
-    // The restored draft starts a new undo history.
+    // The restored draft preserves its own undo/redo history across the switch.
     try screen.t.push(
         .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } },
+    );
+    try screen.settle();
+    try testing.expectEqualStrings("", app.composer.text());
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true, .shift = true } } },
     );
     try screen.settle();
     try testing.expectEqualStrings("for alpha", app.composer.text());
@@ -3345,4 +3350,53 @@ test "composer prompt suggestion: streams ghost text, accepts on Tab, clears on 
         try testing.expectEqualStrings("", app.composer.ghost_text());
         try testing.expectEqualStrings("", app.composer.suggestion_text());
     }
+}
+test "composer: Tab and Shift+Tab indent and outdent selected Markdown list items in one undo step" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    const t = &screen.t;
+    app.focus = .composer;
+    try screen.settle();
+    app.composer.set_text("- one\n- two\n- three");
+    app.composer.anchor_to = 0;
+    app.composer.caret_to = @intCast(app.composer.text().len);
+    try screen.settle();
+
+    try t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("  - one\n  - two\n  - three", app.composer.text());
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+
+    // Pressing Tab a second time keeps indenting the same selection.
+    try t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("    - one\n    - two\n    - three", app.composer.text());
+
+    // Shift+Tab outdents by 2 spaces.
+    try t.press_key(.tab, .{ .shift = true });
+    try screen.settle();
+    try testing.expectEqualStrings("  - one\n  - two\n  - three", app.composer.text());
+    // Undo reverts the last multi-line indent/outdent in a single step.
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } });
+    try screen.settle();
+
+    // Single-line numbered list item indents with Tab and outdents with Shift+Tab.
+    app.composer.set_text("1. first");
+    try screen.settle();
+    try t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("  1. first", app.composer.text());
+    try t.press_key(.tab, .{ .shift = true });
+    try screen.settle();
+    try testing.expectEqualStrings("1. first", app.composer.text());
+
+    // Non-list plain text does NOT swallow Tab: Tab switches pane as usual.
+    app.composer.set_text("plain paragraph");
+    try screen.settle();
+    try t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("plain paragraph", app.composer.text());
+    try testing.expect(app.focus != .composer);
 }
