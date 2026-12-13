@@ -260,20 +260,24 @@ Notes on the served methods:
   `/ymir-undo [force] [redo] [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is
   a path). Another text that starts with `/ymir-` is a client's own command: it is no prompt. All reply with item
   `""`, start no turn and make no user item.
-- `files/history` lists the session's file snapshot groups, newest first: `limit` 20 by default, at most 100. Each
-  entry is `{id, kind, at, files}`: `id` is the group's time in ns as a string, `kind` is `turn` or `undo`, `at` is
-  ms, and each file is `{path, change, uncertain}` with `change` `A`, `M` or `D`. `uncertain` marks a file that a
-  background job or a change outside ymir mixed into. A session that takes no snapshots replies `on: false` and no
-  entries.
+- `files/history` lists the session's file snapshot groups, newest first: `limit` 20 by default, at most 100
+  (`limit` under 1 gets `invalid_params` with `path: "limit"`). Each entry is `{id, kind, at, files}`: `id` is
+  the group's time in ns as a string, `kind` is `turn` or `undo`, `at` is ms, and each file is
+  `{path, change, uncertain}` with `change` `A`, `M` or `D`. `uncertain` marks a file that a background job or a
+  change outside ymir mixed into. A session that takes no snapshots replies `on: false` and no entries.
 - `files/undo` puts the files of the newest turn back to their state before it; its uncertain files stay and are in
-  `left`. `files` names uncertain files that go back too; right after an undo, `files` alone puts that undo's
-  uncertain files back. `redo: true` undoes the last undo. `force: true` puts back files that changed outside ymir
-  after the agent's last write. `text` is the report; it also goes to the log as a completed `notice` item (code
-  `notify`), and `seq` is that event's. An error restores nothing: a turn or a `command/exec` line runs:
-  `conflict` with `reason: "busy"`; a file changed outside: `conflict` with `reason: "changed_outside"` and `files`;
-  no turn to undo, or `redo` with no undo: `not_found`; a name that is not an uncertain file, or `redo` with `files`:
-  `invalid_params` with `path: "files"`; snapshots off: `unsupported` with `capability: "file_undo"`; a store
-  failure: `internal`.
+  `left`. `files` (at most 1000 paths) names uncertain files that go back too; right after an undo, `files` alone puts
+  that undo's uncertain files back. `redo: true` undoes the last undo. `force: true` puts back files that changed
+  outside ymir after the agent's last write. Optional `client_request_id` deduplicates retries. `text` is the report;
+  it also goes to the log as a completed `notice` item (code `notify`), and `seq` is that event's. An error restores
+  nothing: a turn or a `command/exec` line runs: `conflict` with `reason: "busy"`; a file changed outside: `conflict`
+  with `reason: "changed_outside"` and `files`; no turn to undo, or `redo` with no undo: `not_found`; a name that is
+  not an uncertain file, `redo` with `files`, or more than 1000 `files`: `invalid_params` with `path: "files"`;
+  snapshots off: `unsupported` with `capability: "file_undo"`; a store failure: `internal`.
+- `settings/schema` returns `{settings}`, one entry per setting key the server knows: `{key, type, scopes, default?,
+  choices?}`. `type` is the JSON value type (`string`, `integer`, `number`, `boolean`, `array`, or `object`), `scopes`
+  lists the layers that may set it, `default` is the default JSON value (omitted when none), and `choices` is the
+  array of allowed string values for closed-set settings (omitted for other settings).
 - `turn/interrupt` ends the running turn as `interrupted`; without a running turn it gets `conflict`. With `then`, a
   new turn starts at once with that input; without it, the next queued entry starts.
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
@@ -488,13 +492,12 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
 
-`files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
+The `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
 `x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
 `x-ymir/worktree/create`, `x-ymir/worktree/list`, `x-ymir/worktree/branches`,
-`x-ymir/worktree/remove`, and `x-ymir/worktree/merge` are not in the schema file. The schema includes `session/export`; the wire id identifies
-
+`x-ymir/worktree/remove`, and `x-ymir/worktree/merge` are not in the schema file. The schema includes `files/history`, `files/undo` and `session/export`.
 For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
 the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`
 for Markdown over 1 MiB or Markdown that is not valid UTF-8. File export resolves relative
@@ -529,7 +532,7 @@ people. The codes from -32700 to -32603 are those of JSON-RPC 2.0; the others ar
 | `forbidden` | -32003 | the client's level is too low (`data.need`: the least level of the method) | do not offer the action |
 | `unsupported` | -32004 | nobody serves the method (`data.capability`) | hide the feature |
 | `cursor_gone` | -32005 | reserved and sent in no phase: the server keeps the whole event log, and a replay too large for one reply ends with `resync`. Its data would be `last_seq`, the oldest seq kept | subscribe without `after_seq` |
-| `conflict` | -32006 | the state does not allow it: nothing to interrupt, a busy session to close, an answer after another one | read the state again |
+| `conflict` | -32006 | the state does not allow it: nothing to interrupt, a busy session to close, an answer after another one (`files/undo` also sets `data.reason` to `busy` or `changed_outside`, and `data.files` for `changed_outside`) | read the state again |
 | `setting_scope` | -32007 | the setting may not be written in that scope | write another scope |
 | `not_found` | -32008 | no such session or project | refresh the list |
 | `unauthorized` | -32009 | the credentials are wrong | ask the user |

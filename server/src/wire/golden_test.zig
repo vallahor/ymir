@@ -125,6 +125,9 @@ fn write_reply_line(
         @"session/update",
         @"session/read",
         @"session/close",
+        @"files/history",
+        @"files/undo",
+        @"settings/schema",
     };
     const which = std.meta.stringToEnum(Result, method) orelse return error.UnknownMethod;
     switch (which) {
@@ -155,6 +158,19 @@ fn write_reply_line(
             result,
         ),
         .@"session/close" => try RoundTrip(protocol.SessionCloseResult).result_line(
+            w,
+            arena,
+            id,
+            result,
+        ),
+        .@"files/history" => try RoundTrip(protocol.FilesHistoryResult).result_line(
+            w,
+            arena,
+            id,
+            result,
+        ),
+        .@"files/undo" => try RoundTrip(protocol.FilesUndoResult).result_line(w, arena, id, result),
+        .@"settings/schema" => try RoundTrip(protocol.SettingsSchemaResult).result_line(
             w,
             arena,
             id,
@@ -260,4 +276,131 @@ test "golden: the sample's error replies come from the error table" {
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"nope/never","data":{"kind":"method_not_found"}}}
     , out.written());
+}
+
+test "golden: files/history and files/undo requests, replies, and errors round-trip" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const history_method = methods.get(methods.find("files/history").?);
+    try testing.expectEqual(methods.Level.view, history_method.level);
+    try testing.expect(!history_method.flags.mutating);
+    try testing.expectEqual(methods.Served.runner, history_method.served);
+
+    const undo_method = methods.get(methods.find("files/undo").?);
+    try testing.expectEqual(methods.Level.drive, undo_method.level);
+    try testing.expect(undo_method.flags.mutating);
+    try testing.expectEqual(methods.Served.runner, undo_method.served);
+
+    // files/history params and replies.
+    const hist_params = try codec.decode(
+        protocol.FilesHistoryParams,
+        arena,
+        "{\"session\":\"s_1\",\"limit\":25}",
+        null,
+    );
+    try testing.expectEqualStrings("s_1", hist_params.session);
+    try testing.expectEqual(@as(?i64, 25), hist_params.limit);
+    try codec.encode(&out.writer, hist_params);
+    try testing.expectEqualStrings("{\"session\":\"s_1\",\"limit\":25}", out.written());
+
+    const hist_off = "{\"on\":false,\"entries\":[]}";
+    out.clearRetainingCapacity();
+    try write_reply_line(&out.writer, arena, "files/history", "10", hist_off);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":" ++ hist_off ++ "}",
+        out.written(),
+    );
+
+    const hist_on =
+        "{\"on\":true,\"entries\":[{\"id\":\"1700000000000000000\",\"kind\":\"turn\"," ++
+        "\"at\":1700000000000,\"files\":[{\"path\":\"src/main.zig\",\"change\":\"M\"," ++
+        "\"uncertain\":false},{\"path\":\"notes.txt\",\"change\":\"A\",\"uncertain\":true}]}," ++
+        "{\"id\":\"1700000001000000000\",\"kind\":\"undo\",\"at\":1700000001000," ++
+        "\"files\":[{\"path\":\"old.txt\",\"change\":\"D\",\"uncertain\":false}]}]}";
+    out.clearRetainingCapacity();
+    try write_reply_line(&out.writer, arena, "files/history", "11", hist_on);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":" ++ hist_on ++ "}",
+        out.written(),
+    );
+
+    // files/undo params, reply, and conflict/unsupported errors.
+    const undo_params_json = "{\"session\":\"s_1\",\"redo\":true,\"files\":[\"a.zig\"]," ++
+        "\"force\":true,\"client_request_id\":\"req-1\"}";
+    const undo_params = try codec.decode(protocol.FilesUndoParams, arena, undo_params_json, null);
+    try testing.expectEqualStrings("s_1", undo_params.session);
+    try testing.expect(undo_params.redo);
+    try testing.expect(undo_params.force);
+    try testing.expectEqual(@as(usize, 1), undo_params.files.len);
+    try testing.expectEqualStrings("a.zig", undo_params.files[0]);
+    try testing.expectEqualStrings("req-1", undo_params.client_request_id.?);
+    out.clearRetainingCapacity();
+    try codec.encode(&out.writer, undo_params);
+    try testing.expectEqualStrings(undo_params_json, out.written());
+
+    const undo_result = "{\"restored\":[\"src/main.zig\"],\"left\":[\"notes.txt\"]," ++
+        "\"text\":\"Restored 1 file.\",\"seq\":12}";
+    out.clearRetainingCapacity();
+    try write_reply_line(&out.writer, arena, "files/undo", "12", undo_result);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":" ++ undo_result ++ "}",
+        out.written(),
+    );
+
+    var conflict = errors.rpc_error(.conflict, "files changed outside ymir");
+    conflict.data.?.reason = .changed_outside;
+    conflict.data.?.files = &.{"src/main.zig"};
+    out.clearRetainingCapacity();
+    try event.write_error(&out.writer, .{ .json = "13" }, conflict);
+    const conflict_expected =
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"error\":{\"code\":-32006," ++
+        "\"message\":\"files changed outside ymir\",\"data\":{\"kind\":\"conflict\"," ++
+        "\"reason\":\"changed_outside\",\"files\":[\"src/main.zig\"]}}}";
+    try testing.expectEqualStrings(conflict_expected, out.written());
+
+    var unsupported = errors.rpc_error(.unsupported, "file snapshots are off in this session");
+    unsupported.data.?.capability = "file_undo";
+    out.clearRetainingCapacity();
+    try event.write_error(&out.writer, .{ .json = "14" }, unsupported);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"error\":{\"code\":-32004," ++
+            "\"message\":\"file snapshots are off in this session\"," ++
+            "\"data\":{\"kind\":\"unsupported\",\"capability\":\"file_undo\"}}}",
+        out.written(),
+    );
+}
+
+test "golden: settings/schema replies include choices for closed-set keys and omit them otherwise" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const schema_result =
+        "{\"settings\":[" ++
+        "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"session\"]," ++
+        "\"default\":\"auto\",\"choices\":[\"read-only\",\"ask\",\"auto\",\"full\"]}," ++
+        "{\"key\":\"theme\",\"type\":\"string\",\"scopes\":[\"global\",\"session\"]," ++
+        "\"choices\":[\"terminal\",\"targino\"]}," ++
+        "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"session\"]}" ++
+        "]}";
+    try write_reply_line(&out.writer, arena, "settings/schema", "20", schema_result);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":" ++ schema_result ++ "}",
+        out.written(),
+    );
+
+    const decoded = try codec.decode(protocol.SettingsSchemaResult, arena, schema_result, null);
+    try testing.expectEqual(@as(usize, 3), decoded.settings.len);
+    try testing.expectEqual(@as(usize, 4), decoded.settings[0].choices.len);
+    try testing.expectEqualStrings("read-only", decoded.settings[0].choices[0]);
+    try testing.expectEqualStrings("full", decoded.settings[0].choices[3]);
+    try testing.expectEqual(@as(usize, 2), decoded.settings[1].choices.len);
+    try testing.expectEqualStrings("", decoded.settings[1].default.json);
+    try testing.expectEqual(@as(usize, 0), decoded.settings[2].choices.len);
 }

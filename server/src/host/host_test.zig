@@ -198,7 +198,7 @@ fn wait_bell(bell: *@import("../subagent/bell.zig")) !void {
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
 test "wire: the session/export schema id" {
-    try testing.expectEqualStrings("d67f09e772bbc493", &host.wire_id());
+    try testing.expectEqualStrings("b61a159b8a8aae12", &host.wire_id());
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {

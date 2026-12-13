@@ -8524,6 +8524,7 @@ const SETTINGS_SCHEMA: [table.SETTINGS.len]protocol.SettingSchema = schema: {
             .type = api_type(setting.kind),
             .scopes = scopes,
             .default = .{ .json = setting.default },
+            .choices = setting.choices,
         };
     }
     const final = entries;
@@ -9147,7 +9148,7 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 }
 
 /// `settings/schema`: each key of the settings table with its JSON type, the layers that may
-/// set it and its default.
+/// set it, its default, and its allowed choices for closed-set settings.
 fn settings_schema(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     try runner.reply(message.id, protocol.SettingsSchemaResult{ .settings = &SETTINGS_SCHEMA });

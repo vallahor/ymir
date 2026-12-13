@@ -256,6 +256,10 @@
       "required": ["summary", "tokens_before", "tokens_after"],
       "type": "object"
     },
+    "Conflict_Reason": {
+      "enum": ["busy", "changed_outside"],
+      "type": "string"
+    },
     "Cost_Accounting": {
       "properties": {
         "cache_read_usd": {
@@ -318,6 +322,19 @@
             }
           ]
         },
+        "files": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/Error_Kind"
         },
@@ -355,6 +372,16 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Conflict_Reason"
             },
             {
               "type": "null"
@@ -441,6 +468,10 @@
       "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "subagent.updated", "presence.updated", "status.updated", "stats.updated", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
       "type": "string"
     },
+    "File_Change": {
+      "enum": ["A", "M", "D"],
+      "type": "string"
+    },
     "File_Change_Data": {
       "properties": {
         "diff": {
@@ -459,6 +490,95 @@
     "File_Change_Kind": {
       "enum": ["add", "modify", "delete", "rename"],
       "type": "string"
+    },
+    "Files_History_Params": {
+      "properties": {
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Files_History_Result": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/History_Entry"
+          },
+          "type": "array"
+        },
+        "on": {
+          "type": "boolean"
+        }
+      },
+      "required": ["on", "entries"],
+      "type": "object"
+    },
+    "Files_Undo_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "redo": {
+          "type": "boolean"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Files_Undo_Result": {
+      "properties": {
+        "left": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "restored": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["restored", "left", "text", "seq"],
+      "type": "object"
     },
     "Fork_Params": {
       "properties": {
@@ -673,6 +793,46 @@
         }
       },
       "required": ["name", "version", "licence", "repo"],
+      "type": "object"
+    },
+    "History_Entry": {
+      "properties": {
+        "at": {
+          "type": "integer"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/History_File"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/History_Entry_Kind"
+        }
+      },
+      "required": ["id", "kind", "at", "files"],
+      "type": "object"
+    },
+    "History_Entry_Kind": {
+      "enum": ["turn", "undo"],
+      "type": "string"
+    },
+    "History_File": {
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/File_Change"
+        },
+        "path": {
+          "type": "string"
+        },
+        "uncertain": {
+          "type": "boolean"
+        }
+      },
+      "required": ["path", "change", "uncertain"],
       "type": "object"
     },
     "Host_Info": {
@@ -2371,6 +2531,12 @@
     },
     "Setting_Schema": {
       "properties": {
+        "choices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "default": {},
         "key": {
           "type": "string"
@@ -3739,6 +3905,27 @@
       "notification": true,
       "params": {
         "$ref": "#/$defs/Event"
+      }
+    },
+    "files/history": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Files_History_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Files_History_Result"
+      }
+    },
+    "files/undo": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Files_Undo_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Files_Undo_Result"
       }
     },
     "fs/list": {

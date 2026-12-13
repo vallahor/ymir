@@ -2253,7 +2253,8 @@ pub const SettingSchema = struct {
     type: SettingType,
     scopes: []const SettingLayer,
     default: Raw = .{},
-    pub const omit_empty = .{"default"};
+    choices: []const []const u8 = &.{},
+    pub const omit_empty = .{ "default", "choices" };
 };
 
 pub const SettingsSchemaResult = struct {

@@ -2821,6 +2821,7 @@ fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
 }
 
 test "runner: settings/schema lists every key of the table with its type, scopes and default" {
+    const table = @import("../settings/table.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var runner = try fixture.open();
@@ -2830,16 +2831,23 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     defer testing.allocator.free(out);
     try testing.expect(count(out, "\"id\":4,\"result\":{\"settings\":[") == 1);
     try testing.expectEqual(
-        @as(usize, std.enums.values(@import("../settings/table.zig").Key).len),
+        @as(usize, std.enums.values(table.Key).len),
         count(out, "{\"key\":"),
     );
     // A choice with a default, at every layer that may set a value.
     try testing.expect(count(
         out,
         "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"proje" ++
-            "ct\",\"session\"],\"default\":\"auto\"}",
+            "ct\",\"session\"],\"default\":\"auto\",\"choices\":[\"read-only\",\"ask\",\"auto\"," ++
+            "\"full\"]}",
     ) == 1);
-    // No default: the field is left out.
+    // A choice with no default keeps choices and omits default.
+    try testing.expect(count(
+        out,
+        "{\"key\":\"theme\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"pro" ++
+            "ject\",\"session\"],\"choices\":[\"terminal\",\"targino\",",
+    ) == 1);
+    // No default and no choices: both fields are left out.
     try testing.expect(count(
         out,
         "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"proj" ++
@@ -2860,6 +2868,22 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     ) == 1);
     try testing.expect(count(out, "{\"key\":\"retention_days\",\"type\":\"integer\",") == 1);
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
+
+    // Every closed-set setting exposes its exact choices; non-choice settings omit choices.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const Reply = struct { id: i64, result: protocol.SettingsSchemaResult };
+    const line = std.mem.trimEnd(u8, out, "\n");
+    const decoded = try codec.decode(Reply, arena_state.allocator(), line, null);
+    try testing.expectEqual(@as(usize, table.SETTINGS.len), decoded.result.settings.len);
+    for (table.SETTINGS, decoded.result.settings) |setting, schema_entry| {
+        try testing.expectEqualStrings(setting.name, schema_entry.key);
+        try testing.expectEqual(setting.choices.len, schema_entry.choices.len);
+        try testing.expectEqual(setting.kind == .choice, schema_entry.choices.len > 0);
+        for (setting.choices, schema_entry.choices) |expected_choice, actual_choice| {
+            try testing.expectEqualStrings(expected_choice, actual_choice);
+        }
+    }
 }
 
 // reference: src/runner/settings.odin:54 (state_db_path: the env's "db", "" when not JSON)
@@ -7063,6 +7087,13 @@ test "runner: files/history and files/undo with snapshots off: on false, unsuppo
         history,
         "\"id\":1,\"result\":{\"on\":false,\"entries\":[]}",
     ));
+    const limited = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":" ++
+        "\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":5}}");
+    defer testing.allocator.free(limited);
+    try testing.expectEqual(@as(usize, 1), count(
+        limited,
+        "\"id\":5,\"result\":{\"on\":false,\"entries\":[]}",
+    ));
     const bad = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":" ++
         "\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
     defer testing.allocator.free(bad);
@@ -7083,6 +7114,29 @@ test "runner: files/history and files/undo with snapshots off: on false, unsuppo
     try testing.expectEqual(@as(usize, 1), count(undo, "\"kind\":\"unsupported\""));
     try testing.expectEqual(@as(usize, 1), count(undo, "\"capability\":\"file_undo\""));
     try testing.expectEqual(@as(usize, 0), count(undo, "\"type\":"));
+    const undo_opts = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":" ++
+        "\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true,\"files\":[\"a.zig\"]," ++
+        "\"force\":true,\"client_request_id\":\"req-undo\"}}");
+    defer testing.allocator.free(undo_opts);
+    try testing.expectEqual(@as(usize, 1), count(undo_opts, "\"kind\":\"unsupported\""));
+    try testing.expectEqual(@as(usize, 1), count(undo_opts, "\"capability\":\"file_undo\""));
+    var too_many: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer too_many.deinit();
+    try too_many.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"files/undo\"," ++
+            "\"params\":{\"session\":\"s_1\",\"files\":[",
+    );
+    for (0..1001) |index| {
+        if (index > 0) try too_many.writer.writeByte(',');
+        try too_many.writer.writeAll("\"a\"");
+    }
+    try too_many.writer.writeAll("]}}");
+    const over_limit = try undo_line(fixture, &runner, too_many.written());
+    defer testing.allocator.free(over_limit);
+    try testing.expectEqual(@as(usize, 1), count(
+        over_limit,
+        "\"kind\":\"invalid_params\",\"path\":\"files\"",
+    ));
     const slash = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method" ++
         "\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo\"}}}");
     defer testing.allocator.free(slash);
