@@ -1666,12 +1666,7 @@ fn run_lines(
     else
         total;
 
-    const slice = if (first == 0)
-        &[_][]const u8{}
-    else
-        loaded.lines[first - 1 .. target_last];
-
-    var actual_last: u32 = target_last;
+    var actual_last: u32 = 0;
     var truncated = target_last < total and first > 0;
     const reserve: usize = 160;
     const body = try format_numbered_range(
@@ -1683,6 +1678,10 @@ fn run_lines(
         &actual_last,
         &truncated,
     );
+    const slice = if (first == 0 or actual_last < first)
+        &[_][]const u8{}
+    else
+        loaded.lines[first - 1 .. actual_last];
     const text = try render_single_header(
         arena,
         loaded.display_path,
@@ -1696,7 +1695,7 @@ fn run_lines(
     entries[0] = .{
         .path = loaded.display_path,
         .first = first,
-        .last = target_last,
+        .last = actual_last,
         .total = total,
         .truncated = truncated,
         .payload = .{ .lines = slice },
@@ -3134,4 +3133,82 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
         "build.log",
     );
     try testing.expect(std.mem.find(u8, e_range, "{10, 5}") != null);
+}
+
+test "unified_read: clamped transport cap limits output and records only emitted lines" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var content: Io.Writer.Allocating = .init(arena);
+    for (1..301) |i| {
+        try content.writer.print(
+            "const line_{d:0>3}_payload = \"0123456789abcdefghijklmnopqrstuvwxyz0123456789\";\n",
+            .{i},
+        );
+    }
+    const content_bytes = content.written();
+    try fx.write_ws("big.zig", content_bytes);
+    const c = fx.ctx();
+
+    const guard = context_budget.WindowGuard.enter_with_transport(1_048_576, 9_200);
+    defer guard.exit();
+
+    // 1. Slice mode stops within clamped budget (~8_400 B) and emits Next step:.
+    const next_prefix = "Next step: read{path=\"big.zig\", lines={";
+    const r_slice = try execute(arena, &c, .{ .path = "big.zig", .offset = 1, .limit = 300 });
+    try testing.expect(r_slice.truncated);
+    try testing.expect(r_slice.text.len <= 8_400);
+    try testing.expect(r_slice.entries[0].last < 300);
+    try testing.expect(std.mem.find(u8, r_slice.text, next_prefix) != null);
+
+    // 2. Lines mode records only actual emitted lines, not the requested target_last.
+    const r_lines = try execute(arena, &c, .{
+        .path = "big.zig",
+        .lines = true,
+        .offset = 1,
+        .limit = 300,
+    });
+    try testing.expect(r_lines.truncated);
+    try testing.expect(r_lines.text.len <= 8_400);
+    try testing.expect(r_lines.entries[0].last < 300);
+    try testing.expectEqual(
+        @as(usize, r_lines.entries[0].last),
+        r_lines.entries[0].payload.lines.len,
+    );
+
+    // 3. Ranges mode stops within clamped budget and emits Next step:.
+    const r_ranges = try execute(arena, &c, .{
+        .path = "big.zig",
+        .ranges = &.{.{ .first = 1, .last = 300 }},
+    });
+    try testing.expect(r_ranges.truncated);
+    try testing.expect(r_ranges.text.len <= 9_200);
+    try testing.expect(r_ranges.entries[0].last < 300);
+    try testing.expect(std.mem.find(u8, r_ranges.text, next_prefix) != null);
+    var hist: ReadHistory = .{};
+    defer hist.deinit(gpa);
+    const emitted_last = r_lines.entries[0].last;
+
+    try hist.record_shown(
+        gpa,
+        "/ws/big.zig",
+        content_bytes,
+        100,
+        300,
+        1,
+        &.{.{ .first = r_lines.entries[0].first, .last = emitted_last }},
+    );
+    try testing.expectEqual(
+        RangeStatus.ok,
+        hist.has_shown_range("/ws/big.zig", content_bytes, 100, 1, emitted_last),
+    );
+    try testing.expectEqual(
+        RangeStatus.not_shown,
+        hist.has_shown_range("/ws/big.zig", content_bytes, 100, emitted_last + 1, 300),
+    );
 }

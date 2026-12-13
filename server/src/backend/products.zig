@@ -197,7 +197,9 @@ pub const ANTIGRAVITY: Descriptor = .{
         "GOOGLE_CLOUD_",
         "AGY_ACP_",
     },
-    .env_set = &.{},
+    .env_set = &.{
+        .{ .key = "AGY_CLI_DISABLE_AUTO_UPDATE", .value = "true" },
+    },
     .tool_name = "mcp_ymir_codemode",
     .inert_tools = &.{
         "manage_task",
@@ -212,9 +214,10 @@ pub const ANTIGRAVITY: Descriptor = .{
     .call_filters = &.{ .inline_python, .lua_hint },
     .max_children = descriptor.DEFAULT_MAX_CHILDREN,
     .mcp_call_budget_ms = 140_000,
-    // Transport ceiling for ACP JSON-RPC framing (matches McpServer.IO_CHUNK_BYTES).
-    // Actual spill cap scales dynamically from active context_window via ContextBudget.
-    .mcp_max_response_bytes = 64 * 1024,
+    // agy silently truncates MCP responses near 10 KB from the middle. Keeping Ymir's cap at
+    // 9_200 B keeps framing/envelopes below truncation and triggers controlled spill +
+    // on_truncated so read dedup never deadlocks on truncated lines.
+    .mcp_max_response_bytes = 9_200,
     .sandbox_trees = &.{
         "~/.config/antigravity-cli",
         "~/.local/share/antigravity-cli",
@@ -624,6 +627,10 @@ test "backend_products: claude-code and antigravity pass L0 validation" {
     try testing.expectEqual(descriptor.CallFilter.inline_python, ANTIGRAVITY.call_filters[0]);
     try testing.expectEqual(descriptor.CallFilter.lua_hint, ANTIGRAVITY.call_filters[1]);
     try testing.expectEqualStrings("$HOME/.local/bin/agy", ANTIGRAVITY.exe_paths[0]);
+    try testing.expectEqual(@as(u32, 9_200), ANTIGRAVITY.mcp_max_response_bytes);
+    try testing.expectEqual(@as(usize, 1), ANTIGRAVITY.env_set.len);
+    try testing.expectEqualStrings("AGY_CLI_DISABLE_AUTO_UPDATE", ANTIGRAVITY.env_set[0].key);
+    try testing.expectEqualStrings("true", ANTIGRAVITY.env_set[0].value);
 }
 
 // no reference test: `git grep -n "backend_products\|--strict-mcp-config" a0301b53d` finds nothing;
@@ -932,6 +939,10 @@ test "backend_products: env filtering drops API keys and sets oauth only when co
     try testing.expect(!env_has_key(agy_env, "AGY_ACP_FORCE_FILE_STORAGE"));
     try testing.expectEqualStrings("/tmp/agy/tmp", env_get_value(agy_env, "TMPDIR").?);
     try testing.expectEqualStrings("/Users/alice", env_get_value(agy_env, "HOME").?);
+    try testing.expectEqualStrings(
+        "true",
+        env_get_value(agy_env, "AGY_CLI_DISABLE_AUTO_UPDATE").?,
+    );
 }
 
 // no reference test: `git grep -n "is_usage_passthrough" a0301b53d` finds nothing; `/usage`

@@ -154,6 +154,27 @@ pub const ContextBudget = struct {
         if (transport_max == 0) return dynamic_cap;
         return @min(dynamic_cap, transport_max);
     }
+
+    /// Clamps inline, MCP, query, and scout output caps to fit below `transport_max` when
+    /// `transport_max > 0`, reserving headroom for MCP framing and spill headers.
+    pub fn clamp_to_transport(self: ContextBudget, transport_max: u32) ContextBudget {
+        if (transport_max == 0) return self;
+        const HEADROOM: u32 = 800;
+        const safe_code: u32 = if (transport_max > HEADROOM + 2048)
+            transport_max - HEADROOM
+        else
+            transport_max;
+        const safe_body: u32 = @max(safe_code / 2, @min(safe_code, 1024));
+        var out = self;
+        out.mcp_response_bytes = @min(self.mcp_response_bytes, transport_max);
+        out.inline_code_bytes = @min(self.inline_code_bytes, safe_code);
+        out.inline_raw_bytes = @min(self.inline_raw_bytes, safe_code);
+        out.scout_packet_bytes_max = @min(self.scout_packet_bytes_max, safe_code);
+        out.query_inline_bytes = @min(self.query_inline_bytes, safe_code);
+        out.query_body_bytes_max = @min(self.query_body_bytes_max, safe_body);
+        out.query_handoff_bytes_max = @min(self.query_handoff_bytes_max, safe_code);
+        return out;
+    }
 };
 
 /// Classifies a codemode run's output using its closed `NestedOp.Tool` union.
@@ -179,20 +200,29 @@ pub fn classify_ops(ops: []const NestedOp) PayloadKind {
 }
 
 threadlocal var thread_context_window: u64 = 0;
+threadlocal var thread_transport_max: u32 = 0;
 
-/// Scoped thread-local active model `context_window` propagated from backend drivers into
-/// codemode and scout without changing native call signatures.
+/// Scoped thread-local active model `context_window` and optional transport ceiling propagated
+/// from backend drivers into codemode and scout without changing native call signatures.
 pub const WindowGuard = struct {
     prev: u64,
+    prev_transport_max: u32,
 
     pub fn enter(window: u64) WindowGuard {
+        return enter_with_transport(window, 0);
+    }
+
+    pub fn enter_with_transport(window: u64, transport_max: u32) WindowGuard {
         const prev = thread_context_window;
+        const prev_transport_max = thread_transport_max;
         thread_context_window = window;
-        return .{ .prev = prev };
+        thread_transport_max = transport_max;
+        return .{ .prev = prev, .prev_transport_max = prev_transport_max };
     }
 
     pub fn exit(self: WindowGuard) void {
         thread_context_window = self.prev;
+        thread_transport_max = self.prev_transport_max;
     }
 };
 
@@ -201,11 +231,17 @@ pub fn active_window() u64 {
     return thread_context_window;
 }
 
-/// Returns the active thread-local `ContextBudget`, or `null` when no window is scoped.
+/// Returns the active thread-local `ContextBudget` (clamped when a transport ceiling is scoped),
+/// or `null` when neither window nor transport ceiling is scoped.
 pub fn active() ?ContextBudget {
     const window = thread_context_window;
-    if (window == 0) return null;
-    return ContextBudget.for_window(window);
+    const transport_max = thread_transport_max;
+    if (window == 0 and transport_max == 0) return null;
+    const base = if (window == 0)
+        ContextBudget.for_tier(.standard)
+    else
+        ContextBudget.for_window(window);
+    return if (transport_max > 0) base.clamp_to_transport(transport_max) else base;
 }
 
 const testing = std.testing;
@@ -326,4 +362,57 @@ test "codemode context_budget: WindowGuard nests cleanly and classify_ops separa
     };
     try testing.expectEqual(PayloadKind.code, classify_ops(&mixed));
     try testing.expectEqual(PayloadKind.code, classify_ops(&.{}));
+}
+
+test "codemode context_budget: clamp_to_transport and nested WindowGuard.enter_with_transport" {
+    const huge = ContextBudget.for_window(1_048_576);
+    // transport_max == 0 leaves budget unchanged.
+    try testing.expectEqual(huge, huge.clamp_to_transport(0));
+
+    // Antigravity 9_200 B cap reserves 800 B headroom -> safe_code = 8_400 B.
+    const clamped = huge.clamp_to_transport(9_200);
+    try testing.expectEqual(ContextTier.huge, clamped.tier);
+    try testing.expectEqual(@as(u32, 9_200), clamped.mcp_response_bytes);
+    try testing.expectEqual(@as(u32, 8_400), clamped.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 8_400), clamped.inline_raw_bytes);
+    try testing.expectEqual(@as(u32, 8_400), clamped.query_inline_bytes);
+    try testing.expectEqual(@as(u32, 8_400), clamped.scout_packet_bytes_max);
+    try testing.expect(clamped.query_body_bytes_max <= clamped.inline_code_bytes);
+
+    // Small transport cap below HEADROOM + 2048 uses transport_max directly.
+    const tiny = huge.clamp_to_transport(2_048);
+    try testing.expectEqual(@as(u32, 2_048), tiny.mcp_response_bytes);
+    try testing.expectEqual(@as(u32, 2_048), tiny.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 2_048), tiny.inline_raw_bytes);
+
+    // Nesting WindowGuard.enter_with_transport restores both window and transport_max.
+    try testing.expectEqual(@as(?ContextBudget, null), active());
+    {
+        const outer = WindowGuard.enter_with_transport(1_048_576, 9_200);
+        defer outer.exit();
+        const outer_b = active().?;
+        try testing.expectEqual(ContextTier.huge, outer_b.tier);
+        try testing.expectEqual(@as(u32, 8_400), outer_b.inline_code_bytes);
+        try testing.expectEqual(@as(u32, 9_200), outer_b.mcp_response_bytes);
+        {
+            const inner = WindowGuard.enter(1_048_576);
+            defer inner.exit();
+            const inner_b = active().?;
+            try testing.expectEqual(@as(u32, 40 * 1024), inner_b.inline_code_bytes);
+            try testing.expectEqual(@as(u32, 40 * 1024), inner_b.mcp_response_bytes);
+        }
+        // Outer transport cap restored.
+        try testing.expectEqual(@as(u32, 8_400), active().?.inline_code_bytes);
+        {
+            // window == 0 with transport_max > 0 falls back to .standard clamped.
+            const trans_only = WindowGuard.enter_with_transport(0, 9_200);
+            defer trans_only.exit();
+            const tb = active().?;
+            try testing.expectEqual(ContextTier.standard, tb.tier);
+            try testing.expectEqual(@as(u32, 8_400), tb.inline_code_bytes);
+        }
+        try testing.expectEqual(ContextTier.huge, active().?.tier);
+        try testing.expectEqual(@as(u32, 8_400), active().?.inline_code_bytes);
+    }
+    try testing.expectEqual(@as(?ContextBudget, null), active());
 }

@@ -2475,7 +2475,10 @@ fn run_codemode_cb(
     defer arena_state.deinit();
     const budget_guard = codemode_module.CallBudgetGuard.enter(self.desc.mcp_call_budget_ms);
     defer budget_guard.exit();
-    const window_guard = codemode_module.WindowGuard.enter(self.effective_context_window());
+    const window_guard = codemode_module.WindowGuard.enter_with_transport(
+        self.effective_context_window(),
+        self.desc.mcp_max_response_bytes,
+    );
     defer window_guard.exit();
     const res = tool.tools().run(arena_state.allocator(), .{
         .id = if (parent_call_id.len > 0) parent_call_id else "codemode",
