@@ -28,6 +28,7 @@ pub const StartCommand = struct {
     @"resume": []const u8 = "",
     client_name: []const u8 = "ymir",
     client_version: []const u8 = "0.1.0",
+    rules_block: []const u8 = "",
 };
 
 /// Parameters for a user prompt or steer message.
@@ -122,6 +123,8 @@ pub const ReadyEvent = struct {
     models: []const ModelOption = &.{},
     levels: []const []const u8 = &.{},
     level_config: []const u8 = "",
+    system_prompt_applied: bool = false,
+    mid_turn_steer: bool = false,
 };
 
 pub const ToolsSeenEvent = struct {

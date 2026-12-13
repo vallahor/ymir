@@ -8,6 +8,7 @@ const AcpAdapter = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
+const descriptor = @import("descriptor.zig");
 
 pub const DEFAULT_TOOL_NAME = "mcp_ymir_codemode";
 pub const DEFAULT_LOGIN_HINT = "run `agy` once and sign in with Google";
@@ -17,12 +18,15 @@ pub const STDERR_AUTH_PREFIX = "Open the following link to authenticate the ACP 
 pub const PREFERRED_AUTH_METHOD = "oauth-personal";
 /// Maximum time (ms) a turn waits for an in-browser ACP `authenticate` sign-in.
 pub const AUTH_WAIT_MS: u64 = 5 * 60_000;
+/// Maximum bytes kept for a single `session/update` text or tool result payload.
+pub const SESSION_UPDATE_TEXT_MAX_BYTES: usize = 256 * 1024;
 
 pub const CONVERSATION_LOST_ERROR =
     "Antigravity: conversation not found; a new conversation starts.";
 
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const RESOURCE_NOT_FOUND_CODE: i64 = -32002;
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
 const AUTH_METHODS_MAX: usize = 32;
 const AUTH_ATTEMPTS_MAX: u32 = 1;
 
@@ -37,6 +41,7 @@ const PendingCall = enum {
     authenticate,
     session_new,
     prompt,
+    steer_prompt,
     set_model,
     set_level,
 };
@@ -137,6 +142,9 @@ current_level: []u8 = &.{},
 /// Discovered from `session/new` `configOptions`
 /// (`thought_level` on 1.5, `thinking_level` on 1.4.1).
 level_config: []u8 = &.{},
+rules_block: []u8 = &.{},
+supports_system_prompt_append: bool = false,
+supports_mid_turn_steer: bool = false,
 initialized: bool = false,
 next_id: u64 = 0,
 pending_config: u32 = 0,
@@ -177,6 +185,7 @@ pub fn deinit(self: *AcpAdapter) void {
     free_slice(self.gpa, &self.current_model);
     free_slice(self.gpa, &self.current_level);
     free_slice(self.gpa, &self.level_config);
+    free_slice(self.gpa, &self.rules_block);
     self.clear_auth_methods();
     self.auth_methods.deinit(self.gpa);
     self.clear_saved_options();
@@ -211,6 +220,7 @@ pub fn encode(
             try set_owned(self.gpa, &self.cwd, start.cwd);
             try set_owned(self.gpa, &self.desired_model, start.model);
             try set_owned(self.gpa, &self.desired_level, start.level);
+            try set_owned(self.gpa, &self.rules_block, start.rules_block);
 
             if (!self.initialized) {
                 const client_name = if (start.client_name.len > 0) start.client_name else "ymir";
@@ -239,30 +249,13 @@ pub fn encode(
                 try self.append_session_new(arena, &lines);
             }
         },
-        .prompt, .steer => |prompt| {
-            var params: std.ArrayList(u8) = .empty;
-            try params.appendSlice(arena, "{\"sessionId\":");
-            try wire.append_json_string(&params, arena, self.session_id);
-            try params.appendSlice(arena, ",\"prompt\":[");
-            for (prompt.blocks, 0..) |blk, i| {
-                if (i > 0) try params.append(arena, ',');
-                switch (blk) {
-                    .text => |t| {
-                        try params.appendSlice(arena, "{\"type\":\"text\",\"text\":");
-                        try wire.append_json_string(&params, arena, t);
-                        try params.append(arena, '}');
-                    },
-                    .image => |img| {
-                        try params.appendSlice(arena, "{\"type\":\"image\",\"data\":");
-                        try wire.append_json_string(&params, arena, img.data);
-                        try params.appendSlice(arena, ",\"mimeType\":");
-                        try wire.append_json_string(&params, arena, img.media_type);
-                        try params.append(arena, '}');
-                    },
-                }
+        .prompt => |prompt| {
+            try self.append_prompt_call(arena, &lines, .prompt, prompt);
+        },
+        .steer => |prompt| {
+            if (self.supports_mid_turn_steer and self.session_id.len > 0) {
+                try self.append_prompt_call(arena, &lines, .steer_prompt, prompt);
             }
-            try params.appendSlice(arena, "]}");
-            try self.append_call(arena, &lines, .prompt, "session/prompt", params.items);
         },
         .cancel => {
             if (self.session_id.len > 0) {
@@ -336,6 +329,9 @@ pub fn encode(
             self.auth_in_flight = false;
             self.clear_auth_methods();
             free_slice(self.gpa, &self.session_id);
+            free_slice(self.gpa, &self.rules_block);
+            self.supports_system_prompt_append = false;
+            self.supports_mid_turn_steer = false;
             self.pending_calls.clearRetainingCapacity();
             self.clear_asks();
             self.clear_tools();
@@ -400,6 +396,7 @@ pub fn decode(
             self.initialized = true;
             self.auth_attempts = 0;
             self.auth_in_flight = false;
+            self.apply_initialize_capabilities(res);
             try self.apply_auth_methods(res);
             try self.append_session_new(arena, &replies);
         },
@@ -422,6 +419,11 @@ pub fn decode(
         },
         .prompt => {
             try self.decode_prompt_result(arena, res, &events);
+        },
+        .steer_prompt => {
+            if (!self.has_pending_prompt()) {
+                try self.decode_prompt_result(arena, res, &events);
+            }
         },
     }
 
@@ -559,7 +561,10 @@ fn decode_update(
             const ct_str = wire.json_str(content, "type");
             const ctype = std.meta.stringToEnum(InnerContentType, ct_str) orelse return;
             if (ctype != .text) return;
-            const txt = wire.json_str(content, "text");
+            const txt = cap_utf8_bytes(
+                wire.json_str(content, "text"),
+                SESSION_UPDATE_TEXT_MAX_BYTES,
+            );
             if (txt.len > 0) {
                 try events.append(arena, .{ .text_delta = try arena.dupe(u8, txt) });
             }
@@ -569,7 +574,10 @@ fn decode_update(
             const ct_str = wire.json_str(content, "type");
             const ctype = std.meta.stringToEnum(InnerContentType, ct_str) orelse return;
             if (ctype != .text) return;
-            const txt = wire.json_str(content, "text");
+            const txt = cap_utf8_bytes(
+                wire.json_str(content, "text"),
+                SESSION_UPDATE_TEXT_MAX_BYTES,
+            );
             if (txt.len > 0) {
                 try events.append(arena, .{ .thinking_delta = try arena.dupe(u8, txt) });
             }
@@ -748,6 +756,9 @@ fn emit_ready(
             .models = models,
             .levels = levels,
             .level_config = try arena.dupe(u8, self.level_config),
+            .system_prompt_applied = self.supports_system_prompt_append and
+                self.rules_block.len > 0,
+            .mid_turn_steer = self.supports_mid_turn_steer,
         },
     });
 }
@@ -869,7 +880,7 @@ fn decode_error_response(
     // one, so the next prompt does not fail on the same id again.
     if (code == RESOURCE_NOT_FOUND_CODE) switch (kind) {
         .initialize, .authenticate, .session_new => {},
-        .prompt, .set_model, .set_level => {
+        .prompt, .steer_prompt, .set_model, .set_level => {
             // A second lost call of the same conversation finds the new one already asked for.
             if (self.session_id.len > 0) {
                 free_slice(self.gpa, &self.session_id);
@@ -905,6 +916,14 @@ fn decode_error_response(
             self.clear_tools();
             try events.append(arena, .{
                 .turn_end = .{ .stop = .@"error", .message = display },
+            });
+        },
+        .steer_prompt => {
+            if (code == METHOD_NOT_FOUND_CODE) {
+                self.supports_mid_turn_steer = false;
+            }
+            try events.append(arena, .{
+                .err = .{ .class = .turn, .message = display },
             });
         },
         .set_model, .set_level => {
@@ -964,8 +983,75 @@ fn append_session_new(
     var params: std.ArrayList(u8) = .empty;
     try params.appendSlice(arena, "{\"cwd\":");
     try wire.append_json_string(&params, arena, self.cwd);
-    try params.appendSlice(arena, ",\"mcpServers\":[]}");
+    try params.appendSlice(arena, ",\"mcpServers\":[]");
+    if (self.supports_system_prompt_append and self.rules_block.len > 0) {
+        try params.appendSlice(
+            arena,
+            ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":",
+        );
+        try wire.append_json_string(&params, arena, self.rules_block);
+        try params.appendSlice(arena, "}}}");
+    }
+    try params.append(arena, '}');
     try self.append_call(arena, lines, .session_new, "session/new", params.items);
+}
+
+fn append_prompt_call(
+    self: *AcpAdapter,
+    arena: Allocator,
+    lines: *std.ArrayList([]const u8),
+    kind: PendingCall,
+    prompt: wire.PromptCommand,
+) Allocator.Error!void {
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(arena, "{\"sessionId\":");
+    try wire.append_json_string(&params, arena, self.session_id);
+    try params.appendSlice(arena, ",\"prompt\":[");
+    for (prompt.blocks, 0..) |blk, i| {
+        if (i > 0) try params.append(arena, ',');
+        switch (blk) {
+            .text => |t| {
+                try params.appendSlice(arena, "{\"type\":\"text\",\"text\":");
+                try wire.append_json_string(&params, arena, t);
+                try params.append(arena, '}');
+            },
+            .image => |img| {
+                try params.appendSlice(arena, "{\"type\":\"image\",\"data\":");
+                try wire.append_json_string(&params, arena, img.data);
+                try params.appendSlice(arena, ",\"mimeType\":");
+                try wire.append_json_string(&params, arena, img.media_type);
+                try params.append(arena, '}');
+            },
+        }
+    }
+    try params.appendSlice(arena, "]}");
+    try self.append_call(arena, lines, kind, "session/prompt", params.items);
+}
+
+fn apply_initialize_capabilities(self: *AcpAdapter, res: std.json.Value) void {
+    const caps = wire.json_field(res, "agentCapabilities");
+    const meta = wire.json_field(caps, "_meta");
+    const agy_meta = wire.json_field(meta, "antigravity");
+    const sys_prompt = wire.json_field(agy_meta, "systemPrompt");
+    self.supports_system_prompt_append = wire.json_bool(sys_prompt, "append");
+
+    const agent_info = wire.json_field(res, "agentInfo");
+    const agent_name = wire.json_str(agent_info, "name");
+    const agent_ver = wire.json_str(agent_info, "version");
+    const ver_ok = if (descriptor.Semver.parse(agent_ver)) |ver|
+        ver.at_least(.{ .major = 1, .minor = 5, .patch = 0 })
+    else
+        false;
+    self.supports_mid_turn_steer = self.supports_system_prompt_append or
+        (std.mem.indexOf(u8, agent_name, "Antigravity") != null and ver_ok);
+}
+
+fn has_pending_prompt(self: *const AcpAdapter) bool {
+    var it = self.pending_calls.valueIterator();
+    while (it.next()) |kind| {
+        if (kind.* == .prompt) return true;
+    }
+    return false;
 }
 
 fn apply_auth_methods(self: *AcpAdapter, res: std.json.Value) Allocator.Error!void {
@@ -1036,12 +1122,33 @@ fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []con
 
 fn extract_tool_args_json(arena: Allocator, obj: ?std.json.Value) Allocator.Error![]u8 {
     if (wire.json_field(obj, "rawInput")) |inp| {
-        if (inp != .null) return wire.stringify_json_value(arena, inp);
+        if (inp != .null) return stringify_tool_input_json(arena, inp);
     }
     if (wire.json_field(obj, "args")) |args| {
-        if (args != .null) return wire.stringify_json_value(arena, args);
+        if (args != .null) return stringify_tool_input_json(arena, args);
     }
     return arena.dupe(u8, "{}");
+}
+
+fn stringify_tool_input_json(arena: Allocator, val: std.json.Value) Allocator.Error![]u8 {
+    if (val != .object or !val.object.contains("toolSummary")) {
+        return wire.stringify_json_value(arena, val);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '{');
+    var first = true;
+    var it = val.object.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "toolSummary")) continue;
+        if (!first) try out.append(arena, ',');
+        first = false;
+        try wire.append_json_string(&out, arena, entry.key_ptr.*);
+        try out.append(arena, ':');
+        const val_json = try wire.stringify_json_value(arena, entry.value_ptr.*);
+        try out.appendSlice(arena, val_json);
+    }
+    try out.append(arena, '}');
+    return out.items;
 }
 
 fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Error![]u8 {
@@ -1049,6 +1156,7 @@ fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Erro
     if (wire.json_field(upd, "content")) |content_val| {
         if (content_val == .array) {
             for (content_val.array.items) |item| {
+                if (out.items.len >= SESSION_UPDATE_TEXT_MAX_BYTES) break;
                 const ct_str = wire.json_str(item, "type");
                 const ctype = std.meta.stringToEnum(ToolContentType, ct_str) orelse continue;
                 switch (ctype) {
@@ -1058,13 +1166,30 @@ fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Erro
                         const itype = std.meta.stringToEnum(InnerContentType, it_str) orelse
                             continue;
                         if (itype == .text) {
-                            try out.appendSlice(arena, wire.json_str(inner, "text"));
+                            try append_capped_utf8(
+                                &out,
+                                arena,
+                                wire.json_str(inner, "text"),
+                                SESSION_UPDATE_TEXT_MAX_BYTES,
+                            );
                         }
                     },
                     .diff => {
-                        if (out.items.len > 0) try out.append(arena, '\n');
-                        try out.appendSlice(arena, "changed ");
-                        try out.appendSlice(arena, wire.json_str(item, "path"));
+                        if (out.items.len > 0) {
+                            try append_capped_utf8(&out, arena, "\n", SESSION_UPDATE_TEXT_MAX_BYTES);
+                        }
+                        try append_capped_utf8(
+                            &out,
+                            arena,
+                            "changed ",
+                            SESSION_UPDATE_TEXT_MAX_BYTES,
+                        );
+                        try append_capped_utf8(
+                            &out,
+                            arena,
+                            wire.json_str(item, "path"),
+                            SESSION_UPDATE_TEXT_MAX_BYTES,
+                        );
                     },
                 }
             }
@@ -1073,12 +1198,33 @@ fn extract_acp_tool_result(arena: Allocator, upd: std.json.Value) Allocator.Erro
     if (out.items.len > 0) return out.items;
     if (wire.json_field(upd, "rawOutput")) |ro| {
         return switch (ro) {
-            .string => |s| arena.dupe(u8, s),
+            .string => |s| arena.dupe(u8, cap_utf8_bytes(s, SESSION_UPDATE_TEXT_MAX_BYTES)),
             .null => arena.dupe(u8, ""),
-            else => wire.stringify_json_value(arena, ro),
+            else => blk: {
+                const raw = try wire.stringify_json_value(arena, ro);
+                break :blk raw[0..cap_utf8_bytes(raw, SESSION_UPDATE_TEXT_MAX_BYTES).len];
+            },
         };
     }
     return arena.dupe(u8, "");
+}
+
+fn cap_utf8_bytes(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+fn append_capped_utf8(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    src: []const u8,
+    max_bytes: usize,
+) Allocator.Error!void {
+    if (out.items.len >= max_bytes) return;
+    const rem = max_bytes - out.items.len;
+    try out.appendSlice(arena, cap_utf8_bytes(src, rem));
 }
 
 fn format_permission_reply(
@@ -1696,4 +1842,227 @@ test "acp: authenticate skips non-agent methods and stops on refusal or repeat -
     try testing.expectEqual(@as(usize, 1), second_fail.events.len);
     try testing.expect(!second_fail.events[0].auth_required.waiting);
     try testing.expectEqualStrings(DEFAULT_LOGIN_HINT, second_fail.events[0].auth_required.hint);
+}
+
+test "wire_acp: golden 1.5.20 systemPrompt.append emits _meta and ready flags" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{
+        .start = .{
+            .cwd = "/workspace",
+            .rules_block = "[ymir-rules]",
+        },
+    });
+
+    var lines = std.mem.splitScalar(u8, GOLDEN_AGY_SESSION, '\n');
+    const init_line = lines.next().?;
+    const session_new_line = lines.next().?;
+
+    const init_out = try adapter.decode(arena, init_line);
+    try testing.expect(adapter.supports_system_prompt_append);
+    try testing.expect(adapter.supports_mid_turn_steer);
+    try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        init_out.lines[0],
+        "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"[ymir-rules]\"}}}",
+    ) != null);
+
+    const ready_out = try adapter.decode(arena, session_new_line);
+    try testing.expectEqual(@as(usize, 1), ready_out.events.len);
+    try testing.expect(ready_out.events[0].ready.system_prompt_applied);
+    try testing.expect(ready_out.events[0].ready.mid_turn_steer);
+
+    _ = try adapter.encode(arena, .close);
+    try testing.expect(!adapter.supports_system_prompt_append);
+    try testing.expect(!adapter.supports_mid_turn_steer);
+    try testing.expectEqual(@as(usize, 0), adapter.rules_block.len);
+}
+
+test "wire_acp: 1.4.1 without systemPrompt.append omits _meta and disables native steer" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{
+        .start = .{
+            .cwd = "/workspace",
+            .rules_block = "[ymir-rules]",
+        },
+    });
+
+    const init_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"agentCapabilities\":{},\"agentInfo\":{\"name\":\"Antigravity ACP Server\"," ++
+            "\"version\":\"1.4.1\"}}}",
+    );
+    try testing.expect(!adapter.supports_system_prompt_append);
+    try testing.expect(!adapter.supports_mid_turn_steer);
+    try testing.expectEqual(@as(usize, 1), init_out.lines.len);
+    try testing.expect(std.mem.indexOf(u8, init_out.lines[0], "\"_meta\"") == null);
+
+    const ready_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-141\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), ready_out.events.len);
+    try testing.expect(!ready_out.events[0].ready.system_prompt_applied);
+    try testing.expect(!ready_out.events[0].ready.mid_turn_steer);
+
+    const steer_out = try adapter.encode(arena, .{
+        .steer = .{ .blocks = &.{.{ .text = "mid-turn" }} },
+    });
+    try testing.expectEqual(@as(usize, 0), steer_out.lines.len);
+}
+
+test "wire_acp: native mid-turn steer tracks steer_prompt without ending main turn" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/workspace" } });
+    var lines = std.mem.splitScalar(u8, GOLDEN_AGY_SESSION, '\n');
+    _ = try adapter.decode(arena, lines.next().?);
+    _ = try adapter.decode(arena, lines.next().?);
+    try testing.expect(adapter.supports_mid_turn_steer);
+
+    // Main prompt (id 3) and mid-turn steer (id 4).
+    const prompt_out = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{.{ .text = "main task" }} },
+    });
+    try testing.expectEqual(@as(usize, 1), prompt_out.lines.len);
+    const prompt_id = adapter.next_id;
+
+    const steer_out = try adapter.encode(arena, .{
+        .steer = .{ .blocks = &.{.{ .text = "course correct" }} },
+    });
+    try testing.expectEqual(@as(usize, 1), steer_out.lines.len);
+    const steer_id = adapter.next_id;
+    try testing.expect(
+        std.mem.indexOf(u8, steer_out.lines[0], "\"method\":\"session/prompt\"") != null,
+    );
+    try testing.expectEqual(PendingCall.steer_prompt, adapter.pending_calls.get(steer_id).?);
+
+    // Completing steer_prompt while prompt is still pending must NOT emit turn_end.
+    const steer_res = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{steer_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), steer_res.events.len);
+
+    // A -32601 error on a second steer clears supports_mid_turn_steer without ending main turn.
+    _ = try adapter.encode(arena, .{
+        .steer = .{ .blocks = &.{.{ .text = "another steer" }} },
+    });
+    const steer2_id = adapter.next_id;
+    const steer_err = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no\"}}}}",
+            .{steer2_id},
+        ),
+    );
+    try testing.expect(!adapter.supports_mid_turn_steer);
+    try testing.expectEqual(@as(usize, 1), steer_err.events.len);
+    try testing.expectEqual(wire.ErrorClass.turn, steer_err.events[0].err.class);
+
+    // Completing the main prompt emits turn_end as normal.
+    const main_res = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{prompt_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), main_res.events.len);
+    try testing.expectEqual(wire.TurnStop.end_turn, main_res.events[0].turn_end.stop);
+}
+
+test "wire_acp: toolSummary is stripped from rawInput while preserving other fields" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tc_line =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+        "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\"," ++
+        "\"name\":\"mcp_ymir_codemode\",\"status\":\"in_progress\"," ++
+        "\"rawInput\":{\"code\":\"return 1\",\"toolSummary\":\"Run Lua\",\"extra\":42}}}}";
+    const out = try adapter.decode(arena, tc_line);
+    try testing.expectEqual(@as(usize, 1), out.events.len);
+    const args_json = out.events[0].tool_start.args;
+    try testing.expect(std.mem.indexOf(u8, args_json, "toolSummary") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena, args_json, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("return 1", wire.json_str(parsed.value, "code"));
+    try testing.expectEqual(@as(i64, 42), wire.json_i64(parsed.value, "extra"));
+}
+
+test "wire_acp: oversized session/update text and tool result are capped" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const big = try arena.alloc(u8, SESSION_UPDATE_TEXT_MAX_BYTES + 1024);
+    @memset(big, 'a');
+
+    // Oversized agent_message_chunk is capped at SESSION_UPDATE_TEXT_MAX_BYTES.
+    var msg_line: std.ArrayList(u8) = .empty;
+    try msg_line.appendSlice(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"",
+    );
+    try msg_line.appendSlice(arena, big);
+    try msg_line.appendSlice(arena, "\"}}}}");
+    const msg_out = try adapter.decode(arena, msg_line.items);
+    try testing.expectEqual(@as(usize, 1), msg_out.events.len);
+    try testing.expectEqual(SESSION_UPDATE_TEXT_MAX_BYTES, msg_out.events[0].text_delta.len);
+
+    // Oversized tool_call_update result is also capped at SESSION_UPDATE_TEXT_MAX_BYTES.
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"big1\"," ++
+            "\"name\":\"mcp_ymir_codemode\",\"status\":\"in_progress\"}}}",
+    );
+    var res_line: std.ArrayList(u8) = .empty;
+    try res_line.appendSlice(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"big1\"," ++
+            "\"status\":\"completed\",\"content\":[{\"type\":\"content\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"",
+    );
+    try res_line.appendSlice(arena, big);
+    try res_line.appendSlice(arena, "\"}}]}}}");
+    const res_out = try adapter.decode(arena, res_line.items);
+    try testing.expectEqual(@as(usize, 1), res_out.events.len);
+    try testing.expectEqual(SESSION_UPDATE_TEXT_MAX_BYTES, res_out.events[0].tool_end.text.len);
 }

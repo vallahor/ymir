@@ -523,6 +523,8 @@ held_prompt: ?OwnedPrompt = null,
 steer_queue: std.ArrayList(OwnedPrompt) = .empty,
 /// True on `acp` when `session/cancel` was sent to immediately reprompt `steer_queue`.
 cancel_for_steer: bool = false,
+/// True on `acp` when the agent supports native mid-turn `session/prompt` steers.
+acp_native_steer: bool = false,
 /// True while the driver has an MCP tool call actively executing on its background thread.
 mcp_tool_in_flight: bool = false,
 /// Tool names already warned about in rule 3 (at most one warning per tool name per session).
@@ -881,6 +883,24 @@ pub fn steer_with_options(
             try self.steer_queue.append(self.gpa, owned);
         },
         .acp, .codex_app_server => {
+            if (self.desc.wire == .acp and
+                self.acp_native_steer and
+                !self.mcp_tool_in_flight and
+                self.state == .in_turn)
+            {
+                defer owned.deinit(self.gpa);
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+
+                const wire_blocks = try self.decorate_prompt_blocks(arena, &owned);
+                const out = try self.adapter.encode(arena, .{
+                    .steer = .{ .id = owned.id, .blocks = wire_blocks },
+                });
+                try self.send_lines(out.lines);
+                try self.handle_adapter_events(out.events);
+                return;
+            }
             // Rule 2 (ACP / Codex app-server):
             // Non-urgent notices and queued follow-ups stay queued for MCP piggyback or
             // same-child `turn_end` dispatch (preserving the warm prompt cache).
@@ -1020,6 +1040,7 @@ pub fn on_exit(
     self.child.disarm_cancel_timer();
     self.child_alive = false;
     self.sent_rules_hash = null;
+    self.acp_native_steer = false;
     self.clear_open_tools();
 
     if (self.state == .dead) return;
@@ -1158,6 +1179,10 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
                     .level = self.level,
                     .client_name = self.client_name,
                     .client_version = self.client_version,
+                    .rules_block = if (self.desc.rules_place == .every_prompt)
+                        self.rules_block
+                    else
+                        "",
                 },
             });
             try self.send_lines(out.lines);
@@ -1178,6 +1203,7 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
 fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
     self.start_attempts += 1;
     self.sent_rules_hash = null;
+    self.acp_native_steer = false;
     const resume_id: []const u8 = if (!fresh_session and
         (self.desc.wire == .stream_json or self.desc.wire == .codex_app_server))
         self.session_id
@@ -1207,6 +1233,10 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
                     .@"resume" = resume_id,
                     .client_name = self.client_name,
                     .client_version = self.client_version,
+                    .rules_block = if (self.desc.rules_place == .every_prompt)
+                        self.rules_block
+                    else
+                        "",
                 },
             });
             try self.send_lines(out.lines);
@@ -1247,6 +1277,7 @@ fn stop_child_now(self: *Session) void {
         self.child_alive = false;
     }
     self.sent_rules_hash = null;
+    self.acp_native_steer = false;
     self.clear_open_tools();
 }
 
@@ -1395,6 +1426,10 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
     }
 
     if (r.session_id.len > 0) try set_owned(self.gpa, &self.session_id, r.session_id);
+    self.acp_native_steer = r.mid_turn_steer;
+    if (r.system_prompt_applied and self.rules_block.len > 0) {
+        self.sent_rules_hash = hash_rules_block(self.rules_block);
+    }
     if (r.model.len > 0 and self.model.len == 0) {
         try set_owned(self.gpa, &self.model, r.model);
         self.stats.model = self.model;
@@ -3440,4 +3475,146 @@ test "backend_session: build_restart_handoff caps at HANDOFF_MAX_BYTES across al
         const idx99 = std.mem.find(u8, handoff, "User: msg-099 ").?;
         try testing.expect(idx98 < idx99);
     }
+}
+
+test "backend_session: agy 1.5.20 systemPrompt.append skips rules; 1.4.1 falls back" {
+    const golden = @embedFile("testdata/antigravity/session.jsonl");
+    const desc = test_descriptor(.acp);
+
+    // 1.5.20: systemPrompt.append applied in session/new -> first prompt skips rules_block.
+    {
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var acp = try AcpAdapter.init(
+            testing.allocator,
+            AcpAdapter.DEFAULT_TOOL_NAME,
+            AcpAdapter.DEFAULT_LOGIN_HINT,
+        );
+        defer acp.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            WireAdapter.from_acp(&acp),
+            child.ops(),
+            .{ .rules_block = "[ymir-rules]" },
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        var lines = std.mem.splitScalar(u8, golden, '\n');
+        try sess.on_line(lines.next().?);
+        try testing.expect(std.mem.find(
+            u8,
+            child.written.items[child.written.items.len - 1],
+            "\"systemPrompt\":{\"append\":\"[ymir-rules]\"}",
+        ) != null);
+
+        try sess.on_line(lines.next().?);
+        try testing.expect(sess.acp_native_steer);
+
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        const first_prompt = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, first_prompt, "hello") != null);
+        try testing.expect(std.mem.find(u8, first_prompt, "[ymir-rules]") == null);
+    }
+
+    // 1.4.1 without systemPrompt.append -> falls back to prepending rules_block on prompt.
+    {
+        var child = FakeChild.init(testing.allocator);
+        defer child.deinit();
+        var acp = try AcpAdapter.init(
+            testing.allocator,
+            AcpAdapter.DEFAULT_TOOL_NAME,
+            AcpAdapter.DEFAULT_LOGIN_HINT,
+        );
+        defer acp.deinit();
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            WireAdapter.from_acp(&acp),
+            child.ops(),
+            .{ .rules_block = "[ymir-rules]" },
+        );
+        defer sess.deinit();
+
+        try sess.open();
+        try sess.on_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"agentCapabilities\":{},\"agentInfo\":{\"name\":\"Antigravity ACP Server\"," ++
+                "\"version\":\"1.4.1\"}}}",
+        );
+        try sess.on_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-141\"}}");
+        try testing.expect(!sess.acp_native_steer);
+
+        try sess.prompt("p1", &.{.{ .text = "hello" }});
+        const first_prompt = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, first_prompt, "[ymir-rules]") != null);
+        try testing.expect(std.mem.find(u8, first_prompt, "hello") != null);
+    }
+}
+
+test "backend_session: acp native mid-turn steer sends directly unless mcp tool in flight" {
+    const golden = @embedFile("testdata/antigravity/session.jsonl");
+    const desc = test_descriptor(.acp);
+
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var acp = try AcpAdapter.init(
+        testing.allocator,
+        AcpAdapter.DEFAULT_TOOL_NAME,
+        AcpAdapter.DEFAULT_LOGIN_HINT,
+    );
+    defer acp.deinit();
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        WireAdapter.from_acp(&acp),
+        child.ops(),
+        .{ .rules_block = "[ymir-rules]" },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    var lines = std.mem.splitScalar(u8, golden, '\n');
+    try sess.on_line(lines.next().?);
+    try sess.on_line(lines.next().?);
+    try testing.expect(sess.acp_native_steer);
+
+    try sess.prompt("p1", &.{.{ .text = "main task" }});
+    const before_steer = child.written.items.len;
+
+    // With no MCP tool in flight, steer sends session/prompt directly without queueing.
+    try sess.steer("s1", &.{.{ .text = "adjust course" }});
+    try testing.expectEqual(before_steer + 1, child.written.items.len);
+    try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+    try testing.expectEqual(State.in_turn, sess.state);
+    try testing.expect(
+        std.mem.find(u8, child.written.items[before_steer], "\"method\":\"session/prompt\"") !=
+            null,
+    );
+    try testing.expect(
+        std.mem.find(u8, child.written.items[before_steer], "adjust course") != null,
+    );
+
+    // Steer RPC completion does not prematurely end the main turn.
+    var id_buf: [128]u8 = undefined;
+    const steer_done = std.fmt.bufPrint(
+        &id_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+        .{acp.next_id},
+    ) catch unreachable;
+    try sess.on_line(steer_done);
+    try testing.expectEqual(State.in_turn, sess.state);
+
+    // When an MCP tool is in flight, steer still queues for MCP piggyback.
+    sess.set_mcp_tool_in_flight(true);
+    const before_piggyback = child.written.items.len;
+    try sess.steer("s2", &.{.{ .text = "piggyback me" }});
+    try testing.expectEqual(before_piggyback, child.written.items.len);
+    try testing.expectEqual(@as(usize, 1), sess.steer_queue_len());
+    sess.set_mcp_tool_in_flight(false);
+
+    // Child exit resets acp_native_steer.
+    try sess.on_exit(1, null, "crash");
+    try testing.expect(!sess.acp_native_steer);
 }
