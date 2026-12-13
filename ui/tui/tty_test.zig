@@ -450,3 +450,249 @@ test "tui osc 7501 and 7577: PTY emission respects transitions and NO_COLOR guar
     const suppressed = read_available(pty.master, &output, 0);
     try testing.expectEqual(@as(usize, 0), suppressed);
 }
+
+fn key_record(
+    key_down: bool,
+    repeat_count: u16,
+    vk: u16,
+    unicode_char: u16,
+    ctrl_state: u32,
+) @import("tty.zig").InputRecord {
+    const tty = @import("tty.zig");
+    return .{
+        .event_type = @backingInt(tty.InputEventType.key),
+        .event = .{ .key = .{
+            .key_down = if (key_down) 1 else 0,
+            .repeat_count = repeat_count,
+            .virtual_key_code = vk,
+            .virtual_scan_code = 0,
+            .unicode_char = unicode_char,
+            .control_key_state = ctrl_state,
+        } },
+    };
+}
+
+fn resize_record(columns: i16, rows: i16) @import("tty.zig").InputRecord {
+    const tty = @import("tty.zig");
+    return .{
+        .event_type = @backingInt(tty.InputEventType.window_buffer_size),
+        .event = .{ .window_buffer_size = .{ .size = .{ .x = columns, .y = rows } } },
+    };
+}
+
+test "tui tty windows: console input and output raw VT mode flags" {
+    const tty = @import("tty.zig");
+    const In = tty.ConsoleInputMode;
+    const Out = tty.ConsoleOutputMode;
+
+    const cooked_in = In.PROCESSED_INPUT | In.LINE_INPUT | In.ECHO_INPUT |
+        In.MOUSE_INPUT | In.INSERT_MODE | In.QUICK_EDIT_MODE;
+
+    const raw_no_mouse = tty.make_windows_input_mode(cooked_in, false);
+    try testing.expectEqual(@as(u32, 0), raw_no_mouse & In.PROCESSED_INPUT);
+    try testing.expectEqual(@as(u32, 0), raw_no_mouse & In.LINE_INPUT);
+    try testing.expectEqual(@as(u32, 0), raw_no_mouse & In.ECHO_INPUT);
+    try testing.expectEqual(@as(u32, 0), raw_no_mouse & In.MOUSE_INPUT);
+    try testing.expectEqual(@as(u32, 0), raw_no_mouse & In.INSERT_MODE);
+    try testing.expect(raw_no_mouse & In.WINDOW_INPUT != 0);
+    try testing.expect(raw_no_mouse & In.VIRTUAL_TERMINAL_INPUT != 0);
+    // QuickEdit stays untouched when mouse reporting is disabled.
+    try testing.expect(raw_no_mouse & In.QUICK_EDIT_MODE != 0);
+
+    const raw_mouse = tty.make_windows_input_mode(cooked_in, true);
+    try testing.expectEqual(@as(u32, 0), raw_mouse & In.QUICK_EDIT_MODE);
+    try testing.expect(raw_mouse & In.EXTENDED_FLAGS != 0);
+    try testing.expect(raw_mouse & In.WINDOW_INPUT != 0);
+    try testing.expect(raw_mouse & In.VIRTUAL_TERMINAL_INPUT != 0);
+
+    const raw_out = tty.make_windows_output_mode(Out.WRAP_AT_EOL_OUTPUT);
+    try testing.expect(raw_out & Out.PROCESSED_OUTPUT != 0);
+    try testing.expect(raw_out & Out.VIRTUAL_TERMINAL_PROCESSING != 0);
+    try testing.expect(raw_out & Out.DISABLE_NEWLINE_AUTO_RETURN != 0);
+    try testing.expect(raw_out & Out.WRAP_AT_EOL_OUTPUT != 0);
+}
+
+test "tui tty windows: viewport size from CONSOLE_SCREEN_BUFFER_INFO" {
+    const tty = @import("tty.zig");
+
+    // Standard viewport at origin inside a larger scrollback buffer.
+    const standard: tty.ConsoleScreenBufferInfo = .{
+        .size = .{ .x = 80, .y = 9001 },
+        .cursor_position = .{ .x = 0, .y = 0 },
+        .attributes = 7,
+        .window = .{ .left = 0, .top = 0, .right = 79, .bottom = 23 },
+        .maximum_window_size = .{ .x = 120, .y = 40 },
+    };
+    try testing.expectEqual(
+        tty.CellSize{ .columns = 80, .rows = 24 },
+        tty.cell_size_from_console_info(standard),
+    );
+
+    // Scrolled viewport uses window dimensions, not scrollback buffer height.
+    const scrolled: tty.ConsoleScreenBufferInfo = .{
+        .size = .{ .x = 120, .y = 3000 },
+        .cursor_position = .{ .x = 5, .y = 110 },
+        .attributes = 7,
+        .window = .{ .left = 0, .top = 100, .right = 119, .bottom = 139 },
+        .maximum_window_size = .{ .x = 160, .y = 50 },
+    };
+    try testing.expectEqual(
+        tty.CellSize{ .columns = 120, .rows = 40 },
+        tty.cell_size_from_console_info(scrolled),
+    );
+
+    // Degenerate window rect falls back to buffer size; negative buffer clamps to 0.
+    const fallback: tty.ConsoleScreenBufferInfo = .{
+        .size = .{ .x = 100, .y = 30 },
+        .cursor_position = .{ .x = 0, .y = 0 },
+        .attributes = 0,
+        .window = .{ .left = 10, .top = 10, .right = 5, .bottom = 5 },
+        .maximum_window_size = .{ .x = 100, .y = 30 },
+    };
+    try testing.expectEqual(
+        tty.CellSize{ .columns = 100, .rows = 30 },
+        tty.cell_size_from_console_info(fallback),
+    );
+
+    const negative: tty.ConsoleScreenBufferInfo = .{
+        .size = .{ .x = -1, .y = -5 },
+        .cursor_position = .{ .x = 0, .y = 0 },
+        .attributes = 0,
+        .window = .{ .left = 2, .top = 2, .right = 0, .bottom = 0 },
+        .maximum_window_size = .{ .x = 0, .y = 0 },
+    };
+    try testing.expectEqual(
+        tty.CellSize{ .columns = 0, .rows = 0 },
+        tty.cell_size_from_console_info(negative),
+    );
+}
+
+test "tui tty windows: ctrl event classification and terminal loss error codes" {
+    const tty = @import("tty.zig");
+    const Ctrl = tty.ConsoleCtrlEvent;
+
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.ctrl_c,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_c), false),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.ignore,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_c), true),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.terminate,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_break), true),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.terminate,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_close), false),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.terminate,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_logoff), false),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.terminate,
+        tty.classify_console_ctrl_event(@backingInt(Ctrl.ctrl_shutdown), false),
+    );
+    try testing.expectEqual(
+        tty.ConsoleCtrlAction.ignore,
+        tty.classify_console_ctrl_event(99, false),
+    );
+
+    const Err = tty.WindowsErrorCode;
+    try testing.expect(tty.is_windows_terminal_loss_error(@backingInt(Err.invalid_handle)));
+    try testing.expect(tty.is_windows_terminal_loss_error(@backingInt(Err.gen_failure)));
+    try testing.expect(tty.is_windows_terminal_loss_error(@backingInt(Err.broken_pipe)));
+    try testing.expect(tty.is_windows_terminal_loss_error(@backingInt(Err.no_data)));
+    try testing.expect(tty.is_windows_terminal_loss_error(@backingInt(Err.pipe_not_connected)));
+    try testing.expect(!tty.is_windows_terminal_loss_error(0));
+    try testing.expect(!tty.is_windows_terminal_loss_error(5));
+    try testing.expect(!tty.is_windows_terminal_loss_error(87));
+}
+
+test "tui tty windows: ConsoleInputDecoder decodes VT keys, UTF-16 surrogates, Ctrl+C and resize" {
+    const tty = @import("tty.zig");
+    const input = @import("input.zig");
+    const event = @import("event.zig");
+
+    var dec: tty.ConsoleInputDecoder = .{};
+    // Key-up and lone modifiers produce nothing.
+    dec.feed_record(key_record(false, 1, 'A', 'a', 0));
+    dec.feed_record(key_record(true, 1, 0x10, 0, tty.ControlKeyState.SHIFT_PRESSED));
+    dec.feed_record(.{
+        .event_type = @backingInt(tty.InputEventType.focus),
+        .event = .{ .focus = .{ .set_focus = 1 } },
+    });
+    dec.feed_record(.{
+        .event_type = @backingInt(tty.InputEventType.mouse),
+        .event = .{ .padding = @splat(0) },
+    });
+    try testing.expectEqual(@as(usize, 0), dec.available());
+    try testing.expect(!dec.take_resize());
+
+    // VT sequence for Up arrow (\x1b[A), Ctrl+C (\x03), Ctrl+Space (\x00), BMP + surrogate emoji.
+    dec.feed_record(key_record(true, 1, 0, 0x1b, 0));
+    dec.feed_record(key_record(true, 1, 0, '[', 0));
+    dec.feed_record(key_record(true, 1, 0, 'A', 0));
+    dec.feed_record(key_record(true, 1, 'C', 0x03, tty.ControlKeyState.LEFT_CTRL_PRESSED));
+    dec.feed_record(key_record(true, 1, 0x20, 0, tty.ControlKeyState.LEFT_CTRL_PRESSED));
+    dec.feed_record(key_record(true, 2, 'X', 'x', 0));
+    // 'é' (U+00E9) and '🙂' (U+1F642 = 0xD83D 0xDE42).
+    dec.feed_record(key_record(true, 1, 0, 0x00e9, 0));
+    dec.feed_record(key_record(true, 1, 0, 0xd83d, 0));
+    dec.feed_record(key_record(true, 1, 0, 0xde42, 0));
+    // Resize event sets resize flag without injecting bytes.
+    dec.feed_record(resize_record(120, 40));
+
+    try testing.expect(dec.take_resize());
+    try testing.expect(!dec.take_resize());
+
+    var buf: [64]u8 = undefined;
+    const n = dec.drain(&buf);
+    try testing.expectEqualStrings("\x1b[A\x03\x00xxé🙂", buf[0..n]);
+    try testing.expectEqual(@as(usize, 0), dec.available());
+
+    // Verify the decoded VT stream parses cleanly through tui.input.Parser.
+    var parser: input.Parser = .init();
+    defer parser.deinit(testing.allocator);
+    var events: event.EventList = .empty;
+    defer events.deinit(testing.allocator);
+    try parser.feed(testing.allocator, buf[0..n], 0, &events);
+    try parser.flush(testing.allocator, 1000, &events);
+    try testing.expectEqual(@as(usize, 7), events.events.items.len);
+    try testing.expectEqual(event.KeyCode.up, events.events.items[0].data.key.code);
+    try testing.expect(events.events.items[1].data.key.mods.ctrl);
+    try testing.expectEqual(@as(u21, 'c'), events.events.items[1].data.key.codepoint);
+    try testing.expect(events.events.items[2].data.key.mods.ctrl);
+    try testing.expectEqual(@as(u21, ' '), events.events.items[2].data.key.codepoint);
+    try testing.expectEqual(@as(u21, 'x'), events.events.items[3].data.key.codepoint);
+    try testing.expectEqual(@as(u21, 'x'), events.events.items[4].data.key.codepoint);
+    try testing.expectEqual(@as(u21, 0x00e9), events.events.items[5].data.key.codepoint);
+    try testing.expectEqual(@as(u21, 0x1f642), events.events.items[6].data.key.codepoint);
+}
+
+test "tui tty windows: ConsoleInputDecoder unpaired surrogates and ring wraparound" {
+    const tty = @import("tty.zig");
+    var dec: tty.ConsoleInputDecoder = .{};
+
+    // Unpaired high surrogate followed by ASCII, then unpaired low surrogate -> U+FFFD each.
+    dec.feed_record(key_record(true, 1, 0, 0xd83d, 0));
+    dec.feed_record(key_record(true, 1, 0, 'a', 0));
+    dec.feed_record(key_record(true, 1, 0, 0xde42, 0));
+    var out: [32]u8 = undefined;
+    const len = dec.drain(&out);
+    try testing.expectEqualStrings("\u{fffd}a\u{fffd}", out[0..len]);
+
+    // Ring wraparound across BUF_CAP boundary preserves exact order.
+    var chunk: [200]u8 = undefined;
+    for (0..4) |round| {
+        const ch: u16 = @intCast('a' + round);
+        for (0..200) |_| dec.feed_record(key_record(true, 1, 0, ch, 0));
+        try testing.expectEqual(@as(usize, 200), dec.available());
+        const got = dec.drain(&chunk);
+        try testing.expectEqual(@as(usize, 200), got);
+        for (chunk) |byte| try testing.expectEqual(@as(u8, @intCast(ch)), byte);
+    }
+    try testing.expectEqual(@as(usize, 0), dec.available());
+}

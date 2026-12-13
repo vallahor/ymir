@@ -132,26 +132,40 @@ fn run_subcommand(init: std.process.Init, sub: tui.cli.SubcommandCall) !u8 {
 
 const RefusalKind = enum { home, state };
 
+fn home_from_env(environ_map: *const std.process.Environ.Map) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        if (environ_map.get("USERPROFILE")) |profile| {
+            if (profile.len > 0) return profile;
+        }
+    }
+    if (environ_map.get("HOME")) |home_env| {
+        if (home_env.len > 0) return home_env;
+    }
+    return null;
+}
+
 fn check_refused_folder(
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     cwd: []const u8,
 ) ?RefusalKind {
-    if (environ_map.get("HOME")) |home_env| {
-        if (home_env.len > 0) {
-            var home_buf: [PATH_BYTES_MAX]u8 = undefined;
-            if (discover.real_folder(io, home_env, &home_buf)) |home_real| {
-                if (std.mem.eql(u8, cwd, home_real)) return .home;
-            } else |_| {}
-        }
+    if (home_from_env(environ_map)) |home_env| {
+        var home_buf: [PATH_BYTES_MAX]u8 = undefined;
+        if (discover.real_folder(io, home_env, &home_buf)) |home_real| {
+            if (std.mem.eql(u8, cwd, home_real)) return .home;
+        } else |_| {}
     }
     var state_raw_buf: [PATH_BYTES_MAX]u8 = undefined;
     const state_raw: ?[]const u8 = if (environ_map.get(discover.STATE_ENV)) |env_state|
         if (env_state.len > 0) env_state else null
-    else if (environ_map.get("HOME")) |home_env| blk: {
-        if (home_env.len == 0) break :blk null;
-        break :blk std.mem.print(&state_raw_buf, "{s}/.ymir", .{home_env}) catch null;
-    } else null;
+    else if (builtin.os.tag == .windows) blk: {
+        const local = environ_map.get("LOCALAPPDATA") orelse break :blk null;
+        if (local.len == 0) break :blk null;
+        break :blk std.mem.print(&state_raw_buf, "{s}\\ymir", .{local}) catch null;
+    } else if (home_from_env(environ_map)) |home_env|
+        std.mem.print(&state_raw_buf, "{s}/.ymir", .{home_env}) catch null
+    else
+        null;
     if (state_raw) |path| {
         var state_buf: [PATH_BYTES_MAX]u8 = undefined;
         if (discover.real_folder(io, path, &state_buf)) |state_real| {
@@ -171,13 +185,23 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     const err_out = &stderr.interface;
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
+    const socket_path = discover.default_socket_path(
+        &socket_buffer,
+        init.environ_map,
+    ) catch |err| switch (err) {
         error.NoStateFolder => return fail(
             err_out,
-            "ymir: no state folder: set HOME or YMIR_STATE_DIR\n",
+            if (builtin.os.tag == .windows)
+                "ymir: no state folder: set LOCALAPPDATA or YMIR_STATE_DIR\n"
+            else
+                "ymir: no state folder: set HOME or YMIR_STATE_DIR\n",
             .{},
         ),
-        error.NoSpaceLeft => return fail(err_out, "ymir: the host socket path is too long\n", .{}),
+        error.NoSpaceLeft => return fail(
+            err_out,
+            "ymir: the host socket path is too long\n",
+            .{},
+        ),
         error.RealUserStateInTest => return fail(
             err_out,
             "ymir: refusing real user state folder under test harness\n",
@@ -244,7 +268,7 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
             .{ .project = try init.arena.allocator().dupe(u8, found.id), .cwd = cwd }
         else
             .{ .root = cwd, .cwd = cwd };
-    const home = init.environ_map.get("HOME") orelse "";
+    const home = home_from_env(init.environ_map) orelse "";
     var app = App.init(gpa, project, cwd, home);
     defer app.deinit();
     const outcome = app.start(&client, arena_state.allocator(), launch) catch |err| {
@@ -443,8 +467,16 @@ fn edit_externally(
         .flags = .{ .exclusive = true, .permissions = LOG_PERMISSIONS },
     });
     defer dir.deleteFile(io, path) catch |err| std.log.warn("prompt file: {t}", .{err});
-    // `sh` splits the command as a shell does: `$VISUAL` may hold arguments.
-    const script = try std.mem.concat(arena, u8, &.{ command, " \"$1\"" });
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) blk: {
+        const comspec = external.environ_map.get("ComSpec") orelse
+            external.environ_map.get("COMSPEC") orelse "cmd.exe";
+        const cmdline = try std.mem.concat(arena, u8, &.{ command, " \"", path, "\"" });
+        break :blk &.{ comspec, "/c", cmdline };
+    } else blk: {
+        // `sh` splits the command as a shell does: `$VISUAL` may hold arguments.
+        const script = try std.mem.concat(arena, u8, &.{ command, " \"$1\"" });
+        break :blk &.{ "/bin/sh", "-c", script, "ymir-tui", path };
+    };
     const term = run: {
         renderer.emit_resume(.@"suspend");
         tui.tty.restore();
@@ -453,7 +485,7 @@ fn edit_externally(
         defer renderer.emit_resume(.@"resume");
         defer if (!tui.tty.take_back()) std.log.warn("raw mode after the editor failed", .{});
         var child = std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", script, "ymir-tui", path },
+            .argv = argv,
             .environ_map = external.environ_map,
         }) catch |err| {
             std.log.warn("editor: {t}", .{err});
