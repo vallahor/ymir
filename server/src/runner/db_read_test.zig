@@ -342,8 +342,8 @@ test "db read: sqlite_master on session and external DBs lists only readable tab
     );
     try testing.expect(!sess_hidden.failed);
     try testing.expectEqualStrings("name\n(0 rows)", sess_hidden.text);
-
-    // 3. String literal mentioning sqlite_master queries the real data table, not catalog workspace.
+    // 3. String literal mentioning sqlite_master queries the real data table,
+    // not the catalog workspace.
     const lit = try db_read.db(
         place,
         io,

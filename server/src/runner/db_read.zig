@@ -2874,8 +2874,10 @@ fn transcript_result(
             try text.writer.print("\n… more (from={d})", .{kept[kept.len - 1].n +| 1});
         }
         if (count_over) |count| {
-            try text.writer.print("\n… {s}={d} is over the maximum of {d} rows; this call reads " ++
-                "at most {d}", .{ if (last) "last" else "limit", count, ROWS_MAX, ROWS_MAX });
+            try text.writer.print(
+                "\n… {s}={d} is over the maximum of {d} rows; this call reads at most {d}",
+                .{ if (last) "last" else "limit", count, ROWS_MAX, ROWS_MAX },
+            );
         }
         const details_json = try std.json.Stringify.valueAlloc(arena, .{
             .items = kept,
@@ -4905,8 +4907,8 @@ test "db read: session DB allows PRAGMA table_info and json_each on allowed tabl
     );
     try testing.expect(!cross_item.failed);
     try testing.expect(std.mem.find(u8, cross_item.text, "data") != null);
-
-    // Cross-session DB: sqlite_master succeeds, lists agent_message, and hides setting/policy_event.
+    // Cross-session DB: sqlite_master succeeds, lists agent_message,
+    // and hides setting/policy_event.
     const cross_cat = try db(
         own,
         testing.io,
