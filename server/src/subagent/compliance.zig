@@ -269,7 +269,7 @@ fn check_v1_loose_fanout(
         count: u32 = 0,
         second_at_ms: i64 = 0,
     };
-    var buckets: std.StringArrayHashMapUnmanaged(Bucket) = .empty;
+    var buckets: std.array_hash_map.String(Bucket) = .empty;
     for (runs) |item| {
         if (!run_in_session(session_filter, item)) continue;
         if (!is_loose_subagent(item.run, by_id)) continue;
@@ -480,8 +480,8 @@ fn check_v2_status_polling(
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(db_module.EventKind.status));
 
-    var targeted: std.StringArrayHashMapUnmanaged(TargetedBucket) = .empty;
-    var untargeted: std.StringArrayHashMapUnmanaged(std.ArrayList(i64)) = .empty;
+    var targeted: std.array_hash_map.String(TargetedBucket) = .empty;
+    var untargeted: std.array_hash_map.String(std.ArrayList(i64)) = .empty;
     while (try stmt.step()) {
         const at_ms = stmt.column_int(0);
         const caller = stmt.column_text(1);
@@ -644,7 +644,7 @@ fn check_v3_retry_churn(
         first_at_ms: i64 = 0,
         first_tool: []const u8 = "",
     };
-    var buckets: std.StringArrayHashMapUnmanaged(ChurnBucket) = .empty;
+    var buckets: std.array_hash_map.String(ChurnBucket) = .empty;
 
     while (try stmt.step()) {
         const at_ms = stmt.column_int(0);

@@ -180,7 +180,7 @@ pub const CellValue = union(enum) {
     }
 };
 
-pub const Row = std.StringArrayHashMapUnmanaged(CellValue);
+pub const Row = std.array_hash_map.String(CellValue);
 
 const SLICE_BYTES_MAX: usize = 160;
 const DEFAULT_LIMIT: u32 = 64;
@@ -3023,7 +3023,7 @@ fn apply_group_agg(
         key_cells: []CellValue,
         members: std.ArrayList(Row) = .empty,
     };
-    var buckets: std.StringArrayHashMapUnmanaged(Bucket) = .empty;
+    var buckets: std.array_hash_map.String(Bucket) = .empty;
 
     for (rows) |row| {
         var key_buf: std.ArrayList(u8) = .empty;
@@ -3556,7 +3556,7 @@ fn render_format(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Allocator
                 o.columns[0]
             else
                 "";
-            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+            var groups: std.array_hash_map.String(std.ArrayList(Row)) = .empty;
             for (o.page_rows) |row| {
                 const kcell = row.get(key_col) orelse CellValue.null;
                 const kstr = try kcell.format_text(arena);
@@ -3920,7 +3920,7 @@ fn with_link_rows(
         error.OutOfMemory => return error.OutOfMemory,
         else => return rows,
     };
-    var folders: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var folders: std.array_hash_map.String(void) = .empty;
     for (roots) |root| try folders.put(arena, root, {});
     for (sources) |source| {
         if (folders.count() >= LINK_FOLDERS_MAX) break;
@@ -4211,7 +4211,7 @@ fn render_toon_table(w: *std.Io.Writer, arena: Allocator, o: QueryOutcome) Alloc
             try display_cols.append(arena, c);
         }
         if (display_cols.items.len > 0) {
-            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+            var groups: std.array_hash_map.String(std.ArrayList(Row)) = .empty;
             for (o.page_rows) |row| {
                 const pcell = row.get("path") orelse CellValue.null;
                 const pstr = try pcell.format_text(arena);
@@ -5211,7 +5211,7 @@ fn try_fff_prefilter_sources(
 
     if (!grep_res.complete or grep_res.regex_error != null) return .fallback;
 
-    var by_path: std.StringArrayHashMapUnmanaged(FffCandidateMeta) = .empty;
+    var by_path: std.array_hash_map.String(FffCandidateMeta) = .empty;
     for (grep_res.hits) |hit| {
         const rel = try join_root_rel(arena, roots[0], hit.path);
         const gop = try by_path.getOrPut(arena, rel);

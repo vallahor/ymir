@@ -2286,7 +2286,7 @@ fn row_columns(
     default_columns: []const []const u8,
     rows: []const Row,
 ) Allocator.Error![]const []const u8 {
-    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var names: std.array_hash_map.String(void) = .empty;
     for (default_columns) |name| try names.put(arena, name, {});
     for (rows) |row| {
         var it = row.iterator();
@@ -2621,7 +2621,7 @@ fn apply_group_agg(
     for (specs.items) |sp| try cols.append(arena, sp.out_name);
 
     // Bucket rows by composite group key
-    var buckets: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+    var buckets: std.array_hash_map.String(std.ArrayList(Row)) = .empty;
     for (rows) |row| {
         var key_w: std.Io.Writer.Allocating = .init(arena);
         defer key_w.deinit();
@@ -2906,7 +2906,7 @@ pub fn render_toon_bounded(
         if (sub_cols.items.len > 0) {
             const effective_raw = reorder_raw_tail(sub_cols.items, raw_tail_col);
 
-            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Row)) = .empty;
+            var groups: std.array_hash_map.String(std.ArrayList(Row)) = .empty;
             for (rows) |r| {
                 const p_cell = r.get("path") orelse .null;
                 const p_str = try p_cell.format_text(arena);

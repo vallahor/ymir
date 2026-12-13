@@ -2914,7 +2914,7 @@ fn render_sql_toon(
         if (has_path and sub_cols.items.len > 0) {
             // Grouped by "path"[n]{cols}: using samehdr + rawtail.
             const last_is_raw = is_raw_tail_col(sub_cols.items[sub_cols.items.len - 1]);
-            var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Value)) = .empty;
+            var groups: std.array_hash_map.String(std.ArrayList(Value)) = .empty;
             for (rows_val.array.items) |row_val| {
                 if (row_val != .object) continue;
                 const pstr = json_str_field(row_val.object, "path");
