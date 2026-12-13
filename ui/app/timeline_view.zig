@@ -2354,7 +2354,8 @@ pub const View = struct {
         switch (ctx.metrics.unit) {
             .cell => {
                 view.shift_px = 0;
-                const columns_max: u32 = @intFromFloat(@min(@ceil(overflow / column), LINE_BYTES_MAX));
+                const cols = @min(@ceil(overflow / column), LINE_BYTES_MAX);
+                const columns_max: u32 = @intFromFloat(cols);
                 view.shift = @min(view.shift, columns_max);
             },
             .pixel => {

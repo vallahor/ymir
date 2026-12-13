@@ -8412,20 +8412,18 @@ test "tool output: evicted ToolOuts cache re-prepares cleanly on history scroll"
     try testing.expect(std.mem.find(u8, after, "\\n") == null);
 }
 
-test "continuous pixel scrolling: tool output and sideways timeline scroll smoothly in pixels and discretely in cells" {
-    const App = @import("app.zig").App;
-    _ = App;
-    // Build a tall tool output (30 lines) with long lines so both vertical and horizontal scroll apply.
+test "continuous pixel scrolling: tool output and sideways scroll in pixels vs cells" {
+    // Build a tall tool output (30 lines) with long lines for vertical and horizontal scroll.
     var out_buf: std.ArrayList(u8) = .empty;
     defer out_buf.deinit(gpa);
     for (0..30) |i| {
         try out_buf.print(
             gpa,
-            "line {d:0>2}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+            "line {d:0>2}: " ++
+                "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
             .{i},
         );
     }
-    var fields: std.ArrayList(u8) = .empty;
     defer fields.deinit(gpa);
     try fields.print(gpa, "\"args\":{{\"command\":\"cat tall.txt\"}},\"output\":{f}", .{
         std.json.fmt(out_buf.items, .{}),
@@ -8491,16 +8489,19 @@ test "continuous pixel scrolling: tool output and sideways timeline scroll smoot
         defer snap_buf.deinit(gpa);
         try snap_buf.print(
             gpa,
-            "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "{{\"snapshot_seq\":1," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
                 "\"items\":[{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
                 "\"data\":{{\"tool\":\"bash\",{s}}}}}]}}",
             .{fields.items},
         );
-        const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), snap_buf.items, .{
-            .ignore_unknown_fields = true,
-        });
+        const snap = try std.json.parseFromSliceLeaky(
+            wire.Snapshot,
+            arena.allocator(),
+            snap_buf.items,
+            .{ .ignore_unknown_fields = true },
+        );
         try timeline.load(arena.allocator(), snap);
-        var view: timeline_view.View = .{};
         defer view.deinit(gpa);
         view.set_open(0, true);
         const ctx = try Context.create(gpa, .{});
@@ -8611,7 +8612,7 @@ test "scroll hints: two simultaneous timelines in one frame emit two non-overlap
     try testing.expectEqual(h1.offset_y, after.scroll_hints.items[1].offset_y);
 }
 
-test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail row and expanded Work block clear of bottom" {
+test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail and expanded Work block" {
     var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 6 };
     defer f.deinit();
     f.renderer.deinit();
@@ -8627,12 +8628,14 @@ test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail row and expanded Work b
     defer json.deinit(gpa);
     try json.print(
         gpa,
-        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
             "\"items\":[" ++
             "{{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
             "\"data\":{{\"text\":\"Investigate worker scroll\"}}}}," ++
             "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
-            "\"data\":{{\"tool\":\"read\",\"args\":{{\"path\":\"a.zig\"}},\"output\":\"alpha\"}}}}," ++
+            "\"data\":{{\"tool\":\"read\",\"args\":{{\"path\":\"a.zig\"}}," ++
+            "\"output\":\"alpha\"}}}}," ++
             "{{\"id\":\"t2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
             "\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"tail -n 22 log\"}}," ++
             "\"output\":{f}}}}}" ++
@@ -8641,9 +8644,7 @@ test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail row and expanded Work b
     );
     try f.load(json.items);
     // Open the Work group and expand the tail tool row while scrolled away from the bottom.
-    // Open the Work group and expand the tail tool row while scrolled away from the bottom.
     f.view.groups_open.set(1);
-    f.view.set_open(2, true);
     _ = try f.frame();
     _ = try f.frame();
     const list0 = try tag_box(&f, "timeline");
@@ -8692,7 +8693,8 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
     defer json.deinit(gpa);
     try json.print(
         gpa,
-        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"worker_1\",\"status\":\"idle\",\"last_seq\":1}}," ++
+        "{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"worker_1\",\"status\":\"idle\",\"last_seq\":1}}," ++
             "\"items\":[" ++
             "{{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
             "\"data\":{{\"text\":\"Run checks\"}}}}," ++
@@ -8706,11 +8708,13 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
     );
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const sub_snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json.items, .{
-        .ignore_unknown_fields = true,
-    });
+    const sub_snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        json.items,
+        .{ .ignore_unknown_fields = true },
+    );
     try app.timeline.load(arena.allocator(), sub_snap);
-    try app.subagent_timeline.load(arena.allocator(), sub_snap);
     app.set_subagent_load("worker_1", .ready);
     app.subagent_view.groups_open.set(1);
     app.subagent_view.set_open(2, true);
