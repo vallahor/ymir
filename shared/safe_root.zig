@@ -834,7 +834,7 @@ fn remove_test_root(root: []u8) void {
 }
 
 fn test_live_project(arena: Allocator) ![]const u8 {
-    return (try live_project_root(arena, test_io)) orelse error.SkipZigTest;
+    return (try live_project_root(arena, test_io)) orelse error.TestExpectedLiveProject;
 }
 
 test "safe-root: refuse the live project state without opening it" {
