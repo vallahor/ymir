@@ -16,5 +16,5 @@ wait "Usage: /ymir-sandbox on|off" 3000
 click "<Oct_Gear>"
 click "=Security"
 wait "=OS sandbox for bash" 3000
-expect "=Mode for new projects"
+expect "=Approval mode"
 quit

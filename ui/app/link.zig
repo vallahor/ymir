@@ -3048,6 +3048,7 @@ fn submit(
             return;
         },
         .set => |sb_mode| {
+            app.composer.sent();
             try write_sandbox(app, client, arena, session, .{
                 .set = .{
                     .scope = .session,
@@ -3055,7 +3056,6 @@ fn submit(
                     .value = .{ .sandbox = sb_mode },
                 },
             });
-            app.composer.sent();
             return;
         },
     }
@@ -4251,7 +4251,14 @@ fn write_sandbox(
                 .project => "for the project",
                 .session => "for this session",
             };
-            if (val == .null) {
+            if (set.key == .sandbox and set.scope == .session and val != .null) {
+                const security_flow = @import("security_flow.zig");
+                const msg = if (eff.sandbox == .on)
+                    security_flow.SANDBOX_CMD_ON
+                else
+                    security_flow.SANDBOX_CMD_OFF;
+                app.composer.set_notice(.info, "{s}", .{msg});
+            } else if (val == .null) {
                 app.composer.set_notice(.info, "{s}: reset {s}", .{ key, place });
             } else {
                 app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, val.string, place });

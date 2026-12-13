@@ -2095,6 +2095,11 @@ const Runner = struct {
                     return runner.log_prompt(question, false);
                 }
                 if (link.is_compact(typed)) return runner.log_compact();
+                switch (ymir_app.SandboxView.parse_command(typed)) {
+                    .not_command => {},
+                    .invalid => return .{},
+                    .set => return runner.log_prompt(typed, false),
+                }
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
                 return runner.log_prompt(typed, steer);
@@ -2612,6 +2617,28 @@ const Runner = struct {
                     return ymir_app.queue_link.enqueue(app, session);
                 }
                 const typed_raw = app.composer.text();
+                switch (ymir_app.SandboxView.parse_command(typed_raw)) {
+                    .not_command => {},
+                    .invalid => {
+                        app.composer.set_notice(.failure, "Usage: /ymir-sandbox on|off", .{});
+                        return;
+                    },
+                    .set => |sb_mode| {
+                        app.sandbox_view.apply_write(.session, .sandbox, .{ .sandbox = sb_mode });
+                        const eff = app.sandbox_view.combine_layers();
+                        app.status.set_setting(.{
+                            .key = "sandbox",
+                            .value = .{ .string = eff.sandbox.wire_str() },
+                        });
+                        const msg = if (eff.sandbox == .on)
+                            ymir_app.security_flow.SANDBOX_CMD_ON
+                        else
+                            ymir_app.security_flow.SANDBOX_CMD_OFF;
+                        app.composer.sent();
+                        app.composer.set_notice(.info, "{s}", .{msg});
+                        return;
+                    },
+                }
                 if (ymir_app.Btw.command(typed_raw)) |question| {
                     if (app.current() == null) {
                         app.composer.set_notice(.failure, "{s}", .{ymir_app.Btw.TEXT_FIRST});

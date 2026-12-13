@@ -13,6 +13,8 @@ const stb = @import("stb_png");
 pub const MAX_SIDE: c_int = 1568;
 
 /// Bytes per pixel of the scaled image.
+/// Maximum decoded RGBA bytes accepted before scaling down (64 MiB ≈ 4096 x 4096).
+pub const DECODE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const RGBA_BYTES: c_int = 4;
 
 const PNG_SIGNATURE = "\x89PNG\r\n\x1a\n";
@@ -45,8 +47,10 @@ pub fn shrink(arena: Allocator, data: []const u8) Allocator.Error!?[]u8 {
     // The size comes from the header before the decode.
     if (stb.stbi_info_from_memory(data.ptr, length, &w, &h, &comp) == 0) return null;
     if (@max(w, h) <= MAX_SIDE or w <= 0 or h <= 0) return null;
+    const decoded_bytes =
+        @as(u64, @intCast(w)) * @as(u64, @intCast(h)) * @as(u64, RGBA_BYTES);
+    if (decoded_bytes > DECODE_BYTES_MAX) return null;
     const pixels = stb.stbi_load_from_memory(data.ptr, length, &w, &h, &comp, RGBA_BYTES);
-    if (pixels == null) return null;
     defer stb.stbi_image_free(pixels);
     const factor = @as(f64, @floatFromInt(MAX_SIDE)) / @as(f64, @floatFromInt(@max(w, h)));
     const small_w = scaled(w, factor);

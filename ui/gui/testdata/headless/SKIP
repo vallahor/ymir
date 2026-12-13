@@ -39,7 +39,6 @@ qa2_narrow: 2026-11-22 product-defect: sidebar: no search field: does not draw "
 qa_agent_exit: 2026-11-22 product-defect: timeline: the Working-for status: does not draw "Working for" (line 21)
 qa_commands: 2026-11-22 product-defect: the Working-for status: does not draw "Working for" (line 6)
 queue_keep: 2026-11-22 real-resource: needs host state: queue
-sandbox_switch: 2026-12-04 product-defect: "/ymir-sandbox off" goes to the agent as a plain prompt with no ymir:sandbox id, and the app shows no status: does not draw "OS sandbox off for this session" (line 10)
 script_error: 2026-11-22 product-defect: does not draw "=text" (line 12)
 select_bubble: 2026-11-22 product-defect: the clipboard is "" (line 23)
 select_units: 2026-12-03 product-defect: a double click on a word of the thinking row copies the whole row ("I should list files carefully"), not the word "files" (line 28)

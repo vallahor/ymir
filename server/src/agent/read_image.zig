@@ -257,3 +257,24 @@ test "read image: a success, other details, a missing or empty file keep the res
         try testing.expectEqualStrings(before.text, result.text);
     }
 }
+
+test "read image: refuses PNG header exceeding DECODE_BYTES_MAX before decoding" {
+    // Minimal PNG signature + IHDR chunk declaring 8192 x 8192 RGBA (256 MiB decoded).
+    var header = [_]u8{
+        0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, // IHDR length = 13
+        'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x20, 0x00, // width = 8192
+        0x00, 0x00, 0x20, 0x00, // height = 8192
+        8, // bit depth
+        6, // color type RGBA
+        0, 0, 0, // compression, filter, interlace
+        0, 0, 0, 0, // CRC placeholder (stbi_info only reads IHDR fields)
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqual(
+        @as(?[]u8, null),
+        try image_shrink.shrink(arena_state.allocator(), &header),
+    );
+}

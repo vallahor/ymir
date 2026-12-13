@@ -48,7 +48,6 @@ Last update: 2026-11-23.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
   granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.
 - **Masking env file on Windows** (M). It is plain text.
-- **PNG decode memory** (S). A hostile 8192 x 8192 file can use about 1 GiB. Lower `FILE_BYTES_MAX`.
 - **`update --install` memory** (S). `std.zip` reads the whole archive into memory, up to 256 MiB. Use a
   streaming unpack.
 - **Line diff budget** (S). No test uses a real-size input of 4 000 000 compares.
@@ -84,13 +83,6 @@ Last update: 2026-11-23.
   lines. A pipe shows all of them.
 - **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
 - **libfff copy on another volume** (S). No test covers it.
-- **Deprecated `std.StringArrayHashMapUnmanaged`** (S). The Zig 0.17.1 std marks this alias "Deprecated;
-  use `array_hash_map.String`" (`lib/std/std.zig:43`; line 44 defines it as `array_hash_map.String`). On
-  2026-11-23, `git grep` finds 7 uses, all in `server/` and none in `ui/`:
-  `server/src/agent/file_undo.zig` (3), `server/src/codemode/codemode_test.zig` (1),
-  `server/src/codemode/revert.zig` (1), `server/src/scout/query.zig` (1) and
-  `server/src/syntax/census.zig` (1). Replace each with `std.array_hash_map.String`. The two names are the
-  same type, so there is no behavior change.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
 - **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
   `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold
