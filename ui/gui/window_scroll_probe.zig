@@ -33,7 +33,7 @@ fn receipt(stage: []const u8, r: *Renderer, app: *app_mod.App, frame: ymui.Frame
             dirty_px += @intCast(tile.width * tile.height);
         }
     };
-    const hint = frame.scroll_hint orelse return error.NoTimeline;
+    const hint = frame.scroll_hints.first() orelse return error.NoTimeline;
     std.debug.print("{s} sdl_window={d} present={d} logical={d}x{d} drawable={d}x{d}" ++
         " density={d} first={d} offset={d} dy={d} dirty={d}/{d} copied_px={d} copies={d}" ++
         " dirty_px={d} repaint_px={d} composite={d} sdl_fill={d} texture={d}" ++

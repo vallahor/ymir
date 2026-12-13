@@ -46,6 +46,7 @@ test {
     _ = headless_fixture;
     _ = @import("pacing.zig");
     _ = @import("scroll.zig");
+    _ = @import("scroll_hint.zig");
     _ = @import("damage.zig");
     _ = @import("replay.zig");
     _ = @import("paint_test.zig");

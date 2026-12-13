@@ -41,7 +41,7 @@ const Effects = enum { plain, mixed };
 
 /// Keep the app's geometry, input, and hint. Only add paint commands to the captured frames.
 fn add_effects(frame: *ymui.Frame, arena: std.mem.Allocator) !void {
-    const view = (frame.scroll_hint orelse return error.MissingTimelineHint).box;
+    const view = (frame.scroll_hints.first() orelse return error.MissingTimelineHint).box;
     const push = for (frame.commands, 0..) |cmd, i| {
         if (cmd.kind == .scissor_start and std.meta.eql(view, cmd.box)) break i;
     } else return error.MissingTimelineScissor;
@@ -172,7 +172,7 @@ fn pass(scene: Scene, effects: Effects, mode: Mode, reference: *Captures) !void 
             .wheel => &reference[1],
             else => continue,
         };
-        const hint = frame.scroll_hint orelse return error.MissingTimelineHint;
+        const hint = frame.scroll_hints.first() orelse return error.MissingTimelineHint;
         const anchor = if (scene == .narrow) "I run them:" else "and fix them";
         const label_y = for (frame.commands) |cmd| {
             if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), anchor))

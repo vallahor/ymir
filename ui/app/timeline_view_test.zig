@@ -292,7 +292,7 @@ test "timeline spacing: update the measured offset without moving a wheeled view
     const position = try Testing.center_of(ctx, "timeline");
     try t.push(.{ .wheel = .{ .position = position, .delta = .{ .x = 0, .y = 16 } } });
     const scrolled = try ymui.renderer.run_frame(ctx, &t, probe);
-    const original = scrolled.scroll_hint orelse return error.MissingScrollHint;
+    const original = scrolled.scroll_hints.first() orelse return error.MissingScrollHint;
     const first = view.last_first;
     var footers: f32 = 0;
     for (0..timeline.row_count()) |row| {
@@ -303,7 +303,7 @@ test "timeline spacing: update the measured offset without moving a wheeled view
 
     probe.spacing.footer = 26;
     const edited = try ymui.renderer.run_frame(ctx, &t, probe);
-    const changed = edited.scroll_hint orelse return error.MissingScrollHint;
+    const changed = edited.scroll_hints.first() orelse return error.MissingScrollHint;
     try testing.expectEqual(first, view.last_first);
     try testing.expectEqual(original.box, changed.box);
     try testing.expectApproxEqAbs(original.offset_y + footers * 12, changed.offset_y, 0.01);
@@ -8410,4 +8410,348 @@ test "tool output: evicted ToolOuts cache re-prepares cleanly on history scroll"
     _ = try text_at(after, "\"2    beta line\"");
     _ = try text_at(after, "\"3    gamma line\"");
     try testing.expect(std.mem.find(u8, after, "\\n") == null);
+}
+
+test "continuous pixel scrolling: tool output and sideways timeline scroll smoothly in pixels and discretely in cells" {
+    const App = @import("app.zig").App;
+    _ = App;
+    // Build a tall tool output (30 lines) with long lines so both vertical and horizontal scroll apply.
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    for (0..30) |i| {
+        try out_buf.print(
+            gpa,
+            "line {d:0>2}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+            .{i},
+        );
+    }
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(gpa);
+    try fields.print(gpa, "\"args\":{{\"command\":\"cat tall.txt\"}},\"output\":{f}", .{
+        std.json.fmt(out_buf.items, .{}),
+    });
+
+    // 1. Pixel mode: fractional vertical wheel over tall tool output updates continuous back_px
+    // immediately and snaps rendered sub-line offset cleanly at DPI density 2.
+    {
+        var f = try MarkdownFrame.init_tool("bash", fields.items, "completed");
+        defer f.deinit();
+        f.renderer.deinit();
+        var pm: ymui.Metrics = .pixels(.{ .width = 640, .height = 600 }, 1);
+        pm.density = 2;
+        f.renderer = .init(gpa, pm);
+        f.lines = 40;
+        try open_group(&f);
+        f.view.set_open(0, true);
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const before_scroll = f.view.output_scrolls.get(0) orelse return error.MissingOutputScroll;
+        try testing.expect(before_scroll.hidden > 0);
+        try testing.expectEqual(@as(f32, 0), before_scroll.back_px);
+
+        const out_box = try tag_box(&f, "tool_output");
+        try f.renderer.push(.{ .wheel = .{
+            .position = out_box.center(),
+            .delta = .{ .x = 0, .y = -0.25 },
+        } });
+        _ = try f.frame();
+        const after_scroll = f.view.output_scrolls.get(0) orelse return error.MissingOutputScroll;
+        try testing.expect(after_scroll.back_px > 0);
+        try testing.expectEqual(@as(u32, 1), after_scroll.back);
+        const pitch = after_scroll.pitch;
+        try testing.expect(pitch > 0);
+        try testing.expectApproxEqAbs(0.25 * pitch, after_scroll.back_px, 0.01);
+
+        // Fractional sideways wheel over a shifted cursor row moves shift_px smoothly without
+        // waiting for a full discrete column.
+        f.view.cursor = 0;
+        f.view.shift = 0;
+        f.view.shift_px = 0;
+        _ = try f.frame();
+        const list_box = try tag_box(&f, "timeline");
+        // Send sideways wheel away from the output card's own hbar (top of timeline).
+        try f.renderer.push(.{ .wheel = .{
+            .position = .{ .x = list_box.x + 2, .y = list_box.y + 2 },
+            .delta = .{ .x = 0.05, .y = 0 },
+        } });
+        _ = try f.frame();
+        try testing.expect(f.view.shift_px > 0);
+        try testing.expect(f.view.shift_column_px > 0);
+        try testing.expect(f.view.shift_px < 8 * f.view.shift_column_px);
+    }
+
+    // 2. Cell mode (TUI): discrete row stepping is preserved via wheel_rows accumulation.
+    {
+        var timeline: Timeline = .init(gpa);
+        defer timeline.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var snap_buf: std.ArrayList(u8) = .empty;
+        defer snap_buf.deinit(gpa);
+        try snap_buf.print(
+            gpa,
+            "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+                "\"items\":[{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"bash\",{s}}}}}]}}",
+            .{fields.items},
+        );
+        const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), snap_buf.items, .{
+            .ignore_unknown_fields = true,
+        });
+        try timeline.load(arena.allocator(), snap);
+        var view: timeline_view.View = .{};
+        defer view.deinit(gpa);
+        view.set_open(0, true);
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .cells(60, 24));
+        defer t.deinit();
+        const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
+        try frame(&t, ctx, probe);
+        try frame(&t, ctx, probe);
+
+        // Fractional sideways wheel in cell mode stays at 0 until a whole column accumulates.
+        view.cursor = 0;
+        const pos = try Testing.center_of(ctx, "timeline");
+        try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0.05, .y = 0 } } });
+        try frame(&t, ctx, probe);
+        try testing.expectEqual(@as(u32, 0), view.shift);
+        try testing.expect(view.shift_remainder > 0);
+        try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0.1, .y = 0 } } });
+        try frame(&t, ctx, probe);
+        try testing.expectEqual(@as(u32, 1), view.shift);
+        try testing.expectEqual(@as(f32, 0), view.shift_px);
+    }
+}
+
+test "scroll hints: two simultaneous timelines in one frame emit two non-overlapping hints" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var left_tl: Timeline = .init(gpa);
+    defer left_tl.deinit();
+    var right_tl: Timeline = .init(gpa);
+    defer right_tl.deinit();
+    try load_big(&left_tl, arena.allocator(), 24);
+    try load_big(&right_tl, arena.allocator(), 24);
+    var left_view: timeline_view.View = .{};
+    defer left_view.deinit(gpa);
+    var right_view: timeline_view.View = .{};
+    defer right_view.deinit(gpa);
+
+    const Dual = struct {
+        left_view: *timeline_view.View,
+        left_tl: *const Timeline,
+        right_view: *timeline_view.View,
+        right_tl: *const Timeline,
+        pub fn run(self: @This(), ctx: *Context) @import("app.zig").Error!void {
+            const elements = ymui.elements;
+            const div = elements.div;
+            const root_open = elements.open(ctx);
+            const root_tree = try root_open.begin_and_close(
+                ctx,
+                div().at(@src()).size_full(),
+            );
+            defer root_tree.end(ctx);
+            {
+                const left_open = elements.open(ctx);
+                const left_tree = try left_open.begin_and_close(
+                    ctx,
+                    div().at(@src()).key(1).flex_col().w(.{ .fixed = 480 }).h(.grow),
+                );
+                defer left_tree.end(ctx);
+                try timeline_view.draw(self.left_view, gpa, self.left_tl, ctx, .{
+                    .lines = 16,
+                    .height = 360,
+                    .width = 480,
+                    .focused = false,
+                    .open = true,
+                });
+            }
+            {
+                const right_open = elements.open(ctx);
+                const right_tree = try right_open.begin_and_close(
+                    ctx,
+                    div().at(@src()).key(2).flex_col().w(.{ .fixed = 480 }).h(.grow),
+                );
+                defer right_tree.end(ctx);
+                try timeline_view.draw(self.right_view, gpa, self.right_tl, ctx, .{
+                    .lines = 16,
+                    .height = 360,
+                    .width = 480,
+                    .focused = false,
+                    .open = true,
+                });
+            }
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 420 }, 1));
+    defer t.deinit();
+    const dual: Dual = .{
+        .left_view = &left_view,
+        .left_tl = &left_tl,
+        .right_view = &right_view,
+        .right_tl = &right_tl,
+    };
+    _ = try ymui.renderer.run_frame(ctx, &t, dual);
+    const settled = try ymui.renderer.run_frame(ctx, &t, dual);
+    try testing.expectEqual(@as(u8, 2), settled.scroll_hints.count);
+    const h0 = settled.scroll_hints.items[0];
+    const h1 = settled.scroll_hints.items[1];
+    try testing.expect(h0.box.x + h0.box.width <= h1.box.x + 0.5);
+
+    // Wheel only the left timeline up: left offset changes while right offset stays constant.
+    try t.push(.{ .wheel = .{ .position = h0.box.center(), .delta = .{ .x = 0, .y = -4 } } });
+    const after = try ymui.renderer.run_frame(ctx, &t, dual);
+    try testing.expectEqual(@as(u8, 2), after.scroll_hints.count);
+    try testing.expect(after.scroll_hints.items[0].offset_y < h0.offset_y);
+    try testing.expectEqual(h1.offset_y, after.scroll_hints.items[1].offset_y);
+}
+
+test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail row and expanded Work block clear of bottom" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}), .lines = 6 };
+    defer f.deinit();
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 180 }, 1));
+
+    // A conversation ending in an expanded Work block whose final tool row has a tall output.
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    for (0..22) |i| {
+        try out_buf.print(gpa, "tail output line {d:0>2}\n", .{i});
+    }
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    try json.print(
+        gpa,
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[" ++
+            "{{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Investigate worker scroll\"}}}}," ++
+            "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"read\",\"args\":{{\"path\":\"a.zig\"}},\"output\":\"alpha\"}}}}," ++
+            "{{\"id\":\"t2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"tail -n 22 log\"}}," ++
+            "\"output\":{f}}}}}" ++
+            "]}}",
+        .{std.json.fmt(out_buf.items, .{})},
+    );
+    try f.load(json.items);
+    // Open the Work group and expand the tail tool row while scrolled away from the bottom.
+    // Open the Work group and expand the tail tool row while scrolled away from the bottom.
+    f.view.groups_open.set(1);
+    f.view.set_open(2, true);
+    _ = try f.frame();
+    _ = try f.frame();
+    const list0 = try tag_box(&f, "timeline");
+    // Place pointer in the outer timeline margin (clear of tool_output's inner scroll box).
+    const margin: ymui.metrics.Point = .{ .x = @max(@as(f32, 1), list0.x - 4), .y = list0.y + 4 };
+    try f.renderer.push(.{ .wheel = .{
+        .position = margin,
+        .delta = .{ .x = 0, .y = -50 },
+    } });
+    _ = try f.frame();
+    try testing.expect(f.view.away);
+    // Scroll all the way down to the bottom while `view.away` is still true.
+    try f.renderer.push(.{ .wheel = .{
+        .position = margin,
+        .delta = .{ .x = 0, .y = 500 },
+    } });
+    const down = try f.frame();
+    const list1 = try tag_box(&f, "timeline");
+    const last_label = try prefix_box(&down, "Show all");
+    // The tail tool output footer ("Show all") must sit completely clear inside the timeline box.
+    try testing.expect(last_label.y + last_label.height <= list1.y + list1.height + 0.5);
+    try testing.expect(!f.view.away);
+}
+
+test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bottom status bar" {
+    const App = @import("app.zig").App;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.subagents.update(.{
+        .session = "worker_1",
+        .state = "done",
+        .activity = "idle",
+        .model = "anthropic/claude-sonnet-4-6",
+    });
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
+
+    // Populate the subagent transcript with an expanded Work block and tall tail tool row.
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    for (0..22) |i| {
+        try out_buf.print(gpa, "worker tail line {d:0>2}\n", .{i});
+    }
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    try json.print(
+        gpa,
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"worker_1\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[" ++
+            "{{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Run checks\"}}}}," ++
+            "{{\"id\":\"t1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"read\",\"args\":{{\"path\":\"a.zig\"}},\"output\":\"ok\"}}}}," ++
+            "{{\"id\":\"t2\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{{\"tool\":\"bash\",\"args\":{{\"command\":\"zig build test\"}}," ++
+            "\"output\":{f}}}}}" ++
+            "]}}",
+        .{std.json.fmt(out_buf.items, .{})},
+    );
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const sub_snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json.items, .{
+        .ignore_unknown_fields = true,
+    });
+    try app.timeline.load(arena.allocator(), sub_snap);
+    try app.subagent_timeline.load(arena.allocator(), sub_snap);
+    app.set_subagent_load("worker_1", .ready);
+    app.subagent_view.groups_open.set(1);
+    app.subagent_view.set_open(2, true);
+
+    // Dock `.subagent` in a shorter bottom split beneath chat so its rect.height < chat.height.
+    app.dock_open(.subagent, app.dock.find(.views).leaf);
+    try app.dock.split(.subagent, app.dock.find(.chat).leaf, .bottom);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 520 }, 1));
+    defer t.deinit();
+    var settled: ymui.Frame = undefined;
+    for (0..4) |_| settled = try ymui.renderer.run_frame(ctx, &t, &app);
+    const status = ctx.box_of(ctx.find_tag("subagent_status") orelse
+        return error.MissingStatusRow).?;
+    const sub_tl = ctx.box_of(app.subagent_view.last_list) orelse
+        return error.MissingSubagentTimeline;
+    const sub_rect = app.dock_placed.item_rect(
+        &app.dock,
+        .subagent,
+        @import("diff_view.zig").Sizes.of(&ctx.metrics).strip,
+    );
+    // The docked subagent timeline must stay strictly above the bottom status bar and inside its
+    // own docked panel rect (never inheriting the taller main chat center height).
+    try testing.expect(sub_tl.y + sub_tl.height <= status.y + 0.5);
+    try testing.expect(status.y + status.height <= sub_rect.y + sub_rect.height + 0.5);
+    try testing.expect(settled.scroll_hints.count >= 1);
+
+    // Scroll subagent timeline up away from the end, then all the way back down to the tail:
+    // the last expanded tool item must clear the subagent status bar.
+    const sub_margin: ymui.metrics.Point = .{
+        .x = @max(sub_rect.x + 2, sub_tl.x - 4),
+        .y = sub_tl.y + 4,
+    };
+    try t.push(.{ .wheel = .{ .position = sub_margin, .delta = .{ .x = 0, .y = -60 } } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expect(app.subagent_view.away);
+
+    try t.push(.{ .wheel = .{ .position = sub_margin, .delta = .{ .x = 0, .y = 500 } } });
+    const at_bottom = try ymui.renderer.run_frame(ctx, &t, &app);
+    const tail_bar = try prefix_box(&at_bottom, "Show all");
+    try testing.expect(tail_bar.y + tail_bar.height <= status.y + 0.5);
+    try testing.expect(!app.subagent_view.away);
 }

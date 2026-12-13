@@ -106,10 +106,12 @@ fn draw(renderer: *Renderer, frame: usize, mode: Mode) !void {
         .commands = scene.items,
         .text = "",
         .data = &.{},
-        .scroll_hint = if (mode == .cached) .{ .box = VIEW, .offset_y = offset } else null,
+        .scroll_hints = if (mode == .cached)
+            .single(.{ .box = VIEW, .offset_y = offset })
+        else
+            .{},
     });
 }
-
 fn pass(mode: Mode, reference: *Captures) !void {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{

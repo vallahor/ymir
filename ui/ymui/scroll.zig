@@ -253,6 +253,86 @@ pub fn wheel_rows(remainder: *f32, delta: f32) i64 {
     return @intFromFloat(whole);
 }
 
+/// Snaps a logical scroll offset to the nearest physical pixel at `density`.
+/// A non-positive or non-finite density returns `offset` unchanged; non-finite offsets become 0.
+pub fn snap_pixel(offset: f32, density: f32) f32 {
+    if (!std.math.isFinite(offset)) return 0;
+    if (!(density > 0) or !std.math.isFinite(density)) return offset;
+    const snapped = @round(offset * density) / density;
+    return if (snapped == 0) 0 else snapped;
+}
+
+/// Advances a continuous pixel scroll `offset` by `delta` wheel units multiplied by `step`
+/// (logical pixels per wheel unit), clamping to `[0, max_offset]`. Extreme deltas clamp to
+/// `WHEEL_ROWS_MAX` units and non-finite inputs move nothing. Returns true when `offset` changed.
+pub fn wheel_pixels(offset: *f32, delta: f32, step: f32, max_offset: f32) bool {
+    if (!std.math.isFinite(delta) or delta == 0) return false;
+    if (!std.math.isFinite(step) or step <= 0) return false;
+    const limit = @max(@as(f32, 0), if (std.math.isFinite(max_offset)) max_offset else 0);
+    const clamped = std.math.clamp(delta, -WHEEL_ROWS_MAX, WHEEL_ROWS_MAX);
+    const current = if (std.math.isFinite(offset.*)) offset.* else 0;
+    const next = std.math.clamp(current + clamped * step, 0, limit);
+    if (next == current) return false;
+    offset.* = next;
+    return true;
+}
+
+/// Scroll axis state supporting continuous pixel offsets in `.pixel` mode (snapped to the
+/// nearest physical pixel at draw time) and discrete row/column stepping in `.cell` mode.
+pub const Axis = struct {
+    offset: f32 = 0,
+    remainder: f32 = 0,
+
+    pub fn drawn(axis: Axis, unit: metrics.Unit, density: f32) f32 {
+        return switch (unit) {
+            .cell => @trunc(if (std.math.isFinite(axis.offset)) axis.offset else 0),
+            .pixel => snap_pixel(axis.offset, density),
+        };
+    }
+
+    pub fn wheel(
+        axis: *Axis,
+        unit: metrics.Unit,
+        delta: f32,
+        unit_size: f32,
+        max_offset: f32,
+    ) bool {
+        const limit = @max(@as(f32, 0), if (std.math.isFinite(max_offset)) max_offset else 0);
+        return switch (unit) {
+            .pixel => {
+                axis.remainder = 0;
+                return wheel_pixels(&axis.offset, delta, unit_size, limit);
+            },
+            .cell => {
+                if (std.math.isNan(delta) or delta == 0) return false;
+                const current: i64 = @intFromFloat(
+                    @trunc(std.math.clamp(
+                        if (std.math.isFinite(axis.offset)) axis.offset else 0,
+                        0,
+                        limit,
+                    )),
+                );
+                const max_i: i64 = @intFromFloat(@trunc(limit));
+                const moved = wheel_rows(&axis.remainder, delta);
+                const next = std.math.clamp(current + moved, 0, max_i);
+                if (next != current + moved) axis.remainder = 0;
+                const next_f: f32 = @floatFromInt(next);
+                if (next_f == axis.offset) return false;
+                axis.offset = next_f;
+                return true;
+            },
+        };
+    }
+
+    pub fn clamp(axis: *Axis, unit: metrics.Unit, max_offset: f32) void {
+        const limit = @max(@as(f32, 0), if (std.math.isFinite(max_offset)) max_offset else 0);
+        const current = if (std.math.isFinite(axis.offset)) axis.offset else 0;
+        axis.offset = switch (unit) {
+            .pixel => std.math.clamp(current, 0, limit),
+            .cell => @trunc(std.math.clamp(current, 0, limit)),
+        };
+    }
+};
 pub const ScrollListOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -700,4 +780,33 @@ test "ymui scroll: pixel scroll_list reserves right gutter for vertical bar" {
     const full_list = ctx.box_of(ctx.find_tag("plist").?).?;
     const full_row = ctx.box_of(ctx.find_tag("first_row").?).?;
     try std.testing.expectEqual(full_list.width, full_row.width);
+}
+
+test "ymui scroll: continuous pixel axis snaps to physical pixels while cell mode stays discrete" {
+    try std.testing.expectEqual(@as(f32, 0), snap_pixel(0, 2));
+    try std.testing.expectEqual(@as(f32, 0), snap_pixel(-0.0, 2));
+    try std.testing.expectEqual(@as(f32, 12.5), snap_pixel(12.3, 2));
+    try std.testing.expectEqual(@as(f32, 12), snap_pixel(12.3, 1));
+    try std.testing.expectEqual(@as(f32, 12.3), snap_pixel(12.3, 0));
+    try std.testing.expectEqual(@as(f32, 0), snap_pixel(std.math.nan(f32), 2));
+
+    var pixel_axis: Axis = .{};
+    try std.testing.expect(pixel_axis.wheel(.pixel, 0.25, 17, 200));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.25), pixel_axis.offset, 1e-5);
+    try std.testing.expectEqual(@as(f32, 4), pixel_axis.drawn(.pixel, 1));
+    try std.testing.expectEqual(@as(f32, 4.5), pixel_axis.drawn(.pixel, 2));
+    try std.testing.expect(!pixel_axis.wheel(.pixel, std.math.nan(f32), 17, 200));
+    try std.testing.expect(pixel_axis.wheel(.pixel, 100, 17, 200));
+    try std.testing.expectEqual(@as(f32, 200), pixel_axis.offset);
+    try std.testing.expect(!pixel_axis.wheel(.pixel, 1, 17, 200));
+
+    var cell_axis: Axis = .{};
+    try std.testing.expect(!cell_axis.wheel(.cell, 0.25, 1, 20));
+    try std.testing.expectEqual(@as(f32, 0), cell_axis.offset);
+    try std.testing.expect(!cell_axis.wheel(.cell, 0.25, 1, 20));
+    try std.testing.expect(!cell_axis.wheel(.cell, 0.25, 1, 20));
+    try std.testing.expect(cell_axis.wheel(.cell, 0.25, 1, 20));
+    try std.testing.expectEqual(@as(f32, 1), cell_axis.drawn(.cell, 1));
+    cell_axis.clamp(.cell, 0);
+    try std.testing.expectEqual(@as(f32, 0), cell_axis.offset);
 }
