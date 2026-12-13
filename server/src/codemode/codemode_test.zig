@@ -10503,3 +10503,41 @@ test "codemode read: paths missing file names the missing path" {
     try testing.expect(multi.is_error);
     try expect_has(multi.text, "Error: file not found: docs/missing_second.md");
 }
+
+test "codemode edit: mixing positional fields with steps gives actionable mode error" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    const mixed_top = try tree.run(
+        \\edit{path="a.txt", lines={1, 1}, steps={{find="a", with="b"}}}
+    );
+    try testing.expect(mixed_top.is_error);
+    try expect_has(mixed_top.text, "cannot mix single-file fields");
+    try expect_has(mixed_top.text, "edits={{lines={a,b}, replace=...}, ...}");
+
+    const mixed_step = try tree.run(
+        \\edit{path="a.txt", steps={{lines={1, 1}, replace="x"}}}
+    );
+    try testing.expect(mixed_step.is_error);
+    try expect_has(mixed_step.text, "cannot mix single-file fields");
+}
+test "codemode resume: repairable escapes inside resume{} still route to resume_run" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try testing.expect(slot.kept != null);
+
+    // \s is not a valid Lua string escape, so repair.escapes must run before resume.form.
+    try go_kept(
+        &r,
+        &slot,
+        \\resume{run="r1", code="local pat = '\s+'"}
+        ,
+    );
+    try testing.expect(!r.result.failed);
+    try testing.expect(slot.kept == null);
+    try expect_has(r.result.text, "42");
+}

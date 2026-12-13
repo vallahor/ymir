@@ -832,6 +832,11 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
     for ([_][]const u8{
         "read{paths={...}}",
         "edit{path, lines={a,b}, replace=...}",
+        "edits={{lines={a,b}, replace=...}, ...}",
+        "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?}",
+        "db{name=\"session\"|\"project\"|\"ymir\", sql|schema=true}",
+        "wait=N",
+        "fmt(\"%s %d %v\", ...)",
         "never edit by position lines you did not read in this session",
         "never replay writes that already ran",
         "resume{run=\"rN\", ...}",

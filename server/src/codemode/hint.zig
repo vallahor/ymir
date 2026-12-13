@@ -399,6 +399,13 @@ fn unknown_global_hint(
         prompts.UNKNOWN_KNOWN_TOOL_FMT,
         .{ name, name, name },
     );
+    if (std.mem.eql(u8, name, "resume") or std.mem.eql(u8, name, "continue")) {
+        return prompts.RESUME_CONTROL_HINT;
+    }
+    if (contains(&HELPERS, name) or contains(&EXTRA_HELPERS, name)) return arena.print(
+        prompts.UNKNOWN_KNOWN_TOOL_FMT,
+        .{ name, name, name },
+    );
     if (std.meta.stringToEnum(OtherGlobal, name)) |other| return switch (other) {
         .append, .push => prompts.OTHER_GLOBAL_HINT.get(.append),
         .len => prompts.OTHER_GLOBAL_HINT.get(.len),
@@ -407,7 +414,7 @@ fn unknown_global_hint(
     };
     var near: std.ArrayList(u8) = .empty;
     var count: u32 = 0;
-    for (0..NEAR_DISTANCE_MAX + 1) |d| {
+    for (1..NEAR_DISTANCE_MAX + 1) |d| {
         for (HELPERS) |h| {
             if (count < NEAR_MAX and edit_distance(name, h) == d) {
                 if (count > 0) try near.appendSlice(arena, ", ");
@@ -1032,6 +1039,23 @@ test "codemode hint: an unknown global names the closest bare globals" {
             arena,
             "len(t)",
             "[string \"codemode\"]:1: attempt to call a nil value (global 'len')",
+        ),
+    );
+    try testing.expectEqualStrings(
+        prompts.RESUME_CONTROL_HINT,
+        try hint(
+            arena,
+            "resume{run=\"r1\", code=\"text(1)\"}",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'resume')",
+        ),
+    );
+    try testing.expectEqualStrings(
+        "stat is not bound in this script; call help(\"stat\") or signature(\"stat\") to " ++
+            "inspect available calls.",
+        try hint(
+            arena,
+            "stat{path=\"a.zig\"}",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'stat')",
         ),
     );
 }

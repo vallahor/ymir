@@ -18,6 +18,7 @@ const eval = @import("../lua/eval.zig");
 const value = @import("../lua/value.zig");
 const Effect = @import("catalog.zig").Effect;
 const harness_catalog = @import("../harness/catalog.zig");
+const repair = @import("repair.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 
@@ -877,6 +878,7 @@ pub fn prepare(
             );
         }
     }
+    if (args.mode != .continue_wait) source = try repair.escapes(memory, source);
     if (source.len > ast_module.SOURCE_MAX) return .{
         .refused = try arena.print(
             "resume: the script is over 1 MiB; run r{d} is kept: send shorter code",

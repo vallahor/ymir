@@ -123,6 +123,7 @@ const QUERY_LINE =
     "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; depth=1 lists direct entries; " ++
     "paths=d.qid lists their files). " ++
     "Tables: Repo/AST " ++
+    "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
     "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, " ++
@@ -152,7 +153,7 @@ const WHEN_LEAN_RW =
     "When -> tool:\n" ++
     WHEN_LEAN_READS ++
     "  edit read lines -> edit{path, lines={a,b}, replace=...} | line=N, before|after=... | " ++
-    "edits={...}\n" ++
+    "edits={{lines={a,b}, replace=...}, ...}\n" ++
     "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
     "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
     "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
@@ -318,15 +319,18 @@ const SEARCH_LEAN_PRE =
     "(pipes to ";
 const SEARCH_LEAN_POST =
     " via paths=r.qid; context/expand/body return text, no qid). " ++
-    "git{} / git.<verb>{}, pr.<verb>{}, issue.<verb>{} (signature(\"git\"|\"pr\"|\"issue\")); " ++
-    "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
-    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait?} -> " ++
+    "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / git.<verb>{} " ++
+    "(status, diff, log, show, branch, commit; git.log{limit=N}), pr.<verb>{}, issue.<verb>{} " ++
+    "(signature(\"git\"|\"pr\"|\"issue\")); db{name=\"session\"|\"project\"|\"ymir\", " ++
+    "sql|schema=true}; lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
+    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
     "{ok,exit,state,text,tail,ms,job} stays for builds and project scripts; MUST: use Lua " ++
     "5.4 + codemode for text, JSON, and data (never run inline python/node/ruby/perl in " ++
     "run{}, blocked). http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
     "Lua: .. joins numbers/booleans (never tostring(n); nil in .. gives [err#N]); " ++
-    "[=[...]=], fmt(), re.* (RE2), string.* (Lua patterns), text_result works with .., " ++
+    "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
+    "text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
     "help(\"topic\") for more.\n\n" ++
     "Combos:\n";

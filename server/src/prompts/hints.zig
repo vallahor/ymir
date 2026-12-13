@@ -185,6 +185,9 @@ pub const codemode = struct {
     pub const UNKNOWN_KNOWN_TOOL_FMT =
         "{s} is not bound in this script; call help(\"{s}\") or signature(\"{s}\") to inspect " ++
         "available calls.";
+    pub const RESUME_CONTROL_HINT =
+        "resume{} and continue{} must be the only statement in the script with constant fields, " ++
+        "and require a kept run from an earlier stopped script.";
     pub const UNKNOWN_GLOBAL_NEAR_FMT =
         "there is no {s}; the closest: {s}. help(\"{s}\") or signature(name) shows a call's " ++
         "fields.";

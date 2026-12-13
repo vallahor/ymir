@@ -946,21 +946,22 @@ pub fn run(
             script.len,
         );
     }
+    const repaired = try repair.escapes(arena, script);
     var kept: ?*resume_module.Kept = null;
     if (options.kept) |slot| {
-        switch (try resume_module.parse_continue(gpa, arena, script)) {
+        switch (try resume_module.parse_continue(gpa, arena, repaired)) {
             .other => {},
             .usage => return refusal(
                 arena,
                 resume_module.REFUSED_HEAD,
                 resume_module.CONTINUE_USAGE,
-                script.len,
+                repaired.len,
             ),
             .alone => return refusal(
                 arena,
                 resume_module.REFUSED_HEAD,
                 resume_module.CONTINUE_ALONE,
-                script.len,
+                repaired.len,
             ),
             .spec => |spec| return resume_run(
                 gpa,
@@ -968,34 +969,42 @@ pub fn run(
                 catalog,
                 slot,
                 spec.to_args(),
-                script.len,
+                repaired.len,
                 options,
             ),
         }
-        switch (try resume_module.form(gpa, arena, script)) {
+        switch (try resume_module.form(gpa, arena, repaired)) {
             .other => {},
             .usage => return refusal(
                 arena,
                 resume_module.REFUSED_HEAD,
                 resume_module.RESUME_USAGE,
-                script.len,
+                repaired.len,
             ),
             .alone => return refusal(
                 arena,
                 resume_module.REFUSED_HEAD,
                 resume_module.RESUME_ALONE,
-                script.len,
+                repaired.len,
             ),
-            .args => |args| return resume_run(gpa, arena, catalog, slot, args, script.len, options),
+            .args => |args| return resume_run(
+                gpa,
+                arena,
+                catalog,
+                slot,
+                args,
+                repaired.len,
+                options,
+            ),
         }
         kept = try resume_module.Kept.create(gpa, options.mem_limit);
     }
     // A run that may be kept parses in the kept memory: its evaluator runs on the tree later.
     // The memory goes with the run unless the run stays in the slot ring.
     defer if (kept) |k| if (!options.kept.?.contains(k)) k.destroy();
-    const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
-    const source = try keep_text(kept, try repair.escapes(arena, script));
     var parser: Parser = undefined;
+    const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
+    const source = try keep_text(kept, repaired);
     // A kept tree must outlive this call. Only borrow a session arena for unrelated runs.
     const shared = if (kept == null and options.store_allocator != null and options.io != null)
         options.session_store
@@ -10424,6 +10433,37 @@ fn is_single_file_edit(ev: *Eval, tbl: TableId) bool {
     return true;
 }
 
+const MIXED_EDIT_MODE_ERR =
+    "edit: cannot mix single-file fields (lines/line/replace/before/after/edits/old/new) with " ++
+    "multi-file fields (steps/find/with/glob/paths/qid); for multiple edits in one file use " ++
+    "edit{path=..., edits={{lines={a,b}, replace=...}, ...}}, or for find/replace use " ++
+    "edit{glob|paths|path=..., steps={{find=..., with=...}}}";
+
+fn has_mixed_edit_fields(ev: *Eval, tbl: TableId) bool {
+    const o = &ev.o;
+    const single_keys = [_][]const u8{
+        "lines",    "line", "replace", "before", "after", "edits", "old", "new", "old_text",
+        "new_text",
+    };
+    for (single_keys) |k| {
+        if (value.raw_get_str(o, tbl, k).kind != .nil) return true;
+    }
+    const steps_v = value.raw_get_str(o, tbl, "steps");
+    if (steps_v.kind == .table) {
+        const n = value.raw_len(o, steps_v.u.t);
+        const pos_keys = [_][]const u8{ "lines", "line", "replace", "before", "after" };
+        var i: i64 = 1;
+        while (i <= n) : (i += 1) {
+            const item = value.raw_get(o, steps_v.u.t, value.int_value(i));
+            if (item.kind != .table) continue;
+            for (pos_keys) |k| {
+                if (value.raw_get_str(o, item.u.t, k).kind != .nil) return true;
+            }
+        }
+    }
+    return false;
+}
+
 const PreparedEdit = struct {
     before_id: ?unified_read.FileIdentity = null,
     pos_hunks: []const unified_read.LineHunk = &.{},
@@ -11206,6 +11246,9 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 return out_vals;
             }
         }
+    }
+    if (has_mixed_edit_fields(ev, fields.u.t)) {
+        return eval.throw_at_caller(ev, MIXED_EDIT_MODE_ERR);
     }
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
