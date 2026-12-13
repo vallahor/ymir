@@ -2,7 +2,6 @@
 //! On non-macOS targets all lifecycle calls are safe no-ops.
 const std = @import("std");
 const builtin = @import("builtin");
-
 pub const Level = enum(u8) {
     normal = 0,
     warn = 1,
@@ -121,7 +120,14 @@ pub fn level_of_mask(mask: usize) Level {
     if (mask & DISPATCH_MEMORYPRESSURE_WARN != 0) return .warn;
     return .normal;
 }
-
+/// Trims a warm session cache pool (exposing `trim_under_pressure(bool) usize`) for `level`.
+pub fn trim_warm_pool(pool: anytype, level: Level) usize {
+    return switch (level) {
+        .normal => 0,
+        .warn => pool.trim_under_pressure(false),
+        .critical => pool.trim_under_pressure(true),
+    };
+}
 const testing = std.testing;
 const measure_cache = @import("measure_cache.zig");
 const ImageStore = @import("image_store.zig");
@@ -203,4 +209,27 @@ test "memory pressure: mask escalation, callback, and cache trim" {
     // Cleared measure_cache misses on the previously cached entry.
     const after = state.cache.measure(&measure_state, &fonts, .{}, "pressure-test", scale);
     try testing.expectEqual(.miss, after.outcome);
+}
+
+test "memory pressure: trim_warm_pool halves warm sessions on warn and clears on critical" {
+    const MockPool = struct {
+        entries: usize = 4,
+        bytes_per_entry: usize = 1024,
+
+        pub fn trim_under_pressure(self: *@This(), critical: bool) usize {
+            const before = self.entries * self.bytes_per_entry;
+            self.entries = if (critical) 0 else self.entries / 2;
+            return before - self.entries * self.bytes_per_entry;
+        }
+    };
+
+    var pool: MockPool = .{};
+    try testing.expectEqual(@as(usize, 0), trim_warm_pool(&pool, .normal));
+    try testing.expectEqual(@as(usize, 4), pool.entries);
+
+    try testing.expectEqual(@as(usize, 2048), trim_warm_pool(&pool, .warn));
+    try testing.expectEqual(@as(usize, 2), pool.entries);
+
+    try testing.expectEqual(@as(usize, 2048), trim_warm_pool(&pool, .critical));
+    try testing.expectEqual(@as(usize, 0), pool.entries);
 }

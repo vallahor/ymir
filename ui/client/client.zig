@@ -29,7 +29,7 @@ pub const STALE_REPLIES_MAX: u32 = 1024;
 pub const SUBSCRIPTIONS_MAX: u32 = 64;
 pub const SESSION_ID_BYTES_MAX: u32 = 64;
 /// Maximum concurrent non-blocking RPCs tracked in `Client.async_slots`.
-pub const ASYNC_SLOTS_MAX: usize = 16;
+pub const ASYNC_SLOTS_MAX: usize = 32;
 const ASYNC_TAG_BYTES_MAX: usize = 128;
 
 /// Closed set of non-blocking async RPC categories multiplexed by `Client`.
@@ -43,6 +43,10 @@ pub const AsyncKind = enum(u8) {
     commands_list,
     host_summary,
     project_sessions,
+    more_sessions,
+    session_items,
+    vcs_diff,
+    project_draft_read,
     session_stats,
     usage_summary,
     backlog_list,
@@ -50,6 +54,8 @@ pub const AsyncKind = enum(u8) {
     untitled_project_sessions,
     /// `begin_subscribe`: the client keeps the session when its reply comes.
     session_subscribe,
+    /// Silent background `session/subscribe` delta sync after a warm session cache hit.
+    warm_delta_sync,
     files_find,
     symbols_find,
     request_respond,
@@ -529,17 +535,29 @@ pub const Client = struct {
 
     /// `session/subscribe` as an async request: `take_async` gives its result.
     pub fn begin_subscribe(client: *Client, params: wire.SubscribeParams) Error!i64 {
+        return client.begin_subscribe_kind(.session_subscribe, params);
+    }
+
+    /// Silent background `session/subscribe` delta sync for a warm-restored session.
+    pub fn begin_warm_subscribe(client: *Client, params: wire.SubscribeParams) Error!i64 {
+        return client.begin_subscribe_kind(.warm_delta_sync, params);
+    }
+
+    fn begin_subscribe_kind(
+        client: *Client,
+        kind: AsyncKind,
+        params: wire.SubscribeParams,
+    ) Error!i64 {
         if (params.session.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         const known = client.find_subscription(params.session);
         if (known == null and client.subscription_count == SUBSCRIPTIONS_MAX)
             return error.TooManySubscriptions;
-        return client.begin_async(.session_subscribe, .@"session/subscribe", params, .{
+        return client.begin_async(kind, .@"session/subscribe", params, .{
             .tag = params.session,
             .aux_i64 = params.after_seq orelse 0,
             .aux_u8 = @intFromBool(params.after_seq != null),
         });
     }
-
     /// Sends `session/unsubscribe` and does not wait for its reply; the session leaves the
     /// reconnect list. Returns the request id: `wait_reply` takes the reply, or a reader
     /// drops it as a stale reply.
@@ -811,6 +829,7 @@ pub const Client = struct {
     pub fn cancel_diff(client: *Client) void {
         client.diff_id = null;
         client.diff_line.clearRetainingCapacity();
+        client.cancel_async(.vcs_diff);
     }
 
     fn receive_diff(client: *Client, id: ?i64, line: []const u8) Error!bool {
@@ -821,12 +840,22 @@ pub const Client = struct {
 
     /// Wake even if the host never writes the reply.
     pub fn diff_wait_ms(client: *const Client) ?u32 {
-        if (client.diff_id == null) return null;
-        if (client.diff_line.items.len != 0) return 0;
-        const left = client.diff_deadline.toDurationFromNow(client.io) orelse return null;
-        return std.math.lossyCast(u32, left.raw.toMilliseconds());
+        var soonest: ?u32 = null;
+        if (client.diff_id != null) {
+            if (client.diff_line.items.len != 0) return 0;
+            if (client.diff_deadline.toDurationFromNow(client.io)) |left| {
+                soonest = std.math.lossyCast(u32, left.raw.toMilliseconds());
+            }
+        }
+        for (&client.async_slots) |*slot| {
+            if (!slot.active or slot.kind != .vcs_diff) continue;
+            if (slot.received) return 0;
+            const left = slot.deadline.toDurationFromNow(client.io) orelse continue;
+            const ms = std.math.lossyCast(u32, left.raw.toMilliseconds());
+            soonest = if (soonest) |best| @min(best, ms) else ms;
+        }
+        return soonest;
     }
-
     pub fn take_diff(client: *Client, arena: Allocator) Error!?wire.Result(.@"vcs/diff") {
         assert(client.diff_id != null);
         const line = client.diff_line.items;
@@ -915,6 +944,29 @@ pub const Client = struct {
         return false;
     }
 
+    pub fn has_async_tag_u8(
+        client: *const Client,
+        kind: AsyncKind,
+        tag: []const u8,
+        aux_u8: u8,
+    ) bool {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind and slot.aux_u8 == aux_u8 and
+                std.mem.eql(u8, slot.tag(), tag))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn has_async_id(client: *const Client, kind: AsyncKind, id: i64) bool {
+        for (&client.async_slots) |*slot| {
+            if (slot.active and slot.kind == kind and slot.id == id) return true;
+        }
+        return false;
+    }
+
     fn async_active_count(client: *const Client) u32 {
         var count: u32 = 0;
         for (&client.async_slots) |*slot| {
@@ -930,7 +982,12 @@ pub const Client = struct {
                 if (!slot.received) {
                     try slot.line.appendSlice(client.gpa, line);
                     slot.received = true;
-                    if (slot.kind == .session_subscribe) try client.receive_subscribe(slot, line);
+                    switch (slot.kind) {
+                        .session_subscribe, .warm_delta_sync => {
+                            try client.receive_subscribe(slot, line);
+                        },
+                        else => {},
+                    }
                 }
                 return true;
             }
