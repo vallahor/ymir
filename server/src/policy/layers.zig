@@ -9,12 +9,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const action = @import("action.zig");
 const rules = @import("rules.zig");
+const shell_hygiene = @import("shell_hygiene.zig");
 const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const languages = @import("../settings/languages.zig");
 const sandbox_level = @import("../sandbox/level.zig");
-
 pub const Kind = action.Kind;
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -95,8 +95,9 @@ pub const Verdict = struct {
     why: []const u8 = "",
     /// A floor hard lock: the name its deny text gives ("": not a hard lock).
     lock: []const u8 = "",
+    /// Closed shell-boundary reason when a runtime shadow attempt caused the refusal.
+    shadow_reason: ?shell_hygiene.ShadowReason = null,
 };
-
 /// A path denied to one kind, for the OS sandbox.
 pub const DenyPath = struct {
     glob: []const u8,

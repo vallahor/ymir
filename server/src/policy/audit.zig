@@ -7,8 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
 const vault = @import("../vault/root.zig");
-
-/// The longest text of one column; a longer one is cut.
+const shell_hygiene = @import("shell_hygiene.zig");
 pub const TEXT_BYTES_MAX: u32 = 2048;
 /// `session/policy_log` reads 100 rows by default and at most 1000.
 pub const READ_LIMIT_DEFAULT: u32 = 100;
@@ -182,10 +181,33 @@ pub fn write_credential_egress(
     });
 }
 
+/// Typed audit payload for a runtime or parse-time shell shadow attempt.
+pub const ShellShadowAudit = struct {
+    at_ms: i64,
+    run: []const u8 = "",
+    call_id: []const u8 = "",
+    tool: []const u8 = "bash",
+    action: []const u8,
+    reason: shell_hygiene.ShadowReason,
+};
+
+/// Writes one `policy_event` row for a shell shadow attempt using closed `ShadowReason` tags.
+pub fn write_shell_shadow(db: sqlite.Db, input: ShellShadowAudit) sqlite.Error!i64 {
+    return write(db, .{
+        .at_ms = input.at_ms,
+        .run = input.run,
+        .call_id = input.call_id,
+        .tool = input.tool,
+        .action = input.action,
+        .decision = .deny,
+        .rule = shell_hygiene.rule(input.reason),
+        .layer = "floor",
+        .note = shell_hygiene.audit_note(input.reason),
+    });
+}
+
 /// The decision of a log row.
 pub const LogDecision = enum { deny, ask, sandbox_deny };
-
-/// One row of `session/policy_log`.
 pub const LogRow = struct {
     id: i64,
     at: i64,
@@ -577,4 +599,24 @@ test "audit: session db with legacy user_bypass table opens and queries policy_e
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("p1", rows[0].call_id);
     try testing.expectEqual(.deny, rows[0].decision);
+}
+
+test "audit: write_shell_shadow persists closed ShadowReason rule and note" {
+    var db = try open_memory();
+    defer db.close();
+    _ = try write_shell_shadow(db, .{
+        .at_ms = 500,
+        .run = "r1",
+        .call_id = "c_shadow",
+        .action = "exec ls",
+        .reason = .unsafe_path,
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const rows = try read_log(arena_state.allocator(), db, 10);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(.deny, rows[0].decision);
+    try testing.expectEqualStrings("floor", rows[0].layer);
+    try testing.expectEqualStrings(shell_hygiene.rule(.unsafe_path), rows[0].rule);
+    try testing.expectEqualStrings(shell_hygiene.audit_note(.unsafe_path), rows[0].note);
 }

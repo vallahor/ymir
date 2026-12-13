@@ -11,8 +11,8 @@ const assert = std.debug.assert;
 const InputPlan = @import("shell_flow.zig").Plan;
 const paths = @import("../platform/paths.zig");
 const action = @import("action.zig");
+const shell_hygiene = @import("shell_hygiene.zig");
 const Action = action.Action;
-
 /// The longest command that is parsed; a longer one is a hard lock (it cannot be checked).
 pub const COMMAND_BYTES_MAX: u32 = 64 * 1024;
 /// The most actions of one command line; past it the parse stops with a hard lock.
@@ -33,6 +33,8 @@ pub const Parsed = struct {
     /// Why the parse could not see every action (too long, nested too deep); null: it saw all.
     /// The actions are then incomplete, so no level may drop the refusal.
     unseen: ?[]const u8 = null,
+    /// Closed shell-boundary reason when a runtime shadow attempt caused the lock.
+    shadow_reason: ?shell_hygiene.ShadowReason = null,
 };
 
 /// Where relative paths start and what `~` is. With `io`, a path is its real path: symlinks
@@ -58,6 +60,7 @@ const Parser = struct {
     sources: std.ArrayList(Source) = .empty,
     hard_lock: ?[]const u8 = null,
     unseen: ?[]const u8 = null,
+    shadow_reason: ?shell_hygiene.ShadowReason = null,
     command_count: u32 = 0,
     has_compound: bool = false,
     first_exec_index: ?usize = null,
@@ -73,6 +76,12 @@ const Parser = struct {
         if (parser.unseen == null) parser.unseen = why;
     }
 
+    /// Records a closed shell-boundary shadow refusal; treated as unseen because shadowed
+    /// commands cannot be audited reliably at parse time.
+    fn shadow(parser: *Parser, reason: shell_hygiene.ShadowReason) void {
+        if (parser.shadow_reason == null) parser.shadow_reason = reason;
+        parser.limit(shell_hygiene.why(reason));
+    }
     fn push_source(parser: *Parser, text: []const u8, depth: u32) Error!void {
         if (depth > 0) parser.has_compound = true;
         if (depth >= DEPTH_MAX or parser.sources.items.len >= SOURCES_MAX) {
@@ -184,6 +193,7 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
         .write_paths = parser.write_paths.items,
         .hard_lock = parser.hard_lock,
         .unseen = parser.unseen,
+        .shadow_reason = parser.shadow_reason,
     };
 }
 
@@ -699,8 +709,14 @@ pub const Program = enum {
     xxd,
     od,
     base64,
-
-    /// The program of a base name; null for a program the parse does not read.
+    // Shell builtins audited for runtime shadow and environment-hygiene boundaries.
+    @"export",
+    declare,
+    typeset,
+    local,
+    readonly,
+    alias,
+    shopt,
     pub fn of(name: []const u8) ?Program {
         return std.meta.stringToEnum(Program, name);
     }
@@ -805,7 +821,8 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     var steps: u32 = 0;
     while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
         const word = words[at];
-        if (is_assignment(word)) {
+        if (is_assignment(word) or shell_hygiene.is_exported_func_assignment(word)) {
+            if (shell_hygiene.classify_assignment_word(word)) |reason| parser.shadow(reason);
             at += 1;
             continue;
         }
@@ -821,12 +838,14 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
         var split = false;
         while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
             const option = words[at];
-            if (wrapper == .env and is_assignment(option)) {
+            if (wrapper == .env and
+                (is_assignment(option) or shell_hygiene.is_exported_func_assignment(option)))
+            {
+                if (shell_hygiene.classify_assignment_word(option)) |reason| parser.shadow(reason);
                 at += 1;
                 continue;
             }
             if (option.len == 0 or option[0] != '-') {
-                // `timeout 5 cmd`: the duration.
                 if (wrapper == .timeout and std.ascii.isDigit(option[0])) {
                     at += 1;
                     continue;
@@ -881,6 +900,7 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     };
     switch (program) {
         .sh, .bash, .zsh, .dash, .ksh => {
+            shell_flags_lock(parser, args);
             switch (shell_input(args)) {
                 .stdin => {
                     const fetched = command.piped_from == .curl or command.piped_from == .wget;
@@ -893,6 +913,11 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
         .eval => if (args.len > 0) {
             try parser.push_source(try std.mem.join(parser.arena, " ", args), depth + 1);
         },
+        .@"export", .declare, .typeset, .local, .readonly => {
+            var_builtin_lock(parser, program, args);
+        },
+        .alias => alias_lock(parser, args),
+        .shopt => shopt_lock(parser, args),
         .git => try git_action(parser, args),
         .chmod => chmod_lock(parser, args),
         .sqlite3, .sqlite => try sqlite_lock(parser, args),
@@ -901,6 +926,131 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     }
     try file_actions(parser, program, args, program == .find and !find_acts(args));
     return program;
+}
+
+const ShellBoundaryFlag = enum { @"--rcfile", @"--init-file", @"--", @"-" };
+const ShoptOption = enum { expand_aliases };
+
+/// Rejects nested shell invocations that enable interactive mode, load rc/init files, or turn on
+/// alias expansion before executing checked commands.
+fn shell_flags_lock(parser: *Parser, args: []const []const u8) void {
+    var at: usize = 0;
+    while (at < args.len) : (at += 1) {
+        const arg = args[at];
+        if (std.meta.stringToEnum(ShellBoundaryFlag, arg)) |flag| switch (flag) {
+            .@"--rcfile", .@"--init-file" => {
+                parser.shadow(.startup_env);
+                return;
+            },
+            .@"--", .@"-" => break,
+        };
+        if (std.mem.startsWith(u8, arg, "--rcfile=") or
+            std.mem.startsWith(u8, arg, "--init-file="))
+        {
+            parser.shadow(.startup_env);
+            return;
+        }
+        if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
+            const flags = arg[1..];
+            if (std.mem.findScalar(u8, flags, 'i') != null) {
+                parser.shadow(.interactive_shell);
+                return;
+            }
+            if (std.mem.startsWith(u8, arg, "-O")) {
+                if (arg.len > 2) {
+                    if (std.meta.stringToEnum(ShoptOption, arg[2..]) == .expand_aliases) {
+                        parser.shadow(.alias_expansion);
+                        return;
+                    }
+                } else if (at + 1 < args.len) {
+                    at += 1;
+                    if (std.meta.stringToEnum(ShoptOption, args[at]) == .expand_aliases) {
+                        parser.shadow(.alias_expansion);
+                        return;
+                    }
+                }
+                continue;
+            }
+            if (std.mem.findScalar(u8, flags, 'c') != null) break;
+            if (flags[flags.len - 1] == 'o' and at + 1 < args.len and
+                !std.mem.startsWith(u8, args[at + 1], "-"))
+            {
+                at += 1;
+            }
+            continue;
+        }
+        if (arg.len > 1 and arg[0] == '+' and arg[1] != '-') {
+            const last = arg[arg.len - 1];
+            if ((last == 'o' or last == 'O') and at + 1 < args.len) at += 1;
+            continue;
+        }
+        if (arg.len == 0 or (arg[0] != '-' and arg[0] != '+')) break;
+    }
+}
+
+/// Checks `export`, `declare`, `typeset`, `local`, and `readonly` for function exports or
+/// hazardous environment/PATH assignments.
+fn var_builtin_lock(parser: *Parser, program: Program, args: []const []const u8) void {
+    var options_done = false;
+    var saw_f = false;
+    var saw_x = false;
+    var saw_n = false;
+    for (args) |arg| {
+        if (!options_done and option_of(arg) == .@"--") {
+            options_done = true;
+            continue;
+        }
+        if (!options_done and arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
+            for (arg[1..]) |byte| switch (byte) {
+                'f' => saw_f = true,
+                'x' => saw_x = true,
+                'n' => saw_n = true,
+                else => {},
+            };
+            continue;
+        }
+        if (shell_hygiene.classify_assignment_word(arg)) |reason| parser.shadow(reason);
+    }
+    switch (program) {
+        .@"export" => if (saw_f and !saw_n) parser.shadow(.exported_function),
+        .declare, .typeset => if (saw_f and saw_x) parser.shadow(.exported_function),
+        else => {},
+    }
+}
+
+/// Rejects alias definitions (`alias name=value`) that can rewrite later commands.
+fn alias_lock(parser: *Parser, args: []const []const u8) void {
+    var options_done = false;
+    for (args) |arg| {
+        if (!options_done and option_of(arg) == .@"--") {
+            options_done = true;
+            continue;
+        }
+        if (!options_done and arg.len > 0 and arg[0] == '-') continue;
+        if (std.mem.findScalar(u8, arg, '=') != null) {
+            parser.shadow(.alias_expansion);
+            return;
+        }
+    }
+}
+
+/// Rejects `shopt -s expand_aliases`, which activates alias rewriting in non-interactive shells.
+fn shopt_lock(parser: *Parser, args: []const []const u8) void {
+    var options_done = false;
+    var enable = false;
+    var targets_aliases = false;
+    for (args) |arg| {
+        if (!options_done and option_of(arg) == .@"--") {
+            options_done = true;
+            continue;
+        }
+        if (!options_done and arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
+            if (std.mem.findScalar(u8, arg[1..], 's') != null) enable = true;
+            continue;
+        }
+        if (std.meta.stringToEnum(ShoptOption, arg) == .expand_aliases) targets_aliases = true;
+    }
+    if (enable and targets_aliases) parser.shadow(.alias_expansion);
 }
 
 /// The words before a program that are no wrapper and no program.

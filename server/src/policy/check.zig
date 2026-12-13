@@ -10,6 +10,7 @@ const action = @import("action.zig");
 const layers = @import("layers.zig");
 const sandbox_level = @import("../sandbox/level.zig");
 const bash = @import("bash.zig");
+const shell_hygiene = @import("shell_hygiene.zig");
 const platform_paths = @import("../platform/paths.zig");
 const inline_code = @import("inline_code.zig");
 const audit = @import("audit.zig");
@@ -20,7 +21,6 @@ const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../subagent/run.zig");
 const write_target = @import("../platform/write_target.zig");
 const git_ops = @import("../git/ops.zig");
-
 pub const Action = action.Action;
 pub const Decision = action.Decision;
 pub const Policy = layers.Policy;
@@ -347,6 +347,8 @@ pub const Refusal = struct {
     /// Why the check could not see every action of the call; null: it saw all. Sandbox level
     /// off keeps such a refusal, with this text: the user's rules cannot decide unseen actions.
     unseen: ?[]const u8 = null,
+    /// Closed shell-boundary reason when a runtime shadow attempt caused the refusal.
+    shadow_reason: ?shell_hygiene.ShadowReason = null,
 };
 
 /// The refusal that holds at the floor locks `locks`: with none (sandbox level off) a hard
@@ -354,9 +356,14 @@ pub const Refusal = struct {
 fn refusal_at(refusal: Refusal, locks: sandbox_level.FloorLocks) ?Refusal {
     if (locks.count() > 0 or !refusal.lock) return refusal;
     const why = refusal.unseen orelse return null;
-    return .{ .rule = refusal.rule, .why = why, .lock = true, .unseen = why };
+    return .{
+        .rule = refusal.rule,
+        .why = why,
+        .lock = true,
+        .unseen = why,
+        .shadow_reason = refusal.shadow_reason,
+    };
 }
-
 const ROOT: Index = @fromBackingInt(0);
 
 fn string_member(document: *const Document, name: []const u8) ?[]const u8 {
@@ -1154,6 +1161,7 @@ pub fn check_bound(
             .layer = .floor,
             .why = refusal.why,
             .lock = if (refusal.lock) refusal.why else "",
+            .shadow_reason = refusal.shadow_reason,
         };
         return .{
             .decision = .deny,
@@ -1454,7 +1462,16 @@ fn bash_actions(
     });
     if (parsed.hard_lock) |why| return .{
         .actions = parsed.actions,
-        .refusal = .{ .rule = "hard lock", .why = why, .lock = true, .unseen = parsed.unseen },
+        .refusal = .{
+            .rule = if (parsed.shadow_reason) |reason|
+                shell_hygiene.rule(reason)
+            else
+                "hard lock",
+            .why = why,
+            .lock = true,
+            .unseen = parsed.unseen,
+            .shadow_reason = parsed.shadow_reason,
+        },
     };
     var git_write = false;
     for (parsed.actions) |item| {
@@ -2273,5 +2290,9 @@ pub fn audit_row(
             outcome.decision == .deny) "policy" else "",
         .answered_at_ms = if (outcome.verdict.decision == .ask and
             outcome.decision == .deny) at_ms else 0,
+        .note = if (outcome.verdict.shadow_reason) |reason|
+            shell_hygiene.audit_note(reason)
+        else
+            "",
     };
 }

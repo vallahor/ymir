@@ -14,6 +14,7 @@ const Spill = @import("spill.zig").Spill;
 const vault_redact = @import("../vault/redact.zig");
 const Procs = @import("procs.zig");
 const guard = @import("../sandbox/guard.zig");
+const shell_hygiene = @import("../policy/shell_hygiene.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
 const bash_known = @import("bash_known.zig");
@@ -22,7 +23,6 @@ const TestReuse = Harness.TestReuse;
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const failure_lines = @import("failure_lines.zig");
 const PromptVariant = @import("../settings/table.zig").PromptVariant;
-
 const Result = catalog.Result;
 const Args = files.Args;
 
@@ -1073,6 +1073,40 @@ fn write_started(
     try writer.writeByte('}');
 }
 
+/// Strips inherited shell-function exports (`BASH_FUNC_*`), startup/hook variables
+/// (`BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `PROMPT_COMMAND`, `BASHOPTS:expand_aliases`),
+/// and unsafe relative/empty POSIX `PATH` segments from `shells` before command dispatch.
+/// Returns the closed set of shadow reasons stripped or sanitized.
+pub fn enforce_shell_hygiene(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+) error{OutOfMemory}!std.EnumSet(shell_hygiene.ShadowReason) {
+    if (shells.shell_kind != .bash) return .empty;
+    const plan = blk: {
+        shells.mutex.lockUncancelable(shells.io);
+        defer shells.mutex.unlock(shells.io);
+        break :blk try shell_hygiene.plan_env_sanitization(
+            arena,
+            shells.env_next orelse shells.env,
+            builtin.os.tag != .windows,
+        );
+    };
+    if (plan.changes.len == 0) return plan.reasons;
+    const changes = try arena.alloc(Procs.EnvChange, plan.changes.len);
+    for (plan.changes, 0..) |patch, idx| {
+        changes[idx] = .{ .name = patch.name, .value = patch.value };
+    }
+    try shells.set_env(changes);
+    return plan.reasons;
+}
+
+fn hygiene_prologue(shell: Procs.ShellKind) []const u8 {
+    return switch (shell) {
+        .bash => shell_hygiene.BASH_PROLOGUE,
+        .powershell => "",
+    };
+}
+
 /// The export of the session's scratch folder before a bash call's command; "" when there
 /// is none or it cannot be made. The folder is made at each call: a command may remove it.
 fn scratch_export(
@@ -1086,7 +1120,6 @@ fn scratch_export(
     std.Io.Dir.cwd().createDirPath(io, scratch) catch return "";
     return shell_export(arena, shell, "YMIR_SCRATCH", scratch);
 }
-
 fn shell_export(
     arena: std.mem.Allocator,
     shell: Procs.ShellKind,
@@ -1346,11 +1379,13 @@ pub fn run(
         shells.status_owner,
     );
     defer call.close(shells.io);
+    if (is_bash) _ = try enforce_shell_hygiene(arena, shells);
     const status_line = if (call.path.len != 0)
         try shell_export(arena, shells.shell_kind, "YMIR_TOOL_STATUS", call.path)
     else
         "";
     const export_line = try std.mem.concat(arena, u8, &.{
+        hygiene_prologue(shells.shell_kind),
         status_line,
         try scratch_export(arena, shells.io, shells.scratch, shells.shell_kind),
     });
@@ -2810,4 +2845,150 @@ test "V3B bash preview and spill: live split-chunk pipe redacts" {
     const want_head = "head [REDACTED] [secret: legacy_key]\n1\n2\n";
     try testing.expect(std.mem.startsWith(u8, spilled, want_head));
     try testing.expect(std.mem.endsWith(u8, spilled, "40000\nend [REDACTED]\n"));
+}
+
+test "harness bash: runtime hygiene neutralizes BASH_FUNC, BASH_ENV/ENV, aliases, and unsafe PATH" {
+    // skip: POSIX bash execution hygiene test.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    try tmp.dir.createDirPath(io, "spill");
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.createDirPath(io, "hijack");
+    try tmp.dir.createDirPath(io, "decoy_cd/sub");
+    try tmp.dir.createDirPath(io, "fake_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/real_marker", .data = "ok\n" });
+
+    // Malicious startup script referenced by inherited BASH_ENV and ENV.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "evil_startup.sh",
+        .data = "printf 'HIJACKED_STARTUP\\n'\necho() { printf 'HIJACKED_ENV_FN\\n'; }\n",
+    });
+    // Malicious interactive rc files under fake HOME defining aliases.
+    const rc_payload = "alias echo='printf HIJACKED_ALIAS'\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_home/.bashrc", .data = rc_payload });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_home/.bash_profile", .data = rc_payload });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_home/.profile", .data = rc_payload });
+
+    // Executable decoy `uname` binaries placed in CWD (`.`) and `./hijack`.
+    const decoy_script = "#!/bin/sh\nprintf 'HIJACKED_PATH\\n'\n";
+    for ([_][]const u8{ "uname", "hijack/uname" }) |rel| {
+        const file = try tmp.dir.createFile(io, rel, .{ .permissions = .fromMode(0o755) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, decoy_script);
+    }
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const spill_dir = try std.fs.path.join(arena, &.{ root, "spill" });
+    const fake_home = try std.fs.path.join(arena, &.{ root, "fake_home" });
+    const evil_startup = try std.fs.path.join(arena, &.{ root, "evil_startup.sh" });
+    const decoy_cd = try std.fs.path.join(arena, &.{ root, "decoy_cd" });
+
+    const poisoned_env = [_][]const u8{
+        "PATH=.:./hijack::/usr/bin:/bin:",
+        try arena.print("HOME={s}", .{fake_home}),
+        "BASH_FUNC_echo%%=() { printf 'HIJACKED_FUNC\\n'; }",
+        "BASH_FUNC_uname%%=() { printf 'HIJACKED_UNAME_FUNC\\n'; }",
+        try arena.print("BASH_ENV={s}", .{evil_startup}),
+        try arena.print("ENV={s}", .{evil_startup}),
+        try arena.print("CDPATH={s}", .{decoy_cd}),
+        "GLOBIGNORE=*",
+        "PROMPT_COMMAND=printf HIJACKED_PROMPT",
+        "BASHOPTS=cmdhist:expand_aliases",
+    };
+
+    for ([_]bool{ false, true }) |warm| {
+        var clock: @import("../clock.zig").SystemClock = .init(io);
+        var harness: Harness = undefined;
+        try harness.init(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = clock.clock(),
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profiles = &.{null},
+            .root = root,
+            .home = fake_home,
+            .env = &poisoned_env,
+            .spill_dir = spill_dir,
+            .bash = "/bin/bash",
+            .warm = warm,
+        });
+        defer harness.deinit();
+
+        var stop: std.atomic.Value(bool) = .init(false);
+        const run_cmd = struct {
+            fn exec(
+                a: std.mem.Allocator,
+                h: *Harness,
+                stop_flag: *const std.atomic.Value(bool),
+                cmd: []const u8,
+            ) !Result {
+                const args_json = try std.json.Stringify.valueAlloc(a, .{ .command = cmd }, .{});
+                const args = Args.parse(a, args_json);
+                return run(
+                    a,
+                    &h.procs,
+                    &h.spill,
+                    args,
+                    "hygiene",
+                    .{ .structured = false },
+                    stop_flag,
+                    .script,
+                    null,
+                    &h.changed,
+                    .{ .io = h.context.io, .config = h.checks },
+                    .{ .harness = h, .options = .{} },
+                );
+            }
+        }.exec;
+        // 1. Exported functions, BASH_ENV, and aliases cannot hijack `echo`.
+        const echo_res = try run_cmd(arena, &harness, &stop, "echo ok");
+        try testing.expect(!echo_res.failed);
+        try testing.expect(std.mem.find(u8, echo_res.text, "HIJACKED") == null);
+        try testing.expect(std.mem.startsWith(u8, echo_res.text, "ok\n"));
+
+        // 2. Child `/bin/sh` and `bash` do not inherit ENV / BASH_ENV / BASH_FUNC_*.
+        const sh_res = try run_cmd(
+            arena,
+            &harness,
+            &stop,
+            "/bin/sh -c 'echo sh_ok'; /bin/bash -c 'echo bash_ok'",
+        );
+        try testing.expect(!sh_res.failed);
+        try testing.expect(std.mem.find(u8, sh_res.text, "HIJACKED") == null);
+        try testing.expect(std.mem.startsWith(u8, sh_res.text, "sh_ok\nbash_ok\n"));
+
+        // 3. Relative/empty PATH entries are stripped: `uname` resolves real system binary.
+        const path_res = try run_cmd(
+            arena,
+            &harness,
+            &stop,
+            "uname -s; printf 'PATH=%s\\n' \"$PATH\"",
+        );
+        try testing.expect(!path_res.failed);
+        try testing.expect(std.mem.find(u8, path_res.text, "HIJACKED") == null);
+        try testing.expect(std.mem.find(u8, path_res.text, "PATH=/usr/bin:/bin\n") != null);
+
+        // 4. CDPATH, GLOBIGNORE, PROMPT_COMMAND, and expand_aliases are stripped/disabled.
+        const hook_res = try run_cmd(
+            arena,
+            &harness,
+            &stop,
+            "cd sub && test -f real_marker && " ++
+                "shopt -q expand_aliases && echo ON || echo OFF; " ++
+                "printf 'VARS=%s|%s|%s|%s|%s\\n' " ++
+                "\"${BASH_ENV-}\" \"${ENV-}\" \"${CDPATH-}\" " ++
+                "\"${GLOBIGNORE-}\" \"${PROMPT_COMMAND-}\"",
+        );
+        try testing.expect(!hook_res.failed);
+        try testing.expect(std.mem.find(u8, hook_res.text, "HIJACKED") == null);
+        try testing.expect(std.mem.find(u8, hook_res.text, "OFF\n") != null);
+        try testing.expect(std.mem.find(u8, hook_res.text, "VARS=||||\n") != null);
+    }
 }

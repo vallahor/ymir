@@ -5,6 +5,7 @@ pub const action = @import("action.zig");
 pub const rules = @import("rules.zig");
 pub const layers = @import("layers.zig");
 pub const audit = @import("audit.zig");
+pub const shell_hygiene = @import("shell_hygiene.zig");
 pub const bash = @import("bash.zig");
 pub const inline_code = @import("inline_code.zig");
 pub const check = @import("check.zig");
@@ -13,7 +14,6 @@ pub const section = @import("section.zig");
 pub const PolicyGate = @import("gate.zig");
 pub const approval = @import("approval.zig");
 pub const peer = @import("peer.zig");
-
 pub const Kind = action.Kind;
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -32,6 +32,7 @@ test {
     _ = rules;
     _ = layers;
     _ = audit;
+    _ = shell_hygiene;
     _ = bash;
     _ = inline_code;
     _ = check;

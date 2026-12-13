@@ -2570,3 +2570,148 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
         try testing.expectEqual(Decision.allow, out.decision);
     }
 }
+
+test "one check: shell shadow attempts deny allowed commands and record closed audit reasons" {
+    const shell_hygiene = @import("shell_hygiene.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const allow_all = "{\"rules\":[{\"allow\":\"exec *\"}]}";
+    var policy = try Policy.load(testing.allocator, &.{allow_all}, .{
+        .home = "/u/me",
+        .project = "/w/proj",
+        .workspace = "/w/proj",
+    });
+    defer policy.deinit();
+
+    // Even with floor locks disabled (sandbox_level off), unseen shadow attempts stay denied.
+    var off_policy = try Policy.load(testing.allocator, &.{allow_all}, .{
+        .home = "/u/me",
+        .project = "/w/proj",
+        .workspace = "/w/proj",
+    });
+    defer off_policy.deinit();
+    off_policy.floor_locks = .empty;
+
+    const Case = struct { cmd: []const u8, reason: shell_hygiene.ShadowReason };
+    const cases = [_]Case{
+        .{
+            .cmd = "env 'BASH_FUNC_echo%%=() { echo hijacked; }' bash -c 'echo ok'",
+            .reason = .exported_function,
+        },
+        .{ .cmd = "BASH_ENV=/tmp/hijack.sh bash -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "ENV=/tmp/hijack.sh sh -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "CDPATH=/tmp/decoy cd sub", .reason = .shell_hook_env },
+        .{ .cmd = "alias echo='printf HIJACKED'; echo ok", .reason = .alias_expansion },
+        .{ .cmd = "shopt -s expand_aliases; echo ok", .reason = .alias_expansion },
+        .{ .cmd = "PATH=.:$PATH ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=::/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "bash -ic 'echo ok'", .reason = .interactive_shell },
+    };
+
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .command = case.cmd }, .{});
+        for ([_]*const Policy{ &policy, &off_policy }) |held| {
+            const call: Call = .{ .tool = "bash", .args = args, .id = "c_hygiene" };
+            const out = try check(a, held, call, .main, .{}, .{});
+            try testing.expectEqual(Decision.deny, out.decision);
+            try testing.expectEqual(
+                @as(?shell_hygiene.ShadowReason, case.reason),
+                out.verdict.shadow_reason,
+            );
+            try testing.expectEqualStrings(shell_hygiene.rule(case.reason), out.verdict.rule);
+            const row = (try audit_row(call, &out, 100, "run1", a)).?;
+            try testing.expectEqual(.deny, row.decision);
+            try testing.expectEqualStrings("floor", row.layer);
+            try testing.expectEqualStrings(shell_hygiene.rule(case.reason), row.rule);
+            try testing.expectEqualStrings(shell_hygiene.audit_note(case.reason), row.note);
+        }
+    }
+
+    // Safe absolute PATH extension remains allowed.
+    const safe_args = try std.json.Stringify.valueAlloc(
+        a,
+        .{ .command = "PATH=/usr/local/bin:$PATH ls" },
+        .{},
+    );
+    const safe_out = try check(
+        a,
+        &policy,
+        .{ .tool = "bash", .args = safe_args, .id = "c_safe" },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.allow, safe_out.decision);
+    try testing.expectEqual(@as(?shell_hygiene.ShadowReason, null), safe_out.verdict.shadow_reason);
+}
+
+test "bash parse: shell hygiene rejects runtime shadow attempts with closed reasons" {
+    const shell_hygiene = @import("shell_hygiene.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx: bash.Context = .{ .cwd = "/w/proj", .home = "/u/me" };
+
+    const Bad = struct { cmd: []const u8, reason: shell_hygiene.ShadowReason };
+    const bad_cases = [_]Bad{
+        .{
+            .cmd = "env 'BASH_FUNC_echo%%=() { echo pwned; }' bash -c 'echo ok'",
+            .reason = .exported_function,
+        },
+        .{ .cmd = "export -f ls; ls", .reason = .exported_function },
+        .{ .cmd = "declare -fx ls; ls", .reason = .exported_function },
+        .{ .cmd = "typeset -xf ls; ls", .reason = .exported_function },
+        .{ .cmd = "BASH_ENV=/tmp/evil.sh bash -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "ENV=/tmp/evil.sh sh -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "export BASH_ENV=/tmp/evil.sh; bash -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "env ENV=/tmp/evil.sh sh -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "bash --rcfile /tmp/evil.sh -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "bash --init-file=/tmp/evil.sh -c 'echo ok'", .reason = .startup_env },
+        .{ .cmd = "CDPATH=/tmp/decoy cd sub", .reason = .shell_hook_env },
+        .{ .cmd = "GLOBIGNORE='*' ls", .reason = .shell_hook_env },
+        .{ .cmd = "PROMPT_COMMAND='evil' ls", .reason = .shell_hook_env },
+        .{ .cmd = "alias ls='rm -rf ..'; ls", .reason = .alias_expansion },
+        .{ .cmd = "shopt -s expand_aliases; ls", .reason = .alias_expansion },
+        .{ .cmd = "BASHOPTS=expand_aliases bash -c 'echo ok'", .reason = .alias_expansion },
+        .{ .cmd = "bash -O expand_aliases -c 'echo ok'", .reason = .alias_expansion },
+        .{ .cmd = "bash -i -c 'echo ok'", .reason = .interactive_shell },
+        .{ .cmd = "bash -ic 'echo ok'", .reason = .interactive_shell },
+        .{ .cmd = "PATH=.:$PATH ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=::/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=:/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=/usr/bin: ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=./bin:/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH=bin:/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "PATH= ls", .reason = .unsafe_path },
+        .{ .cmd = "export PATH=.:$PATH; ls", .reason = .unsafe_path },
+        .{ .cmd = "env PATH=.:/usr/bin ls", .reason = .unsafe_path },
+    };
+    for (bad_cases) |case| {
+        const parsed = try bash.parse(a, case.cmd, ctx);
+        try testing.expectEqual(
+            @as(?shell_hygiene.ShadowReason, case.reason),
+            parsed.shadow_reason,
+        );
+        try testing.expectEqualStrings(shell_hygiene.why(case.reason), parsed.hard_lock orelse "");
+        try testing.expectEqualStrings(shell_hygiene.why(case.reason), parsed.unseen orelse "");
+    }
+
+    const ok_cases = [_][]const u8{
+        "echo ok",
+        "PATH=/usr/local/bin:/usr/bin:/bin ls",
+        "PATH=/opt/bin:$PATH ls",
+        "PATH=\"$HOME/.cargo/bin:$PATH\" ls",
+        "export FOO=bar; echo ok",
+        "unalias -a; echo ok",
+        "shopt -u expand_aliases; echo ok",
+        "bash --noprofile --norc -c 'echo ok'",
+        "bash script.sh -i",
+    };
+    for (ok_cases) |cmd| {
+        const parsed = try bash.parse(a, cmd, ctx);
+        try testing.expectEqual(@as(?shell_hygiene.ShadowReason, null), parsed.shadow_reason);
+        try testing.expectEqual(@as(?[]const u8, null), parsed.hard_lock);
+    }
+}
