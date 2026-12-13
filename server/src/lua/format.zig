@@ -28,9 +28,11 @@ const ITEM_MAX = 512;
 /// fmt(format, ...). The text is built above the end of `ev.line_buf` and dropped
 /// after, as print's line (lib.zig show_line): a __tostring that prints or formats builds its
 /// own text above this one.
+const FormatBuiltin = enum { fmt, format };
+
 pub fn lib_fmt(ev: *Eval, args_in: []const Value, f: FuncId) Error![]const Value {
     const fn_name = ev.o.natives.items(.name)[ev.o.native_index(@backingInt(f))];
-    const is_fmt = std.mem.eql(u8, fn_name, "fmt");
+    const is_fmt = (std.meta.stringToEnum(FormatBuiltin, fn_name) orelse .format) == .fmt;
     var fv = arg(args_in, 0);
     if (fv.kind != .string or fv.n > FORMAT_MAX) return eval.throw_at_caller(
         ev,
@@ -451,7 +453,8 @@ test "fmt and string.format" {
 test "fmt rewrites nil numeric conversions while string.format stays strict" {
     try expect_run(
         \\print(fmt("exit=%d f=%.2f x=%x", nil, nil, nil))
-        \\print(fmt("%i|%u|%X|%o|%e|%E|%g|%G|%05d|%-5d|%+d", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+        \\print(fmt("%i|%u|%X|%o|%e|%E|%g|%G", nil, nil, nil, nil, nil, nil, nil, nil))
+        \\print(fmt("%05d|%-5d|%+d", nil, nil, nil))
         \\print(fmt("%% %d %s", nil, "ok"))
         \\print(pcall(string.format, "%d", nil))
         \\print(pcall(string.format, "%.2f", nil))
@@ -459,12 +462,13 @@ test "fmt rewrites nil numeric conversions while string.format stays strict" {
         \\print(pcall(fmt, "%d", "abc"))
     ,
         \\exit=nil f=nil x=nil
-        \\nil|nil|nil|nil|nil|nil|nil|nil|  nil|nil  |nil
+        \\nil|nil|nil|nil|nil|nil|nil|nil
+        \\  nil|nil  |nil
         \\% nil ok
-        \\false [string "codemode"]:4: fmt: bad argument #2 to '?' (number expected, got nil)
         \\false [string "codemode"]:5: fmt: bad argument #2 to '?' (number expected, got nil)
-        \\false [string "codemode"]:6: fmt: bad argument #2 to '?' (no value)
-        \\false [string "codemode"]:7: fmt: bad argument #2 to '?' (number expected, got string)
+        \\false [string "codemode"]:6: fmt: bad argument #2 to '?' (number expected, got nil)
+        \\false [string "codemode"]:7: fmt: bad argument #2 to '?' (no value)
+        \\false [string "codemode"]:8: fmt: bad argument #2 to '?' (number expected, got string)
         \\
     );
 }
