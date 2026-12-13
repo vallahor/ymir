@@ -844,6 +844,7 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
         "db{name=\"session\"|\"project\"|\"ymir\", schema=true|sql=...}",
         "prefer query{} for Ymir state",
         "wait=N",
+        "Lua: .. joins numbers/booleans directly",
         "fmt(\"%s %d %v\", ...)",
         "never replay writes that already ran",
         "resume{run=\"rN\", ...}",

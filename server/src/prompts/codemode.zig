@@ -347,6 +347,7 @@ const SEARCH_LEAN_POST =
     "cat/sed/rg/find/ls/jq/git/gh or inline python/node/ruby/perl, blocked). " ++
     "http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
+    "Lua: .. joins numbers/booleans directly (never tostring(x); nil in .. gives [err#N]); " ++
     "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
     "text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
