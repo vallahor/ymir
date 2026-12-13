@@ -230,6 +230,45 @@ pub fn online(app: *const App) bool {
     };
 }
 
+/// Computes the persistent scratch folder used for "No project" chats.
+/// Lives outside `state_dir` and `$HOME` so the server accepts it as a loose workspace.
+pub fn scratch_folder_path(
+    state_dir: []const u8,
+    home: ?[]const u8,
+    buffer: []u8,
+) error{NoSpaceLeft}![]const u8 {
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    const trimmed = std.mem.trimEnd(u8, state_dir, "/\\");
+    const base = std.fs.path.basename(trimmed);
+    const parent = std.fs.path.dirname(trimmed) orelse "";
+    if (builtin.os.tag == .windows) {
+        if (parent.len > 0) return std.mem.print(buffer, "{s}\\ymir-scratch", .{parent});
+        return std.mem.print(buffer, "{s}-scratch", .{trimmed});
+    }
+    if (std.mem.eql(u8, base, ".ymir")) {
+        if (home) |h| {
+            const h_trim = std.mem.trimEnd(u8, h, "/");
+            if (h_trim.len > 0) {
+                return std.mem.print(buffer, "{s}/.local/share/ymir/scratch", .{h_trim});
+            }
+        }
+        if (parent.len > 0) {
+            return std.mem.print(buffer, "{s}/.local/share/ymir/scratch", .{parent});
+        }
+    }
+    if (parent.len > 0) return std.mem.print(buffer, "{s}{c}ymir-scratch", .{ parent, sep });
+    return std.mem.print(buffer, "{s}-scratch", .{trimmed});
+}
+
+fn sync_no_project_root(connection: *const HostConnection, app: *App) void {
+    if (app.no_project_root().len > 0) return;
+    const state = connection.root orelse return;
+    const home = if (connection.host_environ) |env| env.get("HOME") else null;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = scratch_folder_path(state, home, &buf) catch return;
+    app.set_no_project_root(path);
+}
+
 /// Do not use the client while the attach task owns it.
 pub fn open_folder(
     connection: *HostConnection,
@@ -238,8 +277,13 @@ pub fn open_folder(
     path: []const u8,
 ) bool {
     if (connection.future != null or !online(app)) {
-        // The client is away: the folder joins the sidebar; its sessions load at the attach.
+        // The client is away: the folder joins the sidebar and opens the Home Hub immediately.
         link.list_folder(app, connection.client.io, path);
+        const root = app.project_root();
+        if (root.len > 0) {
+            connection.folder = root;
+            connection.project = .{ .root = root };
+        }
         return false;
     }
     if (!link.open_folder(app, &connection.client, arena, path)) return false;
@@ -248,7 +292,6 @@ pub fn open_folder(
     connection.project = .{ .root = connection.folder };
     return true;
 }
-
 /// A session of another sidebar group moved the app to that group's folder: the next
 /// session and the next reconnect use it.
 fn follow_folder(connection: *HostConnection, app: *const App) void {
@@ -284,6 +327,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             _ = app.take_intent();
         },
         .none => if (online(app)) {
+            connection.sync_no_project_root(app);
             // A project's New session moved the app to that project's folder first.
             connection.follow_folder(app);
             link.sync_limits(app, &connection.client, arena) catch
@@ -583,6 +627,14 @@ fn perform_ephemeral(connection: *HostConnection, app: *App, arena: Allocator, n
             _ = connection.fork_observed_session(app, arena, id, now) catch |err| {
                 app.composer.set_notice(.failure, "Fork failed: {t}", .{err});
             };
+        },
+        .open_hub => {
+            if (app.current() != null) {
+                app.leave_session() catch |err| {
+                    app.composer.set_notice(.failure, "Leave session failed: {t}", .{err});
+                };
+            }
+            connection.close_ephemeral_handles();
         },
         .create, .start_chat => {
             connection.fork_counter += 1;
@@ -951,11 +1003,14 @@ test "host connection: a folder picked while the link is down joins the sidebar"
     try std.testing.expectEqualStrings(launch, app.side.projects[0].cwd.get());
     try std.testing.expectEqualStrings(other, app.side.projects[1].cwd.get());
     try std.testing.expectEqualStrings("q", app.side.projects[1].name.get());
+    try std.testing.expectEqualStrings(other, app.project_root());
+    try std.testing.expectEqual(null, app.current());
+    try std.testing.expect(app.start_worktree.focus_draft);
 
-    // The link comes back: the folder stays and no group is added twice.
+    // The link comes back: the opened folder stays active and no group is added twice.
     try connection.settle_online(&app, arena, &now);
     try std.testing.expectEqual(2, app.side.project_count);
-    try std.testing.expectEqual(0, sidebar.current_project(&app));
+    try std.testing.expectEqual(1, sidebar.current_project(&app));
 }
 
 // no reference test: user report 2026-12-05, after a restart the sidebar showed only the launch
@@ -1573,4 +1628,17 @@ test "host connection: ephemeral stdio, WAL listing, passive held observation, a
         }
     }
     try std.testing.expect(fork_done);
+}
+
+test "host connection: scratch_folder_path avoids state_dir and HOME" {
+    var buf: [256]u8 = undefined;
+    const prod = try scratch_folder_path("/Users/alice/.ymir", "/Users/alice", &buf);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expect(std.mem.endsWith(u8, prod, "ymir-scratch"));
+    } else {
+        try std.testing.expectEqualStrings("/Users/alice/.local/share/ymir/scratch", prod);
+    }
+    const test_state = try scratch_folder_path("/tmp/ymir-test-123/state", "/Users/alice", &buf);
+    try std.testing.expect(std.mem.endsWith(u8, test_state, "ymir-scratch"));
+    try std.testing.expect(!std.mem.startsWith(u8, test_state, "/tmp/ymir-test-123/state"));
 }

@@ -2181,6 +2181,7 @@ const Runner = struct {
             .more_sessions,
             .older_items,
             .create,
+            .open_hub,
             .fork_session,
             .start_chat,
             .start_worktree,
@@ -2586,6 +2587,7 @@ const Runner = struct {
                 const session = runner.scripted_find(current) orelse return;
                 try runner.open_session(session, .existing);
             },
+            .open_hub => {},
             .create, .start_chat => try runner.new_session(),
             .submit => |mode| {
                 if (app.composer.editing != .none) {

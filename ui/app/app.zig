@@ -126,6 +126,8 @@ pub const Intent = union(enum) {
     subagent_poll,
     /// Make a session in the project, then open it.
     create,
+    /// Leave the open session (if any) and sync Home Hub state without spawning a runner.
+    open_hub,
     /// Start chat on the start view: make a session with the model and thinking level picked
     /// there, then open it (lesson 128).
     start_chat,
@@ -134,7 +136,6 @@ pub const Intent = union(enum) {
     start_worktree,
     /// Open an existing project worktree listed on the start view.
     open_worktree: u32,
-    /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
     /// Send `direct_prompt` as a turn (`turn/start`) without touching the composer draft.
     send_prompt,
@@ -603,6 +604,10 @@ pub const App = struct {
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
     project_root_len: u16 = 0,
+    no_project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
+    no_project_root_len: u16 = 0,
+    hub_left_session_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
+    hub_left_session_len: u8 = 0,
     folder_picker_requested: bool = false,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
@@ -1714,12 +1719,29 @@ pub const App = struct {
         return app.project_root_bytes[0..app.project_root_len];
     }
 
+    pub fn set_no_project_root(app: *App, path: []const u8) void {
+        if (path.len > app.no_project_root_bytes.len) return;
+        @memcpy(app.no_project_root_bytes[0..path.len], path);
+        app.no_project_root_len = @intCast(path.len);
+    }
+
+    pub fn no_project_root(app: *const App) []const u8 {
+        return app.no_project_root_bytes[0..app.no_project_root_len];
+    }
+
+    pub fn take_hub_left_session(app: *App, buffer: *[SESSION_ID_BYTES_MAX]u8) ?[]const u8 {
+        if (app.hub_left_session_len == 0) return null;
+        const len = app.hub_left_session_len;
+        @memcpy(buffer[0..len], app.hub_left_session_bytes[0..len]);
+        app.hub_left_session_len = 0;
+        return buffer[0..len];
+    }
+
     pub fn take_folder_picker(app: *App) bool {
         const requested = app.folder_picker_requested;
         app.folder_picker_requested = false;
         return requested;
     }
-
     pub fn project_name(app: *const App) []const u8 {
         return app.project_bytes[0..app.project_len];
     }
@@ -3228,6 +3250,7 @@ pub const App = struct {
             .none,
             .open,
             .create,
+            .open_hub,
             .subagent_read,
             .subagent_poll,
             .palette_load,
@@ -5975,6 +5998,7 @@ pub const App = struct {
                 },
                 .open_folder => app.folder_picker_requested = true,
                 .focus_project => |p_idx| app.focus_home_project(ctx, p_idx),
+                .focus_no_project => app.focus_home_no_project(ctx),
                 .open_worktree => |index| app.ask(.{ .open_worktree = index }),
                 .setup_provider => {
                     app.show_settings_window(ctx, .providers);
@@ -7122,9 +7146,14 @@ pub const App = struct {
 
     /// Focuses a known project on Home Hub without creating a session or spawning a runner
     /// (lesson 128, lesson 134).
-    fn focus_home_project(app: *App, ctx: *Context, index: u8) void {
+    pub fn focus_home_project(app: *App, ctx: *Context, index: u8) void {
         if (index >= app.side.project_count) return;
         const proj = &app.side.projects[index];
+        if (proj.loose) {
+            app.focus_home_no_project(ctx);
+            return;
+        }
+        app.start_worktree.no_project = false;
         const root = proj.cwd.get();
         if (root.len > 0) app.set_project_root(root);
         if (proj.name.len > 0) {
@@ -7136,6 +7165,55 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    /// Selects "No project" mode on Home Hub without creating a session or spawning a runner.
+    pub fn focus_home_no_project(app: *App, ctx: *Context) void {
+        app.start_worktree.no_project = true;
+        app.start_worktree.open = false;
+        app.start_worktree.base_picker_open = false;
+        app.start_worktree.worktree_count = 0;
+        app.start_worktree.branch_count = 0;
+        app.start_worktree.list_loaded = true;
+        app.start_worktree.list_requested = false;
+        app.start_worktree.branches_requested = false;
+        app.start_worktree.error_len = 0;
+        ctx.refresh(@src());
+    }
+
+    /// Leaves the open session (if any) and opens the Home Hub creation view with the draft
+    /// composer focused. Creates no session and spawns no runner (lessons 128, 134).
+    pub fn open_home_hub(app: *App, ctx: *Context) void {
+        if (app.current()) |cur| {
+            const len = @min(cur.len, app.hub_left_session_bytes.len);
+            @memcpy(app.hub_left_session_bytes[0..len], cur[0..len]);
+            app.hub_left_session_len = @intCast(len);
+            app.leave_session() catch |err| {
+                app.hub_left_session_len = 0;
+                app.composer.set_notice(.failure, "Could not leave session: {t}", .{err});
+                ctx.refresh(@src());
+                return;
+            };
+        }
+        app.start_worktree.cancel_start();
+        app.start_worktree.error_len = 0;
+        app.start_worktree.focus_draft = true;
+        if (!app.start_worktree.no_project) {
+            app.start_worktree.list_requested = true;
+        }
+        app.ask(.open_hub);
+        ctx.refresh(@src());
+    }
+
+    /// Opens the Home Hub focused on `index` (a sidebar project group) without spawning a runner.
+    pub fn open_home_hub_for_project(app: *App, ctx: *Context, index: u8) void {
+        app.focus_home_project(ctx, index);
+        app.open_home_hub(ctx);
+    }
+
+    /// Opens the Home Hub in "No project" mode without spawning a runner.
+    pub fn open_home_hub_no_project(app: *App, ctx: *Context) void {
+        app.focus_home_no_project(ctx);
+        app.open_home_hub(ctx);
+    }
     fn open_quick_switcher(app: *App, ctx: *Context) void {
         app.palette.workspace_actions_only = app.current() == null;
         app.palette.can_copy_session_path = app.session_path_len != 0;

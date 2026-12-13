@@ -1150,3 +1150,63 @@ test "link: host_closing with close_clients sets quit_dialog.go to host_closing"
     );
     try testing.expectEqual(.host_closing, app.quit_dialog.go);
 }
+
+test "app: a real host: open_folder leaves session and No project start_chat sends draft" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok-reply" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test-hub", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project_id = hello.host.?.projects[0].id;
+    const project: link.Project = .{ .id = project_id };
+
+    var root_buf: [256]u8 = undefined;
+    const root = try ymir_client.discover.real_folder(io, fixture.project(), &root_buf);
+    var scratch_buf: [256]u8 = undefined;
+    const scratch = try std.mem.print(&scratch_buf, "{s}/ymir-scratch", .{fixture.root()});
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(root);
+    app.set_project(std.fs.path.basename(root));
+    app.set_no_project_root(scratch);
+    try link.start_sessions(&app, &client, arena, project);
+
+    // Start a regular session in the project first.
+    app.intent = .start_chat;
+    try link.perform(&app, &client, arena, project);
+    const first_session = try arena.dupe(u8, app.current() orelse return error.NoSession);
+
+    // Opening the same folder while a session is open leaves the session for the Home Hub.
+    try testing.expect(link.open_folder(&app, &client, arena, root));
+    try testing.expectEqual(null, app.current());
+    try testing.expect(app.start_worktree.focus_draft);
+    try testing.expect(!app.start_worktree.no_project);
+
+    // Selecting "No project" with a draft prompt creates the scratch folder lazily, opens a loose
+    // session, sends the draft prompt, and clears the draft.
+    app.start_worktree.no_project = true;
+    const msg = "Hello without a project";
+    @memcpy(app.start_worktree.draft_bytes[0..msg.len], msg);
+    app.start_worktree.draft_len = @intCast(msg.len);
+    app.intent = .start_chat;
+    try link.perform(&app, &client, arena, .{ .root = root });
+
+    const np_session = app.current() orelse return error.NoSession;
+    try testing.expect(!std.mem.eql(u8, first_session, np_session));
+    try testing.expectEqualStrings("", app.start_worktree.draft());
+    try testing.expect(!app.start_worktree.no_project);
+    try testing.expectEqualStrings("No project", app.project_name());
+    const np_idx = app.find_session(np_session) orelse return error.SessionNotListed;
+    try testing.expect(app.side.projects[app.sessions.items[np_idx].project].loose);
+}

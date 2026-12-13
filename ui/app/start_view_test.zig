@@ -635,3 +635,101 @@ test "first run empty timeline: shows project, no-provider notice, and opens Pro
     try testing.expectEqual(.providers, app.settings_window.schema_page);
     try testing.expectEqual(.composer, app.focus);
 }
+
+test "home hub: draft composer submits on Enter, No project toggle hides worktree and keeps draft" {
+    const start_view = @import("start_view.zig");
+    const sidebar = @import("sidebar.zig");
+
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+
+    app.set_project_root("/repo/main-proj");
+    app.set_project("main-proj");
+    app.side.projects[0].name.set("main-proj");
+    app.side.projects[0].cwd.set("/repo/main-proj");
+    _ = try sidebar.add_project_group(app, "/repo/second-proj");
+    if (app.panels.shown(.right)) app.panels.toggle(.right);
+    try screen.settle();
+
+    try testing.expect(ctx.find_tag("home_draft_composer") != null);
+    try testing.expect(ctx.find_tag("home_no_project") != null);
+    try testing.expect(ctx.find_tag("start_worktree") != null);
+
+    // Typing in the Home Hub draft composer creates no session and no intent (lesson 128).
+    try screen.t.click_tag(ctx, "home_draft_composer");
+    try screen.t.write_text("Explain this error");
+    try screen.settle();
+    try testing.expectEqualStrings("Explain this error", app.start_worktree.draft());
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Switching to "No project" keeps the typed draft, hides Start worktree, and spawns no runner.
+    try screen.t.click_tag(ctx, "home_no_project");
+    try screen.settle();
+    try testing.expect(app.start_worktree.no_project);
+    try testing.expectEqualStrings("Explain this error", app.start_worktree.draft());
+    try testing.expect(ctx.find_tag("start_worktree") == null);
+    try testing.expect(screen.has("No project"));
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Pressing Enter in the draft composer submits start_chat with the draft preserved.
+    try screen.t.click_tag(ctx, "home_draft_composer");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent.start_chat, app.take_intent());
+    try testing.expectEqual(start_view.StartPhase.starting_session, app.start_worktree.start_phase);
+    try testing.expect(app.start_worktree.no_project);
+    try testing.expectEqualStrings("Explain this error", app.start_worktree.draft());
+}
+
+test "sidebar new session buttons open Home Hub without swallowing project_new clicks" {
+    const sidebar = @import("sidebar.zig");
+
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+
+    app.set_project_root("/repo/alpha");
+    app.set_project("alpha");
+    app.side.projects[0].name.set("alpha");
+    app.side.projects[0].cwd.set("/repo/alpha");
+    const beta = try sidebar.add_project_group(app, "/repo/beta");
+    try app.set_project_sessions(&.{
+        .{ .id = "s_alpha", .title = "Alpha chat", .status = .idle },
+    }, 0);
+    try app.set_project_sessions(&.{
+        .{ .id = "s_beta", .title = "Beta chat", .status = .idle },
+    }, beta);
+    try app.set_current("s_alpha");
+    if (!app.panels.shown(.left)) app.panels.toggle(.left);
+    try screen.settle();
+    try testing.expect(ctx.find_tag("start_view") == null);
+
+    // Clicking the top sidebar New session button opens the Home Hub without creating.
+    try screen.t.click_tag(ctx, "side_new_session");
+    try screen.settle();
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.open_hub, app.take_intent());
+    try testing.expect(ctx.find_tag("start_view") != null);
+    try testing.expect(ctx.find_tag("home_no_project") != null);
+
+    // Return to s_alpha, then hover project_1 and click its project_new button.
+    try app.set_current("s_alpha");
+    try screen.settle();
+    try screen.t.move_to(ctx, "project_1");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("project_new") != null);
+    try screen.t.click_tag(ctx, "project_new");
+    try screen.settle();
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.open_hub, app.take_intent());
+    try testing.expectEqualStrings("/repo/beta", app.project_root());
+    try testing.expect(!app.start_worktree.no_project);
+    try testing.expect(ctx.find_tag("start_view") != null);
+}

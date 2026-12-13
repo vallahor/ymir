@@ -867,15 +867,23 @@ pub fn use_project_folder(app: *App, group: u8) std.mem.Allocator.Error!void {
 /// (src/state/state.odin:950-954: an opened folder joins the sidebar; a listed one stays).
 pub fn add_project_group(app: *App, root: []const u8) error{TooManyProjects}!u8 {
     const side = &app.side;
+    const is_scratch = app.no_project_root().len > 0 and
+        std.mem.eql(u8, root, app.no_project_root());
     const first = &side.projects[0];
     if (first.cwd.len == 0) {
         if (app.project_root().len > 0) {
             first.cwd.set(app.project_root());
             if (first.name.len == 0) first.name.set(app.project_name());
+            if (app.no_project_root().len > 0 and
+                std.mem.eql(u8, app.project_root(), app.no_project_root()))
+            {
+                first.loose = true;
+            }
             rebuild_path_index(app);
         } else if (project_session_count(app, 0) == 0) {
             first.cwd.set(root);
             first.name.set(std.fs.path.basename(root));
+            if (is_scratch) first.loose = true;
             rebuild_path_index(app);
             return 0;
         }
@@ -883,18 +891,22 @@ pub fn add_project_group(app: *App, root: []const u8) error{TooManyProjects}!u8 
     if (side.path_index_valid) {
         if (side.path_index.get_exact(root)) |idx| {
             if (idx < side.project_count and side.projects[idx].cwd.len > 0) {
+                if (is_scratch) side.projects[idx].loose = true;
                 return @intCast(idx);
             }
         }
     } else {
         for (0..side.project_count) |pi| {
             const p: u8 = @intCast(pi);
-            if (std.mem.eql(u8, side.projects[p].cwd.get(), root)) return p;
+            if (std.mem.eql(u8, side.projects[p].cwd.get(), root)) {
+                if (is_scratch) side.projects[p].loose = true;
+                return p;
+            }
         }
     }
     if (side.project_count == PROJECTS_MAX) return error.TooManyProjects;
     const added = side.project_count;
-    side.projects[added] = .{};
+    side.projects[added] = .{ .loose = is_scratch };
     side.projects[added].cwd.set(root);
     side.projects[added].name.set(std.fs.path.basename(root));
     side.project_count += 1;
@@ -3044,8 +3056,12 @@ fn search_build(
         .tooltip_text = "New session",
     };
     if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
-        app.intent = .create;
-        app.focus = .composer;
+        if (pixels) {
+            app.open_home_hub(ctx);
+        } else {
+            app.intent = .create;
+            app.focus = .composer;
+        }
     }
 }
 
@@ -3448,9 +3464,31 @@ fn side_name(
 /// session and its session count; hover actions; drag handle and drop line; the chevron at the right.
 fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card: bool) Error!void {
     const state = &app.side.projects[head.project];
+    const pixels = ctx.metrics.unit == .pixel;
+    const can_actions = pixels and !app.side.cmd_held;
+    // Child header action buttons consume clicks before the enclosing row folds/unfolds.
+    var pin_id: ymui.Id = .none;
+    var pin_hit: ymui.element.Interaction = .{ .id = .none };
+    var new_id: ymui.Id = .none;
+    var new_hit: ymui.element.Interaction = .{ .id = .none };
+    if (can_actions) {
+        pin_id = try ctx.make_id(@src(), .{ .number = head.project });
+        pin_hit = try ymui.element.interact(ctx, @src(), pin_id, .{ .tab = null });
+        if (pin_hit.fired()) {
+            state.pinned = !state.pinned;
+            ctx.refresh(@src());
+        }
+        new_id = try ctx.make_id(@src(), .{ .number = head.project });
+        new_hit = try ymui.element.interact(ctx, @src(), new_id, .{ .tab = null });
+        if (new_hit.fired()) {
+            app.open_home_hub_for_project(ctx, head.project);
+        }
+    }
     const id = try ctx.make_id(@src(), .{ .number = head.project });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null) {
+    if (hit.hovered and hit.pressed and head.depth == 0 and app.side.drag.project == null and
+        !pin_hit.hovered and !new_hit.hovered)
+    {
         app.side.drag.project = head.project;
         app.side.drag.drag_y = ctx.pointer_any().y;
         app.side.drag.dragging = false;
@@ -3460,11 +3498,14 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         app.side.ctx_menu.open_row("", project_key(app, head.project), at, false);
         ctx.refresh(@src());
     }
-    if (hit.fired() and !app.side.drag.dropped) {
+    if (hit.fired() and !pin_hit.fired() and !new_hit.fired() and !app.side.drag.dropped) {
         set_folded(app, ctx, project_key(app, head.project), !head.folded);
     }
     const dragged = app.side.drag.dragging and app.side.drag.project == head.project;
-    const hot = if (app.side.drag.dragging) dragged else hit.hovered;
+    const hot = if (app.side.drag.dragging)
+        dragged
+    else
+        (hit.hovered or pin_hit.hovered or new_hit.hovered);
     const show_drop = app.side.drag.dragging and head.depth == 0 and
         app.side.drag.drop_target == head.project and !dragged;
 
@@ -3481,7 +3522,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     const name_color: ColorToken = if (card or hot) .strong else .text;
     const name = project_name(app, head.project);
     try side_name(ctx, name, project_place(app, head.project), state.branch.get(), name_color);
-    if (hot and ctx.metrics.unit == .pixel and !app.side.cmd_held) {
+    if (hot and can_actions) {
         const pin_tip = if (head.pinned) "Unpin" else "Pin";
         const side = sizes.action_button;
         const pin_look: kit.IconButton.Options = .{
@@ -3489,20 +3530,17 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             .side = side,
             .tag = "project_pin",
             .tooltip_text = pin_tip,
+            .interaction = pin_hit,
         };
-        if (try kit.IconButton.button(ctx, @src(), .oct_pin, pin_look)) {
-            state.pinned = !state.pinned;
-            ctx.refresh(@src());
-        }
+        _ = try kit.IconButton.draw(ctx, pin_id, .oct_pin, pin_look);
         const new_look: kit.IconButton.Options = .{
             .shape = .action,
             .side = side,
             .tag = "project_new",
             .tooltip_text = "New session",
+            .interaction = new_hit,
         };
-        if (try kit.IconButton.button(ctx, @src(), .square_pen, new_look)) {
-            try new_session_in(app, head.project);
-        }
+        _ = try kit.IconButton.draw(ctx, new_id, .square_pen, new_look);
     } else if (head.folded) {
         const dot = if (head.status != .idle) status_color(head.status) else .none;
         try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
@@ -3514,26 +3552,48 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
 
 /// Separate No Project section header (draw_loose, src/gui/app_sidebar.odin:1012-1030).
 fn draw_loose(app: *App, ctx: *Context, sizes: Sizes, head: LooseHead, card: bool) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    var new_id: ymui.Id = .none;
+    var new_hit: ymui.element.Interaction = .{ .id = .none };
+    if (pixels and !app.side.cmd_held) {
+        new_id = try ctx.make_id(@src(), .none);
+        new_hit = try ymui.element.interact(ctx, @src(), new_id, .{ .tab = null });
+        if (new_hit.fired()) {
+            app.open_home_hub_no_project(ctx);
+        }
+    }
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.fired() and !app.side.drag.dropped) {
+    if (hit.fired() and !new_hit.fired() and !app.side.drag.dropped) {
         set_folded(app, ctx, state_file.NO_PROJECT, !head.folded);
     }
+    const hot = hit.hovered or new_hit.hovered;
     const show_drop = app.side.drag.dragging and app.side.drag.drop_at_end;
-    const archive_color: ColorToken = if (hit.hovered) .muted else .faint;
-    const name_color: ColorToken = if (hit.hovered or card) .strong else .muted;
+    const archive_color: ColorToken = if (hot) .muted else .faint;
+    const name_color: ColorToken = if (hot or card) .strong else .muted;
     var tree = elements.open(ctx);
     defer tree.close();
-    var row = kit.SideRow.header(id, hit, .{ .height = sizes.folder, .hot = hit.hovered })
-        .tag("project_loose").border(drop_line_border(show_drop)).border_color(.accent)
-        .child(kit.SideRow.icon(.archive, sizes.icon_tile, archive_color))
-        .child(kit.SideRow.label("No Project", .ui, name_color));
-    if (head.folded) {
+    const look: kit.SideRow.Look = .{ .height = sizes.folder, .hot = hot };
+    var row = try tree.begin(ctx, kit.SideRow.header(id, hit, look)
+        .tag("project_loose").border(drop_line_border(show_drop)).border_color(.accent));
+    try row.lower(ctx, kit.SideRow.icon(.archive, sizes.icon_tile, archive_color));
+    try row.lower(ctx, kit.SideRow.label("No Project", .ui, name_color));
+    if (hot and pixels and !app.side.cmd_held) {
+        const new_look: kit.IconButton.Options = .{
+            .shape = .action,
+            .side = sizes.action_button,
+            .tag = "loose_new",
+            .tooltip_text = "New session (no project)",
+            .interaction = new_hit,
+        };
+        _ = try kit.IconButton.draw(ctx, new_id, .square_pen, new_look);
+    } else if (head.folded) {
         const dot = if (head.status != .idle) status_color(head.status) else .none;
-        row = row.child(kit.FoldSummary.new(dot, head.sessions));
+        try row.lower(ctx, kit.FoldSummary.new(dot, head.sessions));
     }
     const chevron = kit.Chevron.icon_in(.octicon, !head.folded);
-    try tree.lower(ctx, row.child(kit.SideRow.icon(chevron, sizes.icon_tile, .faint)));
+    try row.lower(ctx, kit.SideRow.icon(chevron, sizes.icon_tile, .faint));
+    row.end(ctx);
 }
 
 /// Inline rename field for a session row: Enter commits, Escape cancels
@@ -5009,7 +5069,13 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
             ctx.refresh(@src());
         },
         .new_session_here => {
-            if (find_project_by_key(app, target_path)) |group| {
+            if (ctx.metrics.unit == .pixel) {
+                if (find_project_by_key(app, target_path)) |group| {
+                    app.open_home_hub_for_project(ctx, group);
+                } else {
+                    app.open_home_hub(ctx);
+                }
+            } else if (find_project_by_key(app, target_path)) |group| {
                 try new_session_in(app, group);
             } else {
                 app.intent = .create;

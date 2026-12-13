@@ -393,18 +393,22 @@ pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const 
         app.composer.set_notice(.failure, "Open folder: {t}", .{err});
         return false;
     };
-    if (std.mem.eql(u8, root, app.project_root())) return false;
+    if (std.mem.eql(u8, root, app.project_root()) and
+        app.current() == null and !app.start_worktree.no_project)
+    {
+        app.start_worktree.focus_draft = true;
+        return false;
+    }
     open_folder_session(app, client, arena, root) catch |err| {
         report_with(app, client, .user_action, .project, .open_folder, err) catch {
             app.composer.set_notice(.failure, "Open folder: disconnected from the host", .{});
         };
     };
-    return std.mem.eql(u8, root, app.project_root());
+    return std.mem.eql(u8, root, app.project_root()) and app.current() == null;
 }
 
-/// A folder picked while the host is away joins the saved projects and the sidebar, as the
-/// reference lists a picked folder with no host call (src/gui/app_palette.odin:176-181,
-/// unhide_project). Its sessions load at the next attach (`fetch_project_groups`).
+/// A folder picked while the host is away joins the saved projects and the sidebar, and opens
+/// the Home Hub focused on that folder so the creation screen shows immediately.
 pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = ymir_client.discover.real_folder(io, path, &buffer) catch |err| {
@@ -415,12 +419,24 @@ pub fn list_folder(app: *App, io: std.Io, path: []const u8) void {
         app.composer.set_notice(.failure, "Open folder: {t}", .{err});
 }
 
-fn list_folder_root(app: *App, root: []const u8) (Allocator.Error || error{TooManyProjects})!void {
+fn list_folder_root(
+    app: *App,
+    root: []const u8,
+) (@import("queue.zig").Error || error{TooManyProjects})!void {
     try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
     try state_file.add_project(app.gpa, &app.ui_state, root);
     _ = try sidebar.add_project_group(app, root);
+    const draft_key = try app.gpa.print("new:{s}", .{root});
+    var adopted = false;
+    defer if (!adopted) app.gpa.free(draft_key);
+    if (app.current() != null) {
+        try app.leave_session();
+    } else if (app.new_draft_key.len != 0) {
+        try app.composer.leave(app.gpa, app.new_draft_key);
+    }
+    enter_folder(app, root, draft_key);
+    adopted = true;
 }
-
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
@@ -465,7 +481,10 @@ fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.side.wheeled = false;
     app.side.pending = null;
     app.draft_mode = null;
+    app.start_worktree.no_project = false;
     app.start_worktree.reset_project();
+    app.start_worktree.focus_draft = true;
+    app.focus = .composer;
 }
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
 /// list stays empty: a host that does not serve `project/sessions` still gets a screen.
@@ -683,6 +702,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .fork_session,
         .restart_session,
         .create,
+        .open_hub,
         .start_chat,
         .start_worktree,
         .open_worktree,
@@ -723,6 +743,7 @@ fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
         .open,
         .fork_session,
         .create,
+        .open_hub,
         .start_chat,
         .start_worktree,
         .open_worktree,
@@ -749,6 +770,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .subagent_read => "Load subagent",
         .subagent_poll => "Update subagent",
         .create => "Create session",
+        .open_hub => "Open Home Hub",
         .start_chat => "Start session",
         .start_worktree => "Create worktree",
         .open_worktree => "Open worktree",
@@ -1806,6 +1828,7 @@ fn perform_intent(
             try open(app, client, arena, forked.session.id);
         },
         .create => try create(app, client, arena, project),
+        .open_hub => try open_hub(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .open_worktree => |index| try open_start_worktree(app, client, arena, index),
@@ -2267,13 +2290,73 @@ fn list_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
     drop_group_rosters(app, &.{ .sessions = &.{} });
 }
 
+/// Syncs host subscriptions after opening the Home Hub without spawning a runner.
+fn open_hub(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    var left_buf: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined;
+    if (app.take_hub_left_session(&left_buf)) |before| {
+        const left_copy = try arena.dupe(u8, before);
+        try keep_left(app, client, left_copy);
+    } else if (app.current()) |current| {
+        const left_copy = try arena.dupe(u8, current);
+        try app.leave_session();
+        try keep_left(app, client, left_copy);
+    }
+    cancel_session_async(client);
+    if (!app.start_worktree.no_project) {
+        _ = try begin_project_draft_async(app, client, project);
+    }
+}
+
 /// Start chat on the start view (lesson 128): the session and its runner start here, with the
-/// model and thinking level that the start view saved for the project.
+/// model and thinking level that the start view saved for the project. When the Home Hub draft
+/// composer holds text, it is sent immediately as the first turn.
 fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     if (app.current() != null) return;
+    const initial_prompt = try arena.dupe(u8, app.start_worktree.draft());
+    var chat_project = project;
+    if (app.start_worktree.no_project) {
+        const scratch = app.no_project_root();
+        if (scratch.len == 0) {
+            app.start_worktree.cancel_start();
+            app.composer.set_notice(
+                .failure,
+                "No scratch workspace is available for No project chats.",
+                .{},
+            );
+            return;
+        }
+        std.Io.Dir.cwd().createDirPath(client.io, scratch) catch |err| {
+            app.start_worktree.cancel_start();
+            app.composer.set_notice(.failure, "No project folder: {t}", .{err});
+            return;
+        };
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real_scratch = ymir_client.discover.real_folder(
+            client.io,
+            scratch,
+            &real_buf,
+        ) catch scratch;
+        app.set_no_project_root(real_scratch);
+        try state_file.seed_projects(app.gpa, &app.ui_state, app.project_root());
+        try state_file.add_project(app.gpa, &app.ui_state, real_scratch);
+        const group = sidebar.add_project_group(app, real_scratch) catch null;
+        if (group) |idx| app.side.projects[idx].loose = true;
+        app.set_project_root(real_scratch);
+        app.set_project("No project");
+        chat_project = .{ .root = try arena.dupe(u8, real_scratch) };
+    }
     const draft = capture_draft(app);
-    try create(app, client, arena, project);
+    try create(app, client, arena, chat_project);
+    app.start_worktree.clear_draft();
+    app.start_worktree.no_project = false;
     if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
+    if (initial_prompt.len > 0) {
+        if (app.current()) |cur| {
+            const session = try arena.dupe(u8, cur);
+            try queue_link.submit_direct(app, client, arena, initial_prompt, .queue);
+            app.btw.mark_asked(session, initial_prompt);
+        }
+    }
 }
 
 /// Start worktree on the start view (lesson 128): creates a git worktree via
@@ -2288,6 +2371,7 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
         app.start_worktree.set_error("This server does not support worktree creation.");
         return;
     }
+    const initial_prompt = try arena.dupe(u8, app.start_worktree.draft());
     const base_ref = app.start_worktree.effective_base_ref();
     const params: wire.XWorktreeCreateParams = switch (project) {
         .id => |id| .{ .branch = branch, .base_ref = base_ref, .project = id },
@@ -2317,9 +2401,16 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
     const wt_project: Project = .{ .root = created.path };
     const draft = capture_draft(app);
     try create(app, client, arena, wt_project);
+    app.start_worktree.clear_draft();
     if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
+    if (initial_prompt.len > 0) {
+        if (app.current()) |cur| {
+            const session = try arena.dupe(u8, cur);
+            try queue_link.submit_direct(app, client, arena, initial_prompt, .queue);
+            app.btw.mark_asked(session, initial_prompt);
+        }
+    }
 }
-
 fn open_start_worktree(
     app: *App,
     client: *Client,

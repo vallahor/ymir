@@ -733,9 +733,15 @@ fn app_screen(
     app.view.rich_export_enabled = true;
     app.set_project(std.fs.path.basename(project_folder));
     app.set_project_root(project_folder);
+    var scratch_buf: [PATH_BYTES_MAX]u8 = undefined;
+    if (HostConnection.scratch_folder_path(
+        root,
+        init.environ_map.get("HOME"),
+        &scratch_buf,
+    )) |scratch| {
+        app.set_no_project_root(scratch);
+    } else |err| std.log.debug("Scratch folder path skipped: {t}", .{err});
     // The window starts with the keys in the prompt; its skills have their own menu.
-    app.focus = .composer;
-    app.palette.skill_rows = false;
     app.system_reduce_motion = gui.settings.system_reduce_motion();
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     // The About page shows this path; with no path it shows "ymir".
