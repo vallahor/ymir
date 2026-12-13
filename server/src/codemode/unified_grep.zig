@@ -2479,7 +2479,8 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
         "fn\\s+\\w+", "^tool_started|args", "a||b", "a|", "(?i)ab", "a\\",
     };
     for (regexes) |pattern| {
-        try testing.expectEqualStrings(pattern, (try matcher_of(arena, pattern, true)).regex.pattern);
+        const m = try matcher_of(arena, pattern, true);
+        try testing.expectEqualStrings(pattern, m.regex.pattern);
     }
 
     // The same lines and first columns as the regex machine, on seeded random lines.
@@ -2661,7 +2662,10 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     try testing.expectEqual(@as(u32, 2), word_res.rows.content[0].line);
 
     // General regex extracts required literal prefilter cleanly and respects optional/flag syntax.
-    try testing.expectEqualStrings("Tool_Call_Data", required_literal_of("^\\s*Tool_Call_Data\\s*::"));
+    try testing.expectEqualStrings(
+        "Tool_Call_Data",
+        required_literal_of("^\\s*Tool_Call_Data\\s*::"),
+    );
     try testing.expectEqualStrings("a", required_literal_of("ab?c"));
     try testing.expectEqualStrings("", required_literal_of("foo|bar"));
     try testing.expectEqualStrings("", required_literal_of("(?i)\\bend_span\\b"));
