@@ -29,16 +29,21 @@ const ITEM_MAX = 512;
 /// after, as print's line (lib.zig show_line): a __tostring that prints or formats builds its
 /// own text above this one.
 pub fn lib_fmt(ev: *Eval, args_in: []const Value, f: FuncId) Error![]const Value {
-    _ = f;
+    const fn_name = ev.o.natives.items(.name)[ev.o.native_index(@backingInt(f))];
+    const is_fmt = std.mem.eql(u8, fn_name, "fmt");
     var fv = arg(args_in, 0);
     if (fv.kind != .string or fv.n > FORMAT_MAX) return eval.throw_at_caller(
         ev,
         "fmt: the format must be a string up to 4096 bytes",
     );
     var args: []const Value = if (args_in.len > 1) args_in[1..] else &.{};
-    if (std.mem.find(u8, value.as_str(&ev.o, fv), "%v") != null) {
+    const fmt_slice = value.as_str(&ev.o, fv);
+    const has_v = std.mem.find(u8, fmt_slice, "%v") != null;
+    const needs_nil_rewrite = is_fmt and has_nil_arg(args) and
+        std.mem.findScalar(u8, fmt_slice, '%') != null;
+    if (has_v or needs_nil_rewrite) {
         const copy = try ev.arena.dupe(Value, args);
-        const fmt_text = try fmt_v(ev, try ev.arena.dupe(u8, value.as_str(&ev.o, fv)), copy);
+        const fmt_text = try fmt_v(ev, try ev.arena.dupe(u8, fmt_slice), copy, is_fmt);
         fv = try value.str_copy(&ev.o, ev.arena, fmt_text);
         args = copy;
     }
@@ -57,9 +62,24 @@ pub fn lib_fmt(ev: *Eval, args_in: []const Value, f: FuncId) Error![]const Value
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ev.line_buf.items[start..]));
 }
 
-/// %v is %s of any value, a table as JSON. The new format is in
-/// the arena; `args` take the texts.
-fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
+fn has_nil_arg(args: []const Value) bool {
+    for (args) |v| {
+        if (v.kind == .nil) return true;
+    }
+    return false;
+}
+
+fn is_numeric_conv(conv: u8) bool {
+    return switch (conv) {
+        'd', 'i', 'u', 'x', 'X', 'o', 'a', 'A', 'f', 'F', 'e', 'E', 'g', 'G' => true,
+        else => false,
+    };
+}
+
+/// %v is %s of any value, a table as JSON. For `fmt()` (`nil_numeric_to_s`), a nil argument to a
+/// numeric specifier rewrites the conversion to `%s` (preserving `-` and width) with `"nil"`.
+/// The new format is in the arena; `args` take the texts.
+fn fmt_v(ev: *Eval, f: []const u8, args: []Value, nil_numeric_to_s: bool) Error![]const u8 {
     var out: std.ArrayList(u8) = try .initCapacity(ev.arena, f.len);
     var i: usize = 0;
     var s: usize = 0;
@@ -67,10 +87,17 @@ fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
         const a = s + found;
         // '^%%([-+ #0]*%d*%.?%d*)(.)' at a
         var k = a + 1;
+        const flag_start = k;
         while (k < f.len and std.mem.findScalar(u8, "-+ #0", f[k]) != null) k += 1;
+        const flag_end = k;
+        const width_start = k;
         while (k < f.len and std.ascii.isDigit(f[k])) k += 1;
-        if (k < f.len and f[k] == '.') k += 1;
-        while (k < f.len and std.ascii.isDigit(f[k])) k += 1;
+        const width_end = k;
+        var prec_digits: usize = 0;
+        if (k < f.len and f[k] == '.') {
+            k += 1;
+            while (k < f.len and std.ascii.isDigit(f[k])) : (prec_digits += 1) k += 1;
+        }
         if (k >= f.len) break;
         const flags = f[a + 1 .. k];
         const conv = f[k];
@@ -96,6 +123,18 @@ fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
                 try out.appendSlice(ev.arena, f[s..a]);
                 try out.append(ev.arena, '%');
                 try out.appendSlice(ev.arena, flags);
+                try out.append(ev.arena, 's');
+                s = e + 1;
+            } else if (nil_numeric_to_s and is_numeric_conv(conv) and prec_digits <= 2 and
+                i - 1 < args.len and args[i - 1].kind == .nil)
+            {
+                args[i - 1] = try value.str_copy(&ev.o, ev.arena, "nil");
+                try out.appendSlice(ev.arena, f[s..a]);
+                try out.append(ev.arena, '%');
+                if (std.mem.findScalar(u8, f[flag_start..flag_end], '-') != null) {
+                    try out.append(ev.arena, '-');
+                }
+                try out.appendSlice(ev.arena, f[width_start..width_end]);
                 try out.append(ev.arena, 's');
                 s = e + 1;
             }
@@ -405,6 +444,27 @@ test "fmt and string.format" {
         \\false [string "codemode"]:4: fmt: bad argument #2 to '?' (number has no integer representation)
         \\false [string "codemode"]:5: fmt: invalid conversion '%y' to 'format'
         \\false [string "codemode"]:6: fmt: bad argument #2 to '?' (no value)
+        \\
+    );
+}
+
+test "fmt rewrites nil numeric conversions while string.format stays strict" {
+    try expect_run(
+        \\print(fmt("exit=%d f=%.2f x=%x", nil, nil, nil))
+        \\print(fmt("%i|%u|%X|%o|%e|%E|%g|%G|%05d|%-5d|%+d", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+        \\print(fmt("%% %d %s", nil, "ok"))
+        \\print(pcall(string.format, "%d", nil))
+        \\print(pcall(string.format, "%.2f", nil))
+        \\print(pcall(fmt, "%d"))
+        \\print(pcall(fmt, "%d", "abc"))
+    ,
+        \\exit=nil f=nil x=nil
+        \\nil|nil|nil|nil|nil|nil|nil|nil|  nil|nil  |nil
+        \\% nil ok
+        \\false [string "codemode"]:4: fmt: bad argument #2 to '?' (number expected, got nil)
+        \\false [string "codemode"]:5: fmt: bad argument #2 to '?' (number expected, got nil)
+        \\false [string "codemode"]:6: fmt: bad argument #2 to '?' (no value)
+        \\false [string "codemode"]:7: fmt: bad argument #2 to '?' (number expected, got string)
         \\
     );
 }

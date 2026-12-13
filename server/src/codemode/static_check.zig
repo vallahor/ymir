@@ -1748,6 +1748,25 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         (try check_source(arena, &parser, "git.merge{ref='main', branch='feat'}")).?,
         "did you mean ref? it is given too",
     ) != null);
+    // Cross-tool path/paths symmetry and positional string shorthand on check{} and claim{}.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "check{path='a.zig'} check('a.zig') claim{path='a.zig'} claim('a.zig')",
+        ),
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "check{bogus='a.zig'}")).?,
+        "check: unknown field bogus",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "claim{bogus='a.zig'}")).?,
+        "claim: unknown field bogus",
+    ) != null);
 }
 
 test {

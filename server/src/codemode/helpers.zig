@@ -222,6 +222,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .check = .{
         .fields = &.{"paths"},
+        .aliases = &.{"path"},
         .usage = "check{paths={...}}",
         .returns = "ok:boolean, text:string, items",
     },
@@ -452,6 +453,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .claim = .{
         .fields = &.{ "paths", "priority" },
+        .aliases = &.{"path"},
         .usage = CLAIM_USAGE,
         .returns = "true; a busy path raises",
     },
@@ -3011,7 +3013,7 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         ev,
         t.u.t,
         "paths",
-    ).kind == .nil) {
+    ).kind == .nil and get(ev, t.u.t, "path").kind == .nil) {
         t = try paths_table(ev, t);
     } else if (is_table(ev, t) and at(ev, t.u.t, 1).kind != .nil) {
         const why = "check: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
@@ -3025,11 +3027,17 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     if (is_table(ev, t)) {
         const named = try c.named(t);
-        const paths = get(ev, named, "paths");
+        const raw_paths = get(ev, named, "paths");
+        const path_alias = get(ev, named, "path");
+        const paths = if (raw_paths.kind != .nil) raw_paths else path_alias;
         if (paths.kind == .string) {
             const list = try new_list(ev);
             try set_at(ev, list, 1, paths);
             t = try paths_table(ev, value.table_value(list));
+        } else if (path_alias.kind != .nil) {
+            t = try paths_table(ev, paths);
+        } else {
+            t = value.table_value(named);
         }
     }
     const r = try c.call_tool("check", t, true);
@@ -9722,7 +9730,7 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     return lesson_text(c, answer, named.note);
 }
 
-/// claim's argument table: a string or a list is paths; paths= a string is a list of one.
+/// claim's argument table: a string or a list is paths; path= / paths= a string is a list of one.
 /// null: the argument names no paths.
 pub fn claim_args(ev: *Eval, given: Value) LuaFailure!?Value {
     const t = try new_table(ev);
@@ -9734,7 +9742,8 @@ pub fn claim_args(ev: *Eval, given: Value) LuaFailure!?Value {
         return value.table_value(t);
     }
     if (!is_table(ev, given)) return null;
-    const paths = get(ev, given.u.t, "paths");
+    const raw_paths = get(ev, given.u.t, "paths");
+    const paths = if (raw_paths.kind != .nil) raw_paths else get(ev, given.u.t, "path");
     if (paths.kind == .nil and at(ev, given.u.t, 1).kind != .nil) {
         try put(ev, t, "paths", given);
     } else if (paths.kind == .string) {

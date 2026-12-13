@@ -1320,7 +1320,10 @@ fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) 
 }
 
 /// The details of a started run.
-const Started = struct { run: []const u8 };
+const Started = struct {
+    run: []const u8,
+    role: ?[]const u8 = null,
+};
 
 /// The details of a coordinator result as `T`; null when they do not read. They come from a
 /// stored row, which follows the rule of a stored file: an unknown member is ignored.
@@ -1397,7 +1400,7 @@ fn forward(
 }
 
 const ForwardDetails = union(enum) {
-    started: struct { run: []const u8, text: []const u8 },
+    started: struct { run: []const u8, role: ?[]const u8 = null, text: []const u8 },
     plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
     status: struct {
@@ -1709,6 +1712,7 @@ fn subagent(
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
     var strategy_line: []const u8 = "";
+    var request_role: ?[]const u8 = null;
     const parsed_opt = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -1718,6 +1722,20 @@ fn subagent(
     if (parsed_opt) |parsed_val| {
         if (parsed_val == .object) {
             var obj = parsed_val.object;
+            if (obj.get("role")) |rv| switch (rv) {
+                .string => |s| if (s.len > 0) {
+                    request_role = s;
+                },
+                else => {},
+            };
+            if (request_role == null) {
+                if (obj.get("kind")) |kv| switch (kv) {
+                    .string => |s| if (s.len > 0) {
+                        request_role = s;
+                    },
+                    else => {},
+                };
+            }
             const step_num: i64 = if (obj.get("step")) |v| switch (v) {
                 .integer => |n| n,
                 else => 0,
@@ -1939,6 +1957,7 @@ fn subagent(
                                 };
                                 return with_text(arena, updated, .{ .started = .{
                                     .run = started.run,
+                                    .role = started.role orelse request_role orelse @tagName(kind),
                                     .text = combined,
                                 } });
                             }
@@ -1978,7 +1997,11 @@ fn subagent(
         .text = receipt,
         .details_json = result.details_json,
     };
-    return with_text(arena, updated, .{ .started = .{ .run = started.run, .text = receipt } });
+    return with_text(arena, updated, .{ .started = .{
+        .run = started.run,
+        .role = started.role orelse request_role,
+        .text = receipt,
+    } });
 }
 
 fn native_agent_status(
@@ -2000,6 +2023,7 @@ fn agent_call(
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
     var is_orchestrator = false;
+    var action_role: ?[]const u8 = null;
     const parsed_opt = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -2021,6 +2045,7 @@ fn agent_call(
                 .string => |s| s,
                 else => "",
             } else "";
+            if (action_str.len > 0) action_role = action_str;
             const action = subagent_module.AgentAction.parse(action_str) catch null;
             is_orchestrator = action == .orchestrator;
             const is_subagent_start = action == .summarize or is_orchestrator;
@@ -2054,7 +2079,11 @@ fn agent_call(
     }
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{
-        .started = .{ .run = started.run, .text = result.text },
+        .started = .{
+            .run = started.run,
+            .role = started.role orelse action_role,
+            .text = result.text,
+        },
     });
 }
 
@@ -16347,7 +16376,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     );
     const wire_output = try std.json.Stringify.valueAlloc(
         arena.allocator(),
-        .{ .run = run.id, .text = receipt },
+        .{ .run = run.id, .role = "subagent", .text = receipt },
         .{},
     );
     try testing.expectEqualStrings(wire_output, capture.output[0..capture.output_len]);
@@ -17720,6 +17749,111 @@ test "runner coordination: start details with an unknown member still read" {
         "{\"run\":\"yw_1\",\"later\":true}",
     )).?;
     try testing.expectEqualStrings("yw_1", started.run);
+}
+
+test "runner coordination: subagent start preserves role on Started and Lua result" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Started reads role when present and defaults to null when omitted.
+    const with_role = (try Coordination.read_details(
+        Coordination.Started,
+        arena,
+        "{\"run\":\"yw_1\",\"role\":\"reviewer\"}",
+    )).?;
+    try testing.expectEqualStrings("yw_1", with_role.run);
+    try testing.expectEqualStrings("reviewer", with_role.role.?);
+    const no_role = (try Coordination.read_details(
+        Coordination.Started,
+        arena,
+        "{\"run\":\"yw_2\"}",
+    )).?;
+    try testing.expectEqual(@as(?[]const u8, null), no_role.role);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_role", .session = "s_role", .cwd = "/p" },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const out = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        \\local a = subagent.code{task="fix it", accept={"ok"}, name="coder", query_skip="no files"}
+        \\local b = subagent.design{task="plan it", name="designer", query_skip="no files"}
+        \\assert(type(a.run) == "string" and #a.run > 0, "a.run")
+        \\assert(type(a.role) == "string" and #a.role > 0, "a.role")
+        \\assert(type(a.text) == "string" and #a.text > 0, "a.text")
+        \\assert(type(b.run) == "string" and #b.run > 0, "b.run")
+        \\assert(type(b.role) == "string" and #b.role > 0, "b.role")
+        \\assert(type(b.text) == "string" and #b.text > 0, "b.text")
+        \\return a.role .. "|" .. b.role .. "|" .. a.run .. "|" .. b.run
+    ,
+        .{ .stop = &stop, .coordination = coordination.helpers() },
+    );
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    errdefer std.debug.print("out: {s}\n", .{out.text});
+    try testing.expect(!out.failed);
+    try testing.expect(std.mem.startsWith(u8, out.text, "subagent|subagent|yw_"));
+    try testing.expect(std.mem.find(u8, out.text, "[err#") == null);
 }
 
 const SteerWaitClock = struct {

@@ -2082,6 +2082,16 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
+            .source = "local ok = check{path='a.zig'} return tostring(ok)",
+            .text = CHECK_MISS ++ "false",
+            .calls = "check {\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "local ok = check{path={'a.zig', 'b.zig'}} return tostring(ok)",
+            .text = CHECK_MISS ++ "false",
+            .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
+        },
+        .{
             .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
             .text = CHECK_MISS ++ "false",
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
@@ -4671,11 +4681,28 @@ test "codemode helpers: claim follows the nested tool action default" {
             .effect = .read,
         },
     };
-    try expect_cases_with(&tools, &.{.{
-        .source = "return claim{paths={'a'}}",
-        .text = "true",
-        .calls = "claim {\"action\":\"claim\",\"paths\":[\"a\"]}\n",
-    }});
+    try expect_cases_with(&tools, &.{
+        .{
+            .source = "return claim{paths={'a'}}",
+            .text = "true",
+            .calls = "claim {\"action\":\"claim\",\"paths\":[\"a\"]}\n",
+        },
+        .{
+            .source = "return claim{path='a.zig'}",
+            .text = "true",
+            .calls = "claim {\"action\":\"claim\",\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "return claim('a.zig')",
+            .text = "true",
+            .calls = "claim {\"action\":\"claim\",\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "return claim{path={'a.zig', 'b.zig'}}",
+            .text = "true",
+            .calls = "claim {\"action\":\"claim\",\"paths\":[\"a.zig\",\"b.zig\"]}\n",
+        },
+    });
 }
 
 // reference: src/cm_lib/tools.odin:763-766; src/cm_lib/registry.odin:255-258
