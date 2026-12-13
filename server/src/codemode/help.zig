@@ -525,10 +525,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{mode, entries, paths, content?, lines?, data?, json?, rows?, truncated, text} " ++
         "(unified options). Bare read{path} reads whole file up to 800 lines." },
     .{ "edit", "edit{path, lines={a,b}, replace=...} after a read; line=N with before|after " ++
-        "inserts; edits={...} applies several in order. edit{path:string, lines:{a,b}, " ++
-        "replace:string, dry?:boolean} | edit{path:string, line:integer, last?:integer, " ++
-        "before|after|replace:string, dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, " ++
-        "replace:string} | {line:integer, before|after|replace:string}, ...}, dry?:boolean} | " ++
+        "inserts; edits={...} applies disjoint ranges bottom-up (highest lines first, same " ++
+        "snapshot). Pass seen=true|\"lint\" (top-level or per item) when lines come from " ++
+        "lint/check/diff (uses current disk lines, no remap). After an edit/check without " ++
+        "re-reading, only lines before earlier edits keep original numbers. edit{path:string, " ++
+        "lines:{a,b}, replace:string, seen?:boolean|string, dry?:boolean} | edit{path:string, " ++
+        "line:integer, last?:integer, before|after|replace:string, seen?:boolean|string, " ++
+        "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string, " ++
+        "seen?:boolean|string} | {line:integer, before|after|replace:string, " ++
+        "seen?:boolean|string}, ...}, seen?:boolean|string, dry?:boolean} | " ++
         "edit{glob|paths|qid, find:string, with:string, mode?:string, regex?:boolean, " ++
         "kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
         "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, mode?:string, " ++
@@ -777,15 +782,18 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "edit", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "path", "file", "lines", "replace", "before", "after", "dry" },
+            .fields = &.{ "path", "file", "lines", "replace", "before", "after", "seen", "dry" },
             .required = &.{ "path", "lines" },
         },
         .{
-            .fields = &.{ "path", "file", "line", "last", "before", "after", "replace", "dry" },
+            .fields = &.{
+                "path", "file", "line", "last", "before", "after", "replace", "seen",
+                "dry",
+            },
             .required = &.{ "path", "line" },
         },
         .{
-            .fields = &.{ "path", "file", "edits", "dry" },
+            .fields = &.{ "path", "file", "edits", "seen", "dry" },
             .required = &.{ "path", "edits" },
         },
         .{

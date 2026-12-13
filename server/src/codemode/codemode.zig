@@ -10449,8 +10449,8 @@ const MIXED_EDIT_MODE_ERR =
 fn has_mixed_edit_fields(ev: *Eval, tbl: TableId) bool {
     const o = &ev.o;
     const single_keys = [_][]const u8{
-        "lines",    "line", "replace", "before", "after", "edits", "old", "new", "old_text",
-        "new_text",
+        "lines",    "line",     "replace", "before", "after", "edits", "seen", "old", "new",
+        "old_text", "new_text",
     };
     for (single_keys) |k| {
         if (value.raw_get_str(o, tbl, k).kind != .nil) return true;
@@ -10481,6 +10481,34 @@ const PreparedEdit = struct {
 
 const PosEditOp = enum { replace, before, after };
 
+const SeenSource = union(enum) {
+    none,
+    flag,
+    reason: []const u8,
+};
+
+fn parse_seen_field(ev: *Eval, tbl: TableId) LuaFailure!SeenSource {
+    const v = value.raw_get_str(&ev.o, tbl, "seen");
+    return switch (v.kind) {
+        .nil => .none,
+        .bool => if (v.u.b) .flag else .none,
+        .string => blk: {
+            const s = std.mem.trim(u8, value.as_str(&ev.o, v), " \t\r\n");
+            if (s.len == 0) {
+                return eval.throw_at_caller(
+                    ev,
+                    "edit: seen must be true or a non-empty string (e.g. seen=\"lint\")",
+                );
+            }
+            break :blk .{ .reason = s };
+        },
+        else => eval.throw_at_caller(
+            ev,
+            "edit: seen must be true or a non-empty string (e.g. seen=\"lint\")",
+        ),
+    };
+}
+
 fn format_unshown_note(
     arena: Allocator,
     id: unified_read.FileIdentity,
@@ -10496,7 +10524,8 @@ fn format_unshown_note(
     };
     w.print(
         "note: lines {d}-{d} of {s} were not previously read in this session " ++
-            "(verify the {s} below; undo with edit{{}} or revert):",
+            "(pass seen=\"lint\"|true when lines come from check/lint/diff; verify the {s} " ++
+            "below; undo with edit{{}} or revert):",
         .{ first, last, id.display_path, kind_desc },
     ) catch return error.OutOfMemory;
     const cap_last = @min(last, first + 19);
@@ -10724,11 +10753,18 @@ fn prepare_single_file_edit(
         try item_tables.append(scratch, tbl);
     }
 
+    const top_seen = try parse_seen_field(ev, tbl);
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
     var spans: std.ArrayList(PosItemSpan) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var unshown: std.ArrayList([]const u8) = .empty;
     for (item_tables.items, 1..) |it, item_idx| {
+        const item_seen: SeenSource = if (it == tbl)
+            top_seen
+        else if (lua_has_key(ev, it, "seen"))
+            try parse_seen_field(ev, it)
+        else
+            top_seen;
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
             const is_prepend = lua_has_key(ev, it, "prepend");
             const bad = if (is_prepend) "prepend" else "append";
@@ -10839,107 +10875,111 @@ fn prepare_single_file_edit(
         // valid in-bounds unshown lines apply with a clear receipt notice naming original lines.
         const id = prep.before_id orelse continue;
         const total: u32 = @intCast(id.lines.len);
-        const res: unified_read.EditRangeResolution =
-            if (runner.options.session_store) |store| blk: {
-                store.mutex.lockUncancelable(io.?);
-                defer store.mutex.unlock(io.?);
-                break :blk store.read_history.resolve_edit_range(
-                    id.canonical_path,
-                    id.bytes,
-                    id.mtime_ns,
-                    first,
-                    last,
-                );
-            } else .not_shown;
         var eff_first = first;
         var eff_last = last;
-        switch (res) {
-            .exact => |r| {
-                eff_first = r.first;
-                eff_last = r.last;
-            },
-            .mapped => |m| {
-                eff_first = m.mapped.first;
-                eff_last = m.mapped.last;
-                // Rewrite Lua table to mapped range so files.zig splices at the new lines.
-                const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
-                try value.raw_set(
-                    &ev.o,
-                    ev.arena,
-                    arr,
-                    value.int_value(1),
-                    value.int_value(eff_first),
-                );
-                try value.raw_set(
-                    &ev.o,
-                    ev.arena,
-                    arr,
-                    value.int_value(2),
-                    value.int_value(eff_last),
-                );
-                try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
-                try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
-                try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
-                try notes.append(
-                    scratch,
-                    try std.fmt.allocPrint(
-                        scratch,
-                        "lines {d}-{d} are now {d}-{d}",
-                        .{ m.orig.first, m.orig.last, eff_first, eff_last },
-                    ),
-                );
-            },
-            .not_shown => {
-                if (first >= 1 and last <= total) {
-                    try unshown.append(
-                        scratch,
-                        try format_unshown_note(scratch, id, first, last, op),
+        if (item_seen == .none) {
+            const res: unified_read.EditRangeResolution =
+                if (runner.options.session_store) |store| blk: {
+                    store.mutex.lockUncancelable(io.?);
+                    defer store.mutex.unlock(io.?);
+                    break :blk store.read_history.resolve_edit_range(
+                        id.canonical_path,
+                        id.bytes,
+                        id.mtime_ns,
+                        first,
+                        last,
                     );
-                }
-            },
-            .touched => {
-                return eval.throw_at_caller(
-                    ev,
-                    try format_pos_refusal(
+                } else .not_shown;
+            switch (res) {
+                .exact => |r| {
+                    eff_first = r.first;
+                    eff_last = r.last;
+                },
+                .mapped => |m| {
+                    eff_first = m.mapped.first;
+                    eff_last = m.mapped.last;
+                    // Rewrite Lua table to mapped range so files.zig splices at the new lines.
+                    const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
+                    try value.raw_set(
+                        &ev.o,
                         ev.arena,
-                        runner,
-                        try std.fmt.allocPrint(
-                            ev.arena,
-                            "edit: lines {d}-{d} of {s} were modified by an earlier edit; " ++
-                                "combine multiple edits to the same file in one " ++
-                                "edit{{path=\"{s}\", edits={{{{...}},{{...}}}}}} call, " ++
-                                "or re-read the file before a follow-up edit",
-                            .{ first, last, id.display_path, raw_path },
-                        ),
-                        raw_path,
-                        id,
-                        first,
-                        last,
-                        op_name,
-                        op_text,
-                    ),
-                );
-            },
-            .changed => {
-                return eval.throw_at_caller(
-                    ev,
-                    try format_pos_refusal(
+                        arr,
+                        value.int_value(1),
+                        value.int_value(eff_first),
+                    );
+                    try value.raw_set(
+                        &ev.o,
                         ev.arena,
-                        runner,
+                        arr,
+                        value.int_value(2),
+                        value.int_value(eff_last),
+                    );
+                    try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
+                    try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
+                    try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
+                    try notes.append(
+                        scratch,
                         try std.fmt.allocPrint(
-                            ev.arena,
-                            "edit: {s} changed since last read",
-                            .{id.display_path},
+                            scratch,
+                            "lines {d}-{d} are now {d}-{d}",
+                            .{ m.orig.first, m.orig.last, eff_first, eff_last },
                         ),
-                        raw_path,
-                        id,
-                        first,
-                        last,
-                        op_name,
-                        op_text,
-                    ),
-                );
-            },
+                    );
+                },
+                .not_shown => {
+                    if (first >= 1 and last <= total) {
+                        try unshown.append(
+                            scratch,
+                            try format_unshown_note(scratch, id, first, last, op),
+                        );
+                    }
+                },
+                .touched => {
+                    return eval.throw_at_caller(
+                        ev,
+                        try format_pos_refusal(
+                            ev.arena,
+                            runner,
+                            try std.fmt.allocPrint(
+                                ev.arena,
+                                "edit: lines {d}-{d} of {s} were modified by an earlier edit; " ++
+                                    "combine multiple edits to the same file in one " ++
+                                    "edit{{path=\"{s}\", edits={{{{...}},{{...}}}}}} call, " ++
+                                    "re-read before a follow-up edit, or pass " ++
+                                    "seen=\"check\"|true with current lines",
+                                .{ first, last, id.display_path, raw_path },
+                            ),
+                            raw_path,
+                            id,
+                            first,
+                            last,
+                            op_name,
+                            op_text,
+                        ),
+                    );
+                },
+                .changed => {
+                    return eval.throw_at_caller(
+                        ev,
+                        try format_pos_refusal(
+                            ev.arena,
+                            runner,
+                            try std.fmt.allocPrint(
+                                ev.arena,
+                                "edit: {s} changed since last read " ++
+                                    "(re-read, or pass seen=\"lint\"|true with current lines)",
+                                .{id.display_path},
+                            ),
+                            raw_path,
+                            id,
+                            first,
+                            last,
+                            op_name,
+                            op_text,
+                        ),
+                    );
+                },
+            }
         }
         if (eff_last > total) {
             const reason = if (item_tables.items.len > 1)

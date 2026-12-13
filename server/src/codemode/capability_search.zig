@@ -135,19 +135,19 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "edit",
         .kind = .builtin,
-        .summary = "Edit files by line range, insert before/after a line, or apply multi-file " ++
-            "regex patterns.",
-        .signature = "edit{path, lines={a,b}, replace=...} | " ++
-            "edit{path, line=N, before|after=...} | edit{path, edits={{...}}} | " ++
+        .summary = "Edit files by line range, insert before/after, apply bottom-up edits={...} " ++
+            "(seen=\"lint\"|true for untracked current lines), or multi-file regex.",
+        .signature = "edit{path, lines={a,b}, replace=..., seen?} | " ++
+            "edit{path, line=N, before|after=..., seen?} | edit{path, edits={{...}}, seen?} | " ++
             "edit{glob|paths|qid, find, with, expect?}",
         .example = "edit{path=\"src/a.zig\", lines={10,12}, replace=\"const x = 2;\"}",
         .tags = &.{
             "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
-            "substitute", "rewrite", "sed",
+            "substitute", "rewrite", "sed",  "seen",   "lint",
         },
         .args = &.{
-            "path", "lines", "line", "replace", "before", "after", "edits", "glob", "paths",
-            "qid",  "find",  "with", "steps",
+            "path",  "lines", "line", "replace", "before", "after", "edits", "seen", "glob",
+            "paths", "qid",   "find", "with",    "steps",
         },
     },
     .{

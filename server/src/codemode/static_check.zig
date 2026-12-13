@@ -752,6 +752,7 @@ pub const BareEditField = enum {
     before,
     after,
     edits,
+    seen,
     glob,
     paths,
     qid,
@@ -1463,8 +1464,16 @@ test "codemode static check: bare globals validate required fields, types, and o
     );
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1:1: edit: path is required; fields: path, lines, line, last, " ++
-            "replace, before, after, edits, glob, paths, qid, find, with, steps, dry",
+            "replace, before, after, edits, seen, glob, paths, qid, find, with, steps, dry",
         (try check_bare_source(arena, &parser, "edit{lines={1, 2}, replace='b'}")).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(
+            arena,
+            &parser,
+            "edit{path='a.zig', lines={1, 2}, replace='b', seen='lint'}",
+        ),
     );
 
     try testing.expectEqualStrings(

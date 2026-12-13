@@ -9782,6 +9782,98 @@ test "codemode edit: allows positional edit when changes occur after requested l
     try testing.expect(ed_below.is_error);
     try expect_has(ed_below.text, "changed since last read");
 }
+test "codemode edit: seen flag/info applies current lines across unread, changed, touched, and edits items" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    // 1. Unread file with seen="lint" applies with no "not previously read" warning.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "seen.zig",
+        .data = "l1\nl2\nl3\nl4\nl5\nl6\n",
+    });
+    const r_lint = try tree.run("text(edit{path='seen.zig', lines={2, 2}, replace='L2', seen='lint'})");
+    try testing.expect(!r_lint.is_error);
+    try testing.expect(std.mem.find(u8, r_lint.text, "not previously read") == null);
+    const after1 = try tree.run("text(read{path='seen.zig', whole=true})");
+    try testing.expectEqualStrings("l1\nL2\nl3\nl4\nl5\nl6\n", after1.text);
+
+    // 2. External change (e.g. zig fmt) refuses without seen (hinting seen=), applies with seen="check".
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "seen.zig",
+        .data = "FMT1\nL2\nl3\nl4\nl5\nl6\n",
+    });
+    const r_refused = try tree.run("edit{path='seen.zig', lines={3, 4}, replace='X3\\nX4'}");
+    try testing.expect(r_refused.is_error);
+    try expect_has(r_refused.text, "changed since last read");
+    try expect_has(r_refused.text, "seen=\"lint\"|true");
+
+    // Re-trigger external change (format_pos_refusal recorded the shown window on the previous bytes).
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "seen.zig",
+        .data = "FMT2\nL2\nl3\nl4\nl5\nl6\n",
+    });
+    const r_seen = try tree.run("text(edit{path='seen.zig', lines={3, 4}, replace='X3\\nX4', seen='check'})");
+    try testing.expect(!r_seen.is_error);
+    try testing.expect(std.mem.find(u8, r_seen.text, "changed since last read") == null);
+    try testing.expect(std.mem.find(u8, r_seen.text, "not previously read") == null);
+
+    // 3. After a line-shifting edit, seen=true uses current on-disk lines (no remap) and bypasses touched.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "shift.zig",
+        .data = "a1\na2\na3\na4\na5\na6\n",
+    });
+    _ = try tree.run("text(read{path='shift.zig', lines={1, 6}})");
+    const r_sh1 = try tree.run("text(edit{path='shift.zig', lines={2, 2}, replace='b1\\nb2\\nb3'})");
+    try testing.expect(!r_sh1.is_error);
+    // File is now: 1:a1 2:b1 3:b2 4:b3 5:a3 6:a4 7:a5 8:a6.
+    // Current lines 6-7 are a4..a5; seen="check" must edit 6-7 directly without remapping to 8-9.
+    const r_sh2 = try tree.run("text(edit{path='shift.zig', lines={6, 7}, replace='C67', seen='check'})");
+    try testing.expect(!r_sh2.is_error);
+    try testing.expect(std.mem.find(u8, r_sh2.text, "are now") == null);
+    // Straddling touched range 2..5 (b1..a3) with seen=true succeeds directly.
+    const r_sh3 = try tree.run("text(edit{path='shift.zig', lines={2, 5}, replace='FIX', seen=true})");
+    try testing.expect(!r_sh3.is_error);
+    const after_sh = try tree.run("text(read{path='shift.zig', whole=true})");
+    try testing.expectEqualStrings("a1\nFIX\nC67\na6\n", after_sh.text);
+
+    // 4. Multi-item edits={} supports top-level and per-item seen, and still refuses invalid/oob/overlap.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "batch.zig",
+        .data = "k1\nk2\nk3\nk4\nk5\n",
+    });
+    const r_batch = try tree.run(
+        \\text(edit{path='batch.zig', edits={
+        \\  {lines={1, 1}, replace='K1', seen='lint'},
+        \\  {lines={4, 5}, replace='K45', seen='diff'}
+        \\}})
+    );
+    try testing.expect(!r_batch.is_error);
+    try testing.expect(std.mem.find(u8, r_batch.text, "not previously read") == null);
+    const after_b = try tree.run("text(read{path='batch.zig', whole=true})");
+    try testing.expectEqualStrings("K1\nk2\nk3\nK45\n", after_b.text);
+
+    const r_top = try tree.run(
+        \\text(edit{path='batch.zig', seen=true, edits={
+        \\  {line=2, replace='K2'},
+        \\  {line=4, after='TAIL'}
+        \\}})
+    );
+    try testing.expect(!r_top.is_error);
+    try testing.expect(std.mem.find(u8, r_top.text, "not previously read") == null);
+
+    // Invalid seen values and out-of-bounds still fail closed.
+    const r_empty = try tree.run("edit{path='batch.zig', line=1, replace='X', seen=''}");
+    try testing.expect(r_empty.is_error);
+    try expect_has(r_empty.text, "seen must be true or a non-empty string");
+    const r_num = try tree.run("edit{path='batch.zig', line=1, replace='X', seen=1}");
+    try testing.expect(r_num.is_error);
+    try expect_has(r_num.text, "seen must be true or a non-empty string");
+    const r_oob = try tree.run("edit{path='batch.zig', lines={9, 10}, replace='X', seen='lint'}");
+    try testing.expect(r_oob.is_error);
+    try expect_has(r_oob.text, "exceed");
+}
 test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, and taint guard" {
     var tree: GrepTree = undefined;
     try tree.init();

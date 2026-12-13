@@ -75,9 +75,8 @@ pub const READ_FIELDS_TEXT =
 
 /// The field names shown on an `edit{}` field refusal (positional + multi-file fields).
 pub const EDIT_FIELDS_TEXT =
-    "path, lines, line, last, replace, before, after, edits, glob, paths, qid, find, " ++
+    "path, lines, line, last, replace, before, after, edits, seen, glob, paths, qid, find, " ++
     "with, steps, dry";
-
 const DisplayTool = enum { read, edit };
 
 /// The displayed field list for bare tools whose codemode surface extends their catalog schema.
@@ -102,7 +101,7 @@ const Unlisted = enum {
                 "match_regex", "max_bytes",
             },
             .grep => &.{ "ext", "depth", "count" },
-            .edit => &.{ "lines", "line", "last", "replace", "before", "after", "dry" },
+            .edit => &.{ "lines", "line", "last", "replace", "before", "after", "seen", "dry" },
         };
     }
 };

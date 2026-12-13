@@ -111,11 +111,14 @@ const FILES_READ =
 const FILES_WRITE =
     ". MUST: after a read, edit by position: edit{path, lines={a,b}, replace=...} | " ++
     "edit{path, line=N, before|after=...} | edit{path, edits={{lines={a,b}, replace=...}, " ++
-    "{line=N, before|after=...}}} (inclusive lines from read{}; shifts from earlier edits " ++
-    "are remapped; edits are validated before the file is written). Multi-file: " ++
-    "edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
-    "write{path, content|append}. CRITICAL: never edit by position lines you did not read " ++
-    "in this session.\n";
+    "{line=N, before|after=...}}} (inclusive lines from read{}; validated before the file is " ++
+    "written; edits={...} applies disjoint ranges bottom-up against the same snapshot, highest " ++
+    "lines first). If lines come from lint/check/diff rather than read{}, pass " ++
+    "seen=\"lint\"|true (top-level or per item) to apply to current disk lines without " ++
+    "remapping. After an edit or check without re-reading, only lines before earlier edits " ++
+    "keep their original numbers; re-read changed/later lines or pass seen=\"check\"|true " ++
+    "with current lines. Multi-file: edit{glob|paths|qid, find, with, regex?, kinds?, " ++
+    "steps?, expect?}; write{path, content|append}. Never guess unread lines.\n";
 const QUERY_LINE =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
@@ -167,9 +170,12 @@ const FILES_LEAN_READ =
     "only past 800 lines. read{path, lines?, whole?, json?, jsonl?, tail?, match?, region?, " ++
     "symbol?, symbols?, outline?, paths?, qid?}; unchanged re-reads return only new lines";
 const FILES_LEAN_WRITE =
-    ". MUST: after reading, edit by position (inclusive lines from read{}; shifts remapped; " ++
-    "validated before write). CRITICAL: never edit by position lines you did not read in " ++
-    "this session.\n";
+    ". MUST: after reading, edit by position (inclusive lines from read{}; validated before " ++
+    "write). edits={...} applies disjoint ranges bottom-up (highest lines first, same " ++
+    "snapshot). For lines from lint/check/diff (not read{}), pass seen=\"lint\"|true " ++
+    "(current disk lines, no remap). After edit/check without re-reading, only lines before " ++
+    "earlier edits keep original numbers; re-read changed/later lines or pass " ++
+    "seen=\"check\"|true. Never guess unread lines.\n";
 const QUERY_LEAN =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|contains|like|" ++
@@ -283,8 +289,8 @@ const BULK_LINE =
 const LUA_BLOCK =
     "\nLua:\n" ++
     "  Output: text(a, b, ...) and print(a, b, ...) take any types, joined by a space; a " ++
-    "list of like tables prints as a TOON table. .. joins numbers and booleans too: write " ++
-    "\"n=\" .. n, never tostring(n). Outside pcall a nil in .. gives [err#N] and a note.\n" ++
+    "list of like tables prints as a TOON table. .. joins numbers and booleans directly: " ++
+    "write \"ok=\" .. ok, never tostring(x). Outside pcall a nil in .. gives [err#N] and a note.\n" ++
     "  Strings: long brackets [=[a\\.b]=] (or [==[...]==]); fmt(\"%s %d %v\", ...); " ++
     "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
     "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
@@ -329,7 +335,7 @@ const SEARCH_LEAN_POST =
     "5.4 + codemode for text, JSON, and data (never run inline python/node/ruby/perl in " ++
     "run{}, blocked). http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
-    "Lua: .. joins numbers/booleans (never tostring(n); nil in .. gives [err#N]); " ++
+    "Lua: .. joins numbers/booleans directly (never tostring(x); nil in .. gives [err#N]); " ++
     "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
     "text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
