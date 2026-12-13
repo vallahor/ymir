@@ -38,6 +38,7 @@ pub const Tab = enum(u8) {
     branches,
     commits,
     stash,
+    worktrees,
 
     /// Exact tab label for Git vs colocated jj (`src/gui/app_git_tabs.odin:441-460`).
     pub fn label(tab: Tab, is_jj: bool) []const u8 {
@@ -48,6 +49,7 @@ pub const Tab = enum(u8) {
                 .branches => "Bookmarks",
                 .commits => "Log",
                 .stash => "Operations",
+                .worktrees => "Worktrees",
             };
         }
         return switch (tab) {
@@ -56,6 +58,7 @@ pub const Tab = enum(u8) {
             .branches => "Branches",
             .commits => "Commits",
             .stash => "Stash",
+            .worktrees => "Worktrees",
         };
     }
 
@@ -66,6 +69,7 @@ pub const Tab = enum(u8) {
             '3' => .branches,
             '4' => .commits,
             '5' => .stash,
+            '6' => .worktrees,
             else => null,
         };
     }
@@ -79,10 +83,11 @@ pub const Confirm = enum(u8) {
     reset_hard,
     abandon,
     remove_tree,
+    force_remove_tree,
+    merge_worktree,
     discard_file,
     discard_all,
 };
-
 /// Paused Git or jj conflict state (`src/gui/app_commits.odin:262-268`).
 pub const OpState = enum(u8) {
     none,
@@ -169,9 +174,14 @@ pub const StashEntry = struct {
 pub const WorktreeEntry = struct {
     path: []const u8,
     branch: []const u8,
+    head: []const u8 = "",
     is_current: bool = false,
+    is_main: bool = false,
+    dirty: bool = false,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    detached: bool = false,
 };
-
 /// Agent prompt presets from the Status tab (`src/gui/app_git_panel.odin:300-350`).
 pub const AgentAsk = enum(u8) {
     commit,
@@ -217,7 +227,10 @@ pub const Action = union(enum) {
     stash_apply: []const u8,
     stash_pop: []const u8,
     stash_drop: []const u8,
-    remove_worktree: []const u8,
+    open_worktree: []const u8,
+    merge_worktree: struct { branch: []const u8, remove_after: bool = false },
+    remove_worktree: struct { path: []const u8, force: bool = false },
+    refresh_worktrees,
     ask_agent: AgentAsk,
     op_continue,
     op_abort,
@@ -266,7 +279,15 @@ pub const Strings = struct {
     pub const copy_name = "Copy name";
     pub const copy_hash = "Copy hash";
     pub const worktrees = "Worktrees";
+    pub const no_worktrees = "No worktrees";
+    pub const no_worktrees_text =
+        "Create a worktree from the start view to work on multiple branches in parallel.";
+    pub const open_worktree = "Open";
+    pub const merge_worktree = "Merge";
+    pub const merge_and_remove = "Merge & remove";
     pub const remove = "Remove";
+    pub const force_remove = "Force remove";
+    pub const refresh = "Refresh";
     pub const history = "History";
     pub const no_commits = "No commits";
     pub const show_more = "Show more…";
@@ -287,15 +308,19 @@ pub const Strings = struct {
     pub const cancel = "Cancel";
     pub const op_continue = "Continue";
     pub const op_abort = "Abort";
-    pub const keys_git = "j/k move · Enter open · Space stage / checkout / apply · d discard / delete / drop · s stash · c commit · y copy · 1–5 tabs · Esc";
-    pub const keys_jj = "j/k move · Enter open · Space split / new on · d discard / abandon · c describe · y copy · 1–5 tabs · Esc";
+    pub const keys_git =
+        "j/k move · Enter open · Space stage / checkout / apply · " ++
+        "d discard / delete / drop · s stash · c commit · y copy · 1–6 tabs · Esc";
+    pub const keys_jj =
+        "j/k move · Enter open · Space split / new on · " ++
+        "d discard / abandon · c describe · y copy · 1–6 tabs · Esc";
 };
 
 /// Per-session preserved Git panel state (`src/gui/app_git_tabs.odin:130-177`, `view_keep.txt`).
 pub const Keep = struct {
     seen: bool = false,
     tab: Tab = .status,
-    scroll: [5]f32 = .{ 0, 0, 0, 0, 0 },
+    scroll: [6]f32 = .{ 0, 0, 0, 0, 0, 0 },
     commit_msg_bytes: [MSG_BYTES_MAX]u8 = undefined,
     commit_msg_len: u32 = 0,
     amend: bool = false,
@@ -398,12 +423,12 @@ pub const Panel = struct {
     files: std.ArrayListUnmanaged(FileEntry) = .empty,
     /// Local & remote branches (`Branches` tab).
     branches: std.ArrayListUnmanaged(BranchEntry) = .empty,
-    /// Worktrees (`Branches` tab).
+    /// Worktrees (`Worktrees` tab).
     worktrees: std.ArrayListUnmanaged(WorktreeEntry) = .empty,
+    worktrees_refresh_wanted: bool = false,
     /// Commit history (`Status` preview and `Commits`/`Log` tab).
     commits: std.ArrayListUnmanaged(CommitEntry) = .empty,
     has_more_commits: bool = false,
-    /// Stashes (`Stash` tab).
     stashes: std.ArrayListUnmanaged(StashEntry) = .empty,
 
     /// Expanded row keys (`"p|<path>"`, `"b|<name>"`, `"c|<hash>"`, `"z|<ref>"`).
@@ -432,9 +457,8 @@ pub const Panel = struct {
 
     /// Keyboard selection row index within the active tab.
     cursor: u32 = 0,
-    scroll: [5]f32 = .{ 0, 0, 0, 0, 0 },
+    scroll: [6]f32 = .{ 0, 0, 0, 0, 0, 0 },
     keyboard_focused: bool = false,
-
     /// Colocated Jujutsu sub-state.
     jj: jj_panel.State,
 
@@ -507,8 +531,14 @@ pub const Panel = struct {
         panel.tab = tab;
         panel.cursor = 0;
         panel.clear_confirm();
+        if (tab == .worktrees) panel.worktrees_refresh_wanted = true;
     }
 
+    pub fn take_worktrees_refresh(panel: *Panel) bool {
+        if (!panel.worktrees_refresh_wanted) return false;
+        panel.worktrees_refresh_wanted = false;
+        return true;
+    }
     pub fn take_action(panel: *Panel) ?Action {
         if (panel.pending_action) |a| {
             panel.pending_action = null;
@@ -568,11 +598,10 @@ pub const Panel = struct {
     pub fn load_keep(panel: *Panel, keep: *const Keep) void {
         if (!keep.seen) {
             panel.tab = .status;
-            panel.scroll = .{ 0, 0, 0, 0, 0 };
+            panel.scroll = .{ 0, 0, 0, 0, 0, 0 };
             panel.commit_msg_len = 0;
             panel.amend = false;
             panel.open_hashes_len = 0;
-            panel.cursor = 0;
             panel.clear_confirm();
             return;
         }
@@ -665,11 +694,16 @@ pub const Panel = struct {
             try panel.worktrees.append(panel.gpa, .{
                 .path = try alloc.dupe(u8, w.path),
                 .branch = try alloc.dupe(u8, w.branch),
+                .head = try alloc.dupe(u8, w.head),
                 .is_current = w.is_current,
+                .is_main = w.is_main,
+                .dirty = w.dirty,
+                .ahead = w.ahead,
+                .behind = w.behind,
+                .detached = w.detached,
             });
         }
     }
-
     pub fn staged_count(panel: *const Panel) u32 {
         var n: u32 = 0;
         for (panel.files.items) |f| {
@@ -720,7 +754,18 @@ pub const Panel = struct {
             .drop_stash => panel.pending_action = .{ .stash_drop = ref },
             .reset_hard => panel.pending_action = .{ .reset_commit = .{ .hash = ref, .mode = .hard } },
             .abandon => panel.pending_action = .{ .jj = .{ .abandon = ref } },
-            .remove_tree => panel.pending_action = .{ .remove_worktree = ref },
+            .remove_tree => panel.pending_action = .{ .remove_worktree = .{
+                .path = ref,
+                .force = false,
+            } },
+            .force_remove_tree => panel.pending_action = .{ .remove_worktree = .{
+                .path = ref,
+                .force = true,
+            } },
+            .merge_worktree => panel.pending_action = .{ .merge_worktree = .{
+                .branch = ref,
+                .remove_after = false,
+            } },
             .discard_file => panel.pending_action = .{ .discard_file = ref },
             .discard_all => panel.pending_action = .discard_all,
         }
@@ -754,7 +799,7 @@ pub const Panel = struct {
         }
         if (key.code == .codepoint and !key.mods.ctrl and !key.mods.super and !key.mods.alt) {
             const cp = key.codepoint;
-            if (cp >= '1' and cp <= '5') {
+            if (cp >= '1' and cp <= '6') {
                 if (Tab.from_digit(@intCast(cp))) |t| {
                     panel.set_tab(t);
                     return true;
@@ -822,9 +867,9 @@ pub const Panel = struct {
                     try panel.jj.draw_operations_tab(ctx)
                 else
                     try panel.draw_stash_tab(ctx),
+                .worktrees => try panel.draw_worktrees_tab(ctx),
             }
         }
-
         if (panel.tab == .status or panel.tab == .files) {
             try panel.draw_composer(ctx);
         }
@@ -980,12 +1025,13 @@ pub const Panel = struct {
             .border_sides(.{ .bottom = true }));
         defer tabs.end(ctx);
 
-        const all_tabs = [_]Tab{ .status, .files, .branches, .commits, .stash };
+        const all_tabs = [_]Tab{ .status, .files, .branches, .commits, .stash, .worktrees };
         for (all_tabs, 0..) |t, idx| {
             const name = t.label(panel.is_jj);
             const count: usize = switch (t) {
                 .files => panel.files.items.len,
                 .stash => if (!panel.is_jj) panel.stashes.items.len else 0,
+                .worktrees => panel.worktrees.items.len,
                 else => 0,
             };
             var lbl_buf: [48]u8 = undefined;
@@ -1026,7 +1072,18 @@ pub const Panel = struct {
             .drop_stash => std.mem.print(&msg_buf, "Drop {s}? Its changes are lost.", .{ref}) catch "Drop stash?",
             .reset_hard => std.mem.print(&msg_buf, "Reset hard to {s}? Uncommitted changes and later commits are lost.", .{short}) catch "Reset hard?",
             .abandon => std.mem.print(&msg_buf, "Abandon change {s}?", .{short}) catch "Abandon change?",
-            .remove_tree => std.mem.print(&msg_buf, "Remove the worktree at {s}?", .{ref}) catch "Remove worktree?",
+            .remove_tree => std.mem.print(&msg_buf, "Remove the worktree at {s}?", .{ref}) catch
+                "Remove worktree?",
+            .force_remove_tree => std.mem.print(
+                &msg_buf,
+                "Worktree at {s} has uncommitted changes. Force remove?",
+                .{ref},
+            ) catch "Force remove dirty worktree?",
+            .merge_worktree => std.mem.print(
+                &msg_buf,
+                "Merge branch {s} into the main branch?",
+                .{ref},
+            ) catch "Merge worktree branch?",
             .discard_file => std.mem.print(&msg_buf, "Discard changes to {s}?", .{ref}) catch "Discard file?",
             .discard_all => std.mem.print(&msg_buf, "Discard all changes in {d} files?", .{panel.working_count()}) catch "Discard all?",
         };
@@ -1037,6 +1094,8 @@ pub const Panel = struct {
             .reset_hard => Strings.reset_hard,
             .abandon => jj_panel.Strings.abandon,
             .remove_tree => Strings.remove,
+            .force_remove_tree => Strings.force_remove,
+            .merge_worktree => Strings.merge_worktree,
             .discard_file, .discard_all => Strings.discard,
         };
 
@@ -1051,16 +1110,29 @@ pub const Panel = struct {
             panel.clear_confirm();
             ctx.refresh(@src());
         }
+        if (panel.confirm == .merge_worktree) {
+            if (try ymui.Button.draw(ctx, @src(), Strings.merge_and_remove, .{
+                .tag = "git_confirm_merge_remove",
+                .variant = .primary,
+                .size = .compact,
+            })) {
+                panel.pending_action = .{ .merge_worktree = .{
+                    .branch = ref,
+                    .remove_after = true,
+                } };
+                panel.confirm = .none;
+                ctx.refresh(@src());
+            }
+        }
         if (try ymui.Button.draw(ctx, @src(), yes_label, .{
             .tag = "git_confirm_yes",
-            .variant = .danger,
+            .variant = if (panel.confirm == .merge_worktree) .secondary else .danger,
             .size = .compact,
         })) {
             panel.confirm_yes();
             ctx.refresh(@src());
         }
     }
-
     fn draw_status_tab(panel: *Panel, ctx: *Context) Error!void {
         const status_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
             .at(@src()).tag("git_status_tab"));
@@ -1600,33 +1672,177 @@ pub const Panel = struct {
             }
             try panel.draw_branch_row(ctx, b, idx);
         }
+    }
 
-        // Worktrees
-        if (panel.worktrees.items.len > 0) {
+    fn draw_worktrees_tab(panel: *Panel, ctx: *Context) Error!void {
+        const wt_tab = try elements.open(ctx).begin_and_close(ctx, kit.TabBody.new()
+            .at(@src()).tag("git_worktrees_tab"));
+        defer wt_tab.end(ctx);
+
+        {
+            const hdr = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
+            defer hdr.end(ctx);
             _ = try ymui.label(ctx, @src(), Strings.worktrees, .{ .role = .bold });
-            for (panel.worktrees.items, 0..) |wt, idx| {
-                const row_id = try ctx.make_id(@src(), .{ .number = idx });
-                const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
-                    .with_id(row_id));
-                defer row.end(ctx);
-                _ = try ymui.label(ctx, @src(), wt.branch, .{ .role = .small });
-                _ = try ymui.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
+            try ymui.spacer(ctx, @src(), .none);
+            if (try ymui.Button.draw(ctx, @src(), Strings.refresh, .{
+                .tag = "git_wt_refresh",
+                .icon = .refresh,
+                .variant = .subtle,
+                .size = .compact,
+                .disabled = panel.busy,
+            })) {
+                panel.pending_action = .refresh_worktrees;
+                ctx.refresh(@src());
+            }
+        }
+
+        if (panel.worktrees.items.len == 0) {
+            _ = try kit.EmptyState.new(Strings.no_worktrees)
+                .tag("git_no_worktrees")
+                .icon(.git_branch)
+                .description(Strings.no_worktrees_text)
+                .show(ctx, @src());
+            return;
+        }
+
+        for (panel.worktrees.items, 0..) |wt, idx| {
+            const card_id = try ctx.make_id(@src(), .{ .number = idx });
+            var row_tag_buf: [32]u8 = undefined;
+            const row_tag = std.mem.print(
+                &row_tag_buf,
+                "git_wt_row_{d}",
+                .{idx},
+            ) catch "git_wt_row";
+            const card = try elements.open(ctx).begin_and_close(ctx, div().with_id(card_id)
+                .tag(row_tag).flex_col().w(.grow).p(.xs).gap(.xs)
+                .border(.hairline).rounded(.card));
+            defer card.end(ctx);
+
+            // Top row: branch name, main/current/dirty badges, and ahead/behind counts.
+            {
+                const top = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .at(@src()).with_id(try ctx.make_id(@src(), .{ .number = idx })));
+                defer top.end(ctx);
+                const br_name = if (wt.branch.len > 0)
+                    wt.branch
+                else if (wt.detached)
+                    "detached"
+                else
+                    std.fs.path.basename(wt.path);
+                _ = try ymui.label(ctx, @src(), br_name, .{ .role = .bold });
+                if (wt.is_main) {
+                    _ = try ymui.label(ctx, @src(), "main", .{
+                        .color = .muted,
+                        .role = .small,
+                    });
+                }
+                if (wt.is_current) {
+                    _ = try ymui.label(ctx, @src(), "current", .{
+                        .color = .accent,
+                        .role = .small,
+                    });
+                }
+                if (wt.dirty) {
+                    var dtag_buf: [32]u8 = undefined;
+                    const dtag = std.mem.print(
+                        &dtag_buf,
+                        "git_wt_dirty_{d}",
+                        .{idx},
+                    ) catch "git_wt_dirty";
+                    _ = try ymui.label(ctx, @src(), "dirty", .{
+                        .tag = dtag,
+                        .color = .danger,
+                        .role = .small,
+                    });
+                }
                 try ymui.spacer(ctx, @src(), .none);
-                if (!wt.is_current) {
-                    if (try ymui.Button.draw(ctx, @src(), Strings.remove, .{
+                if (wt.ahead > 0 or wt.behind > 0) {
+                    var ab_buf: [32]u8 = undefined;
+                    const ab = std.mem.print(
+                        &ab_buf,
+                        "↑{d} ↓{d}",
+                        .{ wt.ahead, wt.behind },
+                    ) catch "";
+                    var ab_tag_buf: [32]u8 = undefined;
+                    const ab_tag = std.mem.print(
+                        &ab_tag_buf,
+                        "git_wt_ab_{d}",
+                        .{idx},
+                    ) catch "git_wt_ab";
+                    _ = try ymui.label(ctx, @src(), ab, .{
+                        .tag = ab_tag,
+                        .color = .muted,
+                        .role = .small,
+                    });
+                }
+            }
+
+            _ = try ymui.label(ctx, @src(), wt.path, .{ .color = .muted, .role = .small });
+
+            // Action row: Open/Switch, Merge, Remove (confirmation / force if dirty).
+            {
+                const acts = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new()
+                    .at(@src()).with_id(try ctx.make_id(@src(), .{ .number = idx })));
+                defer acts.end(ctx);
+                var open_tag_buf: [32]u8 = undefined;
+                const open_tag = std.mem.print(
+                    &open_tag_buf,
+                    "git_wt_open_{d}",
+                    .{idx},
+                ) catch "git_wt_open";
+                if (try ymui.Button.draw(ctx, @src(), Strings.open_worktree, .{
+                    .key = .{ .number = idx },
+                    .tag = open_tag,
+                    .variant = .secondary,
+                    .size = .compact,
+                    .disabled = wt.is_current or panel.busy,
+                })) {
+                    panel.pending_action = .{ .open_worktree = wt.path };
+                    ctx.refresh(@src());
+                }
+                if (!wt.is_main and !wt.detached and wt.branch.len > 0) {
+                    var merge_tag_buf: [32]u8 = undefined;
+                    const merge_tag = std.mem.print(
+                        &merge_tag_buf,
+                        "git_wt_merge_{d}",
+                        .{idx},
+                    ) catch "git_wt_merge";
+                    if (try ymui.Button.draw(ctx, @src(), Strings.merge_worktree, .{
                         .key = .{ .number = idx },
-                        .tag = "git_wt_remove",
+                        .tag = merge_tag,
+                        .variant = .subtle,
+                        .size = .compact,
+                        .disabled = wt.dirty or panel.busy,
+                    })) {
+                        panel.ask_confirm(.merge_worktree, wt.branch);
+                        ctx.refresh(@src());
+                    }
+                }
+                if (!wt.is_main and !wt.is_current) {
+                    var rm_tag_buf: [32]u8 = undefined;
+                    const rm_tag = std.mem.print(
+                        &rm_tag_buf,
+                        "git_wt_remove_{d}",
+                        .{idx},
+                    ) catch "git_wt_remove";
+                    const rm_lbl = if (wt.dirty) Strings.force_remove else Strings.remove;
+                    if (try ymui.Button.draw(ctx, @src(), rm_lbl, .{
+                        .key = .{ .number = idx },
+                        .tag = rm_tag,
                         .variant = .danger,
                         .size = .compact,
+                        .disabled = panel.busy,
                     })) {
-                        panel.ask_confirm(.remove_tree, wt.path);
+                        panel.ask_confirm(
+                            if (wt.dirty) .force_remove_tree else .remove_tree,
+                            wt.path,
+                        );
                         ctx.refresh(@src());
                     }
                 }
             }
         }
     }
-
     fn draw_branch_row(panel: *Panel, ctx: *Context, b: BranchEntry, idx: usize) Error!void {
         const opened = panel.is_open("b", b.name);
         const column_id = try ctx.make_id(@src(), .{ .number = idx });

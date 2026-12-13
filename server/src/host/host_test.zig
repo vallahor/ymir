@@ -5303,6 +5303,281 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+test "host worktree lifecycle: base_ref, list, branches, remove guardrail, and merge" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yw_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.debug.print("host_test cleanup failed: {t}\n", .{err});
+    };
+    const base_real = try paths.real_path(gpa, io, base);
+    defer gpa.free(base_real);
+    var state_tmp = testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    const root = try paths.join(arena, .native, &.{ base_real, "repo" });
+    const listen_dir = try paths.join(arena, .native, &.{ base_real, "listen" });
+    const state_root = try state_tmp.dir.realPathFileAlloc(io, ".", arena);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) ![]const u8 {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try @import("safe_root").run_git(a, io, .{ .args = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+            return std.mem.trim(u8, r.stdout, " \t\r\n");
+        }
+    }.call;
+
+    _ = try run_git(arena, root, &.{ "init", "-q", "-b", "main" });
+    _ = try run_git(arena, root, &.{ "config", "user.email", "t@example.com" });
+    _ = try run_git(arena, root, &.{ "config", "user.name", "Test" });
+    const readme = try paths.join(arena, .native, &.{ root, "README.md" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = readme, .data = "v1\n" });
+    _ = try run_git(arena, root, &.{ "add", "README.md" });
+    _ = try run_git(arena, root, &.{ "commit", "-q", "-m", "v1" });
+    const base_sha = try run_git(arena, root, &.{ "rev-parse", "HEAD" });
+    _ = try run_git(arena, root, &.{ "branch", "release/base" });
+
+    // Advance main one commit ahead of release/base.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = readme, .data = "v2\n" });
+    _ = try run_git(arena, root, &.{ "add", "README.md" });
+    _ = try run_git(arena, root, &.{ "commit", "-q", "-m", "v2" });
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .state_root = state_root,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [4096]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. x-ymir/worktree/branches lists main and release/base with current = "main".
+    {
+        const raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            2,
+            "x-ymir/worktree/branches",
+            try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id}),
+        ));
+        const res = try codec.decode(protocol.XWorktreeBranchesResult, arena, raw, null);
+        try testing.expectEqualStrings("main", res.current);
+        try testing.expect(res.branches.len >= 2);
+        var saw_main = false;
+        var saw_release = false;
+        for (res.branches) |b| {
+            if (std.mem.eql(u8, b.name, "main") and b.current and !b.remote) saw_main = true;
+            if (std.mem.eql(u8, b.name, "release/base") and !b.remote) saw_release = true;
+        }
+        try testing.expect(saw_main and saw_release);
+    }
+
+    // 2. base_ref validation rejects leading '-' and unknown refs.
+    {
+        const bad_flag = try send_request(
+            &client,
+            &buffer,
+            3,
+            "x-ymir/worktree/create",
+            try arena.print(
+                "{{\"project\":\"{s}\",\"branch\":\"feat/bad\",\"base_ref\":\"--orphan\"}}",
+                .{resolved.id},
+            ),
+        );
+        try testing.expect(std.mem.find(u8, bad_flag, "\"error\"") != null);
+        try testing.expect(std.mem.find(u8, bad_flag, "base_ref: invalid Git ref") != null);
+
+        const missing_ref = try send_request(
+            &client,
+            &buffer,
+            4,
+            "x-ymir/worktree/create",
+            try arena.print(
+                "{{\"project\":\"{s}\",\"branch\":\"feat/missing\",\"base_ref\":\"no-such-ref\"}}",
+                .{resolved.id},
+            ),
+        );
+        try testing.expect(std.mem.find(u8, missing_ref, "\"error\"") != null);
+        try testing.expect(std.mem.find(u8, missing_ref, "base_ref: unknown Git ref") != null);
+    }
+
+    // 3. Create worktree from base_ref = "release/base"; verify its HEAD matches base_sha.
+    const wt_a_raw = try result_of(try send_request(
+        &client,
+        &buffer,
+        5,
+        "x-ymir/worktree/create",
+        try arena.print(
+            "{{\"project\":\"{s}\",\"branch\":\"feat/from-base\",\"base_ref\":\"release/base\"}}",
+            .{resolved.id},
+        ),
+    ));
+    const wt_a = try codec.decode(protocol.XWorktreeCreateResult, arena, wt_a_raw, null);
+    const wt_a_path = try arena.dupe(u8, wt_a.path);
+    try testing.expect(wt_a.created_branch);
+    const wt_a_head = try run_git(arena, wt_a_path, &.{ "rev-parse", "HEAD" });
+    try testing.expectEqualStrings(base_sha, wt_a_head);
+
+    // Dirty wt_a and verify worktree/list reports dirty + behind = 1.
+    const dirty_file = try paths.join(arena, .native, &.{ wt_a_path, "scratch.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dirty_file, .data = "dirty\n" });
+    {
+        const list_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            6,
+            "x-ymir/worktree/list",
+            try arena.print("{{\"project\":\"{s}\"}}", .{resolved.id}),
+        ));
+        const list_res = try codec.decode(protocol.XWorktreeListResult, arena, list_raw, null);
+        try testing.expectEqual(@as(usize, 2), list_res.worktrees.len);
+        try testing.expect(list_res.worktrees[0].is_main);
+        try testing.expectEqualStrings("main", list_res.worktrees[0].branch);
+        try testing.expect(!list_res.worktrees[0].dirty);
+        try testing.expect(!list_res.worktrees[1].is_main);
+        try testing.expectEqualStrings("feat/from-base", list_res.worktrees[1].branch);
+        try testing.expect(list_res.worktrees[1].dirty);
+        try testing.expectEqual(@as(i64, 1), list_res.worktrees[1].behind);
+    }
+
+    // 4. worktree/remove refuses main worktree and dirty worktree unless force = true.
+    {
+        const rm_main = try send_request(
+            &client,
+            &buffer,
+            7,
+            "x-ymir/worktree/remove",
+            try arena.print("{{\"project\":\"{s}\",\"path\":\"{s}\"}}", .{ resolved.id, root }),
+        );
+        try testing.expect(std.mem.find(u8, rm_main, "Cannot remove the main worktree") != null);
+
+        const rm_dirty = try send_request(
+            &client,
+            &buffer,
+            8,
+            "x-ymir/worktree/remove",
+            try arena.print(
+                "{{\"project\":\"{s}\",\"path\":\"{s}\",\"force\":false}}",
+                .{ resolved.id, wt_a_path },
+            ),
+        );
+        try testing.expect(std.mem.find(u8, rm_dirty, "uncommitted changes") != null);
+
+        const rm_force_raw = try result_of(try send_request(
+            &client,
+            &buffer,
+            9,
+            "x-ymir/worktree/remove",
+            try arena.print(
+                "{{\"project\":\"{s}\",\"path\":\"{s}\",\"force\":true}}",
+                .{ resolved.id, wt_a_path },
+            ),
+        ));
+        const rm_force = try codec.decode(
+            protocol.XWorktreeRemoveResult,
+            arena,
+            rm_force_raw,
+            null,
+        );
+        try testing.expect(rm_force.removed);
+    }
+
+    // 5. worktree/merge checks dirty guardrail, then merges cleanly with remove_after = true.
+    const wt_b_raw = try result_of(try send_request(
+        &client,
+        &buffer,
+        10,
+        "x-ymir/worktree/create",
+        try arena.print(
+            "{{\"project\":\"{s}\",\"branch\":\"feat/merge-me\",\"base_ref\":\"main\"}}",
+            .{resolved.id},
+        ),
+    ));
+    const wt_b = try codec.decode(protocol.XWorktreeCreateResult, arena, wt_b_raw, null);
+    const wt_b_path = try arena.dupe(u8, wt_b.path);
+    const feat_file = try paths.join(arena, .native, &.{ wt_b_path, "feature.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = feat_file, .data = "new feature\n" });
+
+    // Refuses merge while source worktree is dirty.
+    const merge_dirty = try send_request(
+        &client,
+        &buffer,
+        11,
+        "x-ymir/worktree/merge",
+        try arena.print(
+            "{{\"project\":\"{s}\",\"branch\":\"feat/merge-me\",\"remove_after\":true}}",
+            .{resolved.id},
+        ),
+    );
+    try testing.expect(std.mem.find(u8, merge_dirty, "uncommitted changes") != null);
+
+    // Commit in wt_b, then merge into main with remove_after = true.
+    _ = try run_git(arena, wt_b_path, &.{ "add", "feature.txt" });
+    _ = try run_git(arena, wt_b_path, &.{ "commit", "-q", "-m", "add feature" });
+    const merge_raw = try result_of(try send_request(
+        &client,
+        &buffer,
+        12,
+        "x-ymir/worktree/merge",
+        try arena.print(
+            "{{\"project\":\"{s}\",\"branch\":\"feat/merge-me\",\"remove_after\":true}}",
+            .{resolved.id},
+        ),
+    ));
+    const merge_res = try codec.decode(protocol.XWorktreeMergeResult, arena, merge_raw, null);
+    try testing.expect(merge_res.merged);
+    try testing.expectEqualStrings("feat/merge-me", merge_res.branch);
+    try testing.expectEqualStrings("main", merge_res.target);
+    try testing.expect(merge_res.removed);
+    // The committed file is now in main, and the worktree directory is gone.
+    const merged_file = try paths.join(arena, .native, &.{ root, "feature.txt" });
+    try std.Io.Dir.cwd().access(io, merged_file, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt_b_path, .{}));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
 test "host: session/create always starts on ymir and ignores driver and backend" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

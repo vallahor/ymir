@@ -1,5 +1,5 @@
 //! Host-level GUI operations: session trash/untrash, persisted open sessions, quit/cleanup
-//! summary, and Git worktree creation.
+//! summary, and Git worktree lifecycle management.
 
 const std = @import("std");
 const host = @import("host.zig");
@@ -21,9 +21,12 @@ const OPEN_SESSIONS_BYTES_MAX = 256 * 1024;
 const WALK_DEPTH_MAX = 16;
 const WALK_ENTRIES_MAX = 4096;
 const WORKTREE_BRANCH_MAX = 200;
+const WORKTREE_REF_MAX = 256;
+const WORKTREE_LIST_MAX = 64;
+const WORKTREE_BRANCHES_MAX = 256;
+const WORKTREE_PATH_BYTES_MAX = 4096;
 const TRASH_LOCK_ATTEMPTS_MAX: u32 = 100;
 const TRASH_LOCK_WAIT_MS: i64 = 5;
-
 /// `x-ymir/session/trash`: stops the session's host runner (or conflicts when busy without
 /// `force`), checks the writer lock, moves the session folder into `<root>/.ymir/local/trash/<id>`,
 /// and removes its index row.
@@ -307,11 +310,18 @@ pub fn serve_worktree_create(
     if (!valid_branch_name(params.branch)) {
         return host.reply_error(h, ref, id, .invalid_params, "branch: invalid Git branch name");
     }
-    const from_id = if (params.project) |proj_id| host.project_of_id(h, proj_id) else null;
-    const project_index = known orelse from_id orelse {
+    const base_ref: ?[]const u8 = if (params.base_ref) |raw_ref|
+        if (raw_ref.len > 0) raw_ref else null
+    else
+        null;
+    if (base_ref) |br| {
+        if (!valid_base_ref(br)) {
+            return host.reply_error(h, ref, id, .invalid_params, "base_ref: invalid Git ref");
+        }
+    }
+    const root = resolve_project_root(h, params.project, known) orelse {
         return host.reply_error(h, ref, id, .not_found, "no such project");
     };
-    const root = h.projects.items[project_index].root;
 
     const list_out = run_git(arena, h.io, root, &.{ "worktree", "list", "--porcelain" }) catch {
         return host.reply_error(h, ref, id, .internal, "git worktree list failed");
@@ -334,8 +344,35 @@ pub fn serve_worktree_create(
         return host.reply_error(h, ref, id, .internal, "git rev-parse failed");
     };
     const created_branch = !check_branch.ok;
+    if (created_branch) {
+        if (base_ref) |br| {
+            const commit_ref = std.fmt.allocPrint(arena, "{s}^{{commit}}", .{br}) catch {
+                return host.reply_error(h, ref, id, .internal, "out of memory");
+            };
+            const check_base = run_git(
+                arena,
+                h.io,
+                root,
+                &.{ "rev-parse", "--verify", "-q", commit_ref },
+            ) catch {
+                return host.reply_error(h, ref, id, .internal, "git rev-parse failed");
+            };
+            if (!check_base.ok) {
+                return host.reply_error(h, ref, id, .not_found, "base_ref: unknown Git ref");
+            }
+        }
+    }
     const add_out = if (check_branch.ok)
         run_git(arena, h.io, root, &.{ "worktree", "add", wt_path, params.branch }) catch {
+            return host.reply_error(h, ref, id, .internal, "git worktree add failed");
+        }
+    else if (base_ref) |br|
+        run_git(
+            arena,
+            h.io,
+            root,
+            &.{ "worktree", "add", "-b", params.branch, wt_path, br },
+        ) catch {
             return host.reply_error(h, ref, id, .internal, "git worktree add failed");
         }
     else
@@ -343,15 +380,8 @@ pub fn serve_worktree_create(
             return host.reply_error(h, ref, id, .internal, "git worktree add failed");
         };
     if (!add_out.ok) {
-        const raw_msg = if (add_out.stderr.len > 0) add_out.stderr else add_out.stdout;
-        const msg = std.mem.trim(u8, raw_msg, " \t\r\n");
-        return host.reply_error(
-            h,
-            ref,
-            id,
-            .conflict,
-            if (msg.len > 0) msg else "git worktree add failed",
-        );
+        const msg = git_error_text(add_out, "git worktree add failed");
+        return host.reply_error(h, ref, id, .conflict, msg);
     }
 
     reply_json(protocol.XWorktreeCreateResult, h, ref, id, .{
@@ -359,6 +389,533 @@ pub fn serve_worktree_create(
         .branch = params.branch,
         .created_branch = created_branch,
     });
+}
+
+/// `x-ymir/worktree/list`: lists the repository's Git worktrees with dirty and ahead/behind counts.
+pub fn serve_worktree_list(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    known: ?u32,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorktreeListParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "invalid worktree/list params");
+    };
+    const root = resolve_project_root(h, params.project, known) orelse {
+        return host.reply_error(h, ref, id, .not_found, "no such project");
+    };
+    const list_out = run_git(arena, h.io, root, &.{ "worktree", "list", "--porcelain" }) catch {
+        return host.reply_error(h, ref, id, .internal, "git worktree list failed");
+    };
+    if (!list_out.ok) {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    }
+    const parsed = parse_worktree_porcelain(arena, list_out.stdout) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    var main_branch: []const u8 = "";
+    for (parsed) |entry| {
+        if (entry.is_main and !entry.detached) {
+            main_branch = entry.branch;
+            break;
+        }
+    }
+    var entries: std.ArrayList(protocol.XWorktreeEntry) = .empty;
+    for (parsed) |wt| {
+        if (wt.bare) continue;
+        var st: WorktreeStatus = .{};
+        if (dir_exists(h.io, wt.path)) {
+            const st_out = run_git(
+                arena,
+                h.io,
+                wt.path,
+                &.{ "status", "--porcelain=v2", "--branch" },
+            ) catch null;
+            if (st_out) |out| {
+                if (out.ok) st = parse_status_porcelain_v2(out.stdout);
+            }
+            if (!st.has_ab and !wt.is_main and main_branch.len > 0) {
+                const range = std.fmt.allocPrint(arena, "{s}...HEAD", .{main_branch}) catch null;
+                if (range) |rev_range| {
+                    const ab_out = run_git(
+                        arena,
+                        h.io,
+                        wt.path,
+                        &.{ "rev-list", "--left-right", "--count", rev_range },
+                    ) catch null;
+                    if (ab_out) |out| {
+                        if (out.ok) {
+                            if (parse_left_right_count(out.stdout)) |counts| {
+                                st.behind = counts.behind;
+                                st.ahead = counts.ahead;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        entries.append(arena, .{
+            .path = wt.path,
+            .branch = wt.branch,
+            .head = wt.head,
+            .is_main = wt.is_main,
+            .dirty = st.dirty,
+            .ahead = st.ahead,
+            .behind = st.behind,
+            .detached = wt.detached,
+        }) catch {
+            return host.reply_error(h, ref, id, .internal, "out of memory");
+        };
+    }
+    reply_json(protocol.XWorktreeListResult, h, ref, id, .{
+        .worktrees = entries.items,
+    });
+}
+
+/// `x-ymir/worktree/branches`: lists bounded local and remote branches for base-ref picking.
+pub fn serve_worktree_branches(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    known: ?u32,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorktreeBranchesParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "invalid worktree/branches params");
+    };
+    const root = resolve_project_root(h, params.project, known) orelse {
+        return host.reply_error(h, ref, id, .not_found, "no such project");
+    };
+    const repo_check = run_git(arena, h.io, root, &.{ "rev-parse", "--git-dir" }) catch {
+        return host.reply_error(h, ref, id, .internal, "git rev-parse failed");
+    };
+    if (!repo_check.ok) {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    }
+    const sym_out = run_git(arena, h.io, root, &.{ "symbolic-ref", "--short", "HEAD" }) catch null;
+    const current: []const u8 = if (sym_out) |out|
+        if (out.ok) std.mem.trim(u8, out.stdout, " \t\r\n") else ""
+    else
+        "";
+    const refs_out = run_git(arena, h.io, root, &.{
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--count=256",
+        "--format=%(refname)%09%(refname:short)%09%(HEAD)",
+        "refs/heads",
+        "refs/remotes",
+    }) catch {
+        return host.reply_error(h, ref, id, .internal, "git for-each-ref failed");
+    };
+    if (!refs_out.ok) {
+        const msg = git_error_text(refs_out, "git for-each-ref failed");
+        return host.reply_error(h, ref, id, .internal, msg);
+    }
+    const branches = parse_branches_output(arena, refs_out.stdout) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    reply_json(protocol.XWorktreeBranchesResult, h, ref, id, .{
+        .current = current,
+        .branches = branches,
+    });
+}
+
+/// `x-ymir/worktree/remove`: removes a non-main worktree, refusing dirty trees unless `force`.
+pub fn serve_worktree_remove(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    known: ?u32,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorktreeRemoveParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "expected worktree path");
+    };
+    if (params.path.len == 0 or params.path.len > WORKTREE_PATH_BYTES_MAX) {
+        return host.reply_error(h, ref, id, .invalid_params, "path: invalid worktree path");
+    }
+    const root = resolve_project_root(h, params.project, known) orelse {
+        return host.reply_error(h, ref, id, .not_found, "no such project");
+    };
+    const list_out = run_git(arena, h.io, root, &.{ "worktree", "list", "--porcelain" }) catch {
+        return host.reply_error(h, ref, id, .internal, "git worktree list failed");
+    };
+    if (!list_out.ok) {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    }
+    const parsed = parse_worktree_porcelain(arena, list_out.stdout) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    const main_top = first_worktree_path(list_out.stdout) orelse {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    };
+    var matched: ?ParsedWorktree = null;
+    for (parsed) |entry| {
+        if (same_worktree_path(arena, h.io, entry.path, params.path)) {
+            matched = entry;
+            break;
+        }
+    }
+    const target_wt = matched orelse {
+        return host.reply_error(h, ref, id, .not_found, "Worktree not found");
+    };
+    if (target_wt.is_main) {
+        return host.reply_error(h, ref, id, .invalid_params, "Cannot remove the main worktree");
+    }
+    if (!params.force and dir_exists(h.io, target_wt.path)) {
+        const st_out = run_git(arena, h.io, target_wt.path, &.{ "status", "--porcelain" }) catch {
+            return host.reply_error(h, ref, id, .internal, "git status failed");
+        };
+        if (st_out.ok and std.mem.trim(u8, st_out.stdout, " \t\r\n").len > 0) {
+            return host.reply_error(
+                h,
+                ref,
+                id,
+                .conflict,
+                "Worktree has uncommitted changes; pass force to remove",
+            );
+        }
+    }
+    const rm_out = if (params.force)
+        run_git(
+            arena,
+            h.io,
+            main_top,
+            &.{ "worktree", "remove", "--force", target_wt.path },
+        ) catch {
+            return host.reply_error(h, ref, id, .internal, "git worktree remove failed");
+        }
+    else
+        run_git(arena, h.io, main_top, &.{ "worktree", "remove", target_wt.path }) catch {
+            return host.reply_error(h, ref, id, .internal, "git worktree remove failed");
+        };
+    if (!rm_out.ok) {
+        const msg = git_error_text(rm_out, "git worktree remove failed");
+        return host.reply_error(h, ref, id, .conflict, msg);
+    }
+    reply_json(protocol.XWorktreeRemoveResult, h, ref, id, .{
+        .removed = true,
+        .path = target_wt.path,
+    });
+}
+
+/// `x-ymir/worktree/merge`: merges a worktree branch into the target or main branch with
+/// dirty-tree guardrails and optional `remove_after` worktree cleanup.
+pub fn serve_worktree_merge(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    known: ?u32,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.XWorktreeMergeParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "expected branch");
+    };
+    if (!valid_branch_name(params.branch)) {
+        return host.reply_error(h, ref, id, .invalid_params, "branch: invalid Git branch name");
+    }
+    const explicit_target: ?[]const u8 = if (params.target) |t|
+        if (t.len > 0) t else null
+    else
+        null;
+    if (explicit_target) |t| {
+        if (!valid_branch_name(t)) {
+            return host.reply_error(h, ref, id, .invalid_params, "target: invalid Git branch name");
+        }
+    }
+    const root = resolve_project_root(h, params.project, known) orelse {
+        return host.reply_error(h, ref, id, .not_found, "no such project");
+    };
+    const list_out = run_git(arena, h.io, root, &.{ "worktree", "list", "--porcelain" }) catch {
+        return host.reply_error(h, ref, id, .internal, "git worktree list failed");
+    };
+    if (!list_out.ok) {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    }
+    const parsed = parse_worktree_porcelain(arena, list_out.stdout) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    var main_entry: ?ParsedWorktree = null;
+    for (parsed) |entry| {
+        if (entry.is_main and !entry.bare) {
+            main_entry = entry;
+            break;
+        }
+    }
+    const main_wt = main_entry orelse {
+        return host.reply_error(h, ref, id, .unsupported, "Not a git repository");
+    };
+    const target_branch = explicit_target orelse main_wt.branch;
+    if (target_branch.len == 0) {
+        return host.reply_error(
+            h,
+            ref,
+            id,
+            .conflict,
+            "Main worktree is detached; specify target branch",
+        );
+    }
+    if (std.mem.eql(u8, params.branch, target_branch)) {
+        return host.reply_error(
+            h,
+            ref,
+            id,
+            .invalid_params,
+            "Cannot merge a branch into itself",
+        );
+    }
+    const src_ref = std.fmt.allocPrint(arena, "refs/heads/{s}", .{params.branch}) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    const check_src = run_git(
+        arena,
+        h.io,
+        main_wt.path,
+        &.{ "rev-parse", "--verify", "-q", src_ref },
+    ) catch {
+        return host.reply_error(h, ref, id, .internal, "git rev-parse failed");
+    };
+    if (!check_src.ok) {
+        return host.reply_error(h, ref, id, .not_found, "Source branch not found");
+    }
+    var src_wt: ?ParsedWorktree = null;
+    for (parsed) |entry| {
+        if (entry.is_main or entry.bare) continue;
+        if (params.path) |p| {
+            if (p.len > 0 and same_worktree_path(arena, h.io, entry.path, p)) {
+                src_wt = entry;
+                break;
+            }
+        } else if (std.mem.eql(u8, entry.branch, params.branch)) {
+            src_wt = entry;
+            break;
+        }
+    }
+    if (is_worktree_dirty(arena, h.io, main_wt.path)) {
+        return host.reply_error(
+            h,
+            ref,
+            id,
+            .conflict,
+            "Target worktree has uncommitted changes; commit or stash first",
+        );
+    }
+    if (src_wt) |wt| {
+        if (dir_exists(h.io, wt.path) and is_worktree_dirty(arena, h.io, wt.path)) {
+            return host.reply_error(
+                h,
+                ref,
+                id,
+                .conflict,
+                "Source worktree has uncommitted changes; commit or stash first",
+            );
+        }
+    }
+    if (!std.mem.eql(u8, main_wt.branch, target_branch)) {
+        const co_out = run_git(arena, h.io, main_wt.path, &.{ "checkout", target_branch }) catch {
+            return host.reply_error(h, ref, id, .internal, "git checkout failed");
+        };
+        if (!co_out.ok) {
+            const msg = git_error_text(co_out, "git checkout failed");
+            return host.reply_error(h, ref, id, .conflict, msg);
+        }
+    }
+    const merge_out = run_git(
+        arena,
+        h.io,
+        main_wt.path,
+        &.{ "merge", "--no-edit", params.branch },
+    ) catch {
+        return host.reply_error(h, ref, id, .internal, "git merge failed");
+    };
+    if (!merge_out.ok) {
+        _ = run_git(arena, h.io, main_wt.path, &.{ "merge", "--abort" }) catch null;
+        const msg = git_error_text(merge_out, "git merge failed");
+        return host.reply_error(h, ref, id, .conflict, msg);
+    }
+    var removed = false;
+    if (params.remove_after) {
+        if (src_wt) |wt| {
+            const rm_out = run_git(
+                arena,
+                h.io,
+                main_wt.path,
+                &.{ "worktree", "remove", wt.path },
+            ) catch null;
+            if (rm_out) |out| {
+                if (out.ok) removed = true;
+            }
+        }
+    }
+    reply_json(protocol.XWorktreeMergeResult, h, ref, id, .{
+        .merged = true,
+        .branch = params.branch,
+        .target = target_branch,
+        .removed = removed,
+    });
+}
+
+fn resolve_project_root(h: *Host, project_id: ?[]const u8, known: ?u32) ?[]const u8 {
+    const from_id = if (project_id) |pid| host.project_of_id(h, pid) else null;
+    const project_index = known orelse from_id orelse return null;
+    return h.projects.items[project_index].root;
+}
+
+fn is_worktree_dirty(arena: std.mem.Allocator, io: std.Io, wt_path: []const u8) bool {
+    const st_out = run_git(arena, io, wt_path, &.{ "status", "--porcelain" }) catch return false;
+    return st_out.ok and std.mem.trim(u8, st_out.stdout, " \t\r\n").len > 0;
+}
+
+fn git_error_text(out: GitOut, fallback: []const u8) []const u8 {
+    const raw_msg = if (out.stderr.len > 0) out.stderr else out.stdout;
+    const msg = std.mem.trim(u8, raw_msg, " \t\r\n");
+    return if (msg.len > 0) msg else fallback;
+}
+
+fn same_worktree_path(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    a: []const u8,
+    b: []const u8,
+) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const real_a = paths.real_path(arena, io, a) catch return false;
+    const real_b = paths.real_path(arena, io, b) catch return false;
+    return std.mem.eql(u8, real_a, real_b);
+}
+
+const PorcelainFlag = enum { detached, bare };
+const ParsedWorktree = struct {
+    path: []const u8,
+    head: []const u8 = "",
+    branch: []const u8 = "",
+    is_main: bool = false,
+    detached: bool = false,
+    bare: bool = false,
+};
+fn parse_worktree_porcelain(
+    arena: std.mem.Allocator,
+    porcelain: []const u8,
+) error{OutOfMemory}![]ParsedWorktree {
+    var list: std.ArrayList(ParsedWorktree) = .empty;
+    var cur: ?ParsedWorktree = null;
+    var lines = std.mem.splitScalar(u8, porcelain, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) {
+            if (cur) |entry| {
+                if (list.items.len < WORKTREE_LIST_MAX) try list.append(arena, entry);
+                cur = null;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "worktree ")) {
+            if (cur) |entry| {
+                if (list.items.len < WORKTREE_LIST_MAX) try list.append(arena, entry);
+            }
+            cur = .{
+                .path = line["worktree ".len..],
+                .is_main = list.items.len == 0,
+            };
+        } else if (cur) |*entry| {
+            if (std.mem.startsWith(u8, line, "HEAD ")) {
+                entry.head = line["HEAD ".len..];
+            } else if (std.mem.startsWith(u8, line, "branch ")) {
+                const raw_ref = line["branch ".len..];
+                const prefix = "refs/heads/";
+                entry.branch = if (std.mem.startsWith(u8, raw_ref, prefix))
+                    raw_ref[prefix.len..]
+                else
+                    raw_ref;
+                entry.detached = false;
+            } else if (std.meta.stringToEnum(PorcelainFlag, line)) |flag| {
+                switch (flag) {
+                    .detached => entry.detached = true,
+                    .bare => entry.bare = true,
+                }
+            }
+        }
+    }
+    if (cur) |entry| {
+        if (list.items.len < WORKTREE_LIST_MAX) try list.append(arena, entry);
+    }
+    return list.items;
+}
+
+const WorktreeStatus = struct {
+    dirty: bool = false,
+    ahead: i64 = 0,
+    behind: i64 = 0,
+    has_ab: bool = false,
+};
+
+fn parse_status_porcelain_v2(text: []const u8) WorktreeStatus {
+    var result: WorktreeStatus = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "# branch.ab ")) {
+            var it = std.mem.splitScalar(u8, line["# branch.ab ".len..], ' ');
+            const ahead_s = it.next() orelse continue;
+            const behind_s = it.next() orelse continue;
+            const ahead_trim = std.mem.trimStart(u8, ahead_s, "+");
+            const behind_trim = std.mem.trimStart(u8, behind_s, "-");
+            const a = std.fmt.parseInt(i64, ahead_trim, 10) catch continue;
+            const b = std.fmt.parseInt(i64, behind_trim, 10) catch continue;
+            result.ahead = @max(0, a);
+            result.behind = @max(0, b);
+            result.has_ab = true;
+            continue;
+        }
+        if (line[0] == '#') continue;
+        result.dirty = true;
+    }
+    return result;
+}
+
+fn parse_left_right_count(text: []const u8) ?struct { behind: i64, ahead: i64 } {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const sep = std.mem.findAny(u8, trimmed, "\t ") orelse return null;
+    const left = std.mem.trim(u8, trimmed[0..sep], " \t");
+    const right = std.mem.trim(u8, trimmed[sep + 1 ..], " \t");
+    const behind = std.fmt.parseInt(i64, left, 10) catch return null;
+    const ahead = std.fmt.parseInt(i64, right, 10) catch return null;
+    return .{ .behind = @max(0, behind), .ahead = @max(0, ahead) };
+}
+
+fn parse_branches_output(
+    arena: std.mem.Allocator,
+    output: []const u8,
+) error{OutOfMemory}![]protocol.XWorktreeBranchEntry {
+    var list: std.ArrayList(protocol.XWorktreeBranchEntry) = .empty;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw| {
+        if (list.items.len >= WORKTREE_BRANCHES_MAX) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        var parts = std.mem.splitScalar(u8, line, '\t');
+        const full_ref = parts.next() orelse continue;
+        const short_name = parts.next() orelse continue;
+        const head_mark = parts.next() orelse "";
+        if (short_name.len == 0) continue;
+        if (std.mem.endsWith(u8, full_ref, "/HEAD")) continue;
+        const is_remote = std.mem.startsWith(u8, full_ref, "refs/remotes/");
+        const trimmed_mark = std.mem.trim(u8, head_mark, " ");
+        const is_current = trimmed_mark.len == 1 and trimmed_mark[0] == '*';
+        try list.append(arena, .{
+            .name = short_name,
+            .remote = is_remote,
+            .current = is_current,
+        });
+    }
+    return list.items;
 }
 
 /// Computes the sibling worktree path for `branch`: `<parent(main_top)>/<base(main_top)>-<branch>`,
@@ -395,6 +952,22 @@ pub fn valid_branch_name(branch: []const u8) bool {
     return true;
 }
 
+/// Validates an optional `base_ref` for worktree creation: rejects leading `-`, control
+/// characters, NUL, whitespace, and unsafe ref patterns.
+pub fn valid_base_ref(base_ref: []const u8) bool {
+    if (base_ref.len == 0 or base_ref.len > WORKTREE_REF_MAX) return false;
+    if (base_ref[0] == '-' or base_ref[0] == '/' or base_ref[0] == '.') return false;
+    if (base_ref[base_ref.len - 1] == '/' or base_ref[base_ref.len - 1] == '.') return false;
+    if (std.mem.find(u8, base_ref, "..") != null) return false;
+    if (std.mem.find(u8, base_ref, "//") != null) return false;
+    if (std.mem.find(u8, base_ref, "@{") != null) return false;
+    if (std.mem.endsWith(u8, base_ref, ".lock")) return false;
+    for (base_ref) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
+        if (std.mem.findScalar(u8, ":?*[\\", ch) != null) return false;
+    }
+    return true;
+}
 fn valid_session_id(session_id: []const u8) bool {
     if (session_id.len == 0 or session_id.len > host.SESSION_ID_MAX) return false;
     if (std.mem.eql(u8, session_id, ".") or std.mem.eql(u8, session_id, "..")) return false;
@@ -873,4 +1446,77 @@ test "gui_ops: cleanup_storage reclaims SQLite WAL and freelist space with accur
     try testing.expectEqual(@as(u32, 2), cleanup.vacuumed);
     try testing.expect(cleanup.reclaimed_bytes > 0);
     try testing.expectEqual(expected_reclaimed, cleanup.reclaimed_bytes);
+}
+
+test "gui_ops: valid_base_ref and worktree porcelain/status/branch parsers" {
+    try testing.expect(valid_base_ref("main"));
+    try testing.expect(valid_base_ref("origin/main"));
+    try testing.expect(valid_base_ref("HEAD~1"));
+    try testing.expect(valid_base_ref("release/1.0"));
+    try testing.expect(!valid_base_ref(""));
+    try testing.expect(!valid_base_ref("-b"));
+    try testing.expect(!valid_base_ref("--orphan"));
+    try testing.expect(!valid_base_ref("main\x00evil"));
+    try testing.expect(!valid_base_ref("main\nother"));
+    try testing.expect(!valid_base_ref("main\tbad"));
+    try testing.expect(!valid_base_ref("a..b"));
+    try testing.expect(!valid_base_ref("HEAD@{0}"));
+    try testing.expect(!valid_base_ref("ref.lock"));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const porcelain =
+        "worktree /repo\n" ++
+        "HEAD aaaaaaa\n" ++
+        "branch refs/heads/main\n" ++
+        "\n" ++
+        "worktree /repo-feat\n" ++
+        "HEAD bbbbbbb\n" ++
+        "branch refs/heads/feat/one\n" ++
+        "\n" ++
+        "worktree /repo-det\n" ++
+        "HEAD ccccccc\n" ++
+        "detached\n";
+    const wts = try parse_worktree_porcelain(arena, porcelain);
+    try testing.expectEqual(@as(usize, 3), wts.len);
+    try testing.expect(wts[0].is_main);
+    try testing.expectEqualStrings("main", wts[0].branch);
+    try testing.expect(!wts[1].is_main);
+    try testing.expectEqualStrings("feat/one", wts[1].branch);
+    try testing.expect(wts[2].detached);
+    try testing.expectEqualStrings("", wts[2].branch);
+
+    const st_clean = parse_status_porcelain_v2(
+        "# branch.oid abc\n# branch.head feat\n# branch.ab +3 -2\n",
+    );
+    try testing.expect(!st_clean.dirty);
+    try testing.expect(st_clean.has_ab);
+    try testing.expectEqual(@as(i64, 3), st_clean.ahead);
+    try testing.expectEqual(@as(i64, 2), st_clean.behind);
+
+    const st_dirty = parse_status_porcelain_v2(
+        "# branch.head feat\n? untracked.txt\n",
+    );
+    try testing.expect(st_dirty.dirty);
+    try testing.expect(!st_dirty.has_ab);
+
+    const lr = parse_left_right_count("4\t7\n").?;
+    try testing.expectEqual(@as(i64, 4), lr.behind);
+    try testing.expectEqual(@as(i64, 7), lr.ahead);
+
+    const branches_raw =
+        "refs/heads/main\tmain\t*\n" ++
+        "refs/heads/feat/a\tfeat/a\t \n" ++
+        "refs/remotes/origin/HEAD\torigin/HEAD\t \n" ++
+        "refs/remotes/origin/main\torigin/main\t \n";
+    const branches = try parse_branches_output(arena, branches_raw);
+    try testing.expectEqual(@as(usize, 3), branches.len);
+    try testing.expectEqualStrings("main", branches[0].name);
+    try testing.expect(branches[0].current and !branches[0].remote);
+    try testing.expectEqualStrings("feat/a", branches[1].name);
+    try testing.expect(!branches[1].current and !branches[1].remote);
+    try testing.expectEqualStrings("origin/main", branches[2].name);
+    try testing.expect(branches[2].remote and !branches[2].current);
 }

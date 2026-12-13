@@ -131,6 +131,8 @@ pub const Intent = union(enum) {
     /// Start worktree on the start view: create a git worktree via `x-ymir/worktree/create` and
     /// open a new chat session in it (lesson 128).
     start_worktree,
+    /// Open an existing project worktree listed on the start view.
+    open_worktree: u32,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
     /// Send `direct_prompt` as a turn (`turn/start`) without touching the composer draft.
@@ -5880,6 +5882,7 @@ pub const App = struct {
                 },
                 .start_chat => app.ask(.start_chat),
                 .start_worktree => app.ask(.start_worktree),
+                .open_worktree => |index| app.ask(.{ .open_worktree = index }),
                 .setup_provider => {
                     app.show_settings_window(ctx, .providers);
                     ctx.refresh(@src());

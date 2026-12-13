@@ -55,8 +55,11 @@ pub const AsyncKind = enum(u8) {
     request_respond,
     turn_interrupt,
     subagents_cancel,
+    worktree_list,
+    worktree_branches,
+    worktree_remove,
+    worktree_merge,
 };
-
 pub const AsyncMeta = struct {
     tag: []const u8 = "",
     aux: []const u8 = "",

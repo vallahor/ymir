@@ -433,3 +433,71 @@ test "App.create allocates and destroys cleanly without leaks" {
     try testing.expectEqualStrings("/tmp/ymir", app.project_root());
     try testing.expectEqual(app_file.Pane.sidebar, app.focus);
 }
+
+test "start view: worktree base branch picker defaults to current and submits base_ref" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+
+    try screen.t.click_tag(ctx, "start_worktree");
+    try screen.settle();
+    try testing.expect(screen.app.start_worktree.take_branches_refresh());
+
+    screen.app.start_worktree.set_branches("main", &.{
+        .{ .name = "main", .current = true, .remote = false },
+        .{ .name = "origin/main", .current = false, .remote = true },
+        .{ .name = "release/1.0", .current = false, .remote = false },
+    });
+    try testing.expectEqualStrings("main", screen.app.start_worktree.base_ref());
+    try screen.settle();
+    try testing.expect(ctx.find_tag("worktree_base_ref") != null);
+    try testing.expect(ctx.find_tag("worktree_base_pick") != null);
+
+    try screen.t.click_tag(ctx, "worktree_base_pick");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("worktree_base_list") != null);
+    try screen.t.click_tag(ctx, "worktree_base_opt_1");
+    try screen.settle();
+    try testing.expectEqualStrings("origin/main", screen.app.start_worktree.effective_base_ref().?);
+    try testing.expect(ctx.find_tag("worktree_base_list") == null);
+
+    try screen.t.click_tag(ctx, "worktree_branch");
+    try screen.t.write_text("feat/wt-base");
+    try screen.settle();
+    try screen.t.click_tag(ctx, "worktree_create");
+    try screen.settle();
+    try testing.expectEqual(Intent.start_worktree, screen.app.take_intent());
+    try testing.expectEqualStrings("feat/wt-base", screen.app.start_worktree.branch());
+    try testing.expectEqualStrings("origin/main", screen.app.start_worktree.effective_base_ref().?);
+}
+
+test "start view: existing project worktrees exclude main and emit open_worktree intent" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+
+    screen.app.start_worktree.set_worktrees(&.{
+        .{ .path = "/repo", .branch = "main", .is_main = true },
+        .{
+            .path = "/repo-feat-a",
+            .branch = "feat/a",
+            .is_main = false,
+            .dirty = true,
+            .ahead = 2,
+            .behind = 1,
+        },
+        .{ .path = "/repo-feat-b", .branch = "feat/b", .is_main = false },
+    });
+    try testing.expectEqual(@as(usize, 2), screen.app.start_worktree.worktree_items().len);
+    try screen.settle();
+    try testing.expect(ctx.find_tag("start_worktrees") != null);
+    try testing.expect(screen.has("feat/a"));
+    try testing.expect(screen.has("dirty · ↑2 ↓1"));
+    try testing.expect(screen.has("feat/b"));
+
+    try screen.t.click_tag(ctx, "start_worktree_open_0");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .open_worktree = 0 }, screen.app.take_intent());
+}

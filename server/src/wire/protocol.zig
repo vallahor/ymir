@@ -2540,6 +2540,7 @@ pub const XSubagentCleanupResult = struct {
 
 pub const XWorktreeCreateParams = struct {
     branch: []const u8,
+    base_ref: ?[]const u8 = null,
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
 };
@@ -2549,6 +2550,82 @@ pub const XWorktreeCreateResult = struct {
     branch: []const u8,
     created_branch: bool = false,
     pub const omit_empty = .{"created_branch"};
+};
+
+pub const XWorktreeListParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeEntry = struct {
+    path: []const u8,
+    branch: []const u8 = "",
+    head: []const u8 = "",
+    is_main: bool = false,
+    dirty: bool = false,
+    ahead: i64 = 0,
+    behind: i64 = 0,
+    detached: bool = false,
+    pub const omit_empty = .{
+        "branch",
+        "head",
+        "is_main",
+        "dirty",
+        "ahead",
+        "behind",
+        "detached",
+    };
+};
+
+pub const XWorktreeListResult = struct {
+    worktrees: []const XWorktreeEntry = &.{},
+};
+
+pub const XWorktreeBranchesParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeBranchEntry = struct {
+    name: []const u8,
+    remote: bool = false,
+    current: bool = false,
+    pub const omit_empty = .{ "remote", "current" };
+};
+
+pub const XWorktreeBranchesResult = struct {
+    current: []const u8 = "",
+    branches: []const XWorktreeBranchEntry = &.{},
+    pub const omit_empty = .{"current"};
+};
+
+pub const XWorktreeRemoveParams = struct {
+    path: []const u8,
+    force: bool = false,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeRemoveResult = struct {
+    removed: bool = false,
+    path: []const u8,
+};
+
+pub const XWorktreeMergeParams = struct {
+    branch: []const u8,
+    target: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    remove_after: bool = false,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeMergeResult = struct {
+    merged: bool = false,
+    branch: []const u8,
+    target: []const u8,
+    removed: bool = false,
+    pub const omit_empty = .{"removed"};
 };
 
 pub const PtyOpenParams = struct {
@@ -2693,6 +2770,10 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/subagents/cleanup", XSubagentCleanupParams, XSubagentCleanupResult),
     types("x-ymir/subagents/limits", XSubagentLimitsParams, Empty),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
+    types("x-ymir/worktree/list", XWorktreeListParams, XWorktreeListResult),
+    types("x-ymir/worktree/branches", XWorktreeBranchesParams, XWorktreeBranchesResult),
+    types("x-ymir/worktree/remove", XWorktreeRemoveParams, XWorktreeRemoveResult),
+    types("x-ymir/worktree/merge", XWorktreeMergeParams, XWorktreeMergeResult),
 };
 
 comptime {

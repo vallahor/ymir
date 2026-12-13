@@ -194,7 +194,11 @@ later `initialize` replies.
 | `x-ymir/host/shutdown` | admin | host | `{close_clients?}` | `{ok}` (stops the host cleanly; when `close_clients` is true, sends `x-ymir/host/closing` to other connected clients first) |
 | `x-ymir/subagents/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
 | `x-ymir/subagents/limits` | admin | host | `global`, `session`, `missing` | `{}` |
-| `x-ymir/worktree/create` | admin | host | `branch`, `project` or `root` | `{path, branch, created_branch}` |
+| `x-ymir/worktree/create` | admin | host | `branch`, `base_ref?`, `project` or `root` | `{path, branch, created_branch}` |
+| `x-ymir/worktree/list` | view | host | `project` or `root` | `{worktrees}` |
+| `x-ymir/worktree/branches` | view | host | `project` or `root` | `{current, branches}` |
+| `x-ymir/worktree/remove` | admin | host | `path`, `force?`, `project` or `root` | `{removed, path}` |
+| `x-ymir/worktree/merge` | admin | host | `branch`, `target?`, `path?`, `remove_after?`, `project` or `root` | `{merged, branch, target, removed}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
 | `x-ymir/pty/resize` | drive | unsupported | `session`, `pty`, `cols`, `rows` | `{}` |
@@ -306,9 +310,16 @@ Notes on the served methods:
 - `x-ymir/subagents/limits` sets the runs at once of Settings > Workers (`global`: every tree, `session`: one main
   session's tree; 1 to 64) in every open project and in each project that opens later. With `missing: true` it
   writes only to projects that have no limits yet.
-- `x-ymir/worktree/create` creates a sibling Git worktree for `branch` in a trusted project (`{path, branch,
-  created_branch}`).
-- `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`. A `title`
+- `x-ymir/worktree/create` creates a sibling Git worktree for `branch` (optionally starting from
+  `base_ref` instead of `HEAD`) in a trusted project (`{path, branch, created_branch}`).
+- `x-ymir/worktree/list` returns the repository's Git worktrees with `path`, `branch`, `head`,
+  `is_main`, `dirty`, `ahead`, `behind`, and `detached`.
+- `x-ymir/worktree/branches` returns bounded local and remote branches (`{current, branches}`) for
+  base-branch selection.
+- `x-ymir/worktree/remove` removes a non-main worktree (`git worktree remove`), refusing dirty
+  worktrees unless `force` is true and refusing to remove the main worktree.
+- `x-ymir/worktree/merge` merges a worktree branch into `target` (or the main worktree's branch)
+  with dirty-tree guardrails and optional `remove_after` cleanup.
   that is not empty is applied as for `session/create`; without one the fork keeps its parent's title.
 - The `x-ymir/backlog/*` methods serve the project's backlog in planner.db: the user's questions and the work to
   do, with the user's answers, shared by every session of the project. An item is `{id, kind, text, state, answer,
@@ -481,8 +492,8 @@ and is not stored: a client that misses it gets the state from the next snapshot
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
 `x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/host/shutdown`, `x-ymir/subagents/cleanup` and
-`x-ymir/worktree/create` are not in the schema file. The schema includes `session/export`; the wire id identifies
-the current schema bytes.
+`x-ymir/worktree/create`, `x-ymir/worktree/list`, `x-ymir/worktree/branches`,
+`x-ymir/worktree/remove`, and `x-ymir/worktree/merge` are not in the schema file. The schema includes `session/export`; the wire id identifies
 
 For `session/export` with `target: "stream"`, concatenate `result.text` from replies with
 the request ID in arrival order. The final reply has `more: false`. Use `target: "file"`

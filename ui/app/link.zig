@@ -30,6 +30,7 @@ const SubagentDiff = @import("SubagentDiff.zig");
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
 const toasts_file = @import("toasts.zig");
+const git_panel = @import("git_panel.zig");
 const EndSession = @import("EndSession.zig");
 const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
@@ -464,8 +465,8 @@ fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.side.wheeled = false;
     app.side.pending = null;
     app.draft_mode = null;
+    app.start_worktree.reset_project();
 }
-
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
 /// list stays empty: a host that does not serve `project/sessions` still gets a screen.
 pub fn start_sessions(
@@ -676,6 +677,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .create,
         .start_chat,
         .start_worktree,
+        .open_worktree,
         .submit,
         .send_prompt,
         .compact,
@@ -715,6 +717,7 @@ fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
         .create,
         .start_chat,
         .start_worktree,
+        .open_worktree,
         .more_sessions,
         .refresh_projects,
         => .project,
@@ -740,6 +743,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .create => "Create session",
         .start_chat => "Start session",
         .start_worktree => "Create worktree",
+        .open_worktree => "Open worktree",
         .submit, .send_prompt => "Send message",
         .compact, .compress => "Compact context",
         .held_continue, .continue_command => "Continue session",
@@ -850,6 +854,10 @@ fn method_label(method: wire.Method) []const u8 {
         .@"x-ymir/subagents/cleanup" => "Clean up subagent",
         .@"x-ymir/subagents/limits" => "Sync subagent limits",
         .@"x-ymir/worktree/create" => "Create worktree",
+        .@"x-ymir/worktree/list" => "List worktrees",
+        .@"x-ymir/worktree/branches" => "List branches",
+        .@"x-ymir/worktree/remove" => "Remove worktree",
+        .@"x-ymir/worktree/merge" => "Merge worktree",
         .@"x-ymir/backlog/list" => "Load requests",
     };
 }
@@ -1449,15 +1457,22 @@ fn older_items(
 
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
 pub fn has_pending_work(app: *const App) bool {
+    const has_wt_git_action = if (app.pending_git_action) |a|
+        is_worktree_git_action(a)
+    else
+        false;
     return app.open_details != null or app.plan.read_pending or
         app.grammars.census_wanted or
         app.palette.providers.wanted != null or
         app.settings_window.plugins.wanted != null or
         app.pending_undo != null or
         app.usage_page.wants_call() or
+        app.start_worktree.list_requested or
+        app.start_worktree.branches_requested or
+        app.git.worktrees_refresh_wanted or
+        has_wt_git_action or
         (app.current() != null and app.settings_window.fff.wanted != null);
 }
-
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
@@ -1611,6 +1626,7 @@ fn perform_intent(
         .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
+        .open_worktree => |index| try open_start_worktree(app, client, arena, index),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .send_prompt => try send_prompt(app, client, arena, project),
         .compact => if (app.current()) |id| try compact(client, arena, id),
@@ -1702,6 +1718,7 @@ fn perform_intent(
     try paths_exist(app, client, arena, app.current());
     try read_ask_excerpts(app, client, arena);
     try sync_storage_worktrees(app, client, arena, project);
+    try sync_worktrees(app, client, arena, project);
     try sync_usage_page(app, client, arena, project);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
@@ -1998,9 +2015,10 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
         app.start_worktree.set_error("This server does not support worktree creation.");
         return;
     }
+    const base_ref = app.start_worktree.effective_base_ref();
     const params: wire.XWorktreeCreateParams = switch (project) {
-        .id => |id| .{ .branch = branch, .project = id },
-        .root => |root| .{ .branch = branch, .root = root },
+        .id => |id| .{ .branch = branch, .base_ref = base_ref, .project = id },
+        .root => |root| .{ .branch = branch, .base_ref = base_ref, .root = root },
     };
     const created = client.call(
         arena,
@@ -2022,12 +2040,218 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
         },
     };
     app.start_worktree.close();
+    app.start_worktree.list_requested = true;
     const wt_project: Project = .{ .root = created.path };
     const draft = capture_draft(app);
     try create(app, client, arena, wt_project);
     if (draft.has_any()) try pin_draft_settings(app, client, arena, draft);
 }
 
+fn open_start_worktree(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    index: u32,
+) Error!void {
+    const items = app.start_worktree.worktree_items();
+    if (index >= items.len) return;
+    const path = try arena.dupe(u8, items[index].path());
+    try open_folder_session(app, client, arena, path);
+}
+
+fn is_worktree_git_action(action: git_panel.Action) bool {
+    return switch (action) {
+        .open_worktree, .remove_worktree, .merge_worktree, .refresh_worktrees => true,
+        else => false,
+    };
+}
+
+/// Starts a non-blocking `x-ymir/worktree/list` request for `project`.
+pub fn begin_worktree_list_async(client: *Client, project: Project) Error!bool {
+    if (!client.serves(.@"x-ymir/worktree/list")) return false;
+    const params: wire.XWorktreeListParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |root| .{ .root = root },
+    };
+    client.cancel_async(.worktree_list);
+    _ = client.begin_async(.worktree_list, .@"x-ymir/worktree/list", params, .{}) catch |err|
+        switch (err) {
+            error.Remote, error.Backlog => return false,
+            else => return err,
+        };
+    return true;
+}
+
+/// Starts a non-blocking `x-ymir/worktree/branches` request for `project`.
+pub fn begin_worktree_branches_async(client: *Client, project: Project) Error!bool {
+    if (!client.serves(.@"x-ymir/worktree/branches")) return false;
+    const params: wire.XWorktreeBranchesParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |root| .{ .root = root },
+    };
+    client.cancel_async(.worktree_branches);
+    _ = client.begin_async(
+        .worktree_branches,
+        .@"x-ymir/worktree/branches",
+        params,
+        .{},
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Starts a non-blocking `x-ymir/worktree/remove` request.
+pub fn begin_worktree_remove_async(
+    client: *Client,
+    project: Project,
+    path: []const u8,
+    force: bool,
+) Error!bool {
+    if (!client.serves(.@"x-ymir/worktree/remove")) return false;
+    const params: wire.XWorktreeRemoveParams = switch (project) {
+        .id => |id| .{ .path = path, .force = force, .project = id },
+        .root => |root| .{ .path = path, .force = force, .root = root },
+    };
+    client.cancel_async(.worktree_remove);
+    _ = client.begin_async(
+        .worktree_remove,
+        .@"x-ymir/worktree/remove",
+        params,
+        .{},
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Starts a non-blocking `x-ymir/worktree/merge` request.
+pub fn begin_worktree_merge_async(
+    client: *Client,
+    project: Project,
+    branch: []const u8,
+    target: ?[]const u8,
+    remove_after: bool,
+) Error!bool {
+    if (!client.serves(.@"x-ymir/worktree/merge")) return false;
+    const params: wire.XWorktreeMergeParams = switch (project) {
+        .id => |id| .{
+            .branch = branch,
+            .target = target,
+            .remove_after = remove_after,
+            .project = id,
+        },
+        .root => |root| .{
+            .branch = branch,
+            .target = target,
+            .remove_after = remove_after,
+            .root = root,
+        },
+    };
+    client.cancel_async(.worktree_merge);
+    _ = client.begin_async(
+        .worktree_merge,
+        .@"x-ymir/worktree/merge",
+        params,
+        .{},
+    ) catch |err| switch (err) {
+        error.Remote, error.Backlog => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn sync_worktrees(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const wants_list = app.start_worktree.take_list_refresh() or app.git.take_worktrees_refresh();
+    if (wants_list) {
+        if (!try begin_worktree_list_async(client, project)) {
+            app.start_worktree.list_loaded = true;
+        }
+    }
+    if (app.start_worktree.take_branches_refresh()) {
+        if (!try begin_worktree_branches_async(client, project)) {
+            app.start_worktree.branches_loaded = true;
+        }
+    }
+    const maybe_action = app.pending_git_action;
+    if (maybe_action) |action| {
+        if (!is_worktree_git_action(action)) return;
+        _ = app.take_git_action();
+        switch (action) {
+            .open_worktree => |wt_path| {
+                const duped = try arena.dupe(u8, wt_path);
+                try open_folder_session(app, client, arena, duped);
+            },
+            .refresh_worktrees => {
+                _ = try begin_worktree_list_async(client, project);
+            },
+            .remove_worktree => |req| {
+                const duped = try arena.dupe(u8, req.path);
+                app.git.busy = true;
+                if (!try begin_worktree_remove_async(client, project, duped, req.force)) {
+                    app.git.busy = false;
+                    app.toasts.push_error(
+                        "This server does not support worktree removal.",
+                        app.toasts.live_ms orelse 0,
+                    );
+                }
+            },
+            .merge_worktree => |req| {
+                const duped = try arena.dupe(u8, req.branch);
+                app.git.busy = true;
+                if (!try begin_worktree_merge_async(
+                    client,
+                    project,
+                    duped,
+                    null,
+                    req.remove_after,
+                )) {
+                    app.git.busy = false;
+                    app.toasts.push_error(
+                        "This server does not support worktree merge.",
+                        app.toasts.live_ms orelse 0,
+                    );
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn apply_git_panel_worktrees(
+    app: *App,
+    arena: Allocator,
+    entries: []const wire.XWorktreeEntry,
+) Allocator.Error!void {
+    const count = @min(entries.len, @import("start_view.zig").WORKTREES_MAX);
+    var out = try arena.alloc(git_panel.WorktreeEntry, count);
+    const cur_root = app.project_root();
+    for (entries[0..count], 0..) |wt, i| {
+        const ahead: u32 = if (wt.ahead > 0)
+            @intCast(@min(wt.ahead, std.math.maxInt(u32)))
+        else
+            0;
+        const behind: u32 = if (wt.behind > 0)
+            @intCast(@min(wt.behind, std.math.maxInt(u32)))
+        else
+            0;
+        out[i] = .{
+            .path = wt.path,
+            .branch = wt.branch,
+            .head = wt.head,
+            .is_current = cur_root.len > 0 and std.mem.eql(u8, cur_root, wt.path),
+            .is_main = wt.is_main,
+            .dirty = wt.dirty,
+            .ahead = ahead,
+            .behind = behind,
+            .detached = wt.detached,
+        };
+    }
+    try app.git.set_worktrees(out);
+    if (count > 0) app.git.has_repo = true;
+}
 /// Storage -> Worktrees: reads host worktree summaries and discards requested finished/clean
 /// worktrees via `x-ymir/host/summary` and `x-ymir/subagents/cleanup`.
 /// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
@@ -5427,6 +5651,111 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                     changed = true;
                     break;
                 }
+            },
+            .worktree_list => {
+                const res = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/worktree/list",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => {
+                        app.start_worktree.list_loaded = true;
+                        changed = true;
+                        continue;
+                    },
+                    else => return err,
+                };
+                app.start_worktree.set_worktrees(res.worktrees);
+                try apply_git_panel_worktrees(app, arena, res.worktrees);
+                changed = true;
+            },
+            .worktree_branches => {
+                const res = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/worktree/branches",
+                ) catch |err| switch (err) {
+                    error.Remote, error.Timeout => {
+                        app.start_worktree.branches_loaded = true;
+                        changed = true;
+                        continue;
+                    },
+                    else => return err,
+                };
+                app.start_worktree.set_branches(res.current, res.branches);
+                changed = true;
+            },
+            .worktree_remove => {
+                app.git.busy = false;
+                _ = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/worktree/remove",
+                ) catch |err| switch (err) {
+                    error.Remote => {
+                        const msg = client.last_error.message();
+                        app.toasts.push_error(
+                            if (msg.len > 0) msg else "Could not remove worktree",
+                            app.toasts.live_ms orelse 0,
+                        );
+                        changed = true;
+                        continue;
+                    },
+                    error.Timeout => {
+                        app.toasts.push_error(
+                            "Worktree removal timed out",
+                            app.toasts.live_ms orelse 0,
+                        );
+                        changed = true;
+                        continue;
+                    },
+                    else => return err,
+                };
+                app.toasts.push(
+                    .info,
+                    "Worktree removed",
+                    (app.toasts.live_ms orelse 0) +| toasts_file.UNDO_MS,
+                );
+                _ = try begin_worktree_list_async(client, project);
+                changed = true;
+            },
+            .worktree_merge => {
+                app.git.busy = false;
+                const res = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/worktree/merge",
+                ) catch |err| switch (err) {
+                    error.Remote => {
+                        const msg = client.last_error.message();
+                        app.toasts.push_error(
+                            if (msg.len > 0) msg else "Could not merge worktree",
+                            app.toasts.live_ms orelse 0,
+                        );
+                        changed = true;
+                        continue;
+                    },
+                    error.Timeout => {
+                        app.toasts.push_error(
+                            "Worktree merge timed out",
+                            app.toasts.live_ms orelse 0,
+                        );
+                        changed = true;
+                        continue;
+                    },
+                    else => return err,
+                };
+                const msg = if (res.removed)
+                    "Merged and removed worktree"
+                else
+                    "Merged worktree branch";
+                app.toasts.push(
+                    .info,
+                    msg,
+                    (app.toasts.live_ms orelse 0) +| toasts_file.UNDO_MS,
+                );
+                _ = try begin_worktree_list_async(client, project);
+                changed = true;
             },
         }
     }

@@ -166,6 +166,10 @@ pub const Method = enum {
     @"x-ymir/subagents/cleanup",
     @"x-ymir/subagents/limits",
     @"x-ymir/worktree/create",
+    @"x-ymir/worktree/list",
+    @"x-ymir/worktree/branches",
+    @"x-ymir/worktree/remove",
+    @"x-ymir/worktree/merge",
     @"x-ymir/backlog/list",
     @"x-ymir/usage.summary",
     @"x-ymir/usage.price_override",
@@ -1351,6 +1355,7 @@ pub const XSubagentCleanupResult = struct {
 
 pub const XWorktreeCreateParams = struct {
     branch: []const u8,
+    base_ref: ?[]const u8 = null,
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
 };
@@ -1361,6 +1366,69 @@ pub const XWorktreeCreateResult = struct {
     created_branch: bool = false,
 };
 
+pub const XWorktreeListParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeEntry = struct {
+    path: []const u8,
+    branch: []const u8 = "",
+    head: []const u8 = "",
+    is_main: bool = false,
+    dirty: bool = false,
+    ahead: i64 = 0,
+    behind: i64 = 0,
+    detached: bool = false,
+};
+
+pub const XWorktreeListResult = struct {
+    worktrees: []const XWorktreeEntry = &.{},
+};
+
+pub const XWorktreeBranchesParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeBranchEntry = struct {
+    name: []const u8,
+    remote: bool = false,
+    current: bool = false,
+};
+
+pub const XWorktreeBranchesResult = struct {
+    current: []const u8 = "",
+    branches: []const XWorktreeBranchEntry = &.{},
+};
+
+pub const XWorktreeRemoveParams = struct {
+    path: []const u8,
+    force: bool = false,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeRemoveResult = struct {
+    removed: bool = false,
+    path: []const u8,
+};
+
+pub const XWorktreeMergeParams = struct {
+    branch: []const u8,
+    target: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    remove_after: bool = false,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
+pub const XWorktreeMergeResult = struct {
+    merged: bool = false,
+    branch: []const u8,
+    target: []const u8,
+    removed: bool = false,
+};
 pub const PluginCommandParams = struct {
     session: []const u8,
     plugin: []const u8,
@@ -1685,6 +1753,10 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/subagents/cleanup" => XSubagentCleanupParams,
         .@"x-ymir/subagents/limits" => XSubagentLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
+        .@"x-ymir/worktree/list" => XWorktreeListParams,
+        .@"x-ymir/worktree/branches" => XWorktreeBranchesParams,
+        .@"x-ymir/worktree/remove" => XWorktreeRemoveParams,
+        .@"x-ymir/worktree/merge" => XWorktreeMergeParams,
         .@"x-ymir/usage.summary" => XUsageSummaryParams,
         .@"x-ymir/usage.price_override" => XUsagePriceOverrideParams,
         .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshParams,
@@ -1757,6 +1829,10 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/subagents/cleanup" => XSubagentCleanupResult,
         .@"x-ymir/subagents/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
+        .@"x-ymir/worktree/list" => XWorktreeListResult,
+        .@"x-ymir/worktree/branches" => XWorktreeBranchesResult,
+        .@"x-ymir/worktree/remove" => XWorktreeRemoveResult,
+        .@"x-ymir/worktree/merge" => XWorktreeMergeResult,
         .@"x-ymir/usage.summary" => XUsageSummaryResult,
         .@"x-ymir/usage.price_override" => XUsagePriceOverrideResult,
         .@"x-ymir/usage.price_refresh" => XUsagePriceRefreshResult,
@@ -2635,4 +2711,65 @@ test "wire: optional fields on create, fork, stats, request and event payloads d
         decode,
     );
     try testing.expectEqual(@as(?TreeCost, null), legacy_upd.tree_cost);
+}
+test "wire: worktree lifecycle params and results decode cleanly" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const list = try std.json.parseFromSliceLeaky(
+        XWorktreeListResult,
+        arena,
+        "{\"worktrees\":[" ++
+            "{\"path\":\"/repo\",\"branch\":\"main\",\"head\":\"abc\",\"is_main\":true}," ++
+            "{\"path\":\"/repo-feat\",\"branch\":\"feat\",\"dirty\":true," ++
+            "\"ahead\":2,\"behind\":1}]}",
+        decode,
+    );
+    try testing.expectEqual(@as(usize, 2), list.worktrees.len);
+    try testing.expect(list.worktrees[0].is_main);
+    try testing.expect(!list.worktrees[0].dirty);
+    try testing.expectEqualStrings("feat", list.worktrees[1].branch);
+    try testing.expect(list.worktrees[1].dirty);
+    try testing.expectEqual(@as(i64, 2), list.worktrees[1].ahead);
+    try testing.expectEqual(@as(i64, 1), list.worktrees[1].behind);
+
+    const branches = try std.json.parseFromSliceLeaky(
+        XWorktreeBranchesResult,
+        arena,
+        "{\"current\":\"main\",\"branches\":[{\"name\":\"main\",\"current\":true}," ++
+            "{\"name\":\"origin/main\",\"remote\":true}]}",
+        decode,
+    );
+    try testing.expectEqualStrings("main", branches.current);
+    try testing.expectEqual(@as(usize, 2), branches.branches.len);
+    try testing.expect(branches.branches[0].current);
+    try testing.expect(branches.branches[1].remote);
+
+    const removed = try std.json.parseFromSliceLeaky(
+        XWorktreeRemoveResult,
+        arena,
+        "{\"removed\":true,\"path\":\"/repo-feat\"}",
+        decode,
+    );
+    try testing.expect(removed.removed);
+    try testing.expectEqualStrings("/repo-feat", removed.path);
+
+    const merged = try std.json.parseFromSliceLeaky(
+        XWorktreeMergeResult,
+        arena,
+        "{\"merged\":true,\"branch\":\"feat\",\"target\":\"main\",\"removed\":true}",
+        decode,
+    );
+    try testing.expect(merged.merged);
+    try testing.expect(merged.removed);
+    try testing.expectEqualStrings("main", merged.target);
+
+    const create_params: Params(.@"x-ymir/worktree/create") = .{
+        .branch = "feat/new",
+        .base_ref = "origin/main",
+        .project = "p_1",
+    };
+    try testing.expectEqualStrings("origin/main", create_params.base_ref.?);
 }

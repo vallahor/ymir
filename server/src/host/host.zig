@@ -1329,6 +1329,10 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/subagents/cleanup",
         .@"x-ymir/subagents/limits",
         .@"x-ymir/worktree/create",
+        .@"x-ymir/worktree/list",
+        .@"x-ymir/worktree/branches",
+        .@"x-ymir/worktree/remove",
+        .@"x-ymir/worktree/merge",
         => {
             const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
             return switch (host_index) {
@@ -1342,6 +1346,16 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 .@"x-ymir/subagents/cleanup" => subagents.serve_cleanup(h, ref, id, raw),
                 .@"x-ymir/subagents/limits" => subagents.serve_limits(h, ref, id, raw),
                 .@"x-ymir/worktree/create" => gui_ops.serve_worktree_create(h, ref, id, raw, known),
+                .@"x-ymir/worktree/list" => gui_ops.serve_worktree_list(h, ref, id, raw, known),
+                .@"x-ymir/worktree/branches" => gui_ops.serve_worktree_branches(
+                    h,
+                    ref,
+                    id,
+                    raw,
+                    known,
+                ),
+                .@"x-ymir/worktree/remove" => gui_ops.serve_worktree_remove(h, ref, id, raw, known),
+                .@"x-ymir/worktree/merge" => gui_ops.serve_worktree_merge(h, ref, id, raw, known),
                 else => unreachable,
             };
         },

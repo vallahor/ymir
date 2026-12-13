@@ -391,3 +391,89 @@ test "git_panel: every tab shows loading spinner or EmptyState, never empty text
         }
     }
 }
+
+test "git_panel: Worktrees tab lists entries, badges, open, merge, and dirty force remove" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.panel.set_branch("main", false, 0, 0, true);
+    try h.panel.set_worktrees(&.{
+        .{
+            .path = "/repo",
+            .branch = "main",
+            .head = "aaaaaaa",
+            .is_current = true,
+            .is_main = true,
+        },
+        .{
+            .path = "/repo-feat-clean",
+            .branch = "feat/clean",
+            .head = "bbbbbbb",
+            .ahead = 2,
+            .behind = 1,
+        },
+        .{
+            .path = "/repo-feat-dirty",
+            .branch = "feat/dirty",
+            .head = "ccccccc",
+            .dirty = true,
+        },
+    });
+
+    // Digit '6' switches to the Worktrees tab and requests a refresh.
+    try testing.expect(h.panel.handle_key(.{ .code = .codepoint, .codepoint = '6' }));
+    try testing.expectEqual(git_panel.Tab.worktrees, h.panel.tab);
+    try testing.expect(h.panel.take_worktrees_refresh());
+
+    try h.draw();
+    try testing.expect(h.shows("Worktrees 3"));
+    try testing.expect(h.shows("feat/clean"));
+    try testing.expect(h.shows("↑2 ↓1"));
+    try testing.expect(h.shows("feat/dirty"));
+    try testing.expect(h.shows("dirty"));
+    try testing.expect(h.ctx.find_tag("git_wt_dirty_2") != null);
+    try testing.expect(h.ctx.find_tag("git_wt_ab_1") != null);
+
+    // Open emits open_worktree for the chosen worktree path.
+    try h.click("git_wt_open_1");
+    const open_act = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/repo-feat-clean", open_act.open_worktree);
+
+    // Merge opens confirmation with both Merge and Merge & remove.
+    try h.click("git_wt_merge_1");
+    try testing.expectEqual(git_panel.Confirm.merge_worktree, h.panel.confirm);
+    try testing.expect(h.shows("Merge branch feat/clean into the main branch?"));
+    try h.click("git_confirm_merge_remove");
+    const merge_rm = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("feat/clean", merge_rm.merge_worktree.branch);
+    try testing.expect(merge_rm.merge_worktree.remove_after);
+
+    // Confirming Merge without remove keeps remove_after = false.
+    try h.click("git_wt_merge_1");
+    try h.click("git_confirm_yes");
+    const merge_only = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("feat/clean", merge_only.merge_worktree.branch);
+    try testing.expect(!merge_only.merge_worktree.remove_after);
+
+    // Remove on clean worktree asks standard confirm (force = false).
+    try h.click("git_wt_remove_1");
+    try testing.expectEqual(git_panel.Confirm.remove_tree, h.panel.confirm);
+    try h.click("git_confirm_yes");
+    const rm_clean = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/repo-feat-clean", rm_clean.remove_worktree.path);
+    try testing.expect(!rm_clean.remove_worktree.force);
+
+    // Remove on dirty worktree asks force confirmation (force = true).
+    try h.click("git_wt_remove_2");
+    try testing.expectEqual(git_panel.Confirm.force_remove_tree, h.panel.confirm);
+    try testing.expect(h.shows("has uncommitted changes. Force remove?"));
+    try h.click("git_confirm_yes");
+    const rm_dirty = h.panel.take_action() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/repo-feat-dirty", rm_dirty.remove_worktree.path);
+    try testing.expect(rm_dirty.remove_worktree.force);
+
+    // Refresh emits refresh_worktrees.
+    try h.click("git_wt_refresh");
+    try testing.expectEqual(git_panel.Action.refresh_worktrees, h.panel.take_action().?);
+}

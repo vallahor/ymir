@@ -174,6 +174,10 @@ pub const table = [_]Method{
     // Settings > Subagents: the runs at once of every project's scheduler (kv `limits`).
     entry("x-ymir/subagents/limits", .admin, .client, experimental, .host),
     entry("x-ymir/worktree/create", .admin, .client, experimental, .host),
+    entry("x-ymir/worktree/list", .view, .client, experimental, .host),
+    entry("x-ymir/worktree/branches", .view, .client, experimental, .host),
+    entry("x-ymir/worktree/remove", .admin, .client, experimental, .host),
+    entry("x-ymir/worktree/merge", .admin, .client, experimental, .host),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -242,8 +246,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 104: 103 plus x-ymir/session/reload.
-    try testing.expectEqual(@as(usize, 104), table.len);
+    // 108: 104 plus x-ymir/worktree/{list,branches,remove,merge}.
+    try testing.expectEqual(@as(usize, 108), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -258,9 +262,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    // 78: 77 plus x-ymir/session/reload, served by the host for per-session hot reload.
+    // 82: 78 plus x-ymir/worktree/{list,branches,remove,merge}, served by the host.
     try testing.expectEqual(Served.runner, get(find("vcs/status").?).served);
-    try testing.expectEqual(@as(usize, 78), advertised.len);
+    try testing.expectEqual(@as(usize, 82), advertised.len);
     const usage_summary_method = get(find("x-ymir/usage.summary").?);
     try testing.expectEqual(Level.view, usage_summary_method.level);
     try testing.expect(usage_summary_method.flags.experimental);
@@ -281,11 +285,22 @@ test "methods: table lookups and the advertised list" {
         "x-ymir/subagents/cleanup",
         "x-ymir/subagents/limits",
         "x-ymir/worktree/create",
+        "x-ymir/worktree/remove",
+        "x-ymir/worktree/merge",
     }) |name| {
         const admin_gui = get(find(name).?);
         try testing.expectEqual(Level.admin, admin_gui.level);
         try testing.expect(admin_gui.flags.experimental);
         try testing.expectEqual(Served.host, admin_gui.served);
+    }
+    for ([_][]const u8{
+        "x-ymir/worktree/list",
+        "x-ymir/worktree/branches",
+    }) |name| {
+        const view_gui = get(find(name).?);
+        try testing.expectEqual(Level.view, view_gui.level);
+        try testing.expect(view_gui.flags.experimental);
+        try testing.expectEqual(Served.host, view_gui.served);
     }
     const session_reload = get(find("x-ymir/session/reload").?);
     try testing.expectEqual(Level.drive, session_reload.level);
