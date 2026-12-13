@@ -1077,9 +1077,10 @@ fn stash_warm(
         .title = title,
         .status = session_status,
         .last_seq = timeline.last_seq,
-    }) catch {};
+    }) catch |err| {
+        std.log.warn("link: warm session stash failed ({s}): {t}", .{ id, err });
+    };
 }
-
 fn open_session(
     app: *App,
     client: *Client,

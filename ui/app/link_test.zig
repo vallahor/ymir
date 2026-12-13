@@ -5075,6 +5075,7 @@ pub fn find_async_id(
 }
 
 test "link: async session/items deduplicates in-flight and discards stale replies" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5134,6 +5135,7 @@ test "link: async session/items deduplicates in-flight and discards stale replie
 }
 
 test "link: async queue/list and settings/read deduplicate and discard stale replies" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5208,6 +5210,7 @@ test "link: async queue/list and settings/read deduplicate and discard stale rep
 }
 
 test "link: async project/sessions pagination and project draft read discard stale replies" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5278,6 +5281,7 @@ test "link: async project/sessions pagination and project draft read discard sta
 }
 
 test "link: async vcs/diff routes via async_slots and discards stale reply on session switch" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5320,6 +5324,7 @@ test "link: async vcs/diff routes via async_slots and discards stale reply on se
 }
 
 test "link: warm session cache hit restores instantly without blocking IPC and runs delta sync" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
