@@ -2966,7 +2966,7 @@ test "unified_read: ReadHistory untouched invalidation, written_ranges, and exte
     );
 }
 
-test "unified_read: ReadHistory allows positional edit when changes occur strictly after requested lines" {
+test "unified_read: ReadHistory allows edit when changes occur after requested lines" {
     const gpa = testing.allocator;
     var hist: ReadHistory = .{};
     defer hist.deinit(gpa);
