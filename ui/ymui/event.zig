@@ -398,6 +398,7 @@ test "the event list coalesces consecutive wheel events with matching modifiers"
         .delta = .{ .x = -0.25, .y = 2.0 },
     });
     try list.append_wheel(gpa, .{
+        .position = .{ .x = 5, .y = 6 },
         .mods = .{ .shift = true },
         .delta = .{ .x = 1.0, .y = -3.0 },
     });
