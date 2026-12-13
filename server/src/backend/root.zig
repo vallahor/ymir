@@ -12,6 +12,7 @@ pub const session = @import("session.zig");
 pub const fold = @import("fold.zig");
 pub const products = @import("products.zig");
 pub const usage = @import("usage.zig");
+pub const agy_db = @import("agy_db.zig");
 
 test {
     _ = descriptor;
@@ -25,4 +26,5 @@ test {
     _ = fold;
     _ = products;
     _ = usage;
+    _ = agy_db;
 }

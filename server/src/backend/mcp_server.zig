@@ -63,6 +63,37 @@ const MAX_CLIENTS: usize = 64;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const CALL_ID_BUF_BYTES: usize = 256;
 const SEND_FLAGS: u32 = if (IS_LINUX) c.MSG.NOSIGNAL else 0;
+pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_TOKEN_BYTES: usize = 16;
+const HTTP_TOKEN_HEX_LEN: usize = HTTP_TOKEN_BYTES * 2;
+const HTTP_LISTEN_BACKLOG: c_int = 64;
+
+const ClientTransport = enum {
+    unix_line,
+    http,
+};
+
+const HttpMethod = enum {
+    POST,
+    GET,
+    PUT,
+    DELETE,
+    HEAD,
+    OPTIONS,
+    PATCH,
+};
+
+const HttpPath = enum {
+    @"/mcp",
+};
+
+const HttpHeader = enum {
+    authorization,
+    @"content-length",
+    @"transfer-encoding",
+    connection,
+};
 
 /// Closed set of JSON-RPC 2.0 methods handled by the codemode MCP server.
 pub const Method = enum {
@@ -177,6 +208,9 @@ pub const Config = struct {
         token: []const u8,
         reason: []const u8,
     ) ForceStopResult = null,
+    /// When true, also bind a local loopback HTTP/1.1 MCP listener on 127.0.0.1:0 with a
+    /// per-instance random bearer token.
+    enable_http: bool = false,
 };
 
 pub const StartError = unix_socket.ListenError || error{
@@ -189,7 +223,9 @@ pub const StartError = unix_socket.ListenError || error{
 const Client = struct {
     server: *McpServer,
     fd: Fd,
+    transport: ClientTransport = .unix_line,
     thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
 };
 
 gpa: Allocator = undefined,
@@ -203,6 +239,11 @@ wake_pipe: [2]Fd = .{ fd_module.FD_NONE, fd_module.FD_NONE },
 stop_flag: std.atomic.Value(bool) = .init(false),
 abort_flag: std.atomic.Value(bool) = .init(false),
 active_calls: std.atomic.Value(u32) = .init(0),
+http_listener_fd: Fd = fd_module.FD_NONE,
+http_url_path: []u8 = &.{},
+http_token_buf: [HTTP_TOKEN_HEX_LEN]u8 = @splat(0),
+http_token_len: usize = 0,
+initialized_client_count: std.atomic.Value(u32) = .init(0),
 accept_thread: ?std.Thread = null,
 call_mu: std.Io.Mutex = .init,
 call_cond: std.Io.Condition = .init,
@@ -268,10 +309,30 @@ pub fn start(
     errdefer fd_module.close_pair(wake);
     try fd_module.set_nonblock(wake[0]);
     try fd_module.set_nonblock(wake[1]);
+    var http_fd: Fd = fd_module.FD_NONE;
+    errdefer if (http_fd != fd_module.FD_NONE) fd_module.close(http_fd);
+    var http_url_alloc: []u8 = &.{};
+    errdefer if (http_url_alloc.len > 0) gpa.free(http_url_alloc);
+
+    if (config.enable_http) {
+        const bound = try listen_loopback_http();
+        http_fd = bound.fd;
+        http_url_alloc = try std.fmt.allocPrint(
+            gpa,
+            "http://127.0.0.1:{d}/mcp",
+            .{bound.port},
+        );
+        var token_raw: [HTTP_TOKEN_BYTES]u8 = undefined;
+        io.random(&token_raw);
+        format_hex_lower(&self.http_token_buf, &token_raw);
+        self.http_token_len = HTTP_TOKEN_HEX_LEN;
+    }
 
     self.sock_dir_path = dir_path;
     self.sock_path = sock_full;
     self.listener_fd = listener;
+    self.http_listener_fd = http_fd;
+    self.http_url_path = http_url_alloc;
     self.wake_pipe = wake;
 
     self.accept_thread = std.Thread.spawn(.{}, accept_loop, .{self}) catch {
@@ -285,6 +346,18 @@ pub fn sock_dir(self: *const McpServer) []const u8 {
 
 pub fn socket_path(self: *const McpServer) []const u8 {
     return self.sock_path;
+}
+
+pub fn http_url(self: *const McpServer) []const u8 {
+    return self.http_url_path;
+}
+
+pub fn http_token(self: *const McpServer) []const u8 {
+    return self.http_token_buf[0..self.http_token_len];
+}
+
+pub fn initialized_clients(self: *const McpServer) u32 {
+    return self.initialized_client_count.load(.acquire);
 }
 
 /// Sets or clears the cancellation flag observed by in-flight and incoming `tools/call` executions.
@@ -334,6 +407,10 @@ pub fn close(self: *McpServer) void {
         fd_module.close(self.listener_fd);
         self.listener_fd = fd_module.FD_NONE;
     }
+    if (self.http_listener_fd != fd_module.FD_NONE) {
+        fd_module.close(self.http_listener_fd);
+        self.http_listener_fd = fd_module.FD_NONE;
+    }
     if (self.wake_pipe[0] != fd_module.FD_NONE) {
         fd_module.close(self.wake_pipe[0]);
         self.wake_pipe[0] = fd_module.FD_NONE;
@@ -359,6 +436,12 @@ pub fn deinit(self: *McpServer) void {
         self.gpa.free(self.sock_path);
         self.sock_path = &.{};
     }
+    if (self.http_url_path.len > 0) {
+        self.gpa.free(self.http_url_path);
+        self.http_url_path = &.{};
+    }
+    @memset(&self.http_token_buf, 0);
+    self.http_token_len = 0;
 }
 
 /// Detects inline Python invocations (`python[3[.x]]` followed by whitespace and `-c`, `-`, or
@@ -637,7 +720,7 @@ fn handle_initialize(
     _ = arena;
     const client_ver = json_string_field(params, "protocolVersion");
     const ver = if (client_ver.len > 0) client_ver else DEFAULT_PROTOCOL_VERSION;
-    return std.fmt.allocPrint(
+    const reply = try std.fmt.allocPrint(
         self.gpa,
         "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":{f}," ++
             "\"capabilities\":{{\"tools\":{{}}}}," ++
@@ -649,6 +732,8 @@ fn handle_initialize(
             std.json.fmt(SERVER_VERSION, .{}),
         },
     );
+    _ = self.initialized_client_count.fetchAdd(1, .release);
+    return reply;
 }
 
 fn force_stop_enabled(self: *const McpServer) bool {
@@ -1091,57 +1176,98 @@ fn release_call_turn(self: *McpServer, my_ticket: u64) void {
 
 fn accept_loop(self: *McpServer) void {
     while (!self.stop_flag.load(.acquire)) {
-        var pfds = [2]c.pollfd{
+        var pfds = [3]c.pollfd{
             .{ .fd = self.listener_fd, .events = c.POLL.IN, .revents = 0 },
             .{ .fd = self.wake_pipe[0], .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = self.http_listener_fd, .events = c.POLL.IN, .revents = 0 },
         };
-        const rc = c.poll(&pfds, pfds.len, -1);
+        const nfds: c.nfds_t = if (self.http_listener_fd != fd_module.FD_NONE) 3 else 2;
+        const rc = c.poll(&pfds, nfds, -1);
         if (rc < 0) {
             if (errno_now() == .INTR) continue;
             return;
         }
         if (self.stop_flag.load(.acquire)) return;
-        if (pfds[0].revents & c.POLL.IN == 0) continue;
 
-        while (!self.stop_flag.load(.acquire)) {
-            const accepted = (unix_socket.accept(self.listener_fd) catch break) orelse break;
-            // Accepted client fds use poll+blocking writes so large replies write cleanly.
-            clear_nonblock(accepted);
-            if (IS_MACOS) {
-                const one: c_int = 1;
-                _ = c.setsockopt(accepted, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        self.reap_finished_clients();
+
+        if (pfds[0].revents & c.POLL.IN != 0) {
+            while (!self.stop_flag.load(.acquire)) {
+                const accepted = (unix_socket.accept(self.listener_fd) catch break) orelse break;
+                self.spawn_client(accepted, .unix_line);
             }
-            const client = self.gpa.create(Client) catch {
-                fd_module.close(accepted);
-                continue;
-            };
-            client.* = .{
-                .server = self,
-                .fd = accepted,
-            };
-            self.clients_mu.lockUncancelable(self.io);
-            if (self.clients.items.len >= MAX_CLIENTS) {
-                self.clients_mu.unlock(self.io);
-                fd_module.close(accepted);
-                self.gpa.destroy(client);
-                continue;
+        }
+        if (nfds == 3 and (pfds[2].revents & c.POLL.IN != 0)) {
+            while (!self.stop_flag.load(.acquire)) {
+                const accepted = (accept_tcp(self.http_listener_fd) catch break) orelse break;
+                self.spawn_client(accepted, .http);
             }
-            self.clients.append(self.gpa, client) catch {
-                self.clients_mu.unlock(self.io);
-                fd_module.close(accepted);
-                self.gpa.destroy(client);
-                continue;
-            };
-            client.thread = std.Thread.spawn(.{}, serve_client, .{client}) catch {
-                _ = self.clients.pop();
-                self.clients_mu.unlock(self.io);
-                fd_module.close(accepted);
-                self.gpa.destroy(client);
-                continue;
-            };
-            self.clients_mu.unlock(self.io);
         }
     }
+}
+
+fn reap_finished_clients(self: *McpServer) void {
+    self.clients_mu.lockUncancelable(self.io);
+    defer self.clients_mu.unlock(self.io);
+
+    var i: usize = 0;
+    while (i < self.clients.items.len) {
+        const client = self.clients.items[i];
+        if (!client.done.load(.acquire)) {
+            i += 1;
+            continue;
+        }
+        _ = self.clients.swapRemove(i);
+        if (client.thread) |t| t.join();
+        if (client.fd != fd_module.FD_NONE) {
+            fd_module.close(client.fd);
+            client.fd = fd_module.FD_NONE;
+        }
+        self.gpa.destroy(client);
+    }
+}
+
+fn spawn_client(self: *McpServer, accepted: Fd, transport: ClientTransport) void {
+    // Accepted client fds use poll+blocking writes so large replies write cleanly.
+    clear_nonblock(accepted);
+    if (IS_MACOS) {
+        const one: c_int = 1;
+        _ = c.setsockopt(accepted, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    const client = self.gpa.create(Client) catch {
+        fd_module.close(accepted);
+        return;
+    };
+    client.* = .{
+        .server = self,
+        .fd = accepted,
+        .transport = transport,
+    };
+    self.clients_mu.lockUncancelable(self.io);
+    if (self.clients.items.len >= MAX_CLIENTS) {
+        self.clients_mu.unlock(self.io);
+        fd_module.close(accepted);
+        self.gpa.destroy(client);
+        return;
+    }
+    self.clients.append(self.gpa, client) catch {
+        self.clients_mu.unlock(self.io);
+        fd_module.close(accepted);
+        self.gpa.destroy(client);
+        return;
+    };
+    const spawn_res = switch (transport) {
+        .unix_line => std.Thread.spawn(.{}, serve_client, .{client}),
+        .http => std.Thread.spawn(.{}, serve_http_client, .{client}),
+    };
+    client.thread = spawn_res catch {
+        _ = self.clients.pop();
+        self.clients_mu.unlock(self.io);
+        fd_module.close(accepted);
+        self.gpa.destroy(client);
+        return;
+    };
+    self.clients_mu.unlock(self.io);
 }
 
 fn serve_client(client: *Client) void {
@@ -1151,6 +1277,7 @@ fn serve_client(client: *Client) void {
             fd_module.close(client.fd);
             client.fd = -1;
         }
+        client.done.store(true, .release);
     }
 
     var read_buf: [IO_CHUNK_BYTES]u8 = undefined;
@@ -1210,6 +1337,435 @@ fn serve_client(client: *Client) void {
 /// CLI entry point for `ymir-server --mcp-stdio <socket>`: copies bytes bidirectionally between
 /// stdin/stdout and the runner's private Unix socket, exiting 0 at the end of either side,
 /// exit 1 if it cannot connect, and exit 2 on usage error.
+const BoundHttpListener = struct {
+    fd: Fd,
+    port: u16,
+};
+
+fn format_hex_lower(out: *[HTTP_TOKEN_HEX_LEN]u8, bytes: *const [HTTP_TOKEN_BYTES]u8) void {
+    const hex = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0f];
+    }
+}
+
+fn open_tcp_socket() error{SystemResources}!Fd {
+    const fd = blk: {
+        if (IS_LINUX) {
+            const raw = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+            if (raw < 0) return error.SystemResources;
+            break :blk raw;
+        }
+        fd_module.lock_inheritance();
+        defer fd_module.unlock_inheritance();
+        const raw = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (raw < 0) return error.SystemResources;
+        errdefer fd_module.close(raw);
+        try fd_module.set_cloexec(raw);
+        break :blk raw;
+    };
+    errdefer fd_module.close(fd);
+    if (IS_MACOS) {
+        const one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    return fd;
+}
+
+fn listen_loopback_http() StartError!BoundHttpListener {
+    const fd = try open_tcp_socket();
+    errdefer fd_module.close(fd);
+
+    var addr: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    if (@hasField(c.sockaddr.in, "len")) {
+        addr.len = @sizeOf(c.sockaddr.in);
+    }
+    addr.family = c.AF.INET;
+    addr.port = 0;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) < 0) {
+        return switch (errno_now()) {
+            .ADDRINUSE => error.AddressInUse,
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.SystemResources,
+        };
+    }
+    if (c.listen(fd, HTTP_LISTEN_BACKLOG) < 0) return error.SystemResources;
+
+    var bound: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    var bound_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    if (c.getsockname(fd, @ptrCast(&bound), &bound_len) < 0) {
+        return error.SystemResources;
+    }
+    try fd_module.set_nonblock(fd);
+
+    return .{
+        .fd = fd,
+        .port = std.mem.bigToNative(u16, bound.port),
+    };
+}
+
+fn accept_tcp(listener: Fd) error{SystemResources}!?Fd {
+    fd_module.lock_inheritance();
+    defer fd_module.unlock_inheritance();
+    const fd = if (IS_LINUX)
+        c.accept4(listener, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK)
+    else
+        c.accept(listener, null, null);
+    if (fd < 0) {
+        return switch (errno_now()) {
+            .AGAIN, .INTR, .CONNABORTED => null,
+            else => error.SystemResources,
+        };
+    }
+    if (!IS_LINUX) {
+        errdefer fd_module.close(fd);
+        try fd_module.set_cloexec(fd);
+        try fd_module.set_nonblock(fd);
+    }
+    return fd;
+}
+
+const HttpRequestHead = struct {
+    method_str: []const u8,
+    path_str: []const u8,
+    auth_header: []const u8 = "",
+    content_length: ?usize = null,
+    chunked: bool = false,
+    close_after: bool = false,
+};
+
+fn serve_http_client(client: *Client) void {
+    const self = client.server;
+    defer {
+        if (client.fd >= 0) {
+            fd_module.close(client.fd);
+            client.fd = -1;
+        }
+        client.done.store(true, .release);
+    }
+
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(self.gpa);
+
+    while (!self.stop_flag.load(.acquire)) {
+        const header_end = read_until_header_end(self, client.fd, &pending) catch |err| {
+            switch (err) {
+                error.HeadersTooLarge => send_http_status(
+                    client.fd,
+                    "431 Request Header Fields Too Large",
+                    "Connection: close\r\n",
+                    "",
+                ),
+                error.Eof, error.Stopped, error.ReadFailed, error.OutOfMemory => {},
+            }
+            return;
+        };
+
+        const header_bytes = pending.items[0..header_end];
+        const body_start = header_end + 4;
+        const head = parse_http_head(header_bytes) catch {
+            send_http_status(client.fd, "400 Bad Request", "Connection: close\r\n", "");
+            return;
+        };
+
+        if (head.content_length) |cl| {
+            if (cl > MAX_HTTP_BODY_BYTES) {
+                send_http_status(client.fd, "413 Payload Too Large", "Connection: close\r\n", "");
+                return;
+            }
+        }
+
+        const path_enum = std.meta.stringToEnum(HttpPath, head.path_str);
+        if (path_enum == null) {
+            send_http_status(client.fd, "404 Not Found", "Connection: close\r\n", "");
+            return;
+        }
+        const method_enum = std.meta.stringToEnum(HttpMethod, head.method_str);
+        if (method_enum != .POST) {
+            send_http_status(
+                client.fd,
+                "405 Method Not Allowed",
+                "Allow: POST\r\nConnection: close\r\n",
+                "",
+            );
+            return;
+        }
+        if (!self.validate_bearer_token(head.auth_header)) {
+            send_http_status(
+                client.fd,
+                "401 Unauthorized",
+                "WWW-Authenticate: Bearer\r\nConnection: close\r\n",
+                "",
+            );
+            return;
+        }
+
+        // Shift remaining bytes to index 0 before reading the request body.
+        const trailing = pending.items.len - body_start;
+        if (trailing > 0) {
+            std.mem.copyForwards(u8, pending.items[0..trailing], pending.items[body_start..]);
+        }
+        pending.shrinkRetainingCapacity(trailing);
+
+        var body_buf: std.ArrayList(u8) = .empty;
+        defer body_buf.deinit(self.gpa);
+
+        if (head.chunked) {
+            read_chunked_body(self, client.fd, &pending, &body_buf) catch |err| {
+                switch (err) {
+                    error.BodyTooLarge => send_http_status(
+                        client.fd,
+                        "413 Payload Too Large",
+                        "Connection: close\r\n",
+                        "",
+                    ),
+                    error.BadChunk => send_http_status(
+                        client.fd,
+                        "400 Bad Request",
+                        "Connection: close\r\n",
+                        "",
+                    ),
+                    error.Eof, error.Stopped, error.ReadFailed, error.OutOfMemory => {},
+                }
+                return;
+            };
+        } else {
+            const want = head.content_length orelse 0;
+            read_fixed_body(self, client.fd, &pending, want, &body_buf) catch {
+                return;
+            };
+        }
+
+        const reply = self.handle_line(body_buf.items) catch {
+            send_http_status(
+                client.fd,
+                "500 Internal Server Error",
+                "Connection: close\r\n",
+                "",
+            );
+            return;
+        };
+
+        const conn_hdr = if (head.close_after) "Connection: close\r\n" else "";
+        if (reply) |owned| {
+            defer self.gpa.free(owned);
+            send_http_json(client.fd, conn_hdr, owned) catch return;
+        } else {
+            send_http_status(client.fd, "202 Accepted", conn_hdr, "");
+        }
+
+        if (head.close_after) return;
+    }
+}
+
+fn validate_bearer_token(self: *const McpServer, auth_header: []const u8) bool {
+    if (self.http_token_len != HTTP_TOKEN_HEX_LEN) return false;
+    const prefix = "Bearer ";
+    if (!std.mem.startsWith(u8, auth_header, prefix)) return false;
+    const token = std.mem.trim(u8, auth_header[prefix.len..], " \t");
+    if (token.len != HTTP_TOKEN_HEX_LEN) return false;
+    return std.crypto.timing_safe.eql(
+        [HTTP_TOKEN_HEX_LEN]u8,
+        token[0..HTTP_TOKEN_HEX_LEN].*,
+        self.http_token_buf,
+    );
+}
+
+fn read_more_socket(self: *McpServer, fd: Fd, pending: *std.ArrayList(u8)) !usize {
+    var read_buf: [IO_CHUNK_BYTES]u8 = undefined;
+    while (!self.stop_flag.load(.acquire)) {
+        var pfds = [2]c.pollfd{
+            .{ .fd = fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = self.wake_pipe[0], .events = c.POLL.IN, .revents = 0 },
+        };
+        const pr = c.poll(&pfds, pfds.len, -1);
+        if (pr < 0) {
+            if (errno_now() == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (self.stop_flag.load(.acquire)) return error.Stopped;
+        if (pfds[0].revents == 0) continue;
+
+        const n = c.read(fd, &read_buf, read_buf.len);
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) return error.Eof;
+        const got: usize = @intCast(n);
+        try pending.appendSlice(self.gpa, read_buf[0..got]);
+        return got;
+    }
+    return error.Stopped;
+}
+
+fn read_until_header_end(self: *McpServer, fd: Fd, pending: *std.ArrayList(u8)) !usize {
+    while (true) {
+        if (std.mem.find(u8, pending.items, "\r\n\r\n")) |idx| {
+            if (idx > MAX_HTTP_HEADER_BYTES) return error.HeadersTooLarge;
+            return idx;
+        }
+        if (pending.items.len > MAX_HTTP_HEADER_BYTES) return error.HeadersTooLarge;
+        _ = try read_more_socket(self, fd, pending);
+    }
+}
+
+fn parse_http_head(header_bytes: []const u8) error{InvalidRequest}!HttpRequestHead {
+    var lines_it = std.mem.splitSequence(u8, header_bytes, "\r\n");
+    const req_line = lines_it.next() orelse return error.InvalidRequest;
+
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method_str = parts.next() orelse return error.InvalidRequest;
+    const target_str = parts.next() orelse return error.InvalidRequest;
+    const version_str = parts.next() orelse return error.InvalidRequest;
+    if (parts.next() != null) return error.InvalidRequest;
+    if (method_str.len == 0 or target_str.len == 0) return error.InvalidRequest;
+    if (!std.mem.startsWith(u8, version_str, "HTTP/1.")) return error.InvalidRequest;
+
+    var head: HttpRequestHead = .{
+        .method_str = method_str,
+        .path_str = target_str,
+        .close_after = std.mem.eql(u8, version_str, "HTTP/1.0"),
+    };
+
+    while (lines_it.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidRequest;
+        const raw_name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+
+        var lower_buf: [64]u8 = undefined;
+        if (raw_name.len > lower_buf.len) continue;
+        for (raw_name, 0..) |ch, i| {
+            lower_buf[i] = std.ascii.toLower(ch);
+        }
+        const hdr = std.meta.stringToEnum(HttpHeader, lower_buf[0..raw_name.len]) orelse continue;
+        switch (hdr) {
+            .authorization => head.auth_header = val,
+            .@"content-length" => {
+                head.content_length = std.fmt.parseInt(usize, val, 10) catch {
+                    return error.InvalidRequest;
+                };
+            },
+            .@"transfer-encoding" => {
+                if (std.ascii.eqlIgnoreCase(val, "chunked")) {
+                    head.chunked = true;
+                }
+            },
+            .connection => {
+                if (std.ascii.eqlIgnoreCase(val, "close")) {
+                    head.close_after = true;
+                } else if (std.ascii.eqlIgnoreCase(val, "keep-alive")) {
+                    head.close_after = false;
+                }
+            },
+        }
+    }
+    return head;
+}
+
+fn read_fixed_body(
+    self: *McpServer,
+    fd: Fd,
+    pending: *std.ArrayList(u8),
+    want: usize,
+    out: *std.ArrayList(u8),
+) !void {
+    while (pending.items.len < want) {
+        _ = try read_more_socket(self, fd, pending);
+    }
+    if (want > 0) {
+        try out.appendSlice(self.gpa, pending.items[0..want]);
+        const rem = pending.items.len - want;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, pending.items[0..rem], pending.items[want..]);
+        }
+        pending.shrinkRetainingCapacity(rem);
+    }
+}
+
+fn read_chunked_body(
+    self: *McpServer,
+    fd: Fd,
+    pending: *std.ArrayList(u8),
+    out: *std.ArrayList(u8),
+) !void {
+    while (true) {
+        const crlf = while (true) {
+            if (std.mem.find(u8, pending.items, "\r\n")) |idx| break idx;
+            if (pending.items.len > 64) return error.BadChunk;
+            _ = try read_more_socket(self, fd, pending);
+        };
+        const size_line = pending.items[0..crlf];
+        const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
+        const size_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.BadChunk;
+
+        const after_line = crlf + 2;
+        const rem_after_line = pending.items.len - after_line;
+        if (rem_after_line > 0) {
+            std.mem.copyForwards(
+                u8,
+                pending.items[0..rem_after_line],
+                pending.items[after_line..],
+            );
+        }
+        pending.shrinkRetainingCapacity(rem_after_line);
+
+        if (chunk_len == 0) {
+            while (pending.items.len < 2) {
+                _ = try read_more_socket(self, fd, pending);
+            }
+            if (!std.mem.eql(u8, pending.items[0..2], "\r\n")) return error.BadChunk;
+            const rem = pending.items.len - 2;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, pending.items[0..rem], pending.items[2..]);
+            }
+            pending.shrinkRetainingCapacity(rem);
+            return;
+        }
+        if (out.items.len + chunk_len > MAX_HTTP_BODY_BYTES) return error.BodyTooLarge;
+
+        while (pending.items.len < chunk_len + 2) {
+            _ = try read_more_socket(self, fd, pending);
+        }
+        if (!std.mem.eql(u8, pending.items[chunk_len .. chunk_len + 2], "\r\n")) {
+            return error.BadChunk;
+        }
+        try out.appendSlice(self.gpa, pending.items[0..chunk_len]);
+        const consume = chunk_len + 2;
+        const rem = pending.items.len - consume;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, pending.items[0..rem], pending.items[consume..]);
+        }
+        pending.shrinkRetainingCapacity(rem);
+    }
+}
+fn send_http_json(fd: Fd, extra_headers: []const u8, body: []const u8) !void {
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n{s}\r\n",
+        .{ body.len, extra_headers },
+    ) catch return error.WriteFailed;
+    if (!write_all_socket(fd, hdr)) return error.WriteFailed;
+    if (body.len > 0 and !write_all_socket(fd, body)) return error.WriteFailed;
+}
+
+fn send_http_status(fd: Fd, status: []const u8, extra_headers: []const u8, body: []const u8) void {
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\nContent-Length: {d}\r\n{s}\r\n",
+        .{ status, body.len, extra_headers },
+    ) catch return;
+    if (!write_all_socket(fd, hdr)) return;
+    if (body.len > 0) _ = write_all_socket(fd, body);
+}
+
 pub fn run_stdio_relay(
     io: std.Io,
     args: []const []const u8,
@@ -2475,4 +3031,270 @@ test "backend_mcp: mcp_server force_stop stops active run, handles idle, and enf
     const unconf_txt = unconf_res.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expect(std.mem.find(u8, unconf_txt, "Error: ") != null);
     try std.testing.expect(std.mem.find(u8, unconf_txt, "\nNext step: ") != null);
+}
+
+fn connect_tcp_loopback(port: u16) !Fd {
+    const fd = try open_tcp_socket();
+    errdefer fd_module.close(fd);
+    var addr: c.sockaddr.in = std.mem.zeroes(c.sockaddr.in);
+    if (@hasField(c.sockaddr.in, "len")) {
+        addr.len = @sizeOf(c.sockaddr.in);
+    }
+    addr.family = c.AF.INET;
+    addr.port = std.mem.nativeToBig(u16, port);
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) < 0) {
+        return error.ConnectFailed;
+    }
+    return fd;
+}
+
+fn parse_loopback_port(url: []const u8) !u16 {
+    const prefix = "http://127.0.0.1:";
+    const suffix = "/mcp";
+    if (!std.mem.startsWith(u8, url, prefix) or !std.mem.endsWith(u8, url, suffix)) {
+        return error.InvalidUrl;
+    }
+    return std.fmt.parseInt(u16, url[prefix.len .. url.len - suffix.len], 10);
+}
+
+const HttpTestResponse = struct {
+    status: u16,
+    body: []u8,
+    raw_headers: []u8,
+
+    fn deinit(self: *HttpTestResponse, gpa: Allocator) void {
+        gpa.free(self.body);
+        gpa.free(self.raw_headers);
+    }
+};
+fn http_round_trip(gpa: Allocator, port: u16, raw_request: []const u8) !HttpTestResponse {
+    const fd = try connect_tcp_loopback(port);
+    defer fd_module.close(fd);
+    if (!write_all_socket(fd, raw_request)) return error.WriteFailed;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &chunk, chunk.len);
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) break;
+        try buf.appendSlice(gpa, chunk[0..@intCast(n)]);
+    }
+
+    const sep = std.mem.find(u8, buf.items, "\r\n\r\n") orelse return error.InvalidResponse;
+    const hdrs = buf.items[0..sep];
+    const body_slice = buf.items[sep + 4 ..];
+
+    const line_end = std.mem.find(u8, hdrs, "\r\n") orelse hdrs.len;
+    var parts = std.mem.splitScalar(u8, hdrs[0..line_end], ' ');
+    _ = parts.next();
+    const code_str = parts.next() orelse return error.InvalidResponse;
+    const status = try std.fmt.parseInt(u16, code_str, 10);
+
+    return .{
+        .status = status,
+        .body = try gpa.dupe(u8, body_slice),
+        .raw_headers = try gpa.dupe(u8, hdrs),
+    };
+}
+
+test "backend_mcp: loopback HTTP transport handles MCP JSON-RPC, auth, status codes, and counter" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var ctx: TestRunnerCtx = .{ .gpa = gpa, .io = io };
+    defer ctx.deinit();
+
+    // Disabled by default: url and token are empty, initialized_clients starts at 0.
+    {
+        var disabled: McpServer = .{};
+        try disabled.start(gpa, io, .{
+            .ctx = &ctx,
+            .run_codemode = TestRunnerCtx.run_codemode_cb,
+        });
+        defer disabled.deinit();
+        try std.testing.expectEqualStrings("", disabled.http_url());
+        try std.testing.expectEqualStrings("", disabled.http_token());
+        try std.testing.expectEqual(@as(u32, 0), disabled.initialized_clients());
+    }
+
+    var server: McpServer = .{};
+    try server.start(gpa, io, .{
+        .ctx = &ctx,
+        .run_codemode = TestRunnerCtx.run_codemode_cb,
+        .enable_http = true,
+    });
+    defer server.deinit();
+
+    const url = server.http_url();
+    const token = server.http_token();
+    const port = try parse_loopback_port(url);
+    try std.testing.expectEqual(@as(usize, HTTP_TOKEN_HEX_LEN), token.len);
+    try std.testing.expectEqual(@as(u32, 0), server.initialized_clients());
+
+    // 1. Missing bearer token -> 401 Unauthorized.
+    {
+        const req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+            "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    // 2. Wrong bearer token -> 401 Unauthorized.
+    {
+        const req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+            "Authorization: Bearer 00000000000000000000000000000000\r\n" ++
+            "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    // 3. Non-POST method -> 405 Method Not Allowed.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+                "Authorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+            .{token},
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 405), resp.status);
+    }
+
+    // 4. Unknown path -> 404 Not Found.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /other HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+                "Authorization: Bearer {s}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            .{token},
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
+
+    // 5. Oversized body -> 413 Payload Too Large.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++
+                "Authorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ token, MAX_HTTP_BODY_BYTES + 1 },
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 413), resp.status);
+    }
+
+    // 6. HTTP initialize -> 200 OK JSON + initialized_clients() increments.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," ++
+            "\"params\":{\"protocolVersion\":\"2025-06-18\"}}";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n" ++
+                "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ token, body.len, body },
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(
+            std.mem.find(u8, resp.raw_headers, "Content-Type: application/json") != null,
+        );
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+        defer parsed.deinit();
+        const server_info = parsed.value.object.get("result").?.object.get("serverInfo").?.object;
+        try std.testing.expectEqualStrings(SERVER_NAME, server_info.get("name").?.string);
+        try std.testing.expectEqual(@as(u32, 1), server.initialized_clients());
+    }
+
+    // 7. JSON-RPC notification -> 202 Accepted with empty body.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n" ++
+                "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ token, body.len, body },
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 202), resp.status);
+        try std.testing.expectEqualStrings("", resp.body);
+    }
+
+    // 8. HTTP tools/list -> 200 OK exposing codemode.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n" ++
+                "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ token, body.len, body },
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+        defer parsed.deinit();
+        const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), tools.len);
+        try std.testing.expectEqualStrings(
+            AgentTool.NAME,
+            tools[0].object.get("name").?.string,
+        );
+    }
+
+    // 9. HTTP tools/call -> dispatches through the same codemode executor.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"," ++
+            "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"return 42\"}}}";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n" ++
+                "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ token, body.len, body },
+        );
+        defer gpa.free(req);
+        var resp = try http_round_trip(gpa, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+        defer parsed.deinit();
+        const result_obj = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!result_obj.get("isError").?.bool);
+        const text = result_obj.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expectEqualStrings("ran:{\"code\":\"return 42\"}", text);
+    }
+
+    // 10. Unix socket initialize also increments the shared initialized_clients() counter.
+    {
+        const ufd = try connect_blocking(server.socket_path());
+        defer fd_module.close(ufd);
+        try send_line(
+            ufd,
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"initialize\"," ++
+                "\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+        );
+        const resp = try recv_line(gpa, ufd);
+        defer gpa.free(resp);
+        try std.testing.expectEqual(@as(u32, 2), server.initialized_clients());
+    }
 }
